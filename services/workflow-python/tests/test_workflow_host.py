@@ -790,6 +790,267 @@ class WorkflowHostTests(unittest.TestCase):
         self.assertEqual(discovered, {})
         self.assertFalse(marker.exists())
 
+    def test_run_workflow_lazily_imports_only_requested_workflow(self) -> None:
+        host = load_workflow_host()
+        rpc = FakeRpc()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            marker = tmp_path / "sibling.marker"
+            (tmp_path / "sibling.py").write_text(
+                f"open({str(marker)!r}, 'w').write('imported')\n"
+                "WORKFLOW_NAME = 'sibling_workflow'\n"
+                "raise AssertionError('should not import sibling')\n"
+            )
+            (tmp_path / "target.py").write_text(
+                "WORKFLOW_NAME = 'target_workflow'\n"
+                "async def handler(inp, ctx):\n"
+                "    return {'ran': ctx.workflow_name, 'echo': inp.get('v')}\n"
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "all",
+                    "DATABASE_URL": "",
+                },
+                clear=False,
+            ):
+                payload = asyncio.run(
+                    host.run_workflow(
+                        {
+                            "type": "workflow.start",
+                            "workflow_name": "target_workflow",
+                            "run_id": "run-1",
+                            "task_id": "task-1",
+                            "input": {"v": 42},
+                        },
+                        rpc,
+                    )
+                )
+
+            self.assertEqual(payload["type"], "workflow.result")
+            self.assertEqual(payload["result"], {"ran": "target_workflow", "echo": 42})
+            self.assertFalse(marker.exists())
+
+    def test_workflow_start_subprocess_skips_sibling_imports(self) -> None:
+        host_path = Path(__file__).resolve().parents[1] / "workflow_host.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            marker = tmp_path / "sibling.marker"
+            (tmp_path / "sibling.py").write_text(
+                f"open({str(marker)!r}, 'w').write('imported')\n"
+                "WORKFLOW_NAME = 'sibling_workflow'\n"
+                "raise AssertionError('should not import sibling')\n"
+            )
+            (tmp_path / "target.py").write_text(
+                "WORKFLOW_NAME = 'target_workflow'\n"
+                "async def handler(inp, ctx):\n"
+                "    return {'ok': True}\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, str(host_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={
+                    **os.environ,
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "all",
+                    "DATABASE_URL": "",
+                },
+            )
+            try:
+                self.send_host_message(
+                    proc,
+                    {
+                        "type": "workflow.start",
+                        "workflow_name": "target_workflow",
+                        "run_id": "run-1",
+                        "task_id": "task-1",
+                        "input": {},
+                    },
+                )
+                response = self.read_host_message(proc)
+                self.assertEqual(response["type"], "workflow.result")
+                self.assertEqual(response["result"], {"ok": True})
+                proc.wait(timeout=2)
+                self.assertEqual(proc.returncode, 0)
+                assert proc.stderr is not None
+                self.assertEqual(proc.stderr.read(), "")
+            finally:
+                self.stop_host(proc)
+            self.assertFalse(marker.exists())
+
+    def test_discover_workflows_and_discovery_payload_load_all_enabled(self) -> None:
+        host = load_workflow_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "alpha.py").write_text(
+                "WORKFLOW_NAME = 'alpha_workflow'\n"
+                "def handler(inp, ctx):\n"
+                "    return None\n"
+            )
+            (tmp_path / "beta.py").write_text(
+                "WORKFLOW_NAME = 'beta_workflow'\n"
+                "def handler(inp, ctx):\n"
+                "    return None\n"
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "all",
+                },
+                clear=False,
+            ):
+                discovered = host.discover_workflows()
+                payload = host.discovery_payload()
+
+        self.assertEqual(set(discovered), {"alpha_workflow", "beta_workflow"})
+        self.assertEqual(payload["type"], "workflow.discovery")
+        self.assertEqual(
+            {entry["workflow_name"] for entry in payload["workflows"]},
+            {"alpha_workflow", "beta_workflow"},
+        )
+
+    def test_discover_workflows_only_enforces_allowlist_and_detects_duplicates(self) -> None:
+        host = load_workflow_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blocked_marker = tmp_path / "blocked.marker"
+            sibling_marker = tmp_path / "sibling.marker"
+            (tmp_path / "blocked.py").write_text(
+                f"open({str(blocked_marker)!r}, 'w').write('imported')\n"
+                "WORKFLOW_NAME = 'blocked_workflow'\n"
+                "raise AssertionError('should not import blocked')\n"
+            )
+            (tmp_path / "sibling.py").write_text(
+                f"open({str(sibling_marker)!r}, 'w').write('imported')\n"
+                "WORKFLOW_NAME = 'sibling_workflow'\n"
+                "raise AssertionError('should not import sibling')\n"
+            )
+            (tmp_path / "dup_a.py").write_text(
+                "WORKFLOW_NAME = 'dup_workflow'\n"
+                "def handler(inp, ctx):\n"
+                "    return 'a'\n"
+            )
+            (tmp_path / "dup_b.py").write_text(
+                "WORKFLOW_NAME = 'dup_workflow'\n"
+                "def handler(inp, ctx):\n"
+                "    return 'b'\n"
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "allowlist",
+                    "WORKFLOW_ALLOWED_NAMES": "dup_workflow",
+                },
+                clear=False,
+            ):
+                self.assertEqual(host.discover_workflows(only=""), {})
+                self.assertEqual(host.discover_workflows(only="   "), {})
+                self.assertEqual(host.discover_workflows(only="blocked_workflow"), {})
+                with self.assertRaisesRegex(RuntimeError, "duplicate workflow name 'dup_workflow'"):
+                    host.discover_workflows(only="dup_workflow")
+
+            self.assertFalse(blocked_marker.exists())
+            self.assertFalse(sibling_marker.exists())
+
+    def test_run_workflow_rejects_unknown_or_disabled_without_importing_siblings(self) -> None:
+        host = load_workflow_host()
+        rpc = FakeRpc()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sibling_marker = tmp_path / "sibling.marker"
+            disabled_marker = tmp_path / "disabled.marker"
+            (tmp_path / "sibling.py").write_text(
+                f"open({str(sibling_marker)!r}, 'w').write('imported')\n"
+                "WORKFLOW_NAME = 'sibling_workflow'\n"
+                "raise AssertionError('should not import sibling')\n"
+            )
+            (tmp_path / "disabled.py").write_text(
+                f"open({str(disabled_marker)!r}, 'w').write('imported')\n"
+                "WORKFLOW_NAME = 'disabled_workflow'\n"
+                "raise AssertionError('should not import disabled')\n"
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "allowlist",
+                    "WORKFLOW_ALLOWED_NAMES": "sibling_workflow",
+                    "DATABASE_URL": "",
+                },
+                clear=False,
+            ):
+                for requested, expected in [
+                    ("missing_workflow", "missing_workflow"),
+                    ("disabled_workflow", "disabled_workflow"),
+                    ("   ", "   "),
+                ]:
+                    with self.assertRaisesRegex(
+                        RuntimeError, f"unknown workflow_name {expected!r}"
+                    ):
+                        asyncio.run(
+                            host.run_workflow(
+                                {
+                                    "type": "workflow.start",
+                                    "workflow_name": requested,
+                                    "run_id": "run-1",
+                                    "task_id": "task-1",
+                                    "input": {},
+                                },
+                                rpc,
+                            )
+                        )
+
+            self.assertFalse(sibling_marker.exists())
+            self.assertFalse(disabled_marker.exists())
+
+    def test_run_workflow_preserves_exact_discovered_name_with_whitespace(self) -> None:
+        host = load_workflow_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "plain.py").write_text(
+                "WORKFLOW_NAME = 'abc'\n"
+                "async def handler(inp, ctx):\n"
+                "    return {'handler': 'plain'}\n"
+            )
+            (tmp_path / "padded.py").write_text(
+                "WORKFLOW_NAME = ' abc '\n"
+                "async def handler(inp, ctx):\n"
+                "    return {'handler': 'padded'}\n"
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "all",
+                    "DATABASE_URL": "",
+                },
+                clear=False,
+            ):
+                discovered = host.discover_workflows()
+                self.assertEqual(set(discovered), {"abc", " abc "})
+                for requested, expected_handler in [("abc", "plain"), (" abc ", "padded")]:
+                    rpc = FakeRpc()
+                    result = asyncio.run(
+                        host.run_workflow(
+                            {
+                                "type": "workflow.start",
+                                "workflow_name": requested,
+                                "run_id": "run-exact",
+                                "task_id": "task-exact",
+                                "input": {},
+                            },
+                            rpc,
+                        )
+                    )
+                    self.assertEqual(result["workflow_name"], requested)
+                    self.assertEqual(result["result"], {"handler": expected_handler})
+
     def test_slack_buttons_post_workflow_target_and_replay_message(self) -> None:
         source = '''
 from api.workflow_engine import Button
