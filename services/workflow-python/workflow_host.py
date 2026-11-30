@@ -200,7 +200,9 @@ def workflow_name_from_source(path: Path) -> str | None:
     return name
 
 
-def discover_workflows() -> dict[str, RegisteredWorkflow]:
+def discover_workflows(*, only: str | None = None) -> dict[str, RegisteredWorkflow]:
+    if only is not None and (not only.strip() or not workflow_enabled(only)):
+        return {}
     dirs = workflow_dirs()
     configure_workflow_import_paths(dirs)
     discovered: dict[str, RegisteredWorkflow] = {}
@@ -210,6 +212,8 @@ def discover_workflows() -> dict[str, RegisteredWorkflow]:
                 continue
             workflow_name = workflow_name_from_source(path)
             if workflow_name is None:
+                continue
+            if only is not None and workflow_name != only:
                 continue
             if not workflow_enabled(workflow_name):
                 continue
@@ -389,8 +393,8 @@ def normalize_starters(workflow: RegisteredWorkflow) -> list[str] | None:
 
 
 async def run_workflow(message: dict[str, Any], rpc: RpcClient) -> dict[str, Any]:
-    workflows = discover_workflows()
     workflow_name = str(message.get("workflow_name") or "")
+    workflows = discover_workflows(only=workflow_name) if workflow_name.strip() else {}
     registered = workflows.get(workflow_name)
     if registered is None:
         raise RuntimeError(f"unknown workflow_name {workflow_name!r}")

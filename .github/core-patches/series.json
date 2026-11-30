@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "70467ca5d310f23ffb9fa8a5bb890bce7178aaab",
-  "result_tree": "4f08d4d6a21c927a1a57dd983d40283f134dec00",
+  "result_tree": "750be0ba0d12a0c6a8060fac7ca237d48aa82f26",
   "patches": [
     {
       "file": "0001-workflow-approvals.patch",
@@ -75,6 +75,10 @@
     {
       "file": "0018-claude-string-content-resume-guard-and-bounded-errors.patch",
       "sha256": "c3366f15c87421bda8ad0116d4d2bd4816f6697e1caa31456376bbcf7f062bec"
+    },
+    {
+      "file": "0019-workflow-host-lazy-import.patch",
+      "sha256": "e61d05496e62ee5ae3346aa71acfa0c6ff75968ed5cf8244e581141904dcb661"
     }
   ]
 }
