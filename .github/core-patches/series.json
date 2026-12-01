@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "70467ca5d310f23ffb9fa8a5bb890bce7178aaab",
-  "result_tree": "750be0ba0d12a0c6a8060fac7ca237d48aa82f26",
+  "result_tree": "37d30e59dc8ede8676c16b25842e232b3005f37d",
   "patches": [
     {
       "file": "0001-workflow-approvals.patch",
@@ -79,6 +79,10 @@
     {
       "file": "0019-workflow-host-lazy-import.patch",
       "sha256": "e61d05496e62ee5ae3346aa71acfa0c6ff75968ed5cf8244e581141904dcb661"
+    },
+    {
+      "file": "0020-workflow-host-asyncpg-pool-bounds.patch",
+      "sha256": "4e5b14f53456f8325d5caaeb750afc2d58f358a0301750d354c6e5ea2de057ff"
     }
   ]
 }
