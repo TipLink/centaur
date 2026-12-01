@@ -13,7 +13,7 @@ import types
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 def load_workflow_host():
@@ -476,8 +476,8 @@ class WorkflowHostTests(unittest.TestCase):
         sleeps = []
         pool = FakePool()
 
-        async def create_pool(database_url):
-            calls.append(database_url)
+        async def create_pool(database_url, **kwargs):
+            calls.append((database_url, kwargs))
             if len(calls) < 3:
                 raise ConnectionRefusedError("postgres is still starting")
             return pool
@@ -488,15 +488,82 @@ class WorkflowHostTests(unittest.TestCase):
         fake_asyncpg = types.SimpleNamespace(create_pool=create_pool)
 
         with (
-            patch.dict(os.environ, {"DATABASE_URL": "postgresql://example/db"}, clear=False),
+            patch.dict(os.environ, {"DATABASE_URL": "postgresql://example/db"}, clear=True),
             patch.dict(sys.modules, {"asyncpg": fake_asyncpg}),
             patch.object(host.asyncio, "sleep", sleep),
         ):
             result = asyncio.run(host.create_pool())
 
         self.assertIs(result, pool)
-        self.assertEqual(calls, ["postgresql://example/db"] * 3)
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "postgresql://example/db",
+                    {
+                        "min_size": 1,
+                        "max_size": 4,
+                        "max_inactive_connection_lifetime": 300.0,
+                    },
+                )
+            ]
+            * 3,
+        )
         self.assertEqual(sleeps, [0.25, 0.5])
+
+    def test_create_pool_size_overrides(self) -> None:
+        host = load_workflow_host()
+        for low, high, expected_min, expected_max in [
+            (" 0 ", "1", 0, 1),
+            ("6", "6", 6, 6),
+            ("", "  ", 1, 4),
+        ]:
+            env = {
+                "DATABASE_URL": "postgresql://example/db",
+                "WORKFLOW_DB_POOL_MIN_SIZE": low,
+                "WORKFLOW_DB_POOL_MAX_SIZE": high,
+            }
+            driver = types.SimpleNamespace(create_pool=AsyncMock())
+            with (
+                self.subTest(low=low, high=high),
+                patch.dict(os.environ, env, clear=True),
+                patch.dict(sys.modules, {"asyncpg": driver}),
+            ):
+                asyncio.run(host.create_pool())
+                driver.create_pool.assert_awaited_once_with(
+                    env["DATABASE_URL"],
+                    min_size=expected_min,
+                    max_size=expected_max,
+                    max_inactive_connection_lifetime=300.0,
+                )
+
+    def test_create_pool_rejects_invalid_bounds_before_connecting(self) -> None:
+        host = load_workflow_host()
+        for low, high, error in [
+            ("one", "4", "WORKFLOW_DB_POOL_MIN_SIZE"),
+            ("-1", "4", "WORKFLOW_DB_POOL_MIN_SIZE"),
+            ("1", "1.5", "WORKFLOW_DB_POOL_MAX_SIZE"),
+            ("1", "0", "WORKFLOW_DB_POOL_MAX_SIZE"),
+            (
+                "3",
+                "2",
+                "WORKFLOW_DB_POOL_MIN_SIZE must be <= WORKFLOW_DB_POOL_MAX_SIZE",
+            ),
+        ]:
+            env = {
+                "DATABASE_URL": "postgresql://example/db",
+                "WORKFLOW_DB_POOL_MIN_SIZE": low,
+                "WORKFLOW_DB_POOL_MAX_SIZE": high,
+            }
+            driver = types.SimpleNamespace(create_pool=AsyncMock())
+            with (
+                self.subTest(low=low, high=high),
+                patch.dict(os.environ, env, clear=True),
+                patch.dict(sys.modules, {"asyncpg": driver}),
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    asyncio.run(host.create_pool())
+                driver.create_pool.assert_not_called()
 
     def test_workflow_result_includes_grouping_identifiers(self) -> None:
         host = load_workflow_host()

@@ -270,6 +270,19 @@ def coerce_input(raw: Any, input_cls: type | None) -> Any:
         return raw
 
 
+def pool_size_from_env(name: str, default: int, minimum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        size = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer >= {minimum}") from None
+    if size < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return size
+
+
 async def create_pool() -> Any:
     database_url = os.getenv("DATABASE_URL", "").strip()
     if not database_url:
@@ -279,10 +292,20 @@ async def create_pool() -> Any:
     except ImportError:
         return None
 
+    min_size = pool_size_from_env("WORKFLOW_DB_POOL_MIN_SIZE", default=1, minimum=0)
+    max_size = pool_size_from_env("WORKFLOW_DB_POOL_MAX_SIZE", default=4, minimum=1)
+    if min_size > max_size:
+        raise ValueError("WORKFLOW_DB_POOL_MIN_SIZE must be <= WORKFLOW_DB_POOL_MAX_SIZE")
+
     last_error: Exception | None = None
     for attempt in range(1, DATABASE_CONNECT_ATTEMPTS + 1):
         try:
-            return await asyncpg.create_pool(database_url)
+            return await asyncpg.create_pool(
+                database_url,
+                min_size=min_size,
+                max_size=max_size,
+                max_inactive_connection_lifetime=300.0,
+            )
         except Exception as exc:
             last_error = exc
             if attempt == DATABASE_CONNECT_ATTEMPTS:
