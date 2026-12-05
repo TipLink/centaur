@@ -276,7 +276,7 @@ async fn authorize_bearer(
     match authenticate_sandbox(&guard.state, request.headers(), sandbox_config).await {
         Ok(SandboxAuthentication::Authenticated(caller)) => {
             if surface == Surface::Console
-                && caller.is_sandbox_delegated()
+                && caller.sandbox().is_some()
                 && guard
                     .state
                     .console_session()

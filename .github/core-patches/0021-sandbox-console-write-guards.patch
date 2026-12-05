@@ -105,7 +105,7 @@ index 249fbf7e7e5147ac7b4cfb5e71c601039694199e..84981c2034e121fad7b8adf2075fb976
      match authenticate_sandbox(&guard.state, request.headers(), sandbox_config).await {
          Ok(SandboxAuthentication::Authenticated(caller)) => {
 +            if surface == Surface::Console
-+                && caller.is_sandbox_delegated()
++                && caller.sandbox().is_some()
 +                && guard
 +                    .state
 +                    .console_session()

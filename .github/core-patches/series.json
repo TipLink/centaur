@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "1bd3bb1959a04287b31489e33eb6968114a778bb",
-  "result_tree": "cb453e6d5dc28b64383bdee29a2ee686f8a6b909",
+  "result_tree": "ea63e989ec94d8f0463e9ff85c11e58a1c231b09",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -46,7 +46,7 @@
     },
     {
       "file": "0011-workflow-sandbox-lifecycle-and-db-secret.patch",
-      "sha256": "42495a0e374a17fbdcaf1f7e51cc365233020352a1197e5d5505abd46a94add7"
+      "sha256": "97aad6dc75efb7ee1fdba035052b540ef4f6087da11e58d9e7aec96bc47b5fde"
     },
     {
       "file": "0012-repo-cache-shutdown-and-recovery.patch",
@@ -86,7 +86,7 @@
     },
     {
       "file": "0021-sandbox-console-write-guards.patch",
-      "sha256": "3fc0fbe2692de699c0d178a67ce26329841b791c3653e7bb678544858b783fdb"
+      "sha256": "09eb2a2290df0f2d6f0ec22accd77f65e36784b962aa482a7ed91de8c077ffcd"
     }
   ]
 }
