@@ -7,8 +7,12 @@
 //
 // A reply can instead run a shell command first: the model answers with a
 // call to the harness's shell tool, then with its text once the tool's output
-// comes back. Commands can reach /_e2e/echo/<match> on the provider hosts,
-// which records the X-E2E-Credential header iron-proxy injected.
+// comes back. A reply with a `cell` calls the Code Mode tool `centaur_execute`
+// with that JavaScript instead. A reply with `calls` makes a sequence of tool
+// calls, each only after the previous one's output comes back, and answers with
+// its text when they are done; a call can be a native function tool, a shell
+// command, or a Code Mode cell. Commands can reach /_e2e/echo/<match> on the
+// provider hosts, which records the X-E2E-Credential header iron-proxy injected.
 //
 // Provider traffic: HTTPS on 8443 (cert for the provider hostnames).
 // Test control:     HTTP on 8080 (port-forwarded to the test runner).
@@ -16,8 +20,34 @@ import { randomUUID } from 'node:crypto'
 
 /** A provider error to answer with instead of text: an HTTP error from Anthropic, a failed response from OpenAI. */
 type ProviderError = { status: number; type: string; code?: string; message: string }
+/** One tool call in a scripted sequence. */
+type ScriptedCall = {
+  /** A native function tool to call. */
+  tool?: string
+  /** Its arguments; defaults to an empty object. */
+  arguments?: unknown
+  /** A shell command to run through the harness's shell or freeform exec tool. */
+  run?: string
+  /** A Code Mode cell to run through `centaur_execute`. */
+  cell?: string
+  /** Hold this call back before answering it. */
+  delayMs?: number
+}
+/** One question for the harness's native question tool. */
 type Question = { id: string; header: string; question: string; options: Array<{ label: string; description: string }> }
-type Reply = { match: string; text: string; delayMs?: number; error?: ProviderError; run?: string; questions?: Question[]; suggestion?: string; suggestionDelayMs?: number }
+type Reply = {
+  match: string
+  text: string
+  delayMs?: number
+  error?: ProviderError
+  run?: string
+  cell?: string
+  calls?: ScriptedCall[]
+  questions?: Question[]
+  /** Claude's native next-prompt prediction, and how long to hold it back. */
+  suggestion?: string
+  suggestionDelayMs?: number
+}
 /** A request a tool command made to the echo path, and the test credential it carried. */
 type Echo = { at: string; match: string; credential?: string }
 type Recorded = {
@@ -152,9 +182,9 @@ function openaiEvents(
   const responseId = `resp_${randomUUID()}`
   const itemId = `msg_${randomUUID()}`
   const tools = [...(body.tools ?? []), ...declaredTools(conversation)]
-  const toolCall = hasToolOutput(body.input) ? undefined
-    : reply?.questions ? questionCall(reply.questions)
-    : reply?.run ? shellCall(tools, reply.run) : undefined
+  const steps = scriptedCalls(reply)
+  const step = steps[answeredCalls(conversation)]
+  const toolCall = step ? scriptedCall(tools, step) : undefined
   if (toolCall) {
     const output = (status: string) => ({
       id: responseId, object: 'response', model: body.model, status, output: [toolCall],
@@ -171,7 +201,7 @@ function openaiEvents(
         { type: 'response.output_item.done', output_index: 0, item: toolCall },
         { type: 'response.completed', response: output('completed') }
       ].map((event, sequence) => ({ ...event, sequence_number: sequence })),
-      delayMs: 0
+      delayMs: step?.delayMs ?? reply?.delayMs ?? 0
     }
   }
   const message = (status: string, content: unknown[]) => ({
@@ -289,6 +319,50 @@ function record(
   return reply
 }
 
+/** The calls a reply scripts, in order. `run` and `cell` are single-call shorthand. */
+function scriptedCalls(reply: Reply | undefined): ScriptedCall[] {
+  if (!reply) return []
+  if (reply.calls) return reply.calls
+  // Native control tools stay direct even when Codex offers code-mode exec.
+  if (reply.questions) return [{ tool: 'request_user_input', arguments: { questions: reply.questions } }]
+  if (reply.run !== undefined) return [{ run: reply.run }]
+  if (reply.cell !== undefined) return [{ cell: reply.cell }]
+  return []
+}
+
+/**
+ * How many of a scripted sequence's calls have been answered. Tool outputs of
+ * earlier turns are before the newest user message; this turn's follow them.
+ */
+function answeredCalls(conversation: unknown[]): number {
+  let lastUser = -1
+  conversation.forEach((item: any, index) => {
+    if (item?.role === 'user') lastUser = index
+  })
+  return conversation
+    .slice(lastUser + 1)
+    .filter((item: any) => String(item?.type ?? '').endsWith('_call_output')).length
+}
+
+/** One scripted call, in the shape its harness expects. */
+function scriptedCall(tools: any[], step: ScriptedCall): Record<string, unknown> {
+  if (step.tool !== undefined) return functionCall(tools, step.tool, step.arguments ?? {})
+  if (step.run !== undefined) return shellCall(tools, step.run)
+  if (step.cell !== undefined) return cellCall(tools, step.cell)
+  throw new Error(`a scripted call names no tool, run, or cell: ${JSON.stringify(step)}`)
+}
+
+/** A call to a native function tool the harness declared. */
+function functionCall(tools: any[], name: string, args: unknown): Record<string, unknown> {
+  if (!tools.some(tool => tool?.name === name)) {
+    log('model_server_no_tool', { tool: name, tools: tools.map(tool => tool?.name) })
+  }
+  return {
+    type: 'function_call', id: `fc_${randomUUID()}`, call_id: `call_${randomUUID()}`, status: 'completed',
+    name, arguments: JSON.stringify(args)
+  }
+}
+
 /** Claude may append a system reminder after its newest user/tool message. */
 function hasAnthropicToolResult(conversation: unknown[]): boolean {
   const lastUser = conversation.filter((item: any) => item?.role === 'user').at(-1) as any
@@ -300,11 +374,6 @@ function isAnthropicPromptSuggestion(conversation: unknown[]): boolean {
   return lastUserText(conversation).includes('[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]')
 }
 
-/** Whether this request returns the output of a tool call the model made. */
-function hasToolOutput(input: unknown): boolean {
-  return Array.isArray(input) && input.some((item: any) => String(item?.type ?? '').endsWith('_call_output'))
-}
-
 /**
  * Tools declared in the conversation. Codex's WebSocket transport declares
  * them once, as an `additional_tools` input item grouped into namespaces.
@@ -313,15 +382,6 @@ function declaredTools(conversation: unknown[]): any[] {
   const flatten = (tools: any[]): any[] =>
     tools.flatMap(tool => (tool?.type === 'namespace' ? flatten(tool.tools ?? []) : [tool]))
   return flatten(conversation.flatMap((item: any) => (item?.type === 'additional_tools' ? item.tools ?? [] : [])))
-}
-
-/** Native control tools stay direct even when Codex offers code-mode exec. */
-function questionCall(questions: Question[]): Record<string, unknown> {
-  const args = { questions }
-  return {
-    type: 'function_call', id: `fc_${randomUUID()}`, call_id: `call_${randomUUID()}`,
-    status: 'completed', name: 'request_user_input', arguments: JSON.stringify(args)
-  }
 }
 
 /** A call to whichever shell tool the harness offered, running `command`. */
@@ -350,6 +410,17 @@ function shellCall(tools: any[], command: string): Record<string, unknown> {
   return {
     type: 'function_call', id: `fc_${randomUUID()}`, call_id: callId, status: 'completed',
     name, arguments: JSON.stringify(args)
+  }
+}
+
+/** A call to the Code Mode tool `centaur_execute`, running `code` as a cell. */
+function cellCall(tools: any[], code: string): Record<string, unknown> {
+  if (!tools.some(tool => tool?.name === 'centaur_execute')) {
+    log('model_server_no_code_mode_tool', { tools: tools.map(tool => tool?.name) })
+  }
+  return {
+    type: 'function_call', id: `fc_${randomUUID()}`, call_id: `call_${randomUUID()}`, status: 'completed',
+    name: 'centaur_execute', arguments: JSON.stringify({ code })
   }
 }
 

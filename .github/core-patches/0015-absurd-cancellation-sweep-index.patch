@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-session-sqlx/Cargo.toml b/crates/centaur-session-sqlx/Cargo.toml
-index d4cb36c6..ff0bdc2d 100644
+index d4cb36c603753c1202b55ad51cce6f4d06f98c83..ff0bdc2ddab6b32fa74add7cc848e91096218d86 100644
 --- a/crates/centaur-session-sqlx/Cargo.toml
 +++ b/crates/centaur-session-sqlx/Cargo.toml
 @@ -17,7 +17,7 @@ uuid.workspace = true
@@ -13,7 +13,7 @@ index d4cb36c6..ff0bdc2d 100644
  workspace = true
 diff --git a/crates/centaur-session-sqlx/migrations/0064_absurd_cancellation_sweep_index.sql b/crates/centaur-session-sqlx/migrations/0064_absurd_cancellation_sweep_index.sql
 new file mode 100644
-index 00000000..c8f46395
+index 0000000000000000000000000000000000000000..c8f46395eddd4a26457bc8c87bd16f6e44787866
 --- /dev/null
 +++ b/crates/centaur-session-sqlx/migrations/0064_absurd_cancellation_sweep_index.sql
 @@ -0,0 +1,380 @@
@@ -398,7 +398,7 @@ index 00000000..c8f46395
 +end;
 +$$;
 diff --git a/crates/centaur-session-sqlx/tests/migrations.rs b/crates/centaur-session-sqlx/tests/migrations.rs
-index 9890187a..ceafc79d 100644
+index 9890187a8f07178f722b3625d9f2f9ad6182a778..ceafc79d853489d6e3ca13f0e7c01386889e687d 100644
 --- a/crates/centaur-session-sqlx/tests/migrations.rs
 +++ b/crates/centaur-session-sqlx/tests/migrations.rs
 @@ -280,6 +280,166 @@ async fn databases_keep_their_text_search_backend() -> Result<(), Box<dyn Error>

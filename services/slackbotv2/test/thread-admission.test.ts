@@ -29,6 +29,22 @@ test('errors and malformed responses fail closed; unrelated channels stay indepe
   expect(await admitSlackThread(request, body.replace('CPROTECTED', 'COTHER'), { ...options,
     fetch: (async () => { throw new Error('must not call') }) as unknown as NonNullable<SlackbotV2Options["fetch"]> })).toBe(true)
 })
+test('a named bot is denied in a protected channel without consulting the owner gate', async () => {
+  const fetchFn = (async () => { throw new Error('must not call') }) as unknown as NonNullable<SlackbotV2Options["fetch"]>
+  const action = JSON.stringify({ type: 'block_actions', team: { id: 'THOME' }, user: { id: 'UOWNER' },
+    channel: { id: 'CPROTECTED' }, actions: [] })
+  for (const named of [
+    { ...options, botSlug: 'ea', fetch: fetchFn },
+    // The user policy alone is enough: no ownership service has to be configured.
+    { ...options, botSlug: 'ea', threadAdmissionUrl: undefined, fetch: fetchFn }
+  ]) {
+    expect(await admitSlackThread(request, body, named)).toBe(false)
+    expect(await admitSlackThread(request, action, named)).toBe(false)
+    expect(await admitSlackThread(request, body.replace('CPROTECTED', 'COTHER'), named)).toBe(true)
+  }
+  // The default bot keeps its behaviour when no ownership service is configured.
+  expect(await admitSlackThread(request, body, { ...options, threadAdmissionUrl: undefined, fetch: fetchFn })).toBe(true)
+})
 
 test('native controls retain the fixed-owner channel denial, including modal private metadata', async () => {
   const noFetch = { ...options,

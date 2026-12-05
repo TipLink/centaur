@@ -554,66 +554,33 @@ pub struct AnthropicMessage {
     pub model: Option<String>,
     pub stop_reason: Option<String>,
     pub usage: Option<Value>,
-    #[serde(default, deserialize_with = "deserialize_message_content")]
+    #[serde(default, deserialize_with = "deserialize_content")]
     pub content: Vec<AnthropicContentBlock>,
 }
 
-/// Message `content` is a list of blocks, or the Messages API's shorthand of a
-/// plain string for a single text block. Claude Code uses the shorthand for
-/// user messages it writes itself, such as a background task's
-/// `<task-notification>`, and echoes them under `--replay-user-messages`
-/// (observed with 2.1.325). A string reads as one text block and `null` as no
-/// blocks, instead of failing the line and with it the turn.
-fn deserialize_message_content<'de, D>(
+/// Message content is either a list of blocks or, as Claude Code sends for
+/// some user messages, a plain string; a string becomes one text block.
+fn deserialize_content<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Vec<AnthropicContentBlock>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct ContentVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for ContentVisitor {
-        type Value = Vec<AnthropicContentBlock>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a string, null or a sequence of content blocks")
-        }
-
-        fn visit_str<E>(self, text: &str) -> std::result::Result<Self::Value, E> {
-            Ok(vec![AnthropicContentBlock::Text {
-                text: text.to_string(),
-            }])
-        }
-
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(Vec::new())
-        }
-
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-            Ok(Vec::new())
-        }
-
-        fn visit_some<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            deserializer.deserialize_any(self)
-        }
-
-        fn visit_seq<A>(self, blocks: A) -> std::result::Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(blocks))
-        }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Content {
+        Text(String),
+        Blocks(Vec<AnthropicContentBlock>),
     }
-
-    deserializer.deserialize_any(ContentVisitor)
+    Ok(match Option::<Content>::deserialize(deserializer)? {
+        Some(Content::Text(text)) => vec![AnthropicContentBlock::Text { text }],
+        Some(Content::Blocks(blocks)) => blocks,
+        None => Vec::new(),
+    })
 }
 
 impl AnthropicMessage {
-    /// Claude Code attributes text it wrote without calling the model (an API
-    /// error notice, "No response requested.") to this model name.
+    /// Claude Code uses this model name for output written without a model call.
     pub fn is_synthetic(&self) -> bool {
         self.model.as_deref() == Some("<synthetic>")
     }
@@ -894,6 +861,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_event_accepts_string_content() {
+        let event: AnthropicStreamEvent = serde_json::from_str(
+            r#"{"type":"user","message":{"role":"user","content":"background task finished"}}"#,
+        )
+        .expect("user event with string content");
+        let AnthropicStreamEvent::User { message, .. } = &event else {
+            panic!("expected user event");
+        };
+        assert!(matches!(
+            message.content.as_slice(),
+            [AnthropicContentBlock::Text { text }] if text == "background task finished"
+        ));
+        assert!(matches!(
+            AnthropicEventNormalizer::default().normalize(event),
+            NormalizedEvent::Ignored
+        ));
+    }
+
+    #[test]
     fn assistant_event_exposes_token_usage() {
         let event: AnthropicStreamEvent = serde_json::from_str(
             r#"{"type":"assistant","message":{"model":"claude-fable-5","id":"msg_1","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":7}}}"#,
@@ -980,15 +966,6 @@ mod tests {
         // is checked after serde has buffered it to find the `type` tag, so
         // such an error has no position to report either.)
         assert_eq!(error.to_string(), "JSON error: invalid data");
-        let crate::HarnessServerError::Json(source) = error else {
-            panic!("expected a JSON error, got {error:?}");
-        };
-        assert!(
-            source
-                .to_string()
-                .contains("expected a string, null or a sequence of content blocks"),
-            "{source}"
-        );
     }
 
     /// Bodies the typed parser rejects: a message that is a string, a content

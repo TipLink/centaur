@@ -92,14 +92,14 @@ async fn io_setup_failure_still_stops_created_sandbox() {
     backend.stopped.notified().await;
 }
 
-struct SlowBackend {
+pub(super) struct SlowBackend {
     delay: Duration,
     fail_io: bool,
     stopped: tokio::sync::Notify,
 }
 
 impl SlowBackend {
-    fn new(delay: Duration, fail_io: bool) -> Self {
+    pub(super) fn new(delay: Duration, fail_io: bool) -> Self {
         Self {
             delay,
             fail_io,

@@ -170,26 +170,35 @@ pub(crate) async fn run(
     input: WorkflowTaskInput,
     ctx: TaskContext,
     session_runtime: SessionRuntime,
-    sandbox: Option<WorkflowHostSandboxRuntime>,
-    clients: WorkflowQueueClients,
+    sandbox: WorkflowHostSandboxRuntime,
+    workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> absurd::Result<WorkflowResult> {
-    run_inner(input, ctx, session_runtime, sandbox, clients)
-        .await
-        .map_err(absurd_error)
+    run_inner(
+        input,
+        ctx,
+        session_runtime,
+        sandbox,
+        workflow_client,
+        slack_bot_token_resolver,
+    )
+    .await
+    .map_err(absurd_error)
 }
 
 async fn run_inner(
     input: WorkflowTaskInput,
     ctx: TaskContext,
     session_runtime: SessionRuntime,
-    sandbox: Option<WorkflowHostSandboxRuntime>,
-    clients: WorkflowQueueClients,
+    sandbox: WorkflowHostSandboxRuntime,
+    workflow_client: Client,
+    slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> Result<WorkflowResult, WorkflowRuntimeError> {
     let id = input.input["approval_id"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(unavailable)?;
-    let repo = clients.approval_repository();
+    let repo = sandbox.approval_repository(workflow_client.pool());
     let mut row = repo.load(id, ctx.task_id()).await?;
     // A committed execution claim is never retried. A restarted driver can only
     // report uncertainty; the external provider may already have accepted it.
@@ -211,9 +220,15 @@ async fn run_inner(
             .await?;
         let posted: Value = ctx
             .step("approval.post", || async {
-                send_slack_request("chat.postMessage", message.clone())
-                    .await
-                    .map_err(absurd_error)
+                // Approval cards use the deployment's default Slack bot.
+                send_slack_request(
+                    "chat.postMessage",
+                    message.clone(),
+                    None,
+                    slack_bot_token_resolver.as_deref(),
+                )
+                .await
+                .map_err(absurd_error)
             })
             .await?;
         let ts = posted["ts"]
@@ -249,7 +264,7 @@ async fn run_inner(
     }
     if row.status == "approved" {
         let policy = p.ok_or_else(unavailable)?;
-        if validate_executor(policy, sandbox.as_ref()).is_err() {
+        if validate_executor(policy, Some(&sandbox)).is_err() {
             sqlx::query(
                 "update tool_approvals set status='cancelled' where id=$1 and status='approved'",
             )
@@ -270,8 +285,9 @@ async fn run_inner(
                     execution,
                     ctx.clone(),
                     session_runtime,
-                    sandbox.ok_or_else(unavailable)?,
-                    clients.clone(),
+                    sandbox,
+                    workflow_client,
+                    slack_bot_token_resolver.clone(),
                     Some(execution::ClaimedExecution {
                         repo: &repo,
                         id,
@@ -297,9 +313,14 @@ async fn run_inner(
         message["channel"] = json!(row.channel_id);
         message["ts"] = json!(ts);
         ctx.step("approval.final", || async {
-            send_slack_request("chat.update", message)
-                .await
-                .map_err(absurd_error)
+            send_slack_request(
+                "chat.update",
+                message,
+                None,
+                slack_bot_token_resolver.as_deref(),
+            )
+            .await
+            .map_err(absurd_error)
         })
         .await?;
     }

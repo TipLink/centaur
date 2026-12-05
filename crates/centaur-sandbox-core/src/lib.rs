@@ -5,7 +5,6 @@
 //! generations, and durable execution rows belong in higher-level crates.
 
 mod backend;
-mod connector_policy;
 mod error;
 mod io;
 mod lifecycle;
@@ -21,7 +20,7 @@ pub const CODEMODE_WORKLOAD: &str = "codemode";
 /// Label carrying the hashed principal a Code Mode sandbox serves.
 pub const CODEMODE_PRINCIPAL_LABEL: &str = "centaur.ai/codemode-principal";
 /// Label carrying the generation a Code Mode sandbox was built for: a hash of
-/// its engine image, connector policy, the principal's repo-cache access, and observability
+/// its engine image, the principal's repo-cache access, and its observability
 /// setting. Any change to those yields a new sandbox. The label is the only
 /// record of the generation: sandbox labels are authoritative.
 pub const CODEMODE_FINGERPRINT_LABEL: &str = "centaur.ai/codemode-fingerprint";
@@ -34,7 +33,6 @@ pub const WORKFLOW_RUN_COMPONENT: &str = "workflow-run";
 pub const WORKFLOW_RUN_ID_LABEL: &str = "centaur.ai/workflow-run-id";
 
 pub use backend::SandboxBackend;
-pub use connector_policy::ConnectorPolicy;
 pub use error::{BoxedError, SandboxError, SandboxResult};
 pub use io::{SandboxIo, SandboxIoGuard, SandboxIoParts, SandboxRead, SandboxWrite};
 pub use lifecycle::{ObservedSandbox, SandboxHandle, SandboxId, SandboxStatus};

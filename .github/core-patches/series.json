@@ -1,88 +1,96 @@
 {
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
-  "upstream_revision": "70467ca5d310f23ffb9fa8a5bb890bce7178aaab",
-  "result_tree": "37d30e59dc8ede8676c16b25842e232b3005f37d",
+  "upstream_revision": "1bd3bb1959a04287b31489e33eb6968114a778bb",
+  "result_tree": "b0552aa2e608379a4baa45f20f26e81855e89fee",
   "patches": [
     {
-      "file": "0001-workflow-approvals.patch",
-      "sha256": "0541592d73cc570b71ddf51b411d34eedac51fed92aa8bfd4dc640ab1cb70cd2"
+      "file": "0001-session-migration-renumbering.patch",
+      "sha256": "42c18cdd1600341e47d004fc3e39e9c7d363acfe0cacc3c319a9369dd42284cd"
     },
     {
-      "file": "0002-proxy-ack-diagnostics.patch",
-      "sha256": "90c3e55c7c2b874e77398b74bf6b146f98a6ae7ca0a70a01c10747604075eccd"
+      "file": "0002-workflow-approvals.patch",
+      "sha256": "27b4940b44e110ccf62e4c41d0be4a7dcad609d9f405bd9d6cebd509201b3765"
     },
     {
-      "file": "0003-skills-requester-authoring.patch",
-      "sha256": "b3478c4fdda3b2af7547c4c82d5d0a889a1afe4a18b2ca77b7966073abfdd3c4"
+      "file": "0003-proxy-ack-diagnostics.patch",
+      "sha256": "cf945f5e34b5210a3f3279a885ad0f55bba3b73035ae7a2f7fbdeb23315d0ae5"
     },
     {
-      "file": "0004-slack-admission.patch",
-      "sha256": "a3a6328b9ceedb92c8b7c41f12aced6bd45d76992f9887bc84d643525392f0c9"
+      "file": "0004-skills-requester-authoring.patch",
+      "sha256": "c1131084dcd4a5826c23d6828573677635bd05b44b21edf2c6ab112fd8c777d5"
     },
     {
-      "file": "0005-native-user-questions.patch",
-      "sha256": "a0563533717212b63c8b372cac0748be4ac26cbefaaebeb750c81c42f4284272"
+      "file": "0005-slack-admission.patch",
+      "sha256": "166e5a602d9a4a2f7e5c5270ee27fc4d527df7717b3fac1431d2f32a2c656785"
     },
     {
-      "file": "0006-claude-prompt-suggestions.patch",
-      "sha256": "e3ef09a874d66ba76e3688c91c0fd02775903c838dddef5d85520a59b766240a"
+      "file": "0006-native-user-questions.patch",
+      "sha256": "f0fd0dfd7271ded9bc4dec25d90f344642182c8a07c4e5d4642b9df677465c94"
     },
     {
-      "file": "0007-native-interaction-followups.patch",
-      "sha256": "54ac389fb0103b7b27191e0e2c1813fa8a8bb91c9806e3bec532a9ed07334c91"
+      "file": "0007-claude-prompt-suggestions.patch",
+      "sha256": "bc3afbe92e77018b938b19aaf659a33260f5781640e47de6ac8fb24840cb9e2c"
     },
     {
-      "file": "0008-cancel-scheduled-tasks-from-slack.patch",
-      "sha256": "c55fa9da7e1834011f4093409a3f5ea266a861e3000e7b212a74ee67b46e4711"
+      "file": "0008-native-interaction-followups.patch",
+      "sha256": "fe652d7dae21d08e6a474dd80380b9bce1d62c02f469f5d766a5857d9411004d"
     },
     {
-      "file": "0009-slack-thread-author-names.patch",
-      "sha256": "ae677974c65f993cfc859b695feb28507d63d5454ebd0d8c923898fbc0ee924a"
+      "file": "0009-cancel-scheduled-tasks-from-slack.patch",
+      "sha256": "672df9786c400640fd10e80712e004dfe021719cc2fd1853bba483ab38b490b9"
     },
     {
-      "file": "0010-workflow-sandbox-lifecycle-and-db-secret.patch",
-      "sha256": "9b1110db1ca6bb027b94306543fdf92d3c33c1f03853289bc15b11e973d3863f"
+      "file": "0010-slack-thread-author-names.patch",
+      "sha256": "08103c95990de5d7ded1ca6dffacca499275d63ea099ccaf9793081153d1b968"
     },
     {
-      "file": "0011-repo-cache-shutdown-and-recovery.patch",
-      "sha256": "1d26ea8934e9d023e3fd628815bb1237d51a03476647e545089cc1721d81772e"
+      "file": "0011-workflow-sandbox-lifecycle-and-db-secret.patch",
+      "sha256": "97aad6dc75efb7ee1fdba035052b540ef4f6087da11e58d9e7aec96bc47b5fde"
     },
     {
-      "file": "0012-decouple-code-mode-connector-policy.patch",
-      "sha256": "33759bde2d07379725e62fbd8eefe56e4fa630f860f62818786ff5e77ff9d65d"
+      "file": "0012-repo-cache-shutdown-and-recovery.patch",
+      "sha256": "5470abc2e7d8c4505fcf0434c00c77230c400856f67c8122ae55d7ca493b3734"
     },
     {
-      "file": "0013-add-per-request-redirect-policy-to-code-mode-fetch.patch",
-      "sha256": "a7bda276a35ef6dc82a94167156c42701806a022b7940cccb22a1af29ba492d2"
+      "file": "0013-decouple-code-mode-connector-policy.patch",
+      "sha256": "eb2a2df568533102228f18900f3f8f8bc2141e0e2fb68c2d2bdba4374da81077"
     },
     {
-      "file": "0014-console-solid-queue-recurring-worker.patch",
-      "sha256": "a668a02dade1881f8146f6ae1ab402c4b57bb0513b7946f8d87790cf2244cc52"
+      "file": "0014-add-per-request-redirect-policy-to-code-mode-fetch.patch",
+      "sha256": "0dd0b241e7b361c97b1aa49379d64d053c2b4306cbb34837647c64a4efb83005"
     },
     {
       "file": "0015-absurd-cancellation-sweep-index.patch",
-      "sha256": "f59a96725b0fa099183b6fd98acf09635a47be04484641ed8c6c600432f9537b"
+      "sha256": "338cdf5f78d4dfc2cafd89399af6eb9d6b441728f22534c34ac85e414d60bbd9"
     },
     {
-      "file": "0016-company-context-pandoc-3-14-and-package-xml-repair.patch",
-      "sha256": "7316bab25721b2c164a45d5c15fd3aad5e44cd36017a3d75736136cd16dbffec"
+      "file": "0016-company-context-package-xml-repair.patch",
+      "sha256": "99d1675d5eec34662879a172a9f569603899da64aea43ea0f8c890c05c24f42d"
     },
     {
       "file": "0017-slack-upload-code-mode-example.patch",
-      "sha256": "c491aab43458393617195a977547588e91972c5e85842d8c80100e32d41bcdf0"
+      "sha256": "39d85adcd0a22f199104a389c0ebf2af99f9906d43479d8c7f2ba8f01fd0e7b0"
     },
     {
-      "file": "0018-claude-string-content-resume-guard-and-bounded-errors.patch",
-      "sha256": "c3366f15c87421bda8ad0116d4d2bd4816f6697e1caa31456376bbcf7f062bec"
+      "file": "0018-claude-resume-guard-sidechain-and-bounded-errors.patch",
+      "sha256": "19250c2383ea901975c013ac0ef033b85c489cef66b8ba77753d137ae25dfc22"
     },
     {
       "file": "0019-workflow-host-lazy-import.patch",
-      "sha256": "e61d05496e62ee5ae3346aa71acfa0c6ff75968ed5cf8244e581141904dcb661"
+      "sha256": "1b2988a9d1538f7fa315021ceb1e4e8d57dcfe169d772d2033cc9651f1770353"
     },
     {
       "file": "0020-workflow-host-asyncpg-pool-bounds.patch",
-      "sha256": "4e5b14f53456f8325d5caaeb750afc2d58f358a0301750d354c6e5ea2de057ff"
+      "sha256": "1798e507836380dfb7b4317434a551ad98cafd3ca31880e76393b83a430ac1ec"
+    },
+    {
+      "file": "0021-sandbox-console-write-guards.patch",
+      "sha256": "09eb2a2290df0f2d6f0ec22accd77f65e36784b962aa482a7ed91de8c077ffcd"
+    },
+    {
+      "file": "0022-workflow-discovery-env-isolation.patch",
+      "sha256": "24226c77b213ccc7f1264853a7015fcae85452220578ca0d17c4d89ac5c7a471"
     }
   ]
 }

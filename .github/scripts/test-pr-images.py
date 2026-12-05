@@ -15,8 +15,8 @@ class ValidationTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
-        self.services = ("agent", "codemode", "slackbotv2", "linearbot")
-        self.all = {("agent", "linux/amd64"), ("agent", "linux/arm64"),
+        self.services = ("agent", "codemode", "api-rs", "slackbotv2", "linearbot")
+        self.all = {("api-rs", "linux/amd64"), ("agent", "linux/amd64"), ("agent", "linux/arm64"),
                     ("slackbotv2", "linux/amd64"), ("linearbot", "linux/amd64"),
                     ("codemode", "linux/amd64"), ("codemode", "linux/arm64")}
         for service, platform in self.all:
@@ -24,6 +24,8 @@ class ValidationTests(unittest.TestCase):
                 sources = ["Cargo.toml", "Cargo.lock", "crates", "connectors"]
                 if service == "agent":
                     sources.append("harness")
+            elif service == "api-rs":
+                sources = ["Cargo.toml", "Cargo.lock", "crates", "services/console/web"]
             else:
                 sources = [f"services/{service}", "packages", "pnpm-lock.yaml"]
             filename = f"{service}-{platform.split('/')[1]}.json"
@@ -43,11 +45,14 @@ class ValidationTests(unittest.TestCase):
 
     def test_codemode_inputs_on_both_platforms(self):
         for path in ("Cargo.toml", "Cargo.lock", "crates/centaur-codemode/src/lib.rs",
-                     "crates/centaur-sandbox-core/src/lib.rs", "connectors/example/index.ts"):
+                     "crates/centaur-sandbox-core/src/lib.rs"):
             with self.subTest(path=path):
-                self.assertEqual(self.select([path]), {p for p in self.all if p[0] in ("codemode", "agent")})
-        self.assertEqual(self.select(["services/codemode/Dockerfile"]),
-                         {p for p in self.all if p[0] == "codemode"})
+                self.assertEqual(self.select([path]), {p for p in self.all if p[0] in ("codemode", "agent", "api-rs")})
+        self.assertEqual(self.select(["connectors/example/index.ts"]),
+                         {p for p in self.all if p[0] in ("codemode", "agent")})
+        for path in ("Dockerfile.rust", "Dockerfile.rust.dockerignore"):
+            self.assertEqual(self.select([path]), {p for p in self.all if p[0] in ("codemode", "api-rs")})
+        self.assertEqual(self.select(["services/console/web/src/App.tsx"]), {("api-rs", "linux/amd64")})
 
     def test_missing_proof_moved_base_and_ignores(self):
         self.assertEqual(self.select([".dockerignore"]), self.all)
@@ -55,6 +60,15 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(self.select([], baseline=None), self.all)
         (self.directory / "agent-arm64.json").unlink()
         self.assertEqual(self.select([]), {("agent", "linux/arm64")})
+
+    def test_full_pr_matrix_uses_publication_recipes(self):
+        published = planner.images.plan("", "a" * 40)["build"]["include"]
+        expected = [
+            {key: value for key, value in row.items() if key != "context"}
+            for row in published
+            if row["platform"] == "linux/amd64" or row["service"] in ("agent", "codemode")
+        ]
+        self.assertCountEqual(planner.matrix(self.directory, None, "HEAD"), expected)
 
     def test_only_successful_base_push_runs_can_seed_other_prs(self):
         calls = []

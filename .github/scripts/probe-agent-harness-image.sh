@@ -7,7 +7,7 @@ repo_root="$(cd "${script_dir}/../.." && pwd)"
 image="${1:-}"
 
 if [[ -z "$image" || "$image" == *$'\n'* ]]; then
-  echo "usage: $0 IMAGE" >&2
+  echo "usage: $0 IMAGE [SANDBOX_DOCKERFILE]" >&2
   exit 2
 fi
 if ! command -v docker >/dev/null 2>&1; then
@@ -19,19 +19,28 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   exit 1
 fi
 
-codex_version="$(
-  awk -F= '$1 == "ARG CODEX_VERSION" { print $2; exit }' \
-    "${repo_root}/services/sandbox/Dockerfile"
-)"
-if [[ ! "$codex_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "could not derive the exact CODEX_VERSION from the sandbox Dockerfile" >&2
-  exit 1
-fi
+# Read the pins from the same prepared source that BuildKit consumed.
+dockerfile="${2:-${repo_root}/services/sandbox/Dockerfile}"
+version_arg() {
+  local name="$1" prefix="${2:-}" value
+  value="$(awk -F= -v key="ARG $name" '$1 == key { print $2; exit }' "$dockerfile")"
+  value="${value#"$prefix"}"
+  if [[ ! "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "invalid $name in $dockerfile" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+codex_version="$(version_arg CODEX_VERSION)"
+claude_version="$(version_arg CLAUDE_CODE_VERSION)"
+bun_version="$(version_arg BUN_VERSION bun-v)"
 
 docker run --rm -i \
   --network none \
   --entrypoint /bin/bash \
   --env "EXPECTED_CODEX_VERSION=codex-cli ${codex_version}" \
+  --env "EXPECTED_CLAUDE_VERSION=${claude_version}" \
+  --env "EXPECTED_BUN_VERSION=${bun_version}" \
   --env OPENAI_API_KEY= \
   --env CODEX_API_KEY= \
   --env OPENROUTER_API_KEY= \
@@ -51,7 +60,9 @@ from __future__ import annotations
 import json
 import os
 import select
+import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -92,6 +103,13 @@ version = subprocess.run(
 assert version == os.environ["EXPECTED_CODEX_VERSION"], (
     f"unexpected packaged Codex version: {version!r}"
 )
+
+claude = subprocess.check_output(["claude", "--version"], text=True).split()
+assert claude[0] == os.environ["EXPECTED_CLAUDE_VERSION"], claude
+bun = subprocess.check_output(["bun", "--version"], text=True).strip()
+assert bun == os.environ["EXPECTED_BUN_VERSION"], bun
+assert sys.version_info[:2] == (3, 12), sys.version
+assert shutil.which("centaur-console") is None, "retired centaur-console CLI is installed"
 
 features_output = subprocess.run(
     ["codex", "features", "list"],

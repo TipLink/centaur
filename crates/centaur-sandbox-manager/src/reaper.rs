@@ -658,7 +658,7 @@ mod tests {
             .await
             .unwrap();
         let run_id: String = sqlx::query_scalar(
-            "insert into absurd.r_centaur_workflows_etl_backfill
+            "insert into absurd.r_centaur_workflows
                 (run_id, task_id, attempt, state, claimed_by, claim_expires_at, available_at)
              values (gen_random_uuid(), gen_random_uuid(), 1, 'running', 'test', now() + interval '5 minutes', now())
              returning run_id::text",
@@ -675,19 +675,17 @@ mod tests {
                 .insert(WORKFLOW_RUN_ID_LABEL.into(), run_id.clone());
         }
         assert!(sweep(store.clone(), sandboxes.clone()).await.is_empty());
-        sqlx::query("update absurd.r_centaur_workflows_etl_backfill set claim_expires_at = now() - interval '1 second' where run_id = $1::text::uuid")
+        sqlx::query("update absurd.r_centaur_workflows set claim_expires_at = now() - interval '1 second' where run_id = $1::text::uuid")
             .bind(&run_id).execute(store.pool()).await.unwrap();
         assert_eq!(
             sweep(store.clone(), sandboxes.clone()).await,
             ["running", "created", "unknown"]
         );
-        sqlx::query(
-            "delete from absurd.r_centaur_workflows_etl_backfill where run_id = $1::text::uuid",
-        )
-        .bind(&run_id)
-        .execute(store.pool())
-        .await
-        .unwrap();
+        sqlx::query("delete from absurd.r_centaur_workflows where run_id = $1::text::uuid")
+            .bind(&run_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
         assert_eq!(
             sweep(store, sandboxes).await,
             ["running", "created", "unknown"]

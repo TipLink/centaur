@@ -36,21 +36,26 @@ pub(crate) fn ensure_public(
     Ok(())
 }
 
-impl WorkflowQueueClients {
-    pub(super) fn ensure_public_workflow(&self, name: &str) -> Result<(), WorkflowRuntimeError> {
-        ensure_public(
-            name,
-            &self.approval_policies,
-            self.workflow_host_sandbox.as_ref(),
-        )
+/// The sandbox runtime is the one handle every workflow entry point shares, so
+/// it also carries the approval policies those entry points must gate on.
+impl WorkflowHostSandboxRuntime {
+    pub(super) fn classify(&self, name: &str) -> WorkflowAccess {
+        classify(name, &self.approval_policies, Some(self))
     }
 
-    pub(super) fn approval_repository(&self) -> approvals::repository::Repository {
+    pub(super) fn ensure_public_workflow(&self, name: &str) -> Result<(), WorkflowRuntimeError> {
+        ensure_public(name, &self.approval_policies, Some(self))
+    }
+
+    pub(super) fn approval_repository(
+        &self,
+        pool: &sqlx::PgPool,
+    ) -> approvals::repository::Repository {
         approvals::repository::Repository {
-            pool: self.standard.pool().clone(),
+            pool: pool.clone(),
             policies: Arc::new(approvals::resolve_policies(
                 &self.approval_policies,
-                self.workflow_host_sandbox.as_ref(),
+                Some(self),
             )),
         }
     }

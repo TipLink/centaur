@@ -1,5 +1,8 @@
+pub mod brain;
 mod cleanup;
 mod codemode;
+#[cfg(test)]
+mod fake_brain;
 mod prompt_suggestions;
 mod retention;
 mod title_generator;
@@ -16,6 +19,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub use centaur_codemode_protocol::token::TurnTokenSigner;
+use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
@@ -54,6 +59,10 @@ use tokio::{
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
+pub use brain::{
+    BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill,
+    SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
+};
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
 pub use retention::SessionEventRetentionConfig;
@@ -81,14 +90,14 @@ const EXECUTION_HANDOFF_DB_TIMEOUT: Duration = Duration::from_secs(5);
 /// it observes in that window.
 const PRE_SANDBOX_ORPHAN_GRACE: Duration = Duration::from_secs(120);
 const COMPONENT_SESSION_RUNTIME: &str = "session_runtime";
+/// The Code Mode connector that reads the Console skills a `nanocode` turn
+/// lists in its system prompt.
+const SKILLS_CONNECTOR: &str = "centaur_skills";
 const SANDBOX_REPOS_MOUNT_PATH: &str = "/home/agent/github";
 const PUBLIC_REPO_CACHE_SUBPATH: &str = "public";
 const CENTAUR_SKILL_DIRS_ENV: &str = "CENTAUR_SKILL_DIRS";
 const CENTAUR_PUBLIC_SKILL_DIRS_ENV: &str = "CENTAUR_PUBLIC_SKILL_DIRS";
 const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
-/// Tools that need the observability capability. Each user turn tells the
-/// agent whether they work; the sandbox network policy enforces it.
-const OBSERVABILITY_TOOLS: &str = "vlogs,vmetrics,grafana";
 
 type SandboxSpecFactory = Arc<
     dyn Fn(&ThreadKey, &str, &HarnessType, Option<&PersonaContext>) -> SandboxSpec + Send + Sync,
@@ -172,6 +181,19 @@ pub struct SessionRuntime {
     execution_spans: ExecutionSpanRegistry,
     iron_control: Arc<dyn SessionPrincipalRegistrar>,
     session_principal_admission: SessionPrincipalAdmission,
+    /// The out-of-sandbox `nanocode` brain, when configured. `nanocode` turns
+    /// run there instead of in a sandbox; without it they are rejected at
+    /// admission.
+    brain: Option<Arc<BrainClient>>,
+    /// Signs the Code Mode turn token handed to the brain with each
+    /// `nanocode` turn. Without it, `nanocode` turns get no Code Mode tools.
+    codemode_token_signer: Option<Arc<TurnTokenSigner>>,
+    /// Whether `nanocode` turns also get a hands token, signed with the same
+    /// key for the `centaur-hands` audience. Set when hands are enabled.
+    hands_tokens: bool,
+    /// The deployment's custom system prompt for `nanocode` turns. Without
+    /// it, the brain applies only its built-in prompt.
+    system_prompts: Option<Arc<dyn SystemPromptSource>>,
     warm_pools: Option<WarmPools>,
     personas: Option<Arc<PersonaRegistry>>,
     session_title_generator: Option<SessionTitleGenerator>,
@@ -434,6 +456,46 @@ pub struct SandboxWorkloadMode {
     pub harness: HarnessType,
 }
 
+/// How a caller selects a session's harness.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HarnessSelection {
+    /// Caller explicitly chose this harness; overrides any persona default.
+    Explicit(HarnessType),
+    /// Caller did not choose a harness: keep an existing session's harness,
+    /// else use the persona's default harness, else fall back to this default.
+    Default(HarnessType),
+}
+
+impl HarnessSelection {
+    pub fn from_request(
+        harness_type: Option<HarnessType>,
+        default_harness_type: Option<HarnessType>,
+    ) -> Self {
+        match harness_type {
+            Some(harness) => Self::Explicit(harness),
+            None => Self::Default(default_harness_type.unwrap_or(HarnessType::Codex)),
+        }
+    }
+
+    pub fn harness(&self) -> &HarnessType {
+        match self {
+            Self::Explicit(harness) | Self::Default(harness) => harness,
+        }
+    }
+}
+
+impl From<&HarnessType> for HarnessSelection {
+    fn from(harness: &HarnessType) -> Self {
+        Self::Explicit(harness.clone())
+    }
+}
+
+impl From<HarnessType> for HarnessSelection {
+    fn from(harness: HarnessType) -> Self {
+        Self::Explicit(harness)
+    }
+}
+
 /// What to do when a session already exists with a different harness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HarnessConflictPolicy {
@@ -526,7 +588,7 @@ pub struct InterruptExecutionOutcome {
     pub execution_id: Option<String>,
 }
 
-pub use centaur_sandbox_core::ConnectorPolicy as ToolHostToolFilter;
+pub use centaur_codemode_protocol::token::ToolPolicy as ToolHostToolFilter;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolHostCallPolicy {
@@ -703,6 +765,10 @@ impl SessionRuntime {
             execution_spans: Arc::new(Mutex::new(HashMap::new())),
             iron_control: Arc::new(iron_control),
             session_principal_admission: SessionPrincipalAdmission::default(),
+            brain: None,
+            codemode_token_signer: None,
+            hands_tokens: false,
+            system_prompts: None,
             warm_pools: None,
             personas: None,
             session_title_generator: None,
@@ -722,6 +788,50 @@ impl SessionRuntime {
     ) -> Self {
         self.session_principal_admission = admission;
         self
+    }
+
+    /// Wire in the out-of-sandbox `nanocode` brain. Without it (the default),
+    /// creating or executing a `nanocode` session is a bad request instead of
+    /// a sandbox create failure.
+    pub fn with_brain(mut self, brain: Option<Arc<BrainClient>>) -> Self {
+        self.brain = brain;
+        self
+    }
+
+    /// Sign a Code Mode turn token for every `nanocode` turn, so the brain
+    /// can give it Code Mode tools. Without a signer (the default), `nanocode`
+    /// turns run without them.
+    pub fn with_codemode_token_signer(mut self, signer: Option<Arc<TurnTokenSigner>>) -> Self {
+        self.codemode_token_signer = signer;
+        self
+    }
+
+    /// Mint a hands token for every `nanocode` turn, so the brain can lease a
+    /// hand for the thread. Without it, turns cannot check out a hand.
+    pub fn with_hands_tokens(mut self, mint: bool) -> Self {
+        self.hands_tokens = mint;
+        self
+    }
+
+    /// Read the deployment's custom system prompt for every `nanocode` turn.
+    /// A thread's first turn pins it, so an edit applies to new threads.
+    pub fn with_system_prompt_source(
+        mut self,
+        source: Option<Arc<dyn SystemPromptSource>>,
+    ) -> Self {
+        self.system_prompts = source;
+        self
+    }
+
+    fn admit_harness(&self, harness: &HarnessType) -> Result<(), SessionRuntimeError> {
+        harness_admission(harness, self.brain.as_deref())
+    }
+
+    /// The brain that runs this session's turns, when its harness is
+    /// `nanocode` and a brain is configured.
+    fn nanocode_brain(&self, session: &Session) -> Option<Arc<BrainClient>> {
+        let brain = self.brain.as_ref()?;
+        matches!(session.harness_type, HarnessType::Nanocode).then(|| brain.clone())
     }
 
     /// Approval-only credentials must never be assigned to an agent or generic
@@ -1062,14 +1172,14 @@ impl SessionRuntime {
     pub async fn create_or_get_session(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness: impl Into<HarnessSelection>,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
-            harness_type,
+            harness.into(),
             persona_id,
             metadata,
             on_harness_conflict,
@@ -1085,14 +1195,14 @@ impl SessionRuntime {
     pub async fn create_or_get_admitted_session(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness: impl Into<HarnessSelection>,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
-            harness_type,
+            harness.into(),
             persona_id,
             metadata,
             on_harness_conflict,
@@ -1108,7 +1218,7 @@ impl SessionRuntime {
     pub async fn create_or_get_session_with_principal(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness: impl Into<HarnessSelection>,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
@@ -1116,7 +1226,7 @@ impl SessionRuntime {
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
-            harness_type,
+            harness.into(),
             persona_id,
             metadata,
             on_harness_conflict,
@@ -1130,7 +1240,7 @@ impl SessionRuntime {
     async fn create_or_get_session_with_principal_admission(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness_selection: HarnessSelection,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
@@ -1146,21 +1256,25 @@ impl SessionRuntime {
             Some(foreign_id) => Some(foreign_id.trim()),
             None => None,
         };
+        if let HarnessSelection::Explicit(requested) = &harness_selection {
+            self.admit_harness(requested)?;
+        }
+        let requested_harness = harness_selection.harness();
         let span = info_span!(
             "centaur.api_rs.session.create_or_get",
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_create_or_get",
             "centaur.thread_key" = thread_key.as_str(),
-            "centaur.harness_type" = %harness_type,
+            "centaur.harness_type" = %requested_harness,
             thread_key = %thread_key,
-            harness_type = %harness_type,
+            harness_type = %requested_harness,
         );
         let result = async {
             info!(
                 component = COMPONENT_SESSION_RUNTIME,
                 event = "session_create_or_get_started",
                 thread_key = %thread_key,
-                harness_type = %harness_type,
+                harness_type = %requested_harness,
                 "creating or loading session"
             );
             let mut harness_switched = false;
@@ -1205,30 +1319,31 @@ impl SessionRuntime {
             if let Some(context) = persona_resolution.context.as_ref() {
                 add_persona_metadata(&mut session_metadata, context);
             }
-            // A persona-pinned harness replaces the requested one, so a switch
-            // request can only move the session onto the pin. A session from
-            // before the pin keeps its harness while requests still match it.
-            let requested_harness = harness_type;
+            // Precedence: explicit harness > existing session's harness >
+            // persona's default harness > caller's fallback default.
             let pinned_harness = persona_resolution
                 .persona_id
                 .as_deref()
                 .zip(self.personas.as_deref())
                 .and_then(|(persona_id, personas)| personas.harness_for(persona_id));
-            let harness_type = match pinned_harness {
-                Some(_) if existing_harness.as_ref() == Some(requested_harness) => {
-                    requested_harness
-                }
-                Some(pinned) => pinned,
-                None => requested_harness,
-            };
-            if harness_type != requested_harness {
+            let harness_type = resolve_session_harness(
+                &harness_selection,
+                existing_harness.as_ref(),
+                pinned_harness,
+            );
+            // A persona default or fallback harness can also select nanocode.
+            self.admit_harness(harness_type)?;
+            if existing_harness.is_none()
+                && pinned_harness == Some(harness_type)
+                && harness_type != requested_harness
+            {
                 info!(
                     component = COMPONENT_SESSION_RUNTIME,
                     event = "session_harness_pinned_by_persona",
                     thread_key = %thread_key,
                     requested_harness_type = %requested_harness,
                     harness_type = %harness_type,
-                    "persona-pinned harness replaced the requested harness"
+                    "persona default harness selected for new session"
                 );
             }
             match self
@@ -1308,7 +1423,7 @@ impl SessionRuntime {
                 component = COMPONENT_SESSION_RUNTIME,
                 event = "session_create_or_get_failed",
                 thread_key = %thread_key,
-                harness_type = %harness_type,
+                harness_type = %requested_harness,
                 %error,
                 "failed to create or load session"
             );
@@ -1794,12 +1909,38 @@ impl SessionRuntime {
                 "starting session execution"
             );
             let session = self.store.get_session(thread_key).await?;
+            // A fresh execution must be admitted before its execution row is
+            // created. Replayed (already-persisted) executions are checked by
+            // `ensure_session_sandbox` so they fail durably instead of looping.
+            if persisted_execution_id.is_none() {
+                self.admit_harness(&session.harness_type)?;
+            }
             if let Some(principal) = session.iron_control_principal.as_deref() {
                 self.ensure_unreserved_principal_reference(principal).await?;
             }
             let harness_label = session.harness_type.to_string();
             validate_input_lines(&input_lines)?;
             let (idle_timeout, max_duration) = duration_options(idle_timeout_ms, max_duration_ms)?;
+            // `nanocode` turns run in the brain: no execution row, no sandbox,
+            // and no spawned driver. The brain owns the turn from here.
+            if persisted_execution_id.is_none()
+                && let Some(brain) = self.nanocode_brain(&session)
+            {
+                return self
+                    .submit_brain_turn(
+                        &brain,
+                        thread_key,
+                        &session,
+                        ExecuteSessionInput {
+                            idempotency_key,
+                            metadata,
+                            input_lines,
+                            idle_timeout_ms,
+                            max_duration_ms,
+                        },
+                    )
+                    .await;
+            }
             let requester_metadata = metadata.clone();
             let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
             let input_lines = prompt_suggestions::input_lines_with_prompt_suggestions_support(
@@ -2027,7 +2168,6 @@ impl SessionRuntime {
             let input_lines = input_lines_with_session_context(
                 thread_key,
                 &trace,
-                Some(&desired_capabilities),
                 &input_lines,
             );
             if let Err(error) = write_input_lines(
@@ -2093,13 +2233,27 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         input: ExecuteSessionInput,
     ) -> Result<SessionExecution, SessionRuntimeError> {
-        let _admission = self.execution_admission.read().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
         let session = self.store.get_session(thread_key).await?;
+        // Fail the HTTP request before persisting an execution row: without a
+        // configured brain this harness cannot run anywhere.
+        self.admit_harness(&session.harness_type)?;
         validate_input_lines(&input.input_lines)?;
         let _ = duration_options(input.idle_timeout_ms, input.max_duration_ms)?;
+        // `nanocode` turns are submitted to the brain, which owns the turn and
+        // its transcript. api-rs persists no execution row, provisions no
+        // sandbox, and spawns no driver for them.
+        if let Some(brain) = self.nanocode_brain(&session) {
+            return self
+                .submit_brain_turn(&brain, thread_key, &session, input)
+                .await;
+        }
+        let _admission = self.execution_admission.read().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SessionRuntimeError::ShuttingDown);
+        }
         // The persisted request keeps the caller's lines; the driver pins
         // them to the persona model when it writes them to the sandbox.
         let persona_model = self.persona_model(&session);
@@ -2144,6 +2298,411 @@ impl SessionRuntime {
             "persisted session execution request"
         );
         Ok(execution.execution)
+    }
+
+    /// Submit one `nanocode` turn to the brain and return the execution-shaped
+    /// response the `/execute` contract expects. The execution id is the brain
+    /// request id, so a retried execute with the same idempotency key maps to
+    /// the same turn.
+    async fn submit_brain_turn(
+        &self,
+        brain: &BrainClient,
+        thread_key: &ThreadKey,
+        session: &Session,
+        input: ExecuteSessionInput,
+    ) -> Result<SessionExecution, SessionRuntimeError> {
+        let folded = fold_brain_input_lines(input.input_lines);
+        if folded.len() != 1 {
+            return Err(SessionRuntimeError::BadRequest(format!(
+                "nanocode turns take exactly one input line, got {}",
+                folded.len()
+            )));
+        }
+        let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
+        let bot_config = self.brain_bot_config(thread_key).await?;
+        let line = folded.into_iter().next().expect("exactly one input line");
+        let pinned_model = bot_config
+            .as_ref()
+            .and_then(|b| b.model.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| self.persona_model(session));
+        let pinned_thinking = bot_config
+            .as_ref()
+            .and_then(|b| b.thinking_level.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let line = input_line_with_pins(line, pinned_model, pinned_thinking);
+        let line = input_line_with_session_context(
+            thread_key,
+            &SessionTraceContext::for_execution(None, None, Some(&request_id)),
+            &line,
+        );
+        let input_line = brain_input_line(&line)?;
+        let grant = self
+            .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
+            .await;
+        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+        let system_prompt = self
+            .brain_system_prompt(
+                thread_key,
+                grant.as_ref().map(|(_, grant)| grant),
+                bot_config.as_ref().and_then(|b| b.system_prompt.as_deref()),
+            )
+            .await?;
+        let submitted = brain
+            .submit_turn(
+                thread_key,
+                &request_id,
+                input_line,
+                false,
+                grant.as_ref().map(|(token, _)| token.as_str()),
+                hands_token.as_deref(),
+                system_prompt.as_deref(),
+            )
+            .await?;
+        info!(
+            component = COMPONENT_SESSION_RUNTIME,
+            event = "session_brain_turn_submitted",
+            thread_key = %thread_key,
+            execution_id = %submitted.request_id,
+            status = %submitted.status,
+            created = submitted.created,
+            "submitted nanocode turn to the brain"
+        );
+        Ok(brain_session_execution(
+            thread_key,
+            &submitted,
+            input.idempotency_key,
+        ))
+    }
+
+    async fn brain_bot_config(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Option<BotBrainConfig>, SessionRuntimeError> {
+        let Some(slug) = thread_key.slack_bot_slug() else {
+            return Ok(None);
+        };
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Ok(None);
+        };
+        source.bot_config(slug).await.map_err(|error| {
+            SessionRuntimeError::SystemPrompt(format!(
+                "failed to load config for bot {slug:?}: {error}"
+            ))
+        })
+    }
+
+    /// The custom system prompt for one `nanocode` turn, or `None` when there
+    /// is no source and nothing is set. It is, separated by rules: the listed
+    /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
+    /// prompt, and for named bot sessions the bot's prompt.
+    async fn brain_system_prompt(
+        &self,
+        thread_key: &ThreadKey,
+        grant: Option<&TurnGrant>,
+        bot_prompt: Option<&str>,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Ok(None);
+        };
+        let deployment_prompt = match source.system_prompt().await {
+            Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_system_prompt_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "reading the custom system prompt failed; the turn runs without it"
+                );
+                None
+            }
+        };
+        let bot_prompt = bot_prompt
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let skills = match grant {
+            Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
+            None => None,
+        };
+        let parts: Vec<String> = [skills, deployment_prompt, bot_prompt]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok((!parts.is_empty()).then(|| parts.join("\n\n---\n\n")))
+    }
+
+    /// The section listing the Console skills a `nanocode` turn's principal
+    /// may read, when the turn may call the `centaur_skills` connector that
+    /// reads them; `None` when none are listed. Failing to load them runs the
+    /// turn without the list; the connector can still search.
+    async fn brain_prompt_skills(
+        &self,
+        thread_key: &ThreadKey,
+        source: &Arc<dyn SystemPromptSource>,
+        grant: &TurnGrant,
+    ) -> Option<String> {
+        if !grant.tools.allows(SKILLS_CONNECTOR) {
+            return None;
+        }
+        match source.prompt_skills(&grant.principal).await {
+            Ok(skills) => prompt_skills_section(&skills),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_prompt_skills_failed",
+                    thread_key = %thread_key,
+                    principal_id = %grant.principal,
+                    %error,
+                    "reading the prompt's Console skills failed; the turn runs without them"
+                );
+                None
+            }
+        }
+    }
+
+    /// The Code Mode turn token for one `nanocode` turn and the grant it
+    /// carries, or `None` when the turn gets no Code Mode tools: no signer is
+    /// configured, the session has no principal, or resolving its policy
+    /// failed (the turn then still runs, only without tools).
+    ///
+    /// The token names the session's principal, the requesting user's
+    /// principal (whose always-available OAuth credentials iron-proxy layers
+    /// on top), and the principal's tool filter. Steers do not mint one: a
+    /// steer folds into a turn that already has its own, and re-minting would
+    /// let a second user's credentials into someone else's turn.
+    async fn brain_tool_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+        metadata: Option<&Value>,
+    ) -> Option<(String, TurnGrant)> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let policy = match self.resolve_tool_host_call_policy(principal).await {
+            Ok(policy) => policy,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_tool_policy_failed",
+                    thread_key = %thread_key,
+                    principal_id = principal,
+                    %error,
+                    "resolving the Code Mode tool policy failed; the turn runs without tools"
+                );
+                return None;
+            }
+        };
+        let requester = self.resolve_requester_principal(thread_key, metadata).await;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: policy.tool_filter().clone(),
+        };
+        match signer.sign(&grant, unix_now_secs()) {
+            Ok((token, _)) => Some((token, grant)),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_tool_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the Code Mode turn token failed; the turn runs without tools"
+                );
+                None
+            }
+        }
+    }
+
+    /// The hands token for one `nanocode` turn, or `None` when hands are off,
+    /// no signer is configured, or the session has no principal.
+    ///
+    /// A hand belongs to its thread and the thread's principal for the hand's
+    /// whole life, so the token deliberately names no requester: a hand never
+    /// carries one user's credentials into another user's turn. It is signed
+    /// for the `centaur-hands` audience, so neither the Code Mode executor nor
+    /// the tenancy proxy accepts it, and the lease API accepts nothing else.
+    fn brain_hands_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+    ) -> Option<String> {
+        if !self.hands_tokens {
+            return None;
+        }
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: None,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::default(),
+        };
+        match signer.sign_for(&grant, unix_now_secs(), HANDS_AUDIENCE) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_hands_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the hands token failed; the turn cannot check out a hand"
+                );
+                None
+            }
+        }
+    }
+
+    /// Cancel the thread's running brain turn, if any.
+    async fn interrupt_brain_turn(
+        &self,
+        brain: &BrainClient,
+        thread_key: &ThreadKey,
+        reason: &str,
+    ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
+        let interrupted = brain.interrupt(thread_key, reason).await?;
+        Ok(InterruptExecutionOutcome {
+            interrupted: interrupted.interrupted,
+            execution_id: interrupted.request_id,
+        })
+    }
+
+    /// Fold appended user messages into the thread's running brain turn.
+    ///
+    /// The brain turns a steer with no running turn into a queued turn of its
+    /// own, so this asks the brain for the thread's unfinished turns first and
+    /// only submits when one is running. Without a running turn it reports
+    /// `NoActiveExecution` and the caller starts a turn instead.
+    async fn submit_brain_steer(
+        &self,
+        brain: &BrainClient,
+        thread_key: &ThreadKey,
+        session: &Session,
+        input_lines: Vec<String>,
+    ) -> SteeringOutcome {
+        let status = match brain.thread_status(thread_key).await {
+            Ok(status) => status,
+            Err(error) => {
+                // Nothing was submitted, so no turn saw the messages.
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_thread_status_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "brain thread status lookup failed during steering"
+                );
+                return SteeringOutcome {
+                    status: SteeringStatus::NotDelivered,
+                    execution_id: None,
+                };
+            }
+        };
+        let Some(active_request_id) = status.running else {
+            info!(
+                component = COMPONENT_SESSION_RUNTIME,
+                event = "session_brain_steer_no_active_turn",
+                thread_key = %thread_key,
+                input_line_count = input_lines.len(),
+                queued_turn_count = status.queued.len(),
+                "no running brain turn to steer; appended messages were stored only"
+            );
+            return SteeringOutcome {
+                status: SteeringStatus::NoActiveExecution,
+                execution_id: None,
+            };
+        };
+        let input_lines = fold_brain_input_lines(input_lines);
+        let input_lines = match self.persona_model(session) {
+            Some(model) => input_lines_with_persona_model(input_lines, model),
+            None => input_lines,
+        };
+        let trace = SessionTraceContext::for_execution(None, None, Some(&active_request_id));
+        let mut execution_id = active_request_id;
+        for line in input_lines {
+            let line = input_line_with_session_context(thread_key, &trace, &line);
+            let input_line = match brain_input_line(&line) {
+                Ok(input_line) => input_line,
+                Err(error) => {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_steer_line_invalid",
+                        thread_key = %thread_key,
+                        %error,
+                        "steer line was not a blocks-protocol JSON object"
+                    );
+                    return SteeringOutcome {
+                        status: SteeringStatus::NotDelivered,
+                        execution_id: Some(execution_id),
+                    };
+                }
+            };
+            // A steer folds into the running turn and uses its tokens. It
+            // mints none: a steer that becomes a turn of its own runs without
+            // Code Mode, so a hand would be no use to it.
+            match brain
+                .submit_turn(
+                    thread_key,
+                    &brain::new_request_id(),
+                    input_line,
+                    true,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(submitted) if submitted.steered => {}
+                Ok(submitted) => {
+                    // The turn ended before the steer landed, so the brain
+                    // queued this line as a turn of its own.
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_steer_became_turn",
+                        thread_key = %thread_key,
+                        execution_id = %submitted.request_id,
+                        "brain queued a steer as a new turn"
+                    );
+                    execution_id = submitted.request_id;
+                }
+                Err(error) => {
+                    let status = if error.is_rejected() {
+                        SteeringStatus::NotDelivered
+                    } else {
+                        SteeringStatus::DeliveryUnknown
+                    };
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_steer_failed",
+                        thread_key = %thread_key,
+                        execution_id = %execution_id,
+                        %error,
+                        "brain steer submission failed"
+                    );
+                    return SteeringOutcome {
+                        status,
+                        execution_id: Some(execution_id),
+                    };
+                }
+            }
+        }
+        SteeringOutcome {
+            status: SteeringStatus::Delivered,
+            execution_id: Some(execution_id),
+        }
     }
 
     fn spawn_session_execution(
@@ -2296,6 +2855,26 @@ impl SessionRuntime {
             return None;
         }
 
+        // A steer that lands after the turn ends starts a new turn, which must
+        // run the pinned model too.
+        let session = match self.store.get_session(thread_key).await {
+            Ok(session) => Some(session),
+            Err(error) => {
+                warn!(%thread_key, %error, "session lookup failed during steering");
+                None
+            }
+        };
+        // `nanocode` turns are owned by the brain: there is no execution row
+        // and no sandbox pipe to write the steer to.
+        if let Some(session) = session.as_ref()
+            && let Some(brain) = self.nanocode_brain(session)
+        {
+            return Some(
+                self.submit_brain_steer(&brain, thread_key, session, input_lines)
+                    .await,
+            );
+        }
+
         let Some(execution) = (match self.store.active_execution_for_thread(thread_key).await {
             Ok(execution) => execution,
             Err(error) => {
@@ -2325,15 +2904,6 @@ impl SessionRuntime {
             })
         };
 
-        // A steer that lands after the turn ends starts a new turn, which must
-        // run the pinned model too.
-        let session = match self.store.get_session(thread_key).await {
-            Ok(session) => Some(session),
-            Err(error) => {
-                warn!(%thread_key, %error, "session lookup failed during steering");
-                None
-            }
-        };
         let input_lines = match session
             .as_ref()
             .and_then(|session| self.persona_model(session))
@@ -2355,16 +2925,7 @@ impl SessionRuntime {
             execution_traceparent(&execution).map(ToOwned::to_owned),
             Some(&execution.execution_id),
         );
-        // Steering reaches the sandbox the session is already assigned, so its
-        // recorded capabilities are the ones in effect.
-        let input_lines = input_lines_with_session_context(
-            thread_key,
-            &trace,
-            session
-                .as_ref()
-                .and_then(|session| session.sandbox_capabilities.as_ref()),
-            &input_lines,
-        );
+        let input_lines = input_lines_with_session_context(thread_key, &trace, &input_lines);
 
         let pipe = match self
             .wait_for_active_steering_pipe(thread_key, &execution.execution_id)
@@ -2422,6 +2983,10 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         reason: &str,
     ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
+        let session = self.store.get_session(thread_key).await?;
+        if let Some(brain) = self.nanocode_brain(&session) {
+            return self.interrupt_brain_turn(&brain, thread_key, reason).await;
+        }
         let Some(execution) = self.store.active_execution_for_thread(thread_key).await? else {
             return Ok(InterruptExecutionOutcome {
                 interrupted: false,
@@ -2443,7 +3008,6 @@ impl SessionRuntime {
         let input_lines = input_lines_with_session_context(
             thread_key,
             &trace,
-            None,
             &[interrupt_input_line(thread_key, reason)],
         );
 
@@ -2561,6 +3125,16 @@ impl SessionRuntime {
                 "opening session event stream"
             );
             let session = self.store.get_session(thread_key).await?;
+            // `nanocode` turns are recorded by the brain, so this reads the
+            // brain's stream instead of `session_events`.
+            if let Some(brain) = self.nanocode_brain(&session) {
+                let events = brain
+                    .events(thread_key, after_event_id, execution_id)
+                    .await?
+                    .map(|event| event.map_err(SessionRuntimeError::from))
+                    .boxed();
+                return Ok(events);
+            }
             if let Some(sandbox_id) = session.sandbox_id.as_deref() {
                 self.ensure_session_pipe_if_live(thread_key, sandbox_id)
                     .await?;
@@ -2575,7 +3149,8 @@ impl SessionRuntime {
                 execution_id.map(ToOwned::to_owned),
                 listener,
                 span.clone(),
-            ))
+            )
+            .boxed())
         }
         .instrument(span.clone())
         .await;
@@ -2591,6 +3166,25 @@ impl SessionRuntime {
             );
         }
         result
+    }
+
+    /// Open the brain's raw event body for a `nanocode` session so the HTTP
+    /// events route can proxy it byte for byte. `None` means the session is not
+    /// a brain session and its events come from `session_events`.
+    pub async fn stream_brain_events_bytes(
+        &self,
+        thread_key: &ThreadKey,
+        after_event_id: i64,
+        execution_id: Option<&str>,
+    ) -> Result<Option<BrainByteStream>, SessionRuntimeError> {
+        let session = self.store.get_session(thread_key).await?;
+        let Some(brain) = self.nanocode_brain(&session) else {
+            return Ok(None);
+        };
+        let bytes = brain
+            .events_bytes(thread_key, after_event_id, execution_id)
+            .await?;
+        Ok(Some(bytes))
     }
 
     async fn ensure_session_sandbox(
@@ -2628,6 +3222,10 @@ impl SessionRuntime {
         );
         let ensure_started = Instant::now();
         let result = async {
+            // Last line of defense: never build a sandbox spec for a harness
+            // whose runtime is not configured (e.g. a replayed execution whose
+            // brain disappeared).
+            self.admit_harness(harness_type)?;
             let persona_context = self.resolve_stored_persona(persona_id, desired_capabilities)?;
             if let Some(sandbox_id) = existing_sandbox_id {
                 let id = SandboxId::new(sandbox_id);
@@ -4112,7 +4710,10 @@ fn harness_server_subcommand(harness: &HarnessType) -> &'static str {
         HarnessType::Codex => "codex",
         HarnessType::ClaudeCode => "claude-code",
         HarnessType::Amp => "amp",
-        HarnessType::Nanocodex => "nanocodex",
+        // Unreachable: `nanocode` turns run in the brain, so no sandbox
+        // workload is ever built for this harness. Kept because the match over
+        // every harness must stay exhaustive.
+        HarnessType::Nanocode => "nanocode",
         HarnessType::Hermes => "hermes",
         HarnessType::Pi => "pi",
         HarnessType::Omp => "omp",
@@ -4249,7 +4850,7 @@ fn session_event_stream(
 
 /// Terminal event types for a single execution: once one of these is emitted
 /// on an execution-scoped stream, the stream has nothing left to deliver.
-fn is_terminal_execution_event(event_type: &str) -> bool {
+pub(crate) fn is_terminal_execution_event(event_type: &str) -> bool {
     matches!(
         event_type,
         "session.execution_completed" | "session.execution_failed" | "session.execution_cancelled"
@@ -5712,6 +6313,19 @@ fn resolve_persona_selection(
     })
 }
 
+fn resolve_session_harness<'a>(
+    selection: &'a HarnessSelection,
+    existing_harness: Option<&'a HarnessType>,
+    pinned_harness: Option<&'a HarnessType>,
+) -> &'a HarnessType {
+    match selection {
+        HarnessSelection::Explicit(requested) => requested,
+        HarnessSelection::Default(fallback) => {
+            existing_harness.or(pinned_harness).unwrap_or(fallback)
+        }
+    }
+}
+
 fn upsert_spec_env(spec: &mut SandboxSpec, name: &str, value: String) {
     if let Some(existing) = spec.env.iter_mut().find(|env| env.name == name) {
         existing.value = value;
@@ -5926,7 +6540,9 @@ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::Sandbox(SandboxError::Backend { .. }) => "sandbox_backend",
         SessionRuntimeError::Sandbox(SandboxError::InvalidSpec(_)) => "sandbox_invalid_spec",
         SessionRuntimeError::IronControl(_) => "iron_control",
+        SessionRuntimeError::Brain(_) => "brain",
         SessionRuntimeError::CapacityExceeded { .. } => "capacity",
+        SessionRuntimeError::SystemPrompt(_) => "system_prompt",
     }
 }
 
@@ -6001,19 +6617,8 @@ fn terminal_output(value: &Value, prior_final_answer_text: &str) -> Option<Termi
     let method = value.get("method").and_then(Value::as_str);
     let event_type = value.get("type").and_then(Value::as_str);
 
-    if event_type == Some("run.failed")
-        && matches!(
-            value.pointer("/payload/status").and_then(Value::as_str),
-            Some("cancelled" | "canceled")
-        )
-    {
-        return Some(TerminalOutput::Cancelled {
-            reason: "turn_interrupted",
-        });
-    }
-
     if matches!(method, Some("error" | "turn/failed"))
-        || matches!(event_type, Some("error" | "turn.failed" | "run.failed"))
+        || matches!(event_type, Some("error" | "turn.failed"))
     {
         // Codex emits intermediate `error` notifications with willRetry=true
         // while reconnecting a dropped model stream. Those are not terminal.
@@ -6033,11 +6638,6 @@ fn terminal_output(value: &Value, prior_final_answer_text: &str) -> Option<Termi
     }
 
     match event_type {
-        Some("run.completed") => Some(completed_terminal_output_with_fallback(
-            value,
-            "run_completed",
-            prior_final_answer_text,
-        )),
         Some("turn.completed") => Some(completed_turn_terminal_output(
             value,
             prior_final_answer_text,
@@ -6174,30 +6774,6 @@ impl FinalAnswerText {
 fn output_line_final_answer_text(value: &Value) -> Option<FinalAnswerTextUpdate> {
     let method = value.get("method").and_then(Value::as_str);
     let event_type = value.get("type").and_then(Value::as_str);
-    if event_type == Some("assistant.delta") {
-        if nanocodex_message_phase(value) == Some("commentary") {
-            return None;
-        }
-        let text = value
-            .get("payload")
-            .and_then(|payload| payload.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        return (!text.is_empty()).then_some(FinalAnswerTextUpdate::Append(text));
-    }
-    if event_type == Some("assistant.message") {
-        if nanocodex_message_phase(value) == Some("commentary") {
-            return None;
-        }
-        let text = value
-            .get("payload")
-            .and_then(|payload| payload.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        return (!text.is_empty()).then_some(FinalAnswerTextUpdate::Replace(text));
-    }
     if matches!(method, Some("item/agentMessage/delta"))
         || matches!(event_type, Some("item.agentMessage.delta"))
     {
@@ -6234,13 +6810,6 @@ fn completed_agent_message(value: &Value) -> Option<&Value> {
         Some("agentMessage" | "agent_message")
     )
     .then_some(item)
-}
-
-fn nanocodex_message_phase(value: &Value) -> Option<&str> {
-    value
-        .get("payload")
-        .and_then(|payload| payload.get("phase"))
-        .and_then(Value::as_str)
 }
 
 fn turn_ids(value: &Value) -> Vec<String> {
@@ -6486,44 +7055,57 @@ fn finish_execution_trace_span(span: &Span, status: &str) {
 fn input_lines_with_persona_model(input_lines: Vec<String>, model: &str) -> Vec<String> {
     input_lines
         .into_iter()
-        .map(|line| {
-            let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
-                return line;
-            };
-            if map.get("type").and_then(Value::as_str) != Some("user") {
-                return line;
-            }
-            let replaces_model = map
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|requested| !requested.is_empty() && requested != model);
-            if replaces_model {
-                map.remove("reasoning");
-            }
-            map.insert("model".to_owned(), json!(model));
-            map.remove("provider");
-            Value::Object(map).to_string()
-        })
+        .map(|line| input_line_with_pins(line, Some(model), None))
         .collect()
+}
+
+/// Pins a user turn's model and/or thinking level (reasoning effort).
+fn input_line_with_pins(
+    line: String,
+    pinned_model: Option<&str>,
+    pinned_thinking: Option<&str>,
+) -> String {
+    if pinned_model.is_none() && pinned_thinking.is_none() {
+        return line;
+    }
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
+        return line;
+    };
+    if map.get("type").and_then(Value::as_str) != Some("user") {
+        return line;
+    }
+    if let Some(model) = pinned_model {
+        let replaces_model = map
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|requested| !requested.is_empty() && requested != model);
+        if replaces_model {
+            map.remove("reasoning");
+        }
+        map.insert("model".to_owned(), json!(model));
+        map.remove("provider");
+    }
+    if let Some(thinking) = pinned_thinking {
+        map.insert("reasoning".to_owned(), json!(thinking));
+    }
+    Value::Object(map).to_string()
 }
 
 fn input_lines_with_session_context(
     thread_key: &ThreadKey,
     trace: &SessionTraceContext,
-    capabilities: Option<&SessionSandboxCapabilities>,
     input_lines: &[String],
 ) -> Vec<String> {
     input_lines
         .iter()
-        .map(|line| input_line_with_session_context(thread_key, trace, capabilities, line))
+        .map(|line| input_line_with_session_context(thread_key, trace, line))
         .collect()
 }
 
 fn input_line_with_session_context(
     thread_key: &ThreadKey,
     trace: &SessionTraceContext,
-    capabilities: Option<&SessionSandboxCapabilities>,
     line: &str,
 ) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(line) else {
@@ -6554,9 +7136,6 @@ fn input_line_with_session_context(
             );
         }
     }
-    if let Some(capabilities) = capabilities {
-        prepend_user_note(map, sandbox_access_note(capabilities));
-    }
     if let Some(destination) = thread_key.chat_destination() {
         prepend_user_note(map, destination.context_line());
     }
@@ -6568,8 +7147,7 @@ fn input_line_with_session_context(
 ///
 /// The static system prompt is shared by every sandbox, so per-turn notes are
 /// the agent's authoritative signal for where its reply lands (the chat
-/// surface) and what its sandbox can reach (which changes when a warm sandbox
-/// is claimed or a principal's access changes). Notes are added only to `user`
+/// surface). Notes are added only to `user`
 /// turns whose content is an array of message parts; every other shape is left
 /// untouched.
 fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) {
@@ -6581,17 +7159,6 @@ fn prepend_user_note(map: &mut serde_json::Map<String, Value>, note: String) {
         return;
     };
     content.insert(0, json!({ "type": "text", "text": note }));
-}
-
-fn sandbox_access_note(capabilities: &SessionSandboxCapabilities) -> String {
-    let tools = OBSERVABILITY_TOOLS.replace(',', ", ");
-    if capabilities.observability_enabled {
-        format!("[sandbox access: observability enabled ({tools}).]")
-    } else {
-        format!(
-            "[sandbox access: observability disabled. {tools} requests are blocked for this sandbox.]"
-        )
-    }
 }
 
 fn merge_session_context(
@@ -6945,14 +7512,6 @@ fn is_transient_steering_startup_error(error: &SessionRuntimeError) -> bool {
 fn harness_thread_id_from_output_line(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     let event_type = value.get("type").and_then(Value::as_str);
-    if event_type == Some("run.started") {
-        return value
-            .get("request_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|request_id| !request_id.is_empty())
-            .map(ToOwned::to_owned);
-    }
     if event_type != Some("thread.started") {
         return None;
     }
@@ -7028,6 +7587,31 @@ fn is_legacy_mcp_tool_host_execution(execution: &SessionExecution) -> bool {
         .get("mcp_tool_host_call")
         .and_then(Value::as_bool)
         == Some(true)
+}
+
+/// The system prompt section listing Console skills, one line each; `None`
+/// when there are none.
+fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let mut section = format!(
+        "[Console skills]\n|When a task matches one of these skills, read it with \
+         `tools.{SKILLS_CONNECTOR}.read({{ identifier: \"<name>\" }})` and follow it before acting."
+    );
+    for skill in skills {
+        // One line per skill, whatever the description holds.
+        let description = skill.description.split_whitespace().collect::<Vec<_>>();
+        section.push_str(&format!("\n- {}: {}", skill.name, description.join(" ")));
+    }
+    Some(section)
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 pub fn tool_host_thread_key(principal_id: &str) -> Result<ThreadKey, SessionRuntimeError> {
@@ -7157,10 +7741,267 @@ fn terminal_output_from_lines(lines: &[String]) -> Option<TerminalOutput> {
     None
 }
 
+/// Reject harnesses whose runtime is not configured. `nanocode` sessions only
+/// work when the out-of-sandbox brain is wired in; without it the request is a
+/// bad request rather than a sandbox-create failure.
+fn harness_admission(
+    harness: &HarnessType,
+    brain: Option<&BrainClient>,
+) -> Result<(), SessionRuntimeError> {
+    if matches!(harness, HarnessType::Nanocode) && brain.is_none() {
+        return Err(SessionRuntimeError::BadRequest(
+            "harness nanocode is not enabled".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Largest base64 image payload reassembled from `attachment.chunk` lines for a
+/// `nanocode` turn (matches `centaur-brain`'s 32 MiB turn body limit with headroom).
+const MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS: usize = 24 * 1024 * 1024;
+
+struct StagedImageBuffer {
+    data: String,
+    next_index: u64,
+    complete: bool,
+    invalid: bool,
+}
+
+impl StagedImageBuffer {
+    fn new() -> Self {
+        Self {
+            data: String::new(),
+            next_index: 0,
+            complete: false,
+            invalid: false,
+        }
+    }
+}
+
+/// Reassemble leading `attachment.chunk` lines into the `user` line's
+/// `type: "attachment"` blocks for `nanocode` turns.
+///
+/// Only chunks referenced by an image attachment in the turn are buffered,
+/// under a single aggregate per-turn base64 budget
+/// ([`MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS`]), and each assembly must have
+/// contiguous `chunkIndex` values starting at `0` with exactly one `final: true`
+/// chunk. Large non-image attachments drop `stagedAttachmentId` while keeping
+/// their metadata (`name`, `mimeType`, `size`, `fileId`) so the model can fetch
+/// them on demand via Code Mode without bloating the turn payload.
+fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
+    if input_lines.len() <= 1 {
+        return input_lines;
+    }
+    let mut chunk_lines = Vec::new();
+    let mut remaining = Vec::with_capacity(input_lines.len());
+    let mut parsed_remaining: Vec<Option<Value>> = Vec::with_capacity(input_lines.len());
+    let mut referenced_image_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for line in input_lines {
+        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            if value.get("type").and_then(Value::as_str) == Some("attachment.chunk") {
+                chunk_lines.push(value);
+                continue;
+            }
+            if let Some(parts) = value.pointer("/message/content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) != Some("attachment") {
+                        continue;
+                    }
+                    let Some(staged_id) = part
+                        .get("stagedAttachmentId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    if is_supported_brain_image_attachment(part) {
+                        referenced_image_ids.insert(staged_id.to_owned());
+                    }
+                }
+            }
+            parsed_remaining.push(Some(value));
+            remaining.push(line);
+        } else {
+            parsed_remaining.push(None);
+            remaining.push(line);
+        }
+    }
+
+    if chunk_lines.is_empty() {
+        return remaining;
+    }
+
+    let mut staged: HashMap<String, StagedImageBuffer> = HashMap::new();
+    let mut total_buffered_chars: usize = 0;
+
+    for value in chunk_lines {
+        let Some(id) = value
+            .get("attachmentId")
+            .or_else(|| value.get("attachment_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !referenced_image_ids.contains(id) {
+            continue;
+        }
+        let entry = staged
+            .entry(id.to_owned())
+            .or_insert_with(StagedImageBuffer::new);
+        if entry.invalid {
+            continue;
+        }
+        let Some(chunk_index) = value.get("chunkIndex").and_then(Value::as_u64) else {
+            entry.invalid = true;
+            entry.data.clear();
+            continue;
+        };
+        let is_final = value.get("final").and_then(Value::as_bool).unwrap_or(false);
+        if entry.complete || chunk_index != entry.next_index {
+            entry.invalid = true;
+            entry.data.clear();
+            continue;
+        }
+        let chunk = value
+            .get("dataBase64")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if total_buffered_chars.saturating_add(chunk.len()) > MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS
+        {
+            entry.invalid = true;
+            entry.data.clear();
+            continue;
+        }
+        total_buffered_chars += chunk.len();
+        entry.data.push_str(chunk);
+        entry.next_index += 1;
+        if is_final {
+            entry.complete = true;
+        }
+    }
+
+    for (line, parsed) in remaining.iter_mut().zip(parsed_remaining) {
+        let Some(mut value) = parsed else {
+            continue;
+        };
+        let Some(parts) = value
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let mut changed = false;
+        for part in parts {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) != Some("attachment") {
+                continue;
+            }
+            let Some(staged_id) = obj
+                .get("stagedAttachmentId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            obj.remove("stagedAttachmentId");
+            if let Some(buf) = staged.remove(&staged_id)
+                && !buf.invalid
+                && buf.complete
+            {
+                obj.insert("dataBase64".to_owned(), Value::String(buf.data));
+            }
+            changed = true;
+        }
+        if changed && let Ok(serialized) = serde_json::to_string(&value) {
+            *line = serialized;
+        }
+    }
+    remaining
+}
+
+fn is_supported_brain_image_attachment(part: &Value) -> bool {
+    if let Some(mime) = part
+        .get("mimeType")
+        .or_else(|| part.get("mime_type"))
+        .and_then(Value::as_str)
+    {
+        return matches!(
+            mime.split(';')
+                .next()
+                .unwrap_or(mime)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        );
+    }
+    matches!(
+        part.get("name")
+            .and_then(Value::as_str)
+            .and_then(|n| n.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+    )
+}
+
+/// A `nanocode` input line is one blocks-protocol JSON object, exactly what
+/// api-rs would have written to a sandbox's stdin.
+fn brain_input_line(line: &str) -> Result<Value, SessionRuntimeError> {
+    let value: Value = serde_json::from_str(line).map_err(|error| {
+        SessionRuntimeError::BadRequest(format!(
+            "nanocode input lines must be blocks-protocol JSON objects: {error}"
+        ))
+    })?;
+    if !value.is_object() {
+        return Err(SessionRuntimeError::BadRequest(
+            "nanocode input lines must be blocks-protocol JSON objects".to_owned(),
+        ));
+    }
+    Ok(value)
+}
+
+/// The execution-shaped view of a brain turn. The execution id is the brain
+/// request id and the status is the brain's status string, so callers of the
+/// existing `/execute` contract see no difference.
+fn brain_session_execution(
+    thread_key: &ThreadKey,
+    submitted: &TurnSubmitted,
+    idempotency_key: Option<String>,
+) -> SessionExecution {
+    let now = time::OffsetDateTime::now_utc();
+    SessionExecution {
+        execution_id: submitted.request_id.clone(),
+        idempotency_key,
+        thread_key: thread_key.clone(),
+        status: brain_execution_status(&submitted.status),
+        metadata: json!({}),
+        error: None,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        completed_at: None,
+    }
+}
+
+fn brain_execution_status(status: &str) -> ExecutionStatus {
+    status
+        .trim()
+        .parse::<ExecutionStatus>()
+        .unwrap_or(ExecutionStatus::Queued)
+}
+
 #[derive(Debug, Error)]
 pub enum SessionRuntimeError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    SystemPrompt(String),
     #[error(transparent)]
     UserInput(#[from] UserInputError),
     #[error("control plane is shutting down")]
@@ -7169,6 +8010,8 @@ pub enum SessionRuntimeError {
     Store(#[from] SessionStoreError),
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+    #[error(transparent)]
+    Brain(#[from] BrainError),
     #[error(transparent)]
     IronControl(#[from] centaur_iron_control::IronControlError),
     #[error(
@@ -7188,6 +8031,827 @@ mod tests {
     use centaur_session_core::SessionStatus;
     use serde_json::json;
     use time::OffsetDateTime;
+
+    /// A runtime whose store is a lazy pool: it never connects, so tests that
+    /// exercise only brain paths work without Postgres.
+    fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
+        nanocode_test_runtime_with_spec(brain, SandboxSpec::new("test"))
+    }
+
+    fn nanocode_test_runtime_with_spec(brain: &BrainClient, spec: SandboxSpec) -> SessionRuntime {
+        let pool =
+            sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
+                .expect("create lazy pool");
+        SessionRuntime::new(
+            PgSessionStore::new(pool),
+            SandboxRuntime::backend(
+                Arc::new(crate::adoption_tests::MockBackend::new(
+                    SandboxStatus::Running,
+                    Vec::new(),
+                )),
+                spec,
+            ),
+            crate::adoption_tests::AdmissionProbeRegistrar,
+        )
+        .with_brain(Some(Arc::new(brain.clone())))
+    }
+
+    fn nanocode_test_thread_key() -> ThreadKey {
+        ThreadKey::try_from("slack:T1:C1:1773364194.179929".to_owned()).unwrap()
+    }
+
+    fn nanocode_test_session(thread_key: &ThreadKey) -> Session {
+        Session {
+            thread_key: thread_key.clone(),
+            title: None,
+            sandbox_id: None,
+            sandbox_capabilities: None,
+            harness_type: HarnessType::Nanocode,
+            harness_thread_id: None,
+            persona_id: None,
+            status: SessionStatus::Active,
+            iron_control_principal: Some("prn_test".to_owned()),
+            proxy_labels: BTreeMap::new(),
+            sandbox_last_active_at: None,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn nanocode_turn_input(idempotency_key: Option<&str>) -> ExecuteSessionInput {
+        ExecuteSessionInput {
+            idempotency_key: idempotency_key.map(ToOwned::to_owned),
+            metadata: Some(json!({"source": "brain-test"})),
+            input_lines: vec![
+                json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "hello brain"}],
+                    },
+                })
+                .to_string(),
+            ],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+        }
+    }
+
+    fn nanocode_steer_line(thread_key: &ThreadKey) -> String {
+        json!({
+            "type": "user",
+            "thread_key": thread_key.as_str(),
+            "client_user_message_id": "msg_2",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "one more thing"}],
+            },
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn nanocode_execute_submits_one_turn_with_a_stable_request_id() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let expected_request_id = brain::request_id(&thread_key, Some("1773364194.179929"));
+
+        let execution = runtime
+            .submit_brain_turn(
+                &brain,
+                &thread_key,
+                &session,
+                nanocode_turn_input(Some("1773364194.179929")),
+            )
+            .await
+            .expect("submit brain turn");
+        assert_eq!(execution.execution_id, expected_request_id);
+        assert_eq!(execution.thread_key, thread_key);
+        assert_eq!(execution.status, ExecutionStatus::Queued);
+        assert_eq!(
+            execution.idempotency_key.as_deref(),
+            Some("1773364194.179929")
+        );
+
+        // A retried execute with the same idempotency key is the same turn.
+        let retried = runtime
+            .submit_brain_turn(
+                &brain,
+                &thread_key,
+                &session,
+                nanocode_turn_input(Some("1773364194.179929")),
+            )
+            .await
+            .expect("resubmit brain turn");
+        assert_eq!(retried.execution_id, expected_request_id);
+
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(turns.len(), 2);
+        for turn in &turns {
+            assert_eq!(turn.thread_key, thread_key.as_str());
+            assert_eq!(turn.body["request_id"], expected_request_id.as_str());
+            assert_eq!(turn.body["steer"], false);
+            // The submitted line is what api-rs would have written to a
+            // sandbox's stdin: thread key plus the caller's message.
+            assert_eq!(turn.body["input_line"]["type"], "user");
+            assert_eq!(turn.body["input_line"]["thread_key"], thread_key.as_str());
+            assert_eq!(
+                turn.body["input_line"]["trace_metadata"]["execution_id"],
+                expected_request_id.as_str()
+            );
+            let content = turn.body["input_line"]["message"]["content"]
+                .as_array()
+                .expect("turn content parts");
+            assert!(
+                content.iter().any(|part| part["text"] == "hello brain"),
+                "the caller's message rides in the turn line: {content:?}"
+            );
+        }
+
+        // No idempotency key: a fresh turn each time.
+        let first = runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit keyless turn");
+        let second = runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit second keyless turn");
+        assert_ne!(first.execution_id, second.execution_id);
+        assert!(first.execution_id.starts_with("exe_"));
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_carry_a_code_mode_token_for_the_session_principal() {
+        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+
+        // Without a signer the turn carries no token and gets no tools.
+        nanocode_test_runtime(&brain)
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn without a signer");
+        assert!(
+            fake_brain.recorded_turns()[0]
+                .body
+                .get("tool_token")
+                .is_none()
+        );
+
+        let (private, public) = testing::pair();
+        let spec = SandboxSpec::new("test")
+            .env("TOOL_ALLOWLIST", "legacy")
+            .env("CENTAUR_CODEMODE_ALLOWLIST", "");
+        let runtime =
+            nanocode_test_runtime_with_spec(&brain, spec).with_codemode_token_signer(Some(
+                Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap()),
+            ));
+        let execution = runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with a signer");
+        let turns = fake_brain.recorded_turns();
+        let token = turns[1].body["tool_token"]
+            .as_str()
+            .expect("the turn carries a Code Mode token");
+        let claims = TurnTokenVerifier::from_pem(public.as_bytes())
+            .unwrap()
+            .verify(token)
+            .expect("the token verifies with the public key");
+        assert_eq!(claims.tools.allowlist, Some(vec![]));
+        assert_eq!(claims.sub, "prn_test");
+        assert_eq!(claims.thread_key, thread_key.as_str());
+        assert_eq!(claims.execution_id, execution.execution_id);
+
+        // A session with no principal gets no token.
+        let mut unowned = session.clone();
+        unowned.iron_control_principal = None;
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &unowned, nanocode_turn_input(None))
+            .await
+            .expect("submit turn without a principal");
+        assert!(
+            fake_brain.recorded_turns()[2]
+                .body
+                .get("tool_token")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_carry_a_principal_only_hands_token_when_hands_are_on() {
+        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, public) = testing::pair();
+        let signed = || {
+            nanocode_test_runtime(&brain).with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )))
+        };
+
+        // Hands off: no hands token, even with a signer.
+        signed()
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with hands off");
+        assert!(
+            fake_brain.recorded_turns()[0]
+                .body
+                .get("hands_token")
+                .is_none()
+        );
+
+        let execution = signed()
+            .with_hands_tokens(true)
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with hands on");
+        let turns = fake_brain.recorded_turns();
+        let token = turns[1].body["hands_token"]
+            .as_str()
+            .expect("the turn carries a hands token");
+        let claims = TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+            .unwrap()
+            .verify(token)
+            .expect("the hands token verifies for the hands audience");
+        assert_eq!(claims.sub, "prn_test");
+        assert_eq!(claims.requester, None, "a hand never carries a requester");
+        assert_eq!(claims.thread_key, thread_key.as_str());
+        assert_eq!(claims.execution_id, execution.execution_id);
+        assert!(
+            TurnTokenVerifier::from_pem(public.as_bytes())
+                .unwrap()
+                .verify(token)
+                .is_err(),
+            "the Code Mode verifier rejects a hands token"
+        );
+
+        let mut unowned = session.clone();
+        unowned.iron_control_principal = None;
+        signed()
+            .with_hands_tokens(true)
+            .submit_brain_turn(&brain, &thread_key, &unowned, nanocode_turn_input(None))
+            .await
+            .expect("submit turn without a principal");
+        assert!(
+            fake_brain.recorded_turns()[2]
+                .body
+                .get("hands_token")
+                .is_none(),
+            "a session with no principal gets no hands token"
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_carry_the_custom_system_prompt() {
+        struct Fixed(Result<Option<String>, String>);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for Fixed {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                self.0.clone()
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let sources: [Option<Result<Option<String>, String>>; 4] = [
+            None,
+            Some(Ok(Some("Answer in French.".to_owned()))),
+            Some(Ok(None)),
+            Some(Err("the console database is down".to_owned())),
+        ];
+        for source in sources {
+            nanocode_test_runtime(&brain)
+                .with_system_prompt_source(
+                    source.map(|prompt| Arc::new(Fixed(prompt)) as Arc<dyn SystemPromptSource>),
+                )
+                .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+                .await
+                .expect("submit turn");
+        }
+        let prompts = fake_brain
+            .recorded_turns()
+            .into_iter()
+            .map(|turn| turn.body.get("system_prompt").cloned())
+            .collect::<Vec<_>>();
+        // Only a set prompt is sent: no source, an unset prompt, and one that
+        // cannot be read all send none.
+        assert_eq!(
+            prompts,
+            [None, Some(json!("Answer in French.")), None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_with_the_skills_connector_list_the_principals_skills() {
+        use centaur_codemode_protocol::token::testing;
+
+        struct Skills(Result<Vec<PromptSkill>, String>);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for Skills {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+                assert_eq!(principal_id, "prn_test");
+                self.0.clone()
+            }
+        }
+
+        let listed = Ok(vec![PromptSkill {
+            name: "incident-triage".to_owned(),
+            description: "Triage an\n  incident.".to_owned(),
+        }]);
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, _) = testing::pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        let spec = |env: Option<(&str, &str)>| match env {
+            Some((name, value)) => SandboxSpec::new("test").env(name, value),
+            None => SandboxSpec::new("test"),
+        };
+        let down = Err("the console database is down".to_owned());
+        let runs = [
+            (Some(Arc::clone(&signer)), spec(None), listed.clone()),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_ALLOWLIST", "slack,centaur_skills"))),
+                listed.clone(),
+            ),
+            // Without Code Mode, or with the connector blocked or not allowed,
+            // the turn cannot read them, so none are listed. Neither a failed
+            // read nor an empty list adds a section.
+            (None, spec(None), listed.clone()),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_BLOCKLIST", SKILLS_CONNECTOR))),
+                listed.clone(),
+            ),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_ALLOWLIST", "slack"))),
+                listed,
+            ),
+            (Some(Arc::clone(&signer)), spec(None), down),
+            (Some(signer), spec(None), Ok(Vec::new())),
+        ];
+        for (signer, spec, skills) in runs {
+            let pool =
+                sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
+                    .expect("create lazy pool");
+            SessionRuntime::new(
+                PgSessionStore::new(pool),
+                SandboxRuntime::backend(
+                    Arc::new(crate::adoption_tests::MockBackend::new(
+                        SandboxStatus::Running,
+                        Vec::new(),
+                    )),
+                    spec,
+                ),
+                crate::adoption_tests::AdmissionProbeRegistrar,
+            )
+            .with_brain(Some(Arc::new(brain.clone())))
+            .with_codemode_token_signer(signer)
+            .with_system_prompt_source(Some(Arc::new(Skills(skills))))
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn");
+        }
+        let prompts = fake_brain
+            .recorded_turns()
+            .into_iter()
+            .map(|turn| turn.body["system_prompt"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let (section, rest) = prompts[0].split_once("\n\n---\n\n").unwrap();
+        assert!(section.starts_with("[Console skills]\n"), "{section}");
+        assert!(section.contains("tools.centaur_skills.read"), "{section}");
+        assert!(
+            section.ends_with("\n- incident-triage: Triage an incident."),
+            "{section}"
+        );
+        assert_eq!(rest, "Org rules.");
+        assert_eq!(prompts[1], prompts[0]);
+        assert!(
+            prompts[2..].iter().all(|prompt| prompt == "Org rules."),
+            "{prompts:?}"
+        );
+        assert_eq!(prompts.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn nanocode_bot_turns_compose_deployment_and_bot_system_prompts() {
+        struct BotPrompts;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for BotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
+                Ok((bot_slug == "ea").then(|| BotBrainConfig {
+                    system_prompt: Some("You are the EA bot.".to_owned()),
+                    model: Some("claude-opus-5-5".to_owned()),
+                    thinking_level: Some("high".to_owned()),
+                }))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = ThreadKey::try_from("slack:bot:ea:C123:1700.1".to_owned()).unwrap();
+        let session = nanocode_test_session(&thread_key);
+        let input = ExecuteSessionInput {
+            idempotency_key: None,
+            metadata: None,
+            input_lines: vec![
+                json!({
+                    "type": "user",
+                    "model": "gpt-5.4",
+                    "provider": "openai",
+                    "reasoning": "low",
+                    "message": { "role": "user", "content": [{ "type": "text", "text": "hi" }] }
+                })
+                .to_string(),
+            ],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+        };
+        nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(BotPrompts)))
+            .submit_brain_turn(&brain, &thread_key, &session, input)
+            .await
+            .expect("submit bot turn");
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(
+            turns[0].body.get("system_prompt"),
+            Some(&json!("Org rules.\n\n---\n\nYou are the EA bot."))
+        );
+        assert_eq!(
+            turns[0].body["input_line"]["model"],
+            json!("claude-opus-5-5")
+        );
+        assert_eq!(turns[0].body["input_line"]["reasoning"], json!("high"));
+        assert!(turns[0].body["input_line"].get("provider").is_none());
+    }
+
+    #[tokio::test]
+    async fn nanocode_execute_rejects_input_that_is_not_one_line() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+
+        for input_lines in [
+            Vec::new(),
+            vec!["{}".to_owned(), "{}".to_owned()],
+            vec!["not json".to_owned()],
+        ] {
+            let error = runtime
+                .submit_brain_turn(
+                    &brain,
+                    &thread_key,
+                    &session,
+                    ExecuteSessionInput {
+                        idempotency_key: None,
+                        metadata: None,
+                        input_lines,
+                        idle_timeout_ms: None,
+                        max_duration_ms: None,
+                    },
+                )
+                .await
+                .expect_err("nanocode turns take one JSON line");
+            assert!(matches!(error, SessionRuntimeError::BadRequest(_)));
+        }
+        assert!(fake_brain.recorded_turns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nanocode_interrupt_maps_the_brain_response() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+
+        // Nothing running: the existing response shape, with no execution.
+        let idle = runtime
+            .interrupt_brain_turn(&brain, &thread_key, "stop")
+            .await
+            .expect("interrupt idle thread");
+        assert!(!idle.interrupted);
+        assert_eq!(idle.execution_id, None);
+
+        fake_brain.set_interrupt_response(json!({
+            "interrupted": true,
+            "request_id": "exe_running",
+        }));
+        let outcome = runtime
+            .interrupt_brain_turn(&brain, &thread_key, "stop")
+            .await
+            .expect("interrupt running thread");
+        assert!(outcome.interrupted);
+        assert_eq!(outcome.execution_id.as_deref(), Some("exe_running"));
+
+        let interrupts = fake_brain.recorded_interrupts();
+        assert_eq!(interrupts.len(), 2);
+        assert_eq!(interrupts[1].thread_key, thread_key.as_str());
+        assert_eq!(interrupts[1].body["reason"], "stop");
+    }
+
+    #[test]
+    fn fold_brain_input_lines_reassembles_staged_images_and_keeps_binary_metadata() {
+        let lines = vec![
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-1",
+                "chunkIndex": 0,
+                "final": false,
+                "dataBase64": "AQID"
+            })
+            .to_string(),
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-1",
+                "chunkIndex": 1,
+                "final": true,
+                "dataBase64": "BA=="
+            })
+            .to_string(),
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-2",
+                "chunkIndex": 0,
+                "final": true,
+                "dataBase64": "UEsDBAo="
+            })
+            .to_string(),
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "attachment",
+                            "attachment_type": "image",
+                            "stagedAttachmentId": "att-1",
+                            "fileId": "FIMG",
+                            "name": "shot.png",
+                            "mimeType": "image/png"
+                        },
+                        {
+                            "type": "attachment",
+                            "attachment_type": "file",
+                            "stagedAttachmentId": "att-2",
+                            "fileId": "FZIP",
+                            "name": "archive.zip",
+                            "mimeType": "application/zip"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+
+        let folded = fold_brain_input_lines(lines);
+        assert_eq!(folded.len(), 1);
+        let user: Value = serde_json::from_str(&folded[0]).unwrap();
+        let content = user["message"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["dataBase64"], "AQIDBA==");
+        assert!(content[0].get("stagedAttachmentId").is_none());
+        assert_eq!(content[0]["fileId"], "FIMG");
+        assert!(content[1].get("dataBase64").is_none());
+        assert!(content[1].get("stagedAttachmentId").is_none());
+        assert_eq!(content[1]["fileId"], "FZIP");
+    }
+
+    #[test]
+    fn fold_brain_input_lines_rejects_out_of_order_or_unterminated_chunks() {
+        let lines = vec![
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-bad-order",
+                "chunkIndex": 1,
+                "final": true,
+                "dataBase64": "AQID"
+            })
+            .to_string(),
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-no-final",
+                "chunkIndex": 0,
+                "final": false,
+                "dataBase64": "AQID"
+            })
+            .to_string(),
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "attachment",
+                            "attachment_type": "image",
+                            "stagedAttachmentId": "att-bad-order",
+                            "mimeType": "image/png"
+                        },
+                        {
+                            "type": "attachment",
+                            "attachment_type": "image",
+                            "stagedAttachmentId": "att-no-final",
+                            "mimeType": "image/png"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+
+        let folded = fold_brain_input_lines(lines);
+        assert_eq!(folded.len(), 1);
+        let user: Value = serde_json::from_str(&folded[0]).unwrap();
+        let content = user["message"]["content"].as_array().unwrap();
+        assert!(content[0].get("dataBase64").is_none());
+        assert!(content[1].get("dataBase64").is_none());
+    }
+
+    #[tokio::test]
+    async fn nanocode_steer_joins_the_running_brain_turn() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        fake_brain.set_thread_status(json!({
+            "running": "exe_running",
+            "queued": ["exe_queued"],
+        }));
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+
+        let steered = runtime
+            .submit_brain_steer(
+                &brain,
+                &thread_key,
+                &session,
+                vec![nanocode_steer_line(&thread_key)],
+            )
+            .await;
+        assert_eq!(steered.status, SteeringStatus::Delivered);
+        assert_eq!(steered.execution_id.as_deref(), Some("exe_running"));
+
+        let status_requests = fake_brain.recorded_status_requests();
+        assert_eq!(status_requests.len(), 1);
+        assert_eq!(status_requests[0].thread_key, thread_key.as_str());
+
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].body["steer"], true);
+        assert!(
+            turns[0].body["request_id"]
+                .as_str()
+                .expect("steer request id")
+                .starts_with("exe_")
+        );
+        assert_eq!(turns[0].body["input_line"]["type"], "user");
+        assert_eq!(
+            turns[0].body["input_line"]["client_user_message_id"],
+            "msg_2"
+        );
+        assert_eq!(
+            turns[0].body["input_line"]["trace_metadata"]["execution_id"],
+            "exe_running"
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_steer_without_a_running_turn_is_not_submitted() {
+        for thread_status in [
+            json!({"running": null, "queued": []}),
+            // A queued-but-not-running turn does not accept a steer either: the
+            // brain would make the line a turn of its own.
+            json!({"running": null, "queued": ["exe_queued"]}),
+        ] {
+            let fake_brain = crate::fake_brain::FakeBrain::start().await;
+            fake_brain.set_thread_status(thread_status);
+            let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+            let runtime = nanocode_test_runtime(&brain);
+            let thread_key = nanocode_test_thread_key();
+            let session = nanocode_test_session(&thread_key);
+
+            let idle = runtime
+                .submit_brain_steer(
+                    &brain,
+                    &thread_key,
+                    &session,
+                    vec![nanocode_steer_line(&thread_key)],
+                )
+                .await;
+            assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
+            assert_eq!(idle.execution_id, None);
+            assert!(
+                fake_brain.recorded_turns().is_empty(),
+                "a steer with no running turn must not queue one in the brain"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nanocode_steer_that_misses_the_turn_becomes_its_own_turn() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        fake_brain.set_thread_status(json!({"running": "exe_running", "queued": []}));
+        // The running turn ended before the steer landed, so the brain queued
+        // the line as a turn of its own.
+        fake_brain.set_turn_response(json!({
+            "request_id": "exe_new_turn",
+            "status": "queued",
+            "created": true,
+            "steered": false,
+        }));
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+
+        let outcome = runtime
+            .submit_brain_steer(
+                &brain,
+                &thread_key,
+                &session,
+                vec![nanocode_steer_line(&thread_key)],
+            )
+            .await;
+        assert_eq!(outcome.status, SteeringStatus::Delivered);
+        assert_eq!(outcome.execution_id.as_deref(), Some("exe_new_turn"));
+    }
+
+    fn nanocode_test_signer() -> Arc<centaur_codemode_protocol::token::TurnTokenSigner> {
+        let (private, _) = centaur_codemode_protocol::token::testing::pair();
+        Arc::new(
+            centaur_codemode_protocol::token::TurnTokenSigner::from_pem(private.as_bytes())
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn nanocode_steer_reports_not_delivered_when_thread_status_fails() {
+        let brain = BrainClient::new("http://127.0.0.1:1", nanocode_test_signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+
+        let outcome = runtime
+            .submit_brain_steer(
+                &brain,
+                &thread_key,
+                &session,
+                vec![nanocode_steer_line(&thread_key)],
+            )
+            .await;
+        assert_eq!(outcome.status, SteeringStatus::NotDelivered);
+        assert_eq!(outcome.execution_id, None);
+    }
+
+    #[test]
+    fn nanocode_admission_requires_a_configured_brain() {
+        let error =
+            harness_admission(&HarnessType::Nanocode, None).expect_err("nanocode needs a brain");
+        assert!(matches!(
+            error,
+            SessionRuntimeError::BadRequest(ref message)
+                if message == "harness nanocode is not enabled"
+        ));
+        let brain = BrainClient::new("http://127.0.0.1:1", nanocode_test_signer()).unwrap();
+        harness_admission(&HarnessType::Nanocode, Some(&brain)).unwrap();
+        // Every other harness is unaffected by brain configuration.
+        for harness in [
+            HarnessType::Codex,
+            HarnessType::ClaudeCode,
+            HarnessType::Amp,
+            HarnessType::Hermes,
+            HarnessType::Pi,
+            HarnessType::Omp,
+        ] {
+            harness_admission(&harness, None).unwrap();
+        }
+    }
 
     #[test]
     fn sandbox_repo_cache_label_controls_access() {
@@ -7526,6 +9190,51 @@ mod tests {
     }
 
     #[test]
+    fn session_harness_precedence_is_explicit_existing_persona_default() {
+        let pinned = HarnessType::ClaudeCode;
+        // Explicit always wins, on both new and existing sessions.
+        for requested in [HarnessType::Nanocode, HarnessType::Codex, HarnessType::Pi] {
+            let selection = HarnessSelection::Explicit(requested.clone());
+            assert_eq!(
+                resolve_session_harness(&selection, None, Some(&pinned)),
+                &requested
+            );
+            assert_eq!(
+                resolve_session_harness(&selection, Some(&HarnessType::ClaudeCode), Some(&pinned)),
+                &requested
+            );
+        }
+        // Default keeps an existing session's harness over persona default and fallback.
+        let default_codex = HarnessSelection::Default(HarnessType::Codex);
+        assert_eq!(
+            resolve_session_harness(&default_codex, Some(&HarnessType::Amp), Some(&pinned)),
+            &HarnessType::Amp
+        );
+        // Default uses persona's harness on a new session.
+        assert_eq!(
+            resolve_session_harness(&default_codex, None, Some(&pinned)),
+            &HarnessType::ClaudeCode
+        );
+        assert_eq!(
+            resolve_session_harness(
+                &HarnessSelection::Default(HarnessType::Nanocode),
+                None,
+                Some(&pinned)
+            ),
+            &HarnessType::ClaudeCode
+        );
+        assert_eq!(
+            resolve_session_harness(&default_codex, None, Some(&HarnessType::Nanocode)),
+            &HarnessType::Nanocode
+        );
+        // Default falls back when neither existing session nor persona sets a harness.
+        assert_eq!(
+            resolve_session_harness(&default_codex, None, None),
+            &HarnessType::Codex
+        );
+    }
+
+    #[test]
     fn legacy_mcp_tool_host_executions_are_recognized_by_metadata() {
         let now = OffsetDateTime::now_utc();
         let execution = |metadata: Value| SessionExecution {
@@ -7594,115 +9303,6 @@ mod tests {
             Some(TerminalOutput::Completed {
                 reason: "turn_completed",
                 result_text: Some("Final answer".to_owned())
-            })
-        );
-    }
-
-    #[test]
-    fn nanocodex_native_events_supply_answer_and_terminal_output() {
-        let delta = json!({
-            "protocol_version": 1,
-            "request_id": "nano-1",
-            "seq": 2,
-            "type": "assistant.delta",
-            "payload": {"text": "Final answer"},
-        });
-        let terminal = json!({
-            "protocol_version": 1,
-            "request_id": "nano-1",
-            "seq": 3,
-            "type": "run.completed",
-            "payload": {"status": "completed"},
-        });
-
-        let Some(FinalAnswerTextUpdate::Append(answer)) = output_line_final_answer_text(&delta)
-        else {
-            panic!("Nanocodex delta should append final-answer text")
-        };
-        assert_eq!(
-            terminal_output(&terminal, &answer),
-            Some(TerminalOutput::Completed {
-                reason: "run_completed",
-                result_text: Some("Final answer".to_owned())
-            })
-        );
-    }
-
-    #[test]
-    fn nanocodex_commentary_is_not_terminal_answer_text() {
-        for event_type in ["assistant.delta", "assistant.message"] {
-            let commentary = json!({
-                "protocol_version": 1,
-                "request_id": "nano-1",
-                "seq": 2,
-                "type": event_type,
-                "payload": {
-                    "item_id": "commentary-1",
-                    "phase": "commentary",
-                    "text": "I’ll verify."
-                },
-            });
-            assert!(output_line_final_answer_text(&commentary).is_none());
-        }
-
-        let final_answer = json!({
-            "protocol_version": 1,
-            "request_id": "nano-1",
-            "seq": 3,
-            "type": "assistant.message",
-            "payload": {
-                "item_id": "answer-1",
-                "phase": "final_answer",
-                "text": "Done."
-            },
-        });
-        let Some(FinalAnswerTextUpdate::Replace(text)) =
-            output_line_final_answer_text(&final_answer)
-        else {
-            panic!("final Nanocodex message should replace terminal answer text")
-        };
-        assert_eq!(text, "Done.");
-    }
-
-    #[test]
-    fn nanocodex_run_error_waits_for_run_failed() {
-        let event = json!({
-            "protocol_version": 1,
-            "request_id": "nano-1",
-            "seq": 2,
-            "type": "run.error",
-            "payload": {"message": "proxy refused"},
-        });
-        assert_eq!(terminal_output(&event, ""), None);
-
-        let terminal = json!({
-            "protocol_version": 1,
-            "request_id": "nano-1",
-            "seq": 3,
-            "type": "run.failed",
-            "payload": {"status": "failed"},
-        });
-        assert_eq!(
-            terminal_output(&terminal, ""),
-            Some(TerminalOutput::Failed {
-                error: "terminal harness output reported failure".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn nanocodex_cancelled_run_uses_the_existing_cancellation_path() {
-        let terminal = json!({
-            "protocol_version": 1,
-            "request_id": "nano-1",
-            "seq": 2,
-            "type": "run.failed",
-            "payload": {"status": "cancelled"},
-        });
-        assert_eq!(
-            terminal_output(&terminal, ""),
-            Some(TerminalOutput::Cancelled {
-                reason: "turn_interrupted"
             })
         );
     }
@@ -8582,7 +10182,7 @@ mod tests {
         let thread_key = ThreadKey::parse("chat:C123:1780000000.000000").unwrap();
         let trace = SessionTraceContext::new(None, None);
 
-        let line = input_line_with_session_context(&thread_key, &trace, None, r#"{"type":"user"}"#);
+        let line = input_line_with_session_context(&thread_key, &trace, r#"{"type":"user"}"#);
         let value: Value = serde_json::from_str(&line).unwrap();
 
         assert_eq!(value["type"], "user");
@@ -8605,7 +10205,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","trace_metadata":{"action":"execute","execution_id":"caller-supplied"}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8619,7 +10218,7 @@ mod tests {
         let thread_key = ThreadKey::parse("slack:T123:C123:1780000000.000000").unwrap();
         let trace = SessionTraceContext::new(None, None);
 
-        let line = input_line_with_session_context(&thread_key, &trace, None, r#"{"type":"user"}"#);
+        let line = input_line_with_session_context(&thread_key, &trace, r#"{"type":"user"}"#);
         let value: Value = serde_json::from_str(&line).unwrap();
 
         assert_eq!(value["session_context"]["platform"], "slack");
@@ -8635,7 +10234,7 @@ mod tests {
         let thread_key = ThreadKey::parse("discord:111:222:333").unwrap();
         let trace = SessionTraceContext::new(None, None);
 
-        let line = input_line_with_session_context(&thread_key, &trace, None, r#"{"type":"user"}"#);
+        let line = input_line_with_session_context(&thread_key, &trace, r#"{"type":"user"}"#);
         let value: Value = serde_json::from_str(&line).unwrap();
 
         assert_eq!(value["session_context"]["platform"], "discord");
@@ -8650,7 +10249,7 @@ mod tests {
         let thread_key = ThreadKey::parse("linear:ISSUE:s:SESS").unwrap();
         let trace = SessionTraceContext::new(None, None);
 
-        let line = input_line_with_session_context(&thread_key, &trace, None, r#"{"type":"user"}"#);
+        let line = input_line_with_session_context(&thread_key, &trace, r#"{"type":"user"}"#);
         let value: Value = serde_json::from_str(&line).unwrap();
 
         assert_eq!(value["session_context"]["platform"], "linear");
@@ -8672,7 +10271,7 @@ mod tests {
         let thread_key = ThreadKey::parse("github:0xSplits/centaur:704:rc:99").unwrap();
         let trace = SessionTraceContext::new(None, None);
 
-        let line = input_line_with_session_context(&thread_key, &trace, None, r#"{"type":"user"}"#);
+        let line = input_line_with_session_context(&thread_key, &trace, r#"{"type":"user"}"#);
         let value: Value = serde_json::from_str(&line).unwrap();
 
         assert_eq!(value["session_context"]["platform"], "github");
@@ -8691,7 +10290,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","session_context":{"requester":{"github_handle":"@ada"},"platform":"custom"}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8715,7 +10313,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","thread_key":"chat:existing","trace_id":"caller-trace"}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8727,7 +10324,7 @@ mod tests {
             "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
         );
         assert_eq!(
-            input_line_with_session_context(&thread_key, &trace, None, "raw"),
+            input_line_with_session_context(&thread_key, &trace, "raw"),
             "raw"
         );
     }
@@ -8740,7 +10337,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8755,48 +10351,6 @@ mod tests {
     }
 
     #[test]
-    fn input_line_states_current_observability_access_after_chat_surface() {
-        let thread_key = ThreadKey::parse("slack:C123:123.456").unwrap();
-        let trace = SessionTraceContext::new(None, None);
-        let line =
-            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
-        let notes = |observability_enabled| {
-            let capabilities = SessionSandboxCapabilities {
-                repo_cache: SessionRepoCacheAccess::All,
-                observability_enabled,
-            };
-            let line =
-                input_line_with_session_context(&thread_key, &trace, Some(&capabilities), line);
-            let value: Value = serde_json::from_str(&line).unwrap();
-            let content = value["message"]["content"].as_array().unwrap().clone();
-            assert_eq!(content.len(), 3);
-            assert!(
-                content[0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Slack channel")
-            );
-            assert_eq!(content[2]["text"], "hi");
-            content[1]["text"].as_str().unwrap().to_owned()
-        };
-
-        assert!(notes(true).contains("observability enabled"));
-        let restricted = notes(false);
-        assert!(restricted.contains("observability disabled"));
-        assert!(restricted.contains("vlogs"));
-
-        // Control lines carry no message content and stay untouched.
-        let capabilities = SessionSandboxCapabilities::default_enabled();
-        let control = input_line_with_session_context(
-            &thread_key,
-            &trace,
-            Some(&capabilities),
-            r#"{"type":"interrupt"}"#,
-        );
-        assert!(!control.contains("observability"));
-    }
-
-    #[test]
     fn input_line_prepends_slack_channel_tool_policy_to_user_content() {
         let thread_key = ThreadKey::parse("slack:C123:123.456").unwrap();
         let trace = SessionTraceContext::new(None, None);
@@ -8804,7 +10358,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8825,7 +10378,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8846,7 +10398,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8867,7 +10418,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -8889,7 +10439,6 @@ mod tests {
         let line = input_line_with_session_context(
             &thread_key,
             &trace,
-            None,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
         );
         let value: Value = serde_json::from_str(&line).unwrap();
@@ -9032,7 +10581,7 @@ mod adoption_tests {
     struct TestSessionPrincipalRegistrar;
 
     #[derive(Clone, Copy)]
-    struct AdmissionProbeRegistrar;
+    pub(crate) struct AdmissionProbeRegistrar;
 
     /// Fails every principal lookup, as when iron-control is unreachable.
     #[derive(Clone, Copy)]
@@ -9059,12 +10608,10 @@ mod adoption_tests {
         }
 
         async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
-            Err(IronControlError::Status {
-                method: "GET".to_owned(),
-                path: format!("/api/v1/principals/{principal}"),
-                status: 503,
-                body: "unavailable".to_owned(),
-            })
+            let _ = principal;
+            Err(IronControlError::ConsoleDb(
+                centaur_console_db::Error::Database(sqlx::Error::PoolTimedOut),
+            ))
         }
     }
 
@@ -9144,10 +10691,13 @@ mod adoption_tests {
         let runtime = SessionRuntime::new(
             PgSessionStore::new(pool),
             SandboxRuntime::backend(
-                Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new())),
+                Arc::new(crate::adoption_tests::MockBackend::new(
+                    SandboxStatus::Running,
+                    Vec::new(),
+                )),
                 SandboxSpec::new("test"),
             ),
-            AdmissionProbeRegistrar,
+            crate::adoption_tests::AdmissionProbeRegistrar,
         )
         .with_session_principal_admission(SessionPrincipalAdmission::Preapproved);
 
@@ -9178,10 +10728,13 @@ mod adoption_tests {
         let runtime = SessionRuntime::new(
             PgSessionStore::new(pool),
             SandboxRuntime::backend(
-                Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new())),
+                Arc::new(crate::adoption_tests::MockBackend::new(
+                    SandboxStatus::Running,
+                    Vec::new(),
+                )),
                 SandboxSpec::new("test"),
             ),
-            AdmissionProbeRegistrar,
+            crate::adoption_tests::AdmissionProbeRegistrar,
         )
         .with_session_principal_admission(SessionPrincipalAdmission::Preapproved);
 
@@ -9204,7 +10757,7 @@ mod adoption_tests {
 
     type ProxyEnsure = (String, String, Option<String>, BTreeMap<String, String>);
 
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         ios: Mutex<VecDeque<SandboxIo>>,
         recorded_output: std::sync::Mutex<Vec<String>>,
         open_count: AtomicUsize,
@@ -9227,7 +10780,7 @@ mod adoption_tests {
     }
 
     impl MockBackend {
-        fn new(status: SandboxStatus, recorded_output: Vec<String>) -> Self {
+        pub(crate) fn new(status: SandboxStatus, recorded_output: Vec<String>) -> Self {
             Self {
                 ios: Mutex::new(VecDeque::new()),
                 recorded_output: std::sync::Mutex::new(recorded_output),
@@ -9909,7 +11462,7 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persona_pinned_harness_overrides_requested_harness() {
+    async fn persona_pinned_harness_applies_to_default_requests_and_yields_to_explicit_overrides() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -9922,30 +11475,100 @@ mod adoption_tests {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
         let runtime = runtime_with_personas(&store, backend);
 
-        for policy in [
-            HarnessConflictPolicy::Reject,
-            HarnessConflictPolicy::Restart,
-        ] {
-            let outcome = runtime
-                .create_or_get_session(
-                    &thread_key,
-                    &HarnessType::Codex,
-                    Some("pinned"),
-                    Some(json!({})),
-                    policy,
-                )
-                .await
-                .expect("create or load pinned session");
+        let outcome = runtime
+            .create_or_get_session(
+                &thread_key,
+                HarnessSelection::Default(HarnessType::Codex),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create pinned session");
+        assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
+        assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
+        assert!(!outcome.harness_switched);
 
-            assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
-            assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
-            assert!(!outcome.harness_switched);
-        }
+        let switched = runtime
+            .create_or_get_session(
+                &thread_key,
+                HarnessSelection::Explicit(HarnessType::Codex),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("explicit override switches pinned session");
+        assert_eq!(switched.session.harness_type, HarnessType::Codex);
+        assert_eq!(switched.session.persona_id.as_deref(), Some("pinned"));
+        assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persona_pinned_harness_moves_earlier_session_only_on_switch() {
+    async fn nanocode_overrides_persona_pinned_harness_on_create_and_switch() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with_personas(&store, backend).with_brain(Some(Arc::new(brain)));
+
+        let new_thread = ThreadKey::parse(format!(
+            "test:persona-pinned-nanocode-new-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        let created = runtime
+            .create_or_get_session(
+                &new_thread,
+                HarnessSelection::Explicit(HarnessType::Nanocode),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create nanocode session despite pinned persona");
+        assert_eq!(created.session.harness_type, HarnessType::Nanocode);
+        assert_eq!(created.session.persona_id.as_deref(), Some("pinned"));
+        assert!(!created.harness_switched);
+
+        let existing_thread = ThreadKey::parse(format!(
+            "test:persona-pinned-nanocode-switch-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        let initial = runtime
+            .create_or_get_session(
+                &existing_thread,
+                HarnessSelection::Default(HarnessType::Codex),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create pinned session");
+        assert_eq!(initial.session.harness_type, HarnessType::ClaudeCode);
+
+        let switched = runtime
+            .create_or_get_session(
+                &existing_thread,
+                HarnessSelection::Explicit(HarnessType::Nanocode),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("switch pinned session to nanocode");
+        assert_eq!(switched.session.harness_type, HarnessType::Nanocode);
+        assert!(switched.harness_switched);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn existing_session_keeps_harness_on_default_request_and_switches_on_explicit_override() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -9972,10 +11595,10 @@ mod adoption_tests {
         let kept = runtime
             .create_or_get_session(
                 &thread_key,
-                &HarnessType::Codex,
+                HarnessSelection::Default(HarnessType::Codex),
                 None,
                 Some(json!({})),
-                HarnessConflictPolicy::Restart,
+                HarnessConflictPolicy::Reject,
             )
             .await
             .expect("load earlier session");
@@ -9985,14 +11608,14 @@ mod adoption_tests {
         let switched = runtime
             .create_or_get_session(
                 &thread_key,
-                &HarnessType::Amp,
+                HarnessSelection::Explicit(HarnessType::Amp),
                 None,
                 Some(json!({})),
                 HarnessConflictPolicy::Restart,
             )
             .await
             .expect("switch earlier session");
-        assert_eq!(switched.session.harness_type, HarnessType::ClaudeCode);
+        assert_eq!(switched.session.harness_type, HarnessType::Amp);
         assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }
@@ -11152,12 +12775,6 @@ mod adoption_tests {
         reset_test_store(&store).await;
     }
 
-    fn requester_test_registrar(base_url: String) -> SessionRegistrar {
-        SessionRegistrar::new(centaur_iron_control::IronControlClient::new(
-            base_url, "test-key",
-        ))
-    }
-
     fn runtime_with_registrar(
         store: &PgSessionStore,
         backend: Arc<MockBackend>,
@@ -11198,19 +12815,18 @@ mod adoption_tests {
         let Some(store) = test_store().await else {
             return;
         };
+        let Some((registrar, console)) = console_registrar().await else {
+            return;
+        };
         let _serial = TEST_LOCK.lock().await;
-        let (base_url, requests, server) = spawn_execute_iron_control_stub().await;
-        let thread_key = ThreadKey::parse(format!(
-            "linear:issue-{}:s:sess-1",
-            uuid::Uuid::new_v4().simple()
-        ))
-        .unwrap();
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let slack_user = format!("U{}", unique[..10].to_uppercase());
+        let thread_key = ThreadKey::parse(format!("linear:issue-{unique}:s:sess-1")).unwrap();
 
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
         let (io, _stdout, _stdin) = mock_io();
         backend.push_io(io).await;
-        let runtime =
-            runtime_with_registrar(&store, backend.clone(), requester_test_registrar(base_url));
+        let runtime = runtime_with_registrar(&store, backend.clone(), registrar);
 
         runtime
             .create_or_get_session(
@@ -11226,7 +12842,7 @@ mod adoption_tests {
         let execution = execute_with_metadata(
             &runtime,
             &thread_key,
-            json!({"slack_user_id": "U1", "slack_team_id": "T123"}),
+            json!({"slack_user_id": slack_user, "slack_team_id": "T123"}),
         )
         .await;
         store
@@ -11236,92 +12852,35 @@ mod adoption_tests {
 
         let spec = backend.created_specs().pop().expect("created cold spec");
         assert_eq!(spec.iron_control_requester_principal, None);
-        assert!(
-            !requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|request| request.contains("slack-user")),
+        let slack_requesters: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM principals WHERE slack_user_id = $1")
+                .bind(&slack_user)
+                .fetch_one(&console)
+                .await
+                .unwrap();
+        assert_eq!(
+            slack_requesters, 0,
             "non-Slack executes must not upsert a Slack requester principal"
         );
-        server.abort();
         reset_test_store(&store).await;
     }
 
-    /// Minimal raw-TCP iron-control stub for execute-level requester tests:
-    /// principal lookups 404 (every upsert is a create), upserts return an OID
-    /// derived from the foreign id (``prn_<foreign_id>``) so assertions can
-    /// name the expected binding, and OID lookups echo the principal back.
-    async fn spawn_execute_iron_control_stub() -> (
-        String,
-        Arc<std::sync::Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut request = Vec::new();
-                let mut buf = [0u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => request.extend_from_slice(&buf[..read]),
-                    }
-                }
-                let request = String::from_utf8_lossy(&request);
-                let first_line = request.lines().next().unwrap_or_default();
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or_default();
-                let path = parts.next().unwrap_or_default();
-                seen.lock().unwrap().push(format!("{method} {path}"));
-                let (status_line, body) = execute_iron_control_stub_response(method, path);
-                let response = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len(),
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        (base_url, requests, handle)
-    }
-
-    fn execute_iron_control_stub_response(method: &str, path: &str) -> (&'static str, String) {
-        fn principal_body(id: &str, foreign_id: &str) -> String {
-            format!(
-                r#"{{"data":{{"id":"{id}","namespace":"default","foreign_id":"{foreign_id}","name":"stub","labels":{{}}}}}}"#
-            )
-        }
-        match method {
-            "GET" if path.starts_with("/api/v1/principals/lookup/") => {
-                ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
-            }
-            "GET" if path.starts_with("/api/v1/principals/prn_") => {
-                let id = path.rsplit('/').next().unwrap_or_default();
-                ("200 OK", principal_body(id, "stub"))
-            }
-            "PUT" if path.starts_with("/api/v1/principals/") => {
-                let foreign_id = path.rsplit('/').next().unwrap_or_default();
-                (
-                    "200 OK",
-                    principal_body(&format!("prn_{foreign_id}"), foreign_id),
-                )
-            }
-            "POST" if path.ends_with("/slack_channel_permissions") => {
-                ("200 OK", r#"{"data":{"ok":true}}"#.to_owned())
-            }
-            _ => (
-                "500 Internal Server Error",
-                r#"{"error":"unexpected"}"#.to_owned(),
-            ),
-        }
+    /// A real registrar on the Console test database. Without
+    /// `CONSOLE_DB_TEST_DATABASE_URL` the test skips locally and fails in CI.
+    async fn console_registrar() -> Option<(SessionRegistrar, sqlx::PgPool)> {
+        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CONSOLE_DB_TEST_DATABASE_URL must be set in CI"
+            );
+            eprintln!("skipping: CONSOLE_DB_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect to the Console test database");
+        let client = centaur_iron_control::IronControlClient::new(pool.clone());
+        Some((SessionRegistrar::new(client), pool))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12973,7 +14532,10 @@ mod adoption_tests {
         assert_eq!(failed.execution_id, execution.execution_id);
         assert_eq!(failed.status, ExecutionStatus::Failed);
         let error = failed.error.expect("failure recorded");
-        assert!(error.contains("503"), "unexpected error: {error}");
+        assert!(
+            error.contains("pool timed out"),
+            "unexpected error: {error}"
+        );
         assert_eq!(
             backend.opens(),
             0,

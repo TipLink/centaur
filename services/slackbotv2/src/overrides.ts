@@ -3,14 +3,14 @@ import { escapeRegExp } from './utils'
 
 /**
  * Inline message directives, restored from the v1 slackbot:
- *   --claude | --claude-code | --amp | --codex | --nanocodex | --pi | --omp
+ *   --claude | --claude-code | --amp | --codex | --nanocode | --pi | --omp
  *                                                  pick the harness for the thread
  *   --bedrock                                    codex via the AWS Bedrock provider
  *   --meta                                       codex via Meta AI direct
  *   --provider <name>                            codex via a configured provider
  *   --persona <id> (or --persona=<id>)           pick the persona independently
  *   --model <name> (or --model=<name>)           pick the model within that harness
- *   -rsn <effort> (or -rsn=<effort>)             per-turn reasoning effort (codex/nanocodex/claude-code/pi/omp)
+ *   -rsn <effort> (or -rsn=<effort>)             per-turn reasoning effort (codex/nanocode/claude-code/pi/omp)
  *   --fable | --opus | --sonnet | --haiku        model shortcuts (imply claude-code)
  *
  * Flags are stripped from the text before it reaches the agent. The harness
@@ -59,7 +59,7 @@ const HARNESS_FLAGS: Record<string, string> = {
   claudecode: 'claudecode',
   codex: 'codex',
   hermes: 'hermes',
-  nanocodex: 'nanocodex',
+  nanocode: 'nanocode',
   pi: 'pi',
   omp: 'omp'
 }
@@ -91,7 +91,9 @@ const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
     ])
   )
 
-const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocodex', 'pi', 'omp'])
+const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
+// Harnesses that can run OpenAI and Claude model IDs directly.
+const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
 const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
 const STRATEGY_REASONING_EFFORTS = new Set([
   'none',
@@ -133,6 +135,8 @@ const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
   'gpt-6-sol': 'codex',
   'gpt-6.1-sol': 'codex',
   'gpt-6.1-terra': 'codex',
+  'gpt-6.2-astra': 'codex',
+  'gpt-6.2-sol': 'codex',
   'gpt-6-luna': 'codex'
 }
 
@@ -276,9 +280,14 @@ export function validateStrategyOverrides(
   if (modelRaw) {
     const modelHarness = findConfiguredModel(modelRaw, provider) ? 'codex' : STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
     if (!modelHarness) return {}
-    if (harnessType && harnessType !== modelHarness) return {}
-    model = modelRaw.toLowerCase()
-    harnessType = modelHarness
+    if (harnessType && MULTI_PROVIDER_HARNESSES.has(harnessType)) {
+      if (modelHarness !== 'codex' && modelHarness !== 'claudecode') return {}
+      model = modelRaw.toLowerCase()
+    } else {
+      if (harnessType && harnessType !== modelHarness) return {}
+      model = modelRaw.toLowerCase()
+      harnessType = modelHarness
+    }
   }
 
   const reasoningRaw = cleanString(raw.reasoning)
@@ -288,7 +297,7 @@ export function validateStrategyOverrides(
     reasoning =
       harnessType === undefined ||
       harnessType === 'codex' ||
-      harnessType === 'nanocodex' ||
+      harnessType === 'nanocode' ||
       harnessType === 'pi' ||
       harnessType === 'omp'
         ? normalized
@@ -405,8 +414,15 @@ export function parseEnabledHarnesses(value: string | undefined): string[] | und
   return [...new Set(harnesses)]
 }
 
+// Unknown harnesses (for example one a thread pinned before it was removed)
+// count as disabled so callers fall back to the deployment default.
 export function isHarnessEnabled(harness: string, enabledHarnesses?: readonly string[]): boolean {
+  if (!STRATEGY_HARNESSES.has(harness)) return false
   return enabledHarnesses === undefined || enabledHarnesses.includes(harness)
+}
+
+export function isMultiProviderHarness(harness: string): boolean {
+  return MULTI_PROVIDER_HARNESSES.has(harness)
 }
 
 function resolveConfiguredSelection(overrides: HarnessOverrides, explicit = false): HarnessOverrides {
@@ -434,7 +450,7 @@ export function modelSelectionNames(model: string): string[] {
     names.push(versionedName, `gpt ${versionedName}`, `gpt${versionedName}`,
       `codex ${versionedName}`, `codex${versionedName}`)
     const defaults: Record<string, string> = {
-      'gpt-6.1-sol': 'sol', 'gpt-6.1-terra': 'terra', 'gpt-6-luna': 'luna', 'gpt-6-astra': 'astra'
+      'gpt-6.2-sol': 'sol', 'gpt-6.1-terra': 'terra', 'gpt-6-luna': 'luna', 'gpt-6.2-astra': 'astra'
     }
     if (defaults[model]) names.push(defaults[model])
   }

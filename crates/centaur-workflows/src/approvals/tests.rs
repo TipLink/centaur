@@ -48,14 +48,14 @@ async fn child_admission_uses_the_same_access_gate_without_enqueuing() {
         .unwrap();
     let client = Client::from_pool_with_options(pool, ClientOptions::default()).unwrap();
     let policies = Arc::new(BTreeMap::from([("action".into(), policy())]));
-    let clients = WorkflowQueueClients {
-        approval_policies: policies.clone(),
-        workflow_host_sandbox: None,
-        standard: client.clone(),
-        slack_live: client.clone(),
-        etl: client.clone(),
-        etl_backfill: client,
-    };
+    let mut sandbox = WorkflowHostSandboxRuntime::new(
+        SandboxRuntime::backend(
+            Arc::new(execution::SlowBackend::new(Duration::ZERO, false)),
+            SandboxSpec::new("fixture"),
+        ),
+        SandboxSpec::new("fixture"),
+    );
+    sandbox.approval_policies = policies.clone();
     let parent = WorkflowTaskInput {
         workflow_name: "ordinary".into(),
         input: json!({}),
@@ -80,11 +80,12 @@ async fn child_admission_uses_the_same_access_gate_without_enqueuing() {
         DECISION_WORKFLOW,
         "centaur_approval_future",
     ] {
-        assert!(clients.ensure_public_workflow(name).is_err());
+        assert!(sandbox.ensure_public_workflow(name).is_err());
         let result = start_python_child_workflow(
             &json!({"workflow_name":name,"input":{}}),
             &parent,
-            &clients,
+            &sandbox,
+            &client,
         )
         .await;
         assert!(matches!(result, Err(WorkflowRuntimeError::Disabled(_))));

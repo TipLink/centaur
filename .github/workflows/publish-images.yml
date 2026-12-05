@@ -110,8 +110,7 @@ jobs:
             centaur-githubbot \
             centaur-teamsbot \
             centaur-agent \
-            centaur-iron-proxy \
-            centaur-console; do
+            centaur-iron-proxy; do
             bash .github/scripts/verify-registry-tag-absent.sh \
               "${IMAGE_NAMESPACE}/${image}" "$REVIEWED_TAG"
           done
@@ -272,7 +271,6 @@ jobs:
           - image: centaur-linearbot
           - image: centaur-agent
           - image: centaur-iron-proxy
-          - image: centaur-console
           - image: centaur-discordbot
           - image: centaur-githubbot
           - image: centaur-teamsbot
@@ -438,13 +436,13 @@ jobs:
               >> centaur-release.tsv
           done <<'COMPONENTS'
           api-rs	centaur-api-rs
+          company-context	centaur-company-context
           proxy-sync	centaur-proxy-sync
           codemode	centaur-codemode
           token-broker	centaur-token-broker
           slackbotv2	centaur-slackbotv2
           sandbox	centaur-agent
           iron-proxy	centaur-iron-proxy
-          console	centaur-console
           COMPONENTS
 
       - name: Upload release descriptor

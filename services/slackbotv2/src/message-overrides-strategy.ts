@@ -31,11 +31,11 @@ const INSTRUCTIONS = [
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
 // while ignoring longer words such as "solve" or "terraform".
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocodex|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
 
 type Choice = { description?: string; value: string }
 
-const HARNESS_CHOICES: Choice[] = ['codex', 'claudecode', 'amp', 'nanocodex', 'pi', 'omp'].map(
+const HARNESS_CHOICES: Choice[] = ['codex', 'claudecode', 'amp', 'nanocode', 'pi', 'omp'].map(
   value => ({ value })
 )
 
@@ -91,10 +91,12 @@ const MODEL_CHOICES: Choice[] = [
   { value: 'gpt-5.6-luna', description: 'Only when the user says "5.6 luna".' },
   { value: 'gpt-5.6-sol', description: 'Only when the user says "5.6 sol".' },
   { value: 'gpt-5.6-terra', description: 'Only when the user says "5.6 terra".' },
-  { value: 'gpt-6-astra', description: 'Astra: plain "astra".' },
-  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1).' },
-  { value: 'gpt-6.1-sol', description: 'Sol: plain "sol", "the sol model", or "6.1 sol".' },
+  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2).' },
+  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1 or 6.2).' },
+  { value: 'gpt-6.1-sol', description: 'Only when the user says "6.1 sol".' },
   { value: 'gpt-6.1-terra', description: 'Terra: plain "terra" or "6.1 terra".' },
+  { value: 'gpt-6.2-astra', description: 'Astra: plain "astra" or "6.2 astra".' },
+  { value: 'gpt-6.2-sol', description: 'Sol: plain "sol", "the sol model", or "6.2 sol".' },
   { value: 'gpt-6-luna', description: 'Luna: plain "luna" or "6 luna".' }
 ]
 

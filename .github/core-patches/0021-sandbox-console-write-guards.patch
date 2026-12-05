@@ -1,0 +1,264 @@
+diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
+index 196ec783dd3ec3745de9607b434a9f9121a3e614..737b1b1a2d6ce326258b67f7ef5fbd678f0b5e86 100644
+--- a/crates/centaur-api-server/src/args.rs
++++ b/crates/centaur-api-server/src/args.rs
+@@ -352,6 +352,16 @@ impl Args {
+             self.console_session.session_secret.as_deref(),
+             self.console_session.public_url.as_deref(),
+         )
++        .map(|config| {
++            config.map(|config| {
++                config.with_sandbox_write_guards(
++                    self.console_session.disable_sandbox_console_admin,
++                    self.console_session
++                        .sandbox_scheduled_task_create_host
++                        .as_deref(),
++                )
++            })
++        })
+         .map_err(|error| ServerError::UnsupportedConfig(error.to_string()))
+     }
+ 
+@@ -425,6 +435,12 @@ struct ConsoleSessionArgs {
+         hide_env_values = true
+     )]
+     session_secret: Option<String>,
++    /// Refuse delegated sandbox credentials on Console routes.
++    #[arg(long, env = "CENTAUR_DISABLE_SANDBOX_CONSOLE_ADMIN", default_value_t = false, action = clap::ArgAction::Set)]
++    disable_sandbox_console_admin: bool,
++    /// Required Host hostname for sandbox scheduled-task creation.
++    #[arg(long, env = "CENTAUR_SANDBOX_SCHEDULED_TASK_CREATE_HOST")]
++    sandbox_scheduled_task_create_host: Option<String>,
+     /// Console's public origin, used to validate `Origin` on writes.
+     #[arg(long = "console-public-url", env = "CENTAUR_CONSOLE_PUBLIC_URL")]
+     public_url: Option<String>,
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 8edc8ba6e0b2b32c7a902d7c1763b71b0a517a99..0495000f428206a347c12f551aa48d016ddd075a 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -11,8 +11,8 @@
+ use active_record_encryption::ActiveRecordEncryption;
+ use axum::{
+     Json,
+-    extract::{Path, State},
+-    http::StatusCode,
++    extract::{FromRequestParts, Path, State},
++    http::{StatusCode, header::HOST, request::Parts},
+     response::{IntoResponse, Response},
+     routing::{get, post},
+ };
+@@ -571,7 +571,48 @@ async fn sandbox_show(
+     ))
+ }
+ 
++/// Check the route before extracting the task body or performing any writes.
++struct ScheduledTaskCreateHost;
++
++impl FromRequestParts<AppState> for ScheduledTaskCreateHost {
++    type Rejection = ApiError;
++
++    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
++        let Some(expected) = state
++            .console_session()
++            .and_then(|config| config.sandbox_scheduled_task_create_host.as_deref())
++        else {
++            return Ok(Self);
++        };
++        let mut hosts = parts.headers.get_all(HOST).iter();
++        let hostname = hosts
++            .next()
++            .and_then(|header| header.to_str().ok())
++            .and_then(|host| match host.split_once(':') {
++                Some((hostname, port))
++                    if port.parse::<u16>().is_ok() && port.bytes().all(|b| b.is_ascii_digit()) =>
++                {
++                    Some(hostname)
++                }
++                Some(_) => None,
++                None => Some(host),
++            });
++        if !expected.is_empty()
++            && hosts.next().is_none()
++            && hostname
++                .is_some_and(|host| host.trim_end_matches('.').eq_ignore_ascii_case(expected))
++        {
++            Ok(Self)
++        } else {
++            Err(ApiError::Forbidden(
++                "scheduled task creation is disabled on this host".into(),
++            ))
++        }
++    }
++}
++
+ async fn sandbox_create(
++    _: ScheduledTaskCreateHost,
+     State(state): State<AppState>,
+     context: SandboxContext,
+     ConsoleData(data): ConsoleData<SandboxTaskData>,
+diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
+index 249fbf7e7e5147ac7b4cfb5e71c601039694199e..84981c2034e121fad7b8adf2075fb9766dd5754d 100644
+--- a/crates/centaur-api-server/src/console/guard.rs
++++ b/crates/centaur-api-server/src/console/guard.rs
+@@ -275,6 +275,19 @@ async fn authorize_bearer(
+         .or_else(SandboxJwtConfig::from_env);
+     match authenticate_sandbox(&guard.state, request.headers(), sandbox_config).await {
+         Ok(SandboxAuthentication::Authenticated(caller)) => {
++            if surface == Surface::Console
++                && caller.sandbox().is_some()
++                && guard
++                    .state
++                    .console_session()
++                    .is_some_and(|config| config.disable_sandbox_console_admin)
++            {
++                record_outcome(caller.class().as_str(), "forbidden");
++                return ApiError::Forbidden(
++                    "sandbox delegation is disabled on Console routes".into(),
++                )
++                .into_response();
++            }
+             return finish(request, next, required, *caller).await;
+         }
+         Ok(SandboxAuthentication::Invalid) => {
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index b4b69bdd63106c97a0916cc4c9b2ac2bb4766fa2..400c69164b4a1f847cb1d12d6d9bfcc9d96c1c93 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -173,6 +173,10 @@ async fn insert_user(
+ }
+ 
+ fn app(fixture: &Fixture) -> Router {
++    app_with_guards(fixture, false, None)
++}
++
++fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&str>) -> Router {
+     let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+         .with_console_db(fixture.pool.clone())
+         .with_console_write_db(fixture.pool.clone())
+@@ -183,6 +187,7 @@ fn app(fixture: &Fixture) -> Router {
+             )
+             .unwrap()
+             .unwrap()
++            .with_sandbox_write_guards(disable_admin, create_host)
+             .with_sandbox_jwt(
+                 SandboxJwtConfig::new(
+                     JWT_SECRET,
+@@ -1401,6 +1406,80 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
+     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+ }
+ 
++#[tokio::test]
++async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let principal = fixture
++        .principal("slack_dm", Some("T12345678"), fixture.admin)
++        .await;
++    let channel = format!("C{}", fixture.unique.to_ascii_uppercase());
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
++         VALUES ('T12345678', $1, 'general', 'U12345678', false, true, false, now(), now())",
++    )
++    .bind(&channel)
++    .execute(&fixture.pool)
++    .await
++    .unwrap();
++    let (proxy_id, sandbox) = fixture.proxy(principal).await;
++    let claims = sandbox_claims(
++        &oid("prx", proxy_id),
++        &sandbox,
++        &oid("prn", principal),
++        time::OffsetDateTime::now_utc().unix_timestamp(),
++    );
++    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &claims));
++    let guarded = app_with_guards(&fixture, true, Some(" Console-Native "));
++    let default = app(&fixture);
++    for (router, status) in [
++        (&guarded, StatusCode::FORBIDDEN),
++        (&default, StatusCode::OK),
++    ] {
++        let req = request(
++            Method::GET,
++            "/api/v1/console/roles",
++            &[("authorization", &auth)],
++            Body::empty(),
++        );
++        assert_eq!(send(router, req).await.status(), status);
++    }
++    let key = format!("iak_{}", fixture.unique);
++    fixture.api_key(fixture.admin, &key, false).await;
++    let req = request(
++        Method::GET,
++        "/api/v1/api_keys",
++        &[("authorization", &format!("Bearer {key}"))],
++        Body::empty(),
++    );
++    assert_eq!(send(&guarded, req).await.status(), StatusCode::OK);
++    for (router, host, status) in [
++        (&guarded, Some("api-rs:8080"), StatusCode::FORBIDDEN),
++        (&guarded, None, StatusCode::FORBIDDEN),
++        (&guarded, Some("CONSOLE-native.:3000"), StatusCode::CREATED),
++        (&default, None, StatusCode::CREATED),
++    ] {
++        let data = json!({"data": {"name": unique(), "prompt": "test", "cron_expression": "0 9 * * *", "enabled": false, "delivery_channel": channel}});
++        let mut req = request(
++            Method::POST,
++            "/api/v1/sandbox/scheduled_tasks",
++            &[
++                ("authorization", &auth),
++                ("content-type", "application/json"),
++            ],
++            Body::from(data.to_string()),
++        );
++        req.headers_mut().remove(header::HOST);
++        if let Some(host) = host {
++            req.headers_mut()
++                .insert(header::HOST, host.parse().unwrap());
++        }
++        let response = send(router, req).await;
++        assert_eq!(response.status(), status, "{:?}", json_body(response).await);
++    }
++}
++
+ #[tokio::test]
+ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
+     let Some(fixture) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/console_session.rs b/crates/centaur-api-server/src/console_session.rs
+index 35d60a8f93a0787822403ace46cf2e1604945282..9588da1e6d48afb4f5cc25da771dc5f7480a58e2 100644
+--- a/crates/centaur-api-server/src/console_session.rs
++++ b/crates/centaur-api-server/src/console_session.rs
+@@ -40,6 +40,8 @@ pub struct ConsoleSessionConfig {
+     cookie: SessionCookieConfig,
+     public_origin: String,
+     sandbox_jwt: Option<SandboxJwtConfig>,
++    pub(crate) disable_sandbox_console_admin: bool,
++    pub(crate) sandbox_scheduled_task_create_host: Option<String>,
+ }
+ 
+ impl fmt::Debug for ConsoleSessionConfig {
+@@ -82,11 +84,24 @@ impl ConsoleSessionConfig {
+                     cookie: SessionCookieConfig::new(session_secret, secure),
+                     public_origin,
+                     sandbox_jwt: None,
++                    disable_sandbox_console_admin: false,
++                    sandbox_scheduled_task_create_host: None,
+                 }))
+             }
+         }
+     }
+ 
++    pub fn with_sandbox_write_guards(
++        mut self,
++        disable_admin: bool,
++        create_host: Option<&str>,
++    ) -> Self {
++        self.disable_sandbox_console_admin = disable_admin;
++        self.sandbox_scheduled_task_create_host =
++            create_host.map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase());
++        self
++    }
++
+     pub(crate) fn public_origin(&self) -> &str {
+         &self.public_origin
+     }

@@ -12,23 +12,24 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
-from itertools import chain
 from pathlib import Path
 
 REPOSITORY_VISIBILITIES = {"private", "public"}
 PUBLIC_REPOSITORY_VISIBILITY = "public"
 PRIVATE_REPOSITORY_VISIBILITY = "private"
-GIT_LOCK_NAMES = (
+# Lock files git leaves in a repository's git dir when it is killed mid-write.
+GIT_LOCK_FILES = (
     "index.lock",
     "HEAD.lock",
-    "packed-refs.lock",
-    "shallow.lock",
-    "config.lock",
     "ORIG_HEAD.lock",
     "FETCH_HEAD.lock",
+    "config.lock",
+    "packed-refs.lock",
+    "shallow.lock",
 )
 # Leave time for kubelet's default 30-second termination grace.
 GIT_SHUTDOWN_GRACE_SECONDS = 5
@@ -130,14 +131,14 @@ class RepoCacheSync:
         self.github_token_file = github_token_file
         self.git_env: dict[str, str] | None = None
         self.ready_file = self.cache_dir / ".repo-cache-ready"
-        self.shutdown_requested = False
+        self._stop = threading.Event()
         self.writer_fd: int | None = None
 
     def request_shutdown(self, _signum: int, _frame: object) -> None:
-        self.shutdown_requested = True
+        self._stop.set()
 
     def _check_shutdown(self) -> None:
-        if self.shutdown_requested:
+        if self._stop.is_set():
             raise ShutdownRequested()
 
     @contextmanager
@@ -164,7 +165,7 @@ class RepoCacheSync:
         finally:
             os.close(fd)
 
-    def _recover_git_locks(self, target: Path) -> None:
+    def clear_stale_git_locks(self, target: Path) -> None:
         git_dir = target / ".git"
         if target.is_symlink() or git_dir.is_symlink():
             raise RuntimeError(
@@ -178,9 +179,10 @@ class RepoCacheSync:
         if refs.is_symlink():
             raise RuntimeError(f"Refusing symlinked Git refs: {refs}")
         # rglob does not descend into symlinked subdirectories of refs.
-        for lock in chain(
-            (git_dir / name for name in GIT_LOCK_NAMES), refs.rglob("*.lock")
-        ):
+        locks = [git_dir / name for name in GIT_LOCK_FILES]
+        if refs.is_dir():
+            locks.extend(refs.rglob("*.lock"))
+        for lock in locks:
             self._check_shutdown()
             try:
                 mode = lock.lstat().st_mode
@@ -310,10 +312,10 @@ class RepoCacheSync:
             # If PID 1 dies mid-write, the surviving Git writer still holds the flock.
             pass_fds=() if self.writer_fd is None else (self.writer_fd,),
         ) as process:
-            while not self.shutdown_requested:
+            while not self._stop.is_set():
                 try:
                     stdout, stderr = process.communicate(timeout=STOP_POLL_SECONDS)
-                    if self.shutdown_requested:
+                    if self._stop.is_set():
                         break
                     if process.returncode:
                         raise GitError(label, stderr)
@@ -323,9 +325,14 @@ class RepoCacheSync:
             # Git can spawn helpers which keep writing or hold its output pipes.
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGTERM)
+            grace_end = time.monotonic() + GIT_SHUTDOWN_GRACE_SECONDS
             with suppress(subprocess.TimeoutExpired):
                 process.communicate(timeout=GIT_SHUTDOWN_GRACE_SECONDS)
             with suppress(ProcessLookupError):
+                # A helper can close its pipes and outlive the Git leader.
+                while (remaining := grace_end - time.monotonic()) > 0:
+                    os.killpg(process.pid, 0)
+                    time.sleep(min(STOP_POLL_SECONDS, remaining))
                 os.killpg(process.pid, signal.SIGKILL)
             # A detached helper can keep a pipe open beyond the pod grace period.
             # Reap Git itself; Popen closes our pipe ends on exit.
@@ -417,8 +424,10 @@ class RepoCacheSync:
         target = self.repository_target(repo)
         tmp = target.with_name(f"{target.name}.tmp")
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            raise RuntimeError(f"Refusing symlinked cache checkout: {target}")
         self.migrate_existing_checkout(repo, target)
-        self._recover_git_locks(target)
+        self.clear_stale_git_locks(target)
 
         existing = (target / ".git").is_dir() and self._git_ok(
             target, "rev-parse", "--git-dir"
@@ -509,6 +518,7 @@ class RepoCacheSync:
     def _sync_once(self) -> bool:
         sync_ok = True
         for repo in self.repositories:
+            self._check_shutdown()
             try:
                 self._sync_repo(repo)
             except ShutdownRequested:
@@ -517,11 +527,11 @@ class RepoCacheSync:
             except Exception as exc:
                 print(f"Failed to sync {repo}: {exc}", file=sys.stderr, flush=True)
                 sync_ok = False
-        if sync_ok and not self.shutdown_requested:
+        if sync_ok and not self._stop.is_set():
             self.write_ready()
         else:
             _remove_path(self.ready_file)
-        return sync_ok and not self.shutdown_requested
+        return sync_ok and not self._stop.is_set()
 
     def run_forever(self) -> int:
         os.umask(0o022)
@@ -535,14 +545,9 @@ class RepoCacheSync:
                 _remove_path(self.ready_file)
                 try:
                     self.configure_git()
-                    while not self.shutdown_requested:
+                    while not self._stop.is_set():
                         self._sync_once()
-                        wake_at = time.monotonic() + self.sync_interval_seconds
-                        while not self.shutdown_requested:
-                            remaining = wake_at - time.monotonic()
-                            if remaining <= 0:
-                                break
-                            time.sleep(min(STOP_POLL_SECONDS, remaining))
+                        self._stop.wait(self.sync_interval_seconds)
                 finally:
                     _remove_path(self.ready_file)
         except CacheWriterBusy as exc:

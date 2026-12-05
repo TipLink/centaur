@@ -1,9 +1,9 @@
 diff --git a/services/workflow-python/tests/test_workflow_host.py b/services/workflow-python/tests/test_workflow_host.py
-index 1484a105..719db1ad 100644
+index 3de6fdf3d3632a19bcfd0f84334662253b9f49a2..b68043d88f8e1ceb310eedf38d9081581eb060ed 100644
 --- a/services/workflow-python/tests/test_workflow_host.py
 +++ b/services/workflow-python/tests/test_workflow_host.py
-@@ -13,7 +13,7 @@ import types
- import unittest
+@@ -16,7 +16,7 @@ import urllib.error
+ import urllib.request
  from collections.abc import Iterator
  from pathlib import Path
 -from unittest.mock import patch
@@ -11,7 +11,7 @@ index 1484a105..719db1ad 100644
  
  
  def load_workflow_host():
-@@ -476,8 +476,8 @@ class WorkflowHostTests(unittest.TestCase):
+@@ -531,8 +531,8 @@ class WorkflowHostTests(unittest.TestCase):
          sleeps = []
          pool = FakePool()
  
@@ -22,7 +22,7 @@ index 1484a105..719db1ad 100644
              if len(calls) < 3:
                  raise ConnectionRefusedError("postgres is still starting")
              return pool
-@@ -488,16 +488,83 @@ class WorkflowHostTests(unittest.TestCase):
+@@ -543,16 +543,83 @@ class WorkflowHostTests(unittest.TestCase):
          fake_asyncpg = types.SimpleNamespace(create_pool=create_pool)
  
          with (
@@ -109,10 +109,10 @@ index 1484a105..719db1ad 100644
          host = load_workflow_host()
          pool = FakePool()
 diff --git a/services/workflow-python/workflow_host.py b/services/workflow-python/workflow_host.py
-index 3daf274f..343db27b 100644
+index ddd4d0985af334336b43430805630ee73fc8c148..c3ed309a8d12e485f9a44d3baa42cabeda07c2e2 100644
 --- a/services/workflow-python/workflow_host.py
 +++ b/services/workflow-python/workflow_host.py
-@@ -270,6 +270,19 @@ def coerce_input(raw: Any, input_cls: type | None) -> Any:
+@@ -288,6 +288,19 @@ def coerce_input(raw: Any, input_cls: type | None) -> Any:
          return raw
  
  
@@ -132,7 +132,7 @@ index 3daf274f..343db27b 100644
  async def create_pool() -> Any:
      database_url = os.getenv("DATABASE_URL", "").strip()
      if not database_url:
-@@ -279,10 +292,20 @@ async def create_pool() -> Any:
+@@ -297,10 +310,20 @@ async def create_pool() -> Any:
      except ImportError:
          return None
  

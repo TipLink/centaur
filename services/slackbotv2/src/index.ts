@@ -37,7 +37,7 @@ import { conflateChatSdkStream } from './conflate'
 import {
   buildGenerativeUiCard,
   extractGenerativeUiBlocks,
-  generativeUiBlockAsCode,
+  GENERATIVE_UI_FAILED_NOTE,
   generativeUiNoteFingerprint,
   GenerativeUiSpecError,
   generativeUiTurnNote,
@@ -103,6 +103,7 @@ import {
   extractMessageOverrides,
   extractPersonaOverride,
   isHarnessEnabled,
+  isMultiProviderHarness,
   namesRequestedSelection,
   validateStrategyOverrides,
   type HarnessOverrides
@@ -1640,10 +1641,15 @@ function createDefaultState(options: SlackbotV2Options, logger: Logger): StateAd
   // while the pod's network is still being programmed at startup). With no
   // listener, node-postgres rethrows it as an uncaught exception and the process
   // crashes/spews. Logging and swallowing lets the pool reconnect on the next query.
-  const pool = new pg.Pool({ connectionString: options.postgresUrl })
-  pool.on('error', error => {
-    stateLogger.warn('postgres pool error', { error: errorMessage(error) })
-  })
+  const pool =
+    options.postgresPool ??
+    (() => {
+      const owned = new pg.Pool({ connectionString: options.postgresUrl })
+      owned.on('error', error => {
+        stateLogger.warn('postgres pool error', { error: errorMessage(error) })
+      })
+      return owned
+    })()
   return createPostgresState({
     client: pool,
     keyPrefix: options.stateKeyPrefix ?? 'centaur-slackbotv2',
@@ -2228,10 +2234,15 @@ async function syncThreadMessageToSession(
   const selectedHarnessType =
     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
-  const modelHarness = validateStrategyOverrides({
+  const rawModelHarness = validateStrategyOverrides({
     model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
       ? undefined : effectiveOverrides.model ?? channelDefault?.model
-  }).harnessType ?? selectedHarnessType
+  }).harnessType
+  const modelHarness =
+    isMultiProviderHarness(selectedHarnessType) &&
+    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode')
+      ? selectedHarnessType
+      : rawModelHarness ?? selectedHarnessType
   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'
@@ -2249,7 +2260,11 @@ async function syncThreadMessageToSession(
       fallback_harness: fallbackHarness
     })
   }
-  const resolvedHarnessType = effectiveOverrides.harnessType ?? channelDefault?.harnessType
+  // Only explicit user/sticky selections override persona defaults or restart
+  // existing threads; a channel default harness rides default_harness_type.
+  const explicitHarnessType = effectiveOverrides.harnessType
+  const defaultHarnessType = channelDefault?.harnessType ?? input.options.defaultHarnessType
+  const effectiveHarnessType = explicitHarnessType ?? defaultHarnessType ?? 'codex'
   // A `null` sticky model/provider is a tombstone from a harness switch: honor
   // it, don't re-pair a stale channel default with the new harness. Only
   // `undefined` (never set) falls through to the channel default.
@@ -2277,7 +2292,7 @@ async function syncThreadMessageToSession(
         : overrides.personaId
           ? 'flag'
           : 'channel'
-  const effectiveHarnessType = resolvedHarnessType ?? input.options.defaultHarnessType ?? 'codex'
+
   // Without an explicit override or channel default the harness runs its
   // configured default (CLAUDE_MODEL/CODEX_MODEL, else the baked harness
   // config); show and record that instead of dropping the model entirely.
@@ -2410,7 +2425,8 @@ async function syncThreadMessageToSession(
     executeMessage: shouldStartExecution ? serializedMessage : undefined,
     // Sticky harness changes only apply when a message starts an execution;
     // restarting the thread out from under an active execution would kill it.
-    harnessType: shouldStartExecution ? resolvedHarnessType : undefined,
+    harnessType: shouldStartExecution ? explicitHarnessType : undefined,
+    defaultHarnessType: shouldStartExecution ? defaultHarnessType : undefined,
     metadataHarnessType: shouldStartExecution ? effectiveHarnessType : undefined,
     messages: messagesToAppend,
     model: shouldStartExecution ? resolvedModel : undefined,
@@ -2662,11 +2678,12 @@ async function syncThreadMessageToSession(
         }
         const harnessType = outcome.harnessType ?? effectiveHarnessType
         forwardInput.metadataHarnessType = harnessType
-        // A persona-pinned model overrides any model or provider selection.
+        // A persona- or bot-pinned model/thinking level overrides any selection.
         const personaModel = outcome.personaModel
+        const pinnedThinkingLevel = outcome.pinnedThinkingLevel
         let model = effectiveModel
         let reasoning = effectiveReasoning
-        if (harnessType !== effectiveHarnessType || personaModel) {
+        if (harnessType !== effectiveHarnessType || personaModel || pinnedThinkingLevel) {
           model =
             personaModel ??
             resolvedModel ??
@@ -2674,12 +2691,15 @@ async function syncThreadMessageToSession(
           // Validate the raw request: resolvedReasoning was filtered against
           // the model expected before the session resolved.
           const provider = personaModel ? undefined : resolvedProvider
-          const modelReasoning = reasoningForModel(harnessType, model, requestedReasoning, provider)
-          reasoning = harnessType === 'codex' && findConfiguredModel(model, provider)
-            ? modelReasoning
-            : effectiveReasoningForHarness(
-              harnessType, modelReasoning, input.options.harnessDefaultReasoning
-            )
+          const modelReasoning = pinnedThinkingLevel
+            ? undefined
+            : reasoningForModel(harnessType, model, requestedReasoning, provider)
+          reasoning = pinnedThinkingLevel
+            ?? (harnessType === 'codex' && findConfiguredModel(model, provider)
+              ? modelReasoning
+              : effectiveReasoningForHarness(
+                harnessType, modelReasoning, input.options.harnessDefaultReasoning
+              ))
           forwardInput.metadataModel = model
           forwardInput.reasoning = modelReasoning
           if (personaModel) {
@@ -2690,6 +2710,7 @@ async function syncThreadMessageToSession(
           }
           traceLog(input.options, 'slackbotv2_session_harness_resolved', trace, {
             persona_model: personaModel,
+            pinned_thinking_level: pinnedThinkingLevel,
             requested_harness_type: effectiveHarnessType,
             resolved_harness_type: harnessType
           })
@@ -3216,19 +3237,18 @@ async function renderFallbackFinalAnswer(
       })
       return { lastEventId }
     }
-    // With generative UI on, a valid json-render block leaves the markdown and
-    // becomes a card posted after it; a rejected block stays in the markdown
-    // as code so nothing is lost.
+    // With generative UI on, json-render blocks always leave the markdown: a
+    // valid one becomes a card posted after it, a rejected one is dropped (the
+    // logs keep the reason) so a raw spec never reaches the reader.
     const generativeUi = generativeUiEnabled(options) && !source.plainTextOnly
       ? extractGenerativeUiBlocks(text)
       : undefined
-    let markdownText = text
+    let markdownText = generativeUi && generativeUi.blockCount > 0 ? generativeUi.markdown : text
     let card: CardElement | undefined
     let cardBlock: string | undefined
     if (generativeUi?.block !== undefined) {
       try {
         card = buildGenerativeUiCard(generativeUi.block, options.generativeUi?.limits)
-        markdownText = generativeUi.markdown
         cardBlock = generativeUi.block
       } catch (error) {
         recordGenerativeUiRejection(generativeUiFailure(error), generativeUi.block, options, trace)
@@ -3245,8 +3265,8 @@ async function renderFallbackFinalAnswer(
     let cardOnlyPosted = false
     if (card && cardBlock !== undefined && !markdownText.trim()) {
       // The answer was only a card: it takes the place of the markdown post.
-      // A Slack rejection or timeout falls back to the block as code below,
-      // so the answer is never lost.
+      // A Slack rejection or timeout falls back to a short note below, so the
+      // thread never ends on an empty reply.
       const onlyCard = card
       try {
         const sent = await withSlackApiTimeout(options, 'post generative ui card', () =>
@@ -3268,9 +3288,11 @@ async function renderFallbackFinalAnswer(
           options,
           trace
         )
-        markdownText = generativeUiBlockAsCode(cardBlock)
       }
       card = undefined
+    }
+    if (!cardOnlyPosted && generativeUi && generativeUi.blockCount > 0 && !markdownText.trim()) {
+      markdownText = GENERATIVE_UI_FAILED_NOTE
     }
     if (!cardOnlyPosted) {
       const fallbackMarkdown = truncateSlackText(
@@ -4139,8 +4161,9 @@ function generativeUiFailure(error: unknown): GenerativeUiFailure {
 
 /**
  * Posts the card for the json-render block captured while the answer
- * streamed, or the block as a code block when it cannot become a card. The
- * prose is already in Slack by now, so nothing here fails the render.
+ * streamed. A block that cannot become a card is dropped; only an answer with
+ * no prose gets a short note instead. The prose is already in Slack by now,
+ * so nothing here fails the render.
  */
 async function deliverGenerativeUiCard(
   thread: Thread,
@@ -4152,11 +4175,12 @@ async function deliverGenerativeUiCard(
   // Take the blocks so a second call for the same render posts nothing.
   const blocks = capture.blocks.splice(0)
   const block = blocks[0]!
+  const proseEmitted = capture.proseEmitted === true
   if (blocks.length > 1) {
-    // Only the first block left the stream; the others rendered as code.
-    await postRejectedGenerativeUiBlock(
+    await rejectGenerativeUiCard(
       thread,
       block,
+      proseEmitted,
       { reason: 'multiple_blocks', issues: [`${blocks.length} json-render blocks in one answer`] },
       options,
       trace
@@ -4167,19 +4191,23 @@ async function deliverGenerativeUiCard(
   try {
     card = buildGenerativeUiCard(block, options.generativeUi?.limits)
   } catch (error) {
-    await postRejectedGenerativeUiBlock(thread, block, generativeUiFailure(error), options, trace)
+    await rejectGenerativeUiCard(thread, block, proseEmitted, generativeUiFailure(error), options, trace)
     return
   }
-  await postGenerativeUiCard(thread, card, block, options, trace)
+  await postGenerativeUiCard(thread, card, block, options, trace, proseEmitted)
 }
 
-/** Posts a validated card; a Slack rejection falls back to the block as code. */
+/**
+ * Posts a validated card. A Slack rejection drops it, with a short note only
+ * when the answer has no prose (`proseEmitted` false).
+ */
 async function postGenerativeUiCard(
   thread: Thread,
   card: CardElement,
   block: string,
   options: SlackbotV2Options,
-  trace?: SlackbotV2Trace
+  trace?: SlackbotV2Trace,
+  proseEmitted = true
 ): Promise<string | undefined> {
   try {
     const sent = await withSlackApiTimeout(options, 'post generative ui card', () => thread.post(card))
@@ -4190,9 +4218,10 @@ async function postGenerativeUiCard(
     })
     return sent?.id
   } catch (error) {
-    await postRejectedGenerativeUiBlock(
+    await rejectGenerativeUiCard(
       thread,
       block,
+      proseEmitted,
       { reason: 'post_failed', issues: [errorMessage(error)] },
       options,
       trace
@@ -4222,23 +4251,19 @@ function recordGenerativeUiRejection(
   )
 }
 
-async function postRejectedGenerativeUiBlock(
+async function rejectGenerativeUiCard(
   thread: Thread,
   block: string,
+  proseEmitted: boolean,
   failure: GenerativeUiFailure,
   options: SlackbotV2Options,
   trace?: SlackbotV2Trace
 ): Promise<void> {
   recordGenerativeUiRejection(failure, block, options, trace)
+  if (proseEmitted) return
   try {
     await withSlackApiTimeout(options, 'post generative ui fallback', () =>
-      thread.post({
-        markdown: truncateSlackText(
-          generativeUiBlockAsCode(block),
-          SLACK_FALLBACK_MARKDOWN_MAX_CHARS,
-          'json-render block'
-        )
-      })
+      thread.post({ markdown: GENERATIVE_UI_FAILED_NOTE })
     )
   } catch (error) {
     traceLog(
@@ -5078,10 +5103,12 @@ function slackFileAttachment(
   teamId: string
 ): Attachment {
   const url = stringField(file.url_private_download) || stringField(file.url_private)
+  const fileId = stringField(file.id)
   const mimeType = stringField(file.mimetype)
   const fetchMetadata: Record<string, string> = {}
   if (url) fetchMetadata.url = url
   if (teamId) fetchMetadata.teamId = teamId
+  if (fileId) fetchMetadata.fileId = fileId
   return {
     fetchData: url ? () => fetchSlackFile(options, url) : undefined,
     fetchMetadata: Object.keys(fetchMetadata).length > 0 ? fetchMetadata : undefined,

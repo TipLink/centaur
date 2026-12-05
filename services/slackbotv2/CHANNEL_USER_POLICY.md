@@ -15,6 +15,11 @@ retries, but never reach session creation, append, execution or late-file repair
 The SDK still verifies Slack signatures for accepted requests. The message
 callback also checks the normalized actor before handoff.
 
+The policy and the thread ownership below belong to the default bot. A named
+bot (one served from `/api/slack/bots`) shares the default bot's channels but
+keeps its own sessions, so it ignores every event from a protected channel,
+including those from listed users.
+
 This policy controls Slack ingress, not direct API calls, Console access or
 provider workflows. Those need their own authorization; a signed provider
 webhook may deliberately start an automated session without granting it AWS

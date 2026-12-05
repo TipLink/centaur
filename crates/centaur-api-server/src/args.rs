@@ -13,8 +13,12 @@ use std::{
 use std::os::unix::fs::PermissionsExt;
 
 use centaur_api_server::{
-    DiscoveredToolProxyFragment, SandboxRuntime, ToolDiscoveryConfig, discover_persona_registry,
-    discover_tool_proxy_fragment,
+    ConsoleSessionConfig, DiscoveredToolProxyFragment, HandsRuntime, SandboxRuntime,
+    ToolDiscoveryConfig, discover_persona_registry, discover_tool_proxy_fragment,
+};
+use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
+use centaur_hands::{
+    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, KubernetesHandInfra, PgHandStore,
 };
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
@@ -35,11 +39,14 @@ use centaur_sandbox_core::{
 use centaur_sandbox_manager::{SandboxReaperConfig, WarmPoolConfig};
 use centaur_session_core::{HarnessType, SandboxRepoCacheAccess};
 use centaur_session_runtime::{
-    PersonaRegistry, SandboxCapacityConfig, SandboxWorkloadMode, SessionEventRetentionConfig,
-    SessionPrincipalAdmission, SessionSandboxCleanupConfig, WarmPoolTarget,
+    BrainClient, PersonaRegistry, SandboxCapacityConfig, SandboxWorkloadMode,
+    SessionEventRetentionConfig, SessionPrincipalAdmission, SessionSandboxCleanupConfig,
+    TurnTokenSigner, WarmPoolTarget,
 };
 use centaur_session_sqlx::TextSearchBackend;
-use centaur_workflows::{WorkflowHostSandboxRuntime, WorkflowPrincipalRegistrar};
+use centaur_workflows::{
+    WorkflowDiscoveryClient, WorkflowHostSandboxRuntime, WorkflowPrincipalRegistrar,
+};
 use clap::{Args as ClapArgs, Parser, ValueEnum};
 use sqlx::{
     PgPool,
@@ -89,15 +96,165 @@ pub(crate) struct Args {
     session_principal_admission: SessionPrincipalAdmissionArg,
     #[command(flatten)]
     activity_summary: ActivitySummaryArgs,
+    #[command(flatten)]
+    console_session: ConsoleSessionArgs,
+    #[command(flatten)]
+    console_bootstrap: ConsoleBootstrapArgs,
+    #[command(flatten)]
+    hands: HandsArgs,
 }
 
 impl Args {
-    pub(crate) fn scheduled_task_controls(&self) -> Option<IronControlClient> {
-        self.sandbox.iron_control.client()
-    }
-
     pub(crate) async fn sandbox_runtime(&self) -> Result<SandboxRuntime, ServerError> {
         self.sandbox.runtime().await
+    }
+
+    /// Base URL of the out-of-sandbox `nanocode` brain, when configured.
+    pub(crate) fn brain_url(&self) -> Option<String> {
+        self.sandbox.brain_url()
+    }
+
+    /// The `nanocode` brain client, when `CENTAUR_BRAIN_URL` is configured.
+    /// `nanocode` sessions are rejected at admission without one.
+    pub(crate) fn brain_client(
+        &self,
+        signer: Option<Arc<TurnTokenSigner>>,
+    ) -> Result<Option<Arc<BrainClient>>, ServerError> {
+        let Some(url) = self.brain_url() else {
+            return Ok(None);
+        };
+        let Some(signer) = signer else {
+            return Err(ServerError::UnsupportedConfig(
+                "CENTAUR_BRAIN_URL requires CENTAUR_CODEMODE_TOKEN_SIGNING_KEY: api-rs uses it \
+                 to authenticate to centaur-brain and mint Code Mode turn tokens"
+                    .to_owned(),
+            ));
+        };
+        let client = BrainClient::new(&url, signer).map_err(|error| {
+            ServerError::UnsupportedConfig(format!("invalid CENTAUR_BRAIN_URL: {error}"))
+        })?;
+        info!(url = %client.base_url(), "nanocode sessions run in centaur-brain");
+        Ok(Some(Arc::new(client)))
+    }
+
+    /// The Code Mode turn-token signer, when
+    /// `CENTAUR_CODEMODE_TOKEN_SIGNING_KEY` holds a PKCS#8 PEM Ed25519 key.
+    /// Read from the environment only, never a flag, since it is a private
+    /// key. Required with `CENTAUR_BRAIN_URL`.
+    pub(crate) fn codemode_token_signer(
+        &self,
+    ) -> Result<Option<Arc<TurnTokenSigner>>, ServerError> {
+        let Some(pem) = std::env::var(TOKEN_SIGNING_KEY_ENV)
+            .ok()
+            .filter(|pem| !pem.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let signer = TurnTokenSigner::from_pem(pem.as_bytes()).map_err(|error| {
+            ServerError::UnsupportedConfig(format!("invalid {TOKEN_SIGNING_KEY_ENV}: {error}"))
+        })?;
+        info!("nanocode turns get Code Mode turn tokens");
+        Ok(Some(Arc::new(signer)))
+    }
+
+    pub(crate) fn hands_enabled(&self) -> bool {
+        self.hands.enabled
+    }
+
+    /// Build the hand pool and its hands-token verifier when hands are enabled.
+    /// The verifier comes from api-rs's own token signing key and accepts only
+    /// the `centaur-hands` audience, so a Code Mode turn token cannot lease a
+    /// hand.
+    pub(crate) async fn hands_runtime(
+        &self,
+        pool: PgPool,
+        bootstrap_principal: &str,
+        signer: Option<&TurnTokenSigner>,
+    ) -> Result<Option<HandsRuntime>, ServerError> {
+        if !self.hands.enabled {
+            return Ok(None);
+        }
+        // Only brain turns check out hands, and the brain needs the signer too.
+        if self.brain_url().is_none() {
+            return Err(ServerError::UnsupportedConfig(
+                "hands require CENTAUR_BRAIN_URL: only brain turns check out hands".to_owned(),
+            ));
+        }
+        let signer = signer.ok_or_else(|| {
+            ServerError::UnsupportedConfig(
+                "hands require CENTAUR_CODEMODE_TOKEN_SIGNING_KEY so leases can verify turn tokens"
+                    .to_owned(),
+            )
+        })?;
+        let iron_control_client = self.sandbox.iron_control.required_client()?;
+        let proxy = self.sandbox.iron_proxy.to_config()?;
+        let control_url = self.sandbox.iron_control.settings()?.control_url;
+        let kube = self.sandbox.kube_client().await?;
+        let infra = KubernetesHandInfra::new(
+            kube,
+            iron_control_client,
+            HandK8sConfig {
+                // Hand pods live with the release: its RBAC and
+                // NetworkPolicies are namespace scoped.
+                namespace: self.sandbox.k8s_namespace.clone(),
+                image: clean_optional_value(self.hands.image.as_deref())
+                    .unwrap_or_else(|| "centaur-hand:latest".to_owned()),
+                image_pull_policy: self.sandbox.agent_image_pull_policy.clone(),
+                image_pull_secrets: self
+                    .sandbox
+                    .image_pull_secrets
+                    .iter()
+                    .map(|secret| secret.trim())
+                    .filter(|secret| !secret.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                iron_proxy_image: proxy.image.clone(),
+                iron_proxy_image_pull_policy: proxy.image_pull_policy.clone(),
+                // Hand code drives its own sidecar, so the sidecar has the
+                // hands' own bound, independent of other iron-proxies.
+                iron_proxy_resources: resource_requirements(
+                    self.hands.resources_proxy_json.as_deref(),
+                    "CENTAUR_HANDS_RESOURCES_PROXY",
+                )?,
+                iron_proxy_env_from_secret_names: proxy.env_from_secret_names.clone(),
+                iron_proxy_extra_env: proxy.extra_env.clone(),
+                iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
+                ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
+                ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
+                ca_key_secret_name: proxy.ca_key_secret_name.clone(),
+                ca_key_secret_key: proxy.ca_key_secret_key.clone(),
+                control_url,
+                bootstrap_principal: bootstrap_principal.to_owned(),
+                resources: resource_requirements(
+                    self.hands.resources_json.as_deref(),
+                    "CENTAUR_HANDS_RESOURCES",
+                )?,
+                extra_env: self.hands.extra_env()?,
+                node_selector: self.sandbox.node_selector()?,
+                tolerations: self.sandbox.tolerations()?,
+                runtime_class_name: clean_optional_value(
+                    self.sandbox.runtime_class_name.as_deref(),
+                ),
+                priority_class_name: clean_optional_value(
+                    self.sandbox.priority_class_name.as_deref(),
+                ),
+                pod_annotations: self.sandbox.pod_annotations()?,
+            },
+        );
+        let config = HandPoolConfig::new(
+            self.hands.pool_size,
+            Duration::from_secs(self.hands.lease_seconds),
+            self.hands.max_hands,
+        );
+        info!(
+            pool_size = self.hands.pool_size,
+            max_hands = self.hands.max_hands,
+            lease_seconds = self.hands.lease_seconds,
+            "hand pool and lease API enabled"
+        );
+        let infra: Arc<dyn HandInfra> = Arc::new(infra);
+        let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
+        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), signer)))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to
@@ -157,14 +314,75 @@ impl Args {
     pub(crate) async fn workflow_host_sandbox_runtime(
         &self,
         bootstrap_iron_control_principal: &str,
-    ) -> Result<Option<WorkflowHostSandboxRuntime>, ServerError> {
+    ) -> Result<WorkflowHostSandboxRuntime, ServerError> {
         self.sandbox
             .workflow_host_sandbox_runtime(bootstrap_iron_control_principal)
             .await
     }
 
+    /// The workflow discovery service (`workflow-host serve`). Discovery never
+    /// runs in this process, so a deployment without the service cannot start.
+    pub(crate) fn workflow_discovery_client(&self) -> Result<WorkflowDiscoveryClient, ServerError> {
+        let url = clean_optional_value(self.sandbox.workflow_discovery_url.as_deref()).ok_or_else(
+            || {
+                ServerError::UnsupportedConfig(
+                    "WORKFLOW_DISCOVERY_URL must point at the workflow discovery service"
+                        .to_owned(),
+                )
+            },
+        )?;
+        Ok(WorkflowDiscoveryClient::new(
+            &url,
+            &self.sandbox.agent_k8s_workflow_dirs(),
+            self.sandbox.discovery_env(),
+        ))
+    }
+
     pub(crate) fn activity_summary_config(&self) -> Option<ActivitySummaryConfig> {
         self.activity_summary.config()
+    }
+
+    pub(crate) fn console_session_config(
+        &self,
+    ) -> Result<Option<ConsoleSessionConfig>, ServerError> {
+        // Console booleans are strict: a typo is a startup error instead of a
+        // guess.
+        centaur_api_server::validate_boolean_settings().map_err(ServerError::UnsupportedConfig)?;
+        ConsoleSessionConfig::from_settings(
+            self.console_session.session_secret.as_deref(),
+            self.console_session.public_url.as_deref(),
+        )
+        .map(|config| {
+            config.map(|config| {
+                config.with_sandbox_write_guards(
+                    self.console_session.disable_sandbox_console_admin,
+                    self.console_session
+                        .sandbox_scheduled_task_create_host
+                        .as_deref(),
+                )
+            })
+        })
+        .map_err(|error| ServerError::UnsupportedConfig(error.to_string()))
+    }
+
+    /// A writable Console pool for the ported Console handlers. The pool used
+    /// by the turn path stays read-only. Both come from the same URL.
+    pub(crate) fn console_write_db(&self) -> Option<PgPool> {
+        self.sandbox.iron_control.console_write_db().ok()
+    }
+
+    /// The operator to create on a Console database with no users, when
+    /// `CENTAUR_CONSOLE_INITIAL_USER_EMAIL` is set.
+    pub(crate) fn console_initial_admin(&self) -> Option<centaur_console_db::InitialAdmin> {
+        let email = non_empty(self.console_bootstrap.initial_user_email.as_deref())?;
+        Some(centaur_console_db::InitialAdmin {
+            email: email.to_owned(),
+            password: self
+                .console_bootstrap
+                .initial_user_password
+                .clone()
+                .unwrap_or_default(),
+        })
     }
 
     pub(crate) fn shutdown_execution_drain_timeout(&self) -> Duration {
@@ -188,6 +406,44 @@ pub(crate) struct IronControlRuntime {
     pub(crate) warm_pool_bootstrap_principal: String,
     pub(crate) workflow_host_principal: String,
     pub(crate) workflow_principal_registrar: WorkflowPrincipalRegistrar,
+}
+
+/// The initial Console operator, created as an active admin when the Console
+/// database has no users.
+#[derive(Debug, ClapArgs)]
+struct ConsoleBootstrapArgs {
+    #[arg(
+        long = "console-initial-user-email",
+        env = "CENTAUR_CONSOLE_INITIAL_USER_EMAIL"
+    )]
+    initial_user_email: Option<String>,
+    #[arg(
+        long = "console-initial-user-password",
+        env = "CENTAUR_CONSOLE_INITIAL_USER_PASSWORD",
+        hide_env_values = true
+    )]
+    initial_user_password: Option<String>,
+}
+
+#[derive(Debug, ClapArgs)]
+struct ConsoleSessionArgs {
+    /// Secret used to authenticate the Rust Console session cookie. Setting it
+    /// enables the Console API; it requires `CENTAUR_CONSOLE_PUBLIC_URL`.
+    #[arg(
+        long = "console-session-secret",
+        env = "CONSOLE_SESSION_SECRET",
+        hide_env_values = true
+    )]
+    session_secret: Option<String>,
+    /// Refuse delegated sandbox credentials on Console routes.
+    #[arg(long, env = "CENTAUR_DISABLE_SANDBOX_CONSOLE_ADMIN", default_value_t = false, action = clap::ArgAction::Set)]
+    disable_sandbox_console_admin: bool,
+    /// Required Host hostname for sandbox scheduled-task creation.
+    #[arg(long, env = "CENTAUR_SANDBOX_SCHEDULED_TASK_CREATE_HOST")]
+    sandbox_scheduled_task_create_host: Option<String>,
+    /// Console's public origin, used to validate `Origin` on writes.
+    #[arg(long = "console-public-url", env = "CENTAUR_CONSOLE_PUBLIC_URL")]
+    public_url: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -558,6 +814,8 @@ fn slug_path_component(value: &str) -> String {
 
 #[derive(Debug, ClapArgs)]
 struct IronControlArgs {
+    /// The Console's in-cluster URL, handed to sandboxes (`CENTAUR_CONSOLE_URL`)
+    /// and their network policy.
     #[arg(long = "iron-control-url", env = "IRON_CONTROL_URL")]
     url: Option<String>,
     #[arg(
@@ -565,11 +823,8 @@ struct IronControlArgs {
         env = "IRON_CONTROL_PROXY_SYNC_URL"
     )]
     proxy_sync_url: Option<String>,
-    #[arg(long = "iron-control-api-key", env = "IRON_CONTROL_API_KEY")]
-    api_key: Option<String>,
-    /// Console's database. Principals and their effective config are read from
-    /// it directly instead of through the Console API, and Console's scheduled
-    /// tasks are run from it.
+    /// Console's database. api-rs migrates it, serves the Console from it, and
+    /// registers principals, roles, secrets, and proxies in it directly.
     #[arg(
         long = "iron-control-database-url",
         env = "IRON_CONTROL_DATABASE_URL",
@@ -582,33 +837,29 @@ struct IronControlArgs {
         env = "IRON_CONTROL_DATABASE_NAME"
     )]
     console_database_name: Option<String>,
+    /// At least 2: the Slack channel catalog refresh holds one connection for
+    /// its advisory lock while its queries use another.
     #[arg(
         long = "iron-control-database-max-connections",
         env = "IRON_CONTROL_DATABASE_MAX_CONNECTIONS",
-        default_value_t = 5
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u32).range(2..)
     )]
     console_database_max_connections: u32,
-    /// The Console database pool shared by every client built from these args.
+    /// The read-only Console database pool shared by every client built from
+    /// these args.
     #[arg(skip)]
     console_db: OnceLock<PgPool>,
+    /// The writable Console pool. `None` until first use.
+    #[arg(skip)]
+    console_write_db: OnceLock<PgPool>,
 }
 
 impl IronControlArgs {
-    /// An [`IronControlClient`] when both URL and API key are configured.
-    fn client(&self) -> Option<IronControlClient> {
-        let url = non_empty(self.url.as_deref())?;
-        let api_key = non_empty(self.api_key.as_deref())?;
-        Some(IronControlClient::new(url, api_key))
-    }
-
+    /// The client api-rs registers its Console model with, on the writable
+    /// Console pool.
     fn required_client(&self) -> Result<IronControlClient, ServerError> {
-        let client = self.client().ok_or_else(|| {
-            ServerError::UnsupportedConfig(
-                "iron-control is required: set IRON_CONTROL_URL and IRON_CONTROL_API_KEY"
-                    .to_owned(),
-            )
-        })?;
-        Ok(client.with_console_db(self.console_db()?))
+        Ok(IronControlClient::new(self.console_write_db()?))
     }
 
     /// The shared Console database pool. Call it within a Tokio runtime: the
@@ -630,10 +881,34 @@ impl IronControlArgs {
         Ok(self.console_db.get_or_init(|| pool).clone())
     }
 
+    /// The writable Console pool, from the same settings as the read-only one.
+    /// Call within a Tokio runtime.
+    fn console_write_db(&self) -> Result<PgPool, ServerError> {
+        if let Some(pool) = self.console_write_db.get() {
+            return Ok(pool.clone());
+        }
+        let url = non_empty(self.console_database_url.as_deref()).ok_or_else(|| {
+            ServerError::UnsupportedConfig(
+                "the Console database is required: set IRON_CONTROL_DATABASE_URL".to_owned(),
+            )
+        })?;
+        let options =
+            console_write_db_options(url, non_empty(self.console_database_name.as_deref()))?;
+        let pool = PgPoolOptions::new()
+            .max_connections(self.console_database_max_connections)
+            .acquire_timeout(CONSOLE_DB_ACQUIRE_TIMEOUT)
+            .connect_lazy_with(options);
+        Ok(self.console_write_db.get_or_init(|| pool).clone())
+    }
+
     /// Required backend sync settings (admin client + proxy-sync URL).
     fn settings(&self) -> Result<IronControlSettings, ServerError> {
         let client = self.required_client()?;
-        let admin_url = non_empty(self.url.as_deref()).expect("required client validates URL");
+        let console_url = non_empty(self.url.as_deref()).ok_or_else(|| {
+            ServerError::UnsupportedConfig(
+                "the Console URL is required: set IRON_CONTROL_URL".to_owned(),
+            )
+        })?;
         let control_url = non_empty(self.proxy_sync_url.as_deref()).ok_or_else(|| {
             ServerError::UnsupportedConfig(
                 "proxy-sync is required: set IRON_CONTROL_PROXY_SYNC_URL".to_owned(),
@@ -641,7 +916,7 @@ impl IronControlArgs {
         })?;
         Ok(IronControlSettings {
             client,
-            console_url: admin_url.to_owned(),
+            console_url: console_url.to_owned(),
             control_url: control_url.to_owned(),
         })
     }
@@ -671,6 +946,23 @@ fn console_db_options(
         None => options,
     };
     Ok(options.options([("default_transaction_read_only", "on")]))
+}
+
+/// The writable counterpart of [`console_db_options`], for the Rust Console
+/// handlers. Same URL, no read-only transaction default.
+fn console_write_db_options(
+    url: &str,
+    database_name: Option<&str>,
+) -> Result<PgConnectOptions, ServerError> {
+    let options = PgConnectOptions::from_str(url).map_err(|_| {
+        ServerError::UnsupportedConfig(
+            "IRON_CONTROL_DATABASE_URL is not a valid PostgreSQL URL".to_owned(),
+        )
+    })?;
+    Ok(match database_name {
+        Some(name) => options.database(name),
+        None => options,
+    })
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -788,6 +1080,109 @@ pub(crate) struct ServerArgs {
 }
 
 #[derive(Debug, ClapArgs)]
+struct HandsArgs {
+    /// Serve the hand lease API and keep a warm pool of hand pods.
+    #[arg(
+        id = "hands_enabled",
+        long = "hands-enabled",
+        env = "CENTAUR_HANDS_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    enabled: bool,
+    /// Hand image. Users extend the base image and select it here.
+    #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
+    image: Option<String>,
+    /// Ready hands the replenisher keeps.
+    #[arg(
+        id = "hands_pool_size",
+        long = "hands-pool-size",
+        env = "CENTAUR_HANDS_POOL_SIZE",
+        default_value_t = 0
+    )]
+    pool_size: usize,
+    /// Hand container resources as a JSON Kubernetes `ResourceRequirements`
+    /// object.
+    #[arg(
+        id = "hands_resources",
+        long = "hands-resources",
+        env = "CENTAUR_HANDS_RESOURCES"
+    )]
+    resources_json: Option<String>,
+    /// Hand iron-proxy sidecar resources as JSON.
+    #[arg(
+        id = "hands_resources_proxy",
+        long = "hands-resources-proxy",
+        env = "CENTAUR_HANDS_RESOURCES_PROXY"
+    )]
+    resources_proxy_json: Option<String>,
+    /// Extra environment variables rendered onto the hand container, as a JSON
+    /// object of string key/value pairs.
+    #[arg(
+        id = "hands_extra_env",
+        long = "hands-extra-env",
+        env = "CENTAUR_HANDS_EXTRA_ENV"
+    )]
+    extra_env_json: Option<String>,
+    #[arg(
+        id = "hands_lease_seconds",
+        long = "hands-lease-seconds",
+        env = "CENTAUR_HANDS_LEASE_SECONDS",
+        default_value_t = 259_200,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    lease_seconds: u64,
+    /// Cap on warming + ready + leased hands. 0 leaves it unbounded.
+    #[arg(
+        id = "hands_max_hands",
+        long = "hands-max-hands",
+        env = "CENTAUR_HANDS_MAX_HANDS",
+        default_value_t = 20
+    )]
+    max_hands: usize,
+}
+
+impl HandsArgs {
+    fn extra_env(&self) -> Result<BTreeMap<String, String>, ServerError> {
+        let Some(raw) = self
+            .extra_env_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let map = serde_json::from_str::<BTreeMap<String, String>>(raw).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "CENTAUR_HANDS_EXTRA_ENV must be a JSON object of string key/value pairs: {error}"
+            ))
+        })?;
+        for name in map.keys() {
+            if is_reserved_hand_env(name) {
+                return Err(ServerError::UnsupportedConfig(format!(
+                    "CENTAUR_HANDS_EXTRA_ENV cannot override reserved hand variable `{name}`"
+                )));
+            }
+        }
+        Ok(map)
+    }
+}
+
+fn is_reserved_hand_env(name: &str) -> bool {
+    name.starts_with("CENTAUR_HAND_")
+        || matches!(
+            name,
+            "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "NO_PROXY"
+                | "no_proxy"
+                | "HOME"
+        )
+}
+
+#[derive(Debug, ClapArgs)]
 struct SandboxArgs {
     /// The default harness for warm sandboxes. Per-session sandboxes always
     /// run their session's harness (pinned via container args); this only
@@ -799,6 +1194,11 @@ struct SandboxArgs {
         default_value = "codex"
     )]
     default_harness: HarnessType,
+    /// Base HTTP URL of the out-of-sandbox `nanocode` brain
+    /// (`centaur-brain`). When set, sessions whose harness is `nanocode` run in
+    /// the brain instead of a sandbox; when unset, creating one is rejected.
+    #[arg(long = "brain-url", env = "CENTAUR_BRAIN_URL")]
+    brain_url: Option<String>,
     #[arg(long = "centaur-default-persona", env = "CENTAUR_DEFAULT_PERSONA")]
     default_persona: Option<String>,
     #[arg(
@@ -953,6 +1353,16 @@ struct SandboxArgs {
         value_delimiter = ','
     )]
     passthrough_env: Vec<String>,
+    /// Optional explicit comma-separated env allowlist for workflow discovery
+    /// (`/discover`). When set (even to empty), discovery receives only these
+    /// names plus `WORKFLOW_ENABLE_MODE` and `WORKFLOW_ALLOWED_NAMES` instead
+    /// of `SESSION_SANDBOX_PASSTHROUGH_ENV`, keeping runtime-only workflow
+    /// secrets out of the discovery process.
+    #[arg(
+        long = "workflow-discovery-passthrough-env",
+        env = "WORKFLOW_DISCOVERY_PASSTHROUGH_ENV"
+    )]
+    discovery_passthrough_env: Option<String>,
     /// Operator-supplied sandbox env as a JSON list of `{"name","value"}`
     /// objects — the chart renders `sandbox.extraEnv` into this (the same
     /// contract as the Python control plane's `KUBERNETES_SANDBOX_EXTRA_ENV`).
@@ -1047,12 +1457,10 @@ struct SandboxArgs {
         action = clap::ArgAction::Set
     )]
     iron_control_sync_infra_secrets: bool,
-    #[arg(
-        long = "workflow-host-sandbox",
-        env = "WORKFLOW_HOST_SANDBOX",
-        default_value_t = true
-    )]
-    workflow_host_sandbox: bool,
+    /// Base URL of the workflow discovery service, which imports workflow
+    /// modules on api-rs's behalf.
+    #[arg(long = "workflow-discovery-url", env = "WORKFLOW_DISCOVERY_URL")]
+    workflow_discovery_url: Option<String>,
     #[arg(long = "workflow-host-image", env = "WORKFLOW_HOST_IMAGE")]
     workflow_host_image: Option<String>,
     #[arg(long = "workflow-host-command", env = "WORKFLOW_HOST_COMMAND")]
@@ -1167,13 +1575,14 @@ impl SandboxArgs {
         ))
     }
 
+    fn brain_url(&self) -> Option<String> {
+        clean_optional_value(self.brain_url.as_deref())
+    }
+
     async fn workflow_host_sandbox_runtime(
         &self,
         bootstrap_iron_control_principal: &str,
-    ) -> Result<Option<WorkflowHostSandboxRuntime>, ServerError> {
-        if !self.workflow_host_sandbox {
-            return Ok(None);
-        }
+    ) -> Result<WorkflowHostSandboxRuntime, ServerError> {
         let spec = self.workflow_host_spec(bootstrap_iron_control_principal)?;
         let runtime = SandboxRuntime::backend(
             Arc::new(AgentSandboxBackend::new(
@@ -1182,7 +1591,7 @@ impl SandboxArgs {
             )),
             spec.clone(),
         );
-        Ok(Some(WorkflowHostSandboxRuntime::new(runtime, spec)))
+        Ok(WorkflowHostSandboxRuntime::new(runtime, spec))
     }
 
     fn workflow_host_sandbox_config(&self) -> Result<AgentSandboxConfig, ServerError> {
@@ -1240,9 +1649,6 @@ impl SandboxArgs {
                 .or_else(|| env::var("DATABASE_URL").ok())
         {
             spec = spec.env("DATABASE_URL", value);
-        }
-        if env::var_os("PYTHON_WORKFLOW_HOST_PATH").is_some() {
-            spec = spec.env("PYTHON_WORKFLOW_HOST_PATH", WORKFLOW_HOST_PATH);
         }
         if let Ok(value) = env::var("PYTHON_WORKFLOW_HOST_PYTHON") {
             spec = spec.env("PYTHON_WORKFLOW_HOST_PYTHON", value);
@@ -1653,6 +2059,38 @@ impl SandboxArgs {
             .to_owned()
     }
 
+    /// The `SESSION_SANDBOX_PASSTHROUGH_ENV` values workflow-host sandboxes
+    /// get. Discovery receives the same values, so a module that reads config
+    /// at import (for example to enable a schedule) sees what runs see.
+    fn passthrough_env(&self) -> BTreeMap<String, String> {
+        self.passthrough_env_names()
+            .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
+            .collect()
+    }
+
+    /// The env a discovery pass imports workflows with: either the explicit
+    /// `WORKFLOW_DISCOVERY_PASSTHROUGH_ENV` allowlist when set or the sandbox
+    /// passthrough env otherwise, plus the enablement policy so the host skips
+    /// disabled modules before importing them, as it does in api-rs's own
+    /// filtering.
+    fn discovery_env(&self) -> BTreeMap<String, String> {
+        let mut discovery_env = match self.discovery_passthrough_env.as_deref() {
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
+                .collect(),
+            None => self.passthrough_env(),
+        };
+        for name in ["WORKFLOW_ENABLE_MODE", "WORKFLOW_ALLOWED_NAMES"] {
+            if let Some(value) = clean_optional_value(env::var(name).ok().as_deref()) {
+                discovery_env.insert(name.to_owned(), value);
+            }
+        }
+        discovery_env
+    }
+
     fn passthrough_env_names(&self) -> impl Iterator<Item = &str> {
         self.passthrough_env
             .iter()
@@ -1808,14 +2246,10 @@ fn should_retry_iron_control_register(error: &RegisterError) -> bool {
         RegisterError::Translate(_) => false,
         RegisterError::Control(IronControlError::PrincipalDerivation(_))
         | RegisterError::Control(IronControlError::SessionPrincipalNotPreapproved { .. }) => false,
-        RegisterError::Control(IronControlError::Transport { .. }) => true,
-        RegisterError::Control(IronControlError::Decode { .. })
-        | RegisterError::Control(IronControlError::NotFound { .. }) => false,
+        RegisterError::Control(IronControlError::NotFound { .. })
+        | RegisterError::Control(IronControlError::InProcess { .. }) => false,
         RegisterError::Control(IronControlError::ConsoleDb(error)) => {
             matches!(error, centaur_console_db::Error::Database(_))
-        }
-        RegisterError::Control(IronControlError::Status { status, .. }) => {
-            *status == 429 || (500..600).contains(status)
         }
     }
 }
@@ -2227,6 +2661,19 @@ struct IronProxyArgs {
         value_parser = parse_label_selector_arg
     )]
     company_context_pod_label_selector: Option<BTreeMap<String, String>>,
+    /// In-cluster chart-renderer API URL that per-sandbox proxies may reach.
+    #[arg(
+        long = "kubernetes-iron-proxy-chart-renderer-url",
+        env = "KUBERNETES_IRON_PROXY_CHART_RENDERER_URL"
+    )]
+    chart_renderer_url: Option<String>,
+    /// Pod labels for the chart-renderer service.
+    #[arg(
+        long = "kubernetes-iron-proxy-chart-renderer-pod-label-selector",
+        env = "KUBERNETES_IRON_PROXY_CHART_RENDERER_POD_LABEL_SELECTOR",
+        value_parser = parse_label_selector_arg
+    )]
+    chart_renderer_pod_label_selector: Option<BTreeMap<String, String>>,
 }
 
 impl IronProxyArgs {
@@ -2304,6 +2751,15 @@ impl IronProxyArgs {
             .filter(|labels| !labels.is_empty())
         {
             config.company_context_pod_labels = labels.clone();
+        }
+        config.chart_renderer_url =
+            non_empty(self.chart_renderer_url.as_deref()).map(ToOwned::to_owned);
+        if let Some(labels) = self
+            .chart_renderer_pod_label_selector
+            .as_ref()
+            .filter(|labels| !labels.is_empty())
+        {
+            config.chart_renderer_pod_labels = labels.clone();
         }
         Ok(config)
     }
@@ -2574,6 +3030,10 @@ impl IronProxyHarnessArgs {
         if let Some(fragment) = harness_auth_fragment("meta-ai", "api_key")? {
             fragments.push(fragment);
         }
+        // Pi's `google` provider (Gemini through the Generative Language API).
+        if let Some(fragment) = harness_auth_fragment("google", "api_key")? {
+            fragments.push(fragment);
+        }
         if let Ok(raw) = env::var("CODEX_CUSTOM_PROVIDERS") {
             fragments.extend(custom_provider_auth_fragments(&raw)?);
         }
@@ -2599,7 +3059,8 @@ fn harness_fragment_engine_name(engine: &HarnessType) -> &'static str {
         HarnessType::Codex => "codex",
         HarnessType::Amp => "amp",
         HarnessType::ClaudeCode => "claude-code",
-        HarnessType::Nanocodex => "codex",
+        // nanocode uses OpenAI credentials, like Codex.
+        HarnessType::Nanocode => "codex",
         HarnessType::Hermes => "hermes",
         // Pi and OMP default to Anthropic when its key is present.
         HarnessType::Pi | HarnessType::Omp => "claude-code",
@@ -2617,7 +3078,7 @@ fn merge_fragment(target: &mut ProxyFragment, source: ProxyFragment) {
 
 fn harness_auth_mode_env(engine: &HarnessType) -> Option<String> {
     match engine {
-        HarnessType::Codex | HarnessType::Nanocodex => env::var("CODEX_AUTH_MODE").ok(),
+        HarnessType::Codex | HarnessType::Nanocode => env::var("CODEX_AUTH_MODE").ok(),
         HarnessType::ClaudeCode | HarnessType::Pi | HarnessType::Omp => {
             env::var("CLAUDE_CODE_AUTH_MODE").ok()
         }
@@ -2788,24 +3249,52 @@ mod tests {
 
     #[test]
     fn iron_control_registration_retry_policy_is_transient_only() {
-        let status_error = |status| {
-            RegisterError::Control(IronControlError::Status {
-                method: "PUT".to_owned(),
-                path: "/api/v1/static_secrets/example".to_owned(),
-                status,
-                body: String::new(),
+        assert!(should_retry_iron_control_register(&RegisterError::Control(
+            IronControlError::ConsoleDb(centaur_console_db::Error::Database(
+                sqlx::Error::PoolTimedOut
+            ))
+        )));
+        assert!(!should_retry_iron_control_register(
+            &RegisterError::Control(IronControlError::InProcess {
+                operation: "upsert static secret",
+                message: "validation failed".to_owned(),
             })
-        };
-
-        assert!(should_retry_iron_control_register(&status_error(500)));
-        assert!(should_retry_iron_control_register(&status_error(503)));
-        assert!(should_retry_iron_control_register(&status_error(429)));
-        assert!(!should_retry_iron_control_register(&status_error(400)));
+        ));
+        assert!(!should_retry_iron_control_register(
+            &RegisterError::Control(IronControlError::NotFound {
+                resource: "role",
+                ident: "missing".to_owned(),
+            })
+        ));
         assert!(!should_retry_iron_control_register(
             &RegisterError::Translate(centaur_iron_control::TranslateError::Unsupported {
                 what: "unsupported transform".to_owned(),
             })
         ));
+    }
+
+    #[test]
+    fn console_initial_admin_requires_an_email() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap().console_initial_admin()
+        };
+        assert!(parse(&[]).is_none());
+        assert!(parse(&["--console-initial-user-email", " "]).is_none());
+        let admin = parse(&[
+            "--console-initial-user-email",
+            "admin@example.com",
+            "--console-initial-user-password",
+            "correct horse battery",
+        ])
+        .expect("an email configures the initial admin");
+        assert_eq!(admin.email, "admin@example.com");
+        assert_eq!(admin.password, "correct horse battery");
     }
 
     #[test]
@@ -3065,8 +3554,6 @@ mod tests {
                     "http://console.local",
                     "--iron-control-proxy-sync-url",
                     "http://proxy-sync.local:8080",
-                    "--iron-control-api-key",
-                    "iak_test",
                     "--iron-control-database-url",
                     "postgres://console@localhost/console",
                 ]
@@ -3091,8 +3578,6 @@ mod tests {
                 "http://console.local",
                 "--iron-control-proxy-sync-url",
                 "http://proxy-sync.local:8080",
-                "--iron-control-api-key",
-                "iak_test",
                 "--iron-control-database-url",
                 "postgres://console@localhost/console",
                 "--session-sandbox-state-volume-enabled",
@@ -3181,8 +3666,6 @@ mod tests {
             "http://console.local",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local",
-            "--iron-control-api-key",
-            "test",
             "--iron-control-database-url",
             "postgres://localhost/console",
             "--session-sandbox-state-volume-enabled",
@@ -3261,8 +3744,6 @@ mod tests {
             "http://console.local",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local:8080",
-            "--iron-control-api-key",
-            "iak_test",
             "--iron-control-database-url",
             "postgres://console@localhost/console",
         ])
@@ -3289,8 +3770,6 @@ mod tests {
             "http://console.local:3000",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local:8080",
-            "--iron-control-api-key",
-            "iak_test",
             "--iron-control-database-url",
             "postgres://console@localhost/console",
         ])
@@ -3306,6 +3785,45 @@ mod tests {
                 .get("app.kubernetes.io/component"),
             Some(&"console".to_owned())
         );
+    }
+
+    #[test]
+    fn console_pool_needs_at_least_two_connections() {
+        let parse = |max: &str| {
+            Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--iron-control-database-max-connections",
+                max,
+            ])
+        };
+        assert!(parse("1").is_err());
+        assert!(parse("2").is_ok());
+    }
+
+    #[tokio::test]
+    async fn iron_control_requires_the_console_database() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+        assert!(
+            parse(&[
+                "--iron-control-database-url",
+                "postgres://console@localhost/console"
+            ])
+            .sandbox
+            .iron_control
+            .required_client()
+            .is_ok()
+        );
+        assert!(parse(&[]).sandbox.iron_control.required_client().is_err());
     }
 
     #[test]
@@ -3337,8 +3855,6 @@ mod tests {
             "http://console.local:3000",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local:8080",
-            "--iron-control-api-key",
-            "iak_test",
         ])
         .unwrap();
 
@@ -3356,8 +3872,6 @@ mod tests {
             "postgres://postgres:postgres@localhost/centaur",
             "--iron-control-url",
             "http://console.local:3000",
-            "--iron-control-api-key",
-            "iak_test",
             "--iron-control-database-url",
             "postgres://console@localhost/console",
         ])
@@ -3379,8 +3893,6 @@ mod tests {
             "http://console.local",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local:8080",
-            "--iron-control-api-key",
-            "iak_test",
             "--iron-control-database-url",
             "postgres://console@localhost/console",
             "--kubernetes-tools-repo",
@@ -3528,6 +4040,151 @@ mod tests {
                 && mount.read_only
                 && mount.kind == MountKind::NamedVolume("centaur-repo-cache".to_owned())
         }));
+    }
+
+    #[test]
+    fn discovery_gets_the_passthrough_env_and_enablement_policy() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            (
+                "SESSION_SANDBOX_PASSTHROUGH_ENV",
+                "ENABLE_FOO_WORKFLOW, UNSET_FLAG",
+            ),
+            ("ENABLE_FOO_WORKFLOW", "false"),
+            ("SLACK_BOT_TOKEN", "xoxb-real"),
+            ("WORKFLOW_ENABLE_MODE", "allowlist"),
+            ("WORKFLOW_ALLOWED_NAMES", "foo"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            args.sandbox.discovery_env(),
+            BTreeMap::from([
+                ("ENABLE_FOO_WORKFLOW".to_owned(), "false".to_owned()),
+                ("WORKFLOW_ALLOWED_NAMES".to_owned(), "foo".to_owned()),
+                ("WORKFLOW_ENABLE_MODE".to_owned(), "allowlist".to_owned()),
+            ])
+        );
+        let spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        assert!(
+            spec.env
+                .iter()
+                .any(|env| env.name == "ENABLE_FOO_WORKFLOW" && env.value == "false")
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_passthrough_env_excludes_runtime_secrets_from_serialized_request() {
+        use axum::{Router, body::Bytes, routing::post};
+        use tokio::sync::oneshot;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<String>();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        let app = Router::new().route(
+            "/discover",
+            post(move |body: Bytes| {
+                let tx = std::sync::Arc::clone(&tx);
+                async move {
+                    if let Some(sender) = tx.lock().unwrap().take() {
+                        let _ = sender.send(String::from_utf8(body.to_vec()).unwrap());
+                    }
+                    axum::Json(serde_json::json!({ "workflows": [] }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (client, spec) = {
+            let _lock = ENV_LOCK.lock().unwrap();
+            let _env = EnvGuard::set(&[
+                (
+                    "SESSION_SANDBOX_PASSTHROUGH_ENV",
+                    "ENABLE_FOO_WORKFLOW,NOTEPAD_WEBHOOK_SECRET,NOTEPAD_CALLBACK_BYPASS",
+                ),
+                ("WORKFLOW_DISCOVERY_PASSTHROUGH_ENV", "ENABLE_FOO_WORKFLOW"),
+                ("ENABLE_FOO_WORKFLOW", "false"),
+                ("NOTEPAD_WEBHOOK_SECRET", "synthetic-callback-signing-key"),
+                ("NOTEPAD_CALLBACK_BYPASS", "1"),
+                ("WORKFLOW_ENABLE_MODE", "allowlist"),
+                ("WORKFLOW_ALLOWED_NAMES", "foo"),
+            ]);
+            let discovery_url = format!("http://{addr}");
+            let args = Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--workflow-discovery-url",
+                &discovery_url,
+            ])
+            .unwrap();
+            (
+                args.workflow_discovery_client().unwrap(),
+                args.sandbox.workflow_host_spec("prn_test").unwrap(),
+            )
+        };
+
+        client.probe_discover().await.unwrap();
+        server.abort();
+
+        let raw_body = rx.await.unwrap();
+        assert!(!raw_body.contains("NOTEPAD_WEBHOOK_SECRET"), "{raw_body}");
+        assert!(!raw_body.contains("NOTEPAD_CALLBACK_BYPASS"), "{raw_body}");
+        assert!(
+            !raw_body.contains("synthetic-callback-signing-key"),
+            "{raw_body}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+        assert_eq!(
+            payload["env"],
+            serde_json::json!({
+                "ENABLE_FOO_WORKFLOW": "false",
+                "WORKFLOW_ALLOWED_NAMES": "foo",
+                "WORKFLOW_ENABLE_MODE": "allowlist",
+            })
+        );
+        assert!(spec.env.iter().any(|env| {
+            env.name == "NOTEPAD_WEBHOOK_SECRET" && env.value == "synthetic-callback-signing-key"
+        }));
+        assert!(
+            spec.env
+                .iter()
+                .any(|env| env.name == "ENABLE_FOO_WORKFLOW" && env.value == "false")
+        );
+    }
+
+    #[test]
+    fn empty_discovery_passthrough_env_fails_closed_without_sandbox_fallback() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("SESSION_SANDBOX_PASSTHROUGH_ENV", "NOTEPAD_WEBHOOK_SECRET"),
+            ("WORKFLOW_DISCOVERY_PASSTHROUGH_ENV", ""),
+            ("NOTEPAD_WEBHOOK_SECRET", "synthetic-callback-signing-key"),
+            ("WORKFLOW_ENABLE_MODE", "allowlist"),
+            ("WORKFLOW_ALLOWED_NAMES", "foo"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            args.sandbox.discovery_env(),
+            BTreeMap::from([
+                ("WORKFLOW_ALLOWED_NAMES".to_owned(), "foo".to_owned()),
+                ("WORKFLOW_ENABLE_MODE".to_owned(), "allowlist".to_owned()),
+            ])
+        );
     }
 
     #[test]
@@ -3761,8 +4418,6 @@ mod tests {
                     "http://console.local",
                     "--iron-control-proxy-sync-url",
                     "http://proxy-sync.local:8080",
-                    "--iron-control-api-key",
-                    "iak_test",
                     "--iron-control-database-url",
                     "postgres://console@localhost/console",
                 ]
@@ -4342,8 +4997,6 @@ mod tests {
             "http://console.local",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local:8080",
-            "--iron-control-api-key",
-            "iak_test",
             "--iron-control-database-url",
             "postgres://console@localhost/console",
         ])
@@ -4403,8 +5056,6 @@ mod tests {
             "http://console.local",
             "--iron-control-proxy-sync-url",
             "http://proxy-sync.local:8080",
-            "--iron-control-api-key",
-            "iak_test",
             "--iron-control-database-url",
             "postgres://console@localhost/console",
         ])
@@ -4463,16 +5114,16 @@ mod tests {
     }
 
     #[test]
-    fn nanocodex_reuses_the_codex_proxy_fragment() {
+    fn nanocode_reuses_the_codex_proxy_fragment() {
         let _guard = ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::set(&[("CODEX_AUTH_MODE", "access_token")]);
 
         assert_eq!(
-            harness_fragment_engine_name(&HarnessType::Nanocodex),
+            harness_fragment_engine_name(&HarnessType::Nanocode),
             harness_fragment_engine_name(&HarnessType::Codex)
         );
         assert_eq!(
-            harness_auth_mode_env(&HarnessType::Nanocodex).as_deref(),
+            harness_auth_mode_env(&HarnessType::Nanocode).as_deref(),
             Some("access_token")
         );
     }
@@ -4521,5 +5172,63 @@ mod tests {
             placeholders.get("NOUS_API_KEY").map(String::as_str),
             Some("NOUS_API_KEY")
         );
+    }
+
+    #[test]
+    fn hands_defaults_to_72h_lease_and_parses_extra_env() {
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--hands-extra-env",
+            r#"{"FOO":"bar","GITHUB_TOKEN":"GITHUB_TOKEN"}"#,
+        ])
+        .unwrap();
+
+        assert_eq!(args.hands.lease_seconds, 259_200);
+        assert_eq!(
+            args.hands.extra_env().unwrap(),
+            BTreeMap::from([
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("GITHUB_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn hands_extra_env_rejects_reserved_daemon_and_proxy_vars() {
+        for reserved in [
+            "CENTAUR_HAND_LISTEN",
+            "CENTAUR_HAND_HEALTH_LISTEN",
+            "CENTAUR_HAND_TOKEN_FILE",
+            "CENTAUR_HAND_WORKSPACE",
+            "CENTAUR_HAND_CUSTOM",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "HOME",
+        ] {
+            let json = format!(r#"{{"{reserved}":"override"}}"#);
+            let args = Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--hands-extra-env",
+                &json,
+            ])
+            .unwrap();
+            let err = args
+                .hands
+                .extra_env()
+                .expect_err(&format!("expected {reserved} to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("CENTAUR_HANDS_EXTRA_ENV") && msg.contains(reserved),
+                "unexpected error for {reserved}: {msg}"
+            );
+        }
     }
 }

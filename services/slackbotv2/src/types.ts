@@ -3,6 +3,7 @@ import type { RustSessionStreamEvent } from '@centaur/harness-events'
 import type { CodexAppServerToChatStreamOptions } from '@centaur/rendering'
 import type { Attachment, Chat, Logger, SerializedMessage, StateAdapter } from 'chat'
 import type { Hono } from 'hono'
+import type pg from 'pg'
 import type { ChannelDefaults } from './channel-defaults'
 import type { ProactivityRule, ProactivityRules } from './proactivity-rules'
 import type { ChannelUserPolicy } from './channel-user-policy'
@@ -26,6 +27,7 @@ export type SlackbotV2ApiAttachment = {
   dataBase64Omitted?: string
   fetchError?: string
   fetchMetadata?: Record<string, string>
+  fileId?: string
   height?: number
   mimeType?: string
   name?: string
@@ -86,7 +88,10 @@ export type SlackbotV2AppendSteering = {
 }
 
 export type SlackbotV2CreateSessionRequest = {
-  harness_type: string
+  /** Explicitly requested harness; omitted when falling back to existing/persona/default. */
+  harness_type?: string
+  /** Fallback harness for a new session when harness_type is omitted and the persona sets none. */
+  default_harness_type?: string
   metadata: JsonObject
   /** 'restart': switch the thread to harness_type if it's pinned to another harness. */
   on_harness_conflict?: 'reject' | 'restart'
@@ -174,6 +179,8 @@ export type SlackbotV2Options = {
   activitySummaryStatusEnabled?: boolean
   /** Join public channels after Slack channel_created events. */
   autoJoinCreatedChannels?: boolean
+  /** Named bot slug when this instance serves a Console-managed Slack bot. */
+  botSlug?: string
   botToken: string
   botUserId?: string
   /** Controls whether response metadata renders on the first, every, or no live responses. */
@@ -186,9 +193,9 @@ export type SlackbotV2Options = {
    */
   channelDefaults?: ChannelDefaults
   /**
-   * Harness for new threads when no --claude/--amp/--codex/--nanocodex/--hermes
-   * flag is given (HarnessType wire value: codex | amp | claudecode |
-   * nanocodex | hermes). Defaults to codex.
+   * Harness for new threads when no --claude/--amp/--codex/--hermes/--pi/--omp
+   * flag is given (HarnessType wire value: codex | amp | claudecode | hermes |
+   * pi | omp). Defaults to codex.
    */
   defaultHarnessType?: string
   enabledHarnesses?: readonly string[]
@@ -200,7 +207,7 @@ export type SlackbotV2Options = {
   generativeUi?: GenerativeUiOptions
   /**
    * Deployment-configured default model per harness wire value (claudecode |
-   * codex | nanocodex | pi | omp), from the CLAUDE_MODEL / CODEX_MODEL /
+   * codex | pi | omp), from the CLAUDE_MODEL / CODEX_MODEL /
    * CENTAUR_PI_MODEL / CENTAUR_OMP_MODEL env vars the chart mirrors
    * out of sandbox.extraEnv. Display/metadata only — never forwarded to the
    * harness. Unset harnesses fall back to the models pinned in this repo's
@@ -234,6 +241,7 @@ export type SlackbotV2Options = {
   idleTimeoutMs?: number
   logger?: Logger
   maxDurationMs?: number
+  postgresPool?: pg.Pool
   postgresUrl?: string
   recoverRenderObligationsOnStart?: boolean
   /** Maximum Slack message age eligible for startup render recovery. */
@@ -443,8 +451,10 @@ export type ForwardSessionInput = {
   generativeUiNote?: string
   executionId?: string
   executeMessage?: SlackbotV2ApiMessage
-  /** Effective harness selected by sticky thread flags or channel defaults. */
+  /** Explicit harness selected by sticky thread flags or classifier. */
   harnessType?: string
+  /** Fallback harness (channel default, else deployment default) when harnessType is unset. */
+  defaultHarnessType?: string
   /** Harness persisted by api-rs. */
   metadataHarnessType?: string
   messages: SlackbotV2ApiMessage[]
@@ -460,7 +470,7 @@ export type ForwardSessionInput = {
   personaId?: string
   /** Effective model provider selected by sticky thread flags (--bedrock); codex only. */
   provider?: string
-  /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Nanocodex/Claude Code). */
+  /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
   reasoning?: string
   onEventId(eventId: number): void
   openStream: boolean

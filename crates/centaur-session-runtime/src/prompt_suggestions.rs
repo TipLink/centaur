@@ -83,7 +83,7 @@ mod tests {
         for harness_type in [
             HarnessType::Codex,
             HarnessType::Amp,
-            HarnessType::Nanocodex,
+            HarnessType::Nanocode,
             HarnessType::Hermes,
             HarnessType::Pi,
             HarnessType::Omp,

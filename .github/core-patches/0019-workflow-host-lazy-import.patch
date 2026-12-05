@@ -1,8 +1,8 @@
 diff --git a/services/workflow-python/tests/test_workflow_host.py b/services/workflow-python/tests/test_workflow_host.py
-index 7124b5bb..1484a105 100644
+index 41835d0724b36fd73cd0bfbb520e3afabc10c6f0..3de6fdf3d3632a19bcfd0f84334662253b9f49a2 100644
 --- a/services/workflow-python/tests/test_workflow_host.py
 +++ b/services/workflow-python/tests/test_workflow_host.py
-@@ -790,6 +790,267 @@ class WorkflowHostTests(unittest.TestCase):
+@@ -845,6 +845,267 @@ class WorkflowHostTests(unittest.TestCase):
          self.assertEqual(discovered, {})
          self.assertFalse(marker.exists())
  
@@ -121,10 +121,10 @@ index 7124b5bb..1484a105 100644
 +                clear=False,
 +            ):
 +                discovered = host.discover_workflows()
-+                payload = host.discovery_payload()
++                payload = host.discovery_payload(tmp)
 +
 +        self.assertEqual(set(discovered), {"alpha_workflow", "beta_workflow"})
-+        self.assertEqual(payload["type"], "workflow.discovery")
++        self.assertEqual(set(payload), {"workflows"})
 +        self.assertEqual(
 +            {entry["workflow_name"] for entry in payload["workflows"]},
 +            {"alpha_workflow", "beta_workflow"},
@@ -271,21 +271,23 @@ index 7124b5bb..1484a105 100644
          source = '''
  from api.workflow_engine import Button
 diff --git a/services/workflow-python/workflow_host.py b/services/workflow-python/workflow_host.py
-index 8cb8ec5d..3daf274f 100644
+index b04f56fb1e16bb67115afed08ccb3f27384ed042..ddd4d0985af334336b43430805630ee73fc8c148 100644
 --- a/services/workflow-python/workflow_host.py
 +++ b/services/workflow-python/workflow_host.py
-@@ -200,7 +200,9 @@ def workflow_name_from_source(path: Path) -> str | None:
+@@ -216,7 +216,11 @@ def workflow_name_from_source(path: Path) -> str | None:
      return name
  
  
--def discover_workflows() -> dict[str, RegisteredWorkflow]:
-+def discover_workflows(*, only: str | None = None) -> dict[str, RegisteredWorkflow]:
+-def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkflow]:
++def discover_workflows(
++    raw_dirs: str | None = None, *, only: str | None = None
++) -> dict[str, RegisteredWorkflow]:
 +    if only is not None and (not only.strip() or not workflow_enabled(only)):
 +        return {}
-     dirs = workflow_dirs()
+     dirs = workflow_dirs(raw_dirs)
      configure_workflow_import_paths(dirs)
      discovered: dict[str, RegisteredWorkflow] = {}
-@@ -211,6 +213,8 @@ def discover_workflows() -> dict[str, RegisteredWorkflow]:
+@@ -227,6 +231,8 @@ def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkf
              workflow_name = workflow_name_from_source(path)
              if workflow_name is None:
                  continue
@@ -294,7 +296,7 @@ index 8cb8ec5d..3daf274f 100644
              if not workflow_enabled(workflow_name):
                  continue
              try:
-@@ -389,8 +393,8 @@ def normalize_starters(workflow: RegisteredWorkflow) -> list[str] | None:
+@@ -405,8 +411,8 @@ def normalize_starters(workflow: RegisteredWorkflow) -> list[str] | None:
  
  
  async def run_workflow(message: dict[str, Any], rpc: RpcClient) -> dict[str, Any]:

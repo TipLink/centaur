@@ -1,8 +1,8 @@
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index e41220b8..9e8e04f6 100644
+index bef93da2df25b421eef3e9ac1690ddd4f5d325d8..541b137e95b4ab8981baf7b1b02eabbfac00fb40 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
-@@ -2079,6 +2079,16 @@ type SlackThreadDestination = {
+@@ -2140,6 +2140,16 @@ type SlackThreadDestination = {
    threadTs: string
  }
  
@@ -19,7 +19,7 @@ index e41220b8..9e8e04f6 100644
  function slackUploadSessionContext(threadId: string): string | undefined {
    const destination = slackThreadDestination(threadId)
    if (!destination) return undefined
-@@ -2093,7 +2103,7 @@ function slackUploadSessionContext(threadId: string): string | undefined {
+@@ -2154,7 +2164,7 @@ function slackUploadSessionContext(threadId: string): string | undefined {
      `- thread_key: ${threadId}`,
      '',
      'Use these exact IDs for Slack file uploads in this thread.',
@@ -29,10 +29,10 @@ index e41220b8..9e8e04f6 100644
      '---'
    ]
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index 96faadf8..3ec9556c 100644
+index f87f8ad83f784868d3c4026d3d50e8039af6d0f6..0e34f7b4e0585ed70bb592ae093315ec9c9e6e71 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
-@@ -538,6 +538,38 @@ describe('Slack display text fallback', () => {
+@@ -567,6 +567,38 @@ describe('Slack display text fallback', () => {
      expect(context?.text).toContain('Do not recover this destination with Slack search.')
    })
  

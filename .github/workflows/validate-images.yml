@@ -133,7 +133,7 @@ jobs:
         if: matrix.service == 'agent'
         env:
           AGENT_IMAGE: ${{ matrix.image }}:validate-${{ env.PLATFORM_SLUG }}
-        run: bash .github/scripts/probe-agent-harness-image.sh "$AGENT_IMAGE"
+        run: bash .github/scripts/probe-agent-harness-image.sh "$AGENT_IMAGE" _core/services/sandbox/Dockerfile
 
       - name: Record validated BuildKit inputs
         if: github.event_name == 'push'
@@ -179,7 +179,7 @@ jobs:
       - if: github.event_name == 'push'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: pr-image-validation-v1
+          name: pr-image-validation-v2
           path: ${{ runner.temp }}/validated/
           if-no-files-found: error
           overwrite: true
