@@ -344,6 +344,16 @@ impl WorkflowDiscoveryClient {
         }
     }
 
+    /// Send a real discovery request to the configured discovery service.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the HTTP request fails or the service rejects the
+    /// discovery payload.
+    pub async fn probe_discover(&self) -> Result<(), WorkflowRuntimeError> {
+        self.discover().await.map(|_| ())
+    }
+
     async fn discover(&self) -> Result<PythonWorkflowMetadata, WorkflowRuntimeError> {
         let response = self
             .http

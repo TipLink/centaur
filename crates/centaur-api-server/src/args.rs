@@ -1353,6 +1353,16 @@ struct SandboxArgs {
         value_delimiter = ','
     )]
     passthrough_env: Vec<String>,
+    /// Optional explicit comma-separated env allowlist for workflow discovery
+    /// (`/discover`). When set (even to empty), discovery receives only these
+    /// names plus `WORKFLOW_ENABLE_MODE` and `WORKFLOW_ALLOWED_NAMES` instead
+    /// of `SESSION_SANDBOX_PASSTHROUGH_ENV`, keeping runtime-only workflow
+    /// secrets out of the discovery process.
+    #[arg(
+        long = "workflow-discovery-passthrough-env",
+        env = "WORKFLOW_DISCOVERY_PASSTHROUGH_ENV"
+    )]
+    discovery_passthrough_env: Option<String>,
     /// Operator-supplied sandbox env as a JSON list of `{"name","value"}`
     /// objects — the chart renders `sandbox.extraEnv` into this (the same
     /// contract as the Python control plane's `KUBERNETES_SANDBOX_EXTRA_ENV`).
@@ -2058,11 +2068,21 @@ impl SandboxArgs {
             .collect()
     }
 
-    /// The env a discovery pass imports workflows with: the passthrough env,
-    /// plus the enablement policy so the host skips disabled modules before
-    /// importing them, as it does in api-rs's own filtering.
+    /// The env a discovery pass imports workflows with: either the explicit
+    /// `WORKFLOW_DISCOVERY_PASSTHROUGH_ENV` allowlist when set or the sandbox
+    /// passthrough env otherwise, plus the enablement policy so the host skips
+    /// disabled modules before importing them, as it does in api-rs's own
+    /// filtering.
     fn discovery_env(&self) -> BTreeMap<String, String> {
-        let mut discovery_env = self.passthrough_env();
+        let mut discovery_env = match self.discovery_passthrough_env.as_deref() {
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
+                .collect(),
+            None => self.passthrough_env(),
+        };
         for name in ["WORKFLOW_ENABLE_MODE", "WORKFLOW_ALLOWED_NAMES"] {
             if let Some(value) = clean_optional_value(env::var(name).ok().as_deref()) {
                 discovery_env.insert(name.to_owned(), value);
@@ -4055,6 +4075,115 @@ mod tests {
             spec.env
                 .iter()
                 .any(|env| env.name == "ENABLE_FOO_WORKFLOW" && env.value == "false")
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_passthrough_env_excludes_runtime_secrets_from_serialized_request() {
+        use axum::{Router, body::Bytes, routing::post};
+        use tokio::sync::oneshot;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<String>();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        let app = Router::new().route(
+            "/discover",
+            post(move |body: Bytes| {
+                let tx = std::sync::Arc::clone(&tx);
+                async move {
+                    if let Some(sender) = tx.lock().unwrap().take() {
+                        let _ = sender.send(String::from_utf8(body.to_vec()).unwrap());
+                    }
+                    axum::Json(serde_json::json!({ "workflows": [] }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (client, spec) = {
+            let _lock = ENV_LOCK.lock().unwrap();
+            let _env = EnvGuard::set(&[
+                (
+                    "SESSION_SANDBOX_PASSTHROUGH_ENV",
+                    "ENABLE_FOO_WORKFLOW,NOTEPAD_WEBHOOK_SECRET,NOTEPAD_CALLBACK_BYPASS",
+                ),
+                ("WORKFLOW_DISCOVERY_PASSTHROUGH_ENV", "ENABLE_FOO_WORKFLOW"),
+                ("ENABLE_FOO_WORKFLOW", "false"),
+                ("NOTEPAD_WEBHOOK_SECRET", "synthetic-callback-signing-key"),
+                ("NOTEPAD_CALLBACK_BYPASS", "1"),
+                ("WORKFLOW_ENABLE_MODE", "allowlist"),
+                ("WORKFLOW_ALLOWED_NAMES", "foo"),
+            ]);
+            let discovery_url = format!("http://{addr}");
+            let args = Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--workflow-discovery-url",
+                &discovery_url,
+            ])
+            .unwrap();
+            (
+                args.workflow_discovery_client().unwrap(),
+                args.sandbox.workflow_host_spec("prn_test").unwrap(),
+            )
+        };
+
+        client.probe_discover().await.unwrap();
+        server.abort();
+
+        let raw_body = rx.await.unwrap();
+        assert!(!raw_body.contains("NOTEPAD_WEBHOOK_SECRET"), "{raw_body}");
+        assert!(!raw_body.contains("NOTEPAD_CALLBACK_BYPASS"), "{raw_body}");
+        assert!(
+            !raw_body.contains("synthetic-callback-signing-key"),
+            "{raw_body}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+        assert_eq!(
+            payload["env"],
+            serde_json::json!({
+                "ENABLE_FOO_WORKFLOW": "false",
+                "WORKFLOW_ALLOWED_NAMES": "foo",
+                "WORKFLOW_ENABLE_MODE": "allowlist",
+            })
+        );
+        assert!(spec.env.iter().any(|env| {
+            env.name == "NOTEPAD_WEBHOOK_SECRET" && env.value == "synthetic-callback-signing-key"
+        }));
+        assert!(
+            spec.env
+                .iter()
+                .any(|env| env.name == "ENABLE_FOO_WORKFLOW" && env.value == "false")
+        );
+    }
+
+    #[test]
+    fn empty_discovery_passthrough_env_fails_closed_without_sandbox_fallback() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("SESSION_SANDBOX_PASSTHROUGH_ENV", "NOTEPAD_WEBHOOK_SECRET"),
+            ("WORKFLOW_DISCOVERY_PASSTHROUGH_ENV", ""),
+            ("NOTEPAD_WEBHOOK_SECRET", "synthetic-callback-signing-key"),
+            ("WORKFLOW_ENABLE_MODE", "allowlist"),
+            ("WORKFLOW_ALLOWED_NAMES", "foo"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            args.sandbox.discovery_env(),
+            BTreeMap::from([
+                ("WORKFLOW_ALLOWED_NAMES".to_owned(), "foo".to_owned()),
+                ("WORKFLOW_ENABLE_MODE".to_owned(), "allowlist".to_owned()),
+            ])
         );
     }
 

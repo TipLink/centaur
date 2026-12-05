@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "1bd3bb1959a04287b31489e33eb6968114a778bb",
-  "result_tree": "ea63e989ec94d8f0463e9ff85c11e58a1c231b09",
+  "result_tree": "b0552aa2e608379a4baa45f20f26e81855e89fee",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -87,6 +87,10 @@
     {
       "file": "0021-sandbox-console-write-guards.patch",
       "sha256": "09eb2a2290df0f2d6f0ec22accd77f65e36784b962aa482a7ed91de8c077ffcd"
+    },
+    {
+      "file": "0022-workflow-discovery-env-isolation.patch",
+      "sha256": "24226c77b213ccc7f1264853a7015fcae85452220578ca0d17c4d89ac5c7a471"
     }
   ]
 }
