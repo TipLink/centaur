@@ -64,20 +64,27 @@ class AdmissionTest(unittest.TestCase):
                 result = self.run_gate(base=branch)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_codemode_publication_contract(self):
+    def test_publication_contract(self):
         planner = importlib.import_module("plan-reviewed-images")
-        plan = planner.plan("", SHA)
-        builds = [row for row in plan["build"]["include"] if row["service"] == "codemode"]
+        rust = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker")
+        others = ("slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot", "iron-proxy")
+        recipes = {service: ("Dockerfile.rust", service) for service in rust}
+        recipes.update({service: (f"services/{service}/Dockerfile", "") for service in others})
+        recipes["agent"] = ("services/sandbox/Dockerfile", "sandbox")
+        builds = planner.plan("", SHA)["build"]["include"]
         self.assertCountEqual(builds, [
-            dict(service="codemode", image="centaur-codemode", context=".", target="",
-                 dockerfile="services/codemode/Dockerfile", platform=platform)
+            dict(service=service, image=f"centaur-{service}", context=".", target=target,
+                 dockerfile=dockerfile, platform=platform)
+            for service, (dockerfile, target) in recipes.items()
             for platform in ("linux/amd64", "linux/arm64")])
 
         workflow = (SCRIPT.parents[1] / "workflows/publish-images.yml").read_text()
         images = ["centaur-" + service for service in planner.SERVICES]
         self.assertCountEqual(re.findall(r"^ +(?:- image: )(centaur-[\w-]+)$", workflow, re.M), images)
         self.assertCountEqual(re.findall(r"^ +(centaur-[\w-]+)(?: \\|; do)$", workflow, re.M), images)
-        self.assertIn("          codemode\tcentaur-codemode\n", workflow)
+        components = {service: "centaur-" + service for service in (*rust, "slackbotv2", "iron-proxy")}
+        components["sandbox"] = "centaur-agent"
+        self.assertCountEqual(re.findall(r"^ +(\S+)\t(centaur-[\w-]+)$", workflow, re.M), components.items())
 
     def test_missing_patch_reproduction_check_fails(self):
         self.assertNotEqual(self.run_gate(patch_check=False).returncode, 0)

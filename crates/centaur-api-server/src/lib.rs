@@ -2,19 +2,24 @@ mod api_clients;
 mod api_jwt;
 mod auth;
 pub mod client;
+mod console;
+mod console_session;
 mod error;
+mod hands;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
 mod slack_external_teams;
 mod slack_proxy;
-mod tool_approvals;
 mod tool_discovery;
 pub mod types;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
 pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
+pub use console::validate_boolean_settings;
+pub use console_session::{ConsoleSessionConfig, ConsoleSessionConfigError};
 pub use error::ApiError;
+pub use hands::HandsRuntime;
 pub use mcp::mcp_enabled;
 pub use routes::{
     AppState, build_router_with_app_state, build_router_with_runtime,
@@ -22,6 +27,7 @@ pub use routes::{
 };
 pub use scheduled_tasks::spawn_scheduled_task_scheduler;
 pub use slack_external_teams::partition_slack_external_team_ids;
+pub use slack_proxy::spawn_slack_channel_catalog_refresh;
 pub use tool_discovery::{
     DiscoveredToolProxyFragment, ToolDiscoveryConfig, ToolDiscoveryError,
     discover_persona_registry, discover_tool_proxy_fragment,
@@ -61,27 +67,19 @@ mod tests {
     };
 
     fn test_auth() -> ApiAuthConfig {
-        ApiAuthConfig::testing("test-secret")
+        ApiAuthConfig::testing("test-secret").with_test_admin(ADMIN_KEY)
     }
 
     fn test_auth_with_slack() -> ApiAuthConfig {
         ApiAuthConfig::testing_with_slack_ingress("test-slackbot-key", "test-secret")
+            .with_test_admin(ADMIN_KEY)
     }
 
-    fn console_token() -> String {
-        encode(
-            &Header::new(Algorithm::HS256),
-            &json!({
-                "iss": "centaur-console",
-                "sub": "centaur-console",
-                "aud": "centaur-api",
-                "iat": 1_700_000_000i64,
-                "exp": 4_102_444_800i64,
-                "token_use": "console_service",
-            }),
-            &EncodingKey::from_secret(b"test-secret"),
-        )
-        .unwrap()
+    /// The static admin key (`CENTAUR_APIRS_ADMIN_API_KEY`) the test configs carry.
+    const ADMIN_KEY: &str = "test-admin-key";
+
+    fn admin_token() -> String {
+        ADMIN_KEY.to_owned()
     }
 
     fn principal_token(subject: &str) -> String {
@@ -104,7 +102,7 @@ mod tests {
                     "history_channels": []
                 }
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap()
     }
@@ -166,42 +164,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_routes_separate_sandbox_attestation_and_slack_decisions() {
-        let id = "00000000-0000-4000-8000-000000000001";
-        for (path, permitted) in [
-            ("/api/tool-approvals/context".to_owned(), console_token()),
-            ("/api/tool-approvals/request".to_owned(), console_token()),
-            (format!("/api/tool-approvals/{id}/read"), console_token()),
-            (format!("/api/tool-approvals/{id}/cancel"), console_token()),
-        ] {
-            for token in [
-                principal_token("prn_source"),
-                console_token(),
-                "test-slackbot-key".into(),
-            ] {
-                let response =
-                    build_router_with_app_state(AppState::unready(test_auth_with_slack()))
-                        .oneshot(
-                            Request::builder()
-                                .method(Method::POST)
-                                .uri(&path)
-                                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                                .header(header::CONTENT_TYPE, "application/json")
-                                .body(Body::from("{}"))
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                if token == permitted {
-                    assert_ne!(response.status(), StatusCode::FORBIDDEN, "{path}");
-                } else {
-                    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn metrics_endpoint_renders_http_request_metrics() {
         let pool =
             PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test").unwrap();
@@ -248,6 +210,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hand_lease_routes_are_absent_when_hands_are_disabled() {
+        let app = build_router_with_app_state(AppState::unready(test_auth()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/hands/leases")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn hand_lease_routes_report_503_before_the_pool_is_ready() {
+        for (method, uri) in [
+            (Method::POST, "/api/hands/leases"),
+            (Method::POST, "/api/hands/leases/hls_test/touch"),
+        ] {
+            let app = build_router_with_app_state(
+                AppState::unready(test_auth()).with_hands_enabled(true),
+            );
+            // A malformed JSON body is never read before readiness and the
+            // token are checked.
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{not json"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn healthz_is_available_before_runtime_is_ready() {
         let app = build_router_with_app_state(AppState::unready(test_auth()));
 
@@ -289,12 +294,6 @@ mod tests {
                 .uri("/api/workflows/runs")
                 .body(Body::empty())
                 .unwrap(),
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/scheduled-tasks/tsk_example/runs")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from("{}"))
-                .unwrap(),
         ] {
             let response = build_router_with_app_state(AppState::unready(test_auth()))
                 .oneshot(request)
@@ -306,26 +305,6 @@ mod tests {
                 Some(&"Bearer".parse().unwrap())
             );
         }
-    }
-
-    #[tokio::test]
-    async fn principals_cannot_run_scheduled_tasks() {
-        let response = build_router_with_app_state(AppState::unready(test_auth()))
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/scheduled-tasks/tsk_example/runs")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", principal_token("slack-channel-example")),
-                    )
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -389,70 +368,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn console_service_jwt_passes_every_capability_route_family() {
+    async fn admin_key_passes_every_capability_route_family() {
         for request in [
             Request::builder()
                 .uri("/api/session/slack%3AC123%3A123.456")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/session/slack%3AC123%3A123.456/interrupt")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/sandboxes/drain")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/session/slack%3AC123%3A123.456/pause")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
                 .method(Method::DELETE)
                 .uri("/api/session/slack%3AC123%3A123.456/sandbox")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
                 .uri("/api/workflows/runs")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/workflows/events")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"event_name":"test.event","payload":{}}"#))
-                .unwrap(),
-            Request::builder()
-                .uri("/api/admin/slack/dm-sync/checkpoints")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
-                .body(Body::empty())
-                .unwrap(),
-            Request::builder()
-                .uri("/api/admin/google/docs-sync/checkpoint")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
-                .body(Body::empty())
-                .unwrap(),
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/admin/google/docs-sync/content-status")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"files":[]}"#))
-                .unwrap(),
-            Request::builder()
-                .uri("/api/admin/granola/sync/checkpoint")
-                .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
-                .body(Body::empty())
                 .unwrap(),
         ] {
             let response = build_router_with_app_state(AppState::unready(test_auth()))
@@ -467,7 +424,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/slack/channels")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -615,7 +572,7 @@ mod tests {
             (
                 principal_token("prn_sandbox"),
                 signed,
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
             ),
         ] {
             let request = json!({"button": button, "idempotency_key": "click-1", "click": {
@@ -638,7 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slack_external_team_ids_are_readable_by_slackbot_and_writable_by_console() {
+    async fn slack_external_team_ids_are_readable_by_slackbot_and_writable_by_admin() {
         let slackbot = "test-slackbot-key".to_owned();
         let body = r#"{"slack_external_team_ids":["T0PARTNER"]}"#;
         for (method, token, expected) in [
@@ -650,14 +607,10 @@ mod tests {
             (
                 Method::GET,
                 principal_token("prn_sandbox"),
-                StatusCode::FORBIDDEN,
+                StatusCode::UNAUTHORIZED,
             ),
             (Method::PUT, slackbot, StatusCode::FORBIDDEN),
-            (
-                Method::PUT,
-                console_token(),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
+            (Method::PUT, admin_token(), StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let response = build_router_with_app_state(AppState::unready(test_auth_with_slack()))
                 .oneshot(
@@ -685,8 +638,8 @@ mod tests {
         let body = json!({"button":message["blocks"][0]["elements"][0]["value"],"idempotency_key":"click",
             "click":{"id":"00000000-0000-4000-8000-000000000001","action":"approved","channel_id":"C1","user_id":"U1"}});
         for (token, status) in [
-            (console_token(), StatusCode::FORBIDDEN),
-            (principal_token("prn_sandbox"), StatusCode::FORBIDDEN),
+            (admin_token(), StatusCode::FORBIDDEN),
+            (principal_token("prn_sandbox"), StatusCode::UNAUTHORIZED),
             ("test-slackbot-key".into(), StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let response = build_router_with_app_state(AppState::unready(test_auth_with_slack()))
@@ -708,9 +661,11 @@ mod tests {
     #[tokio::test]
     async fn schedule_cancellation_requires_authenticated_slack_ingress() {
         for (token, expected) in [
-            (console_token(), StatusCode::FORBIDDEN),
-            (principal_token("prn_owner"), StatusCode::FORBIDDEN),
+            (admin_token(), StatusCode::FORBIDDEN),
+            (principal_token("prn_owner"), StatusCode::UNAUTHORIZED),
             ("unknown".into(), StatusCode::UNAUTHORIZED),
+            // The Slack ingress reaches the handler, which has no Console
+            // database in this app.
             ("test-slackbot-key".into(), StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let response = build_router_with_app_state(AppState::unready(test_auth_with_slack()))
@@ -730,138 +685,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schedule_cancellation_uses_console_ownership_and_returns_only_confirmation() {
-        use axum::{Json, Router, routing::post};
-        use std::sync::Mutex;
-
-        for (upstream_status, upstream_body, expected) in [
+    async fn removed_principal_api_jwt_is_rejected() {
+        // The old `centaur-api` principal JWT was replaced by the single
+        // `centaur-sandbox` token; a stale one is no longer a credential.
+        let principal = principal_token("prn_sandbox");
+        for (method, uri) in [
+            (Method::POST, "/api/session/slack%3AC123%3A123.456"),
             (
-                StatusCode::OK,
-                json!({"data":{"id":"tsk_example","enabled":false,"prompt":"private"}}),
-                StatusCode::OK,
+                Method::DELETE,
+                "/api/session/slack%3AC123%3A123.456/sandbox",
             ),
-            (
-                StatusCode::FORBIDDEN,
-                json!({"error":"private upstream detail"}),
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                StatusCode::NOT_FOUND,
-                json!({"error":"private upstream detail"}),
-                StatusCode::NOT_FOUND,
-            ),
-            (
-                StatusCode::OK,
-                json!({"data":{"id":"tsk_other","enabled":false}}),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-            (
-                StatusCode::OK,
-                json!({"data":{"id":"tsk_example","enabled":true}}),
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
+            (Method::GET, "/api/slack/channels"),
         ] {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let captured = requests.clone();
-            let backend = Router::new().route(
-                "/api/v1/scheduled_tasks/tsk_example/cancel",
-                post(
-                    move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
-                        let captured = captured.clone();
-                        let upstream_body = upstream_body.clone();
-                        async move {
-                            assert_eq!(headers[header::AUTHORIZATION], "Bearer test-console-key");
-                            captured.lock().unwrap().push(body);
-                            (upstream_status, Json(upstream_body))
-                        }
-                    },
-                ),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
-            let app = build_router_with_app_state(
-                AppState::unready(test_auth_with_slack()).with_scheduled_task_controls(Some(
-                    centaur_iron_control::IronControlClient::new(
-                        format!("http://{address}"),
-                        "test-console-key",
-                    ),
-                )),
-            );
-            let context =
-                json!({"team_id":"T12345678","user_id":"U12345678","channel_id":"C12345678"});
-            let response = app
+            let response = build_router_with_app_state(AppState::unready(test_auth()))
                 .oneshot(
                     Request::builder()
-                        .method(Method::POST)
-                        .uri("/api/slack/scheduled-tasks/tsk_example/cancel")
-                        .header(header::AUTHORIZATION, "Bearer test-slackbot-key")
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {principal}"))
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(context.to_string()))
+                        .body(Body::from(r#"{"harness_type":"codex"}"#))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), expected);
-            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-            assert!(!String::from_utf8_lossy(&bytes).contains("private"));
-            if expected == StatusCode::OK {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&bytes).unwrap(),
-                    json!({"data":{"id":"tsk_example","enabled":false}})
-                );
-            }
-            assert_eq!(*requests.lock().unwrap(), vec![json!({"data":context})]);
-            server.abort();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
         }
     }
 
     #[tokio::test]
-    async fn principal_jwt_is_capability_scoped() {
-        let principal = principal_token("prn_sandbox");
-        let write_response = build_router_with_app_state(AppState::unready(test_auth()))
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/session/slack%3AC123%3A123.456")
-                    .header(header::AUTHORIZATION, format!("Bearer {principal}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"harness_type":"codex"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(write_response.status(), StatusCode::FORBIDDEN);
-
-        let release_response = build_router_with_app_state(AppState::unready(test_auth()))
-            .oneshot(
-                Request::builder()
-                    .method(Method::DELETE)
-                    .uri("/api/session/slack%3AC123%3A123.456/sandbox")
-                    .header(header::AUTHORIZATION, format!("Bearer {principal}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(release_response.status(), StatusCode::FORBIDDEN);
-
-        let slack_response = build_router_with_app_state(AppState::unready(test_auth()))
-            .oneshot(
-                Request::builder()
-                    .uri("/api/slack/channels")
-                    .header(header::AUTHORIZATION, format!("Bearer {principal}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_ne!(slack_response.status(), StatusCode::UNAUTHORIZED);
-        assert_ne!(slack_response.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn slack_proxy_user_message_and_reaction_routes_are_principal_only() {
+    async fn slack_proxy_user_message_and_reaction_routes_require_the_sandbox_token() {
         let routes = [
             (Method::GET, "/api/slack/users"),
             (Method::GET, "/api/slack/users?limit=10&cursor=next"),
@@ -892,7 +745,7 @@ mod tests {
                 "iat": 1_700_000_000i64,
                 "exp": 4_102_444_800i64,
             }),
-            &EncodingKey::from_secret(b"wrong-secret"),
+            &EncodingKey::from_secret(b"wrong-secret").unwrap(),
         )
         .unwrap();
         let principal = principal_token("prn_sandbox");
@@ -905,9 +758,9 @@ mod tests {
                     Some("test-slackbot-key".to_owned()),
                     Some(StatusCode::FORBIDDEN),
                 ),
-                (Some(console_token()), Some(StatusCode::FORBIDDEN)),
-                // Principals pass the gate; the handler then needs Slack config.
-                (Some(principal.clone()), None),
+                (Some(admin_token()), Some(StatusCode::FORBIDDEN)),
+                // The old principal JWT is no longer a credential.
+                (Some(principal.clone()), Some(StatusCode::UNAUTHORIZED)),
             ] {
                 let mut request = Request::builder().method(&method).uri(uri);
                 if let Some(token) = &authorization {
@@ -949,7 +802,7 @@ mod tests {
                     "history_channels": ["C111111111"]
                 }
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap();
 
@@ -1014,6 +867,7 @@ mod tests {
                 SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
                 TestSessionPrincipalRegistrar,
             ),
+            None,
             None,
             None,
         );
@@ -1123,19 +977,13 @@ mod tests {
                 .unwrap(),
             Request::builder()
                 .method(Method::POST)
-                .uri("/api/scheduled-tasks/tsk_example/runs")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from("{}"))
-                .unwrap(),
-            Request::builder()
-                .method(Method::POST)
                 .uri("/api/webhooks/test")
                 .body(Body::empty())
                 .unwrap(),
         ] {
             request.headers_mut().insert(
                 header::AUTHORIZATION,
-                format!("Bearer {}", console_token()).parse().unwrap(),
+                format!("Bearer {}", admin_token()).parse().unwrap(),
             );
             let app = build_router_with_app_state(AppState::unready(test_auth()));
             let response = app.oneshot(request).await.unwrap();
@@ -1204,7 +1052,7 @@ mod tests {
                     Request::builder()
                         .method("POST")
                         .uri(format!("/api/session/slack%3AC123%3A123.456/{route}"))
-                        .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(body))
                         .unwrap(),
@@ -1233,7 +1081,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/session/slack%3AC123%3A123.456")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1264,7 +1112,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/session/discord%3A111%3A222%3A333")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1296,7 +1144,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/session/linear%3AISSUE%3Ac%3ACMT%3As%3ASESS")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1328,7 +1176,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/session/github%3A0xSplits%2Fcentaur%3A704%3Arc%3A99")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1363,7 +1211,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/session/cli%3Atest")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", console_token()))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                     .body(Body::empty())
                     .unwrap(),
             )

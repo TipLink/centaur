@@ -5,6 +5,7 @@ import {
   DEFAULT_SESSION_IDLE_TIMEOUT_MS,
   dispatchSlackBlockAction,
   forwardToSessionApi,
+  getSessionUserInput,
   harnessRestartPreamble,
   interruptSessionExecution,
   isSessionPrincipalAdmissionDenied,
@@ -14,7 +15,8 @@ import {
   resolveSlackHomeTeamId,
   SessionApiError,
   serializeAttachment,
-  serializeMessage
+  serializeMessage,
+  submitSessionUserInput
 } from '../src/session-api'
 import { generativeUiTurnNote } from '../src/generative-ui'
 import { renderSlackDisplayText } from '../src/slack-display-text'
@@ -183,6 +185,33 @@ describe('native question deployment admission', () => {
       const execute = requests.find(request => request.url.endsWith('/execute'))!.body as JsonObject
       expect((execute.metadata as JsonObject).supports_user_input).toBe(enabled)
       expect((executeLine(requests).trace_metadata as JsonObject).supports_user_input).toBe(enabled)
+    }
+  })
+
+  test('a named bot decides from the Slack thread, not its slug-prefixed session key', async () => {
+    const { fetchFn, requests } = fakeApi()
+    await forwardToSessionApi({ ...options(fetchFn), botSlug: 'ea', threadAdmissionUrl: 'http://owner-gate',
+      channelUserPolicy: { C1: { team_id: 'T1', allowed_user_ids: ['U1'] } }
+    }, forwardInput(apiMessage('Choose a project', { threadId: 'slack:C1:1700000000.000100' })))
+    const execute = requests.find(request => request.url.endsWith('/execute'))!
+    expect(execute.url).toContain(encodeURIComponent('slack:bot:ea:C1:1700000000.000100'))
+    expect(((execute.body as JsonObject).metadata as JsonObject).supports_user_input).toBe(false)
+    expect((executeLine(requests).trace_metadata as JsonObject).supports_user_input).toBe(false)
+  })
+
+  test('a named bot reads and answers questions under its own session key', async () => {
+    const threadId = 'slack:C1:1700000000.000100'
+    for (const [botSlug, key] of [['ea', 'slack:bot:ea:C1:1700000000.000100'], [undefined, threadId]] as const) {
+      const calls: string[] = []
+      const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        return Response.json({ request_id: 'request-1', execution_id: 'exe-1' })
+      }) as unknown as NonNullable<SlackbotV2Options['fetch']>
+      const bot = { ...options(fetchFn), botSlug }
+      const request = await getSessionUserInput(bot, threadId, 'request/1')
+      await submitSessionUserInput(bot, threadId, request, {}, 'U1')
+      const session = `http://api.test/api/session/${encodeURIComponent(key)}/user-input`
+      expect(calls).toEqual([`GET ${session}/request%2F1`, `POST ${session}/request-1`])
     }
   })
 })
@@ -944,9 +973,10 @@ describe('forwardToSessionApi overrides', () => {
     })
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('hi')))
     const creates = requests.filter(request => request.url.endsWith('.000100'))
-    expect(creates.map(request => (request.body as { harness_type: string }).harness_type)).toEqual(
-      ['codex', 'amp']
-    )
+    expect(creates.map(request => request.body)).toEqual([
+      expect.objectContaining({ default_harness_type: 'codex' }),
+      expect.objectContaining({ harness_type: 'amp' })
+    ])
   })
 
   test('restarts an existing disabled harness instead of routing back to it on conflict', async () => {
@@ -968,7 +998,7 @@ describe('forwardToSessionApi overrides', () => {
     )
     const creates = requests.filter(request => request.url.endsWith('.000100'))
     expect(creates.map(request => request.body)).toEqual([
-      expect.objectContaining({ harness_type: 'codex' }),
+      expect.objectContaining({ default_harness_type: 'codex' }),
       expect.objectContaining({ harness_type: 'codex', on_harness_conflict: 'restart' })
     ])
     expect(requests.some(request => request.url.endsWith('/execute'))).toBe(true)

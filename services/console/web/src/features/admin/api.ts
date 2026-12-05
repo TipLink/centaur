@@ -49,6 +49,38 @@ export async function runUserAction(queryClient: QueryClient, user: ConsoleUser,
   }
 }
 
+/** One of the signed-in admin's bearer API keys; `token` only on create. */
+export interface ApiKey {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type IssuedApiKey = ApiKey & { token: string };
+
+const apiKeysBase = "/api/v1/console/api_keys";
+
+export function useApiKeys() {
+  return useQuery({
+    queryKey: adminKeys.list({ resource: "api_keys" }),
+    queryFn: ({ signal }) => api.get<{ data: ApiKey[] }>(apiKeysBase, { limit: "200" }, signal),
+    select: (body) => body.data,
+  });
+}
+
+/** The new key with its token, which is shown once and never cached. */
+export async function createApiKey(queryClient: QueryClient, name: string) {
+  const body = await api.post<DataEnvelope<IssuedApiKey>>(apiKeysBase, { data: { name } });
+  await queryClient.invalidateQueries({ queryKey: adminKeys.list({ resource: "api_keys" }) });
+  return body.data;
+}
+
+export async function revokeApiKey(queryClient: QueryClient, id: string) {
+  await api.delete(`${apiKeysBase}/${id}`);
+  await queryClient.invalidateQueries({ queryKey: adminKeys.list({ resource: "api_keys" }) });
+}
+
 export const API_CLIENT_SCOPES = ["sessions:read", "sessions:write"] as const;
 
 export interface ApiClientPrincipalLink {
@@ -170,11 +202,16 @@ export interface SystemSettings {
   default_sandbox_workflows_read_enabled: boolean;
   default_sandbox_workflows_write_enabled: boolean;
   default_role_ids: string[];
+  /** Custom system prompt for nanocode turns; `null` when unset. */
+  system_prompt: string | null;
   roles: SettingsRole[];
   updated_at: string;
 }
 
-export type SystemSettingsInput = Omit<SystemSettings, "roles" | "updated_at">;
+export type SystemSettingsInput = Omit<SystemSettings, "roles" | "updated_at" | "system_prompt">;
+
+/** The longest custom system prompt the API accepts, in bytes. */
+export const SYSTEM_PROMPT_MAX_BYTES = 32 * 1024;
 
 const settingsBase = "/api/v1/console/system_settings";
 const settingsKey = adminKeys.detail("system_settings");
@@ -190,6 +227,13 @@ export function useSystemSettings() {
 
 export async function updateSystemSettings(queryClient: QueryClient, data: SystemSettingsInput) {
   const body = await api.patch<DataEnvelope<SystemSettings>>(settingsBase, { data });
+  queryClient.setQueryData(settingsKey, body);
+  return body;
+}
+
+/** Save only the custom system prompt; an empty prompt clears it. */
+export async function updateSystemPrompt(queryClient: QueryClient, systemPrompt: string) {
+  const body = await api.patch<DataEnvelope<SystemSettings>>(settingsBase, { data: { system_prompt: systemPrompt } });
   queryClient.setQueryData(settingsKey, body);
   return body;
 }

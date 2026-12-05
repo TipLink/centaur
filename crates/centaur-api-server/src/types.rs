@@ -7,7 +7,15 @@ use thiserror::Error;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CreateSessionRequest {
-    pub harness_type: HarnessType,
+    /// Explicitly requested harness. When omitted, an existing session keeps
+    /// its harness; a new session uses its persona's default harness if set,
+    /// otherwise `default_harness_type` (or `codex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_type: Option<HarnessType>,
+    /// Fallback harness for a new session when `harness_type` is omitted and
+    /// the session's persona does not specify one. Defaults to `codex`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_harness_type: Option<HarnessType>,
     /// Used only when creating the session. The first persisted persona stays
     /// pinned for the lifetime of the thread. An ID absent from the deployment
     /// falls back to the eligible deployment default or no persona.
@@ -42,10 +50,13 @@ pub struct CreateSessionResponse {
     /// and the returned session uses the resolved fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable_requested_persona_id: Option<String>,
-    /// Model the session's persona pins for its harness. Every turn runs on
-    /// it; requested models and providers are ignored.
+    /// Model the session's persona or bot pins for its harness. Every turn
+    /// runs on it; requested models and providers are ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persona_model: Option<String>,
+    /// Thinking level (reasoning effort) pinned by the session's bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_thinking_level: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

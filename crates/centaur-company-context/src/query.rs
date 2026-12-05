@@ -1166,7 +1166,12 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }
 
-/// Verifies the principal API JWTs the Console mints for api-rs.
+/// Verifies the principal JWTs a sandbox presents on the query endpoint.
+///
+/// The single `centaur-sandbox` token (minted by proxy-sync) replaced the
+/// old `centaur-api` principal JWT; both are accepted through the rollout so a
+/// proxy holding a token minted before the upgrade keeps working until its next
+/// sync.
 pub struct JwtVerifier {
     key: DecodingKey,
     validation: Validation,
@@ -1179,17 +1184,17 @@ struct Claims {
 }
 
 impl JwtVerifier {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config) -> jsonwebtoken::errors::Result<Self> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.leeway = JWT_LEEWAY_SECONDS;
         validation.validate_nbf = true;
-        validation.set_audience(&["centaur-api"]);
+        validation.set_audience(&["centaur-sandbox", "centaur-api"]);
         validation.set_issuer(&["centaur-console"]);
         validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-        Self {
-            key: DecodingKey::from_secret(config.jwt_signing_secret.as_bytes()),
+        Ok(Self {
+            key: DecodingKey::from_secret(config.jwt_signing_secret.as_bytes())?,
             validation,
-        }
+        })
     }
 
     /// The Console principal ID a valid token was issued for.
@@ -1211,8 +1216,8 @@ impl JwtVerifier {
     }
 }
 
-/// Mirrors the Rails OpaqueId concern: Sqids with an alphabet shuffled per
-/// prefix and a minimum length of 8.
+/// Opaque IDs: Sqids with an alphabet shuffled per prefix and a minimum length
+/// of 8.
 fn opaque_ids(prefix: &str) -> Sqids {
     let mut alphabet: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         .chars()
@@ -1343,7 +1348,7 @@ mod tests {
     }
 
     fn verifier() -> JwtVerifier {
-        JwtVerifier::new(&config(&[]))
+        JwtVerifier::new(&config(&[])).unwrap()
     }
 
     async fn fake_embeddings(Json(body): Json<Value>) -> Json<Value> {
@@ -1359,13 +1364,13 @@ mod tests {
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     }
 
     #[test]
-    fn verifier_accepts_only_console_principal_api_tokens() {
+    fn verifier_accepts_the_sandbox_and_legacy_principal_audiences() {
         let now = Utc::now().timestamp();
         let claims = |overrides: Value| {
             let mut claims = json!({
@@ -1384,6 +1389,13 @@ mod tests {
         let verifier = verifier();
         assert_eq!(
             verifier.principal_id(&token("secret", claims(json!({})))),
+            Some(1)
+        );
+        assert_eq!(
+            verifier.principal_id(&token(
+                "secret",
+                claims(json!({ "aud": "centaur-sandbox" }))
+            )),
             Some(1)
         );
         for rejected in [

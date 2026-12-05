@@ -1,0 +1,445 @@
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 03b7b23b..8edc8ba6 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -2156,6 +2156,49 @@ fn sandbox_authoring_forbidden() -> Response {
+     .into_response()
+ }
+ 
++/// The Console user who authors a skill in this turn, or the response that
++/// refuses the request.
++///
++/// Creating, updating and archiving a skill run as the requesting user when
++/// the turn has one, so a skill saved from a shared channel belongs to the
++/// person who asked, not to the unowned channel principal. A requester without
++/// an active Console user is refused rather than falling back to the
++/// conversation principal. Reads and access management keep using the
++/// conversation principal ([`sandbox_linked_user`]), so a bound requester never
++/// exposes their private skills to the channel.
++async fn sandbox_authoring_user(
++    pool: &sqlx::PgPool,
++    context: &SandboxContext,
++) -> Result<Result<ConsoleUser, Response>, ApiError> {
++    // A Code Mode tool-host token has no proxy, so it has no requester.
++    let requester = match &context.proxy {
++        Some(proxy) => db::proxy_requester(pool, proxy.id)
++            .await
++            .map_err(internal)?,
++        None => None,
++    };
++    let Some(requester) = requester else {
++        return Ok(sandbox_linked_user(pool, context)
++            .await?
++            .ok_or_else(sandbox_authoring_forbidden));
++    };
++    let user = match requester.console_user_id {
++        Some(user_id) => centaur_console_db::find_console_user(pool, user_id)
++            .await
++            .map_err(internal)?,
++        None => None,
++    };
++    Ok(user
++        .filter(|user| user.status == ConsoleUserStatus::Active)
++        .ok_or_else(|| {
++            ConsoleError::new(
++                StatusCode::FORBIDDEN,
++                "requesting user is not linked to an active Console user",
++            )
++            .into_response()
++        }))
++}
++
+ /// The authoring user and the skill they may write, or the
+ /// response that refuses the request.
+ async fn sandbox_authored_skill(
+@@ -2167,6 +2210,29 @@ async fn sandbox_authored_skill(
+     let Some(user) = sandbox_linked_user(pool, context).await? else {
+         return Ok(Err(sandbox_authoring_forbidden()));
+     };
++    sandbox_user_skill(pool, user, id, editors).await
++}
++
++/// [`sandbox_authored_skill`] for the writes that act as the turn's requester
++/// ([`sandbox_authoring_user`]).
++async fn sandbox_requester_authored_skill(
++    pool: &sqlx::PgPool,
++    context: &SandboxContext,
++    id: &str,
++    editors: bool,
++) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
++    match sandbox_authoring_user(pool, context).await? {
++        Ok(user) => sandbox_user_skill(pool, user, id, editors).await,
++        Err(response) => Ok(Err(response)),
++    }
++}
++
++async fn sandbox_user_skill(
++    pool: &sqlx::PgPool,
++    user: ConsoleUser,
++    id: &str,
++    editors: bool,
++) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
+     let skill = if editors {
+         db::editable_skill(pool, user.id, id).await
+     } else {
+@@ -2405,8 +2471,9 @@ async fn sandbox_skills_create(
+     ConsoleData(data): ConsoleData<SkillData>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let Some(user) = sandbox_linked_user(&pool, &context).await? else {
+-        return Ok(sandbox_authoring_forbidden());
++    let user = match sandbox_authoring_user(&pool, &context).await? {
++        Ok(user) => user,
++        Err(response) => return Ok(response),
+     };
+     let draft = skill_draft(&data, false, true);
+     // The sandbox never manages access on create; a new skill starts with no
+@@ -2430,7 +2497,7 @@ async fn sandbox_skills_update(
+     ConsoleData(data): ConsoleData<SkillData>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, true).await? {
++    let (_, skill) = match sandbox_requester_authored_skill(&pool, &context, &id, true).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+@@ -2450,7 +2517,7 @@ async fn sandbox_skills_destroy(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
++    let (_, skill) = match sandbox_requester_authored_skill(&pool, &context, &id, false).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index aba23381..99453ac5 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -2559,6 +2559,307 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
+     );
+ }
+ 
++// ---------------------------------------------------------------------------
++// Skill authoring as the turn's requester
++// ---------------------------------------------------------------------------
++
++/// A shared channel's sandbox: its principal links no Console user.
++struct ChannelSandbox {
++    proxy: i64,
++    sandbox: String,
++}
++
++impl Fixture {
++    /// A principal linked to `console_user` (or to nobody).
++    async fn linked_principal(&self, kind: &str, console_user: Option<i64>) -> i64 {
++        sqlx::query_scalar(
++            "INSERT INTO principals \
++                (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
++                 created_by_id, created_at, updated_at) \
++             VALUES ($1, 'Example', $2, '{}', 'U12345678', 'T0123456789', $3, $4, now(), now()) \
++             RETURNING id",
++        )
++        .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
++        .bind(kind)
++        .bind(console_user)
++        .bind(self.admin)
++        .fetch_one(&self.pool)
++        .await
++        .unwrap()
++    }
++
++    async fn channel_sandbox(&self) -> ChannelSandbox {
++        let principal = self.linked_principal("slack_channel", None).await;
++        let (proxy, name) = self.proxy(principal).await;
++        let now = time::OffsetDateTime::now_utc().unix_timestamp();
++        let token = sandbox_token(
++            JWT_SECRET,
++            &sandbox_claims(&oid("prx", proxy), &name, &oid("prn", principal), now),
++        );
++        ChannelSandbox {
++            proxy,
++            sandbox: format!("Bearer {token}"),
++        }
++    }
++
++    /// Bind the Slack user whose message started the proxy's current turn.
++    async fn set_requester(&self, proxy: i64, console_user: Option<i64>) {
++        let requester = self.linked_principal("slack_dm", console_user).await;
++        sqlx::query(
++            "UPDATE proxies SET requester_principal_id = $2, \
++                requester_principal_assigned_at = now() WHERE id = $1",
++        )
++        .bind(proxy)
++        .bind(requester)
++        .execute(&self.pool)
++        .await
++        .unwrap();
++    }
++
++    async fn skill_owner(&self, skill: &str) -> i64 {
++        let id = centaur_console_db::decode_oid("skl", skill).unwrap();
++        sqlx::query_scalar("SELECT user_id FROM skills WHERE id = $1")
++            .bind(id)
++            .fetch_one(&self.pool)
++            .await
++            .unwrap()
++    }
++}
++
++fn skill_data(name: &str, description: &str) -> Option<Value> {
++    Some(json!({ "data": {
++        "name": name,
++        "description": description,
++        "instructions": "# Instructions\n\nInitial instructions.",
++    }}))
++}
++
++const REQUESTER_DENIED: &str = "requesting user is not linked to an active Console user";
++const PRINCIPAL_DENIED: &str = "sandbox principal is not linked to an active Console user";
++
++#[tokio::test]
++async fn console_session_db_shared_channel_turn_authors_skills_as_its_linked_requester() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let app = app(&fixture);
++    let (member, other) = (
++        fixture.skill_user("member").await,
++        fixture.skill_user("other").await,
++    );
++    let channel = fixture.channel_sandbox().await;
++    let c = &*channel.sandbox;
++    let name = fixture.name("channel-authored");
++
++    // Without a requester the unowned channel principal cannot author.
++    let (status, body) = call(
++        &app,
++        Method::POST,
++        "/api/v1/sandbox/skills",
++        c,
++        skill_data(&name, "Must not be created."),
++    )
++    .await;
++    assert_eq!(status, StatusCode::FORBIDDEN);
++    assert_eq!(body["error"]["message"], PRINCIPAL_DENIED);
++
++    // With one, the skill belongs to the person who asked.
++    fixture.set_requester(channel.proxy, Some(member.id)).await;
++    let (status, created) = call(
++        &app,
++        Method::POST,
++        "/api/v1/sandbox/skills",
++        c,
++        skill_data(&name, "Saved from a shared channel."),
++    )
++    .await;
++    assert_eq!(status, StatusCode::CREATED);
++    let skill = created["data"]["id"].as_str().unwrap().to_owned();
++    assert_eq!(created["data"]["visibility"], "shared");
++    assert_eq!(created["data"]["author"], member.email);
++    assert_eq!(fixture.skill_owner(&skill).await, member.id);
++    let path = format!("/api/v1/sandbox/skills/{skill}");
++
++    let (status, updated) = call(
++        &app,
++        Method::PATCH,
++        &path,
++        c,
++        Some(json!({ "data": {
++            "description": "Updated from a shared channel.",
++            "lock_version": created["data"]["lock_version"],
++        }})),
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(
++        updated["data"]["description"],
++        "Updated from a shared channel."
++    );
++
++    // A different requester in the same channel cannot change or archive it.
++    fixture.set_requester(channel.proxy, Some(other.id)).await;
++    use {Method as M, StatusCode as S};
++    let hijack = Some(json!({ "data": { "description": "Hijacked." } }));
++    expect_statuses(
++        &app,
++        vec![
++            (c, M::PATCH, &path, hijack, S::NOT_FOUND),
++            (c, M::DELETE, &path, None, S::NOT_FOUND),
++        ],
++    )
++    .await;
++    let (_, shown) = call(&app, Method::GET, &path, &member.sandbox, None).await;
++    assert!(
++        shown["data"]["document"]
++            .as_str()
++            .unwrap()
++            .contains("Updated from a shared channel.")
++    );
++
++    // The author archives it from the channel.
++    fixture.set_requester(channel.proxy, Some(member.id)).await;
++    assert_eq!(
++        call(&app, Method::DELETE, &path, c, None).await.0,
++        StatusCode::NO_CONTENT
++    );
++    let archived: bool =
++        sqlx::query_scalar("SELECT archived_at IS NOT NULL FROM skills WHERE id = $1")
++            .bind(centaur_console_db::decode_oid("skl", &skill).unwrap())
++            .fetch_one(&fixture.pool)
++            .await
++            .unwrap();
++    assert!(archived);
++}
++
++#[tokio::test]
++async fn console_session_db_skill_requester_binding_only_changes_authoring() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let app = app(&fixture);
++    let (member, admin) = (
++        fixture.skill_user("member").await,
++        fixture.skill_user("second").await,
++    );
++    let channel = fixture.channel_sandbox().await;
++    let c = &*channel.sandbox;
++    let private = fixture.name("member-private");
++    let (status, created) = call(
++        &app,
++        Method::POST,
++        "/api/v1/sandbox/skills",
++        &member.sandbox,
++        Some(json!({ "data": {
++            "name": private,
++            "description": format!("Private {} guidance", fixture.unique),
++            "instructions": "Keep private.",
++            "visibility": "private",
++        }})),
++    )
++    .await;
++    assert_eq!(status, StatusCode::CREATED);
++    let skill = created["data"]["id"].as_str().unwrap().to_owned();
++    let path = format!("/api/v1/sandbox/skills/{skill}");
++    fixture.set_requester(channel.proxy, Some(member.id)).await;
++
++    // A requester binding does not widen what a shared channel can read, and
++    // sharing and access management stay with the conversation principal.
++    let search = format!("/api/v1/sandbox/skills/search?q={}", fixture.unique);
++    let (status, found) = call(&app, Method::GET, &search, c, None).await;
++    assert_eq!(status, StatusCode::OK);
++    assert!(ids(&found["data"]).is_empty());
++    let (share, unshare) = (format!("{path}/share"), format!("{path}/unshare"));
++    let (editors, readers) = (format!("{path}/editors"), format!("{path}/readers"));
++    use {Method as M, StatusCode as S};
++    expect_statuses(
++        &app,
++        vec![
++            (c, M::GET, &path, None, S::NOT_FOUND),
++            (c, M::POST, &share, None, S::FORBIDDEN),
++            (c, M::POST, &unshare, None, S::FORBIDDEN),
++            (c, M::GET, &editors, None, S::NOT_FOUND),
++            (c, M::POST, &editors, user_data(&admin.oid()), S::FORBIDDEN),
++            (c, M::GET, &readers, None, S::FORBIDDEN),
++            (c, M::POST, &readers, user_data(&admin.oid()), S::FORBIDDEN),
++        ],
++    )
++    .await;
++
++    // A requester without an active Console user cannot author, and there is
++    // no fallback to a linked conversation principal.
++    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
++        .bind(admin.id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    let member_proxy: i64 = sqlx::query_scalar(
++        "SELECT proxies.id FROM proxies JOIN principals ON principals.id = proxies.principal_id \
++         WHERE principals.console_user_id = $1",
++    )
++    .bind(member.id)
++    .fetch_one(&fixture.pool)
++    .await
++    .unwrap();
++    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM skills WHERE user_id = $1")
++        .bind(member.id)
++        .fetch_one(&fixture.pool)
++        .await
++        .unwrap();
++    for (proxy, auth, requester) in [
++        (channel.proxy, c, None),
++        (member_proxy, &*member.sandbox, None),
++        (channel.proxy, c, Some(admin.id)),
++    ] {
++        fixture.set_requester(proxy, requester).await;
++        let (status, body) = call(
++            &app,
++            Method::POST,
++            "/api/v1/sandbox/skills",
++            auth,
++            skill_data(&fixture.name("forbidden-skill"), "Must not be created."),
++        )
++        .await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++        assert_eq!(body["error"]["message"], REQUESTER_DENIED);
++        let edit = Some(json!({ "data": { "description": "Must not change." } }));
++        let (status, body) = call(&app, Method::PATCH, &path, auth, edit).await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++        assert_eq!(body["error"]["message"], REQUESTER_DENIED);
++        let (status, body) = call(&app, Method::DELETE, &path, auth, None).await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++        assert_eq!(body["error"]["message"], REQUESTER_DENIED);
++    }
++    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM skills WHERE user_id = $1")
++        .bind(member.id)
++        .fetch_one(&fixture.pool)
++        .await
++        .unwrap();
++    assert_eq!(after, before);
++
++    // A linked requester takes precedence over a linked conversation principal.
++    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
++        .bind(admin.id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    fixture.set_requester(member_proxy, Some(admin.id)).await;
++    let (status, created) = call(
++        &app,
++        Method::POST,
++        "/api/v1/sandbox/skills",
++        &member.sandbox,
++        skill_data(
++            &fixture.name("requester-wins"),
++            "Authored for the requester.",
++        ),
++    )
++    .await;
++    assert_eq!(status, StatusCode::CREATED);
++    let created = created["data"]["id"].as_str().unwrap();
++    assert_eq!(fixture.skill_owner(created).await, admin.id);
++}
++
+ #[tokio::test]
+ async fn console_session_db_console_skill_readers_round_trip_through_the_form() {
+     let Some(fixture) = Fixture::new().await else {
+diff --git a/docs/pages/extend/skills.mdx b/docs/pages/extend/skills.mdx
+index 63711380..8c40aecb 100644
+--- a/docs/pages/extend/skills.mdx
++++ b/docs/pages/extend/skills.mdx
+@@ -121,6 +121,14 @@ changed the skill first. Edits to shared skills are visible to agents immediatel
+ `delete` archives an owned skill by OID, removing it from the active catalog
+ without deleting its stored record.
+ 
++A turn started from a shared channel, such as a Slack thread, runs `create`,
++`edit` and `delete` as the person whose message started the turn, provided that
++person's principal is linked to an active Console user. The channel principal
++stays unowned, so a requester can only change skills they own or edit. Reads,
++sharing and access management still use the channel's own principal, which
++means a requester's private skills are never listed or read there. A requester
++without an active Console user is refused.
++
+ ## Control User Access
+ 
+ Owners choose readers and editors on the Console skill form. From a sandbox,

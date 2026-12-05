@@ -2,30 +2,34 @@
 //!
 //! Console stores the tasks; [`centaur_console_db::scheduled_tasks`] claims due
 //! occurrences and records their outcome in Console's database. This module
-//! drives it: a background loop starts due runs, and Console's "run now"
-//! requests start one on demand. Either way the run is a `console_workflow`
-//! started in-process.
+//! drives it: a background loop starts due runs as `console_workflow` runs,
+//! in-process. "Run now" is the Console's own route
+//! (`console::areas::automation`). Slack's "Cancel schedule" button reaches
+//! [`cancel_scheduled_task`] through the Slack ingress.
 
 use std::time::Duration;
 
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
 };
 use centaur_console_db::{
-    decode_oid,
-    scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError},
+    areas::automation::{SlackCancellation, cancel_from_slack},
+    model::{ConsoleModel, ScheduledTask as ScheduledTaskModel},
+    scheduled_tasks::{self, Outcome, RunRequest, StartError},
 };
 use centaur_workflows::{CreateWorkflowRunRequest, WorkflowRuntime, WorkflowRuntimeError};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
-use crate::{ApiError, AppState, auth::AuthenticatedCaller, routes::caller_may_start_workflow};
+use crate::{
+    ApiError, AppState,
+    auth::{AuthenticatedCaller, CallerClass},
+};
 
 /// How often due tasks are checked. Schedules have minute precision.
 const TICK: Duration = Duration::from_secs(20);
@@ -86,50 +90,137 @@ async fn start_run(workflows: &WorkflowRuntime, request: RunRequest) -> Result<S
         })
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct RunScheduledTaskRequest {
-    /// The occurrence the run stands for, when it is not "now". Console's
-    /// retired run job passes the occurrence it was enqueued for, so a run
-    /// it already started is not started again.
-    #[serde(default)]
-    scheduled_for: Option<DateTime<Utc>>,
+/// How long a cancellation may hold the Slack click before it is retried.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The Slack click a "Cancel schedule" button reports.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelScheduledTaskRequest {
+    team_id: String,
+    user_id: String,
+    channel_id: String,
 }
 
-/// `POST /api/scheduled-tasks/{task_id}/runs`: runs an enabled task now.
-pub(crate) async fn run_scheduled_task(
+/// `POST /api/slack/scheduled-tasks/{task_id}/cancel`.
+///
+/// Only the authenticated Slack ingress may assert who clicked and where.
+/// Console's database decides whether that click owns the task. The response
+/// never carries the task's prompt or any other stored field.
+pub(crate) async fn cancel_scheduled_task(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     Path(task_id): Path<String>,
-    Json(request): Json<RunScheduledTaskRequest>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let workflows = state.workflows()?;
-    // The run executes as the task's owner, so only callers allowed to start
-    // the workflow directly may start it here.
-    let starters = workflows.workflow_starters(scheduled_tasks::WORKFLOW_NAME);
-    if !caller_may_start_workflow(starters.as_ref(), caller.class()) {
+    Json(request): Json<CancelScheduledTaskRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
         return Err(ApiError::Forbidden(
-            "caller is not allowed to run scheduled tasks".to_owned(),
+            "schedule cancellation requires Slack ingress".to_owned(),
         ));
     }
-    let console_db = state.console_db()?;
-    let id = decode_oid(scheduled_tasks::OID_PREFIX, &task_id)
-        .ok_or_else(|| ApiError::NotFound("scheduled task not found".to_owned()))?;
-    let start = |request| async { start_run(&workflows, request).await };
-    let run = scheduled_tasks::run_now(&console_db, id, request.scheduled_for, Utc::now(), start)
-        .await
-        .map_err(|error| ApiError::Internal(format!("failed to run scheduled task: {error}")))?;
-    match run {
-        ManualRun::Started { run_id } => Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({ "ok": true, "run_id": run_id })),
-        )),
-        ManualRun::NotFound => Err(ApiError::NotFound("scheduled task not found".to_owned())),
-        ManualRun::Disabled => Err(ApiError::Unprocessable(
-            "scheduled task is disabled".to_owned(),
-        )),
-        ManualRun::Failed(error) if error.retryable => {
-            Err(ApiError::ServiceUnavailable(error.message))
+    if !valid_cancellation(&task_id, &request) {
+        return Err(ApiError::BadRequest(
+            "invalid schedule cancellation".to_owned(),
+        ));
+    }
+    let unavailable =
+        || ApiError::ServiceUnavailable("schedule cancellation unavailable".to_owned());
+    let pool = state.console_session_db().map_err(|_| unavailable())?;
+    let not_found = || ApiError::NotFound("schedule no longer available".to_owned());
+    let id = ScheduledTaskModel::decode_oid(&task_id).ok_or_else(not_found)?;
+    let cancellation = tokio::time::timeout(
+        CANCEL_TIMEOUT,
+        cancel_from_slack(
+            &pool,
+            id,
+            &request.team_id,
+            &request.user_id,
+            &request.channel_id,
+        ),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|error| {
+        warn!(%error, "failed to cancel a scheduled task from Slack");
+        unavailable()
+    })?;
+    match cancellation {
+        SlackCancellation::Cancelled => {
+            Ok(Json(json!({"data": {"id": task_id, "enabled": false}})))
         }
-        ManualRun::Failed(error) => Err(ApiError::Unprocessable(error.message)),
+        SlackCancellation::NotAllowed => Err(ApiError::Forbidden(
+            "only the schedule owner can cancel it here".to_owned(),
+        )),
+        SlackCancellation::NotFound => Err(not_found()),
+    }
+}
+
+fn valid_cancellation(task_id: &str, request: &CancelScheduledTaskRequest) -> bool {
+    let slack_id = |id: &str, prefixes: &[char]| {
+        (2..=64).contains(&id.len())
+            && id.starts_with(prefixes)
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    };
+    task_id.strip_prefix("tsk_").is_some_and(|id| {
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) && slack_id(&request.team_id, &['T'])
+        && slack_id(&request.user_id, &['U', 'W'])
+        && slack_id(&request.channel_id, &['C', 'G', 'D'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(team_id: &str, user_id: &str, channel_id: &str) -> CancelScheduledTaskRequest {
+        CancelScheduledTaskRequest {
+            team_id: team_id.to_owned(),
+            user_id: user_id.to_owned(),
+            channel_id: channel_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn cancellation_accepts_only_well_formed_slack_and_task_ids() {
+        let click = || request("T12345678", "U12345678", "C12345678");
+        assert!(valid_cancellation("tsk_A123", &click()));
+        assert!(valid_cancellation(
+            "tsk_A123",
+            &request("T12345678", "W12345678", "D12345678")
+        ));
+        for task_id in ["", "tsk_", "tsk_../another", "task_A123", "tsk_A 1"] {
+            assert!(!valid_cancellation(task_id, &click()), "{task_id}");
+        }
+        assert!(!valid_cancellation(
+            &format!("tsk_{}", "a".repeat(65)),
+            &click()
+        ));
+        for click in [
+            request("U12345678", "U12345678", "C12345678"),
+            request("T12345678", "T12345678", "C12345678"),
+            request("T12345678", "U12345678", "U12345678"),
+            request("T12345678", "U12345678\n", "C12345678"),
+            request("t12345678", "U12345678", "C12345678"),
+            request("T", "U12345678", "C12345678"),
+        ] {
+            assert!(!valid_cancellation("tsk_A123", &click));
+        }
+    }
+
+    #[test]
+    fn cancellation_rejects_caller_selected_ownership_fields() {
+        let context =
+            json!({"team_id": "T12345678", "user_id": "U12345678", "channel_id": "C12345678"});
+        assert!(serde_json::from_value::<CancelScheduledTaskRequest>(context.clone()).is_ok());
+        for body in [
+            json!({"data": context}),
+            json!({"team_id": "T12345678", "channel_id": "C12345678"}),
+            json!({"team_id": "T12345678", "user_id": ["U12345678"], "channel_id": "C12345678"}),
+            json!({"team_id": "T12345678", "user_id": "U12345678", "channel_id": "C12345678", "author_id": "usr_1"}),
+        ] {
+            assert!(serde_json::from_value::<CancelScheduledTaskRequest>(body).is_err());
+        }
     }
 }

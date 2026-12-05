@@ -194,6 +194,7 @@ async fn native_admission_decision_claim_and_recovery() {
             harness_type: None,
             max_attempts: None,
         },
+        bot_id: None,
         message: Some(json!({"blocks":blocks})),
     };
     for (user, reason) in [
@@ -517,7 +518,7 @@ async fn native_admission_decision_claim_and_recovery() {
             {
                 block["block_id"] = json!(format!("slack-{index}"));
             }
-            slack_buttons::verify_button(slack_buttons::Invocation {
+            slack_buttons::verify(slack_buttons::Invocation {
                 button: button["value"].as_str().unwrap().into(),
                 click: json!({"id":self_id,"action":action,"channel_id":"C1","message_ts":"3.000",
                     "team_id":"T1","user_id":user,"action_ts":"4.000"}),

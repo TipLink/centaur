@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 images = importlib.import_module("plan-reviewed-images")
-SNAPSHOT = "pr-image-validation-v1"
+SNAPSHOT = "pr-image-validation-v2"
 UNKNOWN = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError)
 
 
@@ -56,7 +56,7 @@ def matrix(directory, baseline, current):
         print(f"Full validation: {error}", file=sys.stderr)
         paths = None
     for service in images.SERVICES:
-        recipe = f"services/{'sandbox' if service == 'agent' else service}/Dockerfile"
+        recipe, target = images.recipe(service)
         platforms = images.PLATFORMS if service in ("agent", "codemode") else ("linux/amd64",)
         for platform in platforms:
             try:
@@ -70,7 +70,7 @@ def matrix(directory, baseline, current):
             except UNKNOWN as error:
                 print(f"{service} {platform}: build ({error})", file=sys.stderr)
                 selected.append(dict(service=service, platform=platform, image="centaur-" + service,
-                                     dockerfile=recipe, target="sandbox" if service == "agent" else ""))
+                                     dockerfile=recipe, target=target))
     return selected
 
 

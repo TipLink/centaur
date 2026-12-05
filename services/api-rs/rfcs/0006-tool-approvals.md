@@ -5,7 +5,8 @@ Status: Implemented, opt-in; credentialed end-to-end proof required before activ
 ## Boundary
 
 This is an explicit guarded-action API, not interception of arbitrary tool or
-outbound HTTP calls. An ordinary sandbox uses `centaur-console approvals`; only the
+outbound HTTP calls. An ordinary sandbox uses the Console sandbox API
+(`/api/v1/sandbox/tool_approvals`); only the
 approval-only workflow executor has the provider credential grant. Hiding a
 tool or putting an instruction in the prompt is not enforcement.
 
@@ -16,8 +17,8 @@ scheduler, Slack delivery worker or tool-host runtime.
 
 ## Lifecycle
 
-1. Console authenticates the current sandbox proxy entitlement and attests its
-   sandbox/principal IDs. API admission resolves exactly one running, home-team
+1. The Console sandbox API in api-rs authenticates the sandbox token, rechecks
+   its live proxy binding and attests its sandbox/principal IDs. API admission resolves exactly one running, home-team
    Slack execution, its original thread and requester. Callers cannot choose
    the destination, executor or approving actor.
 2. Core validates the action policy and registered executor. It freezes the full
@@ -134,7 +135,7 @@ be omitted, with `output_omitted: true`; execution still counts as succeeded
 and must not be repeated merely to recover output.
 
 Selected fields are persisted as `result.output`, returned to the requesting
-bot by the CLI/status API, and displayed as indented, preformatted JSON in the final Slack card.
+bot by the status API, and displayed as indented, preformatted JSON in the final Slack card.
 All unselected fields and all executor errors remain private. This is an
 explicit publication policy, **not a secret scanner**: only select fields that
 reviewed executor code guarantees are non-secret. The field list is displayed
@@ -160,7 +161,7 @@ both the permitted path and ordinary-sandbox bypass rejection.
 Requests remain pending after the originating agent turn ends. Only admission
 requires an active execution. Request ownership for status/cancel remains
 sandbox/principal-scoped; losing that sandbox may require operator inspection.
-`centaur-console approvals cancel <id>` cancels pending or approved requests. Cancellation
+`POST /api/v1/sandbox/tool_approvals/<id>/cancel` cancels pending or approved requests. Cancellation
 after the execution claim cannot undo the external operation.
 
 Pending/approved requests expire or cancel on changed/removed policy. Native
@@ -213,22 +214,27 @@ old pending/approved records; old executing records become unknown. Stop the
 old approval workers before this migration. Mixed old/new approval-worker
 versions are not supported. Never replay those old requests automatically.
 
-## Payload and CLI
+## Payload and sandbox API
 
-Approvals are part of the existing `centaur-console` tool package and client.
-Install/allowlist `centaur-console`; there is no separate approval package.
-Use the `centaur-console approvals` command group. Refresh installed tool shims
-on upgrade to remove the old standalone package's command.
+A sandbox reaches approvals through its iron-proxy, which injects the sandbox
+token. The routes need the `sandbox.permissions` capability that every sandbox
+token carries, and a token bound to a live proxy (a Code Mode tool-host token
+is refused). Upstream removed the `centaur-console` Python CLI that used to
+wrap these calls; a deployment supplies its own client.
 
-```sh
-centaur-console approvals actions
-centaur-console approvals call tickets-create --arguments '{"title":"Example","body":"Complete content"}'
-centaur-console approvals status <request-uuid>
-centaur-console approvals cancel <request-uuid>
+```text
+GET  /api/v1/sandbox/tool_approvals/context
+POST /api/v1/sandbox/tool_approvals              {"data": {"action", "execution_id", "idempotency_key", "arguments"}}
+GET  /api/v1/sandbox/tool_approvals/<request-uuid>
+POST /api/v1/sandbox/tool_approvals/<request-uuid>/cancel
 ```
 
-The CLI prints an ID and waits by default. `--no-wait` returns after admission.
-Client timeout does not cancel. Reuse `--idempotency-key <UUID>` only for identical
+Every response is `Cache-Control: no-store` and wraps its payload in `data`.
+Admission answers `202`. A refusal says only `tool approval request
+unavailable` with status 400, 403, 404, 413 or 503. Identity fields in the
+request body are ignored.
+
+A client timeout does not cancel. Reuse `--idempotency-key <UUID>` only for identical
 admission within the same execution. Admission is capped at 20 requests/execution.
 
 The complete argument object, workflow, executor principal and implementation

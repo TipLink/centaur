@@ -28,6 +28,7 @@ import {
 } from '../src/index'
 import { clearRequesterIdentityCacheForTests, NON_SLACK_FILE_URL_ERROR } from '../src/session-api'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
+import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
 import type { ProactivityRules } from '../src/proactivity-rules'
 import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
 import { buildProactiveMuteBlock, modelDisplayName } from '../src/response-context'
@@ -186,6 +187,21 @@ describe('slackbotv2', () => {
     await followup.finished()
     expect(codexApi.executes).toHaveLength(1)
     expect([codexApi.creates.length, codexApi.appends.length]).toEqual(mutationCounts)
+  })
+
+  it('keeps a named bot out of a protected channel even for an approved user', async () => {
+    const policy = { team_id: TEAM_ID, allowed_user_ids: [USER_ID] }
+    bot = createTestBot({ botSlug: 'ea', channelUserPolicy: { [CHANNEL_ID]: policy } })
+    const denied = await sendMessage(`<@${BOT_USER_ID}> start`)
+    await denied.finished()
+    expect(denied.response.status).toBe(200)
+    expect([codexApi.creates.length, codexApi.appends.length, codexApi.executes.length]).toEqual([0, 0, 0])
+
+    // The same named bot answers where the channel is not protected.
+    bot = createTestBot({ botSlug: 'ea', channelUserPolicy: { COTHERCHANNEL: policy } })
+    const allowed = await sendMessage(`<@${BOT_USER_ID}> start`)
+    await allowed.finished()
+    expect(codexApi.executes).toHaveLength(1)
   })
 
   // Legacy (non-agent-view) DMs run end to end in e2e/tests/context.test.ts.
@@ -1289,7 +1305,7 @@ describe('slackbotv2', () => {
           apiKey: 'test-key', model: 'classifier',
           fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => Response.json({ answers: [
             { name: 'selection_request', probability: 0.99, type: 'predicate' },
-            { name: 'model', choice: String(init?.body).includes('use Sol') ? 'gpt-6.1-sol' : 'private/atlas-full', type: 'choice' }
+            { name: 'model', choice: String(init?.body).includes('use Sol') ? 'gpt-6.2-sol' : 'private/atlas-full', type: 'choice' }
           ] })) as unknown as typeof fetch
         })
       })
@@ -1312,7 +1328,7 @@ describe('slackbotv2', () => {
       const reset = await sendMessage(`<@${BOT_USER_ID}> use Sol again`, { threadTs: parent.ts })
       await reset.finished()
       const resetLine = JSON.parse(codexApi.executes[3]!.body.input_lines.at(-1)!)
-      expect(resetLine.model).toBe('gpt-6.1-sol')
+      expect(resetLine.model).toBe('gpt-6.2-sol')
       // Slack clears the provider; the harness resolves the default route.
       expect(resetLine.provider).toBeUndefined()
       const invalid = await sendMessage(`<@${BOT_USER_ID}> --provider openrouter --model atlas use this`, { threadTs: parent.ts })
@@ -1429,21 +1445,22 @@ describe('slackbotv2', () => {
       return mention
     }
 
-    const nanocodexRoot = await sendMention('--nanocodex --subagents start with the native harness')
-    await sendMention('keep thinking without another flag', nanocodexRoot.ts)
+    const codexRoot = await sendMention('--codex --subagents start with the native harness')
+    await sendMention('keep thinking without another flag', codexRoot.ts)
     const defaultRoot = await sendMention('use the configured default model')
 
     expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([
-      'nanocodex',
-      'nanocodex',
-      'claudecode'
+      'codex',
+      'codex',
+      undefined
     ])
+    expect(codexApi.creates[2]!.body.default_harness_type).toBe('claudecode')
     expect(codexApi.creates[0]!.body.on_harness_conflict).toBe('restart')
     expect(codexApi.creates[2]!.body.on_harness_conflict).toBeUndefined()
     // The explicit flag bypasses the deployed LLM strategy. Only the two
     // unflagged messages consult it.
     expect(strategyRequestCount).toBe(2)
-    expect(JSON.stringify(codexApi.executes[0]!.body)).not.toContain('--nanocodex')
+    expect(JSON.stringify(codexApi.executes[0]!.body)).not.toContain('--codex')
     expect(JSON.stringify(codexApi.executes[0]!.body)).toContain('--subagents')
     expect(JSON.stringify(codexApi.executes[0]!.body)).toContain(
       'start with the native harness'
@@ -1453,7 +1470,7 @@ describe('slackbotv2', () => {
     ) as Record<string, unknown>
     expect(followUpInput.model).toBeUndefined()
     expect(followUpInput.provider).toBeUndefined()
-    // Nanocodex supports Max on its default GPT-5.6 Sol model.
+    // Codex supports Max on its default GPT-5.6 Sol model.
     expect(followUpInput.reasoning).toBe('max')
     const defaultInput = JSON.parse(
       codexApi.executes[2]!.body.input_lines.at(-1)!
@@ -1462,13 +1479,13 @@ describe('slackbotv2', () => {
     // forwarded; the harness applies it to this turn only.
     expect(defaultInput.reasoning).toBe('max')
 
-    const nanocodexState = await sharedState.get<Record<string, unknown>>(
-      `thread-state:${threadKey(nanocodexRoot.ts)}`
+    const codexState = await sharedState.get<Record<string, unknown>>(
+      `thread-state:${threadKey(codexRoot.ts)}`
     )
     const defaultState = await sharedState.get<Record<string, unknown>>(
       `thread-state:${threadKey(defaultRoot.ts)}`
     )
-    expect(nanocodexState?.harnessType).toBe('nanocodex')
+    expect(codexState?.harnessType).toBe('codex')
     expect(defaultState?.harnessType).toBeUndefined()
   })
 
@@ -1669,16 +1686,118 @@ describe('slackbotv2', () => {
     expect(mention.response.status).toBe(200)
     await mention.finished()
 
-    // No explicit flags, but the channel default selects the harness and rides
-    // the model/reasoning onto the input line (unlike the deployment/baked
-    // default) and is recorded in execution metadata.
-    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['claudecode'])
+    // No explicit flags: the channel default rides default_harness_type
+    // (not an explicit override) and carries model/reasoning onto the input
+    // line and execution metadata.
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([undefined])
+    expect(codexApi.creates.map(create => create.body.default_harness_type)).toEqual(['claudecode'])
     expect(codexApi.executes).toHaveLength(1)
     const executeBody = codexApi.executes[0]!.body
     const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
     expect(inputLine.model).toBe('claude-opus-4-8')
     expect(inputLine.reasoning).toBeUndefined()
     expect(executeBody.metadata.model).toBe('claude-opus-4-8')
+  })
+
+  it('activates nanocode in a channel with default persona, harness, model, and provider', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      enabledHarnesses: ['codex', 'nanocode'],
+      channelDefaults: {
+        [CHANNEL_ID]: {
+          personaId: 'invest',
+          harnessType: 'claudecode',
+          model: 'claude-opus-5-5',
+          provider: 'amazon-bedrock',
+          reasoning: 'high'
+        }
+      }
+    })
+
+    const parent = await postUserMessage('Channel defaults thread context.')
+    const runMention = async (text: string) => {
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+    }
+
+    await runMention('--nanocode investigate this')
+    await runMention('follow up without flags')
+
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([
+      'nanocode',
+      'nanocode'
+    ])
+    expect(codexApi.creates.map(create => create.body.on_harness_conflict)).toEqual([
+      'restart',
+      'restart'
+    ])
+    expect(codexApi.executes).toHaveLength(2)
+    for (const execute of codexApi.executes) {
+      const inputLine = JSON.parse(execute.body.input_lines.at(-1)!) as Record<string, unknown>
+      expect(inputLine.model).toBeUndefined()
+      expect(inputLine.provider).toBeUndefined()
+      expect(execute.body.metadata.harness_type).toBe('nanocode')
+    }
+  })
+
+  it('keeps nanocode active when paired with a Claude model even if claudecode is disabled', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      enabledHarnesses: ['codex', 'nanocode'],
+      channelDefaults: {
+        [CHANNEL_ID]: { personaId: 'invest', harnessType: 'codex', model: 'gpt-5.4' }
+      }
+    })
+
+    const parent = await postUserMessage('Nanocode with model thread context.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model opus check this`, {
+      threadTs: parent.ts
+    })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['nanocode'])
+    const executeBody = codexApi.executes[0]!.body
+    const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
+    expect(inputLine.model).toBe('claude-opus-5-5')
+    expect(executeBody.metadata.harness_type).toBe('nanocode')
+  })
+
+  it('omits harness_type on plain messages and explicit --persona overrides so persona defaults apply', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      channelDefaults: { [CHANNEL_ID]: { harnessType: 'codex', personaId: 'default-p' } }
+    })
+
+    const parent = await postUserMessage('Context for persona thread.')
+    const runMention = async (text: string) => {
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+    }
+
+    // Both Turn 1 (--persona) and Turn 2 (plain reply) omit harness_type and
+    // send channelDefault.harnessType as default_harness_type, so the persona's
+    // harness applies on Turn 1 and is preserved (never restarted) on Turn 2.
+    await runMention('--persona=invest review this')
+    await runMention('follow up without flags')
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([undefined, undefined])
+    expect(codexApi.creates.map(create => create.body.default_harness_type)).toEqual([
+      'codex',
+      'codex'
+    ])
+    expect(codexApi.creates.map(create => create.body.on_harness_conflict)).toEqual([
+      undefined,
+      undefined
+    ])
+    expect(codexApi.creates[0]!.body.persona_id).toBe('invest')
   })
 
   it('materializes Slack event files on root mentions without fetching thread replies', async () => {
@@ -5896,7 +6015,8 @@ describe('proactive replies', () => {
 
       expect(await threadText(threadTs)).not.toContain('incompatible')
       expect(codexApi.executes).toHaveLength(2)
-      expect(codexApi.creates.at(-1)!.body.harness_type).toBe('codex')
+      expect(codexApi.creates.at(-1)!.body.harness_type).toBeUndefined()
+      expect(codexApi.creates.at(-1)!.body.default_harness_type).toBe('codex')
       expect(sessionMessageTexts(codexApi.appends.flatMap(append => append.body.messages)).join('\n'))
         .toContain('work here?')
     } finally {
@@ -6594,7 +6714,7 @@ describe('generative UI cards', () => {
     expect(hasLog(logs, 'slackbotv2_generative_ui_card_rejected')).toBe(false)
   })
 
-  it('posts a rejected spec as a code block, logs the issues and counts the failure', async () => {
+  it('drops a rejected spec without posting it, logs the issues and counts the failure', async () => {
     bot = createTestBot({ generativeUi: { enabled: true }, logger: captureLogger(capturedLogs) })
     const { parentTs, logs } = await runFinalAnswer('two tables please', answerWithBlock(TWO_TABLES_SPEC))
 
@@ -6602,12 +6722,9 @@ describe('generative UI cards', () => {
     expect(markdown).toContain(PROSE_BEFORE)
     expect(markdown).not.toContain('GENUI_INVALID')
     expect(cardMessages(await threadMessages(parentTs))).toHaveLength(0)
-    const fallbackPosts = slackApi.calls.filter(call => call.method === 'chat.postMessage')
-    expect(fallbackPosts).toHaveLength(1)
-    const posted = stringField(fallbackPosts[0]!.body.markdown_text)
-    expect(posted).toStartWith('```json\n')
-    expect(posted).toContain('GENUI_INVALID')
-    expect(posted).toEndWith('\n```')
+    expect(slackApi.calls.filter(call => call.method === 'chat.postMessage')).toHaveLength(0)
+    const texts = await threadTexts(parentTs)
+    expect(texts.some(text => text.includes('GENUI_INVALID'))).toBe(false)
     expect(metricValue('invalid_spec')).toBe(1)
     expect(metricValue('rendered')).toBe(0)
     const rejected = logData(logs, 'slackbotv2_generative_ui_card_rejected')
@@ -6691,7 +6808,7 @@ describe('generative UI cards', () => {
     expect(metricValue('rendered')).toBe(1)
   })
 
-  it('keeps a card-only answer as code when Slack rejects the card in the fallback', async () => {
+  it('posts a short note for a card-only answer when Slack rejects the card in the fallback', async () => {
     bot = createTestBot({ generativeUi: { enabled: true }, logger: captureLogger(capturedLogs) })
     const block = `\`\`\`json-render\n${JSON.stringify(CARD_SPEC)}\n\`\`\``
     // A diverging draft sends the card-only answer through the fallback, whose
@@ -6702,11 +6819,9 @@ describe('generative UI cards', () => {
     expect(hasLog(logs, 'slackbotv2_render_fallback_complete')).toBe(true)
     expect(cardMessages(await threadMessages(parentTs))).toHaveLength(0)
     const updates = slackApi.calls.filter(call => call.method === 'chat.update')
-    // The rejected card edit, then the edit with the block as code.
+    // The rejected card edit, then the edit with the note; never the raw spec.
     expect(updates).toHaveLength(2)
-    const posted = stringField(updates[1]!.body.markdown_text)
-    expect(posted).toStartWith('```json\n')
-    expect(posted).toContain('GENUI_CARD_TITLE')
+    expect(stringField(updates[1]!.body.markdown_text)).toBe(GENERATIVE_UI_FAILED_NOTE)
     const texts = await threadTexts(parentTs)
     expect(texts.some(text => text.includes('GENUI_DRAFT'))).toBe(false)
     expect(metricValue('post_failed')).toBe(1)

@@ -4,25 +4,18 @@ FROM ubuntu:24.04 AS toolchain
 
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# Bump this pin to refresh the trust store even when the base image is cached.
-ARG CA_CERTIFICATES_VERSION=20260816ubuntu0.24.04.2
-
-# ── System packages (cached unless base image or package pins change) ─────────
+# ── System packages (cached unless base image changes) ───────────────────────
 RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
     printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-    openssh-client git curl wget ca-certificates=${CA_CERTIFICATES_VERSION} gnupg lsb-release sudo \
+    openssh-client git curl wget ca-certificates gnupg lsb-release sudo \
     build-essential pkg-config cmake ninja-build \
-    ffmpeg ghostscript dvisvgm file \
+    ffmpeg file \
     libssl-dev libclang-dev protobuf-compiler \
-    libcairo2-dev libpango1.0-dev \
     ripgrep fd-find jq tree tmux unzip xz-utils gettext-base vim \
     postgresql-client libpq-dev \
     python3 python3-pip python3-venv python3-dev \
-    texlive texlive-latex-base texlive-latex-extra \
-    texlive-latex-recommended texlive-fonts-recommended \
-    texlive-plain-generic texlive-science tipa cm-super \
     procps htop \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /usr/share/doc /usr/share/man /usr/share/info
@@ -46,7 +39,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     pip3 install --break-system-packages --no-compile --ignore-installed "packaging>=24.2.0" \
     && pip3 install --break-system-packages --no-compile \
     python-docx==1.2.0 lxml==6.1.3 docx-revisions==0.1.5 \
-    matplotlib==3.11.2 numpy==2.5.4 pandas==3.1.1 \
+    matplotlib==3.11.2 numpy==2.5.5 pandas==3.1.1 \
     python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==1.28.2 mammoth==1.13.0 \
     faster-whisper \
     asyncpg==0.32.0 \
@@ -63,7 +56,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     "githubkit>=0.16.1" \
     pysocks>=1.7.1 \
     rich>=13.0.0 \
-    slack-sdk==3.46.0 \
+    slack-sdk==3.47.0 \
     tomli-w==1.2.0 \
     && find /usr/local/lib/python3.12 /usr/lib/python3 -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
@@ -94,22 +87,22 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
 RUN useradd -m -s /bin/bash -u 1001 agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
 
-ARG CLAUDE_CODE_VERSION=2.1.325
+ARG CLAUDE_CODE_VERSION=2.1.332
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
-ARG CODEX_VERSION=0.167.1
-ARG PI_CODING_AGENT_VERSION=1.5.2
+ARG CODEX_VERSION=0.172.0
+ARG PI_CODING_AGENT_VERSION=1.6.1
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
 ARG NUSHELL_VERSION=0.117.0
-ARG KUBECTL_VERSION=v1.37.2
+ARG KUBECTL_VERSION=v1.37.3
 ARG KACHE_VERSION=v0.28.1
 # Bootstrap pnpm for agents working in JS monorepos. The exact baked version
 # doesn't constrain repos: when a repo's `packageManager` field declares a
 # different version, pnpm downloads and runs that one (v11 `pmOnFail=download`
 # default; `manage-package-manager-versions` in v10) over the same registry
 # egress a dependency install already needs.
-ARG PNPM_VERSION=11.28.11
+ARG PNPM_VERSION=11.29.0
 
 # ── kubectl ──────────────────────────────────────────────────────────────────
 RUN set -eux; \
@@ -144,7 +137,7 @@ RUN set -eux; \
       arm64) echo aarch64 ;; \
       *) echo unsupported-architecture >&2; exit 1 ;; \
     esac)"; \
-    curl -fsSL \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
       "https://github.com/nushell/nushell/releases/download/${NUSHELL_VERSION}/nu-${NUSHELL_VERSION}-${nu_arch}-unknown-linux-gnu.tar.gz" \
       -o /tmp/nu.tar.gz; \
     mkdir -p /tmp/nu; \
@@ -160,7 +153,7 @@ RUN --mount=type=cache,target=/root/.npm,sharing=locked \
       "@openai/codex@${CODEX_VERSION}" \
       "@earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION}" \
       "pnpm@${PNPM_VERSION}" \
-      agent-browser@0.42.0 \
+      agent-browser@0.44.0 \
     && find /usr/lib/node_modules -type f \( -name '*.map' -o -name '*.tsbuildinfo' \) -delete \
     && claude --version | grep -F "${CLAUDE_CODE_VERSION}" \
     && codex --version | grep -F "${CODEX_VERSION}" \
@@ -210,11 +203,10 @@ WORKDIR /home/agent
 
 ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin:/home/agent/.bun/bin:${PATH}"
 
-ARG FOUNDRY_VERSION=v1.9.0
-ARG AMP_CLI_VERSION=0.0.1794326444-g2deeb3
-ARG MANIM_VERSION=0.22.1
-ARG BUN_VERSION=bun-v1.4.4
-ARG OMP_VERSION=18.21.0
+ARG FOUNDRY_VERSION=v1.10.0
+ARG AMP_CLI_VERSION=0.0.1795622439-g2078b8
+ARG BUN_VERSION=bun-v1.4.5
+ARG OMP_VERSION=19.2.0
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -249,9 +241,6 @@ RUN set -eux; \
       "@oh-my-pi/pi-natives-${omp_platform}@${OMP_VERSION}"; \
     rm -rf "$HOME/.bun/install/cache"; \
     omp --version | grep -Fx "omp/${OMP_VERSION}"
-RUN --mount=type=cache,target=/home/agent/.cache/uv,uid=1001,gid=1001,sharing=locked \
-    uv tool install "manim==${MANIM_VERSION}" \
-    && manim --version
 RUN curl -L https://foundry.paradigm.xyz | bash \
     && /home/agent/.foundry/bin/foundryup --install ${FOUNDRY_VERSION} \
     && for bin in forge cast anvil chisel; do \
@@ -276,11 +265,11 @@ RUN set -eux; \
     amp --version >/dev/null
 
 # ── agent-browser: download Chrome binary (runs as agent, deps already installed) ─
-# Pinned to Chrome for Testing Stable 158.0.8127.36, which fixes CVE-2026-130963
-# and the 38 other CVEs in the same Chrome release (earlier pins covered
-# CVE-2026-126846, CVE-2026-125350, and CVE-2026-121030, -121035, -121071, -121189).
+# Pinned to Chrome for Testing Stable 158.0.8127.91, which includes the fix for CVE-2026-134401
+# (earlier pins covered CVE-2026-130963, CVE-2026-126846, CVE-2026-125350, and
+# CVE-2026-121030, -121035, -121071, -121189).
 # agent-browser discovers the browser at ~/.agent-browser/browsers/chrome-<version>.
-ARG CHROME_FOR_TESTING_VERSION=158.0.8127.36
+ARG CHROME_FOR_TESTING_VERSION=158.0.8127.91
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
       set -eux; \
       dest="$HOME/.agent-browser/browsers/chrome-${CHROME_FOR_TESTING_VERSION}"; \
@@ -296,7 +285,7 @@ RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
 # Keep Playwright in uv's image-backed cache so isolated tool environments do
 # not download its large Python driver package on first use. Browser binaries
 # are intentionally omitted because DocSend connects to Browserbase over CDP.
-ARG PLAYWRIGHT_VERSION=1.65.0
+ARG PLAYWRIGHT_VERSION=1.65.2
 RUN uv tool install "playwright==${PLAYWRIGHT_VERSION}" \
     && playwright --version | grep -F "${PLAYWRIGHT_VERSION}"
 

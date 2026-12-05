@@ -37,8 +37,9 @@ def directory(service):
 
 
 def build(service, revision):
+    dockerfile, target = planner.recipe(service)
     command("docker", "buildx", "build", "--platform", ",".join(planner.PLATFORMS),
-            "--provenance=mode=max", "--push", "-f", str(directory(service) / "Dockerfile"),
+            "--provenance=mode=max", "--push", "-f", dockerfile, "--target", target,
             "--label", f"io.centaur.publication-revision={revision}",
             "--label", f"io.centaur.source-tree={manifest['result_tree']}",
             "--label", f"io.centaur.patch-series.sha256={hashlib.sha256(series_path.read_bytes()).hexdigest()}",
@@ -66,9 +67,10 @@ def test(work):
         folder = directory(service)
         folder.mkdir(parents=True)
         (folder / "payload").write_text(service)
-        (folder / "Dockerfile").write_text(
-            "# syntax=docker/dockerfile:1.7\nFROM busybox:1.37\nCOPY shared /shared\n"
-            f"COPY {folder}/payload /payload\nCOPY connectors/ /connectors/\n")
+        dockerfile, target = planner.recipe(service)
+        Path(dockerfile).write_text(
+            f"# syntax=docker/dockerfile:1.7\nFROM busybox:1.37 AS {target}\nCOPY shared /shared\n"
+            f"COPY {folder}/payload /payload\nCOPY connectors/ /connectors/\nFROM scratch AS unused\n")
     Path("connectors").mkdir()
     Path("connectors/example.ts").write_text("export const value = 1")
     first = commit()
@@ -98,6 +100,10 @@ def test(work):
 
     with patch.object(planner, "manifest", moved_material):
         expect_build(second, command("git", "rev-parse", "HEAD"), services)
+    rust_recipe = Path("Dockerfile.rust")
+    rust_recipe.write_text(rust_recipe.read_text() + "\n# change shared Rust recipe\n")
+    expect_build(second, commit(), ["codemode"])
+    command("git", "restore", "--source", second, str(rust_recipe))
     recipe = directory("agent") / "Dockerfile"
     recipe.write_text(recipe.read_text() + "\nENV EXAMPLE=1\n")
     expect_build(second, commit(), ["agent"])

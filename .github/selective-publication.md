@@ -23,13 +23,18 @@ Use the full_rebuild dispatch option to refresh unversioned network downloads
 within RUN commands. After publication, lock the images in infra using the
 successful run URL and exact signed publisher head.
 
-The AWS descriptor covers eight components. Its `codemode` row points to
-`ghcr.io/tiplink/centaur/centaur-codemode`. Both PR validation and publication
-build Code Mode on linux/amd64 and linux/arm64 from the prepared repository root,
-using the final stage of `services/codemode/Dockerfile`. BuildKit records the
-workspace Cargo manifest and lockfile, `crates/`, and `connectors/` as inputs.
-Connector changes also affect the agent image. Changing the upstream revision
-requires a full build across the publisher's 13 services.
+The AWS descriptor covers api-rs, company-context, proxy-sync, codemode,
+token-broker, slackbotv2, sandbox (the agent image), and iron-proxy. Publication
+also builds linearbot, discordbot, githubbot, and teamsbot. An upstream revision
+change requires a full build of all 12 images.
+
+The first five components use their named stages in the root `Dockerfile.rust`.
+The api-rs stage serves the Console web bundle. The agent uses the `sandbox`
+stage of `services/sandbox/Dockerfile`. Each remaining image uses the final
+stage of its service Dockerfile. Both publication and PR validation build Code
+Mode and agent for linux/amd64 and linux/arm64. Changes to `Dockerfile.rust`
+invalidate all five Rust recipes. BuildKit also tracks each target's source
+inputs, including `connectors/` for Code Mode and agent.
 
 The descriptor records the runnable ARM child digest. The AWS lock generator
 resolves the reviewed multi-platform index and checks each platform's config

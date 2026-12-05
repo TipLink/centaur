@@ -292,21 +292,15 @@ fn visible_blocks(value: &Value) -> Value {
 
 impl WorkflowRuntime {
     fn approval_repository(&self) -> Repository {
-        Repository {
-            pool: self.inner.client.pool().clone(),
-            policies: Arc::new(resolve_policies(
-                &self.inner.approval_policies,
-                self.inner.workflow_host_sandbox.as_ref(),
-            )),
-        }
+        self.inner
+            .workflow_host_sandbox
+            .approval_repository(self.inner.client.pool())
     }
 
     pub(super) fn ensure_public_workflow(&self, name: &str) -> Result<(), WorkflowRuntimeError> {
-        access::ensure_public(
-            name,
-            &self.inner.approval_policies,
-            self.inner.workflow_host_sandbox.as_ref(),
-        )
+        self.inner
+            .workflow_host_sandbox
+            .ensure_public_workflow(name)
     }
 
     pub async fn approval_context(
@@ -319,7 +313,7 @@ impl WorkflowRuntime {
     pub async fn request_approval(&self, request: Request) -> Result<Value, WorkflowRuntimeError> {
         let repo = self.approval_repository();
         let p = repo.policies.get(&request.action).ok_or_else(unavailable)?;
-        runner::validate_executor(p, self.inner.workflow_host_sandbox.as_ref())?;
+        runner::validate_executor(p, Some(&self.inner.workflow_host_sandbox))?;
         repo.request(request, &self.inner.client).await
     }
 

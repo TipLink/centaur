@@ -16,7 +16,6 @@ use std::{
     sync::Arc,
 };
 
-pub use centaur_sandbox_core::ConnectorPolicy as Policy;
 use eyre::{Result, WrapErr, bail, eyre};
 use oxc::{
     allocator::Allocator,
@@ -781,6 +780,13 @@ fn render(
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// Which connectors a request may see: the deployment-wide tool filter api-rs
+/// sends with each request. An entry matches a connector only when it equals
+/// the connector's name exactly, so `google-docs` does not match `google_docs`.
+/// No policy, or neither list set, means every connector. Nothing here
+/// authorizes a credential: iron-proxy only injects what a principal holds.
+pub use centaur_codemode_protocol::token::ToolPolicy as Policy;
 
 #[cfg(test)]
 mod tests {

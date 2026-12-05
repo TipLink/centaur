@@ -11,12 +11,21 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 PLATFORMS = ("linux/amd64", "linux/arm64")
-SERVICES = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker", "slackbotv2",
-            "linearbot", "discordbot", "githubbot", "teamsbot", "agent", "iron-proxy", "console")
+RUST_TARGETS = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker")
+SERVICES = (*RUST_TARGETS, "slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot",
+            "agent", "iron-proxy")
 REGISTRY_NAMESPACE = "ghcr.io/tiplink/centaur"
 AGENT_PROBE = ".github/scripts/probe-agent-harness-image.sh"
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"sha256:[0-9a-f]{64}"
+
+
+def recipe(service):
+    if service in RUST_TARGETS:
+        return "Dockerfile.rust", service
+    if service == "agent":
+        return "services/sandbox/Dockerfile", "sandbox"
+    return f"services/{service}/Dockerfile", ""
 
 
 def run(*args):
@@ -119,7 +128,7 @@ def reusable(service, previous, current):
     ref = repo + "@" + digest
     configs, attestations = inspect(ref, "Image"), inspect(ref, "Provenance")
     require(set(configs) == set(attestations) == set(PLATFORMS), "incomplete platforms or attestations")
-    recipe = "services/" + ("sandbox" if service == "agent" else service) + "/Dockerfile"
+    dockerfile, _ = recipe(service)
     for platform in PLATFORMS:
         labels = configs[platform]["config"]["Labels"]
         origin = labels["io.centaur.publication-revision"]
@@ -135,7 +144,7 @@ def reusable(service, previous, current):
         definition = attestations[platform]["SLSA"]["buildDefinition"]
         materials = [material_reference(m) for m in definition["resolvedDependencies"]]
         require(materials, "no resolved build materials")
-        inputs = context_paths(definition, {digest for _, digest in materials}) | {recipe, recipe + ".dockerignore", ".dockerignore"}
+        inputs = context_paths(definition, {digest for _, digest in materials}) | {dockerfile, dockerfile + ".dockerignore", ".dockerignore"}
         verify_inputs(paths, inputs, materials)
     children = [m["digest"] for m in index["manifests"]
                 if m.get("platform", {}).get("os") == "linux" and m["platform"]["architecture"] == "arm64"]
@@ -154,10 +163,10 @@ def plan(previous, current, services=SERVICES):
             print(f"{image}: reuse {reuse[image]['digest']}", file=sys.stderr)
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError, OSError) as exc:
             print(f"{image}: rebuild ({exc})", file=sys.stderr)
+            dockerfile, target = recipe(service)
             for platform in PLATFORMS:
-                name = "sandbox" if service == "agent" else service
                 build.append(dict(service=service, image=image, platform=platform, context=".",
-                                  dockerfile=f"services/{name}/Dockerfile", target="sandbox" if service == "agent" else ""))
+                                  dockerfile=dockerfile, target=target))
     return {"build": {"include": build}, "reuse": reuse}
 
 

@@ -19,6 +19,8 @@ pub enum ApiError {
     #[error("{0}")]
     Forbidden(String),
     #[error("{0}")]
+    BotAccessDenied(String),
+    #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     MethodNotAllowed(String),
@@ -42,6 +44,23 @@ pub enum ApiError {
     Sqlx(#[from] sqlx::Error),
 }
 
+impl From<centaur_hands::HandsError> for ApiError {
+    fn from(error: centaur_hands::HandsError) -> Self {
+        match error {
+            centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
+            centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
+            centaur_hands::HandsError::Capacity => {
+                Self::ServiceUnavailable("all hands are in use".to_owned())
+            }
+            centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
+            centaur_hands::HandsError::Backend(message) => Self::Internal(message),
+            centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(
+                "another checkout is claiming this thread's hand".to_owned(),
+            ),
+        }
+    }
+}
+
 impl From<ThreadKeyError> for ApiError {
     fn from(error: ThreadKeyError) -> Self {
         Self::BadRequest(error.to_string())
@@ -53,7 +72,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::BotAccessDenied(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -70,6 +89,7 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT
             }
             Self::Runtime(SessionRuntimeError::ShuttingDown) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
             Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {
                 StatusCode::NOT_FOUND
             }
@@ -145,6 +165,9 @@ impl IntoResponse for ApiError {
             body["existing_principal"] = json!(existing);
             body["requested_principal"] = json!(requested);
         }
+        if matches!(&self, Self::BotAccessDenied(_)) {
+            body["code"] = json!("bot_access_denied");
+        }
         if let Self::Runtime(SessionRuntimeError::IronControl(
             centaur_iron_control::IronControlError::SessionPrincipalNotPreapproved { .. },
         )) = &self
@@ -175,6 +198,12 @@ pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     message
+}
+
+impl From<centaur_console_db::Error> for ApiError {
+    fn from(error: centaur_console_db::Error) -> Self {
+        Self::Internal(error.to_string())
+    }
 }
 
 #[cfg(test)]

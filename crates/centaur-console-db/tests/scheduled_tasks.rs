@@ -1,13 +1,11 @@
 //! Scheduled-task runs against a Postgres database holding Console's schema.
 //!
-//! Set `CONSOLE_DB_TEST_DATABASE_URL` to a database prepared with Console's
-//! `bin/rails db:prepare`. A scheduler pass claims every due task in the
+//! Set `CONSOLE_DB_TEST_DATABASE_URL` to a database migrated with
+//! `cargo run -p centaur-console-db --example migrate -- <url>`. A scheduler pass claims every due task in the
 //! database, so these tests run one at a time and start from an empty
 //! `scheduled_tasks` table.
 
 use std::{
-    env,
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -16,15 +14,15 @@ use std::{
 };
 
 use centaur_console_db::{
+    areas::automation::{SlackCancellation, cancel_from_slack},
     oid,
     scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError, console_user_foreign_id},
 };
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::{
-    PgPool, Row,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+
+mod common;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -47,28 +45,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Option<Self> {
-        let Ok(url) = env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
-            assert!(
-                env::var_os("CI").is_none(),
-                "CONSOLE_DB_TEST_DATABASE_URL must be set in CI"
-            );
-            eprintln!(
-                "skipping: set CONSOLE_DB_TEST_DATABASE_URL to a database with Console's schema"
-            );
-            return None;
-        };
+        let admin_pool = common::database().await?;
         let serial = SERIAL.lock().await;
-        let options = PgConnectOptions::from_str(&url)
-            .unwrap()
+        let options = (*admin_pool.connect_options())
+            .clone()
             .options([("default_transaction_read_only", "on")]);
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options)
-            .await
-            .unwrap();
-        let admin_pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
             .await
             .unwrap();
         sqlx::query("DELETE FROM scheduled_tasks")
@@ -424,7 +408,7 @@ async fn a_task_that_cannot_deliver_advances_without_blocking_others() {
     let request = starter
         .requests()
         .into_iter()
-        .find(|request| request.task_id == channel_task)
+        .find(|request| request.input["scheduled_task_id"] == json!(oid("tsk", channel_task)))
         .unwrap();
     assert_eq!(request.input["principal"], json!(foreign_id));
     assert_eq!(request.input["channel"], json!(channel));
@@ -669,44 +653,129 @@ async fn an_author_without_a_principal_cannot_run() {
 }
 
 #[tokio::test]
+async fn runs_a_task_with_its_model_and_reasoning_level() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let task = fixture.task(Owner::Author, &channel, None, None).await;
+    sqlx::query(
+        "UPDATE scheduled_tasks SET harness = $2, model = $3, reasoning = $4 WHERE id = $1",
+    )
+    .bind(task)
+    .bind("omp")
+    .bind("openai/gpt-5.2")
+    .bind("high")
+    .execute(&fixture.admin_pool)
+    .await
+    .unwrap();
+    let starter = Starter::ok();
+
+    let run = scheduled_tasks::run_now(
+        &fixture.pool,
+        task,
+        None,
+        at("2026-08-19T12:05:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(run, ManualRun::Started { .. }));
+    let input = &starter.requests()[0].input;
+    assert_eq!(input["harness"], "omp");
+    assert_eq!(input["model"], "openai/gpt-5.2");
+    assert_eq!(input["reasoning"], "high");
+}
+
+#[tokio::test]
+async fn task_writes_validate_and_clear_model_and_reasoning_level() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    // Provisioning the author's principal after a write needs a writable pool.
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+    let draft = |harness: &str, model: &str, reasoning: &str| TaskDraft {
+        name: Some(format!("Task {}", fixture.unique)),
+        prompt: Some("Summarize open incidents.".to_owned()),
+        delivery_channel: Some(Some(channel.clone())),
+        harness: Some(Some(harness.to_owned())),
+        model: Some(Some(model.to_owned())),
+        reasoning: Some(Some(reasoning.to_owned())),
+        ..TaskDraft::default()
+    };
+
+    let invalid = create_task(pool, owner, draft("unknown", "gpt 5", "extreme"))
+        .await
+        .unwrap();
+    assert!(invalid.task.is_none());
+    let attributes: Vec<&str> = invalid.errors.entries().map(|(name, _)| name).collect();
+    assert_eq!(attributes, ["harness", "model", "reasoning"]);
+
+    // Stored trimmed, with harness and reasoning level lowercased.
+    let created = create_task(pool, owner, draft(" OMP ", " openai/gpt-5.2 ", "HIGH"))
+        .await
+        .unwrap()
+        .task
+        .expect("valid task");
+    assert_eq!(created.harness.as_deref(), Some("omp"));
+    assert_eq!(created.model.as_deref(), Some("openai/gpt-5.2"));
+    assert_eq!(created.reasoning.as_deref(), Some("high"));
+
+    // An absent field keeps its value; null clears it.
+    let cleared_model = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            model: Some(None),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("updated task");
+    assert_eq!(cleared_model.harness.as_deref(), Some("omp"));
+    assert_eq!(cleared_model.model, None);
+    assert_eq!(cleared_model.reasoning.as_deref(), Some("high"));
+
+    // A blank value clears it too.
+    let cleared_rest = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            harness: Some(Some(" ".to_owned())),
+            reasoning: Some(Some("  ".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("updated task");
+    assert_eq!(cleared_rest.harness, None);
+    assert_eq!(cleared_rest.reasoning, None);
+}
+
+#[tokio::test]
 async fn dead_or_disconnected_slack_credentials_are_ignored() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
     fixture.author_principal().await;
-    let team_id = fixture.slack_id('T');
+    let live_user = fixture.slack_credentials().await;
     let disconnected_user = format!("U1{}", &fixture.unique.to_uppercase()[..14]);
-    let dead_other_reason_user = format!("U3{}", &fixture.unique.to_uppercase()[..14]);
-    let live_flag_disconnected_reason_user = format!("U4{}", &fixture.unique.to_uppercase()[..14]);
-    let live_user = format!("U2{}", &fixture.unique.to_uppercase()[..14]);
-    let app_id: i64 = sqlx::query_scalar(
-        "INSERT INTO oauth_apps (slug, provider, client_id, labels, created_by_id, created_at, updated_at) \
-         VALUES ($1, 'slack', 'client-id', jsonb_build_object('slack_team_id', $2::text), $3, now(), now()) RETURNING id",
-    )
-    .bind(format!("slack-{}", fixture.unique))
-    .bind(&team_id)
-    .bind(fixture.author)
-    .fetch_one(&fixture.admin_pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO broker_credentials \
-         (oauth_app_id, created_by_id, provider_subject, dead, dead_reason, token_endpoint, created_at, updated_at) \
-         VALUES \
-         ($1, $2, $3, true, 'disconnected', 'https://slack.com/api/oauth.v2.access', now(), now()), \
-         ($1, $2, $4, true, 'invalid_grant', 'https://slack.com/api/oauth.v2.access', now(), now()), \
-         ($1, $2, $5, false, 'disconnected', 'https://slack.com/api/oauth.v2.access', now(), now()), \
-         ($1, $2, $6, false, NULL, 'https://slack.com/api/oauth.v2.access', now(), now())",
-    )
-    .bind(app_id)
-    .bind(fixture.author)
-    .bind(&disconnected_user)
-    .bind(&dead_other_reason_user)
-    .bind(&live_flag_disconnected_reason_user)
-    .bind(&live_user)
-    .execute(&fixture.admin_pool)
-    .await
-    .unwrap();
 
     let live_dm_task = fixture.task(Owner::Author, &live_user, None, None).await;
     let disconnected_dm_task = fixture
@@ -752,4 +821,314 @@ async fn dead_or_disconnected_slack_credentials_are_ignored() {
         "disconnected Slack OAuth credential must not be accepted: {disconnected_run:?}"
     );
     assert_eq!(starter.requests().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Cancelling a schedule from Slack
+// ---------------------------------------------------------------------------
+
+const DUE: &str = "2030-01-01T00:00:00Z";
+
+impl Fixture {
+    /// One live Slack credential of the author, beside a disconnected one, one
+    /// dead for another reason, and one that only carries the disconnected
+    /// reason. Returns the live credential's Slack user.
+    async fn slack_credentials(&self) -> String {
+        let user = |digit: char| format!("U{digit}{}", &self.unique.to_uppercase()[..14]);
+        let app_id: i64 = sqlx::query_scalar(
+            "INSERT INTO oauth_apps (slug, provider, client_id, labels, created_by_id, created_at, updated_at) \
+             VALUES ($1, 'slack', 'client-id', jsonb_build_object('slack_team_id', $2::text), $3, now(), now()) RETURNING id",
+        )
+        .bind(format!("slack-{}", self.unique))
+        .bind(self.slack_id('T'))
+        .bind(self.author)
+        .fetch_one(&self.admin_pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO broker_credentials \
+             (oauth_app_id, created_by_id, provider_subject, dead, dead_reason, token_endpoint, created_at, updated_at) \
+             VALUES \
+             ($1, $2, $3, true, 'disconnected', 'https://slack.com/api/oauth.v2.access', now(), now()), \
+             ($1, $2, $4, true, 'invalid_grant', 'https://slack.com/api/oauth.v2.access', now(), now()), \
+             ($1, $2, $5, false, 'disconnected', 'https://slack.com/api/oauth.v2.access', now(), now()), \
+             ($1, $2, $6, false, NULL, 'https://slack.com/api/oauth.v2.access', now(), now())",
+        )
+        .bind(app_id)
+        .bind(self.author)
+        .bind(user('1'))
+        .bind(user('3'))
+        .bind(user('4'))
+        .bind(user('2'))
+        .execute(&self.admin_pool)
+        .await
+        .unwrap();
+        user('2')
+    }
+
+    async fn cancel(&self, task: i64, team: &str, user: &str, channel: &str) -> SlackCancellation {
+        cancel_from_slack(&self.pool, task, team, user, channel)
+            .await
+            .unwrap()
+    }
+
+    /// Everything about the task a cancellation could change.
+    async fn row(&self, task: i64) -> String {
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM scheduled_tasks t WHERE id = $1")
+            .bind(task)
+            .fetch_one(&self.admin_pool)
+            .await
+            .unwrap()
+    }
+
+    async fn stopped(&self, task: i64) -> bool {
+        sqlx::query_scalar(
+            "SELECT NOT enabled AND next_run_at IS NULL FROM scheduled_tasks WHERE id = $1",
+        )
+        .bind(task)
+        .fetch_one(&self.admin_pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_slack_owner_stops_future_runs_without_deleting_the_task() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.slack_identity().await;
+    let (team, user, channel) = (
+        fixture.slack_id('T'),
+        fixture.slack_id('U'),
+        fixture.slack_id('C'),
+    );
+    let task = fixture
+        .task(Owner::Author, &channel, Some("*/5 * * * *"), Some(DUE))
+        .await;
+    let other = fixture
+        .task(Owner::Author, &channel, Some("*/5 * * * *"), Some(DUE))
+        .await;
+    let before: serde_json::Value = serde_json::from_str(&fixture.row(task).await).unwrap();
+
+    // Another Slack user, workspace or channel, or the owner's DM for a report
+    // that goes to a channel, changes nothing.
+    let stranger = format!("U9{}", &fixture.unique.to_uppercase()[..14]);
+    for (team, user, channel) in [
+        (team.as_str(), stranger.as_str(), channel.as_str()),
+        ("T2222222222", user.as_str(), channel.as_str()),
+        (team.as_str(), user.as_str(), "C2222222222"),
+        (team.as_str(), user.as_str(), "D0123456789"),
+    ] {
+        assert_eq!(
+            fixture.cancel(task, team, user, channel).await,
+            SlackCancellation::NotAllowed
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fixture.row(task).await).unwrap(),
+        before
+    );
+
+    assert_eq!(
+        fixture.cancel(task, &team, &user, &channel).await,
+        SlackCancellation::Cancelled
+    );
+    let mut after: serde_json::Value = serde_json::from_str(&fixture.row(task).await).unwrap();
+    assert_eq!(after["enabled"], json!(false));
+    assert_eq!(after["next_run_at"], json!(null));
+    let mut expected = before;
+    for column in ["enabled", "next_run_at", "updated_at"] {
+        after[column] = json!(null);
+        expected[column] = json!(null);
+    }
+    assert_eq!(after, expected);
+
+    // A repeated click answers the same and writes nothing more.
+    let cancelled = fixture.row(task).await;
+    assert_eq!(
+        fixture.cancel(task, &team, &user, &channel).await,
+        SlackCancellation::Cancelled
+    );
+    assert_eq!(fixture.row(task).await, cancelled);
+    assert!(!fixture.stopped(other).await);
+
+    // A missing task is reported as such, and no other task changes.
+    sqlx::query("DELETE FROM scheduled_tasks WHERE id = $1")
+        .bind(task)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.cancel(task, &team, &user, &channel).await,
+        SlackCancellation::NotFound
+    );
+    assert!(!fixture.stopped(other).await);
+}
+
+#[tokio::test]
+async fn only_a_currently_linked_active_author_cancels_from_slack() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let (team, user, channel) = (
+        fixture.slack_id('T'),
+        fixture.slack_id('U'),
+        fixture.slack_id('C'),
+    );
+    let task = fixture
+        .task(Owner::Author, &channel, Some("*/5 * * * *"), Some(DUE))
+        .await;
+    let denied = |fixture: &Fixture| {
+        let (team, user, channel) = (team.clone(), user.clone(), channel.clone());
+        let pool = fixture.pool.clone();
+        async move {
+            cancel_from_slack(&pool, task, &team, &user, &channel)
+                .await
+                .unwrap()
+                == SlackCancellation::NotAllowed
+        }
+    };
+
+    // The identity the scheduler copied onto the author's principal is not a
+    // current link on its own.
+    sqlx::query(
+        "INSERT INTO principals (foreign_id, name, kind, console_user_id, slack_user_id, slack_team_id, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Author', 'console_user', $2, $3, $4, '{}', $2, now(), now())",
+    )
+    .bind(console_user_foreign_id(&fixture.author_email))
+    .bind(fixture.author)
+    .bind(&user)
+    .bind(&team)
+    .execute(&fixture.admin_pool)
+    .await
+    .unwrap();
+    assert!(denied(&fixture).await);
+
+    // A disconnected Slack credential does not link the author either.
+    let live_user = fixture.slack_credentials().await;
+    sqlx::query("UPDATE broker_credentials SET provider_subject = $2 WHERE provider_subject = $1")
+        .bind(format!("U1{}", &fixture.unique.to_uppercase()[..14]))
+        .bind(&user)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    assert!(denied(&fixture).await);
+
+    // The live credential belongs to another Slack user, so the author now
+    // resolves to two identities: even a sign-in as the clicker is ambiguous.
+    fixture.slack_identity().await;
+    assert!(denied(&fixture).await);
+    sqlx::query("DELETE FROM broker_credentials WHERE provider_subject = $1")
+        .bind(&live_user)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+
+    // A disabled author cannot cancel; reactivated, the sign-in is enough.
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(fixture.author)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    assert!(denied(&fixture).await);
+    assert!(!fixture.stopped(task).await);
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(fixture.author)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.cancel(task, &team, &user, &channel).await,
+        SlackCancellation::Cancelled
+    );
+    assert!(fixture.stopped(task).await);
+}
+
+#[tokio::test]
+async fn a_live_slack_credential_links_the_author_for_cancellation() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let live_user = fixture.slack_credentials().await;
+    let (team, channel) = (fixture.slack_id('T'), fixture.slack_id('C'));
+    let task = fixture
+        .task(Owner::Author, &channel, Some("*/5 * * * *"), Some(DUE))
+        .await;
+    for digit in ['1', '3', '4'] {
+        let user = format!("U{digit}{}", &fixture.unique.to_uppercase()[..14]);
+        assert_eq!(
+            fixture.cancel(task, &team, &user, &channel).await,
+            SlackCancellation::NotAllowed
+        );
+    }
+    assert_eq!(
+        fixture.cancel(task, &team, &live_user, &channel).await,
+        SlackCancellation::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn user_addressed_reports_are_cancelled_by_their_owner_in_a_dm() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.slack_identity().await;
+    let (team, user) = (fixture.slack_id('T'), fixture.slack_id('U'));
+    let task = fixture
+        .task(Owner::Author, &user, Some("*/5 * * * *"), Some(DUE))
+        .await;
+    assert_eq!(
+        fixture.cancel(task, &team, &user, "C0123456789").await,
+        SlackCancellation::NotAllowed
+    );
+    assert!(!fixture.stopped(task).await);
+    assert_eq!(
+        fixture.cancel(task, &team, &user, "D0123456789").await,
+        SlackCancellation::Cancelled
+    );
+    assert!(fixture.stopped(task).await);
+}
+
+#[tokio::test]
+async fn channel_owned_tasks_are_cancelled_from_their_channel_only() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let (team, channel) = (fixture.slack_id('T'), fixture.slack_id('C'));
+    let (principal, _) = fixture.channel_principal(&channel).await;
+    let task = fixture
+        .task(
+            Owner::Channel(principal),
+            &channel,
+            Some("*/5 * * * *"),
+            Some(DUE),
+        )
+        .await;
+    // Any member of the channel may click; nobody elsewhere may.
+    let member = "U2222222222";
+    for (team, channel) in [
+        ("T2222222222", channel.as_str()),
+        (team.as_str(), "C2222222222"),
+        (team.as_str(), "D0123456789"),
+    ] {
+        assert_eq!(
+            fixture.cancel(task, team, member, channel).await,
+            SlackCancellation::NotAllowed
+        );
+    }
+    assert!(!fixture.stopped(task).await);
+
+    // An archived destination does not prevent stopping the schedule.
+    fixture.bot_channel(&channel, false, &[]).await;
+    sqlx::query("UPDATE slack_bot_channels SET active = false WHERE channel_id = $1")
+        .bind(&channel)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.cancel(task, &team, member, &channel).await,
+        SlackCancellation::Cancelled
+    );
+    assert!(fixture.stopped(task).await);
 }
