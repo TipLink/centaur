@@ -9,7 +9,6 @@ repository.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 centaur-codemode-protocol.workspace = true
-centaur-console-db.workspace = true
 centaur-iron-control.workspace = true
 centaur-sandbox-core.workspace = true
 centaur-sandbox-manager.workspace = true
@@ -24,11 +23,10 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
-tokio-util = { workspace = true, features = ["codec", "rt"] }
+tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
 urlencoding.workspace = true
 uuid.workspace = true
@@ -36,7 +34,8 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 centaur-codemode-protocol = { workspace = true, features = ["testing"] }
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
+centaur-console-db.workspace = true
+sqlx.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid.workspace = true

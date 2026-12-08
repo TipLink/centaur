@@ -305,6 +305,19 @@ mod tests {
         assert!(parse_channel(&json!({"id": "C4"})).is_none());
     }
 
+    #[test]
+    fn only_explicit_false_marks_a_channel_public() {
+        let mut channel = json!({"id": "C1", "name": "general"});
+        assert!(parse_channel(&channel).unwrap().private);
+        for flag in [Value::Null, json!("false"), json!(true), json!(false)] {
+            channel["is_private"] = flag.clone();
+            assert_eq!(
+                parse_channel(&channel).unwrap().private,
+                flag != json!(false)
+            );
+        }
+    }
+
     /// The calls the fake answered, and whether Slack is having an outage.
     type FakeSlackState = (Arc<Mutex<usize>>, Arc<Mutex<bool>>);
 

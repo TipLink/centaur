@@ -1,0 +1,244 @@
+diff --git a/crates/centaur-api-server/src/slack_proxy/catalog.rs b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+index 9b6d3c33861f4c1f2db73b4c0c54806d5d0a9902..9d837b56709e90129650f569b9fe002bcf3a9c99 100644
+--- a/crates/centaur-api-server/src/slack_proxy/catalog.rs
++++ b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+@@ -256,7 +256,7 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
+     Some(RemoteChannel {
+         id: id.to_owned(),
+         name: name.to_owned(),
+-        private: channel.get("is_private") == Some(&Value::Bool(true)),
++        private: channel.get("is_private") != Some(&Value::Bool(false)),
+         archived: channel.get("is_archived") == Some(&Value::Bool(true)),
+     })
+ }
+@@ -305,6 +305,19 @@ mod tests {
+         assert!(parse_channel(&json!({"id": "C4"})).is_none());
+     }
+ 
++    #[test]
++    fn only_explicit_false_marks_a_channel_public() {
++        let mut channel = json!({"id": "C1", "name": "general"});
++        assert!(parse_channel(&channel).unwrap().private);
++        for flag in [Value::Null, json!("false"), json!(true), json!(false)] {
++            channel["is_private"] = flag.clone();
++            assert_eq!(
++                parse_channel(&channel).unwrap().private,
++                flag != json!(false)
++            );
++        }
++    }
++
+     /// The calls the fake answered, and whether Slack is having an outage.
+     type FakeSlackState = (Arc<Mutex<usize>>, Arc<Mutex<bool>>);
+ 
+@@ -326,7 +339,7 @@ mod tests {
+             "conversations.list" if !form.contains_key("cursor") => json!({
+                 "ok": true,
+                 "channels": [
+-                    {"id": "C2", "name": "zeta"},
++                    {"id": "C2", "name": "zeta", "is_private": false},
+                     {"id": "C4", "name": "malformed"},
+                     {"id": "D9", "name": "direct"}
+                 ],
+@@ -336,7 +349,7 @@ mod tests {
+                 "ok": true,
+                 "channels": [
+                     {"id": "C1", "name": "Alpha", "is_private": true},
+-                    {"id": "C3", "name": "old", "is_archived": true}
++                    {"id": "C3", "name": "old", "is_archived": true, "is_private": false}
+                 ]
+             }),
+             "conversations.members" if form.get("channel").is_some_and(|c| c == "C1") => {
+@@ -439,7 +452,7 @@ mod tests {
+                 row(
+                     "C4",
+                     "malformed",
+-                    [false, false, true],
++                    [true, false, true],
+                     &[],
+                     Some("Slack conversations.members returned no members array")
+                 ),
+diff --git a/crates/harness-server/src/otel.rs b/crates/harness-server/src/otel.rs
+index c126a39d4f3ec8987831387e27e8f3e6b1fdbec3..2bb973179c67a2a47c78df5487f88786a142ce16 100644
+--- a/crates/harness-server/src/otel.rs
++++ b/crates/harness-server/src/otel.rs
+@@ -414,6 +414,38 @@ impl TurnTelemetry {
+         }
+     }
+ 
++    pub(crate) fn turn_completion(&self) -> Option<Value> {
++        let execution_id = self.trace.metadata.get("execution_id")?.as_str()?;
++        let usage = self.usage.as_ref().filter(|usage| usage.has_counts());
++        let model = usage
++            .and_then(|usage| usage.model.as_deref())
++            .filter(|model| !model.trim().is_empty())
++            .unwrap_or(&self.model);
++        let mut completion = json!({"executionId": execution_id, "model": model});
++        if let Some(usage) = usage {
++            let counts: serde_json::Map<String, Value> = [
++                ("input_tokens", usage.input_tokens),
++                ("output_tokens", usage.output_tokens),
++                (
++                    "cache_creation_input_tokens",
++                    usage.cache_creation_input_tokens,
++                ),
++                ("cache_read_input_tokens", usage.cache_read_input_tokens),
++                ("reasoning_output_tokens", usage.reasoning_output_tokens),
++                ("total_tokens", usage.total_tokens),
++            ]
++            .into_iter()
++            .filter_map(|(key, count)| count.map(|count| (key.to_owned(), Value::from(count))))
++            .collect();
++            completion["usage"] = Value::Object(counts);
++            let system = gen_ai_system(self.harness, &self.model_provider);
++            if let Some(cost) = estimate_usage_cost(self.harness, system, model, usage) {
++                completion["estimatedCostUsd"] = json!(cost.total_cost());
++            }
++        }
++        Some(completion)
++    }
++
+     fn finish_usage_span(&mut self, status: TurnStatus) {
+         let (Some(tracer), Some(parent), Some(usage)) = (
+             self.tracer.as_ref(),
+@@ -1594,6 +1626,54 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn turn_completion_reports_available_usage_without_a_tracer() {
++        let mut turn = TurnTelemetry::with_tracer(
++            trace_context(),
++            None,
++            None,
++            HarnessKind::Codex,
++            "default".into(),
++            "openai".into(),
++            "turn1".into(),
++            None,
++            false,
++            false,
++        );
++        assert_eq!(
++            turn.turn_completion(),
++            Some(json!({"executionId":"exe-1","model":"default"}))
++        );
++
++        let mut usage = NormalizedTokenUsage {
++            model: Some("gpt-6.2-astra".into()),
++            output_tokens: Some(100_000),
++            ..Default::default()
++        };
++        turn.observe_normalized(&NormalizedEvent::TokenUsage {
++            usage: usage.clone(),
++        });
++        let completion = turn.turn_completion().unwrap();
++        assert_eq!(
++            completion,
++            json!({
++                "executionId": "exe-1",
++                "model": "gpt-6.2-astra",
++                "usage": {"output_tokens": 100_000},
++                "estimatedCostUsd": 4.0,
++            })
++        );
++
++        usage.model = Some("unpriced".into());
++        turn.observe_normalized(&NormalizedEvent::TokenUsage { usage });
++        let completion = turn.turn_completion().unwrap();
++        assert_eq!(completion["usage"], json!({"output_tokens": 100_000}));
++        assert!(completion.get("estimatedCostUsd").is_none());
++
++        turn.trace.metadata.clear();
++        assert!(turn.turn_completion().is_none());
++    }
++
+     fn test_turn(tracer: SdkTracer) -> TurnTelemetry {
+         test_turn_with_capture(tracer, false, false)
+     }
+diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
+index 42ee9921b6b8b6287155ce37a39b13bf500c25d3..adf8fad27979ba5f34b2f2cc1de837e33c3913c1 100644
+--- a/crates/harness-server/src/server.rs
++++ b/crates/harness-server/src/server.rs
+@@ -1364,7 +1364,7 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
+         Err(HarnessServerError::TurnInterrupted { .. }) => {
+             telemetry.finish(TelemetryTurnStatus::Cancelled);
+             state.process = None;
+-            finish_turn_interrupted(state, normalizer, stdout)?;
++            finish_turn_interrupted(state, normalizer, stdout, &telemetry)?;
+         }
+         Err(error) => {
+             telemetry.observe_normalized(&NormalizedEvent::Error {
+@@ -1373,22 +1373,35 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
+             telemetry.finish(TelemetryTurnStatus::Failed);
+             state.process = None;
+             forget_unconfirmed_session(harness, state);
+-            finish_turn_with_error(state, normalizer, stdout, error)?;
++            finish_turn_with_error(state, normalizer, stdout, error, &telemetry)?;
+         }
+     }
+     Ok(())
+ }
+ 
++fn write_turn_completion<W: Write>(
++    stdout: &mut W,
++    notification: &ServerNotification,
++    telemetry: &TurnTelemetry,
++) -> Result<()> {
++    let mut wire = notification_to_wire_value(notification)?;
++    if let Some(completion) = telemetry.turn_completion() {
++        wire["params"]["centaurCompletion"] = completion;
++    }
++    write_value(stdout, &wire)
++}
++
+ fn finish_turn_interrupted<W: Write>(
+     state: &mut ThreadState,
+     normalizer: &mut CodexTurnNormalizer,
+     stdout: &mut W,
++    telemetry: &TurnTelemetry,
+ ) -> Result<()> {
+     if let Some(notification) = normalizer.finish_turn_interrupted()? {
+         if let ServerNotification::TurnCompleted(completed) = &notification {
+             state.completed_turns.push(completed.turn.clone());
+         }
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        write_turn_completion(stdout, &notification, telemetry)?;
+     }
+     Ok(())
+ }
+@@ -1398,6 +1411,7 @@ fn finish_turn_with_error<W: Write>(
+     normalizer: &mut CodexTurnNormalizer,
+     stdout: &mut W,
+     error: HarnessServerError,
++    telemetry: &TurnTelemetry,
+ ) -> Result<()> {
+     let message = error.client_message();
+     let normalized = NormalizedEvent::Error {
+@@ -1410,7 +1424,7 @@ fn finish_turn_with_error<W: Write>(
+         if let ServerNotification::TurnCompleted(completed) = &notification {
+             state.completed_turns.push(completed.turn.clone());
+         }
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        write_turn_completion(stdout, &notification, telemetry)?;
+     }
+     Ok(())
+ }
+@@ -1783,7 +1797,7 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
+                 if let ServerNotification::TurnCompleted(completed) = &notification {
+                     completed_turn = Some(completed.turn.clone());
+                 }
+-                write_value(stdout, &notification_to_wire_value(&notification)?)?;
++                write_turn_completion(stdout, &notification, telemetry)?;
+             }
+             break;
+         }
+@@ -1793,7 +1807,7 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
+         if let ServerNotification::TurnCompleted(completed) = &notification {
+             completed_turn = Some(completed.turn.clone());
+         }
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        write_turn_completion(stdout, &notification, telemetry)?;
+     }
+     Ok(completed_turn)
+ }

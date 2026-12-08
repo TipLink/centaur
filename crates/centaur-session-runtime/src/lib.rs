@@ -4,7 +4,6 @@ mod codemode;
 #[cfg(test)]
 mod fake_brain;
 mod prompt_suggestions;
-mod public_trace;
 mod retention;
 mod title_generator;
 mod user_input;
@@ -180,7 +179,6 @@ pub struct SessionRuntime {
     sandbox_pipe_open_locks: SessionPipeOpenLocks,
     dispatching_executions: DispatchingExecutions,
     execution_spans: ExecutionSpanRegistry,
-    public_traces: Option<Arc<public_trace::PublicTraces>>,
     iron_control: Arc<dyn SessionPrincipalRegistrar>,
     session_principal_admission: SessionPrincipalAdmission,
     /// The out-of-sandbox `nanocode` brain, when configured. `nanocode` turns
@@ -630,7 +628,6 @@ struct RuntimeContext {
     sandbox_pipes: SessionPipeMap,
     dispatching_executions: DispatchingExecutions,
     execution_spans: ExecutionSpanRegistry,
-    public_traces: Option<Arc<public_trace::PublicTraces>>,
     stdout_owner_id: String,
 }
 
@@ -771,7 +768,6 @@ impl SessionRuntime {
         Self {
             store,
             sandbox_runtime,
-            public_traces: None,
             workflow_only_principals: Arc::new(DashSet::new()),
             sandbox_pipes: Arc::new(DashMap::new()),
             sandbox_pipe_open_locks: Arc::new(DashMap::new()),
@@ -793,25 +789,6 @@ impl SessionRuntime {
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
             codemode: None,
-        }
-    }
-
-    pub async fn with_public_traces(
-        mut self,
-        console: impl FnOnce() -> Option<sqlx::PgPool>,
-    ) -> Result<Self, &'static str> {
-        if let Some(tracer) = centaur_telemetry::public_trace::PublicTracer::from_env().await? {
-            self.public_traces = Some(Arc::new(public_trace::PublicTraces::new(
-                tracer,
-                console().ok_or("public tracing requires the Console database")?,
-            )));
-        }
-        Ok(self)
-    }
-
-    pub async fn flush_public_traces(&self) {
-        if let Some(traces) = &self.public_traces {
-            traces.shutdown().await;
         }
     }
 
@@ -981,7 +958,6 @@ impl SessionRuntime {
             sandbox_pipes: self.sandbox_pipes.clone(),
             dispatching_executions: self.dispatching_executions.clone(),
             execution_spans: self.execution_spans.clone(),
-            public_traces: self.public_traces.clone(),
             stdout_owner_id: self.stdout_owner_id.clone(),
         }
     }
@@ -2148,17 +2124,6 @@ impl SessionRuntime {
                 .lock()
                 .await
                 .insert(execution.execution_id.clone(), execution_trace_span.clone());
-            let mut started_event = json!({
-                        "execution_id": execution.execution_id,
-                        "thread_key": thread_key.as_str(),
-                        "input_line_count": input_line_count,
-                        "idle_timeout_ms": idle_timeout_ms,
-                        "max_duration_ms": max_duration_ms,
-                    });
-            if let Some(traces) = &self.public_traces
-                && let Some(principal) = traces.authorized_principal(&session).await {
-                started_event["public_trace_principal"] = Value::String(principal);
-            }
             record_session_execution_started(&harness_label);
             if let Err(error) = self
                 .store
@@ -2166,7 +2131,13 @@ impl SessionRuntime {
                     thread_key,
                     Some(&execution.execution_id),
                     "session.execution_started",
-                    started_event,
+                    json!({
+                        "execution_id": execution.execution_id,
+                        "thread_key": thread_key.as_str(),
+                        "input_line_count": input_line_count,
+                        "idle_timeout_ms": idle_timeout_ms,
+                        "max_duration_ms": max_duration_ms,
+                    }),
                 )
                 .await
             {
@@ -4339,7 +4310,6 @@ impl SessionRuntime {
                 sandbox_id,
                 execution_id,
                 terminal,
-                None,
             )
             .await?;
             return Ok(OrphanAdoption::Adopted);
@@ -4409,7 +4379,6 @@ impl SessionRuntime {
             sandbox_id,
             execution_id,
             TerminalOutput::Failed { error },
-            None,
         )
         .await
         {
@@ -4750,7 +4719,7 @@ impl SandboxWorkloadMode {
         self
     }
 
-    pub fn spec(
+    fn spec(
         &self,
         thread_key: &ThreadKey,
         harness: &HarnessType,
@@ -4759,11 +4728,7 @@ impl SandboxWorkloadMode {
         self.spec_for(Some(thread_key), harness, persona)
     }
 
-    pub fn warm_spec(
-        &self,
-        harness: &HarnessType,
-        persona: Option<&PersonaContext>,
-    ) -> SandboxSpec {
+    fn warm_spec(&self, harness: &HarnessType, persona: Option<&PersonaContext>) -> SandboxSpec {
         self.spec_for(None, harness, persona)
     }
 
@@ -5384,7 +5349,6 @@ async fn recover_detached_terminal_output(
         sandbox_id,
         &execution.execution_id,
         terminal,
-        None,
     )
     .await?;
     Ok(true)
@@ -5404,7 +5368,6 @@ async fn fail_detached_execution(
         sandbox_id,
         execution_id,
         TerminalOutput::Failed { error },
-        None,
     )
     .await
     {
@@ -5582,7 +5545,6 @@ async fn run_stdout_pump(
                     sandbox_id,
                     &output_execution_id,
                     terminal,
-                    Some(&output_event),
                 )
                 .instrument(output_span)
                 .await?;
@@ -5650,7 +5612,6 @@ async fn record_stdout_pump_failure(
             sandbox_id,
             &execution.execution_id,
             TerminalOutput::Failed { error },
-            None,
         )
         .await?;
     }
@@ -5952,13 +5913,7 @@ async fn record_terminal_output(
     sandbox_id: &str,
     execution_id: &str,
     terminal: TerminalOutput,
-    output_event: Option<&SessionEvent>,
 ) -> Result<(), SessionRuntimeError> {
-    // Register before the database releases ownership: shutdown waits for owners
-    // first, then for their pending export work.
-    let _pending_export = output_event
-        .and(ctx.public_traces.as_ref())
-        .map(|t| t.track_terminal());
     let mut failure_class = None;
     let (terminal_execution, terminal_status) = match terminal {
         TerminalOutput::Completed {
@@ -6046,9 +6001,6 @@ async fn record_terminal_output(
             (execution, "failed")
         }
     };
-    if let (Some(traces), Some(event)) = (&ctx.public_traces, output_event) {
-        traces.schedule(&ctx.store, &terminal_execution, sandbox_id, event);
-    }
     if let Some(span) = ctx.execution_spans.lock().await.remove(execution_id) {
         finish_execution_trace_span(&span, terminal_status);
     }
@@ -10672,7 +10624,6 @@ mod tests {
 /// silently otherwise, mirroring `ABSURD_TEST_DATABASE_URL` in absurd-sdk).
 #[cfg(test)]
 mod adoption_tests {
-    mod public_trace_boundary;
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},

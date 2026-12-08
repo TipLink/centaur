@@ -550,10 +550,9 @@ fn run_codex_user_turn<W: Write>(
                     // Out of retry budget: release the withheld `systemError`
                     // status and error so the client sees the real failure.
                     // This is also the `CODEX_ENGINE_RETRY_MAX=0` fail-fast path.
-                    for mut value in withheld {
-                        telemetry.observe_wire_value(&value);
-                        telemetry.annotate_completion(&mut value);
-                        codex.citations.write_value(stdout, &value)?;
+                    for value in &withheld {
+                        telemetry.observe_wire_value(value);
+                        codex.citations.write_value(stdout, value)?;
                     }
                     return Ok(());
                 }
@@ -1022,10 +1021,9 @@ impl CodexJsonRpcChild {
                     for notification in self.questions.cancel_all() {
                         crate::util::write_value(stdout, &notification)?;
                     }
-                    for mut value in values {
-                        telemetry.observe_wire_value(&value);
-                        telemetry.annotate_completion(&mut value);
-                        self.citations.write_value(stdout, &value)?;
+                    for value in &values {
+                        telemetry.observe_wire_value(value);
+                        self.citations.write_value(stdout, value)?;
                     }
                     return Ok(TurnTermination::Done);
                 }
