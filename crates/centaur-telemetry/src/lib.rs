@@ -1,5 +1,7 @@
 //! Shared telemetry setup for the Rust Centaur control plane.
 
+pub mod public_trace;
+
 use std::{
     env, fmt as std_fmt,
     sync::{LazyLock, Mutex},

@@ -31,6 +31,10 @@ pub struct CreateSessionRequest {
     /// as. It must be attached to the client; omitted, the client's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Ask for `reusable_sandbox_id` in the response. Costs a look at the
+    /// session's sandbox, so only callers that act on the answer ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_sandbox: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -57,6 +61,14 @@ pub struct CreateSessionResponse {
     /// Thinking level (reasoning effort) pinned by the session's bot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_thinking_level: Option<String>,
+    /// Present only when the request set `check_sandbox` and the session's
+    /// sandbox (`sandbox_id`) is one its next execution would run in: it
+    /// still exists, running or paused, with the principal's capabilities.
+    /// `sandbox_id` alone is the last assignment, which the next execution
+    /// replaces when that sandbox is gone. A prediction; the execution's
+    /// `session.sandbox_ready` event names the sandbox it ran in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reusable_sandbox_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -142,6 +154,11 @@ pub struct ExecuteSessionResponse {
     pub execution_id: String,
     pub thread_key: ThreadKey,
     pub status: String,
+    /// Whether this request is the one the execution runs. False when an
+    /// earlier request with the same idempotency key was accepted first: the
+    /// execution then runs that request's input, not this one's.
+    #[serde(default)]
+    pub created: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

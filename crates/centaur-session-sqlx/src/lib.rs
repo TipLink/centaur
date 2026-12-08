@@ -465,8 +465,7 @@ impl PgSessionStore {
         request: Value,
     ) -> Result<CreateExecutionResult, SessionStoreError> {
         let execution_id = prefixed_id("exe");
-        let row = sqlx::query_as::<_, CreateExecutionRow>(
-            r#"
+        let insert = r#"
             insert into session_executions
                 (execution_id, thread_key, idempotency_key, status, metadata, request)
             values ($1, $2, $3, $4, $5, $6)
@@ -490,18 +489,38 @@ impl PgSessionStore {
                 updated_at,
                 started_at,
                 completed_at
-            "#,
-        )
-        .bind(&execution_id)
-        .bind(thread_key.as_str())
-        .bind(idempotency_key)
-        .bind(ExecutionStatus::Queued.as_ref())
-        .bind(metadata)
-        .bind(request)
-        .fetch_one(&self.pool)
-        .await?;
-
-        row.try_into()
+            "#;
+        loop {
+            let result = sqlx::query_as::<_, CreateExecutionRow>(insert)
+                .bind(&execution_id)
+                .bind(thread_key.as_str())
+                .bind(idempotency_key)
+                .bind(ExecutionStatus::Queued.as_ref())
+                .bind(&metadata)
+                .bind(&request)
+                .fetch_one(&self.pool)
+                .await;
+            match result {
+                Ok(row) => return row.try_into(),
+                Err(sqlx::Error::Database(err))
+                    if err.code().as_deref() == Some("23505")
+                        && err.constraint() == Some("session_executions_one_active_idx") =>
+                {
+                    // The conflicting turn can finish between INSERT and SELECT.
+                    // Try admission again if it did, or replay a concurrent same-key insert.
+                    if let Some(active) = self.active_execution_for_thread(thread_key).await?
+                        && (idempotency_key.is_none()
+                            || active.idempotency_key.as_deref() != idempotency_key)
+                    {
+                        return Err(SessionStoreError::ExecutionActive {
+                            thread_key: thread_key.as_str().to_owned(),
+                            execution_id: active.execution_id,
+                        });
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub async fn execution_request(&self, execution_id: &str) -> Result<Value, SessionStoreError> {
@@ -2808,6 +2827,15 @@ mod tests {
             )
             .await
             .expect("replay idempotent execution request");
+
+        let conflict = store
+            .create_execution(&thread_key, Some("slack-message-2"), json!({}))
+            .await;
+        assert!(matches!(
+            conflict,
+            Err(crate::SessionStoreError::ExecutionActive { execution_id, .. })
+                if execution_id == first.execution.execution_id
+        ));
 
         assert!(first.created);
         assert!(!replay.created);

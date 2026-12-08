@@ -1,0 +1,957 @@
+diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
+index 78f64c43..bb0f875c 100644
+--- a/crates/harness-server/src/claude.rs
++++ b/crates/harness-server/src/claude.rs
+@@ -10,6 +10,7 @@ use serde_json::{Value, json};
+ use uuid::Uuid;
+ 
+ use crate::protocol::UserInput;
++use crate::session_store::ClaudeSessionStore;
+ use crate::user_input::{
+     Answers, NativeUserInputRequest, QUESTION_GUIDANCE, Question, UserInputControl, json_line,
+ };
+@@ -110,6 +111,8 @@ pub struct ClaudeEventNormalizer {
+     /// `message_start` named the model `<synthetic>` and its `message_stop`
+     /// has not arrived.
+     in_synthetic_message: bool,
++    /// The model wrote something for this turn's prompt (see `model_answered`).
++    model_answered: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -167,6 +170,34 @@ impl ClaudeEventNormalizer {
+         self.pending_turn_prompt.is_some() && self.expect_prompt_replay
+     }
+ 
++    /// Whether the model has written anything for this turn's prompt: a
++    /// message, or the start or content of one in the stream, that came after
++    /// Claude Code took the prompt in and that Claude Code did not write
++    /// itself. The session id it reports as it starts, its own notice of an
++    /// API error, and a stream event this parser does not know (a ping, an
++    /// error frame) are none of those.
++    pub fn model_answered(&self) -> bool {
++        self.model_answered
++    }
++
++    /// Whether `event` carries output of the model. Of the stream, only the
++    /// events that open a message or carry its content do: an event of a type
++    /// this parser does not know is not known to come from the model at all,
++    /// and the events that close a block or a message add nothing to one the
++    /// model never started.
++    fn is_model_output(event: &AnthropicStreamEvent) -> bool {
++        match event {
++            AnthropicStreamEvent::Assistant { .. } => true,
++            AnthropicStreamEvent::StreamEvent { event, .. } => matches!(
++                event,
++                AnthropicRawStreamEvent::MessageStart { .. }
++                    | AnthropicRawStreamEvent::ContentBlockStart { .. }
++                    | AnthropicRawStreamEvent::ContentBlockDelta { .. }
++            ),
++            _ => false,
++        }
++    }
++
+     /// Whether `event` is part of a message Claude Code wrote itself, by the
+     /// message's own model or, for a stream event, by the `message_start`
+     /// that opened the message it belongs to.
+@@ -251,6 +282,10 @@ impl ClaudeEventNormalizer {
+                 _ => {}
+             }
+         }
++        // Only output for a prompt Claude Code has taken in gets this far.
++        if !synthetic && Self::is_model_output(&event) {
++            self.model_answered = true;
++        }
+         let token_usage = event.token_usage();
+         let message_stop_reason = event.message_stop_reason().map(str::to_string);
+         let mut out = Vec::new();
+@@ -656,6 +691,24 @@ impl HarnessServer for ClaudeCodeHarness {
+         command
+     }
+ 
++    fn saved_session_id(&self, cwd: &Path) -> Option<String> {
++        ClaudeSessionStore::from_env()?.load(cwd)
++    }
++
++    fn save_session_id(&self, cwd: &Path, session_id: &str) {
++        if let Some(store) = ClaudeSessionStore::from_env()
++            && let Err(error) = store.save(cwd, session_id)
++        {
++            eprintln!("failed to save the Claude Code session id: {error}");
++        }
++    }
++
++    fn forget_saved_session(&self) {
++        if let Some(store) = ClaudeSessionStore::from_env() {
++            store.clear();
++        }
++    }
++
+     /// The prompt carries a `uuid`, as a steer does, so the turn can tell
+     /// when Claude Code has taken it in.
+     fn stdin_for_turn(
+@@ -867,6 +920,10 @@ impl HarnessServer for ClaudeCodeHarness {
+         normalizer.turn_hold()
+     }
+ 
++    fn model_answered(&self, normalizer: &Self::EventNormalizer) -> bool {
++        normalizer.model_answered()
++    }
++
+     fn prompt_suggestion_window(&self) -> Option<Duration> {
+         Some(Duration::from_secs(2))
+     }
+@@ -2261,6 +2318,76 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn only_the_models_output_for_the_prompt_shows_that_it_answered() {
++        let mut normalizer = ClaudeEventNormalizer::default();
++        let uuid = echoed_prompt(&mut normalizer);
++
++        // Claude Code names its session as it starts, before it reads the
++        // prompt, and what a resumed session writes then is not an answer.
++        normalize(
++            &mut normalizer,
++            json!({"type": "system", "subtype": "init", "session_id": "s1"}),
++        );
++        normalize_all(
++            &mut normalizer,
++            answer_stream("msg_stale", "A stale answer."),
++        );
++        normalize(&mut normalizer, answer("msg_stale", "A stale answer."));
++        assert!(!normalizer.model_answered());
++
++        // Neither is its own notice that the model could not be reached.
++        normalize(&mut normalizer, replay(&uuid));
++        normalize_all(
++            &mut normalizer,
++            synthetic_stream("API Error: 400 invalid request"),
++        );
++        normalize(
++            &mut normalizer,
++            json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error: 400 invalid request"}),
++        );
++        assert!(!normalizer.model_answered());
++
++        // Nor is a stream event of a type this parser does not know, or one
++        // that only closes a block or a message: neither is known to carry
++        // anything the model wrote.
++        for control in [
++            json!({"type": "ping"}),
++            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
++            json!({"type": "content_block_stop", "index": 0}),
++            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
++            json!({"type": "message_stop"}),
++        ] {
++            normalize(&mut normalizer, stream(control.clone()));
++            assert!(!normalizer.model_answered(), "{control}");
++        }
++
++        // The model starting a message is.
++        normalize(&mut normalizer, message_start("msg_1"));
++        assert!(normalizer.model_answered());
++
++        // So is content of a message whose start was not seen.
++        let mut normalizer = ClaudeEventNormalizer::default();
++        let uuid = echoed_prompt(&mut normalizer);
++        normalize(&mut normalizer, replay(&uuid));
++        normalize(
++            &mut normalizer,
++            stream(
++                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "The"}}),
++            ),
++        );
++        assert!(normalizer.model_answered());
++
++        // For a CLI that does not echo, the model's output is the first sign
++        // of both.
++        let mut normalizer = ClaudeEventNormalizer::default();
++        prompt(&mut normalizer);
++        normalize_all(&mut normalizer, synthetic_stream("No response requested."));
++        assert!(!normalizer.model_answered());
++        normalize(&mut normalizer, answer("msg_1", "The answer."));
++        assert!(normalizer.model_answered());
++    }
++
+     #[test]
+     fn claude_codes_own_stream_does_not_take_the_prompt_as_read_for_a_cli_that_does_not_echo_it() {
+         for result in [
+diff --git a/crates/harness-server/src/lib.rs b/crates/harness-server/src/lib.rs
+index 48fcf671..2708e81d 100644
+--- a/crates/harness-server/src/lib.rs
++++ b/crates/harness-server/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod protocol;
+ mod sandbox_context;
+ mod server;
+ mod session_prompt;
++mod session_store;
+ mod traits;
+ mod turn;
+ mod turn_trace;
+diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
+index 1c5eca26..42ee9921 100644
+--- a/crates/harness-server/src/server.rs
++++ b/crates/harness-server/src/server.rs
+@@ -299,7 +299,36 @@ pub(crate) fn run_app_server<H: HarnessServer>(harness: &H) -> Result<()> {
+ fn initial_blocks_thread_state<H: HarnessServer>(harness: &H) -> Result<ThreadState> {
+     let cwd = env::current_dir()?;
+     let params = ThreadStartParams::default();
+-    Ok(harness.thread_state(&params, cwd))
++    let mut state = harness.thread_state(&params, cwd);
++    continue_saved_session(harness, &mut state);
++    Ok(state)
++}
++
++/// A blocks server runs one thread for the life of its sandbox, and the
++/// sandbox restarts it when the pod is replaced (an idle pause and resume).
++/// Pick up the native session the previous process was using, so the
++/// conversation continues instead of starting over.
++fn continue_saved_session<H: HarnessServer>(harness: &H, state: &mut ThreadState) {
++    if let Some(session_id) = harness.saved_session_id(&state.cwd) {
++        eprintln!("continuing saved harness session {session_id}");
++        state.harness_session_id = Some(session_id);
++        state.resume_unconfirmed = true;
++    }
++}
++
++/// A turn ended, other than by an interrupt, without the harness answering
++/// in the saved session it was started to continue: it could not continue
++/// it. That covers a harness that reported the session and then failed
++/// before the model wrote anything. Later turns start a new session rather
++/// than fail the same way.
++fn forget_unconfirmed_session<H: HarnessServer>(harness: &H, state: &mut ThreadState) {
++    if state.resume_unconfirmed {
++        eprintln!("saved harness session did not continue; the next turn starts a new session");
++        state.resume_unconfirmed = false;
++        state.harness_session_id = None;
++        state.process = None;
++        harness.forget_saved_session();
++    }
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -1130,6 +1159,7 @@ fn resumed_thread_state<H: HarnessServer>(
+         service_tier: params.service_tier.clone().flatten(),
+         reasoning_effort: None,
+         harness_session_id: Some(params.thread_id.clone()),
++        resume_unconfirmed: false,
+         thread_key: None,
+         completed_turns: Vec::new(),
+         process: None,
+@@ -1342,6 +1372,7 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
+             });
+             telemetry.finish(TelemetryTurnStatus::Failed);
+             state.process = None;
++            forget_unconfirmed_session(harness, state);
+             finish_turn_with_error(state, normalizer, stdout, error)?;
+         }
+     }
+@@ -1739,6 +1770,9 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
+             for notification in questions.cancel_all() {
+                 write_value(stdout, &notification)?;
+             }
++            // Before the turn is reported: whoever sends the next one may
++            // already count on a new session.
++            forget_unconfirmed_session(harness, state);
+             // Background work outliving the turn (e.g. an error result while
+             // agents run) would deliver its output into the next turn; stop
+             // it with the process, which the next turn resumes.
+@@ -1818,7 +1852,10 @@ fn handle_stdout_line<H: HarnessServer, W: Write>(
+         // The harness's own error text is bounded before anything records it.
+         let normalized = normalized.with_bounded_error();
+         telemetry.observe_normalized(&normalized);
+-        if let Some(session_id) = normalized.session_id() {
++        if let Some(session_id) = normalized.session_id()
++            && state.harness_session_id.as_deref() != Some(session_id)
++        {
++            harness.save_session_id(&state.cwd, session_id);
+             state.harness_session_id = Some(session_id.to_string());
+         }
+         for notification in normalizer.process_event(&normalized)? {
+@@ -1830,6 +1867,12 @@ fn handle_stdout_line<H: HarnessServer, W: Write>(
+         successful_result |= matches!(&normalized, NormalizedEvent::Result { error: None });
+         assistant_stop |= normalized.is_terminal_assistant_stop();
+     }
++    // The harness reports its session id as it starts, before it reads the
++    // prompt, so the id does not show that a saved session continued. Output
++    // from the model, or a result that succeeded, does.
++    if state.resume_unconfirmed && (successful_result || harness.model_answered(event_normalizer)) {
++        state.resume_unconfirmed = false;
++    }
+     Ok(Some(StdoutProgress {
+         successful_result,
+         terminal,
+diff --git a/crates/harness-server/src/session_store.rs b/crates/harness-server/src/session_store.rs
+new file mode 100644
+index 00000000..bdfcc89d
+--- /dev/null
++++ b/crates/harness-server/src/session_store.rs
+@@ -0,0 +1,257 @@
++//! Remembers Claude Code's native session across harness-server restarts.
++//!
++//! harness-server is PID 1 of a sandbox pod. Pausing an idle sandbox stops the
++//! pod, and resuming it starts a new one on the same state volume. Claude
++//! Code's transcripts live on that volume and survive; this process's memory
++//! of which session the thread was using does not. Without a record the new
++//! process starts a new session, and the conversation so far is lost to the
++//! model. The record is one small file next to the transcripts, so it lives
++//! and dies with them.
++
++use std::env;
++use std::ffi::OsString;
++use std::fs;
++use std::io;
++use std::path::{Path, PathBuf};
++
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
++
++const RECORD_FILE: &str = "centaur-harness-session.json";
++
++#[derive(Debug, Serialize, Deserialize)]
++struct SavedSession {
++    session_id: String,
++    cwd: PathBuf,
++}
++
++pub(crate) struct ClaudeSessionStore {
++    config_dir: PathBuf,
++}
++
++impl ClaudeSessionStore {
++    /// The store on the sandbox's persistent state. `None` unless the sandbox
++    /// entrypoint put Claude Code's files on a state volume: elsewhere they
++    /// do not outlive the process, and a developer's own sessions are not
++    /// this server's to continue.
++    pub(crate) fn from_env() -> Option<Self> {
++        Self::from_values(
++            env::var_os("CENTAUR_PERSISTENT_STATE"),
++            env::var_os("CLAUDE_CONFIG_DIR"),
++            env::var_os("HOME"),
++        )
++    }
++
++    fn from_values(
++        persistent_state: Option<OsString>,
++        claude_config_dir: Option<OsString>,
++        home: Option<OsString>,
++    ) -> Option<Self> {
++        if persistent_state.as_deref() != Some("1".as_ref()) {
++            return None;
++        }
++        let config_dir = claude_config_dir
++            .filter(|dir| !dir.is_empty())
++            .map(PathBuf::from)
++            .or_else(|| {
++                home.filter(|home| !home.is_empty())
++                    .map(|home| PathBuf::from(home).join(".claude"))
++            })?;
++        Some(Self { config_dir })
++    }
++
++    /// The session a previous process recorded for `cwd`, when Claude Code
++    /// still has its transcript. Anything else reads as no session, so the
++    /// caller starts a new one, as it did before this record existed.
++    pub(crate) fn load(&self, cwd: &Path) -> Option<String> {
++        let saved: SavedSession =
++            serde_json::from_slice(&fs::read(self.record_path()).ok()?).ok()?;
++        // Claude Code keeps sessions per working directory and resumes one
++        // only from the directory it ran in.
++        if saved.cwd != cwd || !is_session_id(&saved.session_id) {
++            return None;
++        }
++        self.has_transcript(&saved.session_id)
++            .then_some(saved.session_id)
++    }
++
++    pub(crate) fn save(&self, cwd: &Path, session_id: &str) -> io::Result<()> {
++        if !is_session_id(session_id) {
++            return Ok(());
++        }
++        let saved = SavedSession {
++            session_id: session_id.to_owned(),
++            cwd: cwd.to_owned(),
++        };
++        fs::create_dir_all(&self.config_dir)?;
++        // Replace the record in one step: a pod stopped mid-write leaves the
++        // previous record, never half of a new one.
++        let temporary = self
++            .config_dir
++            .join(format!("{RECORD_FILE}.{}.tmp", Uuid::new_v4().simple()));
++        fs::write(&temporary, serde_json::to_vec(&saved)?)?;
++        fs::rename(&temporary, self.record_path()).inspect_err(|_| {
++            let _ = fs::remove_file(&temporary);
++        })
++    }
++
++    pub(crate) fn clear(&self) {
++        let _ = fs::remove_file(self.record_path());
++    }
++
++    fn record_path(&self) -> PathBuf {
++        self.config_dir.join(RECORD_FILE)
++    }
++
++    /// Claude Code refuses to resume a session it has no transcript for, and
++    /// writes the transcript only once a prompt was taken in. It stores each
++    /// as `projects/<directory name>/<session id>.jsonl`; the directory name
++    /// is its own encoding of the working directory, so look in all of them.
++    fn has_transcript(&self, session_id: &str) -> bool {
++        let Ok(projects) = fs::read_dir(self.config_dir.join("projects")) else {
++            return false;
++        };
++        let transcript = format!("{session_id}.jsonl");
++        projects
++            .flatten()
++            .any(|project| project.path().join(&transcript).is_file())
++    }
++}
++
++/// Claude Code session ids are UUIDs. The id becomes a file name and a
++/// command-line argument, so nothing else is accepted.
++fn is_session_id(value: &str) -> bool {
++    Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value.to_lowercase())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SESSION: &str = "3f2c1d7e-8a4b-4c5d-9e6f-0a1b2c3d4e5f";
++
++    struct TempStore {
++        root: PathBuf,
++        store: ClaudeSessionStore,
++    }
++
++    impl TempStore {
++        fn new() -> Self {
++            let root =
++                env::temp_dir().join(format!("harness-session-store-{}", Uuid::new_v4().simple()));
++            let store = ClaudeSessionStore {
++                config_dir: root.join(".claude"),
++            };
++            Self { root, store }
++        }
++
++        fn write_transcript(&self, session_id: &str) {
++            let project = self
++                .store
++                .config_dir
++                .join("projects/-home-agent-state-workspace");
++            fs::create_dir_all(&project).expect("create project dir");
++            fs::write(project.join(format!("{session_id}.jsonl")), "{}\n")
++                .expect("write transcript");
++        }
++    }
++
++    impl Drop for TempStore {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.root);
++        }
++    }
++
++    #[test]
++    fn a_saved_session_with_a_transcript_is_loaded_for_its_directory() {
++        let temp = TempStore::new();
++        let cwd = Path::new("/home/agent/state/workspace");
++        temp.store.save(cwd, SESSION).expect("save session");
++        temp.write_transcript(SESSION);
++
++        assert_eq!(temp.store.load(cwd).as_deref(), Some(SESSION));
++        assert_eq!(temp.store.load(Path::new("/home/agent/elsewhere")), None);
++    }
++
++    #[test]
++    fn a_session_without_a_transcript_is_not_loaded() {
++        let temp = TempStore::new();
++        let cwd = Path::new("/home/agent/state/workspace");
++        temp.store.save(cwd, SESSION).expect("save session");
++
++        assert_eq!(temp.store.load(cwd), None);
++    }
++
++    #[test]
++    fn the_latest_saved_session_replaces_the_previous_one() {
++        let temp = TempStore::new();
++        let cwd = Path::new("/home/agent/state/workspace");
++        let later = "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
++        temp.store.save(cwd, SESSION).expect("save first session");
++        temp.store.save(cwd, later).expect("save later session");
++        temp.write_transcript(SESSION);
++        temp.write_transcript(later);
++
++        assert_eq!(temp.store.load(cwd).as_deref(), Some(later));
++        let leftovers: Vec<_> = fs::read_dir(&temp.store.config_dir)
++            .expect("read config dir")
++            .flatten()
++            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
++            .collect();
++        assert!(leftovers.is_empty(), "temporary record left behind");
++    }
++
++    #[test]
++    fn a_cleared_or_unreadable_record_is_no_session() {
++        let temp = TempStore::new();
++        let cwd = Path::new("/home/agent/state/workspace");
++        assert_eq!(temp.store.load(cwd), None);
++
++        temp.store.save(cwd, SESSION).expect("save session");
++        temp.write_transcript(SESSION);
++        temp.store.clear();
++        assert_eq!(temp.store.load(cwd), None);
++
++        fs::write(temp.store.record_path(), "not json").expect("write garbage");
++        assert_eq!(temp.store.load(cwd), None);
++    }
++
++    #[test]
++    fn only_a_uuid_is_saved_or_loaded_as_a_session() {
++        let temp = TempStore::new();
++        let cwd = Path::new("/home/agent/state/workspace");
++        temp.store
++            .save(cwd, "../../etc/passwd")
++            .expect("ignore invalid id");
++        assert!(!temp.store.record_path().exists());
++
++        fs::create_dir_all(&temp.store.config_dir).expect("create config dir");
++        fs::write(
++            temp.store.record_path(),
++            serde_json::to_vec(&SavedSession {
++                session_id: "../outside".to_owned(),
++                cwd: cwd.to_owned(),
++            })
++            .expect("encode record"),
++        )
++        .expect("write record");
++        assert_eq!(temp.store.load(cwd), None);
++    }
++
++    #[test]
++    fn the_store_exists_only_on_persistent_sandbox_state() {
++        let home = Some(OsString::from("/home/agent"));
++        assert!(ClaudeSessionStore::from_values(None, None, home.clone()).is_none());
++        assert!(ClaudeSessionStore::from_values(Some("0".into()), None, home.clone()).is_none());
++        assert!(ClaudeSessionStore::from_values(Some("1".into()), None, None).is_none());
++
++        let store = ClaudeSessionStore::from_values(Some("1".into()), None, home.clone())
++            .expect("store on persistent state");
++        assert_eq!(store.config_dir, Path::new("/home/agent/.claude"));
++
++        let store =
++            ClaudeSessionStore::from_values(Some("1".into()), Some("/state/claude".into()), home)
++                .expect("store in the configured directory");
++        assert_eq!(store.config_dir, Path::new("/state/claude"));
++    }
++}
+diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
+index 03f5907a..58cee94e 100644
+--- a/crates/harness-server/src/traits.rs
++++ b/crates/harness-server/src/traits.rs
+@@ -1,5 +1,5 @@
+ use std::io;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::process::{Child, ChildStdin, Command as ProcessCommand};
+ use std::sync::{Arc, atomic::AtomicUsize, mpsc::Receiver};
+ use std::time::Duration;
+@@ -29,6 +29,11 @@ pub struct ThreadState {
+     /// `None` runs the harness's configured default.
+     pub reasoning_effort: Option<String>,
+     pub harness_session_id: Option<String>,
++    /// Whether `harness_session_id` is a session a previous process of this
++    /// server left behind, which the harness has not yet answered a prompt
++    /// in. Reporting the session id is not enough: the harness does that as
++    /// it starts, before it reads the prompt.
++    pub resume_unconfirmed: bool,
+     /// Centaur thread key from the blocks input, when known.
+     pub thread_key: Option<String>,
+     pub completed_turns: Vec<Turn>,
+@@ -79,6 +84,18 @@ pub trait HarnessServer {
+     fn default_model(&self) -> String;
+     fn default_model_provider(&self) -> &'static str;
+     fn command_for_turn(&self, state: &ThreadState) -> ProcessCommand;
++    /// The native session a previous process of this server left on the
++    /// sandbox's persistent state for `cwd`, which this process continues
++    /// instead of starting a new one. None by default.
++    fn saved_session_id(&self, _cwd: &Path) -> Option<String> {
++        None
++    }
++    /// Records the native session the harness reported, for a later process's
++    /// `saved_session_id`. Best effort: a failure costs only that later
++    /// continuation.
++    fn save_session_id(&self, _cwd: &Path, _session_id: &str) {}
++    /// Drops the record of a saved session the harness failed to continue.
++    fn forget_saved_session(&self) {}
+     /// Initializes a freshly spawned process. No startup I/O by default.
+     fn on_process_start(&self, _state: &ThreadState, _process: &mut HarnessChild) -> Result<()> {
+         Ok(())
+@@ -183,6 +200,12 @@ pub trait HarnessServer {
+     fn turn_hold(&self, _normalizer: &Self::EventNormalizer) -> TurnHold {
+         TurnHold::Released
+     }
++    /// Whether the model has written anything for this turn's prompt, which
++    /// shows that a saved session did continue. A harness that cannot tell
++    /// says no, and only a successful result then shows it.
++    fn model_answered(&self, _normalizer: &Self::EventNormalizer) -> bool {
++        false
++    }
+ 
+     /// Best-effort window for a native suggestion after a successful result.
+     /// Harnesses without native suggestions never hold their terminal event.
+@@ -210,6 +233,7 @@ pub trait HarnessServer {
+             service_tier: params.service_tier.clone().flatten(),
+             reasoning_effort: None,
+             harness_session_id: None,
++            resume_unconfirmed: false,
+             thread_key: None,
+             completed_turns: Vec::new(),
+             process: None,
+diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
+index 08a33e65..1a49e49a 100644
+--- a/crates/harness-server/tests/app_server_stdio.rs
++++ b/crates/harness-server/tests/app_server_stdio.rs
+@@ -1034,6 +1034,341 @@ fn fake_claude_started_as_the_native_cli_must_echo_the_prompt_before_anything_an
+     let _ = std::fs::remove_file(starts);
+ }
+ 
++/// A fake native Claude Code that keeps sessions as the CLI does: it writes
++/// a transcript under `~/.claude/projects` once a prompt is taken in, and
++/// refuses to resume a session it has no transcript for. It logs each start's
++/// arguments and answers `New <prompt>` or `Continued <prompt>`.
++///
++/// `FAKE_SESSION_FAILS` makes a resumed session fail each turn after it has
++/// reported its session id, as Claude Code does on a session it loaded and
++/// cannot run: `result` fails before the prompt is read, `exit` stops the
++/// process there, `api` reads the prompt and reports that the model refused
++/// the conversation, `control` does the same after a stream event that is no
++/// output of the model, and `answered` fails only after the model wrote.
++const SAVED_SESSION_CLI: &str = r#"#!/usr/bin/env python3
++import json, os, sys
++argv = sys.argv[1:]
++with open(os.environ['FAKE_SESSION_ARGV'], 'a') as log:
++    log.write(json.dumps(argv) + '\n')
++def value_of(flag):
++    return argv[argv.index(flag) + 1] if flag in argv else None
++resumed = value_of('--resume')
++session = resumed or value_of('--session-id')
++failure = os.environ.get('FAKE_SESSION_FAILS') if resumed else None
++transcript = os.path.join(os.environ['HOME'], '.claude', 'projects', '-fake-workspace', session + '.jsonl')
++if resumed and (os.environ.get('FAKE_SESSION_REFUSES_RESUME') or not os.path.isfile(transcript)):
++    sys.stderr.write('No conversation found with session ID: ' + resumed + '\n')
++    sys.exit(1)
++def emit(value):
++    print(json.dumps(value), flush=True)
++turn = 0
++for raw in sys.stdin:
++    prompt = json.loads(raw)
++    if prompt.get('type') != 'user':
++        continue
++    turn += 1
++    emit({'type':'system','subtype':'init','session_id':session})
++    if failure == 'result':
++        emit({'type':'result','subtype':'error_during_execution','is_error':True,'result':'The session could not be loaded.'})
++        continue
++    if failure == 'exit':
++        sys.stderr.write('The session could not be loaded.\n')
++        sys.exit(1)
++    os.makedirs(os.path.dirname(transcript), exist_ok=True)
++    with open(transcript, 'a') as saved:
++        saved.write(raw)
++    emit({'type':'user','isReplay':True,'uuid':prompt['uuid'],'message':prompt['message']})
++    if failure == 'control':
++        emit({'type':'stream_event','event':{'type':'ping'}})
++    if failure in ('api', 'control'):
++        refused = 'API Error: 400 messages: tool_use ids were found without tool_result blocks'
++        notice = {'id':'notice-'+str(turn),'model':'<synthetic>','content':[]}
++        emit({'type':'stream_event','event':{'type':'message_start','message':notice}})
++        emit({'type':'assistant','message':{**notice,'stop_reason':'stop_sequence','content':[{'type':'text','text':refused}]}})
++        emit({'type':'stream_event','event':{'type':'message_stop'}})
++        emit({'type':'result','subtype':'success','is_error':True,'result':refused})
++        continue
++    text = ('Continued ' if resumed else 'New ') + prompt['message']['content'][0]['text']
++    message = {'id':'answer-'+str(turn),'model':'claude-fable-5','content':[]}
++    emit({'type':'stream_event','event':{'type':'message_start','message':message}})
++    emit({'type':'assistant','message':{**message,'stop_reason':None,'content':[{'type':'text','text':text}]}})
++    if failure == 'answered':
++        emit({'type':'result','subtype':'error_during_execution','is_error':True,'result':'API Error: 529 Overloaded'})
++        continue
++    emit({'type':'stream_event','event':{'type':'message_delta','delta':{'stop_reason':'end_turn'}}})
++    emit({'type':'result','subtype':'success','result':text})
++"#;
++
++/// A sandbox home for the fake native Claude Code, and the harness-server
++/// processes that run in it one after another, as a sandbox's pods do.
++struct SavedSessionSandbox {
++    home: PathBuf,
++    script: PathBuf,
++    argv_log: PathBuf,
++}
++
++impl SavedSessionSandbox {
++    fn new() -> Self {
++        let home = temp_path("saved-session-home");
++        std::fs::create_dir_all(&home).unwrap();
++        let script = home.join("claude.py");
++        write_executable(&script, SAVED_SESSION_CLI);
++        let argv_log = home.join("argv.jsonl");
++        Self {
++            home,
++            script,
++            argv_log,
++        }
++    }
++
++    /// Starts a server as the sandbox entrypoint does after a pod start.
++    fn server(&self, extra_envs: &[(&str, &str)]) -> BridgeProcess {
++        let mut envs = vec![
++            ("HOME", self.home.to_str().unwrap()),
++            ("CLAUDE_CONFIG_DIR", ""),
++            ("CENTAUR_PERSISTENT_STATE", "1"),
++            ("FAKE_SESSION_ARGV", self.argv_log.to_str().unwrap()),
++        ];
++        envs.extend_from_slice(extra_envs);
++        BridgeProcess::spawn_harness_with_args(
++            Harness::ClaudeCode,
++            Harness::ClaudeCode.blocks_args(),
++            None,
++            Some(("CLAUDE_BIN", self.script.to_str().unwrap())),
++            &envs,
++        )
++    }
++
++    /// One server process answering one prompt.
++    fn answer(&self, prompt: &str, extra_envs: &[(&str, &str)]) -> TurnCapture {
++        let mut server = self.server(extra_envs);
++        let turn = server.run_blocks_user_turn(prompt, Duration::from_secs(10));
++        server.finish_successfully();
++        turn
++    }
++
++    /// The arguments of every fake CLI start so far.
++    fn starts(&self) -> Vec<Vec<String>> {
++        std::fs::read_to_string(&self.argv_log)
++            .unwrap_or_default()
++            .lines()
++            .map(|line| serde_json::from_str(line).unwrap())
++            .collect()
++    }
++
++    fn record(&self) -> PathBuf {
++        self.home.join(".claude/centaur-harness-session.json")
++    }
++}
++
++impl Drop for SavedSessionSandbox {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.home);
++    }
++}
++
++fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
++    let index = argv.iter().position(|arg| arg == flag)?;
++    argv.get(index + 1).map(String::as_str)
++}
++
++#[test]
++fn fake_claude_session_continues_in_the_next_server_on_persistent_state() {
++    let sandbox = SavedSessionSandbox::new();
++
++    let first = sandbox.answer("first", &[]);
++    assert_completed_turn(&first);
++    assert_eq!(first.text_from_deltas, "New first");
++
++    // The pod was replaced: a new server, the same state volume.
++    let second = sandbox.answer("second", &[]);
++    assert_completed_turn(&second);
++    assert_eq!(second.text_from_deltas, "Continued second");
++    let third = sandbox.answer("third", &[]);
++    assert_eq!(third.text_from_deltas, "Continued third");
++
++    let starts = sandbox.starts();
++    assert_eq!(starts.len(), 3, "{starts:?}");
++    let session = flag_value(&starts[0], "--session-id").expect("first start names its session");
++    assert_eq!(flag_value(&starts[0], "--resume"), None, "{starts:?}");
++    for later in &starts[1..] {
++        assert_eq!(flag_value(later, "--resume"), Some(session), "{starts:?}");
++        assert_eq!(flag_value(later, "--session-id"), None, "{starts:?}");
++    }
++}
++
++#[test]
++fn fake_claude_saved_session_without_a_transcript_starts_a_new_session() {
++    let sandbox = SavedSessionSandbox::new();
++
++    assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
++    std::fs::remove_dir_all(sandbox.home.join(".claude/projects")).unwrap();
++
++    // Asking Claude Code to resume would fail the turn; the server does not ask.
++    let second = sandbox.answer("second", &[]);
++    assert_completed_turn(&second);
++    assert_eq!(second.text_from_deltas, "New second");
++
++    let starts = sandbox.starts();
++    assert_eq!(starts.len(), 2, "{starts:?}");
++    assert_eq!(flag_value(&starts[1], "--resume"), None, "{starts:?}");
++    assert_ne!(
++        flag_value(&starts[1], "--session-id"),
++        flag_value(&starts[0], "--session-id"),
++        "{starts:?}"
++    );
++}
++
++#[test]
++fn fake_claude_saved_session_that_does_not_continue_is_forgotten() {
++    let sandbox = SavedSessionSandbox::new();
++
++    assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
++
++    let mut server = sandbox.server(&[("FAKE_SESSION_REFUSES_RESUME", "1")]);
++    let refused = server.run_blocks_user_turn("second", Duration::from_secs(10));
++    assert_eq!(refused.terminal_status.as_deref(), Some("failed"));
++    assert!(
++        !sandbox.record().exists(),
++        "the record outlived the refusal"
++    );
++    // One turn is lost to the refusal, not every turn after it.
++    let third = server.run_blocks_user_turn("third", Duration::from_secs(10));
++    server.finish_successfully();
++    assert_completed_turn(&third);
++    assert_eq!(third.text_from_deltas, "New third");
++
++    let starts = sandbox.starts();
++    assert_eq!(starts.len(), 3, "{starts:?}");
++    let first_session = flag_value(&starts[0], "--session-id").unwrap();
++    assert_eq!(flag_value(&starts[1], "--resume"), Some(first_session));
++    assert_eq!(flag_value(&starts[2], "--resume"), None, "{starts:?}");
++    let new_session = flag_value(&starts[2], "--session-id").unwrap();
++    assert_ne!(new_session, first_session);
++
++    // The new session is the one a later server continues.
++    assert_eq!(
++        sandbox.answer("fourth", &[]).text_from_deltas,
++        "Continued fourth"
++    );
++    assert_eq!(
++        flag_value(&sandbox.starts()[3], "--resume"),
++        Some(new_session)
++    );
++}
++
++#[test]
++fn fake_claude_saved_session_that_fails_after_reporting_itself_is_forgotten() {
++    // Claude Code reports the session it loaded before it reads the prompt.
++    // That report must not keep a session that then cannot run: every later
++    // turn would resume it and fail the same way, in this pod and the next.
++    // Nor may a stream event that is not the model's output (`control`): a
++    // ping ahead of the API's refusal says nothing for the session.
++    for failure in ["result", "exit", "api", "control"] {
++        let sandbox = SavedSessionSandbox::new();
++
++        assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
++
++        let mut server = sandbox.server(&[("FAKE_SESSION_FAILS", failure)]);
++        let failed = server.run_blocks_user_turn("second", Duration::from_secs(10));
++        assert_eq!(
++            failed.terminal_status.as_deref(),
++            Some("failed"),
++            "{failure}"
++        );
++        assert!(
++            !sandbox.record().exists(),
++            "{failure}: the record outlived the failed session"
++        );
++        // The next turn starts a session of its own instead of resuming.
++        let third = server.run_blocks_user_turn("third", Duration::from_secs(10));
++        server.finish_successfully();
++        assert_completed_turn(&third);
++        assert_eq!(third.text_from_deltas, "New third", "{failure}");
++
++        let starts = sandbox.starts();
++        assert_eq!(starts.len(), 3, "{failure}: {starts:?}");
++        let first_session = flag_value(&starts[0], "--session-id").unwrap();
++        assert_eq!(flag_value(&starts[1], "--resume"), Some(first_session));
++        assert_eq!(
++            flag_value(&starts[2], "--resume"),
++            None,
++            "{failure}: {starts:?}"
++        );
++        let new_session = flag_value(&starts[2], "--session-id").unwrap();
++        assert_ne!(new_session, first_session, "{failure}");
++
++        // A later pod continues the new session, not the one that failed.
++        assert_eq!(
++            sandbox
++                .answer("fourth", &[("FAKE_SESSION_FAILS", failure)])
++                .terminal_status
++                .as_deref(),
++            Some("failed"),
++            "{failure}: the fake fails every resumed session"
++        );
++        assert_eq!(
++            flag_value(&sandbox.starts()[3], "--resume"),
++            Some(new_session),
++            "{failure}"
++        );
++    }
++}
++
++#[test]
++fn fake_claude_saved_session_that_answered_before_failing_is_kept() {
++    let sandbox = SavedSessionSandbox::new();
++
++    assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
++
++    // The model wrote in the continued session before the turn failed, so
++    // the session itself works and the conversation is worth keeping.
++    let mut server = sandbox.server(&[("FAKE_SESSION_FAILS", "answered")]);
++    let failed = server.run_blocks_user_turn("second", Duration::from_secs(10));
++    server.finish_successfully();
++    assert_eq!(failed.terminal_status.as_deref(), Some("failed"));
++    assert_eq!(failed.text_from_deltas, "Continued second");
++    assert!(sandbox.record().exists());
++
++    assert_eq!(
++        sandbox.answer("third", &[]).text_from_deltas,
++        "Continued third"
++    );
++    let starts = sandbox.starts();
++    assert_eq!(starts.len(), 3, "{starts:?}");
++    let first_session = flag_value(&starts[0], "--session-id").unwrap();
++    for later in &starts[1..] {
++        assert_eq!(flag_value(later, "--resume"), Some(first_session));
++    }
++}
++
++#[test]
++fn fake_claude_session_is_not_saved_without_persistent_state() {
++    let sandbox = SavedSessionSandbox::new();
++    let ephemeral = [("CENTAUR_PERSISTENT_STATE", "0")];
++
++    assert_eq!(
++        sandbox.answer("first", &ephemeral).text_from_deltas,
++        "New first"
++    );
++    assert!(!sandbox.record().exists());
++    assert_eq!(
++        sandbox.answer("second", &ephemeral).text_from_deltas,
++        "New second"
++    );
++
++    let starts = sandbox.starts();
++    assert_eq!(flag_value(&starts[1], "--resume"), None, "{starts:?}");
++
++    // A record left by an earlier pod is not read there either.
++    sandbox.answer("third", &[]);
++    assert!(sandbox.record().exists());
++    assert_eq!(
++        sandbox.answer("fourth", &ephemeral).text_from_deltas,
++        "New fourth"
++    );
++}
++
+ #[test]
+ fn fake_claude_held_steer_is_not_completed_by_a_result_before_it_is_taken_in() {
+     // A steer that arrives after the final message continues the turn as the

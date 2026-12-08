@@ -1,0 +1,1625 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b9d7b6faaebcd5dc25bde964a457a61bc7f7e17a..3b9b27d8b50e0368601ec99c0b7f6aead4fba62a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -962,6 +962,7 @@ dependencies = [
+  "eventsource-stream",
+  "futures-util",
+  "hex",
++ "opentelemetry_sdk",
+  "reqwest",
+  "serde",
+  "serde_json",
+@@ -1001,6 +1002,7 @@ dependencies = [
+  "opentelemetry",
+  "opentelemetry-otlp",
+  "opentelemetry_sdk",
++ "reqwest",
+  "serde_json",
+  "thiserror 2.0.21",
+  "tokio",
+@@ -7481,6 +7483,7 @@ dependencies = [
+  "bytes",
+  "futures-core",
+  "futures-sink",
++ "futures-util",
+  "libc",
+  "pin-project-lite",
+  "tokio",
+diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
+index 53d222db24fbe2209c522a092a1eaf6a4f91021e..abad71dec9a0be7b2e099f558a291d725ee89a20 100644
+--- a/crates/centaur-api-server/src/args.rs
++++ b/crates/centaur-api-server/src/args.rs
+@@ -1949,7 +1949,10 @@ impl SandboxArgs {
+             .iter()
+             .filter_map(|item| {
+                 let name = item.get("name")?.as_str()?.trim();
+-                if name.is_empty() || name.contains('=') {
++                if name.is_empty()
++                    || name.contains('=')
++                    || name.starts_with("CENTAUR_PUBLIC_TRACE_")
++                {
+                     return None;
+                 }
+                 let value = match item.get("value") {
+@@ -2078,7 +2081,7 @@ impl SandboxArgs {
+             Some(raw) => raw
+                 .split(',')
+                 .map(str::trim)
+-                .filter(|name| !name.is_empty())
++                .filter(|name| !name.is_empty() && !name.starts_with("CENTAUR_PUBLIC_TRACE_"))
+                 .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
+                 .collect(),
+             None => self.passthrough_env(),
+@@ -2096,7 +2099,7 @@ impl SandboxArgs {
+             .iter()
+             .flat_map(|entry| entry.split(','))
+             .map(str::trim)
+-            .filter(|name| !name.is_empty())
++            .filter(|name| !name.is_empty() && !name.starts_with("CENTAUR_PUBLIC_TRACE_"))
+     }
+ 
+     fn discover_tool_proxy_fragment(
+@@ -4670,6 +4673,63 @@ mod tests {
+         assert_eq!(parsed["example.com/large"], large);
+     }
+ 
++    #[test]
++    fn public_trace_settings_cannot_enter_sandboxes() {
++        let names = [
++            "CENTAUR_PUBLIC_TRACE_OTLP_ENDPOINT",
++            "CENTAUR_PUBLIC_TRACE_OTLP_BEARER_TOKEN",
++            "CENTAUR_PUBLIC_TRACE_OTLP_DATASET",
++            "CENTAUR_PUBLIC_TRACE_SLACK_CHANNELS",
++            "CENTAUR_PUBLIC_TRACE_API_PRINCIPALS",
++        ];
++        // Run with a private environment, including deliberately misconfigured passthroughs.
++        if env::var_os("CENTAUR_TEST_PUBLIC_TRACE_CHILD").is_none() {
++            let extra = names.map(|name| serde_json::json!({"name": name, "value": format!("private-sentinel-{name}")}));
++            let status = std::process::Command::new(env::current_exe().unwrap())
++                .args([
++                    "--exact",
++                    "args::tests::public_trace_settings_cannot_enter_sandboxes",
++                ])
++                .env("CENTAUR_TEST_PUBLIC_TRACE_CHILD", "1")
++                .envs(names.map(|key| (key, format!("private-sentinel-{key}"))))
++                .env("SESSION_SANDBOX_PASSTHROUGH_ENV", names.join(","))
++                .env("WORKFLOW_DISCOVERY_PASSTHROUGH_ENV", names.join(","))
++                .env(
++                    "SESSION_SANDBOX_EXTRA_ENV",
++                    serde_json::to_string(&extra).unwrap(),
++                )
++                .status()
++                .unwrap();
++            assert!(status.success());
++            return;
++        }
++        let args = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://localhost/fixture",
++        ])
++        .unwrap();
++        let mode = args.sandbox.container_workload_mode().unwrap();
++        let key = centaur_session_core::ThreadKey::parse("api:fixture").unwrap();
++        for spec in [
++            mode.spec(&key, &HarnessType::Codex, None),
++            mode.warm_spec(&HarnessType::Codex, None),
++            args.sandbox.workflow_host_spec("prn_test").unwrap(),
++        ] {
++            for entry in spec.env {
++                assert!(!entry.name.starts_with("CENTAUR_PUBLIC_TRACE_"));
++                assert!(!entry.value.contains("private-sentinel-"));
++            }
++        }
++        assert!(
++            !args
++                .sandbox
++                .discovery_env()
++                .keys()
++                .any(|key| key.starts_with("CENTAUR_PUBLIC_TRACE_"))
++        );
++    }
++
+     /// The only test that mutates the process-level OTLP env keys: keeps all
+     /// assertions that depend on their presence or absence sequential so
+     /// parallel tests never race on them.
+diff --git a/crates/centaur-api-server/src/main.rs b/crates/centaur-api-server/src/main.rs
+index 754682decf3d46a0bc5738f7cfd82d07dfb34cda..ee81ccd4485909d8de8afc975d8ec54ea442e6a3 100644
+--- a/crates/centaur-api-server/src/main.rs
++++ b/crates/centaur-api-server/src/main.rs
+@@ -67,6 +67,7 @@ async fn main() -> Result<(), ServerError> {
+                 // the lease release must not be lost to that.
+                 if let Some(runtime) = shutdown_state.session_runtime() {
+                     runtime.handoff_owned_executions(drain_timeout).await;
++                    runtime.flush_public_traces().await;
+                 }
+             })
+             .await
+@@ -259,6 +260,9 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
+     let iron_control = args.iron_control_runtime().await?;
+     let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
+     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
++        .with_public_traces(|| args.console_db())
++        .await
++        .map_err(|e| ServerError::UnsupportedConfig(e.to_owned()))?
+         .with_brain(brain)
+         .with_codemode_token_signer(codemode_token_signer)
+         .with_hands_tokens(args.hands_enabled())
+diff --git a/crates/centaur-api-server/src/slack_proxy/catalog.rs b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+index 9b6d3c33861f4c1f2db73b4c0c54806d5d0a9902..39ef6890e6c744aaa9df264c7851f07f3def8345 100644
+--- a/crates/centaur-api-server/src/slack_proxy/catalog.rs
++++ b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+@@ -256,7 +256,7 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
+     Some(RemoteChannel {
+         id: id.to_owned(),
+         name: name.to_owned(),
+-        private: channel.get("is_private") == Some(&Value::Bool(true)),
++        private: channel.get("is_private") != Some(&Value::Bool(false)),
+         archived: channel.get("is_archived") == Some(&Value::Bool(true)),
+     })
+ }
+@@ -326,7 +326,7 @@ mod tests {
+             "conversations.list" if !form.contains_key("cursor") => json!({
+                 "ok": true,
+                 "channels": [
+-                    {"id": "C2", "name": "zeta"},
++                    {"id": "C2", "name": "zeta", "is_private": false},
+                     {"id": "C4", "name": "malformed"},
+                     {"id": "D9", "name": "direct"}
+                 ],
+@@ -336,7 +336,7 @@ mod tests {
+                 "ok": true,
+                 "channels": [
+                     {"id": "C1", "name": "Alpha", "is_private": true},
+-                    {"id": "C3", "name": "old", "is_archived": true}
++                    {"id": "C3", "name": "old", "is_archived": true, "is_private": false}
+                 ]
+             }),
+             "conversations.members" if form.get("channel").is_some_and(|c| c == "C1") => {
+@@ -439,7 +439,7 @@ mod tests {
+                 row(
+                     "C4",
+                     "malformed",
+-                    [false, false, true],
++                    [true, false, true],
+                     &[],
+                     Some("Slack conversations.members returned no members array")
+                 ),
+diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
+index ef25abbabbabf9e04a3839174e336e46a9f3880e..28bb995c97469c5aacdab6aaaaf6a18ce6b26e4e 100644
+--- a/crates/centaur-console-db/src/lib.rs
++++ b/crates/centaur-console-db/src/lib.rs
+@@ -43,7 +43,7 @@ pub use migrations::{migrate, rails_versions};
+ pub use oid::{decode_oid, oid};
+ pub use principals::{
+     Principal, SlackChannelPermission, effective_config, find_direct_slack_channel_permission,
+-    find_principal, find_principal_by_foreign_id, find_user_id_by_email,
++    find_principal, find_principal_by_foreign_id, find_user_id_by_email, public_trace_principal,
+ };
+ pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
+ pub use setup_error::SetupError;
+diff --git a/crates/centaur-console-db/src/principals.rs b/crates/centaur-console-db/src/principals.rs
+index a40142033b0b9a93fd91972c302d19c213aa8bfc..fdcf9199dda91ad021dcdcbc92abb01f8dcef1ea 100644
+--- a/crates/centaur-console-db/src/principals.rs
++++ b/crates/centaur-console-db/src/principals.rs
+@@ -25,6 +25,39 @@ pub struct Principal {
+     pub sandbox_observability_enabled: bool,
+ }
+ 
++/// Resolve the session's immutable principal OID against current Console policy.
++/// The Slack catalog distinguishes private channels which also have C-prefixed IDs.
++pub async fn public_trace_principal(
++    pool: &PgPool,
++    oid: &str,
++    channel: Option<&str>,
++    team: Option<&str>,
++) -> Result<Option<String>> {
++    let Some(id) = crate::decode_oid("prn", oid) else {
++        return Ok(None);
++    };
++    Ok(sqlx::query_scalar(r#"
++            SELECT p.foreign_id FROM principals p
++            WHERE p.id = $1 AND p.foreign_id IS NOT NULL AND p.console_user_id IS NULL
++              AND p.foreign_id NOT ILIKE '%compliance%'
++              AND COALESCE(p.name, '') NOT ILIKE '%compliance%'
++              AND NOT EXISTS (
++                  SELECT 1 FROM principal_roles pr JOIN roles r ON r.id = pr.role_id
++                  WHERE pr.principal_id = p.id AND
++                    (r.foreign_id ILIKE '%compliance%' OR r.name ILIKE '%compliance%'))
++              AND (($2::text IS NULL AND p.kind IN ('unknown', 'user', 'bot')
++                      AND p.slack_channel_id IS NULL AND p.slack_user_id IS NULL)
++                OR (p.kind = 'slack_channel' AND p.slack_channel_id = $2
++                      AND p.foreign_id IN ('slack-channel-' || lower($2), 'slack-channel-' || lower(p.slack_team_id) || '-' || lower($2))
++                      AND ($3::text IS NULL OR p.slack_team_id = $3)
++                      AND EXISTS (
++                        SELECT 1 FROM slack_bot_channels c
++                        WHERE c.channel_id = p.slack_channel_id AND c.team_id = p.slack_team_id
++                          AND c.active AND NOT c.private AND NOT c.archived
++                          AND COALESCE(c.name, '') NOT ILIKE '%compliance%')))
++        "#).bind(id).bind(channel).bind(team).fetch_optional(pool).await?)
++}
++
+ /// A Slack channel permission granted directly to a principal.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct SlackChannelPermission {
+diff --git a/crates/centaur-console-db/tests/public_trace_boundary.rs b/crates/centaur-console-db/tests/public_trace_boundary.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3c7036474fda306365025f31baa00e9f315ae10
+--- /dev/null
++++ b/crates/centaur-console-db/tests/public_trace_boundary.rs
+@@ -0,0 +1,59 @@
++use centaur_console_db::{oid, public_trace_principal};
++use sqlx::postgres::PgPoolOptions;
++
++#[tokio::test]
++async fn compliance_names_deny_an_otherwise_public_channel() {
++    let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
++        assert!(std::env::var_os("CI").is_none(), "missing Console test DB");
++        return;
++    };
++    let pool = PgPoolOptions::new()
++        .max_connections(1)
++        .connect(&url)
++        .await
++        .unwrap();
++    // Use the migrated Console column types without changing shared fixtures.
++    sqlx::raw_sql(
++        r#"
++        CREATE TEMP TABLE principals AS TABLE public.principals WITH NO DATA;
++        CREATE TEMP TABLE roles AS TABLE public.roles WITH NO DATA;
++        CREATE TEMP TABLE principal_roles AS TABLE public.principal_roles WITH NO DATA;
++        CREATE TEMP TABLE slack_bot_channels AS TABLE public.slack_bot_channels WITH NO DATA;
++        INSERT INTO principals (id, foreign_id, kind, slack_channel_id, slack_team_id)
++          VALUES (1, 'slack-channel-c111', 'slack_channel', 'C111', 'T11');
++        INSERT INTO roles (id, foreign_id, name)
++          VALUES (1, 'general', 'General'), (2, 'infra', 'Infra');
++        INSERT INTO principal_roles (principal_id, role_id) VALUES (1, 1), (1, 2);
++        INSERT INTO slack_bot_channels (channel_id, team_id, active, private, archived)
++          VALUES ('C111', 'T11', true, false, false);
++        "#,
++    )
++    .execute(&pool)
++    .await
++    .unwrap();
++
++    for (principal, channel, expected) in [
++        (
++            "Slack Channel #general",
++            "general",
++            Some("slack-channel-c111"),
++        ),
++        ("Slack Channel #Compliance", "general", None),
++        ("Slack Channel #general", "compliance", None),
++    ] {
++        sqlx::query("UPDATE principals SET name = $1")
++            .bind(principal)
++            .execute(&pool)
++            .await
++            .unwrap();
++        sqlx::query("UPDATE slack_bot_channels SET name = $1")
++            .bind(channel)
++            .execute(&pool)
++            .await
++            .unwrap();
++        let resolved = public_trace_principal(&pool, &oid("prn", 1), Some("C111"), Some("T11"))
++            .await
++            .unwrap();
++        assert_eq!(resolved.as_deref(), expected, "{principal} / {channel}");
++    }
++}
+diff --git a/crates/centaur-session-runtime/Cargo.toml b/crates/centaur-session-runtime/Cargo.toml
+index 54a5eb98889168977114d6c465f49ec8ad113e76..96cdf0eca165d14d47d5362e9458c10dff09a1c7 100644
+--- a/crates/centaur-session-runtime/Cargo.toml
++++ b/crates/centaur-session-runtime/Cargo.toml
+@@ -9,6 +9,7 @@ repository.workspace = true
+ async-trait.workspace = true
+ bytes.workspace = true
+ centaur-codemode-protocol.workspace = true
++centaur-console-db.workspace = true
+ centaur-iron-control.workspace = true
+ centaur-sandbox-core.workspace = true
+ centaur-sandbox-manager.workspace = true
+@@ -23,10 +24,11 @@ reqwest.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
+ sha2.workspace = true
++sqlx.workspace = true
+ thiserror.workspace = true
+ time.workspace = true
+ tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+-tokio-util = { workspace = true, features = ["codec"] }
++tokio-util = { workspace = true, features = ["codec", "rt"] }
+ tracing.workspace = true
+ urlencoding.workspace = true
+ uuid.workspace = true
+@@ -34,8 +36,7 @@ uuid.workspace = true
+ [dev-dependencies]
+ axum.workspace = true
+ centaur-codemode-protocol = { workspace = true, features = ["testing"] }
+-centaur-console-db.workspace = true
+-sqlx.workspace = true
++opentelemetry_sdk = { workspace = true, features = ["testing"] }
+ time.workspace = true
+ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+ uuid.workspace = true
+diff --git a/crates/centaur-session-runtime/src/adoption_tests/public_trace_boundary.rs b/crates/centaur-session-runtime/src/adoption_tests/public_trace_boundary.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bb2de42120a868852620597aa08e43fef8dfdaf
+--- /dev/null
++++ b/crates/centaur-session-runtime/src/adoption_tests/public_trace_boundary.rs
+@@ -0,0 +1,203 @@
++use super::*;
++use centaur_telemetry::public_trace::PublicTracer;
++use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
++use sqlx::postgres::PgPoolOptions;
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn only_authorized_owner_fenced_turns_reach_the_exporter() {
++    let Some(store) = test_store().await else {
++        return;
++    };
++    let _serial = TEST_LOCK.lock().await;
++    let console = PgPoolOptions::new()
++        .max_connections(1)
++        .connect(&std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL").unwrap())
++        .await
++        .unwrap();
++    // A private Console fixture on a separate connection from the real session store.
++    sqlx::raw_sql(r#"
++        CREATE TEMP TABLE principals(id int, foreign_id text, kind text, slack_channel_id text, slack_team_id text, slack_user_id text, console_user_id int, name text);
++        CREATE TEMP TABLE principal_roles(principal_id int, role_id int);
++        CREATE TEMP TABLE roles(id int, foreign_id text, name text);
++        CREATE TEMP TABLE slack_bot_channels(channel_id text,team_id text,active bool, private bool, archived bool, name text);
++        INSERT INTO principals VALUES
++          (1,'slack-channel-c111','slack_channel','C111','T11',NULL,NULL),
++          (2,'slack-channel-c222','slack_channel','C222','T11',NULL,NULL),
++          (3,'slack-channel-c333','slack_channel','C333','T11',NULL,NULL),
++          (4,'sandbox-test-general','unknown',NULL,NULL,NULL,NULL),
++          (5,'test-misconfigured','workflow',NULL,NULL,NULL,NULL),
++          (6,'console-test','console_user',NULL,NULL,NULL,22),
++          (7,'test-dm','slack_dm',NULL,'T11','U11',NULL);
++        INSERT INTO principals VALUES
++          (8,'slack-channel-c555','slack_channel','C555','T11',NULL,NULL,'Slack Channel #compliance'),
++          (9,'slack-channel-c666','slack_channel','C666','T11',NULL,NULL,'Slack Channel');
++        INSERT INTO roles VALUES (1,'compliance','Compliance'), (2,'general','General'), (3,'infra','Infra');
++        INSERT INTO principal_roles VALUES (2,1), (8,2), (8,3), (9,2), (9,3);
++        INSERT INTO slack_bot_channels VALUES ('C111','T11',true,false,false),('C222','T11',true,false,false),('C333','T11',true,true,false);
++        INSERT INTO slack_bot_channels VALUES ('C555','T11',true,false,false,'general'), ('C666','T11',true,false,false,'compliance');
++    "#).execute(&console).await.unwrap();
++    let exporter = InMemorySpanExporter::default();
++    let provider = SdkTracerProvider::builder()
++        .with_simple_exporter(exporter.clone())
++        .build();
++    let mut traces = public_trace::PublicTraces::new(PublicTracer::new(provider), console.clone());
++    traces.channels = ["C111", "C222", "C333", "C555", "C666"]
++        .map(str::to_owned)
++        .into();
++    traces.api_principals = [
++        "sandbox-test-general",
++        "slack-channel-c111",
++        "console-test",
++        "test-misconfigured",
++        "test-dm",
++    ]
++    .map(str::to_owned)
++    .into();
++    let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
++    let mut runtime = runtime_with(&store, backend.clone());
++    runtime.public_traces = Some(Arc::new(traces));
++    let cases = [
++        ("slack:T11:C111:1770000000.000001", 1, true),
++        ("api:trace-test", 4, true),
++        ("slack:C222:1770000000.000002", 2, false), // Compliance role, even on the configured list
++        ("slack:C555:1770000000.000011", 8, false), // Compliance principal name only
++        ("slack:C666:1770000000.000012", 9, false), // Compliance catalog name only
++        ("slack:C333:1770000000.000003", 3, false), // private C-prefixed channel
++        ("slack:D111:1770000000.000004", 7, false),
++        ("slack:G111:1770000000.000005", 1, false),
++        ("slack:C444:1770000000.000006", 1, false),
++        ("slack:C111:1770000000.000007", 2, false), // forged destination
++        ("slack:T22:C111:1770000000.000008", 1, false),
++        ("slack:C111:1770000000.000009:extra", 1, false),
++        ("api:promoted-during-turn", 4, false),
++        ("api:revoked-during-turn", 4, false),
++        ("api:channel", 1, false),
++        ("api:workflow", 5, false),
++        ("api:console", 6, false),
++        ("api:dm", 7, false),
++        ("slack:C111:1770000000.000010", 1, false), // stale terminal in an otherwise eligible execution
++    ];
++    for (index, (key, pid, allowed)) in cases.into_iter().enumerate() {
++        let key = ThreadKey::parse(key).unwrap();
++        let sandbox = format!("sbx-trace-{index}");
++        store
++            .create_or_get_session(
++                &key,
++                &HarnessType::Codex,
++                None,
++                json!({}),
++                Default::default(),
++            )
++            .await
++            .unwrap();
++        store.update_sandbox_id(&key, Some(&sandbox)).await.unwrap();
++        store
++            .bind_iron_control_principal(&key, &centaur_console_db::oid("prn", pid))
++            .await
++            .unwrap();
++        sqlx::query("UPDATE sessions SET metadata = $1 WHERE thread_key = $2")
++            .bind(json!({"channel_id":"C111","principal":"sandbox-test-general","public":true}))
++            .bind(key.as_str())
++            .execute(store.pool())
++            .await
++            .unwrap();
++        let (io, mut stdout, _stdin) = mock_io();
++        backend.push_io(io).await;
++        if key.as_str() == "api:promoted-during-turn" {
++            sqlx::query("INSERT INTO principal_roles VALUES (4,1)")
++                .execute(&console)
++                .await
++                .unwrap();
++        }
++        let id = runtime.execute_session(&key, ExecuteSessionInput {
++            idempotency_key: None,
++            metadata: Some(json!({"public_trace_principal":"sandbox-test-general","slack_channel_id":"C111"})),
++            input_lines: vec![json!({"type":"user","text":"initial question"}).to_string()],
++            idle_timeout_ms: None, max_duration_ms: None,
++        }).await.unwrap().execution_id;
++        if key.as_str() == "api:promoted-during-turn" {
++            sqlx::query("DELETE FROM principal_roles WHERE principal_id=4")
++                .execute(&console)
++                .await
++                .unwrap();
++        } else if key.as_str() == "api:revoked-during-turn" {
++            sqlx::query("INSERT INTO principal_roles VALUES (4,1)")
++                .execute(&console)
++                .await
++                .unwrap();
++        }
++        let before = exporter.get_finished_spans().unwrap().len();
++        let turn = format!("turn-{index}");
++        let input = json!({"type":"userMessage","id":"q","content":[{"type":"text","text":"initial question"}]});
++        let steer = json!({"type":"userMessage","id":"steer","content":[{"type":"text","text":"follow-up steer"}]});
++        let tool = json!({"type":"commandExecution","id":"t","command":"x".repeat(9000),"aggregatedOutput":"界".repeat(7000),"status":"completed","durationMs":123});
++        let answer = json!({"type":"agentMessage","id":"a","text":format!("assistant answer {}","界".repeat(24000))});
++        let mut lines = vec![
++            json!({"method":"item/completed","params":{"turnId":"old-turn","item":{"id":"old","type":"agentMessage","text":"stale secret"}}}),
++        ];
++        let items = [input, steer, tool, answer];
++        for item in &items {
++            lines.push(json!({"method":"item/completed","params":{"turnId":turn,"item":item}}));
++        }
++        let stamp = if index == cases.len() - 1 {
++            "old-execution"
++        } else {
++            &id
++        };
++        lines.push(json!({"method":"turn/completed","params":{"turn":{"id":turn,"status":"completed","items":items},"centaurCompletion":{"executionId":stamp,"model":"test-model","usage":{"input_tokens":17},"estimatedCostUsd":0.001}}}));
++        for line in lines {
++            stdout
++                .write_all(format!("{line}\n").as_bytes())
++                .await
++                .unwrap();
++        }
++        drop(stdout);
++        wait_for_event(&store, &key, "session.stdout_eof").await;
++        runtime.flush_public_traces().await;
++        let spans = exporter.get_finished_spans().unwrap();
++        assert_eq!(spans.len() - before, if allowed { 3 } else { 0 }, "{key}");
++        if allowed {
++            let spans = &spans[before..];
++            let root = spans
++                .iter()
++                .find(|s| s.name == "centaur.api_rs.public_execution")
++                .unwrap();
++            let chat = spans.iter().find(|s| s.name == "chat").unwrap();
++            let tool = spans.iter().find(|s| s.name == "execute_tool").unwrap();
++            assert_eq!(chat.parent_span_id, root.span_context.span_id());
++            assert_eq!(tool.parent_span_id, chat.span_context.span_id());
++            let attr = |s: &opentelemetry_sdk::trace::SpanData, k: &str| {
++                s.attributes
++                    .iter()
++                    .find(|kv| kv.key.as_str() == k)
++                    .unwrap()
++                    .value
++                    .to_string()
++            };
++            for span in [root, chat, tool] {
++                assert_eq!(attr(span, "centaur.execution_id"), id);
++                assert_eq!(attr(span, "centaur.thread_key"), key.as_str());
++            }
++            assert_eq!(attr(chat, "centaur.turn_status"), "completed");
++            assert_eq!(attr(chat, "gen_ai.request.model"), "test-model");
++            assert_eq!(attr(chat, "gen_ai.usage.input_tokens"), "17");
++            assert_eq!(attr(chat, "gen_ai.usage.cost"), "0.001");
++            let input = attr(chat, "gen_ai.input.messages");
++            assert!(input.contains("initial question") && input.contains("follow-up steer"));
++            let output = attr(chat, "gen_ai.output.messages");
++            assert!(
++                output.len() <= 60 * 1024
++                    && output.contains("assistant answer")
++                    && !output.contains("stale secret")
++            );
++            assert!(serde_json::from_str::<Value>(&output).is_ok());
++            assert_eq!(attr(tool, "tool.command").len(), 8192);
++            assert_eq!(attr(tool, "tool.output").len(), 16383);
++            assert_eq!(
++                tool.end_time.duration_since(tool.start_time).unwrap(),
++                Duration::from_millis(123)
++            );
++        }
++    }
++    reset_test_store(&store).await;
++}
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index acb71749400a8d19f8c478a3bb85e830d190c071..ce8a04e5a8537465956cb137db88f8e69044b0e0 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -4,6 +4,7 @@ mod codemode;
+ #[cfg(test)]
+ mod fake_brain;
+ mod prompt_suggestions;
++mod public_trace;
+ mod retention;
+ mod title_generator;
+ mod user_input;
+@@ -179,6 +180,7 @@ pub struct SessionRuntime {
+     sandbox_pipe_open_locks: SessionPipeOpenLocks,
+     dispatching_executions: DispatchingExecutions,
+     execution_spans: ExecutionSpanRegistry,
++    public_traces: Option<Arc<public_trace::PublicTraces>>,
+     iron_control: Arc<dyn SessionPrincipalRegistrar>,
+     session_principal_admission: SessionPrincipalAdmission,
+     /// The out-of-sandbox `nanocode` brain, when configured. `nanocode` turns
+@@ -628,6 +630,7 @@ struct RuntimeContext {
+     sandbox_pipes: SessionPipeMap,
+     dispatching_executions: DispatchingExecutions,
+     execution_spans: ExecutionSpanRegistry,
++    public_traces: Option<Arc<public_trace::PublicTraces>>,
+     stdout_owner_id: String,
+ }
+ 
+@@ -768,6 +771,7 @@ impl SessionRuntime {
+         Self {
+             store,
+             sandbox_runtime,
++            public_traces: None,
+             workflow_only_principals: Arc::new(DashSet::new()),
+             sandbox_pipes: Arc::new(DashMap::new()),
+             sandbox_pipe_open_locks: Arc::new(DashMap::new()),
+@@ -792,6 +796,25 @@ impl SessionRuntime {
+         }
+     }
+ 
++    pub async fn with_public_traces(
++        mut self,
++        console: impl FnOnce() -> Option<sqlx::PgPool>,
++    ) -> Result<Self, &'static str> {
++        if let Some(tracer) = centaur_telemetry::public_trace::PublicTracer::from_env().await? {
++            self.public_traces = Some(Arc::new(public_trace::PublicTraces::new(
++                tracer,
++                console().ok_or("public tracing requires the Console database")?,
++            )));
++        }
++        Ok(self)
++    }
++
++    pub async fn flush_public_traces(&self) {
++        if let Some(traces) = &self.public_traces {
++            traces.shutdown().await;
++        }
++    }
++
+     pub fn with_session_principal_admission(
+         mut self,
+         admission: SessionPrincipalAdmission,
+@@ -958,6 +981,7 @@ impl SessionRuntime {
+             sandbox_pipes: self.sandbox_pipes.clone(),
+             dispatching_executions: self.dispatching_executions.clone(),
+             execution_spans: self.execution_spans.clone(),
++            public_traces: self.public_traces.clone(),
+             stdout_owner_id: self.stdout_owner_id.clone(),
+         }
+     }
+@@ -2124,6 +2148,17 @@ impl SessionRuntime {
+                 .lock()
+                 .await
+                 .insert(execution.execution_id.clone(), execution_trace_span.clone());
++            let mut started_event = json!({
++                        "execution_id": execution.execution_id,
++                        "thread_key": thread_key.as_str(),
++                        "input_line_count": input_line_count,
++                        "idle_timeout_ms": idle_timeout_ms,
++                        "max_duration_ms": max_duration_ms,
++                    });
++            if let Some(traces) = &self.public_traces
++                && let Some(principal) = traces.authorized_principal(&session).await {
++                started_event["public_trace_principal"] = Value::String(principal);
++            }
+             record_session_execution_started(&harness_label);
+             if let Err(error) = self
+                 .store
+@@ -2131,13 +2166,7 @@ impl SessionRuntime {
+                     thread_key,
+                     Some(&execution.execution_id),
+                     "session.execution_started",
+-                    json!({
+-                        "execution_id": execution.execution_id,
+-                        "thread_key": thread_key.as_str(),
+-                        "input_line_count": input_line_count,
+-                        "idle_timeout_ms": idle_timeout_ms,
+-                        "max_duration_ms": max_duration_ms,
+-                    }),
++                    started_event,
+                 )
+                 .await
+             {
+@@ -4310,6 +4339,7 @@ impl SessionRuntime {
+                 sandbox_id,
+                 execution_id,
+                 terminal,
++                None,
+             )
+             .await?;
+             return Ok(OrphanAdoption::Adopted);
+@@ -4379,6 +4409,7 @@ impl SessionRuntime {
+             sandbox_id,
+             execution_id,
+             TerminalOutput::Failed { error },
++            None,
+         )
+         .await
+         {
+@@ -4719,7 +4750,7 @@ impl SandboxWorkloadMode {
+         self
+     }
+ 
+-    fn spec(
++    pub fn spec(
+         &self,
+         thread_key: &ThreadKey,
+         harness: &HarnessType,
+@@ -4728,7 +4759,11 @@ impl SandboxWorkloadMode {
+         self.spec_for(Some(thread_key), harness, persona)
+     }
+ 
+-    fn warm_spec(&self, harness: &HarnessType, persona: Option<&PersonaContext>) -> SandboxSpec {
++    pub fn warm_spec(
++        &self,
++        harness: &HarnessType,
++        persona: Option<&PersonaContext>,
++    ) -> SandboxSpec {
+         self.spec_for(None, harness, persona)
+     }
+ 
+@@ -5349,6 +5384,7 @@ async fn recover_detached_terminal_output(
+         sandbox_id,
+         &execution.execution_id,
+         terminal,
++        None,
+     )
+     .await?;
+     Ok(true)
+@@ -5368,6 +5404,7 @@ async fn fail_detached_execution(
+         sandbox_id,
+         execution_id,
+         TerminalOutput::Failed { error },
++        None,
+     )
+     .await
+     {
+@@ -5545,6 +5582,7 @@ async fn run_stdout_pump(
+                     sandbox_id,
+                     &output_execution_id,
+                     terminal,
++                    Some(&output_event),
+                 )
+                 .instrument(output_span)
+                 .await?;
+@@ -5612,6 +5650,7 @@ async fn record_stdout_pump_failure(
+             sandbox_id,
+             &execution.execution_id,
+             TerminalOutput::Failed { error },
++            None,
+         )
+         .await?;
+     }
+@@ -5913,7 +5952,13 @@ async fn record_terminal_output(
+     sandbox_id: &str,
+     execution_id: &str,
+     terminal: TerminalOutput,
++    output_event: Option<&SessionEvent>,
+ ) -> Result<(), SessionRuntimeError> {
++    // Register before the database releases ownership: shutdown waits for owners
++    // first, then for their pending export work.
++    let _pending_export = output_event
++        .and_then(|_| ctx.public_traces.as_ref())
++        .map(|t| t.track_terminal());
+     let mut failure_class = None;
+     let (terminal_execution, terminal_status) = match terminal {
+         TerminalOutput::Completed {
+@@ -6001,6 +6046,9 @@ async fn record_terminal_output(
+             (execution, "failed")
+         }
+     };
++    if let (Some(traces), Some(event)) = (&ctx.public_traces, output_event) {
++        traces.schedule(&ctx.store, &terminal_execution, sandbox_id, event);
++    }
+     if let Some(span) = ctx.execution_spans.lock().await.remove(execution_id) {
+         finish_execution_trace_span(&span, terminal_status);
+     }
+@@ -10624,6 +10672,7 @@ mod tests {
+ /// silently otherwise, mirroring `ABSURD_TEST_DATABASE_URL` in absurd-sdk).
+ #[cfg(test)]
+ mod adoption_tests {
++    mod public_trace_boundary;
+     use std::{
+         collections::{BTreeMap, BTreeSet},
+         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+diff --git a/crates/centaur-session-runtime/src/public_trace.rs b/crates/centaur-session-runtime/src/public_trace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..50fc1ccea5f56c40898362f0ec973f5f9c99f27d
+--- /dev/null
++++ b/crates/centaur-session-runtime/src/public_trace.rs
+@@ -0,0 +1,238 @@
++use std::{collections::HashSet, env, sync::Arc, time::SystemTime};
++
++use centaur_session_core::{SessionEvent, SessionExecution};
++use centaur_session_sqlx::PgSessionStore;
++use centaur_telemetry::public_trace::PublicTracer;
++use serde_json::Value;
++use sqlx::PgPool;
++use tokio_util::task::TaskTracker;
++
++use crate::SESSION_OUTPUT_LINE_EVENT;
++
++pub(super) struct PublicTraces {
++    tracer: PublicTracer,
++    console: PgPool,
++    pub(super) channels: HashSet<String>,
++    pub(super) api_principals: HashSet<String>,
++    tasks: TaskTracker,
++}
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Destination<'a> {
++    Slack {
++        team: Option<&'a str>,
++        channel: &'a str,
++    },
++    Api,
++}
++
++fn slack_id(id: &str, prefix: char) -> bool {
++    id.strip_prefix(prefix).is_some_and(|s| {
++        !s.is_empty()
++            && s.bytes()
++                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
++    })
++}
++
++impl PublicTraces {
++    pub fn new(tracer: PublicTracer, console: PgPool) -> Self {
++        fn list(name: &str) -> HashSet<String> {
++            env::var(name)
++                .unwrap_or_default()
++                .split(',')
++                .map(str::trim)
++                .filter(|s| !s.is_empty())
++                .map(str::to_owned)
++                .collect()
++        }
++        Self {
++            tracer,
++            console,
++            tasks: TaskTracker::new(),
++            channels: list("CENTAUR_PUBLIC_TRACE_SLACK_CHANNELS"),
++            api_principals: list("CENTAUR_PUBLIC_TRACE_API_PRINCIPALS"),
++        }
++    }
++
++    fn destination<'a>(&self, thread: &'a str) -> Option<Destination<'a>> {
++        if let Some(key) = thread.strip_prefix("api:") {
++            return (!key.is_empty() && !self.api_principals.is_empty())
++                .then_some(Destination::Api);
++        }
++        let mut parts = thread.strip_prefix("slack:")?.split(':');
++        let first = parts.next()?;
++        let (team, channel) = if slack_id(first, 'T') {
++            (Some(first), parts.next()?)
++        } else {
++            (None, first)
++        };
++        let (seconds, micros) = parts.next()?.split_once('.')?;
++        if parts.next().is_some()
++            || seconds.len() != 10
++            || micros.len() != 6
++            || !seconds
++                .bytes()
++                .chain(micros.bytes())
++                .all(|b| b.is_ascii_digit())
++            || !slack_id(channel, 'C')
++            || !self.channels.contains(channel)
++        {
++            return None;
++        }
++        Some(Destination::Slack { team, channel })
++    }
++
++    pub async fn authorized_principal(
++        &self,
++        session: &centaur_session_core::Session,
++    ) -> Option<String> {
++        let destination = self.destination(session.thread_key.as_str())?;
++        let oid = session.iron_control_principal.as_deref()?;
++        let (team, channel) = match destination {
++            Destination::Slack { team, channel } => (team, Some(channel)),
++            Destination::Api => (None, None),
++        };
++        let principal =
++            match centaur_console_db::public_trace_principal(&self.console, oid, channel, team)
++                .await
++            {
++                Ok(principal) => principal?,
++                Err(_) => {
++                    tracing::warn!("public trace authorization unavailable");
++                    return None;
++                }
++            };
++        (destination != Destination::Api || self.api_principals.contains(&principal))
++            .then_some(principal)
++    }
++
++    /// Only the pump which appended the line and won the terminal owner fence calls this.
++    /// Read already-redacted rows off the Slack delivery path. No sandbox credentials or
++    /// client-supplied admission flags participate in the decision.
++    pub fn schedule(
++        self: &Arc<Self>,
++        store: &PgSessionStore,
++        execution: &SessionExecution,
++        sandbox: &str,
++        terminal: &SessionEvent,
++    ) {
++        if self.destination(execution.thread_key.as_str()).is_none() {
++            return;
++        }
++        let this = Arc::clone(self);
++        let store = store.clone();
++        let execution = execution.clone();
++        let sandbox = sandbox.to_owned();
++        let terminal = terminal.clone();
++        self.tasks.spawn(async move {
++            if this
++                .export(&store, &execution, &sandbox, &terminal)
++                .await
++                .is_err()
++            {
++                tracing::warn!("public trace source unavailable");
++            }
++        });
++    }
++
++    async fn export(
++        &self,
++        store: &PgSessionStore,
++        execution: &SessionExecution,
++        sandbox: &str,
++        terminal: &SessionEvent,
++    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++        let thread = &execution.thread_key;
++        let id = execution.execution_id.as_str();
++        let session = store.get_session(thread).await?;
++        let Some(principal) = self.authorized_principal(&session).await else {
++            return Ok(());
++        };
++        let parse = |event: &SessionEvent| -> Option<Value> {
++            if event.thread_key != *thread
++                || event.execution_id.as_deref() != Some(id)
++                || event.event_type != SESSION_OUTPUT_LINE_EVENT
++            {
++                return None;
++            }
++            serde_json::from_str(event.payload.as_str()?).ok()
++        };
++        let Some(wire) = parse(terminal) else {
++            return Ok(());
++        };
++        let params = &wire["params"];
++        if !matches!(
++            wire["method"].as_str(),
++            Some("turn/completed" | "turn/failed" | "error")
++        ) || params["centaurCompletion"]["executionId"].as_str() != Some(id)
++        {
++            return Ok(());
++        }
++        let Some(turn) = params["turn"]["id"]
++            .as_str()
++            .or_else(|| params["turnId"].as_str())
++            .filter(|s| !s.is_empty())
++        else {
++            return Ok(());
++        };
++
++        let mut trace = None;
++        let mut cursor = 0;
++        while cursor < terminal.event_id {
++            let page = store
++                .list_events_after(thread, cursor, Some(id), 64)
++                .await?;
++            if page.is_empty() {
++                break;
++            }
++            for event in page {
++                cursor = event.event_id;
++                if cursor >= terminal.event_id {
++                    break;
++                }
++                if event.event_type == "session.execution_started" {
++                    // Only the server's durable dispatch event can authorize a turn.
++                    // Replaying a session after a role change cannot opt an old turn in.
++                    if event.payload["public_trace_principal"].as_str() != Some(&principal) {
++                        return Ok(());
++                    }
++                    trace = Some(self.tracer.execution(
++                        thread.as_str(),
++                        id,
++                        sandbox,
++                        &principal,
++                        session.harness_type.as_ref(),
++                        SystemTime::from(execution.started_at.unwrap_or(execution.created_at)),
++                    ));
++                } else if let Some(trace) = trace.as_mut()
++                    && let Some(line) = parse(&event)
++                {
++                    trace.observe(&line, turn, event.created_at.into());
++                }
++            }
++        }
++        let Some(trace) = trace else {
++            return Ok(());
++        };
++        trace.finish(
++            params,
++            execution.status.as_ref(),
++            terminal.created_at.into(),
++        );
++        // SDK batches exports. Flush on a blocking worker after the client's terminal event.
++        let tracer = self.tracer.clone();
++        tokio::task::spawn_blocking(move || tracer.flush()).await?;
++        Ok(())
++    }
++
++    pub fn track_terminal(&self) -> tokio_util::task::task_tracker::TaskTrackerToken {
++        self.tasks.token()
++    }
++
++    pub async fn shutdown(&self) {
++        self.tasks.close();
++        self.tasks.wait().await;
++        let tracer = self.tracer.clone();
++        let _ = tokio::task::spawn_blocking(move || tracer.flush()).await;
++    }
++}
+diff --git a/crates/centaur-telemetry/Cargo.toml b/crates/centaur-telemetry/Cargo.toml
+index 178f2289f4778b52cf517cf420091c4c5a4b2e26..6f9ee103a73872b63014d7e7c66c89966e308e53 100644
+--- a/crates/centaur-telemetry/Cargo.toml
++++ b/crates/centaur-telemetry/Cargo.toml
+@@ -6,6 +6,7 @@ license.workspace = true
+ repository.workspace = true
+ 
+ [dependencies]
++reqwest = { workspace = true, features = ["blocking"] }
+ metrics.workspace = true
+ metrics-exporter-prometheus.workspace = true
+ opentelemetry.workspace = true
+diff --git a/crates/centaur-telemetry/src/lib.rs b/crates/centaur-telemetry/src/lib.rs
+index eb3c137b97a079040a79c151383a1f142e5da740..0d95c7318d90ec8ce8c9f23a395615b845a93e95 100644
+--- a/crates/centaur-telemetry/src/lib.rs
++++ b/crates/centaur-telemetry/src/lib.rs
+@@ -1,5 +1,7 @@
+ //! Shared telemetry setup for the Rust Centaur control plane.
+ 
++pub mod public_trace;
++
+ use std::{
+     env, fmt as std_fmt,
+     sync::{LazyLock, Mutex},
+diff --git a/crates/centaur-telemetry/src/public_trace.rs b/crates/centaur-telemetry/src/public_trace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6bc371d679a667975d9cc13d5e4a69276e47e28
+--- /dev/null
++++ b/crates/centaur-telemetry/src/public_trace.rs
+@@ -0,0 +1,351 @@
++//! A private tracer provider for explicitly authorized execution transcripts.
++//! It is never registered with the process-wide tracing subscriber.
++use std::{
++    collections::{HashMap, HashSet},
++    env,
++    time::{Duration, SystemTime},
++};
++
++use opentelemetry::{
++    Context, KeyValue,
++    trace::{Span as _, TraceContextExt as _, Tracer as _, TracerProvider as _},
++};
++use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
++use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
++use serde_json::{Value, json};
++
++#[derive(Clone)]
++pub struct PublicTracer(SdkTracerProvider);
++
++impl PublicTracer {
++    pub fn new(provider: SdkTracerProvider) -> Self {
++        Self(provider)
++    }
++
++    pub async fn from_env() -> Result<Option<Self>, &'static str> {
++        let endpoint = env::var("CENTAUR_PUBLIC_TRACE_OTLP_ENDPOINT").unwrap_or_default();
++        if endpoint.trim().is_empty() {
++            return Ok(None);
++        }
++        // The SDK merges ambient OTLP headers even with explicit programmatic headers.
++        if [
++            "OTEL_EXPORTER_OTLP_HEADERS",
++            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
++        ]
++        .iter()
++        .any(|key| env::var_os(key).is_some())
++        {
++            return Err("public tracing requires dedicated OTLP headers");
++        }
++        let url =
++            reqwest::Url::parse(endpoint.trim()).map_err(|_| "invalid public trace endpoint")?;
++        if url.scheme() != "https"
++            || !url.username().is_empty()
++            || url.password().is_some()
++            || url.query().is_some()
++            || url.fragment().is_some()
++        {
++            return Err("public trace endpoint must be a credential-free HTTPS URL");
++        }
++        let token = env::var("CENTAUR_PUBLIC_TRACE_OTLP_BEARER_TOKEN")
++            .map_err(|_| "missing public trace credential")?;
++        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
++            return Err("invalid public trace credential");
++        }
++        let mut headers = HashMap::from([("Authorization".to_owned(), format!("Bearer {token}"))]);
++        if let Ok(dataset) = env::var("CENTAUR_PUBLIC_TRACE_OTLP_DATASET")
++            && !dataset.is_empty()
++        {
++            reqwest::header::HeaderValue::from_str(&dataset)
++                .map_err(|_| "invalid public trace dataset")?;
++            headers.insert("X-Axiom-Dataset".into(), dataset);
++        }
++        tokio::task::spawn_blocking(move || {
++            let client = reqwest::blocking::Client::builder()
++                .redirect(reqwest::redirect::Policy::none())
++                .timeout(Duration::from_secs(10))
++                .build()
++                .map_err(|_| "public trace HTTP client initialization failed")?;
++            let exporter = opentelemetry_otlp::SpanExporter::builder()
++                .with_http()
++                .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
++                .with_endpoint(url.to_string())
++                .with_headers(headers)
++                .with_http_client(client)
++                .build()
++                .map_err(|_| "public trace exporter initialization failed")?;
++            Ok(Some(Self(
++                SdkTracerProvider::builder()
++                    .with_resource(
++                        Resource::builder_empty()
++                            .with_service_name("centaur-api-rs")
++                            .build(),
++                    )
++                    .with_batch_exporter(exporter)
++                    .build(),
++            )))
++        })
++        .await
++        .map_err(|_| "public trace initializer stopped")?
++    }
++
++    pub fn flush(&self) {
++        if self.0.force_flush().is_err() {
++            tracing::warn!("public trace flush failed");
++        }
++    }
++
++    pub fn execution(
++        &self,
++        thread: &str,
++        execution: &str,
++        sandbox: &str,
++        principal: &str,
++        harness: &str,
++        start: SystemTime,
++    ) -> PublicExecution {
++        let tracer = self.0.tracer("centaur.api_rs.public");
++        let thread_key = KeyValue::new("centaur.thread_key", thread.to_owned());
++        let execution_id = KeyValue::new("centaur.execution_id", execution.to_owned());
++        let root = tracer
++            .span_builder("centaur.api_rs.public_execution")
++            .with_start_time(start)
++            .with_attributes(vec![
++                thread_key.clone(),
++                execution_id.clone(),
++                KeyValue::new("centaur.sandbox_id", sandbox.to_owned()),
++                KeyValue::new("centaur.principal", principal.to_owned()),
++                KeyValue::new("centaur.harness", harness.to_owned()),
++                KeyValue::new("lmnr.association.properties.session_id", thread.to_owned()),
++            ])
++            .start_with_context(&tracer, &Context::new());
++        let root = Context::new().with_span(root);
++        let turn = tracer
++            .span_builder("chat")
++            .with_start_time(start)
++            .with_attributes([
++                KeyValue::new("gen_ai.operation.name", "chat"),
++                thread_key.clone(),
++                execution_id.clone(),
++            ])
++            .start_with_context(&tracer, &root);
++        PublicExecution {
++            tracer,
++            root,
++            turn: Context::new().with_span(turn),
++            thread_key,
++            execution_id,
++            seen: HashSet::new(),
++            started: HashMap::new(),
++            input: Messages::default(),
++            output: Messages::default(),
++        }
++    }
++}
++
++pub struct PublicExecution {
++    tracer: opentelemetry_sdk::trace::SdkTracer,
++    root: Context,
++    turn: Context,
++    thread_key: KeyValue,
++    execution_id: KeyValue,
++    seen: HashSet<String>,
++    started: HashMap<String, SystemTime>,
++    input: Messages,
++    output: Messages,
++}
++
++fn bounded(text: &str, limit: usize) -> &str {
++    &text[..text.floor_char_boundary(text.len().min(limit))]
++}
++
++/// Append complete JSON messages; the byte budget includes escaping, delimiters and brackets.
++#[derive(Default)]
++struct Messages(String);
++
++impl Messages {
++    fn add(&mut self, role: &str, text: &str) {
++        const LIMIT: usize = 60 * 1024;
++        let room = LIMIT.saturating_sub(self.0.len() + 2);
++        let encode = |s: &str| json!({"role":role, "content":s}).to_string();
++        let mut text = bounded(text, room);
++        let mut encoded = encode(text);
++        if encoded.len() > room {
++            if encode("").len() >= room {
++                return;
++            }
++            let (mut lo, mut hi) = (0, text.len());
++            while lo < hi {
++                let mid = lo + (hi - lo).div_ceil(2);
++                if encode(bounded(text, mid)).len() <= room {
++                    lo = mid;
++                } else {
++                    hi = mid - 1;
++                }
++            }
++            text = bounded(text, lo);
++            encoded = encode(text);
++        }
++        self.0.push(if self.0.is_empty() { '[' } else { ',' });
++        self.0.push_str(&encoded);
++    }
++
++    fn finish(mut self) -> String {
++        if self.0.is_empty() {
++            self.0.push('[');
++        }
++        self.0.push(']');
++        self.0
++    }
++}
++
++impl PublicExecution {
++    pub fn observe(&mut self, wire: &Value, turn_id: &str, at: SystemTime) {
++        let p = &wire["params"];
++        if p["turnId"].as_str() != Some(turn_id) {
++            return;
++        }
++        let item = &p["item"];
++        match wire["method"].as_str() {
++            Some("item/started") => {
++                if let Some(id) = item["id"].as_str() {
++                    self.started.entry(id.to_owned()).or_insert(at);
++                }
++            }
++            Some("item/completed") => self.item(item, at),
++            _ => {}
++        }
++    }
++
++    fn item(&mut self, item: &Value, at: SystemTime) {
++        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
++            return;
++        };
++        if !self.seen.insert(id.to_owned()) {
++            return;
++        }
++        let start = self.started.remove(id);
++        let kind = item["type"].as_str().unwrap_or("");
++        match kind {
++            "userMessage" => {
++                if let Some(parts) = item["content"].as_array() {
++                    for part in parts {
++                        if part["type"] == "text"
++                            && let Some(text) = part["text"].as_str()
++                        {
++                            self.input.add("user", text);
++                        }
++                    }
++                }
++            }
++            "agentMessage" => {
++                if let Some(text) = item["text"].as_str() {
++                    self.output.add("assistant", text);
++                }
++            }
++            "commandExecution" | "dynamicToolCall" | "mcpToolCall" => {
++                let name = item["tool"].as_str().unwrap_or(kind);
++                let status = item["status"].as_str().unwrap_or("unknown");
++                let start = item["durationMs"]
++                    .as_u64()
++                    .and_then(|ms| at.checked_sub(Duration::from_millis(ms)))
++                    .or(start)
++                    .unwrap_or(at);
++                let mut span = self
++                    .tracer
++                    .span_builder("execute_tool")
++                    .with_start_time(start.min(at))
++                    .with_attributes([
++                        KeyValue::new("gen_ai.operation.name", "execute_tool"),
++                        self.thread_key.clone(),
++                        self.execution_id.clone(),
++                        KeyValue::new("tool.name", bounded(name, 8192).to_owned()),
++                        KeyValue::new("tool.status", bounded(status, 128).to_owned()),
++                        KeyValue::new("centaur.item_id", id.to_owned()),
++                    ])
++                    .start_with_context(&self.tracer, &self.turn);
++                if let Some(cmd) = item["command"]
++                    .as_str()
++                    .or_else(|| item.pointer("/arguments/command").and_then(Value::as_str))
++                {
++                    span.set_attribute(KeyValue::new(
++                        "tool.command",
++                        bounded(cmd, 8192).to_owned(),
++                    ));
++                }
++                let mut output = String::new();
++                if let Some(text) = item["aggregatedOutput"].as_str() {
++                    output.push_str(bounded(text, 16384));
++                } else if let Some(parts) = item["contentItems"]
++                    .as_array()
++                    .or_else(|| item.pointer("/result/content").and_then(Value::as_array))
++                {
++                    for text in parts.iter().filter_map(|v| v["text"].as_str()) {
++                        if output.len() == 16384 {
++                            break;
++                        }
++                        if !output.is_empty() {
++                            output.push('\n');
++                        }
++                        output.push_str(bounded(text, 16384 - output.len()));
++                    }
++                }
++                if !output.is_empty() {
++                    span.set_attribute(KeyValue::new("tool.output", output));
++                }
++                span.end_with_timestamp(at);
++            }
++            _ => {}
++        }
++    }
++
++    pub fn finish(mut self, params: &Value, execution_status: &str, at: SystemTime) {
++        if let Some(items) = params["turn"]["items"].as_array() {
++            for item in items {
++                self.item(item, at);
++            }
++        }
++        let completion = &params["centaurCompletion"];
++        let turn = self.turn.span();
++        if let Some(model) = completion["model"].as_str() {
++            turn.set_attribute(KeyValue::new(
++                "gen_ai.request.model",
++                bounded(model, 1024).to_owned(),
++            ));
++        }
++        let status = params["turn"]["status"]
++            .as_str()
++            .unwrap_or(execution_status);
++        turn.set_attribute(KeyValue::new(
++            "centaur.turn_status",
++            bounded(status, 128).to_owned(),
++        ));
++        for name in [
++            "input_tokens",
++            "output_tokens",
++            "cache_creation_input_tokens",
++            "cache_read_input_tokens",
++            "reasoning_output_tokens",
++            "total_tokens",
++        ] {
++            if let Some(n) = completion["usage"][name].as_i64().filter(|n| *n >= 0) {
++                turn.set_attribute(KeyValue::new(format!("gen_ai.usage.{name}"), n));
++            }
++        }
++        if let Some(cost) = completion["estimatedCostUsd"]
++            .as_f64()
++            .filter(|n| n.is_finite() && *n >= 0.)
++        {
++            turn.set_attribute(KeyValue::new("gen_ai.usage.cost", cost));
++            turn.set_attribute(KeyValue::new("gen_ai.usage.cost_currency", "USD"));
++            turn.set_attribute(KeyValue::new("centaur.usage.cost_estimated", true));
++        }
++        turn.set_attribute(KeyValue::new("gen_ai.input.messages", self.input.finish()));
++        turn.set_attribute(KeyValue::new(
++            "gen_ai.output.messages",
++            self.output.finish(),
++        ));
++        turn.end_with_timestamp(at);
++        self.root.span().end_with_timestamp(at);
++    }
++}
+diff --git a/crates/harness-server/src/codex.rs b/crates/harness-server/src/codex.rs
+index d0b9ff10c7f6956bf2df376dcab321a30b6d1999..30a7d2e0a79c3f52e658f4efa2c8d9fbedff76b3 100644
+--- a/crates/harness-server/src/codex.rs
++++ b/crates/harness-server/src/codex.rs
+@@ -550,9 +550,10 @@ fn run_codex_user_turn<W: Write>(
+                     // Out of retry budget: release the withheld `systemError`
+                     // status and error so the client sees the real failure.
+                     // This is also the `CODEX_ENGINE_RETRY_MAX=0` fail-fast path.
+-                    for value in &withheld {
+-                        telemetry.observe_wire_value(value);
+-                        codex.citations.write_value(stdout, value)?;
++                    for mut value in withheld {
++                        telemetry.observe_wire_value(&value);
++                        telemetry.annotate_completion(&mut value);
++                        codex.citations.write_value(stdout, &value)?;
+                     }
+                     return Ok(());
+                 }
+@@ -1021,9 +1022,10 @@ impl CodexJsonRpcChild {
+                     for notification in self.questions.cancel_all() {
+                         crate::util::write_value(stdout, &notification)?;
+                     }
+-                    for value in &values {
+-                        telemetry.observe_wire_value(value);
+-                        self.citations.write_value(stdout, value)?;
++                    for mut value in values {
++                        telemetry.observe_wire_value(&value);
++                        telemetry.annotate_completion(&mut value);
++                        self.citations.write_value(stdout, &value)?;
+                     }
+                     return Ok(TurnTermination::Done);
+                 }
+diff --git a/crates/harness-server/src/otel.rs b/crates/harness-server/src/otel.rs
+index c126a39d4f3ec8987831387e27e8f3e6b1fdbec3..210e623d8d52357773fa5952a8d5df365544317e 100644
+--- a/crates/harness-server/src/otel.rs
++++ b/crates/harness-server/src/otel.rs
+@@ -414,6 +414,49 @@ impl TurnTelemetry {
+         }
+     }
+ 
++    /// Execution-scoped completion data for the control plane. This works even
++    /// when the sandbox has no exporter or traceparent.
++    pub(crate) fn annotate_completion(&self, wire: &mut Value) {
++        #[derive(serde::Serialize)]
++        #[serde(rename_all = "camelCase")]
++        struct Completion<'a> {
++            execution_id: &'a str,
++            model: &'a str,
++            #[serde(skip_serializing_if = "Option::is_none")]
++            usage: Option<&'a NormalizedTokenUsage>,
++            #[serde(skip_serializing_if = "Option::is_none")]
++            estimated_cost_usd: Option<f64>,
++        }
++        if !matches!(
++            wire["method"].as_str(),
++            Some("turn/completed" | "turn/failed" | "error")
++        ) {
++            return;
++        }
++        let Some(execution_id) = self
++            .trace
++            .metadata
++            .get("execution_id")
++            .and_then(Value::as_str)
++        else {
++            return;
++        };
++        let usage = self.usage.as_ref().filter(|usage| usage.has_counts());
++        let model = usage
++            .and_then(|usage| usage.model.as_deref())
++            .unwrap_or(&self.model);
++        let system = gen_ai_system(self.harness, &self.model_provider);
++        let estimated_cost_usd = usage
++            .and_then(|usage| estimate_usage_cost(self.harness, system, model, usage))
++            .map(UsageCost::total_cost);
++        wire["params"]["centaurCompletion"] = serde_json::json!(Completion {
++            execution_id,
++            model,
++            usage,
++            estimated_cost_usd,
++        });
++    }
++
+     fn finish_usage_span(&mut self, status: TurnStatus) {
+         let (Some(tracer), Some(parent), Some(usage)) = (
+             self.tracer.as_ref(),
+@@ -1594,6 +1637,43 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn completion_carries_typed_usage_without_sandbox_export() {
++        let mut turn = TurnTelemetry::with_tracer(
++            trace_context(),
++            None,
++            None,
++            HarnessKind::Codex,
++            "gpt-5.5".into(),
++            "openai".into(),
++            "turn1".into(),
++            None,
++            false,
++            false,
++        );
++        let mut event = json!({"method":"turn/completed","params":{"turn":{"id":"turn1"}}});
++        turn.annotate_completion(&mut event);
++        assert_eq!(event["params"]["centaurCompletion"]["executionId"], "exe-1");
++        assert!(event["params"]["centaurCompletion"].get("usage").is_none());
++        assert!(
++            event["params"]["centaurCompletion"]
++                .get("estimatedCostUsd")
++                .is_none()
++        );
++        turn.observe_wire_value(&json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":20,"outputTokens":5}}}}));
++        turn.annotate_completion(&mut event);
++        assert_eq!(
++            event["params"]["centaurCompletion"]["usage"]["output_tokens"],
++            5
++        );
++        assert!(
++            event["params"]["centaurCompletion"]["estimatedCostUsd"]
++                .as_f64()
++                .unwrap()
++                > 0.
++        );
++    }
++
+     fn test_turn(tracer: SdkTracer) -> TurnTelemetry {
+         test_turn_with_capture(tracer, false, false)
+     }
+diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
+index 42ee9921b6b8b6287155ce37a39b13bf500c25d3..858f22dfcfadb46695827fad4fd77f3f0d0aec3b 100644
+--- a/crates/harness-server/src/server.rs
++++ b/crates/harness-server/src/server.rs
+@@ -1364,7 +1364,7 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
+         Err(HarnessServerError::TurnInterrupted { .. }) => {
+             telemetry.finish(TelemetryTurnStatus::Cancelled);
+             state.process = None;
+-            finish_turn_interrupted(state, normalizer, stdout)?;
++            finish_turn_interrupted(state, normalizer, stdout, &telemetry)?;
+         }
+         Err(error) => {
+             telemetry.observe_normalized(&NormalizedEvent::Error {
+@@ -1373,7 +1373,7 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
+             telemetry.finish(TelemetryTurnStatus::Failed);
+             state.process = None;
+             forget_unconfirmed_session(harness, state);
+-            finish_turn_with_error(state, normalizer, stdout, error)?;
++            finish_turn_with_error(state, normalizer, stdout, error, &telemetry)?;
+         }
+     }
+     Ok(())
+@@ -1383,12 +1383,15 @@ fn finish_turn_interrupted<W: Write>(
+     state: &mut ThreadState,
+     normalizer: &mut CodexTurnNormalizer,
+     stdout: &mut W,
++    telemetry: &TurnTelemetry,
+ ) -> Result<()> {
+     if let Some(notification) = normalizer.finish_turn_interrupted()? {
+         if let ServerNotification::TurnCompleted(completed) = &notification {
+             state.completed_turns.push(completed.turn.clone());
+         }
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        let mut wire = notification_to_wire_value(&notification)?;
++        telemetry.annotate_completion(&mut wire);
++        write_value(stdout, &wire)?;
+     }
+     Ok(())
+ }
+@@ -1398,19 +1401,24 @@ fn finish_turn_with_error<W: Write>(
+     normalizer: &mut CodexTurnNormalizer,
+     stdout: &mut W,
+     error: HarnessServerError,
++    telemetry: &TurnTelemetry,
+ ) -> Result<()> {
+     let message = error.client_message();
+     let normalized = NormalizedEvent::Error {
+         message: message.clone(),
+     };
+     for notification in normalizer.process_event(&normalized)? {
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        let mut wire = notification_to_wire_value(&notification)?;
++        telemetry.annotate_completion(&mut wire);
++        write_value(stdout, &wire)?;
+     }
+     if let Some(notification) = normalizer.finish_turn(Some(message))? {
+         if let ServerNotification::TurnCompleted(completed) = &notification {
+             state.completed_turns.push(completed.turn.clone());
+         }
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        let mut wire = notification_to_wire_value(&notification)?;
++        telemetry.annotate_completion(&mut wire);
++        write_value(stdout, &wire)?;
+     }
+     Ok(())
+ }
+@@ -1783,7 +1791,9 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
+                 if let ServerNotification::TurnCompleted(completed) = &notification {
+                     completed_turn = Some(completed.turn.clone());
+                 }
+-                write_value(stdout, &notification_to_wire_value(&notification)?)?;
++                let mut wire = notification_to_wire_value(&notification)?;
++                telemetry.annotate_completion(&mut wire);
++                write_value(stdout, &wire)?;
+             }
+             break;
+         }
+@@ -1793,7 +1803,9 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
+         if let ServerNotification::TurnCompleted(completed) = &notification {
+             completed_turn = Some(completed.turn.clone());
+         }
+-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
++        let mut wire = notification_to_wire_value(&notification)?;
++        telemetry.annotate_completion(&mut wire);
++        write_value(stdout, &wire)?;
+     }
+     Ok(completed_turn)
+ }
+@@ -1859,7 +1871,8 @@ fn handle_stdout_line<H: HarnessServer, W: Write>(
+             state.harness_session_id = Some(session_id.to_string());
+         }
+         for notification in normalizer.process_event(&normalized)? {
+-            let value = notification_to_wire_value(&notification)?;
++            let mut value = notification_to_wire_value(&notification)?;
++            telemetry.annotate_completion(&mut value);
+             telemetry.observe_tool_notification(&value);
+             write_value(stdout, &value)?;
+         }
+diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
+index 58cee94e086d4cb1cd9a9fea85a6ddbd8b2c27f7..d112e74b49a016d04c74cf54ce88da3101871d9a 100644
+--- a/crates/harness-server/src/traits.rs
++++ b/crates/harness-server/src/traits.rs
+@@ -376,7 +376,7 @@ pub struct NormalizedToolResult {
+     pub exit_code: Option<i32>,
+ }
+ 
+-#[derive(Debug, Clone, Default, PartialEq, Eq)]
++#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+ pub struct NormalizedTokenUsage {
+     pub model: Option<String>,
+     pub input_tokens: Option<i64>,

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { RustSessionStreamEvent } from '@centaur/harness-events'
 import { supportsNativeUserInput } from './channel-user-policy'
 import { isRetryableCodexErrorNotification } from '@centaur/rendering'
@@ -32,7 +33,6 @@ import {
   isJsonObject,
   nowMs,
   stringValue,
-  toAsyncIterable,
   traceLog
 } from './utils'
 
@@ -63,10 +63,48 @@ export class SessionApiError extends Error {
   }
 }
 
+const TRANSPORT_ERRORS = new Set([
+  'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  'ERR_STREAM_PREMATURE_CLOSE', 'ConnectionClosed', 'SocketError'
+])
+
+const TRANSPORT_MESSAGE = /\b(?:premature (?:eof|close)|unexpected (?:eof|end of (?:file|stream))|connection reset|socket hang up|ECONNRESET)\b/i
+
 export function isRetryableSessionApiError(error: unknown): boolean {
   if (error instanceof SessionApiError) return error.retryable
-  if (!(error instanceof Error)) return false
-  return error.name === 'AbortError' || error.name === 'TypeError'
+  return error instanceof Error && (error.name === 'AbortError' || error.name === 'TypeError')
+}
+
+// GET /events can replay a transport failure. Repeating POST /messages after a
+// lost response could deliver the same steer again.
+export function isRetryableEventStreamError(error: unknown): boolean {
+  const seen = new Set<object>()
+  while (typeof error === 'object' && error !== null && !seen.has(error)) {
+    if (error instanceof SessionApiError) return error.retryable
+    seen.add(error)
+    const { name, code, message, cause } = error as NodeJS.ErrnoException
+    if (name === 'AbortError' || name === 'TypeError' || TRANSPORT_ERRORS.has(name)
+      || (code && TRANSPORT_ERRORS.has(code)) || TRANSPORT_MESSAGE.test(message ?? '')) {
+      return true
+    }
+    error = cause
+  }
+  return false
+}
+
+export function renderRetryDelayMs(attempt: number): number {
+  return Math.min(250 * 2 ** attempt, 5_000)
+}
+
+export function conflictingExecutionId(error: unknown): string | undefined {
+  if (!(error instanceof SessionApiError) || error.action !== 'execute session' || error.status !== 409) return
+  try {
+    const body: unknown = JSON.parse(error.body)
+    if (isJsonObject(body) && body.code === 'execution_active') return stringValue(body.execution_id)
+  } catch {
+    // Other conflicts follow the ordinary handoff error path.
+  }
 }
 
 export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
@@ -113,7 +151,10 @@ async function recordSessionApiOperation<T>(
   try {
     return await withTimeout(timeoutAction, timeoutMs, fn)
   } catch (error) {
-    outcome = isRetryableSessionApiError(error) ? 'retryable_error' : 'error'
+    const retryable = operation === 'open_event_stream'
+      ? isRetryableEventStreamError(error)
+      : isRetryableSessionApiError(error)
+    outcome = retryable ? 'retryable_error' : 'error'
     throw error
   } finally {
     slackbotMetrics.sessionApiOperations.inc({ operation, outcome })
@@ -185,7 +226,18 @@ export async function withSlackApiTimeout<T>(
 type ForwardSessionApiCallbacks = {
   /** Runs after append; returning false skips execute. */
   shouldExecute?(): Promise<boolean>
-  onExecutionStarted?(execution: SlackbotV2ExecuteSessionResponse): Promise<void>
+  /**
+   * `attachmentMessageIds` are the messages whose attachments the execution
+   * was given in full (`messageIdsWithAttachmentsInExecuteInput`). Empty
+   * unless api-rs says the execution runs this very request (`created`): it
+   * answers a repeated idempotency key with the execution of the first
+   * request it persisted, which then runs that request's input, not this
+   * one's.
+   */
+  onExecutionStarted?(
+    execution: SlackbotV2ExecuteSessionResponse,
+    attachmentMessageIds: string[]
+  ): Promise<void>
   onMessagesAppended?(result: { steering?: SlackbotV2AppendSteering }): Promise<void>
   onSessionCreated?(outcome: CreateSessionOutcome): Promise<void>
   /**
@@ -545,7 +597,10 @@ export async function forwardToSessionApi(
       input.harnessType,
       input.defaultHarnessType,
       input.personaId,
-      sessionRequesterMessage(input)
+      sessionRequesterMessage(input),
+      // Only a turn that leaves attachments out for the sandbox to already
+      // hold needs to know that the sandbox is still there.
+      namesProvidedAttachments(input.executeContextMessages ?? [])
     ),
     sessionApiTimeoutMs(options),
     'create session'
@@ -612,7 +667,12 @@ export async function forwardToSessionApi(
     execution_id: execution.execution_id,
     phase_ms: elapsedMs(executeStartedAtMs)
   })
-  await callbacks.onExecutionStarted?.(execution)
+  await callbacks.onExecutionStarted?.(
+    execution,
+    execution.created === true
+      ? messageIdsWithAttachmentsInExecuteInput(executeMessage, input.executeContextMessages)
+      : []
+  )
   if (!input.openStream) return null
 
   return openSessionEventStream(options, input)
@@ -624,6 +684,11 @@ export const SCHEDULE_CANCEL_ACTION = 'centaur.schedule.cancel'
 export const SESSION_STEERING_DELIVERED_EVENT = 'session.steering_delivered'
 /** Emitted by api-rs when a follow-up could not reach the still-running execution. */
 export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
+/**
+ * Emitted by api-rs when the sandbox an execution runs in is ready, before
+ * the execution's input is sent to it. Names the sandbox as `sandbox_id`.
+ */
+export const SESSION_SANDBOX_READY_EVENT = 'session.sandbox_ready'
 /** Emitted by api-rs while a long execution is still running. */
 export const SESSION_PROGRESS_UPDATE_EVENT = 'session.progress_update'
 
@@ -807,26 +872,72 @@ async function cancelScheduledTask(
 
 export async function openSessionEventStream(
   options: SlackbotV2Options,
-  input: Pick<ForwardSessionInput, 'afterEventId' | 'executionId' | 'onEventId' | 'threadId' | 'trace'>
+  input: Pick<
+    ForwardSessionInput,
+    'afterEventId' | 'executionId' | 'onEventId' | 'onInputDelivered' | 'ownsRender' | 'threadId' | 'trace'
+  >
 ): Promise<AsyncIterable<SlackbotV2RendererSource>> {
-  const streamStartedAtMs = nowMs()
-  const stream = await recordSessionApiOperation('open_event_stream', () =>
-    streamSessionNotifications(
-      options,
-      input.threadId,
-      input.afterEventId,
-      input.executionId,
-      input.onEventId
-    ),
+  const open = (afterEventId: number) => recordSessionApiOperation('open_event_stream', () =>
+    openSessionEventBody(options, input.threadId, afterEventId, input.executionId),
     sessionApiTimeoutMs(options),
     'stream events'
   )
+  const started = nowMs()
+  let reader = (await open(input.afterEventId))?.getReader()
+  let closed = false
   traceLog(options, 'slackbotv2_session_events_opened', input.trace, {
     after_event_id: input.afterEventId,
     execution_id: input.executionId,
-    phase_ms: elapsedMs(streamStartedAtMs)
+    phase_ms: elapsedMs(started)
   })
-  return stream
+
+  // Resume the transport inside the same parser and Slack renderer. The input
+  // cursor stays at the obligation's start for a fresh render or durable fallback.
+  async function* events(): AsyncIterable<ParsedSessionEvent> {
+    let cursor = input.afterEventId
+    for (let attempt = 0; !closed; attempt++) {
+      try {
+        if (attempt > 0) {
+          reader = (await open(cursor))?.getReader()
+          if (closed) {
+            await reader?.cancel()
+            return
+          }
+        }
+        if (reader) {
+          for await (const event of parseSseEvents(reader)) {
+            if (event.id !== undefined) cursor = Math.max(cursor, event.id)
+            yield event
+          }
+        }
+        if (closed || !input.executionId) return
+        // A scoped response ends at a terminal event. The parser stops there
+        // itself, so reaching EOF here means the response was cut short.
+      } catch (error) {
+        if (closed) return
+        if (!input.executionId || !isRetryableEventStreamError(error)) throw error
+      }
+      const delayMs = renderRetryDelayMs(attempt)
+      traceLog(options, 'slackbotv2_session_events_reconnecting', input.trace, {
+        after_event_id: cursor, execution_id: input.executionId, retry_delay_ms: delayMs
+      })
+      await sleep(delayMs)
+      if (closed || (input.ownsRender && !(await input.ownsRender()))) return
+    }
+  }
+  const parsed = parseSessionEventStream(events(), input.onEventId, input.onInputDelivered)
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: () => parsed.next(),
+      async return() {
+        // A generator queues return() behind a pending next(). Notify the
+        // reconnect loop immediately and unblock any read already in progress.
+        closed = true
+        await reader?.cancel().catch(() => {})
+        return parsed.return(undefined)
+      }
+    })
+  }
 }
 
 export async function interruptSessionExecution(
@@ -888,6 +999,101 @@ export function sessionStreamError(error: unknown): RustSessionStreamEvent {
 export const MAX_INLINE_ATTACHMENT_BYTES = 100 * 1024 * 1024
 const MAX_CODEX_INPUT_LINE_CHARS = 900 * 1024
 const STAGED_ATTACHMENT_CHUNK_CHARS = 700 * 1024
+
+/**
+ * Stands in for the bytes of a thread attachment that an earlier turn gave
+ * the session's sandbox. The harness saved that copy under its uploads
+ * directory, which lasts as long as the sandbox does. Used only while the
+ * session is still assigned to that sandbox, but the turn can find it gone
+ * and run in a new one, so the text does not say the file is there.
+ */
+export const ATTACHMENT_ALREADY_PROVIDED =
+  'not sent again: an earlier turn sent it to this session\'s sandbox, which saved it under the uploads '
+  + 'directory. If it is not there, the sandbox was replaced; download it from the URL'
+
+/** Stands in for the bytes of an attachment a new sandbox was not given. */
+export const ATTACHMENT_NOT_FETCHED_FOR_SANDBOX =
+  'not sent: it could not be fetched again for this session\'s new sandbox'
+
+/** An attachment's description without its bytes, which the session's sandbox was given. */
+export function attachmentAlreadyProvided(attachment: Attachment): SlackbotV2ApiAttachment {
+  return {
+    dataBase64Omitted: ATTACHMENT_ALREADY_PROVIDED,
+    fetchMetadata: attachment.fetchMetadata,
+    fileId: attachment.fetchMetadata?.fileId,
+    height: attachment.height,
+    mimeType: attachment.mimeType,
+    name: attachment.name,
+    size: attachment.size,
+    type: attachment.type,
+    url: attachment.url,
+    width: attachment.width
+  }
+}
+
+function isAttachmentAlreadyProvided(attachment: SlackbotV2ApiAttachment): boolean {
+  return !attachment.dataBase64 && attachment.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED
+}
+
+/** Whether any attachment of `messages` is named as already provided. */
+export function namesProvidedAttachments(messages: SlackbotV2ApiMessage[]): boolean {
+  return messages.some(message => message.attachments.some(isAttachmentAlreadyProvided))
+}
+
+/**
+ * `messages` with every attachment named as already provided marked as not
+ * sent instead: for a sandbox that was never given those files, when they
+ * could not be fetched for it either.
+ */
+export function withoutProvidedAttachments(
+  messages: SlackbotV2ApiMessage[]
+): SlackbotV2ApiMessage[] {
+  return messages.map(message => ({
+    ...message,
+    attachments: message.attachments.map(attachment =>
+      isAttachmentAlreadyProvided(attachment)
+        ? { ...attachment, dataBase64Omitted: ATTACHMENT_NOT_FETCHED_FOR_SANDBOX }
+        : attachment
+    )
+  }))
+}
+
+/**
+ * The messages whose attachments the execute request for `message` gives the
+ * harness in full: each one fetched, and carried with its bytes. A later turn
+ * in the same sandbox need not fetch and send those again.
+ *
+ * Read from the attachments the request carries and nothing else. The thread
+ * context holds a second copy of the current message, fetched separately,
+ * which the request leaves out; counting it would hide a failed fetch of the
+ * copy that was sent. An attachment named as already provided is not carried
+ * either. A message with any attachment not carried is left out, so the next
+ * turn tries it again.
+ */
+export function messageIdsWithAttachmentsInExecuteInput(
+  message: SlackbotV2ApiMessage,
+  contextMessages?: SlackbotV2ApiMessage[]
+): string[] {
+  return executeInputMessages(message, contextMessages)
+    .filter(item =>
+      item.attachments.length > 0
+      && item.attachments.every(attachment =>
+        Boolean(attachment.dataBase64) && !attachment.fetchError
+      )
+    )
+    .map(item => item.id)
+}
+
+/**
+ * The messages whose attachments an execute request for `message` carries:
+ * the earlier ones from the thread context, then `message` itself.
+ */
+function executeInputMessages(
+  message: SlackbotV2ApiMessage,
+  contextMessages?: SlackbotV2ApiMessage[]
+): SlackbotV2ApiMessage[] {
+  return [...(contextMessages ?? []).filter(item => item.id !== message.id), message]
+}
 
 export async function serializeAttachment(
   attachment: Attachment,
@@ -1002,6 +1208,17 @@ type CreateSessionOutcome = {
   pinnedThinkingLevel?: string
   /** The API restarted the thread onto the requested harness. */
   harnessSwitched: boolean
+  /**
+   * The sandbox the session's next execution runs in, when api-rs was asked
+   * (`check_sandbox`) and found the session's sandbox still there, running or
+   * paused (`reusable_sandbox_id`). A sandbox keeps its id, and its files,
+   * through a pause and resume. Not the session's `sandbox_id`: that is its
+   * last assignment, and api-rs replaces a sandbox that is gone only when
+   * the execution starts. Still a prediction: a sandbox lost after the
+   * check, or one that fails to resume, is replaced (`session.sandbox_ready`
+   * names the sandbox the execution ran in).
+   */
+  sandboxId?: string
 }
 
 async function createSession(
@@ -1010,7 +1227,8 @@ async function createSession(
   harnessType?: string,
   defaultHarnessType?: string,
   personaId?: string,
-  message?: SlackbotV2ApiMessage
+  message?: SlackbotV2ApiMessage,
+  checkSandbox = false
 ): Promise<CreateSessionOutcome> {
   const defaultHarness = defaultHarnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
   const requested = harnessType ?? defaultHarness
@@ -1028,7 +1246,8 @@ async function createSession(
     defaultHarness,
     personaId,
     message,
-    harnessType ? 'restart' : undefined
+    harnessType ? 'restart' : undefined,
+    checkSandbox
   )
   if (response.ok) {
     return sessionOutcomeFromResponse(response)
@@ -1054,7 +1273,8 @@ async function createSession(
       undefined,
       personaId,
       message,
-      existingEnabled ? undefined : 'restart'
+      existingEnabled ? undefined : 'restart',
+      checkSandbox
     )
     await ensureApiOk(retry, 'create session')
     return sessionOutcomeFromResponse(retry)
@@ -1075,7 +1295,8 @@ async function postCreateSession(
   defaultHarnessType: string | undefined,
   personaId?: string,
   message?: SlackbotV2ApiMessage,
-  onHarnessConflict?: 'reject' | 'restart'
+  onHarnessConflict?: 'reject' | 'restart',
+  checkSandbox = false
 ): Promise<Response> {
   const fetchFn = options.fetch ?? fetch
   // The conversation name becomes the session principal's display name in
@@ -1097,7 +1318,8 @@ async function postCreateSession(
       ...(conversationName ? { slack_conversation_name: conversationName } : {})
     },
     ...(personaId ? { persona_id: personaId } : {}),
-    ...(onHarnessConflict ? { on_harness_conflict: onHarnessConflict } : {})
+    ...(onHarnessConflict ? { on_harness_conflict: onHarnessConflict } : {}),
+    ...(checkSandbox ? { check_sandbox: true } : {})
   }
   return fetchWithTimeout(
     fetchFn,
@@ -1130,8 +1352,10 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
     )
     const personaModel = rawSlackString(payload, 'persona_model')
     const pinnedThinkingLevel = rawSlackString(payload, 'pinned_thinking_level')
+    const sandboxId = rawSlackString(payload, 'reusable_sandbox_id')
     return {
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
+      ...(sandboxId ? { sandboxId } : {}),
       ...(harnessType ? { harnessType } : {}),
       ...(personaId !== undefined ? { personaId } : {}),
       ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
@@ -1721,13 +1945,12 @@ function isRetryableApiStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500
 }
 
-async function streamSessionNotifications(
+async function openSessionEventBody(
   options: SlackbotV2Options,
   threadId: string,
   afterEventId: number,
-  executionId: string | undefined,
-  onEventId: (eventId: number) => void
-): Promise<AsyncIterable<SlackbotV2RendererSource>> {
+  executionId?: string
+): Promise<ReadableStream<Uint8Array> | null> {
   const fetchFn = options.fetch ?? fetch
   const url = new URL(apiSessionUrl(options, threadId, 'events'))
   url.searchParams.set('after_event_id', String(afterEventId))
@@ -1743,8 +1966,7 @@ async function streamSessionNotifications(
     'stream events'
   )
   await ensureApiOk(response, 'stream events')
-  if (!response.body) return toAsyncIterable([])
-  return parseSessionEventStream(response.body, onEventId)
+  return response.body
 }
 
 export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
@@ -1941,13 +2163,7 @@ function executableAttachments(
   message: SlackbotV2ApiMessage,
   contextMessages?: SlackbotV2ApiMessage[]
 ): SlackbotV2ApiAttachment[] {
-  const attachments: SlackbotV2ApiAttachment[] = []
-  for (const item of contextMessages ?? []) {
-    if (item.id === message.id) continue
-    attachments.push(...item.attachments)
-  }
-  attachments.push(...message.attachments)
-  return attachments
+  return executeInputMessages(message, contextMessages).flatMap(item => item.attachments)
 }
 
 function toCodexInputLineWithStaged(
@@ -2091,7 +2307,7 @@ function codexInputContent(
   generativeUiNote?: string
 ): JsonValue[] {
   const content: JsonValue[] = []
-  const slackSessionContext = slackUploadSessionContext(message.threadId)
+  const slackSessionContext = slackUploadSessionContext(message.threadId, message.id)
   if (slackSessionContext) {
     content.push({ type: 'text', text: slackSessionContext })
   }
@@ -2150,7 +2366,9 @@ function slackUploadCodeModeTool(): string {
     : DEFAULT_SLACK_UPLOAD_CODE_MODE_TOOL
 }
 
-function slackUploadSessionContext(threadId: string): string | undefined {
+const SLACK_MESSAGE_TS_PATTERN = /^\d+\.\d+$/
+
+function slackUploadSessionContext(threadId: string, messageId: string): string | undefined {
   const destination = slackThreadDestination(threadId)
   if (!destination) return undefined
 
@@ -2161,6 +2379,11 @@ function slackUploadSessionContext(threadId: string): string | undefined {
     ...(destination.teamId ? [`- session_context.slack.team_id: ${destination.teamId}`] : []),
     `- session_context.slack.channel_id: ${destination.channelId}`,
     `- session_context.slack.thread_ts: ${destination.threadTs}`,
+    // The message that started this turn, so a link to the request needs no
+    // thread fetch to find it.
+    ...(SLACK_MESSAGE_TS_PATTERN.test(messageId)
+      ? [`- session_context.slack.message_ts: ${messageId}`]
+      : []),
     `- thread_key: ${threadId}`,
     '',
     'Use these exact IDs for Slack file uploads in this thread.',
@@ -2215,6 +2438,8 @@ function slackThreadContextAttachments(
   for (const message of contextMessages ?? []) {
     if (message.id === currentMessage.id) continue
     for (const attachment of message.attachments) {
+      // The thread context above already lists it by name.
+      if (isAttachmentAlreadyProvided(attachment)) continue
       attachments.push({ attachment, message })
     }
   }
@@ -2297,19 +2522,33 @@ type ParsedSessionEvent = {
 }
 
 async function* parseSessionEventStream(
-  stream: ReadableStream<Uint8Array>,
-  onEventId: (eventId: number) => void
-): AsyncIterable<SlackbotV2RendererSource> {
-  for await (const event of parseSseEvents(stream)) {
+  events: AsyncIterable<ParsedSessionEvent>,
+  onEventId: (eventId: number) => void,
+  onInputDelivered?: (sandboxId: string) => Promise<void>
+): AsyncGenerator<SlackbotV2RendererSource, void> {
+  // The sandbox api-rs readied for this execution, which then gets its input.
+  let sandboxId: string | undefined
+  // Reported before the event that shows it is yielded, so the caller has
+  // recorded the delivery by the time it sees the turn end.
+  const inputDelivered = async (): Promise<void> => {
+    if (sandboxId) await onInputDelivered?.(sandboxId)
+  }
+  for await (const event of events) {
     if (typeof event.id === 'number') onEventId(event.id)
+    if (event.event === SESSION_SANDBOX_READY_EVENT) {
+      sandboxId = rawSlackString(sessionEventData(event), 'sandbox_id')
+      continue
+    }
     if (event.event === 'session.output.line') {
+      const terminal = isTerminalCodexOutputLine(event.data)
+      if (terminal && isSuccessfulTurnOutputLine(event.data)) await inputDelivered()
       yield {
         data: event.data,
         event: event.event,
         eventId: event.id,
         eventKind: event.event
       } satisfies RustSessionStreamEvent
-      if (isTerminalCodexOutputLine(event.data)) return
+      if (terminal) return
       continue
     }
     // Steering outcomes let the live renderer restore the assistant status
@@ -2349,6 +2588,7 @@ async function* parseSessionEventStream(
       return
     }
     if (event.event === 'session.execution_completed') {
+      await inputDelivered()
       yield {
         data: sessionEventData(event),
         event: event.event,
@@ -2360,8 +2600,7 @@ async function* parseSessionEventStream(
   }
 }
 
-async function* parseSseEvents(stream: ReadableStream<Uint8Array>): AsyncIterable<ParsedSessionEvent> {
-  const reader = stream.getReader()
+async function* parseSseEvents(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncIterable<ParsedSessionEvent> {
   // Tracks the underlying network connection. Each open stream occupies one
   // slot of Bun's global fetch pool (BUN_CONFIG_MAX_HTTP_REQUESTS, default
   // 256); the 2026-07-06 incident wedged Slackbot by leaking one abandoned
@@ -2407,17 +2646,8 @@ async function* parseSseEvents(stream: ReadableStream<Uint8Array>): AsyncIterabl
       }
     }
 
-    buffer += decoder.decode()
-    if (buffer) {
-      const emitted = parseSseLine(buffer, { data, eventId, eventName })
-      data = emitted.state.data
-      eventId = emitted.state.eventId
-      eventName = emitted.state.eventName
-      if (emitted.event) yield emitted.event
-    }
-    if (data.length > 0) {
-      yield { data: data.join('\n'), event: eventName, id: eventId }
-    }
+    // Only a blank line commits an SSE frame. A truncated tail is replayed
+    // from the preceding complete event on the next connection.
   } finally {
     // Runs when a consumer abandons this generator early — typically
     // parseSessionEventStream returning on a terminal event. Cancelling the
@@ -2483,6 +2713,35 @@ function isTerminalCodexOutputLine(line: string): boolean {
     payload.method === 'error' ||
     payload.method === 'turn/completed'
   )
+}
+
+/** The turn statuses api-rs completes an execution on (`turn_completion_status`). */
+const SUCCESSFUL_TURN_STATUSES = new Set(['completed', 'succeeded', 'success'])
+
+/**
+ * Whether an output line is the harness ending a turn that succeeded. The
+ * stream ends on this line, before api-rs reports the execution's own end, so
+ * it is read here the way api-rs reads it: `turn/completed` also ends a turn
+ * that failed (`status: "failed"`, which api-rs records as
+ * `session.execution_failed`) or was interrupted (`session.execution_cancelled`).
+ * Only a status that says the turn succeeded counts. A line without one does
+ * not, and neither does a line that only reports an error.
+ */
+function isSuccessfulTurnOutputLine(line: string): boolean {
+  let payload: unknown
+  try {
+    payload = JSON.parse(line)
+  } catch {
+    return false
+  }
+  if (!isJsonObject(payload)) return false
+  if (payload.method !== 'turn/completed' && payload.type !== 'turn.completed') return false
+  const params = isJsonObject(payload.params) ? payload.params : undefined
+  // The places api-rs looks for the status, in its order.
+  const status = [payload.turn, params?.turn, payload, params]
+    .map(holder => (isJsonObject(holder) ? holder.status : undefined))
+    .find(value => typeof value === 'string')
+  return typeof status === 'string' && SUCCESSFUL_TURN_STATUSES.has(status)
 }
 
 function sessionEventData(event: ParsedSessionEvent): unknown {

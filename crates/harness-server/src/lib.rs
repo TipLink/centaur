@@ -11,6 +11,7 @@ pub mod protocol;
 mod sandbox_context;
 mod server;
 mod session_prompt;
+mod session_store;
 mod traits;
 mod turn;
 mod turn_trace;

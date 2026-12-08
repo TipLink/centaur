@@ -256,7 +256,7 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
     Some(RemoteChannel {
         id: id.to_owned(),
         name: name.to_owned(),
-        private: channel.get("is_private") == Some(&Value::Bool(true)),
+        private: channel.get("is_private") != Some(&Value::Bool(false)),
         archived: channel.get("is_archived") == Some(&Value::Bool(true)),
     })
 }
@@ -326,7 +326,7 @@ mod tests {
             "conversations.list" if !form.contains_key("cursor") => json!({
                 "ok": true,
                 "channels": [
-                    {"id": "C2", "name": "zeta"},
+                    {"id": "C2", "name": "zeta", "is_private": false},
                     {"id": "C4", "name": "malformed"},
                     {"id": "D9", "name": "direct"}
                 ],
@@ -336,7 +336,7 @@ mod tests {
                 "ok": true,
                 "channels": [
                     {"id": "C1", "name": "Alpha", "is_private": true},
-                    {"id": "C3", "name": "old", "is_archived": true}
+                    {"id": "C3", "name": "old", "is_archived": true, "is_private": false}
                 ]
             }),
             "conversations.members" if form.get("channel").is_some_and(|c| c == "C1") => {
@@ -439,7 +439,7 @@ mod tests {
                 row(
                     "C4",
                     "malformed",
-                    [false, false, true],
+                    [true, false, true],
                     &[],
                     Some("Slack conversations.members returned no members array")
                 ),

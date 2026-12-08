@@ -1,0 +1,1177 @@
+diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
+index 297bdb31..9ee2d28f 100644
+--- a/crates/centaur-api-server/src/error.rs
++++ b/crates/centaur-api-server/src/error.rs
+@@ -165,6 +165,14 @@ impl IntoResponse for ApiError {
+             body["existing_principal"] = json!(existing);
+             body["requested_principal"] = json!(requested);
+         }
++        if let Self::Runtime(SessionRuntimeError::Store(SessionStoreError::ExecutionActive {
++            execution_id,
++            ..
++        })) = &self
++        {
++            body["code"] = json!("execution_active");
++            body["execution_id"] = json!(execution_id);
++        }
+         if matches!(&self, Self::BotAccessDenied(_)) {
+             body["code"] = json!("bot_access_denied");
+         }
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 383e808b..6d4ba761 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -163,6 +163,77 @@ mod tests {
+         )
+     }
+ 
++    #[tokio::test]
++    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
++        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
++            .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
++        else {
++            return;
++        };
++        let store = PgSessionStore::connect(&url).await.unwrap();
++        store
++            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
++            .await
++            .unwrap();
++        let key = centaur_session_core::ThreadKey::parse(format!(
++            "test:execute-{}",
++            uuid::Uuid::new_v4()
++        ))
++        .unwrap();
++        store
++            .create_or_get_session(
++                &key,
++                &centaur_session_core::HarnessType::Codex,
++                None,
++                json!({}),
++                Default::default(),
++            )
++            .await
++            .unwrap();
++        let owner = store
++            .create_execution(&key, Some("first"), json!({}))
++            .await
++            .unwrap()
++            .execution
++            .execution_id;
++        store.mark_execution_running(&owner).await.unwrap();
++        let app = build_router_with_runtime(
++            store,
++            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
++        );
++        for (idempotency_key, expected) in
++            [("first", StatusCode::OK), ("second", StatusCode::CONFLICT)]
++        {
++            let response = app
++                .clone()
++                .oneshot(
++                    Request::builder()
++                        .method(Method::POST)
++                        .uri(format!("/api/session/{}/execute", key.as_str()))
++                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
++                        .header(header::CONTENT_TYPE, "application/json")
++                        .body(Body::from(
++                            json!({"idempotency_key": idempotency_key, "input_lines": ["{}"]})
++                                .to_string(),
++                        ))
++                        .unwrap(),
++                )
++                .await
++                .unwrap();
++            let status = response.status();
++            let body: Value =
++                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
++                    .unwrap();
++            assert_eq!(status, expected, "{body}");
++            assert_eq!(body["execution_id"], owner);
++            if status == StatusCode::OK {
++                assert_eq!(body["created"], false);
++            } else {
++                assert_eq!(body["code"], "execution_active");
++            }
++        }
++    }
++
+     #[tokio::test]
+     async fn metrics_endpoint_renders_http_request_metrics() {
+         let pool =
+diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
+index 49cb0ca3..bc8c8dc6 100644
+--- a/crates/centaur-session-sqlx/src/lib.rs
++++ b/crates/centaur-session-sqlx/src/lib.rs
+@@ -465,8 +465,7 @@ impl PgSessionStore {
+         request: Value,
+     ) -> Result<CreateExecutionResult, SessionStoreError> {
+         let execution_id = prefixed_id("exe");
+-        let row = sqlx::query_as::<_, CreateExecutionRow>(
+-            r#"
++        let insert = r#"
+             insert into session_executions
+                 (execution_id, thread_key, idempotency_key, status, metadata, request)
+             values ($1, $2, $3, $4, $5, $6)
+@@ -490,18 +489,38 @@ impl PgSessionStore {
+                 updated_at,
+                 started_at,
+                 completed_at
+-            "#,
+-        )
+-        .bind(&execution_id)
+-        .bind(thread_key.as_str())
+-        .bind(idempotency_key)
+-        .bind(ExecutionStatus::Queued.as_ref())
+-        .bind(metadata)
+-        .bind(request)
+-        .fetch_one(&self.pool)
+-        .await?;
+-
+-        row.try_into()
++            "#;
++        loop {
++            let result = sqlx::query_as::<_, CreateExecutionRow>(insert)
++                .bind(&execution_id)
++                .bind(thread_key.as_str())
++                .bind(idempotency_key)
++                .bind(ExecutionStatus::Queued.as_ref())
++                .bind(&metadata)
++                .bind(&request)
++                .fetch_one(&self.pool)
++                .await;
++            match result {
++                Ok(row) => return row.try_into(),
++                Err(sqlx::Error::Database(err))
++                    if err.code().as_deref() == Some("23505")
++                        && err.constraint() == Some("session_executions_one_active_idx") =>
++                {
++                    // The conflicting turn can finish between INSERT and SELECT.
++                    // Try admission again if it did, or replay a concurrent same-key insert.
++                    if let Some(active) = self.active_execution_for_thread(thread_key).await?
++                        && (idempotency_key.is_none()
++                            || active.idempotency_key.as_deref() != idempotency_key)
++                    {
++                        return Err(SessionStoreError::ExecutionActive {
++                            thread_key: thread_key.as_str().to_owned(),
++                            execution_id: active.execution_id,
++                        });
++                    }
++                }
++                Err(error) => return Err(error.into()),
++            }
++        }
+     }
+ 
+     pub async fn execution_request(&self, execution_id: &str) -> Result<Value, SessionStoreError> {
+@@ -2809,6 +2828,15 @@ mod tests {
+             .await
+             .expect("replay idempotent execution request");
+ 
++        let conflict = store
++            .create_execution(&thread_key, Some("slack-message-2"), json!({}))
++            .await;
++        assert!(matches!(
++            conflict,
++            Err(crate::SessionStoreError::ExecutionActive { execution_id, .. })
++                if execution_id == first.execution.execution_id
++        ));
++
+         assert!(first.created);
+         assert!(!replay.created);
+         assert_eq!(replay.execution.execution_id, first.execution.execution_id);
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 6b5b4099..315ab785 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -57,16 +57,19 @@ import { slackUserIdForMessage } from './slack-user'
+ import {
+   attachmentAlreadyProvided,
+   collectInitialContext,
++  conflictingExecutionId,
+   dispatchSlackBlockAction,
+   fetchWithTimeout,
+   forwardToSessionApi,
+   harnessRestartPreamble,
+   interruptSessionExecution,
++  isRetryableEventStreamError,
+   isRetryableSessionApiError,
+   isSessionPrincipalAdmissionDenied,
+   isSlackFileUrl,
+   NON_SLACK_FILE_URL_ERROR,
+   openSessionEventStream,
++  renderRetryDelayMs,
+   namesProvidedAttachments,
+   serializeAttachment,
+   serializeMessageLinks,
+@@ -229,8 +232,6 @@ const RENDER_LEASE_REFRESH_INTERVAL_MS = 60 * 1000
+ const RENDER_RECOVERY_MAX_OBLIGATION_AGE_MS = 24 * 60 * 60 * 1000
+ const RENDER_RECOVERY_THREAD_TIMEOUT_MS = 2 * 60 * 1000
+ const RENDER_RECOVERY_MAX_THREAD_FAILURES = 5
+-const RENDER_RETRY_INITIAL_DELAY_MS = 250
+-const RENDER_RETRY_MAX_DELAY_MS = 5_000
+ const ASSISTANT_STATUS_MAX_CHARS = 50
+ // Outlives render recovery, which only replays obligations up to a day old.
+ const PROGRESS_UPDATE_DEDUPE_TTL_MS = 2 * 24 * 60 * 60 * 1000
+@@ -2431,6 +2432,7 @@ async function syncThreadMessageToSession(
+       : undefined
+   const forwardInput: ForwardSessionInput = {
+     afterEventId: lastEventId,
++    ownsRender: async () => (await thread.state)?.renderObligation?.executionId === forwardInput.executionId,
+     executeContextMessages:
+       shouldStartExecution && shouldIncludeContext ? candidateMessages : undefined,
+     executeMessage: shouldStartExecution ? serializedMessage : undefined,
+@@ -2567,34 +2569,76 @@ async function syncThreadMessageToSession(
+     })
+   }
+ 
+-  // The steer outcome api-rs reported for this message, when it was meant to
+-  // steer the active turn.
+   let steering: SlackbotV2AppendSteering | undefined
+   let queuedPendingTurn = false
++  let skipExecute = false
++
++  const provisionalTurnMessageId = state.renderObligation?.message.id ?? serializedMessage.id
++
++  // Reuse the durable owner and its starting cursor. If this process never
++  // recorded the execution, the execution-scoped feed can replay it from zero.
++  const keepRenderOwner = async (
++    executionId: string | undefined,
++    update: Partial<SlackbotV2ThreadState> = {}
++  ): Promise<void> => {
++    const latest = (await thread.state) ?? {}
++    let obligation = latest.renderObligation
++    if (!obligation && executionId && state.renderObligation?.executionId !== executionId) {
++      const owner = candidateMessages.find(item => item.id === state.activeTurnMessageId)
++      obligation = { executionId, afterEventId: 0, message: owner ?? serializedMessage }
++      await indexRenderObligation(input.state, { options: input.options, threadId: thread.id, trace })
++    }
++    if (obligation) {
++      await thread.setState({
++        ...update,
++        activeExecution: true,
++        activeTurnMessageId: obligation.message.id,
++        ...(!latest.renderObligation ? { renderObligation: obligation } : {})
++      })
++      backgroundWaitUntil(recoverRenderObligationsWithRetry(thread, input))
++    } else {
++      // The original render may have finished while the append was in flight.
++      const provisional = shouldStartExecution && latest.activeTurnMessageId === provisionalTurnMessageId
++      await thread.setState({ ...update, ...(provisional ? { activeExecution: false, activeTurnMessageId: null } : {}) })
++      if (provisional && assistantStatusVisible) await setAssistantStatus(thread, '', input.options, trace)
++    }
++  }
++
+   const commitMessagesAppended = async (
+     result: { steering?: SlackbotV2AppendSteering } = {}
+   ): Promise<void> => {
+-    const steersThisMessage =
+-      !shouldStartExecution
+-      && input.mode === 'execute'
+-      && messagesToAppend.some(item => item.id === message.id)
+-    if (steersThisMessage) steering = result.steering
+-    queuedPendingTurn = steersThisMessage && steerNeedsOwnTurn(result.steering)
+     const latest = (await thread.state) ?? {}
++    if (input.mode === 'execute' && messagesToAppend.some(item => item.id === message.id)) {
++      steering = result.steering
++    }
++    const handled = steering?.status === 'delivered' || steering?.status === 'delivery_unknown'
++    queuedPendingTurn = steerNeedsOwnTurn(steering) &&
++      (!shouldStartExecution || !!steering?.execution_id || !!latest.renderObligation)
++    skipExecute = handled || queuedPendingTurn
++    const latestExecutedIds = new Set(latest.executedMessageIds ?? [])
++    if (handled) latestExecutedIds.add(message.id)
+     const latestMessageIds = new Set(latest.forwardedMessageIds ?? [])
+     for (const item of messagesToAppend) latestMessageIds.add(item.id)
+     const steeringReactionAck = input.steeringReactionAck
+     const holdSteeringReaction =
+-      steeringReactionAck !== undefined && latest.activeExecution === true
++      steeringReactionAck !== undefined && latest.activeExecution === true && !shouldStartExecution
+     // Queue the turn before marking the message forwarded, so no crash can
+     // leave it forwarded yet unanswered.
+     if (queuedPendingTurn) await enqueuePendingTurn(thread, message, input, trace)
+-    await thread.setState({
++    const update = {
+       ...(stickyOverridesUpdate ?? {}),
++      ...(handled ? { executedMessageIds: Array.from(latestExecutedIds).slice(-1000) } : {}),
+       forwardedMessageIds: Array.from(latestMessageIds).slice(-1000),
+       historyForwarded: latest.historyForwarded || (shouldIncludeContext && !contextDegraded),
+-      lastEventId
+-    })
++      lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId)
++    }
++    const detached = steering?.execution_id && latest.renderObligation?.executionId === steering.execution_id
++      && !(await input.state.get(renderRecoveryLeaseKey(thread.id)))
++    if (skipExecute && (shouldStartExecution || detached)) {
++      await keepRenderOwner(steering?.execution_id, update)
++    } else {
++      await thread.setState(update)
++    }
+     if (holdSteeringReaction) {
+       input.steeringReactions.hold(steeringReactionAck)
+       input.steeringReactionAck = undefined
+@@ -2731,10 +2775,14 @@ async function syncThreadMessageToSession(
+   let responseContextBlock: SlackContextBlock | undefined
+   let stoppedBeforeExecute = false
+   try {
+-    await thread.setState({ activeExecution: true, activeTurnMessageId: serializedMessage.id })
++    await thread.setState({
++      activeExecution: true,
++      activeTurnMessageId: provisionalTurnMessageId
++    })
+     traceLog(input.options, 'slackbotv2_forward_active_execution_marked', trace)
+     await forwardToSessionApi(input.options, forwardInput, {
+       shouldExecute: async () => {
++        if (skipExecute) return false
+         const latest = (await thread.state) ?? {}
+         stoppedBeforeExecute = stopRequestedFor(latest, message)
+           || (input.proactive === true && proactiveMuted(latest))
+@@ -2824,6 +2872,11 @@ async function syncThreadMessageToSession(
+       onSessionRestarted: handleSessionRestarted
+     })
+     finishSteeringReaction(input, trace)
++    if (skipExecute) {
++      if (queuedPendingTurn) schedulePendingTurns(thread, input, trace)
++      recordForward(input.mode, 'complete', traceStartedAtMs)
++      return input.pendingTurn && queuedPendingTurn ? 'deferred' : undefined
++    }
+     if (stoppedBeforeExecute) {
+       const latest = (await thread.state) ?? {}
+       const latestExecutedMessageIds = new Set(latest.executedMessageIds ?? [])
+@@ -2862,6 +2915,15 @@ async function syncThreadMessageToSession(
+     // The live render is not happening; let the recovery sweep claim the
+     // obligation (if one was committed) as soon as it scans.
+     await renderLease.release?.()
++    const executionId = conflictingExecutionId(error)
++    if (executionId) {
++      await enqueuePendingTurn(thread, message, input, trace)
++      await keepRenderOwner(executionId)
++      schedulePendingTurns(thread, input, trace)
++      finishSteeringReaction(input, trace)
++      recordForward(input.mode, 'execution_active', traceStartedAtMs)
++      return input.pendingTurn ? 'deferred' : undefined
++    }
+     const latest = (await thread.state) ?? {}
+     await thread.setState({
+       activeExecution: false,
+@@ -3061,7 +3123,7 @@ async function renderExecutionAttempt(
+     // otherwise be misclassified as retryable session API errors and re-render
+     // the whole stream instead of posting the durable final answer.
+     const answerLost = slackAnswerLost(error)
+-    if (error instanceof UserInputRenderError || (answerLost === undefined && isRetryableSessionApiError(error))) {
++    if (error instanceof UserInputRenderError || (answerLost === undefined && isRetryableEventStreamError(error))) {
+       retry = true
+       outcome = 'retry'
+       traceLog(
+@@ -3263,7 +3325,7 @@ const FALLBACK_OPEN_MAX_ATTEMPTS = 4
+  * guarantee. Returns null when nothing could be delivered.
+  */
+ async function renderFallbackFinalAnswer(
+-  thread: Thread,
++  thread: Thread<SlackbotV2ThreadState>,
+   options: SlackbotV2Options,
+   source: {
+     afterEventId: number
+@@ -3278,6 +3340,8 @@ async function renderFallbackFinalAnswer(
+   const startedAtMs = nowMs()
+   let outcome = 'error'
+   let lastEventId = source.afterEventId
++  const ownsRender = async () => !source.executionId ||
++    (await thread.state)?.renderObligation?.executionId === source.executionId
+   try {
+     let stream: AsyncIterable<SlackbotV2RendererSource> | undefined
+     for (let attempt = 0; ; attempt++) {
+@@ -3285,6 +3349,7 @@ async function renderFallbackFinalAnswer(
+         stream = await openSessionEventStream(options, {
+           afterEventId: source.afterEventId,
+           executionId: source.executionId,
++          ownsRender,
+           onEventId: eventId => {
+             lastEventId = Math.max(lastEventId, eventId)
+           },
+@@ -3293,7 +3358,7 @@ async function renderFallbackFinalAnswer(
+         })
+         break
+       } catch (error) {
+-        if (!isRetryableSessionApiError(error) || attempt + 1 >= FALLBACK_OPEN_MAX_ATTEMPTS) {
++        if (!isRetryableEventStreamError(error) || attempt + 1 >= FALLBACK_OPEN_MAX_ATTEMPTS) {
+           throw error
+         }
+         await sleep(renderRetryDelayMs(attempt))
+@@ -3311,6 +3376,11 @@ async function renderFallbackFinalAnswer(
+     for await (const _chunk of chatStream) {
+       void _chunk
+     }
++    // Losing ownership can end the replay with only part of the answer.
++    if (!(await ownsRender())) {
++      outcome = 'superseded'
++      return { lastEventId }
++    }
+     const capturedText = fallback.text()
+     if (!capturedText && !fallback.isInterrupted()) {
+       outcome = 'empty'
+@@ -3449,10 +3519,12 @@ function scheduleRenderObligationRecovery(
+   )
+ }
+ 
++type RenderRecoveryTarget = Chat<Record<string, Adapter>, SlackbotV2ThreadState> | Thread<SlackbotV2ThreadState>
++
+ async function recoverRenderObligationsWithRetry(
+-  chat: Chat<Record<string, Adapter>, SlackbotV2ThreadState>,
++  target: RenderRecoveryTarget,
+   runner: PendingTurnRunner,
+-  stateConnected: Promise<void>
++  stateConnected?: Promise<void>
+ ): Promise<void> {
+   const { options } = runner
+   // Wait for the startup Postgres connection before scanning for obligations.
+@@ -3461,7 +3533,7 @@ async function recoverRenderObligationsWithRetry(
+   let attempt = 0
+   while (true) {
+     try {
+-      const deferredCount = await recoverRenderObligations(chat, runner, failureCounts)
++      const deferredCount = await recoverRenderObligations(target, runner, failureCounts)
+       if (deferredCount === 0) return
+       const delayMs = renderRetryDelayMs(attempt)
+       attempt += 1
+@@ -3488,15 +3560,19 @@ async function recoverRenderObligationsWithRetry(
+ }
+ 
+ async function recoverRenderObligations(
+-  chat: Chat<Record<string, Adapter>, SlackbotV2ThreadState>,
++  target: RenderRecoveryTarget,
+   runner: PendingTurnRunner,
+   failureCounts: Map<string, number>
+ ): Promise<number> {
+   const { options, state } = runner
+   const startedAtMs = nowMs()
+-  await chat.initialize()
+-  const indexedThreadIds = await state.getList<string>(RENDER_OBLIGATION_INDEX_KEY)
+-  const threadIds = Array.from(new Set(indexedThreadIds))
++  let threadIds: string[]
++  if (target instanceof Chat) {
++    await target.initialize()
++    threadIds = Array.from(new Set(await state.getList<string>(RENDER_OBLIGATION_INDEX_KEY)))
++  } else {
++    threadIds = [target.id]
++  }
+   const maxObligationAgeMs =
+     options.renderRecoveryMaxObligationAgeMs ?? RENDER_RECOVERY_MAX_OBLIGATION_AGE_MS
+   const timeoutMs = options.renderRecoveryThreadTimeoutMs ?? RENDER_RECOVERY_THREAD_TIMEOUT_MS
+@@ -3517,7 +3593,7 @@ async function recoverRenderObligations(
+ 
+   for (const threadId of threadIds) {
+     try {
+-      const thread = chat.thread(threadId)
++      const thread = target instanceof Chat ? target.thread(threadId) : target
+       const threadState = await thread.state
+       const obligation = threadState?.renderObligation
+       if (!obligation) {
+@@ -3601,7 +3677,7 @@ async function recoverRenderObligations(
+       // Race a deadline; on timeout move on and leave the attempt running
+       // detached - it may still finish and clear the obligation, which is why
+       // the lease is renewed until the detached attempt actually settles.
+-      const recovery = recoverRenderObligation(chat, runner, threadId, obligation)
++      const recovery = recoverRenderObligation(thread, runner, obligation)
+         .finally(releaseLease)
+       let outcome: { timedOut: true } | { timedOut: false; deferred: boolean }
+       let timeout: ReturnType<typeof setTimeout> | undefined
+@@ -3690,12 +3766,15 @@ async function recoverRenderObligations(
+ }
+ 
+ async function recoverRenderObligation(
+-  chat: Chat<Record<string, Adapter>, SlackbotV2ThreadState>,
++  thread: Thread<SlackbotV2ThreadState>,
+   runner: PendingTurnRunner,
+-  threadId: string,
+   obligation: SlackbotV2RenderObligation
+ ): Promise<boolean> {
+   const { options } = runner
++  const threadId = thread.id
++  // A live renderer may have finished after the sweep read its obligation
++  // and before this attempt acquired the lease.
++  if ((await thread.state)?.renderObligation?.executionId !== obligation.executionId) return false
+   const trace: SlackbotV2Trace = {
+     includeContext: false,
+     messageId: obligation.message.id,
+@@ -3704,7 +3783,6 @@ async function recoverRenderObligation(
+     startedAtMs: nowMs(),
+     threadId
+   }
+-  const thread = chat.thread(threadId)
+   // Replay from the obligation's starting position, not the thread's
+   // lastEventId: the failed render may have consumed events (including the
+   // terminal result) past which a resumed stream would never see the final
+@@ -3713,6 +3791,7 @@ async function recoverRenderObligation(
+   const input: ForwardSessionInput = {
+     afterEventId: obligation.afterEventId,
+     executionId: obligation.executionId,
++    ownsRender: async () => (await thread.state)?.renderObligation?.executionId === obligation.executionId,
+     messages: [],
+     onEventId: eventId => {
+       lastEventId = Math.max(lastEventId, eventId)
+@@ -3728,7 +3807,7 @@ async function recoverRenderObligation(
+   try {
+     openedStream = await openSessionEventStream(options, input)
+   } catch (error) {
+-    const retryable = isRetryableSessionApiError(error)
++    const retryable = isRetryableEventStreamError(error)
+     traceLog(options, 'slackbotv2_render_recovery_deferred', trace, {
+       error: errorMessage(error),
+       last_event_id: lastEventId,
+@@ -3762,8 +3841,7 @@ async function recoverRenderObligation(
+   try {
+     await thread.setState({
+       activeExecution: true,
+-      activeTurnMessageId: obligation.message.id,
+-      lastEventId
++      activeTurnMessageId: obligation.message.id
+     })
+     const streamResult = await renderRecoveredExecutionStream(
+       thread,
+@@ -3882,7 +3960,10 @@ async function recoverRenderObligation(
+       lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
+       ...(finalized ? { renderObligation: null } : {})
+     })
+-    if (finalized) schedulePendingTurns(thread, runner, trace)
++    if (finalized) {
++      await runner.steeringReactions.completeThread(thread.id, trace)
++      schedulePendingTurns(thread, runner, trace)
++    }
+     traceLog(options, 'slackbotv2_render_recovery_finalized', trace, {
+       execution_owned: owned,
+       obligation_cleared: finalized,
+@@ -4635,7 +4716,7 @@ async function* streamSessionAfterHandoff(
+     traceLog(options, 'slackbotv2_forward_failed', input.trace, {
+       error: errorMessage(error)
+     })
+-    if (isRetryableSessionApiError(error)) throw error
++    if (isRetryableEventStreamError(error)) throw error
+     yield sessionStreamError(error)
+     return
+   }
+@@ -5593,10 +5674,6 @@ function fallbackRendererOptions(options: SlackbotV2Options): CodexAppServerToCh
+   }
+ }
+ 
+-function renderRetryDelayMs(attempt: number): number {
+-  return Math.min(RENDER_RETRY_INITIAL_DELAY_MS * 2 ** attempt, RENDER_RETRY_MAX_DELAY_MS)
+-}
+-
+ async function sleep(ms: number): Promise<void> {
+   await new Promise(resolve => setTimeout(resolve, ms))
+ }
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index c5b6c09b..54f15e5c 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -1,4 +1,5 @@
+ import { createHash } from 'node:crypto'
++import { setTimeout as sleep } from 'node:timers/promises'
+ import type { RustSessionStreamEvent } from '@centaur/harness-events'
+ import { supportsNativeUserInput } from './channel-user-policy'
+ import { isRetryableCodexErrorNotification } from '@centaur/rendering'
+@@ -32,7 +33,6 @@ import {
+   isJsonObject,
+   nowMs,
+   stringValue,
+-  toAsyncIterable,
+   traceLog
+ } from './utils'
+ 
+@@ -63,10 +63,48 @@ export class SessionApiError extends Error {
+   }
+ }
+ 
++const TRANSPORT_ERRORS = new Set([
++  'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'UND_ERR_SOCKET',
++  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
++  'ERR_STREAM_PREMATURE_CLOSE', 'ConnectionClosed', 'SocketError'
++])
++
++const TRANSPORT_MESSAGE = /\b(?:premature (?:eof|close)|unexpected (?:eof|end of (?:file|stream))|connection reset|socket hang up|ECONNRESET)\b/i
++
+ export function isRetryableSessionApiError(error: unknown): boolean {
+   if (error instanceof SessionApiError) return error.retryable
+-  if (!(error instanceof Error)) return false
+-  return error.name === 'AbortError' || error.name === 'TypeError'
++  return error instanceof Error && (error.name === 'AbortError' || error.name === 'TypeError')
++}
++
++// GET /events can replay a transport failure. Repeating POST /messages after a
++// lost response could deliver the same steer again.
++export function isRetryableEventStreamError(error: unknown): boolean {
++  const seen = new Set<object>()
++  while (typeof error === 'object' && error !== null && !seen.has(error)) {
++    if (error instanceof SessionApiError) return error.retryable
++    seen.add(error)
++    const { name, code, message, cause } = error as NodeJS.ErrnoException
++    if (name === 'AbortError' || name === 'TypeError' || TRANSPORT_ERRORS.has(name)
++      || (code && TRANSPORT_ERRORS.has(code)) || TRANSPORT_MESSAGE.test(message ?? '')) {
++      return true
++    }
++    error = cause
++  }
++  return false
++}
++
++export function renderRetryDelayMs(attempt: number): number {
++  return Math.min(250 * 2 ** attempt, 5_000)
++}
++
++export function conflictingExecutionId(error: unknown): string | undefined {
++  if (!(error instanceof SessionApiError) || error.action !== 'execute session' || error.status !== 409) return
++  try {
++    const body: unknown = JSON.parse(error.body)
++    if (isJsonObject(body) && body.code === 'execution_active') return stringValue(body.execution_id)
++  } catch {
++    // Other conflicts follow the ordinary handoff error path.
++  }
+ }
+ 
+ export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
+@@ -113,7 +151,10 @@ async function recordSessionApiOperation<T>(
+   try {
+     return await withTimeout(timeoutAction, timeoutMs, fn)
+   } catch (error) {
+-    outcome = isRetryableSessionApiError(error) ? 'retryable_error' : 'error'
++    const retryable = operation === 'open_event_stream'
++      ? isRetryableEventStreamError(error)
++      : isRetryableSessionApiError(error)
++    outcome = retryable ? 'retryable_error' : 'error'
+     throw error
+   } finally {
+     slackbotMetrics.sessionApiOperations.inc({ operation, outcome })
+@@ -833,28 +874,70 @@ export async function openSessionEventStream(
+   options: SlackbotV2Options,
+   input: Pick<
+     ForwardSessionInput,
+-    'afterEventId' | 'executionId' | 'onEventId' | 'onInputDelivered' | 'threadId' | 'trace'
++    'afterEventId' | 'executionId' | 'onEventId' | 'onInputDelivered' | 'ownsRender' | 'threadId' | 'trace'
+   >
+ ): Promise<AsyncIterable<SlackbotV2RendererSource>> {
+-  const streamStartedAtMs = nowMs()
+-  const stream = await recordSessionApiOperation('open_event_stream', () =>
+-    streamSessionNotifications(
+-      options,
+-      input.threadId,
+-      input.afterEventId,
+-      input.executionId,
+-      input.onEventId,
+-      input.onInputDelivered
+-    ),
++  const open = (afterEventId: number) => recordSessionApiOperation('open_event_stream', () =>
++    openSessionEventBody(options, input.threadId, afterEventId, input.executionId),
+     sessionApiTimeoutMs(options),
+     'stream events'
+   )
++  const started = nowMs()
++  let reader = (await open(input.afterEventId))?.getReader()
++  let closed = false
+   traceLog(options, 'slackbotv2_session_events_opened', input.trace, {
+     after_event_id: input.afterEventId,
+     execution_id: input.executionId,
+-    phase_ms: elapsedMs(streamStartedAtMs)
++    phase_ms: elapsedMs(started)
+   })
+-  return stream
++
++  // Resume the transport inside the same parser and Slack renderer. The input
++  // cursor stays at the obligation's start for a fresh render or durable fallback.
++  async function* events(): AsyncIterable<ParsedSessionEvent> {
++    let cursor = input.afterEventId
++    for (let attempt = 0; !closed; attempt++) {
++      try {
++        if (attempt > 0) {
++          reader = (await open(cursor))?.getReader()
++          if (closed) {
++            await reader?.cancel()
++            return
++          }
++        }
++        if (reader) {
++          for await (const event of parseSseEvents(reader)) {
++            if (event.id !== undefined) cursor = Math.max(cursor, event.id)
++            yield event
++          }
++        }
++        if (closed || !input.executionId) return
++        // A scoped response ends at a terminal event. The parser stops there
++        // itself, so reaching EOF here means the response was cut short.
++      } catch (error) {
++        if (closed) return
++        if (!input.executionId || !isRetryableEventStreamError(error)) throw error
++      }
++      const delayMs = renderRetryDelayMs(attempt)
++      traceLog(options, 'slackbotv2_session_events_reconnecting', input.trace, {
++        after_event_id: cursor, execution_id: input.executionId, retry_delay_ms: delayMs
++      })
++      await sleep(delayMs)
++      if (closed || (input.ownsRender && !(await input.ownsRender()))) return
++    }
++  }
++  const parsed = parseSessionEventStream(events(), input.onEventId, input.onInputDelivered)
++  return {
++    [Symbol.asyncIterator]: () => ({
++      next: () => parsed.next(),
++      async return() {
++        // A generator queues return() behind a pending next(). Notify the
++        // reconnect loop immediately and unblock any read already in progress.
++        closed = true
++        await reader?.cancel().catch(() => {})
++        return parsed.return(undefined)
++      }
++    })
++  }
+ }
+ 
+ export async function interruptSessionExecution(
+@@ -1862,14 +1945,12 @@ function isRetryableApiStatus(status: number): boolean {
+   return status === 408 || status === 425 || status === 429 || status >= 500
+ }
+ 
+-async function streamSessionNotifications(
++async function openSessionEventBody(
+   options: SlackbotV2Options,
+   threadId: string,
+   afterEventId: number,
+-  executionId: string | undefined,
+-  onEventId: (eventId: number) => void,
+-  onInputDelivered?: (sandboxId: string) => Promise<void>
+-): Promise<AsyncIterable<SlackbotV2RendererSource>> {
++  executionId?: string
++): Promise<ReadableStream<Uint8Array> | null> {
+   const fetchFn = options.fetch ?? fetch
+   const url = new URL(apiSessionUrl(options, threadId, 'events'))
+   url.searchParams.set('after_event_id', String(afterEventId))
+@@ -1885,8 +1966,7 @@ async function streamSessionNotifications(
+     'stream events'
+   )
+   await ensureApiOk(response, 'stream events')
+-  if (!response.body) return toAsyncIterable([])
+-  return parseSessionEventStream(response.body, onEventId, onInputDelivered)
++  return response.body
+ }
+ 
+ export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
+@@ -2442,10 +2522,10 @@ type ParsedSessionEvent = {
+ }
+ 
+ async function* parseSessionEventStream(
+-  stream: ReadableStream<Uint8Array>,
++  events: AsyncIterable<ParsedSessionEvent>,
+   onEventId: (eventId: number) => void,
+   onInputDelivered?: (sandboxId: string) => Promise<void>
+-): AsyncIterable<SlackbotV2RendererSource> {
++): AsyncGenerator<SlackbotV2RendererSource, void> {
+   // The sandbox api-rs readied for this execution, which then gets its input.
+   let sandboxId: string | undefined
+   // Reported before the event that shows it is yielded, so the caller has
+@@ -2453,7 +2533,7 @@ async function* parseSessionEventStream(
+   const inputDelivered = async (): Promise<void> => {
+     if (sandboxId) await onInputDelivered?.(sandboxId)
+   }
+-  for await (const event of parseSseEvents(stream)) {
++  for await (const event of events) {
+     if (typeof event.id === 'number') onEventId(event.id)
+     if (event.event === SESSION_SANDBOX_READY_EVENT) {
+       sandboxId = rawSlackString(sessionEventData(event), 'sandbox_id')
+@@ -2520,8 +2600,7 @@ async function* parseSessionEventStream(
+   }
+ }
+ 
+-async function* parseSseEvents(stream: ReadableStream<Uint8Array>): AsyncIterable<ParsedSessionEvent> {
+-  const reader = stream.getReader()
++async function* parseSseEvents(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncIterable<ParsedSessionEvent> {
+   // Tracks the underlying network connection. Each open stream occupies one
+   // slot of Bun's global fetch pool (BUN_CONFIG_MAX_HTTP_REQUESTS, default
+   // 256); the 2026-07-06 incident wedged Slackbot by leaking one abandoned
+@@ -2567,17 +2646,8 @@ async function* parseSseEvents(stream: ReadableStream<Uint8Array>): AsyncIterabl
+       }
+     }
+ 
+-    buffer += decoder.decode()
+-    if (buffer) {
+-      const emitted = parseSseLine(buffer, { data, eventId, eventName })
+-      data = emitted.state.data
+-      eventId = emitted.state.eventId
+-      eventName = emitted.state.eventName
+-      if (emitted.event) yield emitted.event
+-    }
+-    if (data.length > 0) {
+-      yield { data: data.join('\n'), event: eventName, id: eventId }
+-    }
++    // Only a blank line commits an SSE frame. A truncated tail is replayed
++    // from the preceding complete event on the next connection.
+   } finally {
+     // Runs when a consumer abandons this generator early — typically
+     // parseSessionEventStream returning on a terminal event. Cancelling the
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index 05e6e8b8..754415b4 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -488,6 +488,7 @@ export type ForwardSessionInput = {
+   /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
+   reasoning?: string
+   onEventId(eventId: number): void
++  ownsRender?(): Promise<boolean>
+   /**
+    * Called, and awaited, when the execution's events show that the harness in
+    * sandbox `sandboxId` took the execute input and completed a turn on it
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 8f698372..3150ecd7 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -2693,7 +2693,7 @@ describe('slackbotv2', () => {
+     expect(codexApi.appends).toHaveLength(3)
+     expect(codexApi.executes).toHaveLength(1)
+ 
+-    codexApi.closeStreams()
++    codexApi.emitSessionEvent(threadKey(parent.ts), 'session.execution_completed', {})
+     await firstMention.finished()
+   })
+ 
+@@ -2946,6 +2946,34 @@ describe('slackbotv2', () => {
+     )
+   })
+ 
++  it('releases the lease when a superseded fallback stream ends before a terminal event', async () => {
++    const state = createMemoryState()
++    const parent = await postUserMessage('Replay a failed Slack stream.')
++    const key = threadKey(parent.ts)
++    const stateKey = `thread-state:${key}`
++    const leaseKey = `slackbotv2:render:lease:${key}`
++    let eventRequests = 0
++    const fallbackBody = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
++    bot = createTestBot({ state, fetch: async (input, init) => {
++      if (new URL(String(input)).pathname.endsWith('/events') && ++eventRequests === 2) {
++        return new Response(new ReadableStream<Uint8Array>({ start: fallbackBody.resolve }))
++      }
++      return fetch(input, init)
++    } })
++    slackApi.failStreamStopsLongerThan(1)
++    const mention = await sendMessage(`<@${BOT_USER_ID}> replay this`, { threadTs: parent.ts })
++    const body = await fallbackBody.promise
++    expect(await state.get(leaseKey)).toBeTruthy()
++    const newer = { activeExecution: true, activeTurnMessageId: 'newer-message', renderObligation: null }
++    await state.set(stateKey, newer)
++    body.close()
++    await mention.finished()
++    expect(eventRequests).toBe(2)
++    expect(await state.get(leaseKey)).toBeNull()
++    expect(await state.get(stateKey)).toMatchObject(newer)
++    expect(slackApi.calls.filter(call => call.method === 'chat.update')).toHaveLength(0)
++  })
++
+   it('finishes the render obligation without a duplicate reply when a failed stop succeeds on cleanup', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+@@ -4273,7 +4301,7 @@ describe('slackbotv2', () => {
+     )
+     await waitFor(() => codexApi.eventRequests.length === 1)
+     await waitFor(() => codexApi.streamCount === 1)
+-    codexApi.closeStreams()
++    codexApi.emitSessionEvent(threadKey(parent.ts), 'session.execution_completed', {})
+     await Promise.all(waits)
+     expect(
+       slackApi.calls
+@@ -5306,6 +5334,189 @@ describe('slackbotv2', () => {
+     // Five failing passes with backoff take several seconds.
+   }, 15_000)
+ 
++  it.each([false, true])('resumes a reset event body in the same Slack render (visible=%s)', async visible => {
++    const sharedState = createMemoryState()
++    const cursors: string[][] = []
++    let body!: ReadableStreamDefaultController<Uint8Array>
++    let drained = false
++    const prefix = visible ? 'First paragraph. '.repeat(40) + '\n\n' : ''
++    const tail = 'The execution completed.'
++    const delta = (text: string) => JSON.stringify({ method: 'item/agentMessage/delta',
++      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'answer-1', delta: text } })
++    const frame = (id: number, event: string, data: string) => `id: ${id}\nevent: ${event}\ndata: ${data}\n\n`
++    const beforeReset = visible ? [
++      ...sampleCodexNotifications('').slice(1, -1).map(event => JSON.stringify(event)),
++      JSON.stringify({ type: 'item.started', item: { id: 'answer-1', type: 'agentMessage', phase: 'final_answer' } }),
++      delta(prefix)
++    ] : []
++    const lastId = 7 + beforeReset.length
++    bot = createTestBot({ state: sharedState, fetch: async (input, init) => {
++      const url = new URL(String(input))
++      if (!url.pathname.endsWith('/events')) return fetch(input, init)
++      cursors.push([url.searchParams.get('execution_id')!, url.searchParams.get('after_event_id')!])
++      return new Response(new ReadableStream({
++        start(controller) {
++          body = controller
++          if (cursors.length === 1) controller.enqueue(new TextEncoder().encode(
++            frame(7, 'session.sandbox_ready', '{"sandbox_id":"sbx-1"}') +
++              beforeReset.map((line, i) => frame(8 + i, 'session.output.line', line)).join('')
++          ))
++        },
++        pull() { drained = true }
++      }))
++    } })
++    const parent = await postUserMessage('A turn interrupted by an API rollout.')
++    const key = threadKey(parent.ts)
++    const mention = await sendMessage(`<@${BOT_USER_ID}> run this`, { threadTs: parent.ts })
++    await waitFor(() => drained)
++    if (visible) await waitFor(() => slackApi.calls.some(call => JSON.stringify(call.body).includes('First paragraph.')))
++    body.error(new Error('body read failed', { cause: Object.assign(new Error('read'), { code: 'ECONNRESET' }) }))
++    await waitFor(() => cursors.length === 2)
++    expect(cursors).toEqual([['exe-1', '0'], ['exe-1', String(lastId)]])
++    expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
++      activeExecution: true, activeTurnMessageId: mention.ts,
++      renderObligation: { executionId: 'exe-1', afterEventId: 0, message: { id: mention.ts } }
++    })
++    body.enqueue(new TextEncoder().encode(frame(lastId + 1, 'session.output.line', delta(tail)) +
++      frame(lastId + 2, 'session.execution_completed', JSON.stringify({ result_text: prefix + tail }))))
++    await mention.finished()
++    const replies = (await threadTexts(parent.ts)).filter(text => text.includes(tail) || text.includes('First paragraph.'))
++    expect(replies).toHaveLength(1)
++    const markdown = slackStreamTranscripts(slackApi.calls).flatMap(stream => stream.chunks)
++      .filter(chunk => chunk.type === 'markdown_text').map(chunk => chunk.text).join('')
++    expect(markdown).toBe(prefix + tail)
++    expect(slackApi.calls.filter(call => call.method === 'chat.startStream')).toHaveLength(1)
++    expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
++      activeExecution: false, lastEventId: lastId + 2, renderObligation: null
++    })
++  })
++
++  it.each(['delivered', 'delivery_unknown', 'not_delivered', 'conflict'])(
++    'recovers the original render when an intended start encounters %s', async outcome => {
++      const sharedState = createMemoryState()
++      let executeAttempts = 0
++      bot = createTestBot({ state: sharedState, recoverRenderObligationsOnStart: false, fetch: async (input, init) => {
++        if (String(input).endsWith('/execute') && ++executeAttempts === 1 && outcome === 'conflict') {
++          return Response.json({ code: 'execution_active', execution_id: 'exe-owner' }, { status: 409 })
++        }
++        return fetch(input, init)
++      } })
++      const parent = await postUserMessage('Follow-up during a rollout.')
++      const key = threadKey(parent.ts)
++      const owner = await postUserMessage(`<@${BOT_USER_ID}> first turn`, parent.ts)
++      const obligation = { afterEventId: 3, executionId: 'exe-owner', message: apiMessageFromSlackEvent({
++        isMention: true, text: 'first turn', threadId: key, ts: owner.ts
++      }) }
++      // The adapter finalized the old connection at 7, with its original obligation intact.
++      await sharedState.set(`thread-state:${key}`, {
++        activeExecution: false, activeTurnMessageId: owner.ts, executedMessageIds: [owner.ts],
++        lastEventId: 7, renderObligation: obligation, forwardedMessageIds: [owner.ts]
++      })
++      if (outcome !== 'conflict') codexApi.nextAppendSteering = { status: outcome, execution_id: 'exe-owner' }
++      const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
++      await waitFor(() => codexApi.streamCount === 1)
++      expect(codexApi.eventRequests).toEqual([{ afterEventId: 3, executionId: 'exe-owner', threadKey: key }])
++      expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
++        activeExecution: true, activeTurnMessageId: owner.ts, renderObligation: obligation
++      })
++      const pending = outcome === 'conflict' || outcome === 'not_delivered'
++      expect(await pendingTurnIds(sharedState, key)).toEqual(pending ? [follow.ts] : [])
++      expect(executeAttempts).toBe(outcome === 'conflict' ? 1 : 0)
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Original answer.'), 'exe-owner')
++      await follow.finished()
++      if (pending) await waitFor(() => codexApi.executes.length === 1)
++      expect(executeAttempts).toBe((outcome === 'conflict' ? 1 : 0) + (pending ? 1 : 0))
++      expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
++        executedMessageIds: expect.arrayContaining([owner.ts, follow.ts])
++      })
++      expect((await threadTexts(parent.ts)).filter(text => text.includes('Original answer.'))).toHaveLength(1)
++    }
++  )
++
++  it.each([false, true])(
++    'queues the follow-up when recovery finishes during context collection (newer handoff=%s)', async newerHandoff => {
++      const state = createMemoryState()
++      await state.connect()
++      const parent = await postUserMessage('History before recovery finishes.')
++      const key = threadKey(parent.ts)
++      const stateKey = `thread-state:${key}`
++      const owner = await postUserMessage('First turn', parent.ts)
++      const entry = {
++        activeExecution: false, activeTurnMessageId: owner.ts,
++        executedMessageIds: [owner.ts], forwardedMessageIds: [owner.ts],
++        renderObligation: { afterEventId: 0, executionId: 'exe-owner', message: apiMessageFromSlackEvent({
++          isMention: true, text: 'First turn', threadId: key, ts: owner.ts
++        }) }
++      }
++      await state.set(stateKey, entry)
++      let beforeReceipt: unknown
++      const statusCleared = () => slackApi.calls.some(call =>
++        call.method === 'assistant.threads.setStatus' && !call.body.status)
++      let clearedBeforeExecute = false
++      bot = createTestBot({ state, recoverRenderObligationsOnStart: false, fetch: async (input, init) => {
++        if (String(input).endsWith('/messages')) {
++          beforeReceipt = await state.get(stateKey)
++          if (newerHandoff) {
++            await state.set(stateKey, {
++              ...entry, activeExecution: true, activeTurnMessageId: 'newer-message', renderObligation: null
++            })
++          }
++        }
++        if (String(input).endsWith('/execute')) clearedBeforeExecute = statusCleared()
++        return fetch(input, init)
++      } })
++      // The original renderer finalizes while the follow-up looks up a thread author.
++      const lookup = spyOn(bot.chat.getAdapter('slack')!, 'getUser').mockImplementationOnce(async () => {
++        await state.set(stateKey, { ...entry, renderObligation: null })
++        return null
++      })
++      try {
++        codexApi.nextAppendSteering = { status: 'not_delivered', execution_id: 'exe-owner' }
++        const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
++        await follow.finished()
++        expect(await bot.drain(3000)).toBe(0)
++        expect(beforeReceipt).toMatchObject({
++          activeExecution: true, activeTurnMessageId: owner.ts, renderObligation: null
++        })
++        if (newerHandoff) {
++          expect(statusCleared()).toBe(false)
++          expect(await state.get(stateKey)).toMatchObject({ activeExecution: true, activeTurnMessageId: 'newer-message' })
++          expect(await pendingTurnIds(state, key)).toEqual([follow.ts])
++          expect(codexApi.executes).toHaveLength(0)
++        } else {
++          expect(clearedBeforeExecute).toBe(true)
++          expect(codexApi.executes).toHaveLength(1)
++          expect(await pendingTurnIds(state, key)).toEqual([])
++          expect(await state.get(stateKey)).toMatchObject({ executedMessageIds: [owner.ts, follow.ts] })
++        }
++      } finally {
++        lookup.mockRestore()
++      }
++    }
++  )
++
++  it('reconstructs a missing render obligation from a delivered receipt and the original Slack message', async () => {
++    const state = createMemoryState()
++    bot = createTestBot({ state, recoverRenderObligationsOnStart: false })
++    const parent = await postUserMessage('History of an adopted turn.')
++    const key = threadKey(parent.ts)
++    const owner = await postUserMessage(`<@${BOT_USER_ID}> original request`, parent.ts)
++    await state.set(`thread-state:${key}`, {
++      activeTurnMessageId: owner.ts, executedMessageIds: [owner.ts], forwardedMessageIds: [owner.ts]
++    })
++    codexApi.nextAppendSteering = { status: 'delivered', execution_id: 'exe-adopted' }
++    const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
++    await waitFor(() => codexApi.streamCount === 1)
++    expect(await state.get(`thread-state:${key}`)).toMatchObject({
++      activeExecution: true, activeTurnMessageId: owner.ts,
++      renderObligation: { afterEventId: 0, executionId: 'exe-adopted', message: { id: owner.ts } }
++    })
++    codexApi.emitOutputLines(key, sampleCodexOutputLines('Adopted execution finished.'), 'exe-adopted')
++    await follow.finished()
++    expect(codexApi.executes).toHaveLength(0)
++    expect(await threadText(parent.ts)).toContain('Adopted execution finished.')
++  })
++
+   it('retries retryable event stream open failures after execute', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 9ea6de45..bbad9950 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -11,6 +11,8 @@ import {
+   getSessionUserInput,
+   harnessRestartPreamble,
+   interruptSessionExecution,
++  isRetryableEventStreamError,
++  isRetryableSessionApiError,
+   isSessionPrincipalAdmissionDenied,
+   isSlackFileUrl,
+   messageIdsWithAttachmentsInExecuteInput,
+@@ -372,6 +374,69 @@ describe('Slack home team API metadata', () => {
+ })
+ 
+ describe('session event streaming', () => {
++  test('recognizes transport errors through their cause and preserves HTTP classifications', () => {
++    for (const code of ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'UND_ERR_SOCKET']) {
++      expect(isRetryableEventStreamError(new Error('reading body', { cause: { code } }))).toBe(true)
++    }
++    expect(isRetryableSessionApiError(Object.assign(new Error('read'), { code: 'ECONNRESET' }))).toBe(false)
++    expect(isRetryableEventStreamError({ name: 'SocketError' })).toBe(true)
++    expect(isRetryableEventStreamError(new Error('premature EOF'))).toBe(true)
++    const cycle = new Error('other error')
++    cycle.cause = cycle
++    expect(isRetryableEventStreamError(cycle)).toBe(false)
++    expect(isRetryableEventStreamError(new SessionApiError({
++      action: 'execute session', body: 'ECONNRESET', retryable: false, status: 409, statusText: 'Conflict'
++    }))).toBe(false)
++  })
++
++  test('replays an incomplete SSE frame after EOF and retains the ready sandbox', async () => {
++    const cursors: string[] = []
++    const delivered: string[] = []
++    const ids: number[] = []
++    const stream = await openSessionEventStream(options(async input => {
++      cursors.push(new URL(String(input)).searchParams.get('after_event_id')!)
++      return new Response(cursors.length === 1
++        ? 'id: 4\nevent: session.sandbox_ready\ndata: {"sandbox_id":"sbx-1"}\n\nid: 5\nevent: session.execution_completed\ndata: {"result'
++        : 'id: 5\nevent: session.execution_completed\ndata: {"result_text":"done"}\n\n')
++    }), {
++      afterEventId: 3, executionId: 'exe-1', threadId: 'slack:C1:100.1',
++      onEventId: id => ids.push(id),
++      onInputDelivered: async id => { delivered.push(id) }
++    })
++    const events = []
++    for await (const event of stream) events.push(event)
++    expect(cursors).toEqual(['3', '4'])
++    expect(ids).toEqual([4, 5])
++    expect(delivered).toEqual(['sbx-1'])
++    expect(events).toMatchObject([{ event: 'session.execution_completed', data: { result_text: 'done' } }])
++  })
++
++  test('cancels the response body when the consumer closes during a reconnect', async () => {
++    const opening = Promise.withResolvers<void>()
++    const response = Promise.withResolvers<Response>()
++    let requests = 0
++    let cancelled = false
++    const stream = await openSessionEventStream(options(async () => {
++      if (++requests === 1) return new Response('')
++      opening.resolve()
++      return response.promise
++    }), {
++      afterEventId: 0, executionId: 'exe-1', threadId: 'slack:C1:100.1', onEventId: () => {}
++    })
++    const iterator = stream[Symbol.asyncIterator]()
++    const reading = iterator.next()
++    await opening.promise
++    const closing = iterator.return!()
++    response.resolve(new Response(new ReadableStream({
++      pull() { throw new Error('An abandoned response body was read') },
++      cancel() { cancelled = true }
++    }, { highWaterMark: 0 })))
++    expect((await reading).done).toBe(true)
++    await closing
++    expect(cancelled).toBe(true)
++    expect(requests).toBe(2)
++  })
++
+   test('passes activity summary and steering events through to the renderer source stream', async () => {
+     const encoded = new TextEncoder().encode(
+       [
+@@ -387,7 +452,7 @@ describe('session event streaming', () => {
+         'event: session.execution_completed',
+         'data: {"result_text":"done"}',
+         '',
+-      ].join('\n')
++      ].join('\n') + '\n'
+     )
+     const fetchFn: SlackbotV2Options['fetch'] = async () =>
+       new Response(
+@@ -450,7 +515,7 @@ describe('session event streaming', () => {
+             `data: ${JSON.stringify(data)}`,
+             ''
+           ])
+-          .join('\n')
++          .join('\n') + '\n'
+       )
+       const fetchFn: SlackbotV2Options['fetch'] = async () =>
+         new Response(
+@@ -533,7 +598,7 @@ describe('session event streaming', () => {
+         'event: session.execution_cancelled',
+         'data: {"status":"cancelled","reason":"turn_interrupted"}',
+         '',
+-      ].join('\n')
++      ].join('\n') + '\n'
+     )
+     const fetchFn: SlackbotV2Options['fetch'] = async () =>
+       new Response(

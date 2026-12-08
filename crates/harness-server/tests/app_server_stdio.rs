@@ -1034,6 +1034,341 @@ fn fake_claude_started_as_the_native_cli_must_echo_the_prompt_before_anything_an
     let _ = std::fs::remove_file(starts);
 }
 
+/// A fake native Claude Code that keeps sessions as the CLI does: it writes
+/// a transcript under `~/.claude/projects` once a prompt is taken in, and
+/// refuses to resume a session it has no transcript for. It logs each start's
+/// arguments and answers `New <prompt>` or `Continued <prompt>`.
+///
+/// `FAKE_SESSION_FAILS` makes a resumed session fail each turn after it has
+/// reported its session id, as Claude Code does on a session it loaded and
+/// cannot run: `result` fails before the prompt is read, `exit` stops the
+/// process there, `api` reads the prompt and reports that the model refused
+/// the conversation, `control` does the same after a stream event that is no
+/// output of the model, and `answered` fails only after the model wrote.
+const SAVED_SESSION_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ['FAKE_SESSION_ARGV'], 'a') as log:
+    log.write(json.dumps(argv) + '\n')
+def value_of(flag):
+    return argv[argv.index(flag) + 1] if flag in argv else None
+resumed = value_of('--resume')
+session = resumed or value_of('--session-id')
+failure = os.environ.get('FAKE_SESSION_FAILS') if resumed else None
+transcript = os.path.join(os.environ['HOME'], '.claude', 'projects', '-fake-workspace', session + '.jsonl')
+if resumed and (os.environ.get('FAKE_SESSION_REFUSES_RESUME') or not os.path.isfile(transcript)):
+    sys.stderr.write('No conversation found with session ID: ' + resumed + '\n')
+    sys.exit(1)
+def emit(value):
+    print(json.dumps(value), flush=True)
+turn = 0
+for raw in sys.stdin:
+    prompt = json.loads(raw)
+    if prompt.get('type') != 'user':
+        continue
+    turn += 1
+    emit({'type':'system','subtype':'init','session_id':session})
+    if failure == 'result':
+        emit({'type':'result','subtype':'error_during_execution','is_error':True,'result':'The session could not be loaded.'})
+        continue
+    if failure == 'exit':
+        sys.stderr.write('The session could not be loaded.\n')
+        sys.exit(1)
+    os.makedirs(os.path.dirname(transcript), exist_ok=True)
+    with open(transcript, 'a') as saved:
+        saved.write(raw)
+    emit({'type':'user','isReplay':True,'uuid':prompt['uuid'],'message':prompt['message']})
+    if failure == 'control':
+        emit({'type':'stream_event','event':{'type':'ping'}})
+    if failure in ('api', 'control'):
+        refused = 'API Error: 400 messages: tool_use ids were found without tool_result blocks'
+        notice = {'id':'notice-'+str(turn),'model':'<synthetic>','content':[]}
+        emit({'type':'stream_event','event':{'type':'message_start','message':notice}})
+        emit({'type':'assistant','message':{**notice,'stop_reason':'stop_sequence','content':[{'type':'text','text':refused}]}})
+        emit({'type':'stream_event','event':{'type':'message_stop'}})
+        emit({'type':'result','subtype':'success','is_error':True,'result':refused})
+        continue
+    text = ('Continued ' if resumed else 'New ') + prompt['message']['content'][0]['text']
+    message = {'id':'answer-'+str(turn),'model':'claude-fable-5','content':[]}
+    emit({'type':'stream_event','event':{'type':'message_start','message':message}})
+    emit({'type':'assistant','message':{**message,'stop_reason':None,'content':[{'type':'text','text':text}]}})
+    if failure == 'answered':
+        emit({'type':'result','subtype':'error_during_execution','is_error':True,'result':'API Error: 529 Overloaded'})
+        continue
+    emit({'type':'stream_event','event':{'type':'message_delta','delta':{'stop_reason':'end_turn'}}})
+    emit({'type':'result','subtype':'success','result':text})
+"#;
+
+/// A sandbox home for the fake native Claude Code, and the harness-server
+/// processes that run in it one after another, as a sandbox's pods do.
+struct SavedSessionSandbox {
+    home: PathBuf,
+    script: PathBuf,
+    argv_log: PathBuf,
+}
+
+impl SavedSessionSandbox {
+    fn new() -> Self {
+        let home = temp_path("saved-session-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let script = home.join("claude.py");
+        write_executable(&script, SAVED_SESSION_CLI);
+        let argv_log = home.join("argv.jsonl");
+        Self {
+            home,
+            script,
+            argv_log,
+        }
+    }
+
+    /// Starts a server as the sandbox entrypoint does after a pod start.
+    fn server(&self, extra_envs: &[(&str, &str)]) -> BridgeProcess {
+        let mut envs = vec![
+            ("HOME", self.home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", ""),
+            ("CENTAUR_PERSISTENT_STATE", "1"),
+            ("FAKE_SESSION_ARGV", self.argv_log.to_str().unwrap()),
+        ];
+        envs.extend_from_slice(extra_envs);
+        BridgeProcess::spawn_harness_with_args(
+            Harness::ClaudeCode,
+            Harness::ClaudeCode.blocks_args(),
+            None,
+            Some(("CLAUDE_BIN", self.script.to_str().unwrap())),
+            &envs,
+        )
+    }
+
+    /// One server process answering one prompt.
+    fn answer(&self, prompt: &str, extra_envs: &[(&str, &str)]) -> TurnCapture {
+        let mut server = self.server(extra_envs);
+        let turn = server.run_blocks_user_turn(prompt, Duration::from_secs(10));
+        server.finish_successfully();
+        turn
+    }
+
+    /// The arguments of every fake CLI start so far.
+    fn starts(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(&self.argv_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn record(&self) -> PathBuf {
+        self.home.join(".claude/centaur-harness-session.json")
+    }
+}
+
+impl Drop for SavedSessionSandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let index = argv.iter().position(|arg| arg == flag)?;
+    argv.get(index + 1).map(String::as_str)
+}
+
+#[test]
+fn fake_claude_session_continues_in_the_next_server_on_persistent_state() {
+    let sandbox = SavedSessionSandbox::new();
+
+    let first = sandbox.answer("first", &[]);
+    assert_completed_turn(&first);
+    assert_eq!(first.text_from_deltas, "New first");
+
+    // The pod was replaced: a new server, the same state volume.
+    let second = sandbox.answer("second", &[]);
+    assert_completed_turn(&second);
+    assert_eq!(second.text_from_deltas, "Continued second");
+    let third = sandbox.answer("third", &[]);
+    assert_eq!(third.text_from_deltas, "Continued third");
+
+    let starts = sandbox.starts();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    let session = flag_value(&starts[0], "--session-id").expect("first start names its session");
+    assert_eq!(flag_value(&starts[0], "--resume"), None, "{starts:?}");
+    for later in &starts[1..] {
+        assert_eq!(flag_value(later, "--resume"), Some(session), "{starts:?}");
+        assert_eq!(flag_value(later, "--session-id"), None, "{starts:?}");
+    }
+}
+
+#[test]
+fn fake_claude_saved_session_without_a_transcript_starts_a_new_session() {
+    let sandbox = SavedSessionSandbox::new();
+
+    assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
+    std::fs::remove_dir_all(sandbox.home.join(".claude/projects")).unwrap();
+
+    // Asking Claude Code to resume would fail the turn; the server does not ask.
+    let second = sandbox.answer("second", &[]);
+    assert_completed_turn(&second);
+    assert_eq!(second.text_from_deltas, "New second");
+
+    let starts = sandbox.starts();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(flag_value(&starts[1], "--resume"), None, "{starts:?}");
+    assert_ne!(
+        flag_value(&starts[1], "--session-id"),
+        flag_value(&starts[0], "--session-id"),
+        "{starts:?}"
+    );
+}
+
+#[test]
+fn fake_claude_saved_session_that_does_not_continue_is_forgotten() {
+    let sandbox = SavedSessionSandbox::new();
+
+    assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
+
+    let mut server = sandbox.server(&[("FAKE_SESSION_REFUSES_RESUME", "1")]);
+    let refused = server.run_blocks_user_turn("second", Duration::from_secs(10));
+    assert_eq!(refused.terminal_status.as_deref(), Some("failed"));
+    assert!(
+        !sandbox.record().exists(),
+        "the record outlived the refusal"
+    );
+    // One turn is lost to the refusal, not every turn after it.
+    let third = server.run_blocks_user_turn("third", Duration::from_secs(10));
+    server.finish_successfully();
+    assert_completed_turn(&third);
+    assert_eq!(third.text_from_deltas, "New third");
+
+    let starts = sandbox.starts();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    let first_session = flag_value(&starts[0], "--session-id").unwrap();
+    assert_eq!(flag_value(&starts[1], "--resume"), Some(first_session));
+    assert_eq!(flag_value(&starts[2], "--resume"), None, "{starts:?}");
+    let new_session = flag_value(&starts[2], "--session-id").unwrap();
+    assert_ne!(new_session, first_session);
+
+    // The new session is the one a later server continues.
+    assert_eq!(
+        sandbox.answer("fourth", &[]).text_from_deltas,
+        "Continued fourth"
+    );
+    assert_eq!(
+        flag_value(&sandbox.starts()[3], "--resume"),
+        Some(new_session)
+    );
+}
+
+#[test]
+fn fake_claude_saved_session_that_fails_after_reporting_itself_is_forgotten() {
+    // Claude Code reports the session it loaded before it reads the prompt.
+    // That report must not keep a session that then cannot run: every later
+    // turn would resume it and fail the same way, in this pod and the next.
+    // Nor may a stream event that is not the model's output (`control`): a
+    // ping ahead of the API's refusal says nothing for the session.
+    for failure in ["result", "exit", "api", "control"] {
+        let sandbox = SavedSessionSandbox::new();
+
+        assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
+
+        let mut server = sandbox.server(&[("FAKE_SESSION_FAILS", failure)]);
+        let failed = server.run_blocks_user_turn("second", Duration::from_secs(10));
+        assert_eq!(
+            failed.terminal_status.as_deref(),
+            Some("failed"),
+            "{failure}"
+        );
+        assert!(
+            !sandbox.record().exists(),
+            "{failure}: the record outlived the failed session"
+        );
+        // The next turn starts a session of its own instead of resuming.
+        let third = server.run_blocks_user_turn("third", Duration::from_secs(10));
+        server.finish_successfully();
+        assert_completed_turn(&third);
+        assert_eq!(third.text_from_deltas, "New third", "{failure}");
+
+        let starts = sandbox.starts();
+        assert_eq!(starts.len(), 3, "{failure}: {starts:?}");
+        let first_session = flag_value(&starts[0], "--session-id").unwrap();
+        assert_eq!(flag_value(&starts[1], "--resume"), Some(first_session));
+        assert_eq!(
+            flag_value(&starts[2], "--resume"),
+            None,
+            "{failure}: {starts:?}"
+        );
+        let new_session = flag_value(&starts[2], "--session-id").unwrap();
+        assert_ne!(new_session, first_session, "{failure}");
+
+        // A later pod continues the new session, not the one that failed.
+        assert_eq!(
+            sandbox
+                .answer("fourth", &[("FAKE_SESSION_FAILS", failure)])
+                .terminal_status
+                .as_deref(),
+            Some("failed"),
+            "{failure}: the fake fails every resumed session"
+        );
+        assert_eq!(
+            flag_value(&sandbox.starts()[3], "--resume"),
+            Some(new_session),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+fn fake_claude_saved_session_that_answered_before_failing_is_kept() {
+    let sandbox = SavedSessionSandbox::new();
+
+    assert_eq!(sandbox.answer("first", &[]).text_from_deltas, "New first");
+
+    // The model wrote in the continued session before the turn failed, so
+    // the session itself works and the conversation is worth keeping.
+    let mut server = sandbox.server(&[("FAKE_SESSION_FAILS", "answered")]);
+    let failed = server.run_blocks_user_turn("second", Duration::from_secs(10));
+    server.finish_successfully();
+    assert_eq!(failed.terminal_status.as_deref(), Some("failed"));
+    assert_eq!(failed.text_from_deltas, "Continued second");
+    assert!(sandbox.record().exists());
+
+    assert_eq!(
+        sandbox.answer("third", &[]).text_from_deltas,
+        "Continued third"
+    );
+    let starts = sandbox.starts();
+    assert_eq!(starts.len(), 3, "{starts:?}");
+    let first_session = flag_value(&starts[0], "--session-id").unwrap();
+    for later in &starts[1..] {
+        assert_eq!(flag_value(later, "--resume"), Some(first_session));
+    }
+}
+
+#[test]
+fn fake_claude_session_is_not_saved_without_persistent_state() {
+    let sandbox = SavedSessionSandbox::new();
+    let ephemeral = [("CENTAUR_PERSISTENT_STATE", "0")];
+
+    assert_eq!(
+        sandbox.answer("first", &ephemeral).text_from_deltas,
+        "New first"
+    );
+    assert!(!sandbox.record().exists());
+    assert_eq!(
+        sandbox.answer("second", &ephemeral).text_from_deltas,
+        "New second"
+    );
+
+    let starts = sandbox.starts();
+    assert_eq!(flag_value(&starts[1], "--resume"), None, "{starts:?}");
+
+    // A record left by an earlier pod is not read there either.
+    sandbox.answer("third", &[]);
+    assert!(sandbox.record().exists());
+    assert_eq!(
+        sandbox.answer("fourth", &ephemeral).text_from_deltas,
+        "New fourth"
+    );
+}
+
 #[test]
 fn fake_claude_held_steer_is_not_completed_by_a_result_before_it_is_taken_in() {
     // A steer that arrives after the final message continues the turn as the

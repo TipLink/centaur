@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  ATTACHMENT_ALREADY_PROVIDED,
+  ATTACHMENT_NOT_FETCHED_FOR_SANDBOX,
+  attachmentAlreadyProvided,
   clearConversationNameCacheForTests,
   clearRequesterIdentityCacheForTests,
   DEFAULT_SESSION_IDLE_TIMEOUT_MS,
@@ -8,15 +11,20 @@ import {
   getSessionUserInput,
   harnessRestartPreamble,
   interruptSessionExecution,
+  isRetryableEventStreamError,
+  isRetryableSessionApiError,
   isSessionPrincipalAdmissionDenied,
   isSlackFileUrl,
+  messageIdsWithAttachmentsInExecuteInput,
+  namesProvidedAttachments,
   NON_SLACK_FILE_URL_ERROR,
   openSessionEventStream,
   resolveSlackHomeTeamId,
   SessionApiError,
   serializeAttachment,
   serializeMessage,
-  submitSessionUserInput
+  submitSessionUserInput,
+  withoutProvidedAttachments
 } from '../src/session-api'
 import { generativeUiTurnNote } from '../src/generative-ui'
 import { renderSlackDisplayText } from '../src/slack-display-text'
@@ -94,7 +102,13 @@ function forwardInput(
   }
 }
 
-function fakeApi(responses: { createSession?: Array<{ body?: unknown; status: number }> } = {}) {
+function fakeApi(
+  responses: {
+    createSession?: Array<{ body?: unknown; status: number }>
+    /** What the execute response says of `created`; left out when undefined. */
+    executeCreated?: boolean
+  } = {}
+) {
   const requests: RecordedRequest[] = []
   const createResponses = [...(responses.createSession ?? [])]
   const fetchFn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -103,6 +117,7 @@ function fakeApi(responses: { createSession?: Array<{ body?: unknown; status: nu
     requests.push({ body, url })
     if (url.endsWith('/execute')) {
       return Response.json({
+        ...(responses.executeCreated === undefined ? {} : { created: responses.executeCreated }),
         execution_id: 'exec-1',
         ok: true,
         status: 'running',
@@ -359,6 +374,69 @@ describe('Slack home team API metadata', () => {
 })
 
 describe('session event streaming', () => {
+  test('recognizes transport errors through their cause and preserves HTTP classifications', () => {
+    for (const code of ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'UND_ERR_SOCKET']) {
+      expect(isRetryableEventStreamError(new Error('reading body', { cause: { code } }))).toBe(true)
+    }
+    expect(isRetryableSessionApiError(Object.assign(new Error('read'), { code: 'ECONNRESET' }))).toBe(false)
+    expect(isRetryableEventStreamError({ name: 'SocketError' })).toBe(true)
+    expect(isRetryableEventStreamError(new Error('premature EOF'))).toBe(true)
+    const cycle = new Error('other error')
+    cycle.cause = cycle
+    expect(isRetryableEventStreamError(cycle)).toBe(false)
+    expect(isRetryableEventStreamError(new SessionApiError({
+      action: 'execute session', body: 'ECONNRESET', retryable: false, status: 409, statusText: 'Conflict'
+    }))).toBe(false)
+  })
+
+  test('replays an incomplete SSE frame after EOF and retains the ready sandbox', async () => {
+    const cursors: string[] = []
+    const delivered: string[] = []
+    const ids: number[] = []
+    const stream = await openSessionEventStream(options(async input => {
+      cursors.push(new URL(String(input)).searchParams.get('after_event_id')!)
+      return new Response(cursors.length === 1
+        ? 'id: 4\nevent: session.sandbox_ready\ndata: {"sandbox_id":"sbx-1"}\n\nid: 5\nevent: session.execution_completed\ndata: {"result'
+        : 'id: 5\nevent: session.execution_completed\ndata: {"result_text":"done"}\n\n')
+    }), {
+      afterEventId: 3, executionId: 'exe-1', threadId: 'slack:C1:100.1',
+      onEventId: id => ids.push(id),
+      onInputDelivered: async id => { delivered.push(id) }
+    })
+    const events = []
+    for await (const event of stream) events.push(event)
+    expect(cursors).toEqual(['3', '4'])
+    expect(ids).toEqual([4, 5])
+    expect(delivered).toEqual(['sbx-1'])
+    expect(events).toMatchObject([{ event: 'session.execution_completed', data: { result_text: 'done' } }])
+  })
+
+  test('cancels the response body when the consumer closes during a reconnect', async () => {
+    const opening = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Response>()
+    let requests = 0
+    let cancelled = false
+    const stream = await openSessionEventStream(options(async () => {
+      if (++requests === 1) return new Response('')
+      opening.resolve()
+      return response.promise
+    }), {
+      afterEventId: 0, executionId: 'exe-1', threadId: 'slack:C1:100.1', onEventId: () => {}
+    })
+    const iterator = stream[Symbol.asyncIterator]()
+    const reading = iterator.next()
+    await opening.promise
+    const closing = iterator.return!()
+    response.resolve(new Response(new ReadableStream({
+      pull() { throw new Error('An abandoned response body was read') },
+      cancel() { cancelled = true }
+    }, { highWaterMark: 0 })))
+    expect((await reading).done).toBe(true)
+    await closing
+    expect(cancelled).toBe(true)
+    expect(requests).toBe(2)
+  })
+
   test('passes activity summary and steering events through to the renderer source stream', async () => {
     const encoded = new TextEncoder().encode(
       [
@@ -374,7 +452,7 @@ describe('session event streaming', () => {
         'event: session.execution_completed',
         'data: {"result_text":"done"}',
         '',
-      ].join('\n')
+      ].join('\n') + '\n'
     )
     const fetchFn: SlackbotV2Options['fetch'] = async () =>
       new Response(
@@ -417,6 +495,102 @@ describe('session event streaming', () => {
     expect(seenEventIds).toEqual([1, 2, 3])
   })
 
+  test('reports the execute input as delivered only once a turn succeeded in a ready sandbox', async () => {
+    type Frame = [event: string, data: unknown]
+    const sandboxReady: Frame = [
+      'session.sandbox_ready',
+      { execution_id: 'exec-1', sandbox_id: 'sbx-1' }
+    ]
+    const turnEnded = (status?: string): Frame => [
+      'session.output.line',
+      { method: 'turn/completed', params: { turn: { id: 'turn-1', ...(status ? { status } : {}) } } }
+    ]
+    const turnCompleted = turnEnded('completed')
+    const run = async (frames: Frame[]) => {
+      const encoded = new TextEncoder().encode(
+        frames
+          .flatMap(([event, data], index) => [
+            `id: ${index + 1}`,
+            `event: ${event}`,
+            `data: ${JSON.stringify(data)}`,
+            ''
+          ])
+          .join('\n') + '\n'
+      )
+      const fetchFn: SlackbotV2Options['fetch'] = async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoded)
+              controller.close()
+            }
+          }),
+          { headers: { 'content-type': 'text/event-stream' } }
+        )
+      // What the caller saw, in order: each delivery report and each event.
+      const seen: string[] = []
+      const stream = await openSessionEventStream(options(fetchFn), {
+        afterEventId: 0,
+        executionId: 'exec-1',
+        onEventId: () => undefined,
+        onInputDelivered: async sandboxId => {
+          seen.push(`delivered to ${sandboxId}`)
+        },
+        threadId: 'slack:C1:1700000000.000100'
+      })
+      for await (const event of stream) {
+        seen.push(String((event as { event?: unknown }).event))
+      }
+      return seen
+    }
+
+    // The harness completed a turn on the input.
+    expect(await run([sandboxReady, turnCompleted])).toEqual([
+      'delivered to sbx-1',
+      'session.output.line'
+    ])
+    expect(
+      await run([
+        sandboxReady,
+        ['session.output.line', { type: 'turn.completed', turn: { id: 'turn-1', status: 'succeeded' } }]
+      ])
+    ).toEqual(['delivered to sbx-1', 'session.output.line'])
+    expect(
+      await run([sandboxReady, ['session.execution_completed', { result_text: 'done' }]])
+    ).toEqual(['delivered to sbx-1', 'session.execution_completed'])
+    // The sandbox named is the one this execution ran in.
+    expect(
+      await run([
+        sandboxReady,
+        ['session.sandbox_ready', { execution_id: 'exec-1', sandbox_id: 'sbx-2' }],
+        turnCompleted
+      ])
+    ).toEqual(['delivered to sbx-2', 'session.output.line'])
+
+    // A ready sandbox was not yet given the input, and an accepted execution
+    // can still fail or be cancelled before the harness reads it. A turn the
+    // harness ended as failed or interrupted is one api-rs records as a
+    // failed or cancelled execution, and a line that does not say how the
+    // turn ended shows no success either.
+    const endings: Frame[] = [
+      ['session.execution_failed', { error: 'sandbox input dispatch failed' }],
+      ['session.execution_cancelled', { status: 'cancelled' }],
+      ['session.output.line', { method: 'error', params: { turnId: 'input', willRetry: false } }],
+      turnEnded('failed'),
+      turnEnded('interrupted'),
+      turnEnded(),
+      ['session.output.line', { type: 'turn.completed', turn: { id: 'turn-1', status: 'failed' } }]
+    ]
+    for (const ending of endings) {
+      expect(await run([sandboxReady, ending])).toEqual([ending[0]])
+    }
+    // Without the sandbox's name nothing says where the input went.
+    expect(await run([turnCompleted])).toEqual(['session.output.line'])
+    expect(
+      await run([['session.sandbox_ready', { execution_id: 'exec-1' }], turnCompleted])
+    ).toEqual(['session.output.line'])
+  })
+
   test('passes cancelled executions through without interruption wording', async () => {
     const encoded = new TextEncoder().encode(
       [
@@ -424,7 +598,7 @@ describe('session event streaming', () => {
         'event: session.execution_cancelled',
         'data: {"status":"cancelled","reason":"turn_interrupted"}',
         '',
-      ].join('\n')
+      ].join('\n') + '\n'
     )
     const fetchFn: SlackbotV2Options['fetch'] = async () =>
       new Response(
@@ -565,6 +739,218 @@ describe('Slack display text fallback', () => {
     expect(context?.text).toContain('thread_key: slack:C1:1700000000.000100')
     expect(context?.text).toContain('tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"')
     expect(context?.text).toContain('Do not recover this destination with Slack search.')
+  })
+
+  test('names the Slack message that started the turn in the session context', async () => {
+    const reply = fakeApi()
+    await forwardToSessionApi(
+      options(reply.fetchFn),
+      forwardInput(apiMessage('file this', { id: '1700000123.000200' }))
+    )
+    const replyContext = lineContent(executeLine(reply.requests)).find(part =>
+      typeof part.text === 'string' && part.text.includes('# Slack Session Context')
+    )
+    expect(replyContext?.text).toContain('session_context.slack.thread_ts: 1700000000.000100')
+    expect(replyContext?.text).toContain('session_context.slack.message_ts: 1700000123.000200')
+
+    // An id that is not a Slack timestamp is not offered as one.
+    const other = fakeApi()
+    await forwardToSessionApi(
+      options(other.fetchFn),
+      forwardInput(apiMessage('file this', { id: 'not-a-slack-ts' }))
+    )
+    const otherContext = lineContent(executeLine(other.requests)).find(part =>
+      typeof part.text === 'string' && part.text.includes('# Slack Session Context')
+    )
+    expect(otherContext?.text).toContain('session_context.slack.thread_ts: 1700000000.000100')
+    expect(otherContext?.text).not.toContain('session_context.slack.message_ts')
+  })
+
+  test('a thread attachment the session already has is named in context and not sent', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const provided = attachmentAlreadyProvided({
+      mimeType: 'application/pdf',
+      name: 'statement.pdf',
+      size: 45 * 1024 * 1024,
+      type: 'file',
+      url: 'https://files.slack.com/files/statement.pdf'
+    })
+    const earlier = apiMessage('The statement is attached.', {
+      attachments: [provided],
+      id: '1700000000.000001',
+      isMention: false
+    })
+    const current = apiMessage('what is the closing balance?', { id: '1700000000.000300' })
+
+    await forwardToSessionApi(
+      options(fetchFn),
+      forwardInput(current, { executeContextMessages: [earlier, current] })
+    )
+
+    const lines = (executeBody(requests) as { input_lines: string[] }).input_lines
+    expect(lines).toHaveLength(1)
+    const content = lineContent(executeLine(requests))
+    expect(content.some(part => part.type === 'attachment')).toBe(false)
+    expect(JSON.stringify(content)).not.toContain('Earlier Slack thread attachment')
+    const context = content.find(part =>
+      typeof part.text === 'string' && part.text.includes('# Slack Thread Context')
+    )
+    expect(context?.text).toContain('The statement is attached.')
+    expect(context?.text).toContain('name=statement.pdf')
+    expect(context?.text).toContain(`content=${ATTACHMENT_ALREADY_PROVIDED}`)
+  })
+
+  test('only messages whose attachments the execute request carries in full count as given', async () => {
+    const attachment = (fields: Partial<SlackbotV2ApiMessage['attachments'][number]>) => ({
+      name: 'file.bin',
+      type: 'file' as const,
+      ...fields
+    })
+    const current = apiMessage('current', {
+      attachments: [attachment({ fetchError: 'failed to fetch Slack file: 500' })],
+      id: '1.9'
+    })
+    const context = [
+      apiMessage('no attachments', { id: '1.1' }),
+      apiMessage('sent', { attachments: [attachment({ dataBase64: 'AAAA' })], id: '1.2' }),
+      apiMessage('named', {
+        attachments: [attachmentAlreadyProvided({ name: 'old.bin', type: 'file' })],
+        id: '1.3'
+      }),
+      apiMessage('failed', {
+        attachments: [
+          attachment({ dataBase64: 'AAAA' }),
+          attachment({ fetchError: 'failed to fetch Slack file: 500' })
+        ],
+        id: '1.4'
+      }),
+      apiMessage('no bytes', { attachments: [attachment({})], id: '1.5' }),
+      // The thread context's own copy of the current message, whose fetch
+      // worked. The request sends `current` and leaves this copy out.
+      { ...current, attachments: [attachment({ dataBase64: 'AAAA' })] }
+    ]
+
+    expect(messageIdsWithAttachmentsInExecuteInput(current, context)).toEqual(['1.2'])
+    expect(messageIdsWithAttachmentsInExecuteInput(current)).toEqual([])
+    const fetched = { ...current, attachments: [attachment({ dataBase64: 'BBBB' })] }
+    expect(messageIdsWithAttachmentsInExecuteInput(fetched, context)).toEqual(['1.2', '1.9'])
+
+    // A started execution is reported with the ids of the request it was
+    // sent, when api-rs says that request is the one it runs.
+    const { fetchFn, requests } = fakeApi({ executeCreated: true })
+    const started: string[][] = []
+    const callbacks = {
+      onExecutionStarted: async (_execution: unknown, attachmentMessageIds: string[]) => {
+        started.push(attachmentMessageIds)
+      }
+    }
+    await forwardToSessionApi(
+      options(fetchFn),
+      forwardInput(current, { executeContextMessages: context }),
+      callbacks
+    )
+    expect(started).toEqual([['1.2']])
+    // An execution api-rs already had for the message runs the request it
+    // persisted then, and an api-rs that does not say may have had one.
+    for (const executeCreated of [false, undefined]) {
+      await forwardToSessionApi(
+        options(fakeApi({ executeCreated }).fetchFn),
+        forwardInput(current, { executeContextMessages: context }),
+        callbacks
+      )
+    }
+    expect(started).toEqual([['1.2'], [], []])
+    const carried = lineContent(executeLine(requests)).filter(part => part.type === 'attachment')
+    expect(carried.map(part => part.dataBase64)).toEqual(['AAAA', 'AAAA'])
+    expect(JSON.stringify(lineContent(executeLine(requests)))).toContain(
+      'fetch_error=failed to fetch Slack file: 500'
+    )
+  })
+
+  test('an attachment a new sandbox was not given is not described as saved there', () => {
+    const sent = { dataBase64: 'AAAA', name: 'new.bin', type: 'file' as const }
+    const messages = [
+      apiMessage('named', {
+        attachments: [attachmentAlreadyProvided({ name: 'old.bin', type: 'file' })],
+        id: '1.1'
+      }),
+      apiMessage('sent', { attachments: [sent], id: '1.2' })
+    ]
+    expect(namesProvidedAttachments(messages)).toBe(true)
+    // The name says where the file was saved without saying it is still there.
+    expect(ATTACHMENT_ALREADY_PROVIDED).toContain('If it is not there')
+
+    const notGiven = withoutProvidedAttachments(messages)
+    expect(namesProvidedAttachments(notGiven)).toBe(false)
+    expect(notGiven[0]!.attachments).toEqual([
+      expect.objectContaining({
+        dataBase64Omitted: ATTACHMENT_NOT_FETCHED_FOR_SANDBOX,
+        name: 'old.bin'
+      })
+    ])
+    expect(notGiven[1]!.attachments).toEqual([sent])
+    expect(messageIdsWithAttachmentsInExecuteInput(apiMessage('now', { id: '1.3' }), notGiven))
+      .toEqual(['1.2'])
+  })
+
+  test('reports only a sandbox api-rs found still there as the session\'s', async () => {
+    const sandboxIds: Array<string | undefined> = []
+    for (const body of [
+      { harness_type: 'codex', reusable_sandbox_id: 'sbx-1', sandbox_id: 'sbx-1' },
+      // The session's last assignment alone may be a sandbox that is gone,
+      // which the next execution replaces.
+      { harness_type: 'codex', sandbox_id: 'sbx-1' },
+      { harness_type: 'codex', sandbox_id: null },
+      { harness_type: 'codex' }
+    ]) {
+      const { fetchFn } = fakeApi({ createSession: [{ body, status: 200 }] })
+      await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('hello')), {
+        onSessionCreated: async outcome => {
+          sandboxIds.push(outcome.sandboxId)
+        }
+      })
+    }
+    expect(sandboxIds).toEqual(['sbx-1', undefined, undefined, undefined])
+  })
+
+  test('asks api-rs about the sandbox only for a turn that leaves attachments out for it', async () => {
+    const createBody = (requests: RecordedRequest[]) =>
+      requests.find(request => /\/api\/session\/[^/]+$/.test(request.url))?.body as Record<
+        string,
+        unknown
+      >
+    const current = apiMessage('what is the closing balance?', { id: '1700000000.000300' })
+    const earlier = (attachment: SlackbotV2ApiMessage['attachments'][number]) =>
+      apiMessage('The statement is attached.', {
+        attachments: [attachment],
+        id: '1700000000.000001',
+        isMention: false
+      })
+
+    const named = fakeApi()
+    await forwardToSessionApi(
+      options(named.fetchFn),
+      forwardInput(current, {
+        executeContextMessages: [
+          earlier(attachmentAlreadyProvided({ name: 'statement.pdf', type: 'file' })),
+          current
+        ]
+      })
+    )
+    expect(createBody(named.requests).check_sandbox).toBe(true)
+
+    // A turn that sends every attachment it names depends on no sandbox.
+    const sent = fakeApi()
+    await forwardToSessionApi(
+      options(sent.fetchFn),
+      forwardInput(current, {
+        executeContextMessages: [
+          earlier({ dataBase64: 'AAAA', name: 'statement.pdf', type: 'file' }),
+          current
+        ]
+      })
+    )
+    expect(createBody(sent.requests)).not.toHaveProperty('check_sandbox')
   })
 
   test('uses SLACKBOTV2_CODE_MODE_UPLOAD_TOOL when configured and falls back on invalid values', async () => {

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::protocol::UserInput;
+use crate::session_store::ClaudeSessionStore;
 use crate::user_input::{
     Answers, NativeUserInputRequest, QUESTION_GUIDANCE, Question, UserInputControl, json_line,
 };
@@ -110,6 +111,8 @@ pub struct ClaudeEventNormalizer {
     /// `message_start` named the model `<synthetic>` and its `message_stop`
     /// has not arrived.
     in_synthetic_message: bool,
+    /// The model wrote something for this turn's prompt (see `model_answered`).
+    model_answered: bool,
 }
 
 #[derive(Debug)]
@@ -165,6 +168,34 @@ impl ClaudeEventNormalizer {
 
     pub fn awaiting_prompt_replay(&self) -> bool {
         self.pending_turn_prompt.is_some() && self.expect_prompt_replay
+    }
+
+    /// Whether the model has written anything for this turn's prompt: a
+    /// message, or the start or content of one in the stream, that came after
+    /// Claude Code took the prompt in and that Claude Code did not write
+    /// itself. The session id it reports as it starts, its own notice of an
+    /// API error, and a stream event this parser does not know (a ping, an
+    /// error frame) are none of those.
+    pub fn model_answered(&self) -> bool {
+        self.model_answered
+    }
+
+    /// Whether `event` carries output of the model. Of the stream, only the
+    /// events that open a message or carry its content do: an event of a type
+    /// this parser does not know is not known to come from the model at all,
+    /// and the events that close a block or a message add nothing to one the
+    /// model never started.
+    fn is_model_output(event: &AnthropicStreamEvent) -> bool {
+        match event {
+            AnthropicStreamEvent::Assistant { .. } => true,
+            AnthropicStreamEvent::StreamEvent { event, .. } => matches!(
+                event,
+                AnthropicRawStreamEvent::MessageStart { .. }
+                    | AnthropicRawStreamEvent::ContentBlockStart { .. }
+                    | AnthropicRawStreamEvent::ContentBlockDelta { .. }
+            ),
+            _ => false,
+        }
     }
 
     /// Whether `event` is part of a message Claude Code wrote itself, by the
@@ -250,6 +281,10 @@ impl ClaudeEventNormalizer {
                 }
                 _ => {}
             }
+        }
+        // Only output for a prompt Claude Code has taken in gets this far.
+        if !synthetic && Self::is_model_output(&event) {
+            self.model_answered = true;
         }
         let token_usage = event.token_usage();
         let message_stop_reason = event.message_stop_reason().map(str::to_string);
@@ -656,6 +691,24 @@ impl HarnessServer for ClaudeCodeHarness {
         command
     }
 
+    fn saved_session_id(&self, cwd: &Path) -> Option<String> {
+        ClaudeSessionStore::from_env()?.load(cwd)
+    }
+
+    fn save_session_id(&self, cwd: &Path, session_id: &str) {
+        if let Some(store) = ClaudeSessionStore::from_env()
+            && let Err(error) = store.save(cwd, session_id)
+        {
+            eprintln!("failed to save the Claude Code session id: {error}");
+        }
+    }
+
+    fn forget_saved_session(&self) {
+        if let Some(store) = ClaudeSessionStore::from_env() {
+            store.clear();
+        }
+    }
+
     /// The prompt carries a `uuid`, as a steer does, so the turn can tell
     /// when Claude Code has taken it in.
     fn stdin_for_turn(
@@ -865,6 +918,10 @@ impl HarnessServer for ClaudeCodeHarness {
 
     fn turn_hold(&self, normalizer: &Self::EventNormalizer) -> TurnHold {
         normalizer.turn_hold()
+    }
+
+    fn model_answered(&self, normalizer: &Self::EventNormalizer) -> bool {
+        normalizer.model_answered()
     }
 
     fn prompt_suggestion_window(&self) -> Option<Duration> {
@@ -2259,6 +2316,76 @@ mod tests {
             );
             assert_eq!(normalizer.turn_hold(), TurnHold::Released);
         }
+    }
+
+    #[test]
+    fn only_the_models_output_for_the_prompt_shows_that_it_answered() {
+        let mut normalizer = ClaudeEventNormalizer::default();
+        let uuid = echoed_prompt(&mut normalizer);
+
+        // Claude Code names its session as it starts, before it reads the
+        // prompt, and what a resumed session writes then is not an answer.
+        normalize(
+            &mut normalizer,
+            json!({"type": "system", "subtype": "init", "session_id": "s1"}),
+        );
+        normalize_all(
+            &mut normalizer,
+            answer_stream("msg_stale", "A stale answer."),
+        );
+        normalize(&mut normalizer, answer("msg_stale", "A stale answer."));
+        assert!(!normalizer.model_answered());
+
+        // Neither is its own notice that the model could not be reached.
+        normalize(&mut normalizer, replay(&uuid));
+        normalize_all(
+            &mut normalizer,
+            synthetic_stream("API Error: 400 invalid request"),
+        );
+        normalize(
+            &mut normalizer,
+            json!({"type": "result", "subtype": "success", "is_error": true, "result": "API Error: 400 invalid request"}),
+        );
+        assert!(!normalizer.model_answered());
+
+        // Nor is a stream event of a type this parser does not know, or one
+        // that only closes a block or a message: neither is known to carry
+        // anything the model wrote.
+        for control in [
+            json!({"type": "ping"}),
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            json!({"type": "message_stop"}),
+        ] {
+            normalize(&mut normalizer, stream(control.clone()));
+            assert!(!normalizer.model_answered(), "{control}");
+        }
+
+        // The model starting a message is.
+        normalize(&mut normalizer, message_start("msg_1"));
+        assert!(normalizer.model_answered());
+
+        // So is content of a message whose start was not seen.
+        let mut normalizer = ClaudeEventNormalizer::default();
+        let uuid = echoed_prompt(&mut normalizer);
+        normalize(&mut normalizer, replay(&uuid));
+        normalize(
+            &mut normalizer,
+            stream(
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "The"}}),
+            ),
+        );
+        assert!(normalizer.model_answered());
+
+        // For a CLI that does not echo, the model's output is the first sign
+        // of both.
+        let mut normalizer = ClaudeEventNormalizer::default();
+        prompt(&mut normalizer);
+        normalize_all(&mut normalizer, synthetic_stream("No response requested."));
+        assert!(!normalizer.model_answered());
+        normalize(&mut normalizer, answer("msg_1", "The answer."));
+        assert!(normalizer.model_answered());
     }
 
     #[test]

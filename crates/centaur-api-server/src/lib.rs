@@ -164,6 +164,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
+        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
+        else {
+            return;
+        };
+        let store = PgSessionStore::connect(&url).await.unwrap();
+        store
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        let key = centaur_session_core::ThreadKey::parse(format!(
+            "test:execute-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        store
+            .create_or_get_session(
+                &key,
+                &centaur_session_core::HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let owner = store
+            .create_execution(&key, Some("first"), json!({}))
+            .await
+            .unwrap()
+            .execution
+            .execution_id;
+        store.mark_execution_running(&owner).await.unwrap();
+        let app = build_router_with_runtime(
+            store,
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+        );
+        for (idempotency_key, expected) in
+            [("first", StatusCode::OK), ("second", StatusCode::CONFLICT)]
+        {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/session/{}/execute", key.as_str()))
+                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"idempotency_key": idempotency_key, "input_lines": ["{}"]})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(status, expected, "{body}");
+            assert_eq!(body["execution_id"], owner);
+            if status == StatusCode::OK {
+                assert_eq!(body["created"], false);
+            } else {
+                assert_eq!(body["code"], "execution_active");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn metrics_endpoint_renders_http_request_metrics() {
         let pool =
             PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test").unwrap();
