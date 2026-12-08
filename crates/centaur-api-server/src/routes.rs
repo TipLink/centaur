@@ -630,7 +630,6 @@ async fn create_or_get_session(
     };
     let target = SessionTarget::from_thread_key(&thread_key);
     let mut bot_model: Option<String> = None;
-    let mut bot_thinking_level: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
             if matches!(target, SessionTarget::SlackBot { .. }) {
@@ -673,17 +672,82 @@ async fn create_or_get_session(
                     ));
                 }
                 bot_model = admitted.bot.model.clone();
-                bot_thinking_level = admitted.bot.thinking_level.clone();
-                runtime
-                    .create_or_get_session_with_principal(
-                        &thread_key,
-                        HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
-                        None,
-                        request.metadata,
-                        on_harness_conflict,
-                        Some(admitted.principal_foreign_id()),
-                    )
-                    .await?
+                if thread_key.is_slack_dm() {
+                    // Preserve the existing principal binding on pre-existing
+                    // named-bot DM sessions (for example, threads created
+                    // before user-DM binding or before a preapproval change) so
+                    // follow-up turns never hit PrincipalConflict.
+                    let existing_principal = match runtime.session(&thread_key).await {
+                        Ok(session) => session.iron_control_principal,
+                        Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if let Some(bound) = existing_principal.as_deref() {
+                        runtime
+                            .create_or_get_session_with_principal(
+                                &thread_key,
+                                HarnessSelection::Explicit(
+                                    centaur_session_core::HarnessType::Nanocode,
+                                ),
+                                None,
+                                request.metadata,
+                                on_harness_conflict,
+                                Some(bound),
+                            )
+                            .await?
+                    } else {
+                        // In a new 1:1 DM with a named Slack bot, bind the
+                        // session to the user's `slack_dm` principal so user
+                        // permissions come first and the bot's principal layers
+                        // underneath at turn time. Fall back to the bot's own
+                        // principal when preapproved-only admission rejects an
+                        // unapproved DM principal or when DM identity metadata
+                        // is unavailable (e.g. Slack Connect / unverified team).
+                        match runtime
+                            .create_or_get_admitted_session(
+                                &thread_key,
+                                HarnessSelection::Explicit(
+                                    centaur_session_core::HarnessType::Nanocode,
+                                ),
+                                None,
+                                request.metadata.clone(),
+                                on_harness_conflict,
+                            )
+                            .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(SessionRuntimeError::IronControl(
+                                centaur_iron_control::IronControlError::SessionPrincipalNotPreapproved { .. }
+                                | centaur_iron_control::IronControlError::PrincipalDerivation(_),
+                            )) => {
+                                runtime
+                                    .create_or_get_session_with_principal(
+                                        &thread_key,
+                                        HarnessSelection::Explicit(
+                                            centaur_session_core::HarnessType::Nanocode,
+                                        ),
+                                        None,
+                                        request.metadata,
+                                        on_harness_conflict,
+                                        Some(admitted.principal_foreign_id()),
+                                    )
+                                    .await?
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                } else {
+                    runtime
+                        .create_or_get_session_with_principal(
+                            &thread_key,
+                            HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
+                            None,
+                            request.metadata,
+                            on_harness_conflict,
+                            Some(admitted.principal_foreign_id()),
+                        )
+                        .await?
+                }
             }
             None => {
                 runtime
@@ -710,7 +774,6 @@ async fn create_or_get_session(
         harness_switched: outcome.harness_switched,
         unavailable_requested_persona_id: outcome.unavailable_requested_persona_id,
         persona_model,
-        pinned_thinking_level: bot_thinking_level,
         reusable_sandbox_id,
     }))
 }
@@ -864,11 +927,27 @@ async fn execute_session(
         )
         .await?;
     let execution = enqueued.execution;
+    let model = execution
+        .metadata
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    let reasoning = execution
+        .metadata
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reasoning| !reasoning.is_empty())
+        .map(str::to_owned);
     Ok(Json(ExecuteSessionResponse {
         ok: true,
         execution_id: execution.execution_id,
         thread_key: execution.thread_key,
         status: execution.status.to_string(),
+        model,
+        reasoning,
         created: enqueued.created,
     }))
 }
@@ -914,11 +993,12 @@ enum SessionTarget<'a> {
 
 struct AdmittedBotCaller {
     bot: centaur_console_db::areas::bots::BotSessionRuntime,
+    principal_foreign_id: String,
 }
 
 impl AdmittedBotCaller {
     fn principal_foreign_id(&self) -> &str {
-        &self.bot.principal_foreign_id
+        &self.principal_foreign_id
     }
 }
 
@@ -953,8 +1033,8 @@ impl<'a> SessionTarget<'a> {
             return Ok(None);
         };
         self.admit_ingress_only(caller)?;
-        let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
-        Ok(Some(AdmittedBotCaller { bot }))
+        let admitted = admit_slack_bot(state, slug, thread_key, metadata).await?;
+        Ok(Some(admitted))
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
@@ -975,7 +1055,7 @@ async fn admit_slack_bot(
     bot_slug: &str,
     thread_key: &ThreadKey,
     metadata: Option<&Value>,
-) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
+) -> Result<AdmittedBotCaller, ApiError> {
     if bot_slug.is_empty() {
         return Err(ApiError::BadRequest(
             "bot slug must not be empty".to_owned(),
@@ -991,6 +1071,11 @@ async fn admit_slack_bot(
             "bot {bot_slug:?} is disabled"
         )));
     }
+    let principal_foreign_id = bot.principal_foreign_id.clone().ok_or_else(|| {
+        ApiError::BotAccessDenied(format!(
+            "bot {bot_slug:?} does not have a Slack app configured"
+        ))
+    })?;
     let slack_team_id = metadata_str(metadata, "slack_team_id");
     let slack_user_id = metadata_str(metadata, "slack_user_id");
     let slack_channel_id = match thread_key.chat_destination() {
@@ -1010,7 +1095,10 @@ async fn admit_slack_bot(
             "caller does not have a role permitted to invoke bot {bot_slug:?}"
         )));
     }
-    Ok(bot)
+    Ok(AdmittedBotCaller {
+        bot,
+        principal_foreign_id,
+    })
 }
 
 fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {

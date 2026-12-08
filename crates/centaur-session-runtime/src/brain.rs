@@ -160,8 +160,10 @@ impl BrainClient {
         tool_token: Option<&str>,
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
+        metadata: Option<&Value>,
+        traceparent: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
-        let response = self
+        let mut request = self
             .control
             .post(self.thread_url(thread_key, "turns"))
             .header(
@@ -175,9 +177,12 @@ impl BrainClient {
                 tool_token,
                 hands_token,
                 system_prompt,
-            })
-            .send()
-            .await?;
+                metadata,
+            });
+        if let Some(traceparent) = traceparent {
+            request = request.header("traceparent", traceparent);
+        }
+        let response = request.send().await?;
         let response = ensure_success(response, "submit turn").await?;
         Ok(response.json().await?)
     }
@@ -293,7 +298,7 @@ impl BrainClient {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct SubmitTurn<'a> {
     request_id: &'a str,
     input_line: Value,
@@ -310,6 +315,10 @@ struct SubmitTurn<'a> {
     /// brain applies the one the thread's first turn brought.
     #[serde(skip_serializing_if = "Option::is_none")]
     system_prompt: Option<&'a str>,
+    /// Caller-supplied execution metadata (actor, source, platform, etc.) for
+    /// telemetry attribution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<&'a Value>,
 }
 
 /// Where `nanocode` turns get the deployment's custom system prompt (and any
@@ -326,6 +335,15 @@ pub trait SystemPromptSource: Send + Sync {
         Ok(None)
     }
 
+    /// Optional default bot runtime config attached to a principal (by
+    /// `prn_...` OID or `foreign_id`) for `nanocode` sessions.
+    async fn principal_default_bot_config(
+        &self,
+        _principal_id: &str,
+    ) -> Result<Option<BotBrainConfig>, String> {
+        Ok(None)
+    }
+
     /// The Console skills listed in agents' system prompts that
     /// `principal_id` may read, composed before the deployment prompt.
     async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
@@ -336,6 +354,9 @@ pub trait SystemPromptSource: Send + Sync {
 /// Runtime overrides configured for a named Slack bot in Console.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotBrainConfig {
+    /// The bot's own principal OID (`prn_...`), layered as a fallback below the
+    /// user's `slack_dm` principal on named-bot DM turns.
+    pub principal_id: Option<String>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
@@ -361,6 +382,10 @@ pub struct TurnSubmitted {
     pub created: bool,
     #[serde(default)]
     pub steered: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 /// A thread's unfinished turns: one running turn, if any, and its queue.
@@ -603,6 +628,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -613,6 +640,8 @@ mod tests {
                 status: "queued".to_owned(),
                 created: true,
                 steered: false,
+                model: None,
+                reasoning: None,
             }
         );
 
@@ -626,6 +655,8 @@ mod tests {
                 Some("token"),
                 None,
                 Some("Answer in French."),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -661,6 +692,8 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
+                None,
                 None,
                 None,
                 None,

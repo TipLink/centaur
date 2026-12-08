@@ -14,11 +14,9 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use time::PrimitiveDateTime;
 
-use super::secrets::SecretKind;
 use crate::{
     FieldErrors, Principal, Result,
     cron::Schedule,
-    invalidate::{self, Scope},
     model::{self, ConsoleModel},
     validation::{ValidateFields, Validation, rules},
     write,
@@ -107,10 +105,10 @@ pub async fn find_author_task(
     author_id: i64,
     id: i64,
 ) -> Result<Option<ScheduledTask>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} FROM {} WHERE id = $1 AND author_id = $2",
         model::ScheduledTask::TABLE
-    ))
+    )))
     .bind(id)
     .bind(author_id)
     .fetch_optional(pool)
@@ -121,7 +119,7 @@ pub async fn find_author_task(
 pub async fn list_author_tasks(pool: &PgPool, author_id: i64) -> Result<Vec<ScheduledTask>> {
     query_tasks(
         pool,
-        &format!(
+        format!(
             "SELECT {TASK_COLUMNS} FROM {} \
              WHERE author_id = $1 ORDER BY name ASC, id ASC",
             model::ScheduledTask::TABLE
@@ -135,7 +133,7 @@ pub async fn list_author_tasks(pool: &PgPool, author_id: i64) -> Result<Vec<Sche
 pub async fn list_principal_tasks(pool: &PgPool, principal_id: i64) -> Result<Vec<ScheduledTask>> {
     query_tasks(
         pool,
-        &format!(
+        format!(
             "SELECT {TASK_COLUMNS} FROM {} \
              WHERE principal_id = $1 ORDER BY name ASC, id ASC",
             model::ScheduledTask::TABLE
@@ -145,8 +143,11 @@ pub async fn list_principal_tasks(pool: &PgPool, principal_id: i64) -> Result<Ve
     .await
 }
 
-async fn query_tasks(pool: &PgPool, query: &str, owner: i64) -> Result<Vec<ScheduledTask>> {
-    Ok(sqlx::query_as(query).bind(owner).fetch_all(pool).await?)
+async fn query_tasks(pool: &PgPool, query: String, owner: i64) -> Result<Vec<ScheduledTask>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(owner)
+        .fetch_all(pool)
+        .await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,10 +416,10 @@ pub async fn find_principal_task(
     principal_id: i64,
     id: i64,
 ) -> Result<Option<ScheduledTask>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} FROM {} WHERE id = $1 AND principal_id = $2",
         model::ScheduledTask::TABLE
-    ))
+    )))
     .bind(id)
     .bind(principal_id)
     .fetch_optional(pool)
@@ -1011,12 +1012,12 @@ pub async fn cancel_from_slack(
 
     let mut tx = begin_write(pool).await?;
     // The row lock makes the ownership check and the update one decision.
-    let task: Option<Schedule> = sqlx::query_as(&format!(
+    let task: Option<Schedule> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT author_id, principal_id, delivery_channel, enabled, \
                 next_run_at IS NOT NULL AS scheduled \
          FROM {} WHERE id = $1 FOR UPDATE",
         model::ScheduledTask::TABLE
-    ))
+    )))
     .bind(task_id)
     .fetch_optional(&mut *tx)
     .await?;
@@ -1058,10 +1059,10 @@ pub async fn cancel_from_slack(
         return Ok(SlackCancellation::NotAllowed);
     }
     if enabled || scheduled {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET enabled = false, next_run_at = NULL, updated_at = now() WHERE id = $1",
             model::ScheduledTask::TABLE
-        ))
+        )))
         .bind(task_id)
         .execute(&mut *tx)
         .await?;
@@ -1201,20 +1202,20 @@ pub async fn delete_task(pool: &PgPool, owner: TaskOwner, id: i64) -> Result<boo
     let mut tx = begin_write(pool).await?;
     let deleted = match owner {
         TaskOwner::Author(author_id) => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE id = $1 AND author_id = $2",
                 model::ScheduledTask::TABLE
-            ))
+            )))
             .bind(id)
             .bind(author_id)
             .execute(&mut *tx)
             .await?
         }
         TaskOwner::Channel(principal_id) => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE id = $1 AND principal_id = $2",
                 model::ScheduledTask::TABLE
-            ))
+            )))
             .bind(id)
             .bind(principal_id)
             .execute(&mut *tx)
@@ -1236,22 +1237,22 @@ async fn save_task(
         Some(id) => {
             let row: Option<ScheduledTask> = match owner {
                 TaskOwner::Author(author_id) => {
-                    sqlx::query_as(&format!(
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!(
                         "SELECT {TASK_COLUMNS} FROM {} \
                      WHERE id = $1 AND author_id = $2 FOR UPDATE",
                         model::ScheduledTask::TABLE
-                    ))
+                    )))
                     .bind(id)
                     .bind(author_id)
                     .fetch_optional(&mut *tx)
                     .await?
                 }
                 TaskOwner::Channel(principal_id) => {
-                    sqlx::query_as(&format!(
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!(
                         "SELECT {TASK_COLUMNS} FROM {} \
                      WHERE id = $1 AND principal_id = $2 FOR UPDATE",
                         model::ScheduledTask::TABLE
-                    ))
+                    )))
                     .bind(id)
                     .bind(principal_id)
                     .fetch_optional(&mut *tx)
@@ -1400,7 +1401,7 @@ async fn save_task(
                     ],
                 )
             );
-            sqlx::query_as::<_, ScheduledTask>(&sql)
+            sqlx::query_as::<_, ScheduledTask>(sqlx::AssertSqlSafe(sql))
                 .bind(&candidate.name)
                 .bind(&candidate.prompt)
                 .bind(&candidate.delivery_channel)
@@ -1439,7 +1440,7 @@ async fn save_task(
                 ],
                 TASK_COLUMNS,
             );
-            sqlx::query_as::<_, ScheduledTask>(&sql)
+            sqlx::query_as::<_, ScheduledTask>(sqlx::AssertSqlSafe(sql))
                 .bind(author_id)
                 .bind(principal_id)
                 .bind(&candidate.name)
@@ -1874,9 +1875,9 @@ pub async fn workflow_database_available(pool: &PgPool) -> Result<bool> {
 
 /// `CentaurWorkflowRun.workflow_count`.
 pub async fn workflow_count(pool: &PgPool) -> Result<i64> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM (SELECT DISTINCT {WORKFLOW_KEY_SQL} FROM {WORKFLOW_RUNS_VIEW}) keys"
-    ))
+    )))
     .fetch_one(pool)
     .await
     .map_err(Into::into)
@@ -1888,7 +1889,7 @@ pub async fn latest_per_workflow(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<WorkflowRunRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM (
              SELECT DISTINCT ON ({WORKFLOW_KEY_SQL}) *
              FROM {WORKFLOW_RUNS_VIEW}
@@ -1896,7 +1897,7 @@ pub async fn latest_per_workflow(
          ) latest
          ORDER BY {RECENCY_SQL} DESC, task_id DESC
          LIMIT $1 OFFSET $2"
-    ))
+    )))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -1913,13 +1914,13 @@ pub async fn latest_per_queue(
     if keys.is_empty() {
         return Ok(groups);
     }
-    let rows: Vec<WorkflowRunRow> = sqlx::query_as(&format!(
+    let rows: Vec<WorkflowRunRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT ON ({WORKFLOW_KEY_SQL}, queue_name) {RUN_COLUMNS}, \
              COUNT(*) OVER (PARTITION BY {WORKFLOW_KEY_SQL}, queue_name) AS queue_run_count
          FROM {WORKFLOW_RUNS_VIEW}
          WHERE {WORKFLOW_KEY_SQL} = ANY($1)
          ORDER BY {WORKFLOW_KEY_SQL}, queue_name, {RECENCY_SQL} DESC, task_id DESC"
-    ))
+    )))
     .bind(keys)
     .fetch_all(pool)
     .await?;
@@ -1954,7 +1955,8 @@ pub async fn workflow_runs(
         " ORDER BY {RECENCY_SQL} DESC, task_id DESC LIMIT ${limit_param} OFFSET ${}",
         limit_param + 1
     ));
-    let mut query = sqlx::query_as::<_, WorkflowRunRow>(&sql).bind(workflow_name);
+    let mut query =
+        sqlx::query_as::<_, WorkflowRunRow>(sqlx::AssertSqlSafe(sql)).bind(workflow_name);
     if let Some(status) = status {
         query = query.bind(status);
     }
@@ -1976,7 +1978,7 @@ pub async fn workflow_run_count(
         "SELECT COUNT(*) FROM {WORKFLOW_RUNS_VIEW} WHERE {}",
         workflow_scope(status, queue)
     );
-    let mut query = sqlx::query_scalar(&sql).bind(workflow_name);
+    let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(workflow_name);
     if let Some(status) = status {
         query = query.bind(status);
     }
@@ -1991,12 +1993,12 @@ pub async fn workflow_status_counts(
     pool: &PgPool,
     workflow_name: &str,
 ) -> Result<BTreeMap<String, i64>> {
-    let rows: Vec<(Option<String>, i64)> = sqlx::query_as(&format!(
+    let rows: Vec<(Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {DISPLAY_STATUS_SQL} AS status, COUNT(*) AS count \
          FROM {WORKFLOW_RUNS_VIEW} WHERE workflow_name = $1 \
              OR ((workflow_name IS NULL OR workflow_name = '') AND task_name = $1) \
          GROUP BY {DISPLAY_STATUS_SQL}"
-    ))
+    )))
     .bind(workflow_name)
     .fetch_all(pool)
     .await?;
@@ -2009,11 +2011,11 @@ pub async fn workflow_status_counts(
 
 /// `CentaurWorkflowRun.queue_names`.
 pub async fn workflow_queue_names(pool: &PgPool, workflow_name: &str) -> Result<Vec<String>> {
-    let rows: Vec<Option<String>> = sqlx::query_scalar(&format!(
+    let rows: Vec<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT queue_name FROM {WORKFLOW_RUNS_VIEW} WHERE workflow_name = $1 \
              OR ((workflow_name IS NULL OR workflow_name = '') AND task_name = $1) \
          ORDER BY queue_name"
-    ))
+    )))
     .bind(workflow_name)
     .fetch_all(pool)
     .await?;
@@ -2190,21 +2192,21 @@ pub async fn list_skills(
     match query.map(str::trim).filter(|query| !query.is_empty()) {
         Some(query) => {
             let search = SKILL_SEARCH_QUERY.replace('?', "$1");
-            Ok(sqlx::query_as(&format!(
+            Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
                  WHERE {scope} AND skills.search_vector @@ {search} \
                  ORDER BY lower(skills.name) = lower($1) DESC, \
                      ts_rank(skills.search_vector, {search}) DESC, \
                      skills.updated_at DESC, skills.id ASC"
-            ))
+            )))
             .bind(query)
             .fetch_all(pool)
             .await?)
         }
-        None => Ok(sqlx::query_as(&format!(
+        None => Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
                  WHERE {scope} ORDER BY skills.updated_at DESC, skills.id ASC"
-        ))
+        )))
         .fetch_all(pool)
         .await?),
     }
@@ -2225,13 +2227,13 @@ pub struct PromptSkill {
 pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
     // Without an active linked user, `users.id` is NULL and the catalog scope
     // keeps only the shared skills.
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT skills.name, skills.description FROM principals \
          LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
          JOIN skills ON {} AND skills.listed_in_prompt \
          WHERE principals.id = $1 ORDER BY skills.name ASC",
         catalog_scope("users.id")
-    ))
+    )))
     .bind(principal_id)
     .fetch_all(pool)
     .await?)
@@ -2255,11 +2257,11 @@ pub async fn catalog_skill_by_name(
     viewer_id: Option<i64>,
     name: &str,
 ) -> Result<Option<Skill>> {
-    let rows: Vec<Skill> = sqlx::query_as(&format!(
+    let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
          WHERE {} AND skills.name = $1",
         catalog_scope_for(viewer_id)
-    ))
+    )))
     .bind(name)
     .fetch_all(pool)
     .await?;
@@ -2307,10 +2309,10 @@ pub async fn owned_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result
 }
 
 async fn find_skill(pool: &PgPool, scope: &str, id: i64) -> Result<Option<Skill>> {
-    let rows: Vec<Skill> = sqlx::query_as(&format!(
+    let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
          WHERE {scope} AND skills.id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_all(pool)
     .await?;
@@ -2352,12 +2354,12 @@ pub async fn skill_readers(pool: &PgPool, skill_id: i64) -> Result<Vec<SkillUser
 
 async fn skill_users(pool: &PgPool, access: SkillAccess, skill_id: i64) -> Result<Vec<SkillUser>> {
     let table = access.table();
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT users.id, users.email, users.name, users.status \
          FROM {table} JOIN users ON users.id = {table}.user_id \
          WHERE {table}.skill_id = $1 AND users.status = 'active' \
          ORDER BY users.email ASC"
-    ))
+    )))
     .bind(skill_id)
     .fetch_all(pool)
     .await?)
@@ -2713,7 +2715,7 @@ pub async fn create_skill(
             write::insert_sql(access.table(), &["skill_id", "user_id"])
         );
         for user in users {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(user.id)
                 .execute(&mut *tx)
@@ -2844,9 +2846,9 @@ async fn replace_skill_users(
 ) -> Result<()> {
     let table = access.table();
     let ids: Vec<i64> = users.iter().map(|user| user.id).collect();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE skill_id = $1 AND NOT (user_id = ANY($2))"
-    ))
+    )))
     .bind(skill_id)
     .bind(&ids)
     .execute(&mut *executor)
@@ -2856,7 +2858,7 @@ async fn replace_skill_users(
          VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING"
     );
     for user in users {
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(skill_id)
             .bind(user.id)
             .execute(&mut *executor)
@@ -2922,11 +2924,11 @@ async fn add_skill_user(
     user_id: i64,
 ) -> Result<()> {
     let mut tx = begin_write(pool).await?;
-    let inserted = sqlx::query(&format!(
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {} (skill_id, user_id, created_at, updated_at) \
          VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
         access.table()
-    ))
+    )))
     .bind(skill_id)
     .bind(user_id)
     .execute(&mut *tx)
@@ -2955,10 +2957,10 @@ async fn remove_skill_user(
     user_id: i64,
 ) -> Result<bool> {
     let mut tx = begin_write(pool).await?;
-    let deleted = sqlx::query(&format!(
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE skill_id = $1 AND user_id = $2",
         access.table()
-    ))
+    )))
     .bind(skill_id)
     .bind(user_id)
     .execute(&mut *tx)
@@ -3078,9 +3080,9 @@ const SSH_KEY_COLUMNS: &str = "k.id, k.name, k.public_key, \
 
 /// The caller's personal SSH key.
 pub async fn personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<Option<PersonalSshKey>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SSH_KEY_COLUMNS} FROM ssh_key_secrets k WHERE k.owner_id = $1"
-    ))
+    )))
     .bind(owner_id)
     .fetch_optional(pool)
     .await?)
@@ -3276,25 +3278,7 @@ pub async fn save_personal_ssh_key(
         }
         None => false,
     };
-    // `SecretSource` invalidates the principals granted its owner whenever one of
-    // its own attributes changes, and a re-submitted plaintext is not a change.
-    // A new key has no grants yet, so only replacing an existing value bumps.
-    let source_changed = match (&existing, private_key) {
-        (Some((id, _, _)), Some((value, _))) => {
-            let stored: Option<String> = sqlx::query_scalar(
-                "SELECT secret FROM secret_sources WHERE ssh_key_secret_id = $1",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            stored
-                .map(|secret| encryption.decrypt(&secret))
-                .transpose()?
-                .as_deref()
-                != Some(value)
-        }
-        _ => false,
-    };
+
     // A submitted key that failed to parse still created (or replaced) a source,
     // so it is the source's own error rather than the blank one, and it
     // suppresses the public-key rule.
@@ -3339,18 +3323,6 @@ pub async fn save_personal_ssh_key(
                 .execute(&mut *tx)
                 .await?;
             }
-            if source_changed {
-                // The source belongs to the key, so it invalidates every union of
-                // principals reached by the key's direct and role grants.
-                invalidate::invalidate(
-                    &mut tx,
-                    Scope::Secret {
-                        kind: SecretKind::SshKey,
-                        id: *id,
-                    },
-                )
-                .await?;
-            }
         }
         None => {
             let id: i64 = sqlx::query_scalar(
@@ -3389,23 +3361,10 @@ pub async fn delete_personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<()>
             .fetch_all(&mut *tx)
             .await?;
     for id in ids {
-        // Each destroyed grant invalidates its grantee.
-        let grants: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
-            "DELETE FROM grants WHERE ssh_key_secret_id = $1 RETURNING principal_id, role_id",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (principal_id, role_id) in grants {
-            invalidate::invalidate(
-                &mut tx,
-                Scope::Grantee {
-                    principal_id,
-                    role_id,
-                },
-            )
+        sqlx::query("DELETE FROM grants WHERE ssh_key_secret_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
-        }
         sqlx::query("DELETE FROM secret_sources WHERE ssh_key_secret_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -3470,16 +3429,6 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() > 0 {
-            // `Grant`'s sync-config invalidation bumps its grantee; grants are
-            // owned by the principals area, so reuse its invalidation.
-            invalidate::invalidate(
-                &mut tx,
-                Scope::Grantee {
-                    principal_id: Some(principal_id),
-                    role_id: None,
-                },
-            )
-            .await?;
             granted += 1;
         }
     }

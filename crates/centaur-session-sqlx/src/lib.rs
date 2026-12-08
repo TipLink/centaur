@@ -738,7 +738,7 @@ impl PgSessionStore {
         &self,
         run_id: &str,
     ) -> Result<bool, SessionStoreError> {
-        Ok(sqlx::query_scalar(&WORKFLOW_RUN_LIVE_CLAIM_SQL)
+        Ok(sqlx::query_scalar(&**WORKFLOW_RUN_LIVE_CLAIM_SQL)
             .bind(run_id)
             .fetch_one(&self.pool)
             .await?)

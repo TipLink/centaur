@@ -434,13 +434,14 @@ sandbox:
   # model/thinking footer aligned with the policy the sandbox actually runs.
   extraEnv: {}
   telemetry:
-    # Include user prompts and assistant responses on harness LLM spans.
-    # Token usage, cost, status, session, and tool telemetry remain available
-    # when this is disabled.
+    # Include user prompts and assistant responses on harness and brain
+    # LLM/turn spans. Token usage, cost, status, session, and tool telemetry
+    # remain available when this is disabled.
     captureTranscripts: false
     # Include bounded shell commands and workspace-relative working directories
-    # on harness tool spans, independently of captureTranscripts. Tool names,
-    # executables, and status remain available when this is disabled.
+    # on harness tool spans, and bounded tool arguments on Code Mode and brain
+    # tool spans, independently of captureTranscripts. Tool names, executables,
+    # and status remain available when this is disabled.
     captureToolTraces: false
   # New agent-k8s sandboxes get a ReadWriteOnce PVC at /home/agent/state. The
   # entrypoint keeps the session's workspace clone, uploads, branches, and native
@@ -847,7 +848,7 @@ apiRs:
     model: gpt-5.4-nano
     # Deprecated compatibility fallback. Prefer OPENAI_BASE_URL in apiRs.extraEnv.
     openaiBaseUrl: https://api.openai.com/v1
-    minIntervalSecs: 20
+    minIntervalSecs: 5
     timeoutSecs: 5
     maxFacts: 12
     maxOutputTokens: 128
@@ -856,13 +857,6 @@ apiRs:
     # the whole budget reasoning and returns no message. Empty omits the
     # parameter, for a server that rejects it outright.
     reasoningEffort: low
-    # Post a model-written progress message to the chat thread once an
-    # execution has run afterSecs, then at most every intervalSecs while new
-    # activity arrives. Requires activitySummary.enabled.
-    progressUpdates:
-      enabled: false
-      afterSecs: 60
-      intervalSecs: 120
   metrics:
     # The Rust API always serves Prometheus text metrics at /metrics. This flag
     # only controls scrape annotations for Prometheus/VictoriaMetrics-style
@@ -1278,15 +1272,19 @@ networkPolicy:
   # on clusters whose API server endpoint already listens on 443.
   apiServerPort: 6443
   # Egress to an in-cluster OTLP trace collector (e.g. Laminar) in another
-  # namespace. The policy selects only pods labeled
-  # centaur.ai/observability-enabled=true, matching observabilityEgress. api-rs
-  # always receives that label; sandboxes and proxy pods receive it only when
-  # their principal has observability enabled. The collector's own namespace
-  # must also admit ingress from this namespace's pods.
+  # namespace. The shared policy selects pods labeled
+  # centaur.ai/observability-enabled=true (api-rs, plus sandboxes/proxies when
+  # their principal has observability enabled); brain and codemode-executor
+  # receive OTLP-only egress on their own NetworkPolicies without broader
+  # observabilityEgress. The collector's own namespace must also admit ingress
+  # from this namespace's pods.
   otlpEgress:
     enabled: false
     # kubernetes.io/metadata.name of the collector's namespace, e.g. "laminar".
     namespace: ""
+    # Optional Kubernetes podSelector (e.g. matchLabels) within the collector
+    # namespace to restrict egress to the collector pods.
+    podSelector: {}
     port: 8000
   # Egress to observability backends such as VictoriaLogs or VictoriaMetrics.
   # This policy selects only pods labeled centaur.ai/observability-enabled=true.

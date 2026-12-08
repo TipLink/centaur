@@ -9,7 +9,7 @@
 //!
 //! Projections derive [`sqlx::FromRow`] and are read with `query_as`; the MCP
 //! client and the console-user principal are addressed through their
-//! [`model`] descriptors, and timestamped inserts go through [`write`]. A
+//! [`model`] descriptors, and timestamped inserts go through [`mod@write`]. A
 //! statement that assigns a server clock to another column (`approved_at`,
 //! `consumed_at`, `expires_at`, `last_used_at`, `revoked_at`), merges JSONB, or
 //! needs `ON CONFLICT`/a conditional `WHERE` stays plain SQL.
@@ -23,7 +23,6 @@ use sqlx::{FromRow, PgConnection, PgPool};
 use url::Url;
 
 use crate::areas::automation::principal_labels;
-use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel, McpOauthClient, Principal, PrincipalRole, Role};
 use crate::write;
 use crate::{ConsoleUser, Result, find_console_user};
@@ -142,7 +141,7 @@ pub async fn link_or_provision_user(
             model::UserIdentity::TABLE,
             &["email", "email_verified", "team_id"],
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(email.as_deref())
             .bind(identity.email_verified)
             .bind(effective_team_id.as_deref())
@@ -196,7 +195,7 @@ pub async fn link_or_provision_user(
                     &["email", "name", "status", "admin"],
                     "id",
                 );
-                sqlx::query_scalar(&sql)
+                sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                     .bind(email.as_deref())
                     .bind(name)
                     .bind("active")
@@ -217,7 +216,7 @@ pub async fn link_or_provision_user(
                 "team_id",
             ],
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
             .bind(provider)
             .bind(&identity.subject)
@@ -329,7 +328,7 @@ pub async fn create_mcp_client(pool: &PgPool, client: &NewMcpClient) -> Result<M
         ],
         "id",
     );
-    let id: i64 = sqlx::query_scalar(&sql)
+    let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(&client.name)
         .bind(Value::from(client.redirect_uris.clone()))
         .bind(Value::from(client.grant_types.clone()))
@@ -353,12 +352,12 @@ pub async fn find_mcp_client(pool: &PgPool, public_client_id: &str) -> Result<Op
     let Some(id) = McpOauthClient::decode_oid(public_client_id) else {
         return Ok(None);
     };
-    Ok(
-        sqlx::query_as(&format!("{MCP_CLIENT_SELECT} WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{MCP_CLIENT_SELECT} WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// A stored authorization-code row, minus the digest.
@@ -644,9 +643,6 @@ async fn provision_principal_in_tx(
                 .bind(&labels)
                 .execute(&mut *tx)
                 .await?;
-                // A sync-config field change bumps the principal's own cache
-                // version.
-                invalidate::invalidate(&mut *tx, Scope::Principal(id)).await?;
             }
             (id, saved_foreign_id, false)
         }
@@ -667,7 +663,7 @@ async fn provision_principal_in_tx(
                 ],
                 "id",
             );
-            let id: i64 = sqlx::query_scalar(&sql)
+            let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(&foreign_id)
                 .bind(name)
                 .bind("console_user")
@@ -735,7 +731,7 @@ async fn seed_user_mcp_role(tx: &mut PgConnection, user_id: i64, principal_id: i
             &["foreign_id", "name", "labels", "created_by_id"]
         )
     );
-    sqlx::query(&role_sql)
+    sqlx::query(sqlx::AssertSqlSafe(role_sql))
         .bind("user-mcp")
         .bind("User MCP")
         .bind(managed_by_labels())
@@ -749,18 +745,11 @@ async fn seed_user_mcp_role(tx: &mut PgConnection, user_id: i64, principal_id: i
         "{} ON CONFLICT (principal_id, role_id) DO NOTHING",
         write::insert_sql(PrincipalRole::TABLE, &["principal_id", "role_id"])
     );
-    let assigned = sqlx::query(&assignment_sql)
+    sqlx::query(sqlx::AssertSqlSafe(assignment_sql))
         .bind(principal_id)
         .bind(role_id)
         .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        > 0;
-    if assigned {
-        // `PrincipalRole` includes `SyncConfigCacheInvalidation`, so creating
-        // the assignment bumps the principal once.
-        invalidate::invalidate(&mut *tx, Scope::Principal(principal_id)).await?;
-    }
+        .await?;
     Ok(())
 }
 

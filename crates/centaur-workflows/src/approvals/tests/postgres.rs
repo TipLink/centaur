@@ -22,7 +22,7 @@ async fn native_admission_decision_claim_and_recovery() {
         }
     }
     let schema = format!("approval_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("create schema {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("create schema {schema}")))
         .execute(&admin)
         .await
         .unwrap();
@@ -32,7 +32,9 @@ async fn native_admission_decision_claim_and_recovery() {
         .after_connect(move |conn, _| {
             let search = search.clone();
             Box::pin(async move {
-                sqlx::query(&search).execute(conn).await?;
+                sqlx::query(sqlx::AssertSqlSafe(search))
+                    .execute(conn)
+                    .await?;
                 Ok(())
             })
         })
@@ -599,7 +601,7 @@ async fn native_admission_decision_claim_and_recovery() {
         }
     }
     pool.close().await;
-    sqlx::query(&format!("drop schema {schema} cascade"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("drop schema {schema} cascade")))
         .execute(&admin)
         .await
         .unwrap();

@@ -14,16 +14,19 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useSession } from "@/app/session";
+import { useUsers } from "@/features/admin/api";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
 import { deleteBot, updateBot, useBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
+import { AccessModeFields, BotEditorsField, SlackAppFields } from "../bot-slack-fields";
 
 export default function BotDetailPage() {
   const { id = "" } = useParams();
   return (
-    <RequireAccess allowed={(me) => me.acting_admin}>
+    <RequireAccess allowed={(me) => me.user.status === "active"}>
       <Suspense fallback={<div className="text-sm text-muted-foreground">Loading bot...</div>}>
         <BotDetail key={id} />
       </Suspense>
@@ -33,11 +36,15 @@ export default function BotDetailPage() {
 
 function BotDetail() {
   const { id = "" } = useParams();
+  const me = useSession();
+  const isAdmin = me.acting_admin;
   const qc = useQueryClient();
   const navigate = useNavigate();
   const { data: bot } = useBot(id);
-  const rolesQuery = useRoleList(1);
+  const rolesQuery = useRoleList(1, isAdmin);
   const roles = rolesQuery.data?.data ?? [];
+  const usersQuery = useUsers(isAdmin);
+  const users = usersQuery.data ?? [];
 
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description ?? "");
@@ -48,9 +55,13 @@ function BotDetail() {
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>(
     bot.allowed_roles.map((r) => r.id),
   );
+  const [selectedEditorIds, setSelectedEditorIds] = useState<string[]>(
+    bot.editors.map((e) => e.id),
+  );
   const [enabled, setEnabled] = useState(bot.enabled);
-  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id);
-  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id);
+  const hasSlackApp = Boolean(bot.slack_app_id);
+  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id ?? "");
+  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id ?? "");
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
   const [saving, setSaving] = useState(false);
@@ -60,6 +71,12 @@ function BotDetail() {
   function toggleRole(roleId: string) {
     setSelectedRoleIds((prev) =>
       prev.includes(roleId) ? prev.filter((item) => item !== roleId) : [...prev, roleId],
+    );
+  }
+
+  function toggleEditor(userId: string) {
+    setSelectedEditorIds((prev) =>
+      prev.includes(userId) ? prev.filter((item) => item !== userId) : [...prev, userId],
     );
   }
 
@@ -74,9 +91,14 @@ function BotDetail() {
         system_prompt: systemPrompt.trim() || null,
         model,
         thinking_level: thinkingLevel,
-        access_mode: accessMode,
-        allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
-        enabled,
+        ...(isAdmin
+          ? {
+              access_mode: accessMode,
+              allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
+              editor_ids: selectedEditorIds,
+              enabled,
+            }
+          : {}),
       });
       toast.success("Bot settings saved.");
     } catch (err) {
@@ -109,6 +131,28 @@ function BotDetail() {
     }
   }
 
+  async function onDisconnectSlack() {
+    setSavingSlack(true);
+    setError(null);
+    try {
+      await updateBot(qc, bot.id, {
+        slack_app_id: null,
+        slack_bot_user_id: null,
+        slack_bot_token: null,
+        slack_signing_secret: null,
+      });
+      setSlackAppId("");
+      setSlackBotUserId("");
+      setSlackBotToken("");
+      setSlackSigningSecret("");
+      toast.success("Slack app disconnected.");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSavingSlack(false);
+    }
+  }
+
   async function onDelete() {
     try {
       await deleteBot(qc, bot.id);
@@ -124,94 +168,105 @@ function BotDetail() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title={bot.name}
-        subtitle={`@${bot.slug} · Principal ${bot.principal_foreign_id}`}
+        subtitle={
+          bot.principal_foreign_id
+            ? `@${bot.slug} · Principal ${bot.principal_foreign_id}`
+            : `@${bot.slug} · Inherits caller principal`
+        }
         actions={
           <div className="flex items-center gap-2">
             <Badge variant={bot.enabled ? "outline" : "secondary"}>
               {bot.enabled ? "Enabled" : "Disabled"}
             </Badge>
-            <Button variant="outline" asChild>
-              <Link to={`/console/principals/${bot.principal_id}`}>Manage permissions →</Link>
-            </Button>
-            <ConfirmDialog
-              trigger={<Button variant="destructive">Delete</Button>}
-              title={`Delete ${bot.name}?`}
-              description={`This removes the bot and its dedicated principal (${bot.principal_foreign_id}).`}
-              confirmLabel="Delete bot"
-              destructive
-              onConfirm={onDelete}
-            />
+            {isAdmin && bot.principal_id && (
+              <Button variant="outline" asChild>
+                <Link to={`/console/principals/${bot.principal_id}`}>Manage permissions →</Link>
+              </Button>
+            )}
+            {isAdmin && (
+              <ConfirmDialog
+                trigger={<Button variant="destructive">Delete</Button>}
+                title={`Delete ${bot.name}?`}
+                description={
+                  bot.principal_foreign_id
+                    ? `This removes the bot and its dedicated principal (${bot.principal_foreign_id}).`
+                    : "This removes the bot and clears it from any principals using it as their default."
+                }
+                confirmLabel="Delete bot"
+                destructive
+                onConfirm={onDelete}
+              />
+            )}
           </div>
         }
       />
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
 
+      {isAdmin && (
       <Card className="p-6 space-y-4">
-        <div>
-          <h2 className="text-base font-semibold">Slack App</h2>
-          <p className="text-sm text-muted-foreground">
-            Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
-          </p>
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold">Slack App (optional)</h2>
+            <p className="text-sm text-muted-foreground">
+              {hasSlackApp ? (
+                <>
+                  Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
+                </>
+              ) : (
+                <>
+                  No dedicated Slack app connected. Assign this bot as a default on any principal, or
+                  fill in Slack app credentials below to give it its own Slack identity.
+                </>
+              )}
+            </p>
+          </div>
+          {hasSlackApp && (
+            <ConfirmDialog
+              trigger={
+                <Button type="button" variant="outline" size="sm" disabled={savingSlack}>
+                  Disconnect
+                </Button>
+              }
+              title="Disconnect Slack app?"
+              description="Removes the Slack app credentials and its dedicated principal from this bot. It can still be used as a default bot on principals."
+              confirmLabel="Disconnect"
+              onConfirm={onDisconnectSlack}
+            />
+          )}
         </div>
         <form onSubmit={onSaveSlack} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-app-id">Slack App ID</Label>
-              <Input
-                id="slack-app-id"
-                required
-                className="font-mono"
-                value={slackAppId}
-                onChange={(e) => setSlackAppId(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-bot-user-id">Slack Bot User ID</Label>
-              <Input
-                id="slack-bot-user-id"
-                required
-                className="font-mono"
-                value={slackBotUserId}
-                onChange={(e) => setSlackBotUserId(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-bot-token">Bot User OAuth Token</Label>
-              <Input
-                id="slack-bot-token"
-                type="password"
-                placeholder="•••••••• (saved, paste to rotate)"
-                value={slackBotToken}
-                onChange={(e) => setSlackBotToken(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-signing-secret">Signing Secret</Label>
-              <Input
-                id="slack-signing-secret"
-                type="password"
-                placeholder="•••••••• (saved, paste to rotate)"
-                value={slackSigningSecret}
-                onChange={(e) => setSlackSigningSecret(e.target.value)}
-              />
-            </div>
-          </div>
+          <SlackAppFields
+            idPrefix="slack"
+            hasSaved={hasSlackApp}
+            values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+            onChange={(patch) => {
+              if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
+              if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
+              if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
+              if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+            }}
+          />
           <div className="flex items-center justify-between gap-2">
-            <a
-              href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs text-primary hover:underline"
-            >
-              Open in Slack App Dashboard ↗
-            </a>
+            {hasSlackApp && bot.slack_app_id ? (
+              <a
+                href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-primary hover:underline"
+              >
+                Open in Slack App Dashboard ↗
+              </a>
+            ) : (
+              <span />
+            )}
             <Button type="submit" disabled={savingSlack}>
-              {savingSlack ? "Saving..." : "Save Slack settings"}
+              {savingSlack ? "Saving..." : hasSlackApp ? "Save Slack settings" : "Connect Slack app"}
             </Button>
           </div>
         </form>
       </Card>
+      )}
 
       <form onSubmit={onSaveSettings} className="space-y-6">
         <Card className="p-6 space-y-4">
@@ -260,56 +315,44 @@ function BotDetail() {
               onThinkingLevelChange={setThinkingLevel}
             />
 
-            <div className="space-y-2">
-              <Label>Invokable by</Label>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="radio"
-                    name="edit-access-mode"
-                    checked={accessMode === "everyone"}
-                    onChange={() => setAccessMode("everyone")}
-                  />
-                  Everyone in Slack
-                </label>
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="radio"
-                    name="edit-access-mode"
-                    checked={accessMode === "roles"}
-                    onChange={() => setAccessMode("roles")}
-                  />
-                  Principals with specific roles
-                </label>
+            {isAdmin && (
+              <div className="space-y-2">
+                <Label>Editors</Label>
+                <p className="text-xs text-muted-foreground">
+                  Non-admin users allowed to edit this bot&apos;s prompt, model, and thinking level in Console or via Code Mode.
+                </p>
+                <BotEditorsField
+                  users={users}
+                  selectedEditorIds={selectedEditorIds}
+                  onToggleEditor={toggleEditor}
+                />
               </div>
-              {accessMode === "roles" && (
-                <div className="space-y-2 rounded-md border p-3">
-                  {roles.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">No roles configured.</p>
-                  ) : (
-                    roles.map((role) => (
-                      <label key={role.id} className="flex items-center gap-2 text-sm">
-                        <input
-                          type="checkbox"
-                          checked={selectedRoleIds.includes(role.id)}
-                          onChange={() => toggleRole(role.id)}
-                        />
-                        <span>{role.name || role.foreign_id || role.id}</span>
-                      </label>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
+            )}
 
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-              />
-              Bot enabled
-            </label>
+            {isAdmin && hasSlackApp && (
+              <div className="space-y-2">
+                <Label>Invokable by</Label>
+                <AccessModeFields
+                  radioName="edit-access-mode"
+                  accessMode={accessMode}
+                  onAccessModeChange={setAccessMode}
+                  roles={roles}
+                  selectedRoleIds={selectedRoleIds}
+                  onToggleRole={toggleRole}
+                />
+              </div>
+            )}
+
+            {isAdmin && (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={(e) => setEnabled(e.target.checked)}
+                />
+                Bot enabled
+              </label>
+            )}
 
             <div className="flex justify-end">
               <Button type="submit" disabled={saving}>

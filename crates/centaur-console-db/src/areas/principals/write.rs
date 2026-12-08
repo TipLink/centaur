@@ -11,11 +11,10 @@ use super::request::{PermissionWrite, PrincipalWrite, RoleWrite};
 use super::{
     PERMISSION_ATTRIBUTES, PRINCIPAL_COLUMNS, PRINCIPAL_RESERVED_PREFIX, PermissionPayload,
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
-    grantee_principals, principal_defaults,
+    principal_defaults,
 };
 use crate::areas::reconciliation;
 use crate::areas::secrets::Grantee;
-use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
 use crate::validation::{ValidateFields, Validation};
@@ -39,6 +38,8 @@ struct PrincipalDraft {
     sandbox_sessions_read_enabled: Option<bool>,
     sandbox_workflows_read_enabled: Option<bool>,
     sandbox_workflows_write_enabled: Option<bool>,
+    default_bot_id: Option<i64>,
+    default_bot_ref: Option<Option<String>>,
     created_by_id: i64,
     provided: BTreeSet<&'static str>,
 }
@@ -62,6 +63,8 @@ impl PrincipalDraft {
             sandbox_sessions_read_enabled: Some(false),
             sandbox_workflows_read_enabled: Some(false),
             sandbox_workflows_write_enabled: Some(false),
+            default_bot_id: None,
+            default_bot_ref: None,
             created_by_id,
             provided: BTreeSet::new(),
         }
@@ -85,6 +88,8 @@ impl PrincipalDraft {
             sandbox_sessions_read_enabled: Some(row.sandbox_sessions_read_enabled),
             sandbox_workflows_read_enabled: Some(row.sandbox_workflows_read_enabled),
             sandbox_workflows_write_enabled: Some(row.sandbox_workflows_write_enabled),
+            default_bot_id: row.default_bot_id,
+            default_bot_ref: None,
             created_by_id: row.created_by_id,
             provided: BTreeSet::new(),
         }
@@ -146,6 +151,10 @@ impl PrincipalDraft {
         if let Some(value) = &write.sandbox_workflows_write_enabled {
             self.sandbox_workflows_write_enabled = *value;
             self.provided.insert("sandbox_workflows_write_enabled");
+        }
+        if let Some(value) = &write.default_bot_id {
+            self.default_bot_ref = Some(value.clone());
+            self.provided.insert("default_bot_id");
         }
     }
 
@@ -225,6 +234,17 @@ impl PrincipalDraft {
                 != Some(original.sandbox_workflows_write_enabled)
     }
 
+    /// Whether any persisted column on `principals` differs from `original`.
+    fn any_field_changed(&self) -> bool {
+        let Some(original) = &self.original else {
+            return true;
+        };
+        self.sync_config_changed()
+            || self.foreign_id != original.foreign_id
+            || self.sandbox_repo_cache.as_deref() != Some(original.sandbox_repo_cache.as_str())
+            || self.sandbox_observability_enabled != Some(original.sandbox_observability_enabled)
+            || self.default_bot_id != original.default_bot_id
+    }
     /// The `foreign_id` a write validates: a blank one is no foreign id at all.
     fn non_blank_foreign_id(&self) -> Option<&str> {
         self.foreign_id
@@ -285,11 +305,50 @@ impl PrincipalDraft {
     }
 }
 
+async fn resolve_default_bot_id(
+    conn: &mut PgConnection,
+    draft: &mut PrincipalDraft,
+    validation: &mut Validation,
+) -> Result<()> {
+    if let Some(bot_ref) = &draft.default_bot_ref {
+        match bot_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                draft.default_bot_id = None;
+            }
+            Some(ident) => {
+                let found: Option<i64> = if let Some(id) = model::Bot::decode_oid(ident) {
+                    sqlx::query_scalar("SELECT id FROM public.bots WHERE id = $1")
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                } else {
+                    sqlx::query_scalar("SELECT id FROM public.bots WHERE slug = $1")
+                        .bind(ident)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                };
+                match found {
+                    Some(id) => draft.default_bot_id = Some(id),
+                    None => {
+                        validation.add("default_bot_id", "must reference an existing bot");
+                    }
+                }
+            }
+        }
+    }
+    if draft.default_bot_id.is_some() && draft.kind.as_deref() == Some("bot") {
+        validation.add("default_bot_id", "cannot be set on a bot principal");
+    }
+    Ok(())
+}
+
 /// The record's own validations. A taken `foreign_id` needs the database, so it
 /// is merged with the field rules; a reserved prefix short-circuits the query as
 /// it always did.
-async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> Result<()> {
+async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft) -> Result<()> {
     let mut validation = Validation::new();
+
+    resolve_default_bot_id(conn, draft, &mut validation).await?;
 
     if let Some(foreign_id) = draft
         .non_blank_foreign_id()
@@ -313,7 +372,7 @@ async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> 
 }
 
 /// The principal columns a write binds, in bind order.
-const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
+const PRINCIPAL_WRITE_COLUMNS: [&str; 14] = [
     "name",
     "kind",
     "labels",
@@ -327,6 +386,7 @@ const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
     "sandbox_sessions_read_enabled",
     "sandbox_workflows_read_enabled",
     "sandbox_workflows_write_enabled",
+    "default_bot_id",
 ];
 
 /// Inserts a new principal or updates the stored one, from the same column
@@ -347,7 +407,7 @@ async fn persist_principal_row(
             write::update_sql(model::Principal::TABLE, &PRINCIPAL_WRITE_COLUMNS)
         )
     };
-    let mut query = sqlx::query_as(&sql);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
     if new {
         query = query.bind(&draft.foreign_id);
     }
@@ -365,6 +425,7 @@ async fn persist_principal_row(
         .bind(draft.sandbox_sessions_read_enabled)
         .bind(draft.sandbox_workflows_read_enabled)
         .bind(draft.sandbox_workflows_write_enabled)
+        .bind(draft.default_bot_id)
         .bind(draft.id.unwrap_or(draft.created_by_id));
     Ok(query.fetch_one(&mut *conn).await?)
 }
@@ -396,18 +457,16 @@ async fn persist_principal(
         draft.link_console_user(conn).await?;
     }
     draft.apply_sandbox_repo_cache_label();
-    validate_principal(conn, &draft).await?;
+    validate_principal(conn, &mut draft).await?;
+    if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
+        return Ok(draft.original.expect("existing principal"));
+    }
     let row = if was_new {
         let row = persist_principal_row(conn, &draft).await?;
         assign_default_roles(conn, row.id).await?;
         row
     } else {
-        let changed = draft.sync_config_changed();
-        let row = persist_principal_row(conn, &draft).await?;
-        if changed {
-            invalidate::invalidate(conn, Scope::Principal(row.id)).await?;
-        }
-        row
+        persist_principal_row(conn, &draft).await?
     };
     if let Some(permissions) = &write.slack_channel_permissions {
         replace_permissions_in_tx(
@@ -612,7 +671,7 @@ async fn insert_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<RoleR
         ],
         ROLE_COLUMNS,
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&draft.foreign_id)
         .bind(&draft.name)
         .bind(&draft.labels)
@@ -627,7 +686,7 @@ async fn update_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<RoleR
         "{} RETURNING {ROLE_COLUMNS}",
         write::update_sql(model::Role::TABLE, &["name", "labels"])
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&draft.name)
         .bind(&draft.labels)
         .bind(draft.id.expect("persisted role"))
@@ -744,7 +803,6 @@ async fn upsert_role_once(
 pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
     let mut tx = pool.begin().await?;
     let id = view.row.id;
-    let affected = grantee_principals(&mut tx, None, Some(id)).await?;
     sqlx::query("DELETE FROM grants WHERE role_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -758,7 +816,6 @@ pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     model::delete::<model::Role, _>(&mut *tx, id).await?;
-    invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -794,9 +851,6 @@ pub async fn assign_role(
     .await?
     .rows_affected()
         == 1;
-    if inserted {
-        invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-    }
     tx.commit().await?;
     Ok((role, inserted))
 }
@@ -814,7 +868,6 @@ pub async fn remove_role(pool: &PgPool, principal_id: i64, role_oid: &str) -> Re
     if deleted == 0 {
         return Err(model::PrincipalRole::not_found().into());
     }
-    invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -825,11 +878,11 @@ async fn owner_permissions(
     conn: &mut PgConnection,
     owner: Grantee,
 ) -> Result<Vec<super::PermissionRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM {} ORDER BY channel_id, id",
         super::PERMISSION_COLUMNS,
         owner.owner_sql("slack_channel_permissions")
-    ))
+    )))
     .bind(owner.id())
     .fetch_all(&mut *conn)
     .await?)
@@ -960,11 +1013,10 @@ async fn replace_permissions_in_tx(
         return Ok(current_payload);
     }
 
-    let affected = grantee_principals(&mut *conn, owner.principal_id(), owner.role_id()).await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {}",
         owner.owner_sql("slack_channel_permissions")
-    ))
+    )))
     .bind(owner.id())
     .execute(&mut *conn)
     .await?;
@@ -980,7 +1032,7 @@ async fn replace_permissions_in_tx(
         ],
     );
     for row in &rows {
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(owner.principal_id())
             .bind(owner.role_id())
             .bind(&row.channel_id)
@@ -990,7 +1042,6 @@ async fn replace_permissions_in_tx(
             .execute(&mut *conn)
             .await?;
     }
-    invalidate::invalidate(&mut *conn, Scope::Principals(&affected)).await?;
     Ok(desired)
 }
 
@@ -1016,7 +1067,7 @@ async fn owner_permission(
         super::PERMISSION_COLUMNS,
         owner.owner_sql("slack_channel_permissions")
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(owner.id())
         .bind(channel_id)
         .fetch_optional(&mut *conn)
@@ -1063,6 +1114,10 @@ pub async fn upsert_slack_channel_permission(
                 || permission.download_enabled != row.download_enabled
                 || permission.history_enabled != row.history_enabled
         });
+    if !changed {
+        let current = current.expect("existing permission");
+        return Ok((PermissionPayload::from(&current), false));
+    }
     let permission: super::PermissionRow = if was_new {
         let sql = write::insert_returning_sql(
             model::SlackChannelPermission::TABLE,
@@ -1076,7 +1131,7 @@ pub async fn upsert_slack_channel_permission(
             ],
             super::PERMISSION_COLUMNS,
         );
-        sqlx::query_as(&sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(owner.principal_id())
             .bind(owner.role_id())
             .bind(&row.channel_id)
@@ -1095,7 +1150,7 @@ pub async fn upsert_slack_channel_permission(
             ),
             super::PERMISSION_COLUMNS
         );
-        sqlx::query_as(&sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(row.upload_enabled)
             .bind(row.download_enabled)
             .bind(row.history_enabled)
@@ -1103,10 +1158,6 @@ pub async fn upsert_slack_channel_permission(
             .fetch_one(&mut *tx)
             .await?
     };
-    if changed {
-        let affected = grantee_principals(&mut tx, owner.principal_id(), owner.role_id()).await?;
-        invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
-    }
     tx.commit().await?;
     Ok((PermissionPayload::from(&permission), was_new))
 }
@@ -1122,8 +1173,6 @@ pub async fn destroy_slack_channel_permission(
         return Err(model::SlackChannelPermission::not_found().into());
     };
     model::delete::<model::SlackChannelPermission, _>(&mut *tx, permission.id).await?;
-    let affected = grantee_principals(&mut tx, owner.principal_id(), owner.role_id()).await?;
-    invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1251,6 +1300,7 @@ mod tests {
             sandbox_sessions_read_enabled: false,
             sandbox_workflows_read_enabled: false,
             sandbox_workflows_write_enabled: false,
+            default_bot_id: None,
             sync_config_cache_version: 1,
             created_by_id: 1,
             created_at: time::PrimitiveDateTime::MIN,

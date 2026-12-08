@@ -259,6 +259,8 @@ pub struct Engine {
     files: Option<Files>,
     /// Where traced cells export; `None` uses the process's OTLP tracer.
     tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+    /// Whether to include bounded tool call arguments on tool spans.
+    capture_tool_traces: bool,
     /// Extra trust roots from `--ca-file`, for clients built later.
     roots: Vec<reqwest::Certificate>,
 }
@@ -296,6 +298,7 @@ impl Engine {
             console: None,
             files: files_dir.map(Files::new).transpose()?,
             tracer: None,
+            capture_tool_traces: telemetry::capture_tool_traces_from_env(),
         })
     }
 
@@ -345,6 +348,12 @@ impl Engine {
         self
     }
 
+    #[cfg(test)]
+    fn with_capture_tool_traces(mut self, capture: bool) -> Self {
+        self.capture_tool_traces = capture;
+        self
+    }
+
     /// The active catalog. A cell takes one snapshot when it starts.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().expect("catalog lock").clone()
@@ -387,6 +396,7 @@ impl Engine {
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(started + CELL_TIMEOUT),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
+            capture_tool_traces: self.capture_tool_traces,
         }
     }
 
@@ -764,6 +774,7 @@ struct Cell {
     calls: Mutex<Vec<Call>>,
     deadline: Deadline,
     permits: Arc<Semaphore>,
+    capture_tool_traces: bool,
 }
 
 /// Aborts a spawned tokio task if the awaiting future is dropped (for example
@@ -786,6 +797,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 struct Call {
     tool: String,
+    args: Option<String>,
     started: Instant,
     ended: Option<(Instant, Result<(), String>)>,
     /// Each request with when it started and ended, for its span.
@@ -841,6 +853,7 @@ impl Cell {
                 };
                 CallTrace {
                     tool: call.tool.clone(),
+                    args: call.args.clone(),
                     started: call.started,
                     ended,
                     error,
@@ -1008,6 +1021,9 @@ impl Cell {
             }
             calls.push(Call {
                 tool: tool.clone(),
+                args: self
+                    .capture_tool_traces
+                    .then(|| telemetry::bounded_tool_args(&args)),
                 started: Instant::now(),
                 ended: None,
                 requests: Vec::new(),
@@ -1461,7 +1477,7 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
             .await;
     }
     let context = AsyncContext::full(&runtime).await.map_err(internal)?;
-    context
+    let result = context
         .async_with(async |ctx| {
             let caught = |error| caught(&ctx, error);
             let host = match realm.host {
@@ -1537,7 +1553,23 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
             }
             Ok(text)
         })
-        .await
+        .await;
+    match result {
+        Ok(result) => result,
+        // A queued job threw: report its exception like any other uncaught error.
+        Err(job) => Err(context
+            .with(|ctx| {
+                let error = match job.into_value(&ctx) {
+                    Ok(value) => match value.try_into_exception() {
+                        Ok(exception) => CaughtError::Exception(exception),
+                        Err(value) => CaughtError::Value(value),
+                    },
+                    Err(error) => CaughtError::Error(error),
+                };
+                caught(&ctx, error)
+            })
+            .await),
+    }
 }
 
 fn caught<'js>(ctx: &Ctx<'js>, error: CaughtError<'js>) -> ExecError {
@@ -3021,6 +3053,64 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             .map(|attribute| attribute.value.to_string())
             .unwrap();
         assert!(!url.contains("secret"), "{url}");
+        assert!(
+            get.attributes
+                .iter()
+                .all(|attribute| attribute.key.as_str() != "tool.arguments")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_traced_cell_exports_tool_arguments_when_tool_traces_are_enabled() {
+        use opentelemetry::trace::TracerProvider as _;
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let (_dir, engine) = engine();
+        let engine = engine
+            .with_tracer(provider.tracer("test"))
+            .with_capture_tool_traces(true);
+        let traceparent = "00-0123456789abcdef0123456789abcdef-1111111111111111-01";
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"return await tools.demo.shout({ text: "hello" });"#.to_owned(),
+                tools: None,
+                policy: None,
+                trace: TraceParent::parse(traceparent),
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+            })
+            .await;
+        assert!(response.ok, "{:?}", response.error);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let shout = spans
+            .iter()
+            .find(|span| span.name == "codemode.tool.demo.shout")
+            .unwrap();
+        let attr = |key: &str| {
+            shout
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| attribute.value.to_string())
+        };
+        assert_eq!(
+            attr("tool.arguments").as_deref(),
+            Some(r#"{"text":"hello"}"#)
+        );
+        let input: Json = serde_json::from_str(&attr("lmnr.span.input").unwrap()).unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "connector": "demo",
+                "function": "shout",
+                "arguments": { "text": "hello" }
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3435,6 +3525,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(Instant::now() + CELL_TIMEOUT),
             permits: Arc::new(Semaphore::new(1)),
+            capture_tool_traces: false,
         };
         let call = Deadline::new(Instant::now() + TOOL_TIMEOUT);
         assert_eq!(cell.request_timeout(&call, 0.0), None);

@@ -689,8 +689,6 @@ export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
  * the execution's input is sent to it. Names the sandbox as `sandbox_id`.
  */
 export const SESSION_SANDBOX_READY_EVENT = 'session.sandbox_ready'
-/** Emitted by api-rs while a long execution is still running. */
-export const SESSION_PROGRESS_UPDATE_EVENT = 'session.progress_update'
 
 export const SESSION_USER_INPUT_REQUESTED_EVENT = 'session.user_input.requested'
 export const SESSION_USER_INPUT_RESOLVED_EVENT = 'session.user_input.resolved'
@@ -1204,8 +1202,6 @@ type CreateSessionOutcome = {
   unavailableRequestedPersonaId?: string
   /** Model the persona or bot pins for the session's harness; it overrides model and provider flags. */
   personaModel?: string
-  /** Thinking level (reasoning effort) pinned by the session's bot. */
-  pinnedThinkingLevel?: string
   /** The API restarted the thread onto the requested harness. */
   harnessSwitched: boolean
   /**
@@ -1351,7 +1347,6 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
       'unavailable_requested_persona_id'
     )
     const personaModel = rawSlackString(payload, 'persona_model')
-    const pinnedThinkingLevel = rawSlackString(payload, 'pinned_thinking_level')
     const sandboxId = rawSlackString(payload, 'reusable_sandbox_id')
     return {
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
@@ -1359,8 +1354,7 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
       ...(harnessType ? { harnessType } : {}),
       ...(personaId !== undefined ? { personaId } : {}),
       ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
-      ...(personaModel ? { personaModel } : {}),
-      ...(pinnedThinkingLevel ? { pinnedThinkingLevel } : {})
+      ...(personaModel ? { personaModel } : {})
     }
   } catch {
     return { harnessSwitched: false }
@@ -2555,7 +2549,6 @@ async function* parseSessionEventStream(
     // Slack hides when a follow-up message lands in the thread.
     if (
       event.event === 'session.activity_summary' ||
-      event.event === SESSION_PROGRESS_UPDATE_EVENT ||
       event.event === SESSION_USER_INPUT_REQUESTED_EVENT ||
       event.event === SESSION_USER_INPUT_RESOLVED_EVENT ||
       event.event === SESSION_STEERING_DELIVERED_EVENT ||

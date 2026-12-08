@@ -34,6 +34,7 @@ pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
 }
 
 pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
+    let routes = bots::sandbox(routes);
     let routes = oauth::sandbox(routes);
     let routes = automation::sandbox(routes);
     let routes = tool_approvals::sandbox(routes);

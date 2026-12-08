@@ -4,6 +4,7 @@ import { ErrorAlert } from "@/components/alerts";
 import { ControlTabs } from "@/components/control-tabs";
 import { DataTable, type Column } from "@/components/data-table";
 import { PageHeader } from "@/components/page-header";
+import { useSession } from "@/app/session";
 import { RequireAccess } from "@/components/require-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,11 +32,14 @@ const columns: Column<Bot>[] = [
     id: "principal",
     header: "Principal",
     className: "font-mono text-[13px] whitespace-nowrap",
-    cell: (bot) => (
-      <Link to={`/console/principals/${bot.principal_id}`} className={linkClass}>
-        {bot.principal_foreign_id}
-      </Link>
-    ),
+    cell: (bot) =>
+      bot.principal_id ? (
+        <Link to={`/console/principals/${bot.principal_id}`} className={linkClass}>
+          {bot.principal_foreign_id}
+        </Link>
+      ) : (
+        <span className="font-sans text-xs text-muted-foreground">Inherits caller</span>
+      ),
   },
   {
     id: "model",
@@ -59,7 +63,9 @@ const columns: Column<Bot>[] = [
     id: "access",
     header: "Invokable by",
     cell: (bot) =>
-      bot.access_mode === "everyone" ? (
+      !bot.slack_app_id ? (
+        <span className="text-xs text-muted-foreground">Via principal default</span>
+      ) : bot.access_mode === "everyone" ? (
         <Badge variant="secondary">Everyone</Badge>
       ) : bot.allowed_roles.length > 0 ? (
         <div className="flex flex-wrap gap-1">
@@ -77,12 +83,15 @@ const columns: Column<Bot>[] = [
     id: "slack",
     header: "Slack App",
     className: "font-mono text-xs whitespace-nowrap",
-    cell: (bot) => (
-      <div>
-        <div>{bot.slack_app_id}</div>
-        <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
-      </div>
-    ),
+    cell: (bot) =>
+      bot.slack_app_id ? (
+        <div>
+          <div>{bot.slack_app_id}</div>
+          <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
+        </div>
+      ) : (
+        <span className="font-sans text-xs text-muted-foreground">None</span>
+      ),
   },
   {
     id: "status",
@@ -113,26 +122,29 @@ const columns: Column<Bot>[] = [
 
 export default function BotsListPage() {
   return (
-    <RequireAccess allowed={(me) => me.acting_admin}>
+    <RequireAccess allowed={(me) => me.user.status === "active"}>
       <BotsList />
     </RequireAccess>
   );
 }
 
 function BotsList() {
+  const me = useSession();
   const list = useBotList();
   const bots = list.data ?? [];
 
   return (
     <div className="space-y-6">
-      <ControlTabs />
+      {me.acting_admin && <ControlTabs />}
       <PageHeader
         title="Bots"
-        subtitle="Named Slack identities routing to this Centaur instance, each with its own prompt, principal, and role-based access policy."
+        subtitle="Reusable nanocode prompts, models, and thinking levels — assign as a principal's default or connect a dedicated Slack app identity."
         actions={
-          <Button asChild>
-            <Link to="/console/bots/new">New bot</Link>
-          </Button>
+          me.acting_admin ? (
+            <Button asChild>
+              <Link to="/console/bots/new">New bot</Link>
+            </Button>
+          ) : undefined
         }
       />
 

@@ -12,7 +12,6 @@ use sqlx::PgConnection;
 use time::PrimitiveDateTime;
 
 use crate::Result;
-use crate::invalidate::{self, Scope};
 use crate::validation::rules::matches;
 
 const USER_KIND: &str = "user";
@@ -187,9 +186,9 @@ const PRINCIPAL_PROJECTION: &str = "SELECT id, kind, labels, slack_user_id, slac
             console_user_id, created_by_id";
 
 async fn load_principal(conn: &mut PgConnection, id: i64) -> Result<Option<Principal>> {
-    Ok(sqlx::query_as::<_, Principal>(&format!(
+    Ok(sqlx::query_as::<_, Principal>(sqlx::AssertSqlSafe(format!(
         "{PRINCIPAL_PROJECTION} FROM principals WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(&mut *conn)
     .await?)
@@ -363,9 +362,6 @@ async fn grant_credential(
     .await?
     .rows_affected()
         == 1;
-    if inserted {
-        invalidate::invalidate(conn, Scope::Principal(principal.id)).await?;
-    }
     Ok(inserted)
 }
 
@@ -389,7 +385,6 @@ async fn update_labels(
         .execute(&mut *conn)
         .await?;
     principal.labels = labels;
-    invalidate::invalidate(conn, Scope::Principal(principal.id)).await?;
     Ok(())
 }
 
@@ -436,7 +431,6 @@ async fn sync_provider_labels(
         .await?;
         principal.slack_user_id = Some(subject);
         principal.slack_team_id = Some(team);
-        invalidate::invalidate(conn, Scope::Principal(principal.id)).await?;
         return Ok(());
     }
 
@@ -490,9 +484,9 @@ async fn credentials_for_principal(
 ) -> Result<Vec<Credential>> {
     let mut matched: Vec<Credential> = Vec::new();
     for provider in PROVIDERS {
-        let credentials: Vec<Credential> = sqlx::query_as(&format!(
+        let credentials: Vec<Credential> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{CREDENTIAL_QUERY} WHERE a.provider = $1 AND a.shared = false ORDER BY c.id"
-        ))
+        )))
         .bind(provider)
         .fetch_all(&mut *conn)
         .await?;
@@ -563,11 +557,12 @@ pub async fn apply_for_credential(
     conn: &mut PgConnection,
     broker_credential_id: i64,
 ) -> Result<()> {
-    let Some(credential) =
-        sqlx::query_as::<_, Credential>(&format!("{CREDENTIAL_QUERY} WHERE c.id = $1"))
-            .bind(broker_credential_id)
-            .fetch_optional(&mut *conn)
-            .await?
+    let Some(credential) = sqlx::query_as::<_, Credential>(sqlx::AssertSqlSafe(format!(
+        "{CREDENTIAL_QUERY} WHERE c.id = $1"
+    )))
+    .bind(broker_credential_id)
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(());
     };
@@ -602,11 +597,12 @@ pub async fn connection_owner(
     let Some(principal) = load_principal(conn, principal_id).await? else {
         return Ok(false);
     };
-    let Some(credential) =
-        sqlx::query_as::<_, Credential>(&format!("{CREDENTIAL_QUERY} WHERE c.id = $1"))
-            .bind(broker_credential_id)
-            .fetch_optional(&mut *conn)
-            .await?
+    let Some(credential) = sqlx::query_as::<_, Credential>(sqlx::AssertSqlSafe(format!(
+        "{CREDENTIAL_QUERY} WHERE c.id = $1"
+    )))
+    .bind(broker_credential_id)
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(false);
     };

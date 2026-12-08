@@ -58,9 +58,6 @@ pub struct CreateSessionResponse {
     /// runs on it; requested models and providers are ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persona_model: Option<String>,
-    /// Thinking level (reasoning effort) pinned by the session's bot.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pinned_thinking_level: Option<String>,
     /// Present only when the request set `check_sandbox` and the session's
     /// sandbox (`sandbox_id`) is one its next execution would run in: it
     /// still exists, running or paused, with the principal's capabilities.
@@ -154,6 +151,13 @@ pub struct ExecuteSessionResponse {
     pub execution_id: String,
     pub thread_key: ThreadKey,
     pub status: String,
+    /// Model resolved by the API or brain for this execution, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort / thinking level resolved by the API or brain for this
+    /// execution, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     /// Whether this request is the one the execution runs. False when an
     /// earlier request with the same idempotency key was accepted first: the
     /// execution then runs that request's input, not this one's.

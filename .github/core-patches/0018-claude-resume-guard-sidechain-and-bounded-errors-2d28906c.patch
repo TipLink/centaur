@@ -1,5 +1,5 @@
 diff --git a/crates/harness-server/src/amp.rs b/crates/harness-server/src/amp.rs
-index 53ae047dc99c884e7c49d151f70577d8ac3dd0bd..f9212802086e94acfcf4d3cc29f7b268a4e4b934 100644
+index 53ae047d..f9212802 100644
 --- a/crates/harness-server/src/amp.rs
 +++ b/crates/harness-server/src/amp.rs
 @@ -146,7 +146,11 @@ impl HarnessServer for AmpHarness {
@@ -34,7 +34,7 @@ index 53ae047dc99c884e7c49d151f70577d8ac3dd0bd..f9212802086e94acfcf4d3cc29f7b268
          let value: Value = serde_json::from_slice(&bytes).unwrap();
  
 diff --git a/crates/harness-server/src/anthropic.rs b/crates/harness-server/src/anthropic.rs
-index 441912f6bc04d5f0d5b7a7980de966cd732d6b2f..3056a5bbc6c2f2862d500426ee94f9884e509416 100644
+index 441912f6..3056a5bb 100644
 --- a/crates/harness-server/src/anthropic.rs
 +++ b/crates/harness-server/src/anthropic.rs
 @@ -59,11 +59,194 @@ pub enum AnthropicStreamEvent {
@@ -482,7 +482,7 @@ index 441912f6bc04d5f0d5b7a7980de966cd732d6b2f..3056a5bbc6c2f2862d500426ee94f988
 +    }
  }
 diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
-index de62e63133ba2dc72bbffdb6ad17cbe932183718..78f64c4396f4aca90d4cd8e00f40c1762a450bd1 100644
+index de62e631..78f64c43 100644
 --- a/crates/harness-server/src/claude.rs
 +++ b/crates/harness-server/src/claude.rs
 @@ -65,6 +65,22 @@ const API_URL_ENV: &str = "CENTAUR_API_URL";
@@ -1420,7 +1420,7 @@ index de62e63133ba2dc72bbffdb6ad17cbe932183718..78f64c4396f4aca90d4cd8e00f40c176
      fn normalizes_claude_code_effort_levels() {
          assert_eq!(
 diff --git a/crates/harness-server/src/error.rs b/crates/harness-server/src/error.rs
-index 84676fd52974205bbe7f305b6e3697711347dd86..36c7f5b953e1eba819c4285f33bf910278b87f92 100644
+index 84676fd5..36c7f5b9 100644
 --- a/crates/harness-server/src/error.rs
 +++ b/crates/harness-server/src/error.rs
 @@ -12,11 +12,11 @@ pub type Result<T> = std::result::Result<T, HarnessServerError>;
@@ -1600,7 +1600,7 @@ index 84676fd52974205bbe7f305b6e3697711347dd86..36c7f5b953e1eba819c4285f33bf9102
 +    }
 +}
 diff --git a/crates/harness-server/src/omp.rs b/crates/harness-server/src/omp.rs
-index 08e0a3d552d47e50f26de87e22043a76e6d291f7..98eed0bd23f235f94ab066dda93c38fdfa1f3dd5 100644
+index 08e0a3d5..98eed0bd 100644
 --- a/crates/harness-server/src/omp.rs
 +++ b/crates/harness-server/src/omp.rs
 @@ -147,7 +147,11 @@ impl HarnessServer for OmpHarness {
@@ -1617,7 +1617,7 @@ index 08e0a3d552d47e50f26de87e22043a76e6d291f7..98eed0bd23f235f94ab066dda93c38fd
      }
      /// OMP takes the steer into the running prompt and answers it before the
 diff --git a/crates/harness-server/src/otel.rs b/crates/harness-server/src/otel.rs
-index 9445bf698862620cfdd761377d8e62c3663696d1..c126a39d4f3ec8987831387e27e8f3e6b1fdbec3 100644
+index 9445bf69..c126a39d 100644
 --- a/crates/harness-server/src/otel.rs
 +++ b/crates/harness-server/src/otel.rs
 @@ -2030,6 +2030,101 @@ mod tests {
@@ -1723,7 +1723,7 @@ index 9445bf698862620cfdd761377d8e62c3663696d1..c126a39d4f3ec8987831387e27e8f3e6
      fn transcript_capture_accepts_only_explicit_truthy_values() {
          for value in ["1", "true", "TRUE", "yes", "on"] {
 diff --git a/crates/harness-server/src/pi.rs b/crates/harness-server/src/pi.rs
-index 760eee97b053c5a0cfe2cfc3b47ab01ba07a0b00..8e7524810e7e9d572d497ee207c29b1fb2c71757 100644
+index 760eee97..8e752481 100644
 --- a/crates/harness-server/src/pi.rs
 +++ b/crates/harness-server/src/pi.rs
 @@ -353,7 +353,11 @@ impl HarnessServer for PiHarness {
@@ -1740,7 +1740,7 @@ index 760eee97b053c5a0cfe2cfc3b47ab01ba07a0b00..8e7524810e7e9d572d497ee207c29b1f
      }
  
 diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
-index 64354b7e1d99adb1b0da579d6db668ed33cad29c..1c5eca26879366d05445a9612ef9211766d5bbe4 100644
+index 64354b7e..1c5eca26 100644
 --- a/crates/harness-server/src/server.rs
 +++ b/crates/harness-server/src/server.rs
 @@ -23,6 +23,7 @@ use uuid::Uuid;
@@ -1978,7 +1978,7 @@ index 64354b7e1d99adb1b0da579d6db668ed33cad29c..1c5eca26879366d05445a9612ef92117
                      "additionalDetails": null
                  },
 diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
-index ef513e617d9952f1b68761722632ecc49844f812..03f5907a6084d6fe7d13907e91b06d5486f33c2c 100644
+index ef513e61..03f5907a 100644
 --- a/crates/harness-server/src/traits.rs
 +++ b/crates/harness-server/src/traits.rs
 @@ -95,7 +95,13 @@ pub trait HarnessServer {
@@ -2045,7 +2045,7 @@ index ef513e617d9952f1b68761722632ecc49844f812..03f5907a6084d6fe7d13907e91b06d54
          match self {
              Self::TokenUsage { usage } => Some(usage),
 diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
-index a385fcaea7f08abe6cbe3c91ca6b99cdaa329b3c..08a33e657ea34cbaff7e240a99cbefbab769a4da 100644
+index a385fcae..08a33e65 100644
 --- a/crates/harness-server/tests/app_server_stdio.rs
 +++ b/crates/harness-server/tests/app_server_stdio.rs
 @@ -693,6 +693,633 @@ fn fake_claude_subagent_sidechain_stop_does_not_complete_the_turn() {
@@ -2802,7 +2802,7 @@ index a385fcaea7f08abe6cbe3c91ca6b99cdaa329b3c..08a33e657ea34cbaff7e240a99cbefba
  }
  
 diff --git a/packages/rendering/src/codex-app-server.test.ts b/packages/rendering/src/codex-app-server.test.ts
-index b619cbff41311983fb12de0d9ce1107457c16f27..c6fcaacb4485ad0252500426ca5134f8c926a226 100644
+index 35953d43..e8b1dc36 100644
 --- a/packages/rendering/src/codex-app-server.test.ts
 +++ b/packages/rendering/src/codex-app-server.test.ts
 @@ -891,6 +891,194 @@ describe('CodexAppServerRendererEventMapper', () => {
@@ -3001,10 +3001,10 @@ index b619cbff41311983fb12de0d9ce1107457c16f27..c6fcaacb4485ad0252500426ca5134f8
      const chunks = await collect(
        codexAppServerToChatSdkStream(
 diff --git a/packages/rendering/src/codex-app-server.ts b/packages/rendering/src/codex-app-server.ts
-index ad1a29686f0db769db866bd7af8c6f739109477d..d19bc2407bcdac2d013643cf32861bb326de96c2 100644
+index a2de140e..13e9ca71 100644
 --- a/packages/rendering/src/codex-app-server.ts
 +++ b/packages/rendering/src/codex-app-server.ts
-@@ -24,7 +24,8 @@ const limits = {
+@@ -25,7 +25,8 @@ const limits = {
    },
    finalPlan: {
      taskTitleChars: 140
@@ -3014,8 +3014,8 @@ index ad1a29686f0db769db866bd7af8c6f739109477d..d19bc2407bcdac2d013643cf32861bb3
  } as const
  
  type AgentMessagePhase = 'commentary' | 'final_answer'
-@@ -357,9 +358,13 @@ export class CodexAppServerRendererEventMapper
-     return out
+@@ -386,9 +387,13 @@ export class CodexAppServerRendererEventMapper
+     this.emitActivitySummary(out)
    }
  
 -  private fail(error: string): RendererEvent[] {
@@ -3029,7 +3029,7 @@ index ad1a29686f0db769db866bd7af8c6f739109477d..d19bc2407bcdac2d013643cf32861bb3
      const out: RendererEvent[] = []
      let hadOpenTask = false
      for (const [id, task] of this.state.taskByUseId) {
-@@ -372,12 +377,12 @@ export class CodexAppServerRendererEventMapper
+@@ -401,12 +406,12 @@ export class CodexAppServerRendererEventMapper
          id: 'execution-error',
          title: 'Execution failed',
          status: 'error',
@@ -3044,7 +3044,7 @@ index ad1a29686f0db769db866bd7af8c6f739109477d..d19bc2407bcdac2d013643cf32861bb3
        recomposeBuffers(this.state)
      }
      this.emitActivitySummary(out, { final: true })
-@@ -705,7 +710,7 @@ export function rustSessionEventToServerNotification(source: unknown): RustSessi
+@@ -734,7 +739,7 @@ export function rustSessionEventToServerNotification(source: unknown): RustSessi
      return {
        kind: 'cancelled',
        ...(resultText ? { resultText } : {}),
@@ -3053,7 +3053,7 @@ index ad1a29686f0db769db866bd7af8c6f739109477d..d19bc2407bcdac2d013643cf32861bb3
      }
    }
  
-@@ -1552,6 +1557,41 @@ function languageFromContent(value: string): string {
+@@ -1582,6 +1587,41 @@ function languageFromContent(value: string): string {
    return 'text'
  }
  
