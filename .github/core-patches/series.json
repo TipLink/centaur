@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "1bd3bb1959a04287b31489e33eb6968114a778bb",
-  "result_tree": "985923e0074020b2c8bb413ef2b45e51c7d474e2",
+  "result_tree": "1ee7476d093114f894b5b171b5bca6b52632a70c",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -111,6 +111,14 @@
     {
       "file": "0027-claude-completion-usage-and-catalog-guard.patch",
       "sha256": "dd343ed9aabf5df0d3242295f3333cb0f3a82c18f29e66386ee98277a271413d"
+    },
+    {
+      "file": "0028-workflow-host-passthrough-env.patch",
+      "sha256": "bf6f5af382cb443fdc8f79b5abf97f03e35edafbe6e3fec853b513f7659a6543"
+    },
+    {
+      "file": "0029-iron-proxy-service-account-name.patch",
+      "sha256": "2cc919dfa0fc06adc2205524fc2b4eb50c1a49be748b780a29b3e5b3399e1ecd"
     }
   ]
 }

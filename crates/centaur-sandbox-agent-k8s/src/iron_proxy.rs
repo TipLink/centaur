@@ -485,6 +485,7 @@ impl AgentSandboxBackend {
                         tolerations: &self.config.tolerations,
                         runtime_class_name: self.config.runtime_class_name.as_deref(),
                         priority_class_name: self.config.priority_class_name.as_deref(),
+                        service_account_name: self.config.proxy_service_account_name.as_deref(),
                     },
                 ),
             )
@@ -1684,6 +1685,7 @@ struct ProxyPodScheduling<'a> {
     tolerations: &'a [k8s_openapi::api::core::v1::Toleration],
     runtime_class_name: Option<&'a str>,
     priority_class_name: Option<&'a str>,
+    service_account_name: Option<&'a str>,
 }
 
 fn build_iron_proxy_pod(
@@ -1714,6 +1716,11 @@ fn build_iron_proxy_pod(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
+    let service_account = scheduling
+        .service_account_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     Pod {
         metadata: object_meta_with_annotations(
             resolved.proxy_pod_name.clone(),
@@ -1722,6 +1729,7 @@ fn build_iron_proxy_pod(
         ),
         spec: Some(PodSpec {
             automount_service_account_token: Some(false),
+            service_account_name: service_account,
             // OnFailure so a crashed/OOM-killed proxy container is restarted
             // in place (same pod IP, Service keeps routing) instead of leaving
             // the pod Failed and the sandbox with no egress for the rest of
@@ -2652,6 +2660,7 @@ mod tests {
             tolerations: &[],
             runtime_class_name: None,
             priority_class_name: None,
+            service_account_name: None,
         }
     }
 
@@ -3159,6 +3168,7 @@ mod tests {
                 tolerations: &tolerations,
                 runtime_class_name: Some("gvisor"),
                 priority_class_name: Some("centaur-sandbox"),
+                service_account_name: None,
             },
         );
         let pod_annotations = pod.metadata.annotations.as_ref().unwrap();
@@ -3207,6 +3217,54 @@ mod tests {
         assert!(pod_spec.node_selector.is_none());
         assert!(pod_spec.tolerations.is_none());
         assert!(pod_spec.runtime_class_name.is_none());
+        assert!(pod_spec.service_account_name.is_none());
+        assert_eq!(pod_spec.automount_service_account_token, Some(false));
+    }
+
+    #[test]
+    fn iron_proxy_pod_applies_service_account_name_without_mounting_token() {
+        let id = SandboxId::new("asbx-test");
+        let iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        let resolved = resolved();
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        let mut scheduling = no_scheduling();
+        scheduling.service_account_name = Some(" centaur-iron-proxy ");
+
+        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved, &sync, scheduling);
+        let pod_spec = pod.spec.unwrap();
+        assert_eq!(
+            pod_spec.service_account_name.as_deref(),
+            Some("centaur-iron-proxy")
+        );
+        assert_eq!(pod_spec.automount_service_account_token, Some(false));
+    }
+
+    #[test]
+    fn iron_proxy_pod_omits_blank_service_account_name() {
+        let id = SandboxId::new("asbx-test");
+        let iron_proxy = IronProxyConfig::new("proxy:test", "ca-cert", "ca-key");
+        let resolved = resolved();
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: "http://console:3000".to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        for raw in [None, Some(""), Some("   ")] {
+            let mut scheduling = no_scheduling();
+            scheduling.service_account_name = raw;
+
+            let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved, &sync, scheduling);
+            let pod_spec = pod.spec.unwrap();
+            assert!(
+                pod_spec.service_account_name.is_none(),
+                "expected None for service_account_name={raw:?}"
+            );
+            assert_eq!(pod_spec.automount_service_account_token, Some(false));
+        }
     }
 
     #[test]
