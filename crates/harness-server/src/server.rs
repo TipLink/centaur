@@ -1379,6 +1379,18 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
     Ok(())
 }
 
+fn write_turn_completion<W: Write>(
+    stdout: &mut W,
+    notification: &ServerNotification,
+    telemetry: &TurnTelemetry,
+) -> Result<()> {
+    let mut wire = notification_to_wire_value(notification)?;
+    if let Some(completion) = telemetry.turn_completion() {
+        wire["params"]["centaurCompletion"] = completion;
+    }
+    write_value(stdout, &wire)
+}
+
 fn finish_turn_interrupted<W: Write>(
     state: &mut ThreadState,
     normalizer: &mut CodexTurnNormalizer,
@@ -1389,9 +1401,7 @@ fn finish_turn_interrupted<W: Write>(
         if let ServerNotification::TurnCompleted(completed) = &notification {
             state.completed_turns.push(completed.turn.clone());
         }
-        let mut wire = notification_to_wire_value(&notification)?;
-        telemetry.annotate_completion(&mut wire);
-        write_value(stdout, &wire)?;
+        write_turn_completion(stdout, &notification, telemetry)?;
     }
     Ok(())
 }
@@ -1408,17 +1418,13 @@ fn finish_turn_with_error<W: Write>(
         message: message.clone(),
     };
     for notification in normalizer.process_event(&normalized)? {
-        let mut wire = notification_to_wire_value(&notification)?;
-        telemetry.annotate_completion(&mut wire);
-        write_value(stdout, &wire)?;
+        write_value(stdout, &notification_to_wire_value(&notification)?)?;
     }
     if let Some(notification) = normalizer.finish_turn(Some(message))? {
         if let ServerNotification::TurnCompleted(completed) = &notification {
             state.completed_turns.push(completed.turn.clone());
         }
-        let mut wire = notification_to_wire_value(&notification)?;
-        telemetry.annotate_completion(&mut wire);
-        write_value(stdout, &wire)?;
+        write_turn_completion(stdout, &notification, telemetry)?;
     }
     Ok(())
 }
@@ -1791,9 +1797,7 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
                 if let ServerNotification::TurnCompleted(completed) = &notification {
                     completed_turn = Some(completed.turn.clone());
                 }
-                let mut wire = notification_to_wire_value(&notification)?;
-                telemetry.annotate_completion(&mut wire);
-                write_value(stdout, &wire)?;
+                write_turn_completion(stdout, &notification, telemetry)?;
             }
             break;
         }
@@ -1803,9 +1807,7 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
         if let ServerNotification::TurnCompleted(completed) = &notification {
             completed_turn = Some(completed.turn.clone());
         }
-        let mut wire = notification_to_wire_value(&notification)?;
-        telemetry.annotate_completion(&mut wire);
-        write_value(stdout, &wire)?;
+        write_turn_completion(stdout, &notification, telemetry)?;
     }
     Ok(completed_turn)
 }
@@ -1871,8 +1873,7 @@ fn handle_stdout_line<H: HarnessServer, W: Write>(
             state.harness_session_id = Some(session_id.to_string());
         }
         for notification in normalizer.process_event(&normalized)? {
-            let mut value = notification_to_wire_value(&notification)?;
-            telemetry.annotate_completion(&mut value);
+            let value = notification_to_wire_value(&notification)?;
             telemetry.observe_tool_notification(&value);
             write_value(stdout, &value)?;
         }

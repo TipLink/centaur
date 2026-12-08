@@ -67,7 +67,6 @@ async fn main() -> Result<(), ServerError> {
                 // the lease release must not be lost to that.
                 if let Some(runtime) = shutdown_state.session_runtime() {
                     runtime.handoff_owned_executions(drain_timeout).await;
-                    runtime.flush_public_traces().await;
                 }
             })
             .await
@@ -260,9 +259,6 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let iron_control = args.iron_control_runtime().await?;
     let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
-        .with_public_traces(|| args.console_db())
-        .await
-        .map_err(|e| ServerError::UnsupportedConfig(e.to_owned()))?
         .with_brain(brain)
         .with_codemode_token_signer(codemode_token_signer)
         .with_hands_tokens(args.hands_enabled())

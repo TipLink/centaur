@@ -376,7 +376,7 @@ pub struct NormalizedToolResult {
     pub exit_code: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalizedTokenUsage {
     pub model: Option<String>,
     pub input_tokens: Option<i64>,

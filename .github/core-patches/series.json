@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "1bd3bb1959a04287b31489e33eb6968114a778bb",
-  "result_tree": "16085eaa8e9249e6af7c86dcb1a14574a4f947aa",
+  "result_tree": "985923e0074020b2c8bb413ef2b45e51c7d474e2",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -109,8 +109,8 @@
       "sha256": "bb37fc2f48eea336bd43ae6d88445b70bf6049a52153ea77cfd239b76b7da0f4"
     },
     {
-      "file": "0027-api-rs-public-execution-traces.patch",
-      "sha256": "b0e0738566f514e9bf71640ceea701fccb205ff3930060b486b8a8429e2cdea4"
+      "file": "0027-claude-completion-usage-and-catalog-guard.patch",
+      "sha256": "dd343ed9aabf5df0d3242295f3333cb0f3a82c18f29e66386ee98277a271413d"
     }
   ]
 }

@@ -25,39 +25,6 @@ pub struct Principal {
     pub sandbox_observability_enabled: bool,
 }
 
-/// Resolve the session's immutable principal OID against current Console policy.
-/// The Slack catalog distinguishes private channels which also have C-prefixed IDs.
-pub async fn public_trace_principal(
-    pool: &PgPool,
-    oid: &str,
-    channel: Option<&str>,
-    team: Option<&str>,
-) -> Result<Option<String>> {
-    let Some(id) = crate::decode_oid("prn", oid) else {
-        return Ok(None);
-    };
-    Ok(sqlx::query_scalar(r#"
-            SELECT p.foreign_id FROM principals p
-            WHERE p.id = $1 AND p.foreign_id IS NOT NULL AND p.console_user_id IS NULL
-              AND p.foreign_id NOT ILIKE '%compliance%'
-              AND COALESCE(p.name, '') NOT ILIKE '%compliance%'
-              AND NOT EXISTS (
-                  SELECT 1 FROM principal_roles pr JOIN roles r ON r.id = pr.role_id
-                  WHERE pr.principal_id = p.id AND
-                    (r.foreign_id ILIKE '%compliance%' OR r.name ILIKE '%compliance%'))
-              AND (($2::text IS NULL AND p.kind IN ('unknown', 'user', 'bot')
-                      AND p.slack_channel_id IS NULL AND p.slack_user_id IS NULL)
-                OR (p.kind = 'slack_channel' AND p.slack_channel_id = $2
-                      AND p.foreign_id IN ('slack-channel-' || lower($2), 'slack-channel-' || lower(p.slack_team_id) || '-' || lower($2))
-                      AND ($3::text IS NULL OR p.slack_team_id = $3)
-                      AND EXISTS (
-                        SELECT 1 FROM slack_bot_channels c
-                        WHERE c.channel_id = p.slack_channel_id AND c.team_id = p.slack_team_id
-                          AND c.active AND NOT c.private AND NOT c.archived
-                          AND COALESCE(c.name, '') NOT ILIKE '%compliance%')))
-        "#).bind(id).bind(channel).bind(team).fetch_optional(pool).await?)
-}
-
 /// A Slack channel permission granted directly to a principal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlackChannelPermission {

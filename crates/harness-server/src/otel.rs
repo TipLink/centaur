@@ -414,47 +414,36 @@ impl TurnTelemetry {
         }
     }
 
-    /// Execution-scoped completion data for the control plane. This works even
-    /// when the sandbox has no exporter or traceparent.
-    pub(crate) fn annotate_completion(&self, wire: &mut Value) {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Completion<'a> {
-            execution_id: &'a str,
-            model: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            usage: Option<&'a NormalizedTokenUsage>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            estimated_cost_usd: Option<f64>,
-        }
-        if !matches!(
-            wire["method"].as_str(),
-            Some("turn/completed" | "turn/failed" | "error")
-        ) {
-            return;
-        }
-        let Some(execution_id) = self
-            .trace
-            .metadata
-            .get("execution_id")
-            .and_then(Value::as_str)
-        else {
-            return;
-        };
+    pub(crate) fn turn_completion(&self) -> Option<Value> {
+        let execution_id = self.trace.metadata.get("execution_id")?.as_str()?;
         let usage = self.usage.as_ref().filter(|usage| usage.has_counts());
         let model = usage
             .and_then(|usage| usage.model.as_deref())
+            .filter(|model| !model.trim().is_empty())
             .unwrap_or(&self.model);
-        let system = gen_ai_system(self.harness, &self.model_provider);
-        let estimated_cost_usd = usage
-            .and_then(|usage| estimate_usage_cost(self.harness, system, model, usage))
-            .map(UsageCost::total_cost);
-        wire["params"]["centaurCompletion"] = serde_json::json!(Completion {
-            execution_id,
-            model,
-            usage,
-            estimated_cost_usd,
-        });
+        let mut completion = json!({"executionId": execution_id, "model": model});
+        if let Some(usage) = usage {
+            let counts: serde_json::Map<String, Value> = [
+                ("input_tokens", usage.input_tokens),
+                ("output_tokens", usage.output_tokens),
+                (
+                    "cache_creation_input_tokens",
+                    usage.cache_creation_input_tokens,
+                ),
+                ("cache_read_input_tokens", usage.cache_read_input_tokens),
+                ("reasoning_output_tokens", usage.reasoning_output_tokens),
+                ("total_tokens", usage.total_tokens),
+            ]
+            .into_iter()
+            .filter_map(|(key, count)| count.map(|count| (key.to_owned(), Value::from(count))))
+            .collect();
+            completion["usage"] = Value::Object(counts);
+            let system = gen_ai_system(self.harness, &self.model_provider);
+            if let Some(cost) = estimate_usage_cost(self.harness, system, model, usage) {
+                completion["estimatedCostUsd"] = json!(cost.total_cost());
+            }
+        }
+        Some(completion)
     }
 
     fn finish_usage_span(&mut self, status: TurnStatus) {
@@ -1638,40 +1627,51 @@ mod tests {
     }
 
     #[test]
-    fn completion_carries_typed_usage_without_sandbox_export() {
+    fn turn_completion_reports_available_usage_without_a_tracer() {
         let mut turn = TurnTelemetry::with_tracer(
             trace_context(),
             None,
             None,
             HarnessKind::Codex,
-            "gpt-5.5".into(),
+            "default".into(),
             "openai".into(),
             "turn1".into(),
             None,
             false,
             false,
         );
-        let mut event = json!({"method":"turn/completed","params":{"turn":{"id":"turn1"}}});
-        turn.annotate_completion(&mut event);
-        assert_eq!(event["params"]["centaurCompletion"]["executionId"], "exe-1");
-        assert!(event["params"]["centaurCompletion"].get("usage").is_none());
-        assert!(
-            event["params"]["centaurCompletion"]
-                .get("estimatedCostUsd")
-                .is_none()
-        );
-        turn.observe_wire_value(&json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":20,"outputTokens":5}}}}));
-        turn.annotate_completion(&mut event);
         assert_eq!(
-            event["params"]["centaurCompletion"]["usage"]["output_tokens"],
-            5
+            turn.turn_completion(),
+            Some(json!({"executionId":"exe-1","model":"default"}))
         );
-        assert!(
-            event["params"]["centaurCompletion"]["estimatedCostUsd"]
-                .as_f64()
-                .unwrap()
-                > 0.
+
+        let mut usage = NormalizedTokenUsage {
+            model: Some("gpt-6.2-astra".into()),
+            output_tokens: Some(100_000),
+            ..Default::default()
+        };
+        turn.observe_normalized(&NormalizedEvent::TokenUsage {
+            usage: usage.clone(),
+        });
+        let completion = turn.turn_completion().unwrap();
+        assert_eq!(
+            completion,
+            json!({
+                "executionId": "exe-1",
+                "model": "gpt-6.2-astra",
+                "usage": {"output_tokens": 100_000},
+                "estimatedCostUsd": 4.0,
+            })
         );
+
+        usage.model = Some("unpriced".into());
+        turn.observe_normalized(&NormalizedEvent::TokenUsage { usage });
+        let completion = turn.turn_completion().unwrap();
+        assert_eq!(completion["usage"], json!({"output_tokens": 100_000}));
+        assert!(completion.get("estimatedCostUsd").is_none());
+
+        turn.trace.metadata.clear();
+        assert!(turn.turn_completion().is_none());
     }
 
     fn test_turn(tracer: SdkTracer) -> TurnTelemetry {
