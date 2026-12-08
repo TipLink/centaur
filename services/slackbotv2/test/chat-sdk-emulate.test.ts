@@ -26,7 +26,11 @@ import {
   type SlackbotV2ExecuteSessionRequest,
   type SlackbotV2SessionMessage
 } from '../src/index'
-import { clearRequesterIdentityCacheForTests, NON_SLACK_FILE_URL_ERROR } from '../src/session-api'
+import {
+  ATTACHMENT_ALREADY_PROVIDED,
+  clearRequesterIdentityCacheForTests,
+  NON_SLACK_FILE_URL_ERROR
+} from '../src/session-api'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
 import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
 import type { ProactivityRules } from '../src/proactivity-rules'
@@ -2068,6 +2072,334 @@ describe('slackbotv2', () => {
     expect(executeInput).not.toContain('data:image/png;base64')
   })
 
+  describe('thread attachments a sandbox already holds', () => {
+    let sharedState: StateAdapter
+    beforeEach(async () => {
+      sharedState = createMemoryState()
+      await sharedState.connect()
+      bot = createTestBot({ state: sharedState })
+    })
+    /** What the thread records as given to a sandbox. */
+    const attachmentsProvided = async (parent: { ts: string }): Promise<unknown> =>
+      (await sharedState.get<Record<string, unknown>>(`thread-state:${threadKey(parent.ts)}`))
+        ?.attachmentsProvided
+    const imageBase64 = Buffer.from('captured-image').toString('base64')
+    const executeInput = (index: number): string =>
+      JSON.stringify(JSON.parse(codexApi.executes[index]!.body.input_lines.at(-1)!))
+    /** A thread whose first reply carries a screenshot. */
+    const threadWithScreenshot = async (): Promise<{ ts: string }> => {
+      const parent = await postUserMessage('Root context before an attachment.')
+      const priorReply = await postUserMessage('Screenshot is attached here.', parent.ts)
+      slackApi.addFileToMessage(CHANNEL_ID, priorReply.ts, {
+        id: 'F-thread-context-once',
+        mimetype: 'image/png',
+        name: 'thread-context.png',
+        size: 16,
+        url_private: 'https://files.slack.com/files/captured.png'
+      })
+      return parent
+    }
+    /** One finished turn; says whether its execute request carried the screenshot. */
+    const turnSendsScreenshot = async (parent: { ts: string }, text: string): Promise<boolean> => {
+      const index = codexApi.executes.length
+      const downloads = slackApi.fileDownloadRequestCount()
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      await mention.finished()
+      expect(codexApi.executes).toHaveLength(index + 1)
+      expect(executeInput(index)).toContain('Screenshot is attached here.')
+      const sent = executeInput(index).includes(`"dataBase64":"${imageBase64}"`)
+      // Sent, or named as held by the sandbox: never both, never neither.
+      expect(executeInput(index).includes(`content=${ATTACHMENT_ALREADY_PROVIDED}`)).toBe(!sent)
+      expect(executeInput(index).includes('Earlier Slack thread attachment')).toBe(sent)
+      expect(slackApi.fileDownloadRequestCount() > downloads).toBe(sent)
+      return sent
+    }
+
+    it('sends an earlier thread attachment to the sandbox once, not with every reply', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await threadWithScreenshot()
+
+      expect(await turnSendsScreenshot(parent, 'inspect the earlier screenshot')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'and what colour is it?')).toBe(false)
+
+      // api-rs is asked whether the sandbox is still there only by the turn
+      // that leaves the file out for it.
+      expect(codexApi.creates.map(create => create.body.check_sandbox)).toEqual([undefined, true])
+      expect(codexApi.executes[1]!.body.input_lines).toHaveLength(1)
+      // The thread context still names the file and says where it was saved.
+      expect(executeInput(1)).toContain('name=thread-context.png')
+      expect(await attachmentsProvided(parent)).toEqual({
+        messageIds: [expect.any(String)],
+        sandboxId: 'sbx-1'
+      })
+    })
+
+    it('sends thread attachments again when the harness restarted without them', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await threadWithScreenshot()
+      expect(await turnSendsScreenshot(parent, 'inspect the earlier screenshot')).toBe(true)
+
+      // The new harness runs in a new sandbox, which never received the file.
+      codexApi.sandboxId = 'sbx-2'
+      codexApi.queueCreateResponse({ harness_switched: true, harness_type: 'claudecode' })
+      expect(await turnSendsScreenshot(parent, 'look at it again --claude')).toBe(true)
+      expect(executeInput(1)).toContain('restarted on a different agent harness')
+
+      // That turn gave the new sandbox the file, so the next one does not.
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+
+    it('sends thread attachments again when the session is in another sandbox', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await threadWithScreenshot()
+      expect(await turnSendsScreenshot(parent, 'inspect the earlier screenshot')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'and what colour is it?')).toBe(false)
+
+      // The sandbox was replaced: a new volume, with none of the files.
+      codexApi.sandboxId = 'sbx-2'
+      expect(await turnSendsScreenshot(parent, 'look at it again')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+
+      // Without a sandbox to compare, nothing shows the files are still there.
+      codexApi.sandboxId = null
+      expect(await turnSendsScreenshot(parent, 'and once more')).toBe(true)
+    })
+
+    it('sends thread attachments with the turn that first runs in a replacement sandbox', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await threadWithScreenshot()
+      expect(await turnSendsScreenshot(parent, 'inspect the earlier screenshot')).toBe(true)
+      expect(await attachmentsProvided(parent)).toMatchObject({ sandboxId: 'sbx-1' })
+
+      // The sandbox was deleted while the thread was idle. The session still
+      // names it (`sandbox_id`) until an execution finds it gone and runs in
+      // a new one. api-rs, asked, does not say the old one is still there, so
+      // the turn that lands in the new sandbox carries the file itself.
+      codexApi.replaceSandboxOnNextExecute('sbx-2')
+      expect(await turnSendsScreenshot(parent, 'and what colour is it?')).toBe(true)
+      expect(codexApi.creates.at(-1)!.body.check_sandbox).toBe(true)
+      expect(await attachmentsProvided(parent)).toEqual({
+        messageIds: [expect.any(String)],
+        sandboxId: 'sbx-2'
+      })
+
+      // The new sandbox has it now.
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+
+    it('does not take a sandbox lost after api-rs saw it to hold earlier attachments', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await threadWithScreenshot()
+      expect(await turnSendsScreenshot(parent, 'inspect the earlier screenshot')).toBe(true)
+
+      // The sandbox was there when api-rs looked and gone when the execution
+      // started. Nothing could have told: this one turn went out without the
+      // file, naming it by URL and Slack file ID...
+      codexApi.replaceSandboxOnNextExecute('sbx-2', { afterCheck: true })
+      expect(await turnSendsScreenshot(parent, 'and what colour is it?')).toBe(false)
+      expect(executeInput(1)).toContain('file_id=F-thread-context-once')
+      expect((await attachmentsProvided(parent)) ?? null).toBeNull()
+
+      // ...so the next one gives it to the sandbox the session is in now.
+      expect(await turnSendsScreenshot(parent, 'look at it again')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+
+    it('sends thread attachments again after a turn that failed or was interrupted', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      // `turn/completed` ends every turn the harness ran, whatever came of it.
+      for (const status of ['failed', 'interrupted']) {
+        codexApi.autoRespond = false
+        const parent = await threadWithScreenshot()
+        const index = codexApi.executes.length
+        const streams = codexApi.eventRequests.length
+        const ended = await sendMessage(`<@${BOT_USER_ID}> inspect the earlier screenshot`, {
+          threadTs: parent.ts
+        })
+        await waitFor(() => codexApi.eventRequests.length === streams + 1, 3000)
+        expect(executeInput(index)).toContain(`"dataBase64":"${imageBase64}"`)
+        codexApi.emitOutputLines(threadKey(parent.ts), [
+          JSON.stringify({
+            method: 'turn/completed',
+            params: {
+              threadId: 'thread-1',
+              turn: {
+                id: 'turn-1',
+                status,
+                error: status === 'failed' ? { message: 'provider request failed' } : null
+              }
+            }
+          })
+        ])
+        await ended.finished()
+        expect(await attachmentsProvided(parent)).toBeUndefined()
+
+        // Nothing shows the harness kept the file, so the next turn carries it.
+        codexApi.autoRespond = true
+        expect(await turnSendsScreenshot(parent, 'try that again')).toBe(true)
+        expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+      }
+    })
+
+    it('sends thread attachments again after a turn that never reached the harness', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      codexApi.autoRespond = false
+      const parent = await threadWithScreenshot()
+
+      // api-rs accepted the execute request, then failed to deliver it.
+      const failed = await sendMessage(`<@${BOT_USER_ID}> inspect the earlier screenshot`, {
+        threadTs: parent.ts
+      })
+      await waitFor(() => codexApi.eventRequests.length === 1, 3000)
+      expect(executeInput(0)).toContain(`"dataBase64":"${imageBase64}"`)
+      codexApi.emitSessionEvent(threadKey(parent.ts), 'session.execution_failed', {
+        error: 'sandbox input dispatch failed'
+      })
+      await failed.finished()
+      expect(await attachmentsProvided(parent)).toBeUndefined()
+
+      // The harness never saw the file, so the next turn carries it again.
+      codexApi.autoRespond = true
+      expect(await turnSendsScreenshot(parent, 'try that again')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+
+    it('sends thread attachments again after an execute request that had to be retried', async () => {
+      bot = createTestBot({ handoffRetryDelaysMs: [50], state: sharedState })
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await threadWithScreenshot()
+
+      // api-rs accepted the first request and its answer was lost. It runs
+      // that request, not the retry (`created: false`), so the retry's
+      // attachments prove nothing.
+      codexApi.failNextExecuteAfterAccept = true
+      const retried = await sendMessage(`<@${BOT_USER_ID}> inspect the earlier screenshot`, {
+        threadTs: parent.ts
+      })
+      await waitFor(() => codexApi.executes.length === 2, 3000)
+      await waitFor(async () => (await threadText(parent.ts)).includes('Executed request 1.'), 3000)
+      await retried.finished()
+      expect(await attachmentsProvided(parent)).toBeUndefined()
+
+      expect(await turnSendsScreenshot(parent, 'and what colour is it?')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+
+    it('does not credit a recovered pending turn with attachments its first request never carried', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      codexApi.autoRespond = false
+      const parent = await threadWithScreenshot()
+      const text = `<@${BOT_USER_ID}> inspect the earlier screenshot`
+      const mention = await postUserMessage(text, parent.ts)
+      const key = threadKey(parent.ts)
+
+      // The process that first took the mention could not fetch the
+      // screenshot. api-rs accepted its execute request, and it died before it
+      // recorded the execution, leaving the turn queued.
+      const original = await fetch(`${codexApi.url}/api/session/${encodeURIComponent(key)}/execute`, {
+        body: JSON.stringify({
+          idempotency_key: mention.ts,
+          input_lines: [
+            JSON.stringify({
+              type: 'user',
+              message: { content: [{ type: 'text', text: 'inspect it, without the screenshot' }] }
+            })
+          ],
+          metadata: {}
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST'
+      })
+      expect(await original.json()).toMatchObject({ created: true })
+      const message = new ChatSdkMessage({
+        attachments: [],
+        author: { fullName: 'User', isBot: false, isMe: false, userId: USER_ID, userName: 'user' },
+        formatted: { type: 'root', children: [] },
+        id: mention.ts,
+        isMention: true,
+        metadata: { dateSent: new Date(), edited: false },
+        raw: {
+          channel: CHANNEL_ID,
+          team: TEAM_ID,
+          text,
+          thread_ts: parent.ts,
+          ts: mention.ts,
+          type: 'message',
+          user: USER_ID
+        },
+        text,
+        threadId: key
+      })
+      await sharedState.set(`thread-state:${key}`, { forwardedMessageIds: [mention.ts] })
+      await sharedState.appendToList(`slackbotv2:pending-turns:${key}`, {
+        message: message.toJSON(),
+        queuedAt: Date.now()
+      })
+      await sharedState.appendToList('slackbotv2:render:index', key)
+
+      // The recovery sweep of the next process runs the turn again, as a
+      // first attempt (no retry count), and this time fetches the screenshot.
+      bot = createTestBot({ state: sharedState })
+      await waitFor(() => codexApi.executes.length === 2, 3000)
+      expect(codexApi.executes[1]!.body.idempotency_key).toBe(mention.ts)
+      expect(executeInput(1)).toContain(`"dataBase64":"${imageBase64}"`)
+
+      // api-rs answers with the execution of the request it persisted first,
+      // and that one runs: the harness never gets the screenshot.
+      await waitFor(() => codexApi.eventRequests.length === 1, 3000)
+      codexApi.emitOutputLines(key, sampleCodexOutputLines('Answered without the screenshot.'))
+      await waitFor(
+        async () => (await threadText(parent.ts)).includes('Answered without the screenshot.'),
+        3000
+      )
+      await waitFor(async () => (await pendingTurnIds(sharedState, key)).length === 0, 3000)
+      expect(await attachmentsProvided(parent)).toBeUndefined()
+
+      // So the next turn still sends it.
+      codexApi.autoRespond = true
+      expect(await turnSendsScreenshot(parent, 'can you see it now?')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+
+    it('sends a reply\'s own attachment again when its fetch failed, whatever the thread context fetched', async () => {
+      codexApi.sandboxId = 'sbx-1'
+      const parent = await postUserMessage('Root context before an attachment.')
+      const file = {
+        id: 'F-current-message-fetch-failed',
+        mimetype: 'image/png',
+        name: 'thread-context.png',
+        size: 16,
+        url_private: 'https://files.slack.com/files/captured.png'
+      }
+      const text = `<@${BOT_USER_ID}> Screenshot is attached here.`
+      const reply = await postUserMessage(text, parent.ts)
+      slackApi.addFileToMessage(CHANNEL_ID, reply.ts, file)
+
+      // The reply's own file fails to download. The thread context then
+      // fetches its own copy of that reply, which the request leaves out.
+      slackApi.failNextFileDownload()
+      const first = await deliverEvent({
+        type: 'app_mention',
+        user: USER_ID,
+        channel: CHANNEL_ID,
+        team: TEAM_ID,
+        ts: reply.ts,
+        thread_ts: parent.ts,
+        text,
+        files: [file]
+      })
+      await first.finished()
+      // The context's copy did download, but the request carried the reply's.
+      expect(JSON.stringify(codexApi.appends[0]!.body.messages)).toContain(imageBase64)
+      expect(executeInput(0)).toContain('fetch_error=')
+      expect(executeInput(0)).not.toContain(imageBase64)
+
+      // The sandbox never got the file, so the next reply sends it.
+      expect(await turnSendsScreenshot(parent, 'can you see it now?')).toBe(true)
+      expect(await turnSendsScreenshot(parent, 'thanks, one more question')).toBe(false)
+    })
+  })
+
   it('does not fetch a thread attachment hosted outside Slack', async () => {
     let elsewhereRequests = 0
     const elsewhere = createServer((_req, res) => {
@@ -2361,7 +2693,7 @@ describe('slackbotv2', () => {
     expect(codexApi.appends).toHaveLength(3)
     expect(codexApi.executes).toHaveLength(1)
 
-    codexApi.closeStreams()
+    codexApi.emitSessionEvent(threadKey(parent.ts), 'session.execution_completed', {})
     await firstMention.finished()
   })
 
@@ -2612,6 +2944,34 @@ describe('slackbotv2', () => {
         renderObligation: null
       })
     )
+  })
+
+  it('releases the lease when a superseded fallback stream ends before a terminal event', async () => {
+    const state = createMemoryState()
+    const parent = await postUserMessage('Replay a failed Slack stream.')
+    const key = threadKey(parent.ts)
+    const stateKey = `thread-state:${key}`
+    const leaseKey = `slackbotv2:render:lease:${key}`
+    let eventRequests = 0
+    const fallbackBody = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>()
+    bot = createTestBot({ state, fetch: async (input, init) => {
+      if (new URL(String(input)).pathname.endsWith('/events') && ++eventRequests === 2) {
+        return new Response(new ReadableStream<Uint8Array>({ start: fallbackBody.resolve }))
+      }
+      return fetch(input, init)
+    } })
+    slackApi.failStreamStopsLongerThan(1)
+    const mention = await sendMessage(`<@${BOT_USER_ID}> replay this`, { threadTs: parent.ts })
+    const body = await fallbackBody.promise
+    expect(await state.get(leaseKey)).toBeTruthy()
+    const newer = { activeExecution: true, activeTurnMessageId: 'newer-message', renderObligation: null }
+    await state.set(stateKey, newer)
+    body.close()
+    await mention.finished()
+    expect(eventRequests).toBe(2)
+    expect(await state.get(leaseKey)).toBeNull()
+    expect(await state.get(stateKey)).toMatchObject(newer)
+    expect(slackApi.calls.filter(call => call.method === 'chat.update')).toHaveLength(0)
   })
 
   it('finishes the render obligation without a duplicate reply when a failed stop succeeds on cleanup', async () => {
@@ -3941,7 +4301,7 @@ describe('slackbotv2', () => {
     )
     await waitFor(() => codexApi.eventRequests.length === 1)
     await waitFor(() => codexApi.streamCount === 1)
-    codexApi.closeStreams()
+    codexApi.emitSessionEvent(threadKey(parent.ts), 'session.execution_completed', {})
     await Promise.all(waits)
     expect(
       slackApi.calls
@@ -4973,6 +5333,189 @@ describe('slackbotv2', () => {
     )
     // Five failing passes with backoff take several seconds.
   }, 15_000)
+
+  it.each([false, true])('resumes a reset event body in the same Slack render (visible=%s)', async visible => {
+    const sharedState = createMemoryState()
+    const cursors: string[][] = []
+    let body!: ReadableStreamDefaultController<Uint8Array>
+    let drained = false
+    const prefix = visible ? 'First paragraph. '.repeat(40) + '\n\n' : ''
+    const tail = 'The execution completed.'
+    const delta = (text: string) => JSON.stringify({ method: 'item/agentMessage/delta',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'answer-1', delta: text } })
+    const frame = (id: number, event: string, data: string) => `id: ${id}\nevent: ${event}\ndata: ${data}\n\n`
+    const beforeReset = visible ? [
+      ...sampleCodexNotifications('').slice(1, -1).map(event => JSON.stringify(event)),
+      JSON.stringify({ type: 'item.started', item: { id: 'answer-1', type: 'agentMessage', phase: 'final_answer' } }),
+      delta(prefix)
+    ] : []
+    const lastId = 7 + beforeReset.length
+    bot = createTestBot({ state: sharedState, fetch: async (input, init) => {
+      const url = new URL(String(input))
+      if (!url.pathname.endsWith('/events')) return fetch(input, init)
+      cursors.push([url.searchParams.get('execution_id')!, url.searchParams.get('after_event_id')!])
+      return new Response(new ReadableStream({
+        start(controller) {
+          body = controller
+          if (cursors.length === 1) controller.enqueue(new TextEncoder().encode(
+            frame(7, 'session.sandbox_ready', '{"sandbox_id":"sbx-1"}') +
+              beforeReset.map((line, i) => frame(8 + i, 'session.output.line', line)).join('')
+          ))
+        },
+        pull() { drained = true }
+      }))
+    } })
+    const parent = await postUserMessage('A turn interrupted by an API rollout.')
+    const key = threadKey(parent.ts)
+    const mention = await sendMessage(`<@${BOT_USER_ID}> run this`, { threadTs: parent.ts })
+    await waitFor(() => drained)
+    if (visible) await waitFor(() => slackApi.calls.some(call => JSON.stringify(call.body).includes('First paragraph.')))
+    body.error(new Error('body read failed', { cause: Object.assign(new Error('read'), { code: 'ECONNRESET' }) }))
+    await waitFor(() => cursors.length === 2)
+    expect(cursors).toEqual([['exe-1', '0'], ['exe-1', String(lastId)]])
+    expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
+      activeExecution: true, activeTurnMessageId: mention.ts,
+      renderObligation: { executionId: 'exe-1', afterEventId: 0, message: { id: mention.ts } }
+    })
+    body.enqueue(new TextEncoder().encode(frame(lastId + 1, 'session.output.line', delta(tail)) +
+      frame(lastId + 2, 'session.execution_completed', JSON.stringify({ result_text: prefix + tail }))))
+    await mention.finished()
+    const replies = (await threadTexts(parent.ts)).filter(text => text.includes(tail) || text.includes('First paragraph.'))
+    expect(replies).toHaveLength(1)
+    const markdown = slackStreamTranscripts(slackApi.calls).flatMap(stream => stream.chunks)
+      .filter(chunk => chunk.type === 'markdown_text').map(chunk => chunk.text).join('')
+    expect(markdown).toBe(prefix + tail)
+    expect(slackApi.calls.filter(call => call.method === 'chat.startStream')).toHaveLength(1)
+    expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
+      activeExecution: false, lastEventId: lastId + 2, renderObligation: null
+    })
+  })
+
+  it.each(['delivered', 'delivery_unknown', 'not_delivered', 'conflict'])(
+    'recovers the original render when an intended start encounters %s', async outcome => {
+      const sharedState = createMemoryState()
+      let executeAttempts = 0
+      bot = createTestBot({ state: sharedState, recoverRenderObligationsOnStart: false, fetch: async (input, init) => {
+        if (String(input).endsWith('/execute') && ++executeAttempts === 1 && outcome === 'conflict') {
+          return Response.json({ code: 'execution_active', execution_id: 'exe-owner' }, { status: 409 })
+        }
+        return fetch(input, init)
+      } })
+      const parent = await postUserMessage('Follow-up during a rollout.')
+      const key = threadKey(parent.ts)
+      const owner = await postUserMessage(`<@${BOT_USER_ID}> first turn`, parent.ts)
+      const obligation = { afterEventId: 3, executionId: 'exe-owner', message: apiMessageFromSlackEvent({
+        isMention: true, text: 'first turn', threadId: key, ts: owner.ts
+      }) }
+      // The adapter finalized the old connection at 7, with its original obligation intact.
+      await sharedState.set(`thread-state:${key}`, {
+        activeExecution: false, activeTurnMessageId: owner.ts, executedMessageIds: [owner.ts],
+        lastEventId: 7, renderObligation: obligation, forwardedMessageIds: [owner.ts]
+      })
+      if (outcome !== 'conflict') codexApi.nextAppendSteering = { status: outcome, execution_id: 'exe-owner' }
+      const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
+      await waitFor(() => codexApi.streamCount === 1)
+      expect(codexApi.eventRequests).toEqual([{ afterEventId: 3, executionId: 'exe-owner', threadKey: key }])
+      expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
+        activeExecution: true, activeTurnMessageId: owner.ts, renderObligation: obligation
+      })
+      const pending = outcome === 'conflict' || outcome === 'not_delivered'
+      expect(await pendingTurnIds(sharedState, key)).toEqual(pending ? [follow.ts] : [])
+      expect(executeAttempts).toBe(outcome === 'conflict' ? 1 : 0)
+      codexApi.emitOutputLines(key, sampleCodexOutputLines('Original answer.'), 'exe-owner')
+      await follow.finished()
+      if (pending) await waitFor(() => codexApi.executes.length === 1)
+      expect(executeAttempts).toBe((outcome === 'conflict' ? 1 : 0) + (pending ? 1 : 0))
+      expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
+        executedMessageIds: expect.arrayContaining([owner.ts, follow.ts])
+      })
+      expect((await threadTexts(parent.ts)).filter(text => text.includes('Original answer.'))).toHaveLength(1)
+    }
+  )
+
+  it.each([false, true])(
+    'queues the follow-up when recovery finishes during context collection (newer handoff=%s)', async newerHandoff => {
+      const state = createMemoryState()
+      await state.connect()
+      const parent = await postUserMessage('History before recovery finishes.')
+      const key = threadKey(parent.ts)
+      const stateKey = `thread-state:${key}`
+      const owner = await postUserMessage('First turn', parent.ts)
+      const entry = {
+        activeExecution: false, activeTurnMessageId: owner.ts,
+        executedMessageIds: [owner.ts], forwardedMessageIds: [owner.ts],
+        renderObligation: { afterEventId: 0, executionId: 'exe-owner', message: apiMessageFromSlackEvent({
+          isMention: true, text: 'First turn', threadId: key, ts: owner.ts
+        }) }
+      }
+      await state.set(stateKey, entry)
+      let beforeReceipt: unknown
+      const statusCleared = () => slackApi.calls.some(call =>
+        call.method === 'assistant.threads.setStatus' && !call.body.status)
+      let clearedBeforeExecute = false
+      bot = createTestBot({ state, recoverRenderObligationsOnStart: false, fetch: async (input, init) => {
+        if (String(input).endsWith('/messages')) {
+          beforeReceipt = await state.get(stateKey)
+          if (newerHandoff) {
+            await state.set(stateKey, {
+              ...entry, activeExecution: true, activeTurnMessageId: 'newer-message', renderObligation: null
+            })
+          }
+        }
+        if (String(input).endsWith('/execute')) clearedBeforeExecute = statusCleared()
+        return fetch(input, init)
+      } })
+      // The original renderer finalizes while the follow-up looks up a thread author.
+      const lookup = spyOn(bot.chat.getAdapter('slack')!, 'getUser').mockImplementationOnce(async () => {
+        await state.set(stateKey, { ...entry, renderObligation: null })
+        return null
+      })
+      try {
+        codexApi.nextAppendSteering = { status: 'not_delivered', execution_id: 'exe-owner' }
+        const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
+        await follow.finished()
+        expect(await bot.drain(3000)).toBe(0)
+        expect(beforeReceipt).toMatchObject({
+          activeExecution: true, activeTurnMessageId: owner.ts, renderObligation: null
+        })
+        if (newerHandoff) {
+          expect(statusCleared()).toBe(false)
+          expect(await state.get(stateKey)).toMatchObject({ activeExecution: true, activeTurnMessageId: 'newer-message' })
+          expect(await pendingTurnIds(state, key)).toEqual([follow.ts])
+          expect(codexApi.executes).toHaveLength(0)
+        } else {
+          expect(clearedBeforeExecute).toBe(true)
+          expect(codexApi.executes).toHaveLength(1)
+          expect(await pendingTurnIds(state, key)).toEqual([])
+          expect(await state.get(stateKey)).toMatchObject({ executedMessageIds: [owner.ts, follow.ts] })
+        }
+      } finally {
+        lookup.mockRestore()
+      }
+    }
+  )
+
+  it('reconstructs a missing render obligation from a delivered receipt and the original Slack message', async () => {
+    const state = createMemoryState()
+    bot = createTestBot({ state, recoverRenderObligationsOnStart: false })
+    const parent = await postUserMessage('History of an adopted turn.')
+    const key = threadKey(parent.ts)
+    const owner = await postUserMessage(`<@${BOT_USER_ID}> original request`, parent.ts)
+    await state.set(`thread-state:${key}`, {
+      activeTurnMessageId: owner.ts, executedMessageIds: [owner.ts], forwardedMessageIds: [owner.ts]
+    })
+    codexApi.nextAppendSteering = { status: 'delivered', execution_id: 'exe-adopted' }
+    const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
+    await waitFor(() => codexApi.streamCount === 1)
+    expect(await state.get(`thread-state:${key}`)).toMatchObject({
+      activeExecution: true, activeTurnMessageId: owner.ts,
+      renderObligation: { afterEventId: 0, executionId: 'exe-adopted', message: { id: owner.ts } }
+    })
+    codexApi.emitOutputLines(key, sampleCodexOutputLines('Adopted execution finished.'), 'exe-adopted')
+    await follow.finished()
+    expect(codexApi.executes).toHaveLength(0)
+    expect(await threadText(parent.ts)).toContain('Adopted execution finished.')
+  })
 
   it('retries retryable event stream open failures after execute', async () => {
     const sharedState = createMemoryState()
@@ -7399,7 +7942,21 @@ type MockSessionApi = {
   /** Steering outcome the next user-message append reports, as api-rs does. */
   nextAppendSteering: Record<string, unknown> | null
   queueCreateResponse(body: Record<string, unknown>, status?: number): void
+  /**
+   * The session's sandbox is gone: the next execute finds that and runs in
+   * this one. Until then the session still names the old sandbox, which
+   * api-rs, asked (`check_sandbox`), does not report as reusable. With
+   * `afterCheck` the sandbox is lost only once api-rs has said it is there.
+   */
+  replaceSandboxOnNextExecute(sandboxId: string, options?: { afterCheck?: boolean }): void
   reset(): void
+  /**
+   * The sandbox the session is assigned to, as api-rs reports it: on create
+   * (`sandbox_id`, and `reusable_sandbox_id` when asked and it is still
+   * there), and in `session.sandbox_ready` before an execution's output.
+   * Null leaves them out.
+   */
+  sandboxId: string | null
   streamCount: number
   url: string
   workflowEvents: MockWorkflowEventRequest[]
@@ -7424,6 +7981,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
   let failNextExecuteAfterAccept = false
   let externalTeamIds: string[] | null = []
   let nextAppendSteering: Record<string, unknown> | null = null
+  let sandboxId: string | null = null
+  let replacementSandboxId: string | null = null
+  let sandboxGone = false
   const port = await availablePort(4063)
   const closeStreams = () => {
     for (const stream of streams) stream.end()
@@ -7456,6 +8016,18 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
         return failNextEvents
       },
       idempotentExecutions,
+      get sandboxId() {
+        return sandboxId
+      },
+      get reusableSandboxId() {
+        return sandboxGone ? null : sandboxId
+      },
+      takeExecutionSandboxId() {
+        sandboxId = replacementSandboxId ?? sandboxId
+        replacementSandboxId = null
+        sandboxGone = false
+        return sandboxId
+      },
       takeAppendSteering() {
         const steering = nextAppendSteering
         nextAppendSteering = null
@@ -7508,10 +8080,23 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
       failNextExecuteAfterAccept = false
       externalTeamIds = []
       nextAppendSteering = null
+      sandboxId = null
+      replacementSandboxId = null
+      sandboxGone = false
       workflowEvents.length = 0
     },
     queueCreateResponse(body: Record<string, unknown>, status = 200) {
       createResponses.push({ body, status })
+    },
+    replaceSandboxOnNextExecute(value: string, options: { afterCheck?: boolean } = {}) {
+      replacementSandboxId = value
+      sandboxGone = options.afterCheck !== true
+    },
+    get sandboxId() {
+      return sandboxId
+    },
+    set sandboxId(value: string | null) {
+      sandboxId = value
     },
     url: `http://127.0.0.1:${port}`,
     workflowEvents,
@@ -7617,6 +8202,9 @@ async function handleMockCodexRequest(
     failNextEvents: boolean
     failNextExecute: boolean
     idempotentExecutions: Map<string, string>
+    sandboxId: string | null
+    reusableSandboxId: string | null
+    takeExecutionSandboxId(): string | null
     takeAppendSteering(): Record<string, unknown> | null
     nextEventId(): number
     port: number
@@ -7664,7 +8252,10 @@ async function handleMockCodexRequest(
       res,
       Response.json({
         thread_key: threadKey,
-        sandbox_id: null,
+        sandbox_id: input.sandboxId,
+        ...(body.check_sandbox && input.reusableSandboxId
+          ? { reusable_sandbox_id: input.reusableSandboxId }
+          : {}),
         harness_type: body.harness_type,
         harness_thread_id: null,
         harness_switched: false,
@@ -7740,6 +8331,18 @@ async function handleMockCodexRequest(
   if (idempotencyMapKey && !existingExecutionId) {
     input.idempotentExecutions.set(idempotencyMapKey, executionId)
   }
+  const executionSandboxId = existingExecutionId ? null : input.takeExecutionSandboxId()
+  if (executionSandboxId) {
+    emitMockSessionEvent({
+      data: JSON.stringify({ execution_id: executionId, sandbox_id: executionSandboxId }),
+      event: 'session.sandbox_ready',
+      executionId,
+      events: input.events,
+      id: input.nextEventId(),
+      streams: input.streams,
+      threadKey
+    })
+  }
   if (!existingExecutionId && input.autoRespond) {
     for (const line of sampleCodexOutputLines(`Executed request ${input.idempotentExecutions.size}.`)) {
       emitMockSessionEvent({
@@ -7767,7 +8370,8 @@ async function handleMockCodexRequest(
       ok: true,
       execution_id: executionId,
       thread_key: threadKey,
-      status: 'completed'
+      status: 'completed',
+      created: !existingExecutionId
     })
   )
 }
@@ -7813,6 +8417,9 @@ type PatchedSlackApi = {
   failNextStreamStop(): void
   /** Rejects the next chat.postMessage/chat.update that carries Block Kit blocks. */
   failNextBlocksMessage(): void
+  /** Answers the next Slack file download with a server error. */
+  failNextFileDownload(): void
+  fileDownloadRequestCount(): number
   fileInfoRequestCount(fileId: string): number
   holdAssistantStatus(): () => void
   reset(): void
@@ -7880,6 +8487,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
   const userProfileRequests = new Map<string, number>()
   const threadNotFoundReplies = new Set<string>()
   const repliesRequests = { count: 0 }
+  const fileDownloadRequests = { count: 0, failNext: false }
   let assistantStatusGate: Promise<void> | null = null
   let releaseAssistantStatusGate: (() => void) | null = null
   let maxStreamStopChars: number | null = null
@@ -7917,6 +8525,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       streams,
       threadNotFoundReplies,
       repliesRequests,
+      fileDownloadRequests,
       threadMessageFiles,
       userProfiles,
       userProfileRequests,
@@ -7956,6 +8565,12 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
     failStreamStopsLongerThan(maxChars: number) {
       maxStreamStopChars = maxChars
     },
+    failNextFileDownload() {
+      fileDownloadRequests.failNext = true
+    },
+    fileDownloadRequestCount() {
+      return fileDownloadRequests.count
+    },
     fileInfoRequestCount(fileId: string) {
       return fileInfoRequests.get(fileId) ?? 0
     },
@@ -7980,6 +8595,8 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       reactionResponses.length = 0
       threadNotFoundReplies.clear()
       repliesRequests.count = 0
+      fileDownloadRequests.count = 0
+      fileDownloadRequests.failNext = false
       threadMessageFiles.clear()
       fileInfo.clear()
       fileInfoRequests.clear()
@@ -8032,6 +8649,7 @@ async function handlePatchedSlackRequest(
     streams: Map<string, StreamRecord>
     threadNotFoundReplies: Set<string>
     repliesRequests: { count: number }
+    fileDownloadRequests: { count: number; failNext: boolean }
     threadMessageFiles: Map<string, Record<string, unknown>[]>
     userProfiles: Map<string, Record<string, unknown>>
     userProfileRequests: Map<string, number>
@@ -8042,6 +8660,12 @@ async function handlePatchedSlackRequest(
   const request = await nodeRequestToWebRequest(req, url)
 
   if (url.pathname.endsWith('/files/captured.png') || url.pathname.endsWith('/captured.png')) {
+    input.fileDownloadRequests.count += 1
+    if (input.fileDownloadRequests.failNext) {
+      input.fileDownloadRequests.failNext = false
+      await sendWebResponse(res, new Response('unavailable', { status: 500 }))
+      return
+    }
     await sendWebResponse(
       res,
       new Response('captured-image', {

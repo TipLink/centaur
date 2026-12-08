@@ -4,6 +4,7 @@ mod codemode;
 #[cfg(test)]
 mod fake_brain;
 mod prompt_suggestions;
+mod public_trace;
 mod retention;
 mod title_generator;
 mod user_input;
@@ -179,6 +180,7 @@ pub struct SessionRuntime {
     sandbox_pipe_open_locks: SessionPipeOpenLocks,
     dispatching_executions: DispatchingExecutions,
     execution_spans: ExecutionSpanRegistry,
+    public_traces: Option<Arc<public_trace::PublicTraces>>,
     iron_control: Arc<dyn SessionPrincipalRegistrar>,
     session_principal_admission: SessionPrincipalAdmission,
     /// The out-of-sandbox `nanocode` brain, when configured. `nanocode` turns
@@ -543,6 +545,16 @@ pub struct WorkflowSandboxCleanupReport {
     pub failed: Vec<DrainFailure>,
 }
 
+/// Result of [`SessionRuntime::enqueue_session_execution_request`].
+#[derive(Clone, Debug)]
+pub struct EnqueuedSessionExecution {
+    pub execution: SessionExecution,
+    /// Whether this request is the one the execution runs. False when an
+    /// earlier request with the same idempotency key was persisted first: the
+    /// execution then runs that request's input, not this one's.
+    pub created: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExecuteSessionInput {
     pub idempotency_key: Option<String>,
@@ -618,6 +630,7 @@ struct RuntimeContext {
     sandbox_pipes: SessionPipeMap,
     dispatching_executions: DispatchingExecutions,
     execution_spans: ExecutionSpanRegistry,
+    public_traces: Option<Arc<public_trace::PublicTraces>>,
     stdout_owner_id: String,
 }
 
@@ -758,6 +771,7 @@ impl SessionRuntime {
         Self {
             store,
             sandbox_runtime,
+            public_traces: None,
             workflow_only_principals: Arc::new(DashSet::new()),
             sandbox_pipes: Arc::new(DashMap::new()),
             sandbox_pipe_open_locks: Arc::new(DashMap::new()),
@@ -779,6 +793,25 @@ impl SessionRuntime {
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
             codemode: None,
+        }
+    }
+
+    pub async fn with_public_traces(
+        mut self,
+        console: impl FnOnce() -> Option<sqlx::PgPool>,
+    ) -> Result<Self, &'static str> {
+        if let Some(tracer) = centaur_telemetry::public_trace::PublicTracer::from_env().await? {
+            self.public_traces = Some(Arc::new(public_trace::PublicTraces::new(
+                tracer,
+                console().ok_or("public tracing requires the Console database")?,
+            )));
+        }
+        Ok(self)
+    }
+
+    pub async fn flush_public_traces(&self) {
+        if let Some(traces) = &self.public_traces {
+            traces.shutdown().await;
         }
     }
 
@@ -948,6 +981,7 @@ impl SessionRuntime {
             sandbox_pipes: self.sandbox_pipes.clone(),
             dispatching_executions: self.dispatching_executions.clone(),
             execution_spans: self.execution_spans.clone(),
+            public_traces: self.public_traces.clone(),
             stdout_owner_id: self.stdout_owner_id.clone(),
         }
     }
@@ -1630,6 +1664,37 @@ impl SessionRuntime {
         .await
     }
 
+    /// The session's sandbox, if its next execution would run in it: the
+    /// sandbox still exists, running or paused, with the capabilities the
+    /// session's principal has now. `None` when the session has no sandbox or
+    /// the next execution would replace it (see `ensure_session_sandbox`),
+    /// and when that cannot be told. Read-only, and only a prediction: a
+    /// sandbox can still be lost, or fail to resume, before the execution
+    /// starts, and the execution's `session.sandbox_ready` event names the
+    /// sandbox it did run in.
+    pub async fn reusable_session_sandbox_id(&self, session: &Session) -> Option<String> {
+        if matches!(session.harness_type, HarnessType::Nanocode) {
+            return None; // The brain runs the turn outside the session sandbox.
+        }
+        let sandbox_id = session.sandbox_id.as_deref()?;
+        let desired_capabilities = self
+            .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
+            .await
+            .ok()?;
+        if !sandbox_capabilities_match(session.sandbox_capabilities.as_ref(), &desired_capabilities)
+        {
+            return None;
+        }
+        let status = self
+            .sandbox_runtime
+            .manager
+            .status(&SandboxId::new(sandbox_id))
+            .await
+            .ok()?;
+        (existing_sandbox_action(&status) != ExistingSandboxAction::Replace)
+            .then(|| sandbox_id.to_owned())
+    }
+
     /// Stop and delete a session's sandbox for a caller that will not use it
     /// again; a later turn provisions a fresh one. Refuses while a turn is
     /// queued or running. Returns the released sandbox id, or `None` if the
@@ -1939,7 +2004,8 @@ impl SessionRuntime {
                             max_duration_ms,
                         },
                     )
-                    .await;
+                    .await
+                    .map(|enqueued| enqueued.execution);
             }
             let requester_metadata = metadata.clone();
             let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
@@ -2082,6 +2148,17 @@ impl SessionRuntime {
                 .lock()
                 .await
                 .insert(execution.execution_id.clone(), execution_trace_span.clone());
+            let mut started_event = json!({
+                        "execution_id": execution.execution_id,
+                        "thread_key": thread_key.as_str(),
+                        "input_line_count": input_line_count,
+                        "idle_timeout_ms": idle_timeout_ms,
+                        "max_duration_ms": max_duration_ms,
+                    });
+            if let Some(traces) = &self.public_traces
+                && let Some(principal) = traces.authorized_principal(&session).await {
+                started_event["public_trace_principal"] = Value::String(principal);
+            }
             record_session_execution_started(&harness_label);
             if let Err(error) = self
                 .store
@@ -2089,13 +2166,7 @@ impl SessionRuntime {
                     thread_key,
                     Some(&execution.execution_id),
                     "session.execution_started",
-                    json!({
-                        "execution_id": execution.execution_id,
-                        "thread_key": thread_key.as_str(),
-                        "input_line_count": input_line_count,
-                        "idle_timeout_ms": idle_timeout_ms,
-                        "max_duration_ms": max_duration_ms,
-                    }),
+                    started_event,
                 )
                 .await
             {
@@ -2233,6 +2304,20 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         input: ExecuteSessionInput,
     ) -> Result<SessionExecution, SessionRuntimeError> {
+        self.enqueue_session_execution_request(thread_key, input)
+            .await
+            .map(|enqueued| enqueued.execution)
+    }
+
+    /// [`Self::enqueue_session_execution`], also telling the caller whether
+    /// its request is the one the execution runs. A request that repeats an
+    /// idempotency key is answered with the execution of the first, whose
+    /// persisted input is the one that runs.
+    pub async fn enqueue_session_execution_request(
+        &self,
+        thread_key: &ThreadKey,
+        input: ExecuteSessionInput,
+    ) -> Result<EnqueuedSessionExecution, SessionRuntimeError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
@@ -2297,7 +2382,10 @@ impl SessionRuntime {
             created = execution.created,
             "persisted session execution request"
         );
-        Ok(execution.execution)
+        Ok(EnqueuedSessionExecution {
+            execution: execution.execution,
+            created: execution.created,
+        })
     }
 
     /// Submit one `nanocode` turn to the brain and return the execution-shaped
@@ -2310,7 +2398,7 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         session: &Session,
         input: ExecuteSessionInput,
-    ) -> Result<SessionExecution, SessionRuntimeError> {
+    ) -> Result<EnqueuedSessionExecution, SessionRuntimeError> {
         let folded = fold_brain_input_lines(input.input_lines);
         if folded.len() != 1 {
             return Err(SessionRuntimeError::BadRequest(format!(
@@ -2368,11 +2456,10 @@ impl SessionRuntime {
             created = submitted.created,
             "submitted nanocode turn to the brain"
         );
-        Ok(brain_session_execution(
-            thread_key,
-            &submitted,
-            input.idempotency_key,
-        ))
+        Ok(EnqueuedSessionExecution {
+            execution: brain_session_execution(thread_key, &submitted, input.idempotency_key),
+            created: submitted.created,
+        })
     }
 
     async fn brain_bot_config(
@@ -4252,6 +4339,7 @@ impl SessionRuntime {
                 sandbox_id,
                 execution_id,
                 terminal,
+                None,
             )
             .await?;
             return Ok(OrphanAdoption::Adopted);
@@ -4321,6 +4409,7 @@ impl SessionRuntime {
             sandbox_id,
             execution_id,
             TerminalOutput::Failed { error },
+            None,
         )
         .await
         {
@@ -4661,7 +4750,7 @@ impl SandboxWorkloadMode {
         self
     }
 
-    fn spec(
+    pub fn spec(
         &self,
         thread_key: &ThreadKey,
         harness: &HarnessType,
@@ -4670,7 +4759,11 @@ impl SandboxWorkloadMode {
         self.spec_for(Some(thread_key), harness, persona)
     }
 
-    fn warm_spec(&self, harness: &HarnessType, persona: Option<&PersonaContext>) -> SandboxSpec {
+    pub fn warm_spec(
+        &self,
+        harness: &HarnessType,
+        persona: Option<&PersonaContext>,
+    ) -> SandboxSpec {
         self.spec_for(None, harness, persona)
     }
 
@@ -5291,6 +5384,7 @@ async fn recover_detached_terminal_output(
         sandbox_id,
         &execution.execution_id,
         terminal,
+        None,
     )
     .await?;
     Ok(true)
@@ -5310,6 +5404,7 @@ async fn fail_detached_execution(
         sandbox_id,
         execution_id,
         TerminalOutput::Failed { error },
+        None,
     )
     .await
     {
@@ -5487,6 +5582,7 @@ async fn run_stdout_pump(
                     sandbox_id,
                     &output_execution_id,
                     terminal,
+                    Some(&output_event),
                 )
                 .instrument(output_span)
                 .await?;
@@ -5554,6 +5650,7 @@ async fn record_stdout_pump_failure(
             sandbox_id,
             &execution.execution_id,
             TerminalOutput::Failed { error },
+            None,
         )
         .await?;
     }
@@ -5855,7 +5952,13 @@ async fn record_terminal_output(
     sandbox_id: &str,
     execution_id: &str,
     terminal: TerminalOutput,
+    output_event: Option<&SessionEvent>,
 ) -> Result<(), SessionRuntimeError> {
+    // Register before the database releases ownership: shutdown waits for owners
+    // first, then for their pending export work.
+    let _pending_export = output_event
+        .and(ctx.public_traces.as_ref())
+        .map(|t| t.track_terminal());
     let mut failure_class = None;
     let (terminal_execution, terminal_status) = match terminal {
         TerminalOutput::Completed {
@@ -5943,6 +6046,9 @@ async fn record_terminal_output(
             (execution, "failed")
         }
     };
+    if let (Some(traces), Some(event)) = (&ctx.public_traces, output_event) {
+        traces.schedule(&ctx.store, &terminal_execution, sandbox_id, event);
+    }
     if let Some(span) = ctx.execution_spans.lock().await.remove(execution_id) {
         finish_execution_trace_span(&span, terminal_status);
     }
@@ -8119,7 +8225,7 @@ mod tests {
         let session = nanocode_test_session(&thread_key);
         let expected_request_id = brain::request_id(&thread_key, Some("1773364194.179929"));
 
-        let execution = runtime
+        let enqueued = runtime
             .submit_brain_turn(
                 &brain,
                 &thread_key,
@@ -8128,6 +8234,8 @@ mod tests {
             )
             .await
             .expect("submit brain turn");
+        assert!(enqueued.created);
+        let execution = enqueued.execution;
         assert_eq!(execution.execution_id, expected_request_id);
         assert_eq!(execution.thread_key, thread_key);
         assert_eq!(execution.status, ExecutionStatus::Queued);
@@ -8146,7 +8254,8 @@ mod tests {
             )
             .await
             .expect("resubmit brain turn");
-        assert_eq!(retried.execution_id, expected_request_id);
+        assert!(!retried.created);
+        assert_eq!(retried.execution.execution_id, expected_request_id);
 
         let turns = fake_brain.recorded_turns();
         assert_eq!(turns.len(), 2);
@@ -8175,11 +8284,13 @@ mod tests {
         let first = runtime
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("submit keyless turn");
+            .expect("submit keyless turn")
+            .execution;
         let second = runtime
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("submit second keyless turn");
+            .expect("submit second keyless turn")
+            .execution;
         assert_ne!(first.execution_id, second.execution_id);
         assert!(first.execution_id.starts_with("exe_"));
     }
@@ -8216,7 +8327,8 @@ mod tests {
         let execution = runtime
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("submit turn with a signer");
+            .expect("submit turn with a signer")
+            .execution;
         let turns = fake_brain.recorded_turns();
         let token = turns[1].body["tool_token"]
             .as_str()
@@ -8276,7 +8388,8 @@ mod tests {
             .with_hands_tokens(true)
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("submit turn with hands on");
+            .expect("submit turn with hands on")
+            .execution;
         let turns = fake_brain.recorded_turns();
         let token = turns[1].body["hands_token"]
             .as_str()
@@ -10559,6 +10672,7 @@ mod tests {
 /// silently otherwise, mirroring `ABSURD_TEST_DATABASE_URL` in absurd-sdk).
 #[cfg(test)]
 mod adoption_tests {
+    mod public_trace_boundary;
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -12392,6 +12506,143 @@ mod adoption_tests {
                 .await
                 .expect("ensure sandbox")
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reusable_sandbox_is_the_one_the_next_execution_would_keep() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:reusable-sandbox-{}", uuid::Uuid::new_v4())).unwrap();
+        let session = store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend.clone());
+
+        // No sandbox yet.
+        assert_eq!(runtime.reusable_session_sandbox_id(&session).await, None);
+
+        store
+            .update_sandbox_assignment(&thread_key, "sbx-kept", &default_capabilities())
+            .await
+            .expect("assign sandbox");
+        let session = store.get_session(&thread_key).await.unwrap();
+        // Running, or paused and resumed by the next execution: kept. Any
+        // other state is one `ensure_session_sandbox` replaces, so the row's
+        // sandbox id is not where the next execution runs.
+        for (status, kept) in [
+            (SandboxStatus::Running, true),
+            (SandboxStatus::Suspended, true),
+            (SandboxStatus::Created, true),
+            (SandboxStatus::Stopped, false),
+            (SandboxStatus::Gone, false),
+            (SandboxStatus::Unknown("rollout missing".to_owned()), false),
+        ] {
+            backend.set_status(status.clone());
+            assert_eq!(
+                runtime.reusable_session_sandbox_id(&session).await,
+                kept.then(|| "sbx-kept".to_owned()),
+                "{status:?}"
+            );
+        }
+
+        backend.set_status(SandboxStatus::Running);
+        // A brain turn bypasses even a live, capability-matched session sandbox.
+        let brain_session = Session {
+            harness_type: HarnessType::Nanocode,
+            ..session
+        };
+        assert_eq!(
+            runtime.reusable_session_sandbox_id(&brain_session).await,
+            None
+        );
+
+        // A sandbox with other capabilities than the principal has now is
+        // replaced however alive it is.
+        store
+            .update_sandbox_assignment(&thread_key, "sbx-kept", &restricted_capabilities())
+            .await
+            .expect("assign restricted sandbox");
+        let session = store.get_session(&thread_key).await.unwrap();
+        assert_eq!(runtime.reusable_session_sandbox_id(&session).await, None);
+
+        // Asking changed nothing.
+        assert!(backend.stopped().is_empty());
+        assert_eq!(
+            store
+                .get_session(&thread_key)
+                .await
+                .unwrap()
+                .sandbox_id
+                .as_deref(),
+            Some("sbx-kept")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enqueue_tells_a_repeated_idempotency_key_its_request_does_not_run() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:enqueue-created-{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        // Sandbox creation never finishes, so the first request stays queued.
+        let _create_gate = backend.hold_create();
+        let runtime = runtime_with(&store, backend);
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create session");
+        let request = |text: &str| ExecuteSessionInput {
+            idempotency_key: Some("slack-message-1".to_owned()),
+            metadata: None,
+            input_lines: vec![
+                json!({"type": "user", "message": {"content": [{"type": "text", "text": text}]}})
+                    .to_string(),
+            ],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+        };
+
+        let first = runtime
+            .enqueue_session_execution_request(&thread_key, request("without the file"))
+            .await
+            .expect("enqueue first request");
+        assert!(first.created);
+
+        // The same message again, now with other input: answered with the
+        // first request's execution, which runs the first request's input.
+        let replay = runtime
+            .enqueue_session_execution_request(&thread_key, request("with the file"))
+            .await
+            .expect("enqueue replayed request");
+        assert!(!replay.created);
+        assert_eq!(replay.execution.execution_id, first.execution.execution_id);
+        assert_eq!(
+            store
+                .execution_request(&first.execution.execution_id)
+                .await
+                .expect("load durable request"),
+            persisted_execute_request(&request("without the file")).expect("serialize input")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1949,7 +1949,10 @@ impl SandboxArgs {
             .iter()
             .filter_map(|item| {
                 let name = item.get("name")?.as_str()?.trim();
-                if name.is_empty() || name.contains('=') {
+                if name.is_empty()
+                    || name.contains('=')
+                    || name.starts_with("CENTAUR_PUBLIC_TRACE_")
+                {
                     return None;
                 }
                 let value = match item.get("value") {
@@ -2078,7 +2081,7 @@ impl SandboxArgs {
             Some(raw) => raw
                 .split(',')
                 .map(str::trim)
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.is_empty() && !name.starts_with("CENTAUR_PUBLIC_TRACE_"))
                 .filter_map(|name| env::var(name).ok().map(|value| (name.to_owned(), value)))
                 .collect(),
             None => self.passthrough_env(),
@@ -2096,7 +2099,7 @@ impl SandboxArgs {
             .iter()
             .flat_map(|entry| entry.split(','))
             .map(str::trim)
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !name.starts_with("CENTAUR_PUBLIC_TRACE_"))
     }
 
     fn discover_tool_proxy_fragment(
@@ -4668,6 +4671,63 @@ mod tests {
         assert_eq!(parsed["karpenter.sh/do-not-disrupt"], "true");
         assert_eq!(parsed["example.com/multiline"], multiline);
         assert_eq!(parsed["example.com/large"], large);
+    }
+
+    #[test]
+    fn public_trace_settings_cannot_enter_sandboxes() {
+        let names = [
+            "CENTAUR_PUBLIC_TRACE_OTLP_ENDPOINT",
+            "CENTAUR_PUBLIC_TRACE_OTLP_BEARER_TOKEN",
+            "CENTAUR_PUBLIC_TRACE_OTLP_DATASET",
+            "CENTAUR_PUBLIC_TRACE_SLACK_CHANNELS",
+            "CENTAUR_PUBLIC_TRACE_API_PRINCIPALS",
+        ];
+        // Run with a private environment, including deliberately misconfigured passthroughs.
+        if env::var_os("CENTAUR_TEST_PUBLIC_TRACE_CHILD").is_none() {
+            let extra = names.map(|name| serde_json::json!({"name": name, "value": format!("private-sentinel-{name}")}));
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "args::tests::public_trace_settings_cannot_enter_sandboxes",
+                ])
+                .env("CENTAUR_TEST_PUBLIC_TRACE_CHILD", "1")
+                .envs(names.map(|key| (key, format!("private-sentinel-{key}"))))
+                .env("SESSION_SANDBOX_PASSTHROUGH_ENV", names.join(","))
+                .env("WORKFLOW_DISCOVERY_PASSTHROUGH_ENV", names.join(","))
+                .env(
+                    "SESSION_SANDBOX_EXTRA_ENV",
+                    serde_json::to_string(&extra).unwrap(),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://localhost/fixture",
+        ])
+        .unwrap();
+        let mode = args.sandbox.container_workload_mode().unwrap();
+        let key = centaur_session_core::ThreadKey::parse("api:fixture").unwrap();
+        for spec in [
+            mode.spec(&key, &HarnessType::Codex, None),
+            mode.warm_spec(&HarnessType::Codex, None),
+            args.sandbox.workflow_host_spec("prn_test").unwrap(),
+        ] {
+            for entry in spec.env {
+                assert!(!entry.name.starts_with("CENTAUR_PUBLIC_TRACE_"));
+                assert!(!entry.value.contains("private-sentinel-"));
+            }
+        }
+        assert!(
+            !args
+                .sandbox
+                .discovery_env()
+                .keys()
+                .any(|key| key.starts_with("CENTAUR_PUBLIC_TRACE_"))
+        );
     }
 
     /// The only test that mutates the process-level OTLP env keys: keeps all

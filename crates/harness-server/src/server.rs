@@ -299,7 +299,36 @@ pub(crate) fn run_app_server<H: HarnessServer>(harness: &H) -> Result<()> {
 fn initial_blocks_thread_state<H: HarnessServer>(harness: &H) -> Result<ThreadState> {
     let cwd = env::current_dir()?;
     let params = ThreadStartParams::default();
-    Ok(harness.thread_state(&params, cwd))
+    let mut state = harness.thread_state(&params, cwd);
+    continue_saved_session(harness, &mut state);
+    Ok(state)
+}
+
+/// A blocks server runs one thread for the life of its sandbox, and the
+/// sandbox restarts it when the pod is replaced (an idle pause and resume).
+/// Pick up the native session the previous process was using, so the
+/// conversation continues instead of starting over.
+fn continue_saved_session<H: HarnessServer>(harness: &H, state: &mut ThreadState) {
+    if let Some(session_id) = harness.saved_session_id(&state.cwd) {
+        eprintln!("continuing saved harness session {session_id}");
+        state.harness_session_id = Some(session_id);
+        state.resume_unconfirmed = true;
+    }
+}
+
+/// A turn ended, other than by an interrupt, without the harness answering
+/// in the saved session it was started to continue: it could not continue
+/// it. That covers a harness that reported the session and then failed
+/// before the model wrote anything. Later turns start a new session rather
+/// than fail the same way.
+fn forget_unconfirmed_session<H: HarnessServer>(harness: &H, state: &mut ThreadState) {
+    if state.resume_unconfirmed {
+        eprintln!("saved harness session did not continue; the next turn starts a new session");
+        state.resume_unconfirmed = false;
+        state.harness_session_id = None;
+        state.process = None;
+        harness.forget_saved_session();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1130,6 +1159,7 @@ fn resumed_thread_state<H: HarnessServer>(
         service_tier: params.service_tier.clone().flatten(),
         reasoning_effort: None,
         harness_session_id: Some(params.thread_id.clone()),
+        resume_unconfirmed: false,
         thread_key: None,
         completed_turns: Vec::new(),
         process: None,
@@ -1334,7 +1364,7 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
         Err(HarnessServerError::TurnInterrupted { .. }) => {
             telemetry.finish(TelemetryTurnStatus::Cancelled);
             state.process = None;
-            finish_turn_interrupted(state, normalizer, stdout)?;
+            finish_turn_interrupted(state, normalizer, stdout, &telemetry)?;
         }
         Err(error) => {
             telemetry.observe_normalized(&NormalizedEvent::Error {
@@ -1342,7 +1372,8 @@ fn run_normalized_turn<H: HarnessServer, W: Write>(
             });
             telemetry.finish(TelemetryTurnStatus::Failed);
             state.process = None;
-            finish_turn_with_error(state, normalizer, stdout, error)?;
+            forget_unconfirmed_session(harness, state);
+            finish_turn_with_error(state, normalizer, stdout, error, &telemetry)?;
         }
     }
     Ok(())
@@ -1352,12 +1383,15 @@ fn finish_turn_interrupted<W: Write>(
     state: &mut ThreadState,
     normalizer: &mut CodexTurnNormalizer,
     stdout: &mut W,
+    telemetry: &TurnTelemetry,
 ) -> Result<()> {
     if let Some(notification) = normalizer.finish_turn_interrupted()? {
         if let ServerNotification::TurnCompleted(completed) = &notification {
             state.completed_turns.push(completed.turn.clone());
         }
-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
+        let mut wire = notification_to_wire_value(&notification)?;
+        telemetry.annotate_completion(&mut wire);
+        write_value(stdout, &wire)?;
     }
     Ok(())
 }
@@ -1367,19 +1401,24 @@ fn finish_turn_with_error<W: Write>(
     normalizer: &mut CodexTurnNormalizer,
     stdout: &mut W,
     error: HarnessServerError,
+    telemetry: &TurnTelemetry,
 ) -> Result<()> {
     let message = error.client_message();
     let normalized = NormalizedEvent::Error {
         message: message.clone(),
     };
     for notification in normalizer.process_event(&normalized)? {
-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
+        let mut wire = notification_to_wire_value(&notification)?;
+        telemetry.annotate_completion(&mut wire);
+        write_value(stdout, &wire)?;
     }
     if let Some(notification) = normalizer.finish_turn(Some(message))? {
         if let ServerNotification::TurnCompleted(completed) = &notification {
             state.completed_turns.push(completed.turn.clone());
         }
-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
+        let mut wire = notification_to_wire_value(&notification)?;
+        telemetry.annotate_completion(&mut wire);
+        write_value(stdout, &wire)?;
     }
     Ok(())
 }
@@ -1739,6 +1778,9 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
             for notification in questions.cancel_all() {
                 write_value(stdout, &notification)?;
             }
+            // Before the turn is reported: whoever sends the next one may
+            // already count on a new session.
+            forget_unconfirmed_session(harness, state);
             // Background work outliving the turn (e.g. an error result while
             // agents run) would deliver its output into the next turn; stop
             // it with the process, which the next turn resumes.
@@ -1749,7 +1791,9 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
                 if let ServerNotification::TurnCompleted(completed) = &notification {
                     completed_turn = Some(completed.turn.clone());
                 }
-                write_value(stdout, &notification_to_wire_value(&notification)?)?;
+                let mut wire = notification_to_wire_value(&notification)?;
+                telemetry.annotate_completion(&mut wire);
+                write_value(stdout, &wire)?;
             }
             break;
         }
@@ -1759,7 +1803,9 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
         if let ServerNotification::TurnCompleted(completed) = &notification {
             completed_turn = Some(completed.turn.clone());
         }
-        write_value(stdout, &notification_to_wire_value(&notification)?)?;
+        let mut wire = notification_to_wire_value(&notification)?;
+        telemetry.annotate_completion(&mut wire);
+        write_value(stdout, &wire)?;
     }
     Ok(completed_turn)
 }
@@ -1818,17 +1864,27 @@ fn handle_stdout_line<H: HarnessServer, W: Write>(
         // The harness's own error text is bounded before anything records it.
         let normalized = normalized.with_bounded_error();
         telemetry.observe_normalized(&normalized);
-        if let Some(session_id) = normalized.session_id() {
+        if let Some(session_id) = normalized.session_id()
+            && state.harness_session_id.as_deref() != Some(session_id)
+        {
+            harness.save_session_id(&state.cwd, session_id);
             state.harness_session_id = Some(session_id.to_string());
         }
         for notification in normalizer.process_event(&normalized)? {
-            let value = notification_to_wire_value(&notification)?;
+            let mut value = notification_to_wire_value(&notification)?;
+            telemetry.annotate_completion(&mut value);
             telemetry.observe_tool_notification(&value);
             write_value(stdout, &value)?;
         }
         terminal |= normalized.is_terminal();
         successful_result |= matches!(&normalized, NormalizedEvent::Result { error: None });
         assistant_stop |= normalized.is_terminal_assistant_stop();
+    }
+    // The harness reports its session id as it starts, before it reads the
+    // prompt, so the id does not show that a saved session continued. Output
+    // from the model, or a result that succeeded, does.
+    if state.resume_unconfirmed && (successful_result || harness.model_answered(event_normalizer)) {
+        state.resume_unconfirmed = false;
     }
     Ok(Some(StdoutProgress {
         successful_result,

@@ -97,6 +97,8 @@ export type SlackbotV2CreateSessionRequest = {
   on_harness_conflict?: 'reject' | 'restart'
   /** Persona requested when the thread is created; the API pins the first persisted value. */
   persona_id?: string
+  /** Ask api-rs whether the session's sandbox is still there (`reusable_sandbox_id`). */
+  check_sandbox?: boolean
 }
 
 export type SlackbotV2ExecuteSessionRequest = {
@@ -108,6 +110,12 @@ export type SlackbotV2ExecuteSessionRequest = {
 }
 
 export type SlackbotV2ExecuteSessionResponse = {
+  /**
+   * Whether the execution runs this request. False for a repeated idempotency
+   * key: the execution then runs the input of the first request api-rs
+   * persisted for it. Absent from an api-rs that does not say.
+   */
+  created?: boolean
   execution_id: string
   ok: boolean
   status: string
@@ -360,6 +368,13 @@ export type SlackbotV2ThreadState = {
    * leaves a newer turn's state alone. Null clears persisted state.
    */
   activeTurnMessageId?: string | null
+  /**
+   * The sandbox a turn that succeeded gave thread attachments to, and the
+   * thread messages whose attachments it holds in full. A later turn in the same
+   * sandbox names those attachments without fetching them again. Null clears
+   * persisted state.
+   */
+  attachmentsProvided?: { messageIds: string[]; sandboxId: string } | null
   executedMessageIds?: string[]
   forwardedMessageIds?: string[]
   /** Last thread-level harness selected by Slack flags. Null clears persisted state. */
@@ -473,6 +488,15 @@ export type ForwardSessionInput = {
   /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
   reasoning?: string
   onEventId(eventId: number): void
+  ownsRender?(): Promise<boolean>
+  /**
+   * Called, and awaited, when the execution's events show that the harness in
+   * sandbox `sandboxId` took the execute input and completed a turn on it
+   * successfully. An accepted execute request does not show that: api-rs
+   * readies the sandbox and sends the input afterwards, and either can fail.
+   * A turn that failed or was interrupted does not either.
+   */
+  onInputDelivered?(sandboxId: string): Promise<void>
   openStream: boolean
   threadId: string
   trace?: SlackbotV2Trace

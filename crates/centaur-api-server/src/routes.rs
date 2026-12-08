@@ -700,12 +700,18 @@ async fn create_or_get_session(
     };
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
+    let reusable_sandbox_id = if request.check_sandbox {
+        runtime.reusable_session_sandbox_id(&outcome.session).await
+    } else {
+        None
+    };
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
         harness_switched: outcome.harness_switched,
         unavailable_requested_persona_id: outcome.unavailable_requested_persona_id,
         persona_model,
         pinned_thinking_level: bot_thinking_level,
+        reusable_sandbox_id,
     }))
 }
 
@@ -845,8 +851,8 @@ async fn execute_session(
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
-    let execution = runtime
-        .enqueue_session_execution(
+    let enqueued = runtime
+        .enqueue_session_execution_request(
             &thread_key,
             ExecuteSessionInput {
                 idempotency_key: request.idempotency_key,
@@ -857,11 +863,13 @@ async fn execute_session(
             },
         )
         .await?;
+    let execution = enqueued.execution;
     Ok(Json(ExecuteSessionResponse {
         ok: true,
         execution_id: execution.execution_id,
         thread_key: execution.thread_key,
         status: execution.status.to_string(),
+        created: enqueued.created,
     }))
 }
 

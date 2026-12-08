@@ -5,15 +5,18 @@ FROM ubuntu:24.04 AS toolchain
 ENV PYTHONDONTWRITEBYTECODE=1
 
 # ── System packages (cached unless base image changes) ───────────────────────
+# poppler-utils (pdftoppm, pdftotext) renders PDF pages for the harness's
+# paged PDF reads; libnss3-tools (certutil) lets a session add the proxy CA to
+# the NSS database Chrome trusts; zip writes the archives unzip only reads.
 RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
     printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
     openssh-client git curl wget ca-certificates gnupg lsb-release sudo \
     build-essential pkg-config cmake ninja-build \
-    ffmpeg file \
+    ffmpeg file poppler-utils \
     libssl-dev libclang-dev protobuf-compiler \
-    ripgrep fd-find jq tree tmux unzip xz-utils gettext-base vim \
+    ripgrep fd-find jq tree tmux zip unzip xz-utils gettext-base vim libnss3-tools \
     postgresql-client libpq-dev \
     python3 python3-pip python3-venv python3-dev \
     procps htop \

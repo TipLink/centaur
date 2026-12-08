@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as ProcessCommand};
 use std::sync::{Arc, atomic::AtomicUsize, mpsc::Receiver};
 use std::time::Duration;
@@ -29,6 +29,11 @@ pub struct ThreadState {
     /// `None` runs the harness's configured default.
     pub reasoning_effort: Option<String>,
     pub harness_session_id: Option<String>,
+    /// Whether `harness_session_id` is a session a previous process of this
+    /// server left behind, which the harness has not yet answered a prompt
+    /// in. Reporting the session id is not enough: the harness does that as
+    /// it starts, before it reads the prompt.
+    pub resume_unconfirmed: bool,
     /// Centaur thread key from the blocks input, when known.
     pub thread_key: Option<String>,
     pub completed_turns: Vec<Turn>,
@@ -79,6 +84,18 @@ pub trait HarnessServer {
     fn default_model(&self) -> String;
     fn default_model_provider(&self) -> &'static str;
     fn command_for_turn(&self, state: &ThreadState) -> ProcessCommand;
+    /// The native session a previous process of this server left on the
+    /// sandbox's persistent state for `cwd`, which this process continues
+    /// instead of starting a new one. None by default.
+    fn saved_session_id(&self, _cwd: &Path) -> Option<String> {
+        None
+    }
+    /// Records the native session the harness reported, for a later process's
+    /// `saved_session_id`. Best effort: a failure costs only that later
+    /// continuation.
+    fn save_session_id(&self, _cwd: &Path, _session_id: &str) {}
+    /// Drops the record of a saved session the harness failed to continue.
+    fn forget_saved_session(&self) {}
     /// Initializes a freshly spawned process. No startup I/O by default.
     fn on_process_start(&self, _state: &ThreadState, _process: &mut HarnessChild) -> Result<()> {
         Ok(())
@@ -183,6 +200,12 @@ pub trait HarnessServer {
     fn turn_hold(&self, _normalizer: &Self::EventNormalizer) -> TurnHold {
         TurnHold::Released
     }
+    /// Whether the model has written anything for this turn's prompt, which
+    /// shows that a saved session did continue. A harness that cannot tell
+    /// says no, and only a successful result then shows it.
+    fn model_answered(&self, _normalizer: &Self::EventNormalizer) -> bool {
+        false
+    }
 
     /// Best-effort window for a native suggestion after a successful result.
     /// Harnesses without native suggestions never hold their terminal event.
@@ -210,6 +233,7 @@ pub trait HarnessServer {
             service_tier: params.service_tier.clone().flatten(),
             reasoning_effort: None,
             harness_session_id: None,
+            resume_unconfirmed: false,
             thread_key: None,
             completed_turns: Vec::new(),
             process: None,
@@ -352,7 +376,7 @@ pub struct NormalizedToolResult {
     pub exit_code: Option<i32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct NormalizedTokenUsage {
     pub model: Option<String>,
     pub input_tokens: Option<i64>,
