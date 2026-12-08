@@ -5957,7 +5957,7 @@ async fn record_terminal_output(
     // Register before the database releases ownership: shutdown waits for owners
     // first, then for their pending export work.
     let _pending_export = output_event
-        .and_then(|_| ctx.public_traces.as_ref())
+        .and(ctx.public_traces.as_ref())
         .map(|t| t.track_terminal());
     let mut failure_class = None;
     let (terminal_execution, terminal_status) = match terminal {
