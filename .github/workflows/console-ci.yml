@@ -40,7 +40,7 @@ jobs:
 
   web:
     name: Console web (typecheck, lint, test, build)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     needs: console_changes
     if: needs.console_changes.outputs.relevant == 'true'
     defaults:
