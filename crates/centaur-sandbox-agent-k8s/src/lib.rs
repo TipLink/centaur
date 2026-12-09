@@ -101,6 +101,10 @@ pub struct AgentSandboxConfig {
     /// e.g. for cloud workload identity (EKS IRSA). Not applied to iron-proxy
     /// pods; `automountServiceAccountToken` stays `false`.
     pub service_account_name: Option<String>,
+    /// ServiceAccount for iron-proxy pods only (e.g. for EKS Pod Identity).
+    /// Agent sandbox pods stay controlled by `service_account_name`;
+    /// `automountServiceAccountToken` stays `false`.
+    pub proxy_service_account_name: Option<String>,
     /// PriorityClass for sandbox and iron-proxy pods. A dedicated (low)
     /// class lets the cluster scope a ResourceQuota to sandbox workloads and
     /// makes the kubelet/scheduler sacrifice them before the control plane
@@ -180,6 +184,7 @@ impl AgentSandboxConfig {
             tolerations: Vec::new(),
             runtime_class_name: None,
             service_account_name: None,
+            proxy_service_account_name: None,
             priority_class_name: None,
             state_volume: None,
             workflow_database_secret: None,
@@ -2184,6 +2189,35 @@ mod tests {
                 .spec
                 .service_account_name
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn proxy_service_account_name_does_not_affect_sandbox_pod_template() {
+        let spec = SandboxSpec::new("centaur-agent:latest");
+        let mut config = AgentSandboxConfig::new("centaur", test_iron_control_settings());
+        config.proxy_service_account_name = Some("centaur-iron-proxy".to_owned());
+
+        let sandbox = build_agent_sandbox(&SandboxId::new("asbx-test"), &spec, &config).unwrap();
+        assert!(
+            sandbox
+                .spec
+                .pod_template
+                .spec
+                .service_account_name
+                .is_none()
+        );
+
+        config.service_account_name = Some("centaur-sandbox".to_owned());
+        let sandbox = build_agent_sandbox(&SandboxId::new("asbx-test"), &spec, &config).unwrap();
+        assert_eq!(
+            sandbox
+                .spec
+                .pod_template
+                .spec
+                .service_account_name
+                .as_deref(),
+            Some("centaur-sandbox")
         );
     }
 

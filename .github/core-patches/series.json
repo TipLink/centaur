@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
-  "upstream_revision": "1bd3bb1959a04287b31489e33eb6968114a778bb",
-  "result_tree": "985923e0074020b2c8bb413ef2b45e51c7d474e2",
+  "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
+  "result_tree": "f0452cfc684b526b8250d6c29f359a5884954000",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
       "sha256": "42c18cdd1600341e47d004fc3e39e9c7d363acfe0cacc3c319a9369dd42284cd"
     },
     {
-      "file": "0002-workflow-approvals.patch",
-      "sha256": "27b4940b44e110ccf62e4c41d0be4a7dcad609d9f405bd9d6cebd509201b3765"
+      "file": "0002-workflow-approvals-2d28906c.patch",
+      "sha256": "7d7b7d22d08e65c6fd5d36208ec3b1b1e5dd95931cdeff87c2ba40b1b721d027"
     },
     {
-      "file": "0003-proxy-ack-diagnostics.patch",
-      "sha256": "cf945f5e34b5210a3f3279a885ad0f55bba3b73035ae7a2f7fbdeb23315d0ae5"
+      "file": "0003-proxy-ack-diagnostics-2d28906c.patch",
+      "sha256": "6b3117844b6152337a77d1976437372eff9a9f87264b39013e299cb704f2dc5a"
     },
     {
       "file": "0004-skills-requester-authoring.patch",
@@ -25,8 +25,8 @@
       "sha256": "166e5a602d9a4a2f7e5c5270ee27fc4d527df7717b3fac1431d2f32a2c656785"
     },
     {
-      "file": "0006-native-user-questions.patch",
-      "sha256": "f0fd0dfd7271ded9bc4dec25d90f344642182c8a07c4e5d4642b9df677465c94"
+      "file": "0006-native-user-questions-2d28906c.patch",
+      "sha256": "aa523d9e74930e0ee14ebf9dec02123072b4e7d3783c7a5fa32e9b9fefbbdb3b"
     },
     {
       "file": "0007-claude-prompt-suggestions.patch",
@@ -37,32 +37,32 @@
       "sha256": "fe652d7dae21d08e6a474dd80380b9bce1d62c02f469f5d766a5857d9411004d"
     },
     {
-      "file": "0009-cancel-scheduled-tasks-from-slack.patch",
-      "sha256": "672df9786c400640fd10e80712e004dfe021719cc2fd1853bba483ab38b490b9"
+      "file": "0009-cancel-scheduled-tasks-from-slack-2d28906c.patch",
+      "sha256": "4d57861bb5f11af1d09d4af61a0b988b35283e674ae3ba70a63ab651a8301ba2"
     },
     {
       "file": "0010-slack-thread-author-names.patch",
       "sha256": "08103c95990de5d7ded1ca6dffacca499275d63ea099ccaf9793081153d1b968"
     },
     {
-      "file": "0011-workflow-sandbox-lifecycle-and-db-secret.patch",
-      "sha256": "97aad6dc75efb7ee1fdba035052b540ef4f6087da11e58d9e7aec96bc47b5fde"
+      "file": "0011-workflow-sandbox-lifecycle-and-db-secret-2d28906c.patch",
+      "sha256": "be0527105b2382f01a7f0048190cca82e2173d705291058dbcc648a01e252e7f"
     },
     {
       "file": "0012-repo-cache-shutdown-and-recovery.patch",
       "sha256": "5470abc2e7d8c4505fcf0434c00c77230c400856f67c8122ae55d7ca493b3734"
     },
     {
-      "file": "0013-decouple-code-mode-connector-policy.patch",
-      "sha256": "eb2a2df568533102228f18900f3f8f8bc2141e0e2fb68c2d2bdba4374da81077"
+      "file": "0013-decouple-code-mode-connector-policy-2d28906c.patch",
+      "sha256": "1dfda0f546b1ad7e7b3d99d91b9899495cf278098140be9480a0fb180b61ce2b"
     },
     {
       "file": "0014-add-per-request-redirect-policy-to-code-mode-fetch.patch",
       "sha256": "0dd0b241e7b361c97b1aa49379d64d053c2b4306cbb34837647c64a4efb83005"
     },
     {
-      "file": "0015-absurd-cancellation-sweep-index.patch",
-      "sha256": "338cdf5f78d4dfc2cafd89399af6eb9d6b441728f22534c34ac85e414d60bbd9"
+      "file": "0015-absurd-cancellation-sweep-index-2d28906c.patch",
+      "sha256": "51b0a9bce8d220972a96f7471e3ee376eb8e28efd7a29cecab93e31a3357e10f"
     },
     {
       "file": "0016-company-context-package-xml-repair.patch",
@@ -73,8 +73,8 @@
       "sha256": "39d85adcd0a22f199104a389c0ebf2af99f9906d43479d8c7f2ba8f01fd0e7b0"
     },
     {
-      "file": "0018-claude-resume-guard-sidechain-and-bounded-errors.patch",
-      "sha256": "19250c2383ea901975c013ac0ef033b85c489cef66b8ba77753d137ae25dfc22"
+      "file": "0018-claude-resume-guard-sidechain-and-bounded-errors-2d28906c.patch",
+      "sha256": "8017213edc42fbb96824fa4c414a59eebd24b2c0c09f0988a9e7926445ea2683"
     },
     {
       "file": "0019-workflow-host-lazy-import.patch",
@@ -97,20 +97,28 @@
       "sha256": "3384bf47ceb5853981d6fd18b305e1329aa70d063dda2d71c5ae88dc02ee7977"
     },
     {
-      "file": "0024-slack-thread-attachments-once-and-message-ts.patch",
-      "sha256": "a72dac3eb86ad699fdf3057f039698d07af74b1dc0bad2a43a0a522d2a25b4bd"
+      "file": "0024-slack-thread-attachments-once-and-message-ts-2d28906c.patch",
+      "sha256": "8889b7fa71f78bc9d093a8ec04ee7a7c3c7a1ef05fc2a925ae25085b1f836fdf"
     },
     {
       "file": "0025-sandbox-pdf-nss-and-zip-packages.patch",
       "sha256": "32700298ee815f1a546fe5fba9d24f30d94a9626f4409ad422000be655f1a1f4"
     },
     {
-      "file": "0026-slack-stream-reconnect-and-execution-conflict.patch",
-      "sha256": "bb37fc2f48eea336bd43ae6d88445b70bf6049a52153ea77cfd239b76b7da0f4"
+      "file": "0026-slack-stream-reconnect-and-execution-conflict-2d28906c.patch",
+      "sha256": "d52ce97e06df05a302ec49ce407a3276bbd07810baef36a71a716a064f862492"
     },
     {
       "file": "0027-claude-completion-usage-and-catalog-guard.patch",
       "sha256": "dd343ed9aabf5df0d3242295f3333cb0f3a82c18f29e66386ee98277a271413d"
+    },
+    {
+      "file": "0028-workflow-host-passthrough-env.patch",
+      "sha256": "bf6f5af382cb443fdc8f79b5abf97f03e35edafbe6e3fec853b513f7659a6543"
+    },
+    {
+      "file": "0029-iron-proxy-service-account-name.patch",
+      "sha256": "cfe9955424efb987ffbc94fa0a7afc6b6cc03f348bed402d2a5d2bac3ae32df6"
     }
   ]
 }

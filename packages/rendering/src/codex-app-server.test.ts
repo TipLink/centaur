@@ -1368,3 +1368,143 @@ describe('background agent task cards', () => {
     expect(events.some(event => event.type === 'renderer.task.update')).toBe(false)
   })
 })
+
+describe('summarizedTasks mode', () => {
+  it('updates one rolling task card with activity summaries while hiding raw reasoning and tool calls', async () => {
+    const chunks = await collect(
+      codexAppServerToChatSdkStream(
+        toAsyncIterable([
+          {
+            method: 'item/reasoning/textDelta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'r-1', delta: 'Inspecting ' }
+          },
+          {
+            method: 'item/reasoning/textDelta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'r-1', delta: 'the billing config.' }
+          },
+          {
+            method: 'item/started',
+            params: {
+              threadId: 't-1',
+              turnId: 'turn-1',
+              item: { id: 'mcp-1', type: 'mcpToolCall', server: 'centaur', tool: 'centaur_search', status: 'inProgress' }
+            }
+          },
+          {
+            method: 'item/started',
+            params: {
+              threadId: 't-1',
+              turnId: 'turn-1',
+              item: { id: 'cmd-1', type: 'commandExecution', command: 'rg billing', status: 'inProgress' }
+            }
+          },
+          {
+            eventKind: 'session.activity_summary',
+            data: { execution_id: 'exe-1', summary: "I'm checking the billing config" }
+          },
+          {
+            eventKind: 'session.activity_summary',
+            data: { execution_id: 'exe-1', summary: "I'm checking the billing config" }
+          },
+          {
+            eventKind: 'session.activity_summary',
+            data: { execution_id: 'exe-1', summary: 'I found two stale keys' }
+          },
+          {
+            method: 'item/agentMessage/delta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'msg-1', delta: 'All done.' }
+          },
+          {
+            eventKind: 'session.execution_completed',
+            data: { execution_id: 'exe-1', result_text: 'All done.' }
+          }
+        ]),
+        { summarizedTasks: true }
+      )
+    )
+
+    const taskChunks = chunks.filter(
+      (chunk): chunk is Extract<(typeof chunks)[number], { type: 'task_update' }> =>
+        chunk.type === 'task_update'
+    )
+    expect(taskChunks).toEqual([
+      {
+        type: 'task_update',
+        id: 'thinking',
+        title: "I'm checking the billing config",
+        status: 'in_progress'
+      },
+      {
+        type: 'task_update',
+        id: 'thinking',
+        title: 'I found two stale keys',
+        status: 'in_progress'
+      },
+      {
+        type: 'task_update',
+        id: 'thinking',
+        title: 'I found two stale keys',
+        status: 'complete'
+      }
+    ])
+    expect(chunks).toContainEqual({ type: 'markdown_text', text: 'All done.' })
+  })
+
+  it('emits renderer.status alongside the single rolling task update', () => {
+    const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true })
+    expect(
+      mapper.process({
+        type: 'item.reasoning.summaryTextDelta',
+        itemId: 'r-1',
+        summaryIndex: 0,
+        delta: 'Internal reasoning should not emit a task.'
+      })
+    ).toEqual([])
+
+    const statusEvents = mapper.process({
+      eventKind: 'session.activity_summary',
+      data: { execution_id: 'exe-1', summary: "I'm reviewing the logs" }
+    })
+    expect(statusEvents).toEqual([
+      {
+        type: 'renderer.status',
+        status: "I'm reviewing the logs"
+      },
+      {
+        type: 'renderer.task.update',
+        task: {
+          id: 'thinking',
+          title: "I'm reviewing the logs",
+          status: 'in_progress',
+          details: undefined,
+          output: undefined
+        },
+        flush: true
+      }
+    ])
+  })
+
+  it('emits no task cards when a turn completes without activity summaries', async () => {
+    const chunks = await collect(
+      codexAppServerToChatSdkStream(
+        toAsyncIterable([
+          {
+            method: 'item/reasoning/textDelta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'r-1', delta: 'Quick thought.' }
+          },
+          {
+            method: 'item/agentMessage/delta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'msg-1', delta: 'Quick answer.' }
+          },
+          {
+            eventKind: 'session.execution_completed',
+            data: { execution_id: 'exe-1', result_text: 'Quick answer.' }
+          }
+        ]),
+        { summarizedTasks: true }
+      )
+    )
+
+    expect(chunks).toEqual([{ type: 'markdown_text', text: 'Quick answer.' }])
+  })
+})

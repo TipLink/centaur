@@ -15,6 +15,7 @@ import type {
 } from './types'
 
 const COMMAND_EXECUTION_TITLE = 'Command execution'
+const THINKING_TASK_ID = 'thinking'
 const PRE_STREAM_GRACE_MS = 500
 
 const limits = {
@@ -61,6 +62,7 @@ type CodexMapperState = {
   agentMessagePhase: AgentMessagePhase | null
   agentMessagePhaseByItemId: Map<string, AgentMessagePhase>
   planText: string
+  lastActivitySummaryTitle: string
   taskByUseId: Map<string, HarnessTask>
   commandOutputById: Map<string, string>
   emittedActivityRunByTaskId: Map<string, string>
@@ -85,6 +87,10 @@ export type CodexAppServerRendererEventMapperOptions = {
   // "Execution interrupted." notice (or the empty-answer placeholder) when no
   // answer text was produced. Partial answer text is still kept.
   silentInterrupt?: boolean
+  // Render server-side activity summaries (`session.activity_summary`) as a
+  // single in-place task update instead of emitting raw reasoning or a task
+  // for every tool call, command, or file change.
+  summarizedTasks?: boolean
 }
 
 export type CodexAppServerToChatStreamOptions = CodexAppServerRendererEventMapperOptions & {
@@ -103,6 +109,7 @@ export class CodexAppServerRendererEventMapper
   private readonly includeTaskOutput: boolean
   private readonly preStreamGraceMs: number
   private readonly silentInterrupt: boolean
+  private readonly summarizedTasks: boolean
 
   constructor(options: CodexAppServerRendererEventMapperOptions = {}) {
     this.sessionId = options.sessionId ?? ''
@@ -112,6 +119,7 @@ export class CodexAppServerRendererEventMapper
     this.includeTaskOutput = options.taskOutput === 'full'
     this.preStreamGraceMs = options.preStreamGraceMs ?? PRE_STREAM_GRACE_MS
     this.silentInterrupt = options.silentInterrupt === true
+    this.summarizedTasks = options.summarizedTasks === true
   }
 
   process(source: ServerNotification | RustSessionStreamEvent | unknown): RendererEvent[] {
@@ -126,8 +134,13 @@ export class CodexAppServerRendererEventMapper
         rustMapped.resultText || (this.silentInterrupt ? undefined : rustMapped.notice)
       )
     }
-    if (rustMapped?.kind === 'status')
-      return [{ type: 'renderer.status', status: rustMapped.status }]
+    if (rustMapped?.kind === 'status') {
+      const out: RendererEvent[] = [{ type: 'renderer.status', status: rustMapped.status }]
+      if (this.summarizedTasks) {
+        this.recordActivitySummaryTask(rustMapped.status, out)
+      }
+      return out
+    }
     if (rustMapped?.kind === 'notification') return this.processNotification(rustMapped.notification)
 
     if (!isRecord(source)) return []
@@ -203,124 +216,126 @@ export class CodexAppServerRendererEventMapper
       if (eventContinuesTurn(event)) this.state.unphasedByItemId.clear()
     }
 
-    const structuredPlan = structuredPlanUpdate(event)
-    if (structuredPlan) {
-      const planTitle = structuredPlanTitle(event)
-      if (planTitle && planTitle !== this.state.lastPlanTitle) {
-        this.state.lastPlanTitle = planTitle
-        out.push({ type: 'renderer.plan.update', title: planTitle })
+    if (!this.summarizedTasks) {
+      const structuredPlan = structuredPlanUpdate(event)
+      if (structuredPlan) {
+        const planTitle = structuredPlanTitle(event)
+        if (planTitle && planTitle !== this.state.lastPlanTitle) {
+          this.state.lastPlanTitle = planTitle
+          out.push({ type: 'renderer.plan.update', title: planTitle })
+        }
+        for (const [index, item] of structuredPlan.entries()) {
+          setPlanTask(this.state, index, String(item.step ?? ''), planStatus(item.status))
+        }
+        this.emitActivitySummary(out)
       }
-      for (const [index, item] of structuredPlan.entries()) {
-        setPlanTask(this.state, index, String(item.step ?? ''), planStatus(item.status))
+
+      const planText = planTextUpdate(event)
+      if (planText) {
+        this.state.planText =
+          event?.type === 'item.plan.delta' ? this.state.planText + planText : planText
+        const steps = parsePlanText(this.state.planText)
+        for (const [index, item] of steps.entries()) {
+          setPlanTask(this.state, index, item.step, item.status)
+        }
+        this.emitActivitySummary(out)
       }
-      this.emitActivitySummary(out)
-    }
 
-    const planText = planTextUpdate(event)
-    if (planText) {
-      this.state.planText =
-        event?.type === 'item.plan.delta' ? this.state.planText + planText : planText
-      const steps = parsePlanText(this.state.planText)
-      for (const [index, item] of steps.entries()) {
-        setPlanTask(this.state, index, item.step, item.status)
+      const command = commandExecution(event)
+      if (command) {
+        const id = commandId(command)
+        if (this.includeTaskOutput) {
+          const aggregatedOutput = commandAggregatedOutput(command)
+          if (aggregatedOutput) this.state.commandOutputById.set(id, aggregatedOutput)
+        }
+        const existing = this.state.taskByUseId.get(id)
+        const commandIndex = commandNumber(this.state, existing)
+        const task = commandTask(
+          command,
+          String(event?.type ?? ''),
+          existing,
+          this.includeTaskOutput ? this.state.commandOutputById.get(id) : undefined,
+          commandIndex,
+          this.includeTaskOutput
+        )
+        const merged = mergeTask(existing, task)
+        this.state.taskByUseId.set(merged.id, merged)
+        this.emitActivitySummary(out)
       }
-      this.emitActivitySummary(out)
-    }
 
-    const command = commandExecution(event)
-    if (command) {
-      const id = commandId(command)
-      if (this.includeTaskOutput) {
-        const aggregatedOutput = commandAggregatedOutput(command)
-        if (aggregatedOutput) this.state.commandOutputById.set(id, aggregatedOutput)
+      const fileChange = fileChangeEvent(event)
+      if (fileChange) {
+        const existing = this.state.taskByUseId.get(fileChangeId(fileChange))
+        const task = fileChangeTask(fileChange, String(event?.type ?? ''), existing)
+        const merged = mergeTask(existing, task)
+        this.state.taskByUseId.set(merged.id, merged)
+        this.emitActivitySummary(out)
       }
-      const existing = this.state.taskByUseId.get(id)
-      const commandIndex = commandNumber(this.state, existing)
-      const task = commandTask(
-        command,
-        String(event?.type ?? ''),
-        existing,
-        this.includeTaskOutput ? this.state.commandOutputById.get(id) : undefined,
-        commandIndex,
-        this.includeTaskOutput
-      )
-      const merged = mergeTask(existing, task)
-      this.state.taskByUseId.set(merged.id, merged)
-      this.emitActivitySummary(out)
-    }
 
-    const fileChange = fileChangeEvent(event)
-    if (fileChange) {
-      const existing = this.state.taskByUseId.get(fileChangeId(fileChange))
-      const task = fileChangeTask(fileChange, String(event?.type ?? ''), existing)
-      const merged = mergeTask(existing, task)
-      this.state.taskByUseId.set(merged.id, merged)
-      this.emitActivitySummary(out)
-    }
+      const backgroundAgent = backgroundAgentEvent(event)
+      if (backgroundAgent) {
+        const existing = this.state.taskByUseId.get(String(backgroundAgent.id))
+        const task = backgroundAgentTask(backgroundAgent, String(event?.type ?? ''))
+        const merged = mergeTask(existing, task)
+        this.state.taskByUseId.set(merged.id, merged)
+        this.emitActivitySummary(out)
+      }
 
-    const backgroundAgent = backgroundAgentEvent(event)
-    if (backgroundAgent) {
-      const existing = this.state.taskByUseId.get(String(backgroundAgent.id))
-      const task = backgroundAgentTask(backgroundAgent, String(event?.type ?? ''))
-      const merged = mergeTask(existing, task)
-      this.state.taskByUseId.set(merged.id, merged)
-      this.emitActivitySummary(out)
-    }
-
-    const outputDelta = commandOutputDelta(event)
-    if (outputDelta && this.includeTaskOutput) {
-      const current = this.state.commandOutputById.get(outputDelta.id) ?? ''
-      const output = current + outputDelta.delta
-      this.state.commandOutputById.set(outputDelta.id, output)
-      const existing = this.state.taskByUseId.get(outputDelta.id)
-      const commandIndex = commandNumber(this.state, existing)
-      const task =
-        existing ??
-        ({
-          id: outputDelta.id,
+      const outputDelta = commandOutputDelta(event)
+      if (outputDelta && this.includeTaskOutput) {
+        const current = this.state.commandOutputById.get(outputDelta.id) ?? ''
+        const output = current + outputDelta.delta
+        this.state.commandOutputById.set(outputDelta.id, output)
+        const existing = this.state.taskByUseId.get(outputDelta.id)
+        const commandIndex = commandNumber(this.state, existing)
+        const task =
+          existing ??
+          ({
+            id: outputDelta.id,
+            title: commandExecutionTitle(commandIndex),
+            status: 'in_progress',
+            details: [],
+            output: [],
+            commandIndex
+          } satisfies HarnessTask)
+        const updated = {
+          ...task,
           title: commandExecutionTitle(commandIndex),
+          commandIndex,
+          output: commandOutputElements(output)
+        }
+        this.state.taskByUseId.set(outputDelta.id, updated)
+        this.emitActivitySummary(out)
+      }
+
+      for (const tool of toolUses(event)) {
+        const commandIndex = tool.name === 'Bash' ? commandNumber(this.state) : undefined
+        const task: HarnessTask = {
+          id: `task-${++this.state.stepCounter}`,
+          title: tool.name === 'Bash' ? commandExecutionTitle(commandIndex) : titleFor(tool),
+          status: 'in_progress',
+          details: detailElementsForTool(tool),
+          output: [],
+          ...(commandIndex !== undefined ? { commandIndex } : {})
+        }
+        this.state.taskByUseId.set(String(tool.id), task)
+        this.emitActivitySummary(out)
+      }
+
+      for (const result of toolResults(event)) {
+        const toolUseId = String(result.tool_use_id ?? '')
+        const task = this.state.taskByUseId.get(toolUseId) ?? {
+          id: `task-${++this.state.stepCounter}`,
+          title: 'Tool result',
           status: 'in_progress',
           details: [],
-          output: [],
-          commandIndex
-        } satisfies HarnessTask)
-      const updated = {
-        ...task,
-        title: commandExecutionTitle(commandIndex),
-        commandIndex,
-        output: commandOutputElements(output)
+          output: []
+        }
+        this.state.taskByUseId.set(toolUseId || task.id, task)
+        task.status = 'complete'
+        task.output = outputElementsForResult(result)
+        this.emitActivitySummary(out)
       }
-      this.state.taskByUseId.set(outputDelta.id, updated)
-      this.emitActivitySummary(out)
-    }
-
-    for (const tool of toolUses(event)) {
-      const commandIndex = tool.name === 'Bash' ? commandNumber(this.state) : undefined
-      const task: HarnessTask = {
-        id: `task-${++this.state.stepCounter}`,
-        title: tool.name === 'Bash' ? commandExecutionTitle(commandIndex) : titleFor(tool),
-        status: 'in_progress',
-        details: detailElementsForTool(tool),
-        output: [],
-        ...(commandIndex !== undefined ? { commandIndex } : {})
-      }
-      this.state.taskByUseId.set(String(tool.id), task)
-      this.emitActivitySummary(out)
-    }
-
-    for (const result of toolResults(event)) {
-      const toolUseId = String(result.tool_use_id ?? '')
-      const task = this.state.taskByUseId.get(toolUseId) ?? {
-        id: `task-${++this.state.stepCounter}`,
-        title: 'Tool result',
-        status: 'in_progress',
-        details: [],
-        output: []
-      }
-      this.state.taskByUseId.set(toolUseId || task.id, task)
-      task.status = 'complete'
-      task.output = outputElementsForResult(result)
-      this.emitActivitySummary(out)
     }
 
     if (eventCarriesAgentMessageText(event)) {
@@ -356,6 +371,20 @@ export class CodexAppServerRendererEventMapper
     }
 
     return out
+  }
+
+  private recordActivitySummaryTask(status: string, out: RendererEvent[]): void {
+    const title = oneLine(status, limits.stream.taskTitleChars)
+    if (!title || title === this.state.lastActivitySummaryTitle) return
+    this.state.lastActivitySummaryTitle = title
+    this.state.taskByUseId.set(THINKING_TASK_ID, {
+      id: THINKING_TASK_ID,
+      title,
+      status: 'in_progress',
+      details: [],
+      output: []
+    })
+    this.emitActivitySummary(out)
   }
 
   private fail(reported: string): RendererEvent[] {
@@ -754,6 +783,7 @@ function newState(): CodexMapperState {
     agentMessagePhase: null,
     agentMessagePhaseByItemId: new Map(),
     planText: '',
+    lastActivitySummaryTitle: '',
     taskByUseId: new Map(),
     commandOutputById: new Map(),
     emittedActivityRunByTaskId: new Map(),

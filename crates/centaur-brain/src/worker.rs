@@ -38,6 +38,7 @@ use nanocode::{
 };
 use nanocode_partitions::{Partition, Row as PartitionRow};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
+use opentelemetry_sdk::trace::SdkTracer;
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -46,7 +47,7 @@ use crate::{
     activity_summary::ActivityInput,
     blocks::{self, Input},
     codemode::{self, CodeMode},
-    hands, prompt,
+    hands, otel, prompt,
 };
 
 const PG_CONNECTIONS: usize = 8;
@@ -77,6 +78,12 @@ pub struct Config {
     pub hands: Option<Arc<hands::Hands>>,
     /// When set, forwards committed turn events to the activity summary worker.
     pub activity_events: Option<mpsc::Sender<ActivityInput>>,
+    /// When set, exports OpenTelemetry spans for turns, model calls, and tools.
+    pub tracer: Option<SdkTracer>,
+    /// Whether to include user prompt and assistant answer text on turn spans.
+    pub capture_transcripts: bool,
+    /// Whether to include bounded tool call arguments on tool spans.
+    pub capture_tool_traces: bool,
 }
 
 /// A Centaur thread and the nanocode session that holds it.
@@ -100,6 +107,10 @@ pub enum Command {
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
+        /// Optional caller-supplied execution metadata for telemetry attribution.
+        metadata: Option<Value>,
+        /// Optional W3C `traceparent` header from the caller.
+        traceparent: Option<String>,
         reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
     },
     Interrupt {
@@ -138,6 +149,8 @@ pub struct SubmitOutcome {
     pub status: &'static str,
     pub created: bool,
     pub steered: bool,
+    pub model: String,
+    pub reasoning: String,
 }
 
 #[derive(Debug)]
@@ -186,6 +199,9 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         code_mode: config.code_mode,
         hands: config.hands,
         activity_events: config.activity_events,
+        tracer: config.tracer,
+        capture_transcripts: config.capture_transcripts,
+        capture_tool_traces: config.capture_tool_traces,
         threads: Default::default(),
         opening: Default::default(),
         opened: watch::channel(0).0,
@@ -223,6 +239,9 @@ struct Brain {
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
+    tracer: Option<SdkTracer>,
+    capture_transcripts: bool,
+    capture_tool_traces: bool,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
     /// Serializes opening, so a thread is opened once.
     opening: tokio::sync::Mutex<()>,
@@ -247,9 +266,12 @@ enum Open {
 /// One Centaur thread: a nanocode session and its durable inbox.
 struct Thread {
     session_id: String,
+    model: ModelSelection,
+    thinking: Thinking,
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
+    capture_transcripts: bool,
     /// Kept alive for the inbox's lifetime.
     _runtime: Nanocode,
 }
@@ -264,6 +286,8 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                metadata,
+                traceparent,
                 reply,
             } => {
                 let outcome = self
@@ -274,6 +298,8 @@ impl Brain {
                         steer,
                         tool_token,
                         hands_token,
+                        metadata.as_ref(),
+                        traceparent.as_deref(),
                     )
                     .await;
                 let _ = reply.send(outcome);
@@ -336,6 +362,7 @@ impl Brain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit(
         self: &Arc<Self>,
         thread_ref: &ThreadRef,
@@ -344,6 +371,8 @@ impl Brain {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        caller_metadata: Option<&Value>,
+        traceparent: Option<&str>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| SubmitError::BadRequest(error.to_string()))?;
@@ -380,6 +409,10 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                caller_metadata,
+                turn.model.as_deref(),
+                traceparent,
+                &turn.goal_text,
             )
             .await?;
         if outcome.created
@@ -481,12 +514,27 @@ impl Brain {
             .effect_gate(Arc::clone(&parts.gate))
             .cell_journals(parts.journals.clone())
             .exposure(ToolExposure::DirectOnly);
+        let tracer = self.tracer.clone().map(|tracer| {
+            Arc::new(otel::ThreadTracer::new(
+                tracer,
+                thread_key,
+                session_id,
+                session_model.as_str(),
+                session_model.backend.as_str(),
+                session_thinking.as_str(),
+                self.capture_transcripts,
+                self.capture_tool_traces,
+            ))
+        });
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
         let hands = self
             .hands
             .as_ref()
             .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
-        for tool in self.code_mode.tools(thread_key, &log, hands.clone()) {
+        for tool in self
+            .code_mode
+            .tools(thread_key, &log, hands.clone(), tracer.clone())
+        {
             tools = tools.tool(tool);
         }
         if let Some(hands) = &hands {
@@ -526,8 +574,9 @@ impl Brain {
             last_forwarded_seq: AtomicU64::new(durable),
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
+            tracer: tracer.clone(),
         });
-        let mut record = SessionRecord::root(session_id, session_model, None);
+        let mut record = SessionRecord::root(session_id, session_model.clone(), None);
         record.initial = Some(InitialSettings {
             thinking: session_thinking,
             service_tier: ServiceTier::default(),
@@ -549,15 +598,19 @@ impl Brain {
         );
         Ok(Some(Thread {
             session_id: session_id.to_owned(),
+            model: session_model,
+            thinking: session_thinking,
             inbox,
             wake,
             driving: AtomicBool::new(false),
+            capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
             _runtime: runtime,
         }))
     }
 }
 
 impl Thread {
+    #[allow(clippy::too_many_arguments)]
     async fn submit(
         &self,
         request_id: &str,
@@ -566,6 +619,10 @@ impl Thread {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        caller_metadata: Option<&Value>,
+        requested_model: Option<&str>,
+        traceparent: Option<&str>,
+        goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
@@ -578,6 +635,20 @@ impl Thread {
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);
+        }
+        if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
+            metadata["turn_metadata"] = Value::Object(turn_metadata);
+        }
+        if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+            metadata["model"] = json!(model);
+        }
+        if let Some(tp) =
+            traceparent.filter(|tp| centaur_telemetry::parse_traceparent(tp).is_some())
+        {
+            metadata["traceparent"] = json!(tp.trim());
+        }
+        if self.capture_transcripts && !goal_text.trim().is_empty() {
+            metadata["trace_input"] = json!(otel::bounded_span_value(goal_text.trim()));
         }
         let submission = Submission {
             request_id: request_id.to_owned(),
@@ -601,6 +672,8 @@ impl Thread {
                     status: record.state.as_str(),
                     created: false,
                     steered: false,
+                    model: self.model.as_str().to_owned(),
+                    reasoning: self.thinking.as_str().to_owned(),
                 });
             }
             Submitted::Conflict(_) => {
@@ -628,6 +701,8 @@ impl Thread {
             status: record.state.as_str(),
             created: true,
             steered,
+            model: self.model.as_str().to_owned(),
+            reasoning: self.thinking.as_str().to_owned(),
         })
     }
 
@@ -800,6 +875,7 @@ struct Host {
     last_forwarded_seq: AtomicU64,
     session_id: String,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
+    tracer: Option<Arc<otel::ThreadTracer>>,
 }
 
 impl InboxHost for Host {
@@ -831,8 +907,13 @@ impl InboxHost for Host {
                     continue;
                 }
                 let needs_activity = is_new_durable && self.activity_events.is_some();
-                let maybe_model_telemetry = has_model_telemetry(event.event.get());
-                if !needs_activity && !maybe_model_telemetry {
+                let raw = event.event.get();
+                let maybe_model_telemetry = has_model_telemetry(raw);
+                let needs_otel = self
+                    .tracer
+                    .as_ref()
+                    .is_some_and(|tracer| tracer.needs_event(raw));
+                if !needs_activity && !maybe_model_telemetry && !needs_otel {
                     continue;
                 }
                 let expanded = match event.expanded(&self.session_id) {
@@ -843,8 +924,43 @@ impl InboxHost for Host {
                     }
                 };
                 let body: Value = serde_json::from_str(expanded.event.get()).unwrap_or_default();
-                if maybe_model_telemetry {
-                    log_model_telemetry(&self.session_id, expanded.request_id.as_deref(), &body);
+                let request_id = expanded
+                    .request_id
+                    .as_deref()
+                    .or_else(|| body["request_id"].as_str());
+                let model_telemetry = maybe_model_telemetry
+                    .then(|| parse_model_telemetry(&body))
+                    .flatten();
+                if let Some(telemetry) = &model_telemetry {
+                    log_model_telemetry(&self.session_id, request_id, telemetry);
+                }
+                if needs_otel
+                    && let Some(tracer) = &self.tracer
+                    && let Some(request_id) = request_id
+                {
+                    if body["type"] == "running" {
+                        let trace_meta = turn_trace_metadata(
+                            &self.log,
+                            request_id,
+                            tracer.capture_transcripts(),
+                        )
+                        .await;
+                        tracer.start_turn(
+                            request_id,
+                            expanded.created_at,
+                            trace_meta.traceparent.as_deref(),
+                            trace_meta.input.as_deref(),
+                            trace_meta.model.as_deref(),
+                            trace_meta.turn_metadata.as_ref(),
+                        );
+                    } else {
+                        tracer.observe_event(
+                            request_id,
+                            expanded.created_at,
+                            &body,
+                            model_telemetry.as_ref(),
+                        );
+                    }
                 }
                 if needs_activity
                     && let Some(tx) = &self.activity_events
@@ -863,19 +979,48 @@ impl InboxHost for Host {
     }
 }
 
+#[derive(Default)]
+struct TurnTraceMetadata {
+    traceparent: Option<String>,
+    input: Option<String>,
+    model: Option<String>,
+    turn_metadata: Option<serde_json::Map<String, Value>>,
+}
+
+async fn turn_trace_metadata(
+    log: &OneLog,
+    request_id: &str,
+    capture_transcripts: bool,
+) -> TurnTraceMetadata {
+    let Ok(Some(record)) = log.turn(request_id).await else {
+        return TurnTraceMetadata::default();
+    };
+    let Ok(metadata) = serde_json::from_str::<Value>(record.metadata.get()) else {
+        return TurnTraceMetadata::default();
+    };
+    TurnTraceMetadata {
+        traceparent: metadata["traceparent"].as_str().map(str::to_owned),
+        input: capture_transcripts
+            .then(|| metadata["trace_input"].as_str().map(str::to_owned))
+            .flatten(),
+        model: metadata["model"].as_str().map(str::to_owned),
+        turn_metadata: metadata["turn_metadata"].as_object().cloned(),
+    }
+}
+
 fn has_model_telemetry(raw: &str) -> bool {
     raw.contains("\"model.call.") || raw.contains("\"model.attempt.")
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ModelTelemetry<'a> {
+pub(crate) enum ModelTelemetry<'a> {
     CallCompleted {
         call_index: Option<u64>,
         model: Option<&'a str>,
         status: Option<&'a str>,
         attempt: Option<u64>,
         retries: Option<u64>,
-        duration_ms: Option<u64>,
+        duration_ns: Option<u64>,
         ttft_ms: Option<u64>,
         ttfo_ms: Option<u64>,
         tool_calls: Option<u64>,
@@ -888,7 +1033,7 @@ enum ModelTelemetry<'a> {
     CallFailed {
         call_index: Option<u64>,
         model: Option<&'a str>,
-        duration_ms: Option<u64>,
+        duration_ns: Option<u64>,
         error: Option<&'a str>,
     },
     AttemptRetrying {
@@ -912,7 +1057,7 @@ enum ModelTelemetry<'a> {
     },
 }
 
-fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
+pub(crate) fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
     if body["source"] != "agent" {
         return None;
     }
@@ -932,7 +1077,7 @@ fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
                 status: payload["status"].as_str(),
                 attempt,
                 retries: attempt.map(|a| a.saturating_sub(1)),
-                duration_ms: ns_to_ms("duration_ns"),
+                duration_ns: payload["duration_ns"].as_u64(),
                 ttft_ms: ns_to_ms("time_to_first_event_ns"),
                 ttfo_ms: ns_to_ms("time_to_first_output_ns"),
                 tool_calls: payload["tool_calls"].as_u64(),
@@ -952,7 +1097,7 @@ fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
         "model.call.failed" => Some(ModelTelemetry::CallFailed {
             call_index,
             model: payload["model"].as_str(),
-            duration_ms: ns_to_ms("duration_ns"),
+            duration_ns: payload["duration_ns"].as_u64(),
             error: payload["error"].as_str(),
         }),
         "model.attempt.retrying" => Some(ModelTelemetry::AttemptRetrying {
@@ -978,19 +1123,15 @@ fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
     }
 }
 
-fn log_model_telemetry(session_id: &str, request_id: Option<&str>, body: &Value) {
-    let Some(telemetry) = parse_model_telemetry(body) else {
-        return;
-    };
-    let request_id = request_id.or_else(|| body["request_id"].as_str());
-    match telemetry {
+fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &ModelTelemetry<'_>) {
+    match *telemetry {
         ModelTelemetry::CallCompleted {
             call_index,
             model,
             status,
             attempt,
             retries,
-            duration_ms,
+            duration_ns,
             ttft_ms,
             ttfo_ms,
             tool_calls,
@@ -1000,6 +1141,7 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, body: &Value)
             output_tokens,
             reasoning_tokens,
         } => {
+            let duration_ms = duration_ns.map(|ns| ns / 1_000_000);
             info!(
                 session_id,
                 request_id,
@@ -1023,9 +1165,10 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, body: &Value)
         ModelTelemetry::CallFailed {
             call_index,
             model,
-            duration_ms,
+            duration_ns,
             error,
         } => {
+            let duration_ms = duration_ns.map(|ns| ns / 1_000_000);
             warn!(
                 session_id,
                 request_id, call_index, model, duration_ms, error, "nanocode model call failed"
@@ -1391,7 +1534,7 @@ mod tests {
                 status: Some("completed"),
                 attempt: Some(3),
                 retries: Some(2),
-                duration_ms: Some(12_345),
+                duration_ns: Some(12_345_000_000),
                 ttft_ms: Some(1_500),
                 ttfo_ms: Some(4_200),
                 tool_calls: Some(1),
@@ -1452,7 +1595,7 @@ mod tests {
             Some(ModelTelemetry::CallFailed {
                 call_index: Some(3),
                 model: Some("claude-sonnet-4-6"),
-                duration_ms: Some(5_000),
+                duration_ns: Some(5_000_000_000),
                 error: Some("upstream 503"),
             })
         );

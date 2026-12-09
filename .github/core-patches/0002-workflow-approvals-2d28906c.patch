@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1b449d18..636a635f 100644
+index a53e2973..929691d8 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1052,6 +1052,7 @@ dependencies = [
+@@ -1032,6 +1032,7 @@ dependencies = [
   "chrono-tz",
   "cron",
   "futures-util",
@@ -10,15 +10,23 @@ index 1b449d18..636a635f 100644
   "hmac 0.13.0",
   "reqwest",
   "serde",
-@@ -6874,6 +6875,7 @@ dependencies = [
+@@ -6795,6 +6796,7 @@ dependencies = [
   "tokio-stream",
   "tracing",
   "url",
 + "uuid",
-  "webpki-roots 0.26.11",
+  "webpki-roots",
  ]
  
-@@ -6956,6 +6958,7 @@ dependencies = [
+@@ -6863,6 +6865,7 @@ dependencies = [
+  "thiserror 2.0.21",
+  "time",
+  "tracing",
++ "uuid",
+ ]
+ 
+ [[package]]
+@@ -6899,6 +6902,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -26,15 +34,7 @@ index 1b449d18..636a635f 100644
   "whoami",
  ]
  
-@@ -6995,6 +6998,7 @@ dependencies = [
-  "thiserror 2.0.21",
-  "time",
-  "tracing",
-+ "uuid",
-  "whoami",
- ]
- 
-@@ -7022,6 +7026,7 @@ dependencies = [
+@@ -6926,6 +6930,7 @@ dependencies = [
   "time",
   "tracing",
   "url",
@@ -43,7 +43,7 @@ index 1b449d18..636a635f 100644
  
  [[package]]
 diff --git a/crates/absurd-sdk/src/lib.rs b/crates/absurd-sdk/src/lib.rs
-index 0c290ee4..53f8953c 100644
+index f3d06157..33fe613d 100644
 --- a/crates/absurd-sdk/src/lib.rs
 +++ b/crates/absurd-sdk/src/lib.rs
 @@ -627,6 +627,21 @@ impl Client {
@@ -135,7 +135,7 @@ index 0497fd48..8c7fd789 100644
  
  `console.admin` implies `console.user`, `console.user` implies
 diff --git a/crates/centaur-api-server/src/console/areas/mod.rs b/crates/centaur-api-server/src/console/areas/mod.rs
-index 58679a93..3a14a711 100644
+index 9d7323b6..1ea89ea9 100644
 --- a/crates/centaur-api-server/src/console/areas/mod.rs
 +++ b/crates/centaur-api-server/src/console/areas/mod.rs
 @@ -8,6 +8,7 @@ pub(crate) mod bots;
@@ -146,8 +146,8 @@ index 58679a93..3a14a711 100644
  
  use axum::Router;
  
-@@ -35,6 +36,7 @@ pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
- pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
+@@ -36,6 +37,7 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
+     let routes = bots::sandbox(routes);
      let routes = oauth::sandbox(routes);
      let routes = automation::sandbox(routes);
 +    let routes = tool_approvals::sandbox(routes);
@@ -785,10 +785,10 @@ index 0f3754f6..b880d82d 100644
      async fn removed_principal_api_jwt_is_rejected() {
          // The old `centaur-api` principal JWT was replaced by the single
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 0490d64f..2be6a171 100644
+index 157a8445..3e7f840a 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
-@@ -1294,15 +1294,25 @@ mod session_authorization_tests {
+@@ -1382,15 +1382,25 @@ mod session_authorization_tests {
  
  async fn invoke_workflow_button(
      State(state): State<AppState>,
@@ -832,7 +832,7 @@ index a00c185f..1d7c1ce6 100644
          let harness = self.default_harness();
          let base =
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index e66cb81c..699ed191 100644
+index 3b6e74fb..32af2b83 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -169,6 +169,7 @@ impl SessionPrincipalAdmission {
@@ -893,7 +893,7 @@ index e66cb81c..699ed191 100644
      pub fn with_session_title_generator<F, Fut>(mut self, generator: F) -> Self
      where
          F: Fn(String) -> Fut + Send + Sync + 'static,
-@@ -1257,6 +1294,7 @@ impl SessionRuntime {
+@@ -1286,6 +1323,7 @@ impl SessionRuntime {
                  }
              };
              let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
@@ -901,7 +901,7 @@ index e66cb81c..699ed191 100644
              // A session's persona is fixed by the first successful create.
              // Use the stored persona before the requested one so later persona
              // flags cannot change or invalidate an existing thread. Its
-@@ -1878,6 +1916,9 @@ impl SessionRuntime {
+@@ -1907,6 +1945,9 @@ impl SessionRuntime {
              if persisted_execution_id.is_none() {
                  self.admit_harness(&session.harness_type)?;
              }
@@ -911,7 +911,7 @@ index e66cb81c..699ed191 100644
              let harness_label = session.harness_type.to_string();
              validate_input_lines(&input_lines)?;
              let (idle_timeout, max_duration) = duration_options(idle_timeout_ms, max_duration_ms)?;
-@@ -3597,6 +3638,7 @@ impl SessionRuntime {
+@@ -3716,6 +3757,7 @@ impl SessionRuntime {
              return Ok(SessionSandboxCapabilities::default_enabled());
          };
          let principal = self.iron_control.get_principal(principal_id).await?;
@@ -919,7 +919,7 @@ index e66cb81c..699ed191 100644
          Ok(sandbox_capabilities_from_principal(&principal))
      }
  
-@@ -4503,7 +4545,19 @@ impl SandboxRuntime {
+@@ -4622,7 +4664,19 @@ impl SandboxRuntime {
          spec: SandboxSpec,
      ) -> Result<(SandboxId, centaur_sandbox_core::SandboxIoParts), SessionRuntimeError> {
          let handle = self.manager.create_running(spec).await?;
@@ -940,7 +940,7 @@ index e66cb81c..699ed191 100644
          Ok((handle.id, io))
      }
  
-@@ -10848,6 +10902,10 @@ mod adoption_tests {
+@@ -11216,6 +11270,10 @@ mod adoption_tests {
              ))
          }
  
@@ -951,7 +951,7 @@ index e66cb81c..699ed191 100644
          async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
              self.open_count.fetch_add(1, Ordering::SeqCst);
              self.ios
-@@ -11161,6 +11219,73 @@ mod adoption_tests {
+@@ -11529,6 +11587,73 @@ mod adoption_tests {
          )
      }
  
@@ -2963,10 +2963,10 @@ index 00000000..618dafe7
 +}
 diff --git a/crates/centaur-workflows/src/approvals/tests/postgres.rs b/crates/centaur-workflows/src/approvals/tests/postgres.rs
 new file mode 100644
-index 00000000..04e8580f
+index 00000000..02b8845f
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/tests/postgres.rs
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,609 @@
 +use super::*;
 +
 +#[tokio::test]
@@ -2991,7 +2991,7 @@ index 00000000..04e8580f
 +        }
 +    }
 +    let schema = format!("approval_test_{}", Uuid::new_v4().simple());
-+    sqlx::query(&format!("create schema {schema}"))
++    sqlx::query(sqlx::AssertSqlSafe(format!("create schema {schema}")))
 +        .execute(&admin)
 +        .await
 +        .unwrap();
@@ -3001,7 +3001,9 @@ index 00000000..04e8580f
 +        .after_connect(move |conn, _| {
 +            let search = search.clone();
 +            Box::pin(async move {
-+                sqlx::query(&search).execute(conn).await?;
++                sqlx::query(sqlx::AssertSqlSafe(search))
++                    .execute(conn)
++                    .await?;
 +                Ok(())
 +            })
 +        })
@@ -3568,14 +3570,14 @@ index 00000000..04e8580f
 +        }
 +    }
 +    pool.close().await;
-+    sqlx::query(&format!("drop schema {schema} cascade"))
++    sqlx::query(sqlx::AssertSqlSafe(format!("drop schema {schema} cascade")))
 +        .execute(&admin)
 +        .await
 +        .unwrap();
 +    admin.close().await;
 +}
 diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
-index 0e233bf1..14718c1d 100644
+index ff98ddf1..dc3459e7 100644
 --- a/crates/centaur-workflows/src/lib.rs
 +++ b/crates/centaur-workflows/src/lib.rs
 @@ -36,6 +36,8 @@ use tokio::{
@@ -4436,10 +4438,10 @@ index 00000000..d5b17a66
 +provider. Include unauthorized clicks, direct-call bypass, duplicates, expiry
 +and restart. No production enablement is implied by source or unit-test success.
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index bbeca887..f91b1413 100644
+index 8549e1dd..9ec01f56 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
-@@ -74,6 +74,7 @@ import {
+@@ -73,6 +73,7 @@ import {
    sessionStreamError,
    slackApiTimeoutMs,
    WORKFLOW_ACTION_PREFIX,
@@ -4447,7 +4449,7 @@ index bbeca887..f91b1413 100644
    withSlackApiTimeout
  } from './session-api'
  import {
-@@ -443,17 +444,17 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -437,17 +438,17 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
      }
      try {
        const result = await dispatchSlackBlockAction(options, payload)
@@ -4471,12 +4473,12 @@ index bbeca887..f91b1413 100644
                apiUrl: options.slackApiUrl,
                fetch: options.fetch as typeof globalThis.fetch | undefined,
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 2b62ecbc..a4c33026 100644
+index a625eed0..802c1969 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
-@@ -625,6 +625,41 @@ export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
- /** Emitted by api-rs while a long execution is still running. */
- export const SESSION_PROGRESS_UPDATE_EVENT = 'session.progress_update'
+@@ -623,6 +623,41 @@ export const SESSION_STEERING_DELIVERED_EVENT = 'session.steering_delivered'
+ /** Emitted by api-rs when a follow-up could not reach the still-running execution. */
+ export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
  
 +const approvalDecisionMessages: Record<string, string> = {
 +  not_approver: 'You are not an approver for this action. Ask a designated approver to review it.',
@@ -4516,7 +4518,7 @@ index 2b62ecbc..a4c33026 100644
  export async function dispatchSlackBlockAction(
    options: SlackbotV2Options,
    payload: SlackbotV2BlockActionPayload
-@@ -675,8 +710,13 @@ export async function dispatchSlackBlockAction(
+@@ -673,8 +708,13 @@ export async function dispatchSlackBlockAction(
      action
    )
    if (workflowAction && response.status === 403) {
@@ -4533,7 +4535,7 @@ index 2b62ecbc..a4c33026 100644
    await ensureApiOk(response, action)
    if (workflowAction) {
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index dd4890fd..bc4bada6 100644
+index 6e443c5f..b5e4caa6 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -578,6 +578,8 @@ describe('slackbotv2', () => {

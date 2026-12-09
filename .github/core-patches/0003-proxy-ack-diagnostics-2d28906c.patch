@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs b/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs
-index cda46a57..c1e1dfcb 100644
+index 8ec4da72..4e592fef 100644
 --- a/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs
 +++ b/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs
-@@ -423,8 +423,10 @@ impl AgentSandboxBackend {
+@@ -422,8 +422,10 @@ impl AgentSandboxBackend {
          let (Some(resolved), Some(iron_proxy)) = (resolved, self.config.iron_proxy.as_ref()) else {
              return Ok(());
          };
@@ -13,10 +13,10 @@ index cda46a57..c1e1dfcb 100644
          self.services()
              .create(
                  &PostParams::default(),
-@@ -488,6 +490,17 @@ impl AgentSandboxBackend {
+@@ -487,6 +489,17 @@ impl AgentSandboxBackend {
              )
              .await
-             .map_err(|err| map_kube_error("create iron-proxy pod", err))?;
+             .map_err(|err| map_kube_error("create iron-proxy deployment", err))?;
 +        let resources_created_at = Instant::now();
 +        tracing::info!(
 +            event = "proxy_resources_started",
@@ -31,12 +31,12 @@ index cda46a57..c1e1dfcb 100644
          Ok(())
      }
  
-@@ -501,9 +514,19 @@ impl AgentSandboxBackend {
+@@ -500,9 +513,19 @@ impl AgentSandboxBackend {
          let (Some(resolved), Some(_)) = (resolved, self.config.iron_proxy.as_ref()) else {
              return Ok(());
          };
 +        let started = Instant::now();
-         self.wait_until_proxy_running(resolved).await?;
+         self.wait_until_proxy_running(id).await?;
 +        let ready_at = Instant::now();
          self.wait_for_cold_proxy_principal_applied(id, &resolved.principal_id)
              .await;
@@ -51,7 +51,7 @@ index cda46a57..c1e1dfcb 100644
          Ok(())
      }
  
-@@ -1119,7 +1142,7 @@ impl AgentSandboxBackend {
+@@ -1154,7 +1177,7 @@ impl AgentSandboxBackend {
                  "failed to build iron-proxy management client",
              ));
          };
@@ -60,7 +60,7 @@ index cda46a57..c1e1dfcb 100644
              &client,
              &endpoint,
              principal_id,
-@@ -1128,7 +1151,31 @@ impl AgentSandboxBackend {
+@@ -1163,7 +1186,31 @@ impl AgentSandboxBackend {
              PROXY_ACK_PROBE_WINDOW,
              PROXY_ACK_POLL_INTERVAL,
          )
@@ -93,7 +93,7 @@ index cda46a57..c1e1dfcb 100644
      }
  
      /// Locate the management API of the sandbox's running proxy pod. The
-@@ -1383,6 +1430,32 @@ fn proxy_fallback_delay_remaining(elapsed: Duration) -> Duration {
+@@ -1483,6 +1530,32 @@ fn proxy_fallback_delay_remaining(elapsed: Duration) -> Duration {
      PROXY_REASSIGN_FALLBACK_DELAY.saturating_sub(elapsed)
  }
  
@@ -126,7 +126,7 @@ index cda46a57..c1e1dfcb 100644
  /// Poll the proxy's management API until it reports `principal_id`'s config
  /// applied by at least `fresh_syncs` syncs completed after the first status
  /// read, poking an immediate sync for each. `probe_window` bounds how long an
-@@ -1397,63 +1470,106 @@ async fn wait_for_proxy_ack(
+@@ -1497,63 +1570,106 @@ async fn wait_for_proxy_ack(
      ack_timeout: Duration,
      probe_window: Duration,
      poll_interval: Duration,
@@ -266,7 +266,7 @@ index cda46a57..c1e1dfcb 100644
  }
  
  /// The management endpoint advertised by a running proxy pod: pod IP plus the
-@@ -3490,6 +3606,7 @@ mod tests {
+@@ -3722,6 +3838,7 @@ mod tests {
          api_key: &str,
          mismatches: usize,
          completable_syncs: usize,
@@ -274,7 +274,7 @@ index cda46a57..c1e1dfcb 100644
      ) -> (
          String,
          std::sync::Arc<std::sync::atomic::AtomicUsize>,
-@@ -3505,6 +3622,7 @@ mod tests {
+@@ -3737,6 +3854,7 @@ mod tests {
          let status_calls = Arc::new(AtomicUsize::new(0));
          let completed_syncs = Arc::new(AtomicUsize::new(0));
          let auth = format!("authorization: bearer {}", api_key.to_lowercase());
@@ -282,7 +282,7 @@ index cda46a57..c1e1dfcb 100644
          let handle = tokio::spawn({
              let sync_calls = sync_calls.clone();
              async move {
-@@ -3539,9 +3657,9 @@ mod tests {
+@@ -3771,9 +3889,9 @@ mod tests {
                          let synced = completed_syncs.load(Ordering::SeqCst);
                          (
                              "200 OK",
@@ -294,7 +294,7 @@ index cda46a57..c1e1dfcb 100644
                          )
                      } else {
                          ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
-@@ -3569,7 +3687,8 @@ mod tests {
+@@ -3801,7 +3919,8 @@ mod tests {
  
      #[tokio::test]
      async fn proxy_ack_waits_until_claimed_principal_is_applied() {
@@ -304,7 +304,7 @@ index cda46a57..c1e1dfcb 100644
          let endpoint = ProxyManagementEndpoint {
              base_url,
              api_key: "test-key".to_owned(),
-@@ -3586,7 +3705,16 @@ mod tests {
+@@ -3818,7 +3937,16 @@ mod tests {
          )
          .await;
  
@@ -322,7 +322,7 @@ index cda46a57..c1e1dfcb 100644
          assert!(
              sync_calls.load(std::sync::atomic::Ordering::SeqCst) >= REASSIGN_FRESH_SYNCS,
              "the barrier should poke an immediate sync for each fresh sync"
-@@ -3597,7 +3725,7 @@ mod tests {
+@@ -3829,7 +3957,7 @@ mod tests {
      #[tokio::test]
      async fn proxy_ack_times_out_when_principal_never_applies() {
          let (base_url, _sync_calls, server) =
@@ -331,7 +331,7 @@ index cda46a57..c1e1dfcb 100644
          let endpoint = ProxyManagementEndpoint {
              base_url,
              api_key: "test-key".to_owned(),
-@@ -3614,7 +3742,12 @@ mod tests {
+@@ -3846,7 +3974,12 @@ mod tests {
          )
          .await;
  
@@ -345,7 +345,7 @@ index cda46a57..c1e1dfcb 100644
          server.abort();
      }
  
-@@ -3623,7 +3756,7 @@ mod tests {
+@@ -3855,7 +3988,7 @@ mod tests {
          // The proxy already reports the right principal, as after a requester
          // or label change. One completed sync may have started before the
          // assignment committed, so it is not enough.
@@ -354,7 +354,7 @@ index cda46a57..c1e1dfcb 100644
          let endpoint = ProxyManagementEndpoint {
              base_url,
              api_key: "test-key".to_owned(),
-@@ -3650,8 +3783,10 @@ mod tests {
+@@ -3882,8 +4015,10 @@ mod tests {
          )
          .await;
  
@@ -367,7 +367,7 @@ index cda46a57..c1e1dfcb 100644
          assert!(sync_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
          server.abort();
      }
-@@ -3679,7 +3814,90 @@ mod tests {
+@@ -3911,7 +4046,90 @@ mod tests {
          )
          .await;
  

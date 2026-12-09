@@ -157,6 +157,7 @@ impl Fixture {
             .sign(
                 &TurnGrant {
                     principal: principal.to_owned(),
+                    fallback_principal: None,
                     requester: None,
                     thread_key: format!("slack:T1:C1:{principal}"),
                     execution_id: "exe_1".to_owned(),
@@ -206,6 +207,7 @@ async fn nothing_runs_without_a_valid_turn_token() {
         .sign(
             &TurnGrant {
                 principal: "prn_x".to_owned(),
+                fallback_principal: None,
                 requester: None,
                 thread_key: "t".to_owned(),
                 execution_id: "e".to_owned(),

@@ -7,11 +7,10 @@ use time::PrimitiveDateTime;
 use super::{
     GRANT_COLUMNS, GrantRow, GrantWrite, Grantee, PrincipalError, Result, RoleSummaryPayload,
 };
+use crate::FieldErrors;
 use crate::areas::reconciliation;
 use crate::areas::secrets::SecretKind;
 use crate::model::{self, ConsoleModel};
-use crate::{FieldErrors, invalidate};
-use invalidate::Scope;
 
 const DEFAULT_DIRECT_PRIORITY: i32 = 100;
 const DEFAULT_ROLE_PRIORITY: i32 = 0;
@@ -67,13 +66,14 @@ async fn grantable_summary(
     kind: SecretKind,
     id: i64,
 ) -> Result<Option<GrantableSummary>> {
-    let row: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT id, foreign_id, name FROM {} WHERE id = $1",
-        kind.table()
-    ))
-    .bind(id)
-    .fetch_optional(conn)
-    .await?;
+    let row: Option<(i64, Option<String>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, foreign_id, name FROM {} WHERE id = $1",
+            kind.table()
+        )))
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
     Ok(row.map(|(id, foreign_id, name)| GrantableSummary {
         kind,
         id,
@@ -182,14 +182,6 @@ pub async fn destroy_grant(pool: &PgPool, oid: &str) -> Result<()> {
     let row = load_grant_by_oid(pool, oid).await?;
     let mut tx = pool.begin().await?;
     model::delete::<model::Grant, _>(&mut *tx, row.id).await?;
-    invalidate::invalidate(
-        &mut tx,
-        Scope::Grantee {
-            principal_id: row.principal_id,
-            role_id: row.role_id,
-        },
-    )
-    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -290,9 +282,9 @@ pub async fn create_grant(
         Grantee::Principal(_) => DEFAULT_DIRECT_PRIORITY,
         Grantee::Role(_) => DEFAULT_ROLE_PRIORITY,
     };
-    let existing: Option<GrantRow> = sqlx::query_as(&format!(
+    let existing: Option<GrantRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {GRANT_COLUMNS} FROM grants WHERE {column} = $1 AND {secret_column} = $2"
-    ))
+    )))
     .bind(id)
     .bind(summary.id)
     .fetch_optional(pool)
@@ -306,19 +298,20 @@ pub async fn create_grant(
         &[column, secret_column, "priority", "created_by_id"],
         GRANT_COLUMNS,
     );
-    let insert: std::result::Result<GrantRow, sqlx::Error> = sqlx::query_as(&sql)
-        .bind(id)
-        .bind(summary.id)
-        .bind(priority)
-        .bind(created_by)
-        .fetch_one(pool)
-        .await;
+    let insert: std::result::Result<GrantRow, sqlx::Error> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(summary.id)
+            .bind(priority)
+            .bind(created_by)
+            .fetch_one(pool)
+            .await;
     let row = match insert {
         Ok(row) => row,
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-            let row: GrantRow = sqlx::query_as(&format!(
+            let row: GrantRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {GRANT_COLUMNS} FROM grants WHERE {column} = $1 AND {secret_column} = $2"
-            ))
+            )))
             .bind(id)
             .bind(summary.id)
             .fetch_one(pool)
@@ -327,24 +320,15 @@ pub async fn create_grant(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut conn = pool.acquire().await?;
-    invalidate::invalidate(
-        &mut conn,
-        Scope::Grantee {
-            principal_id: row.principal_id,
-            role_id: row.role_id,
-        },
-    )
-    .await?;
     Ok((row, true))
 }
 
 /// The grant rows of one grantee, in insertion order.
 pub async fn list_grants(pool: &PgPool, grantee: Grantee) -> Result<Vec<GrantRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {GRANT_COLUMNS} FROM grants WHERE {} = $1 ORDER BY created_at ASC, id ASC",
         grantee.column()
-    ))
+    )))
     .bind(grantee.id())
     .fetch_all(pool)
     .await?)
@@ -363,11 +347,11 @@ async fn effective_counts(pool: &PgPool, principal_id: i64) -> Result<Vec<i64>> 
             format!("COUNT(DISTINCT g.{column}) AS {column}")
         })
         .collect();
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM grants g WHERE {}",
         selects.join(", "),
         effective_condition()
-    ))
+    )))
     .bind(principal_id)
     .fetch_one(pool)
     .await?;
@@ -385,7 +369,7 @@ async fn page_records(
     limit: i64,
 ) -> Result<Vec<(i64, Option<String>, Option<String>)>> {
     let column = kind.grant_column();
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT s.id, s.foreign_id, s.name FROM {} s \
          INNER JOIN (SELECT g.{column} AS secret_id, MAX(g.priority) AS effective_priority \
                      FROM grants g WHERE {condition} AND g.{column} IS NOT NULL \
@@ -393,7 +377,7 @@ async fn page_records(
          ORDER BY gp.effective_priority ASC, s.id ASC LIMIT $2 OFFSET $3",
         kind.table(),
         condition = effective_condition()
-    ))
+    )))
     .bind(principal_id)
     .bind(limit)
     .bind(offset)
@@ -407,11 +391,11 @@ async fn sources(
     kind: SecretKind,
     secret_ids: &[i64],
 ) -> Result<Vec<GrantRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {GRANT_COLUMNS} FROM grants g WHERE ({}) AND g.{} = ANY($2) ORDER BY g.id",
         effective_condition(),
         kind.grant_column()
-    ))
+    )))
     .bind(principal_id)
     .bind(secret_ids)
     .fetch_all(pool)

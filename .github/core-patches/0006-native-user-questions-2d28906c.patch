@@ -99,7 +99,7 @@ index b880d82d..91c0fec9 100644
      async fn admin_key_passes_every_capability_route_family() {
          for request in [
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 2be6a171..cfdb10b3 100644
+index 3e7f840a..b57dae27 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -55,12 +55,12 @@ use crate::{
@@ -141,7 +141,7 @@ index 2be6a171..cfdb10b3 100644
          .methods(
              "/api/session/{thread_key}/pause",
              post(pause_session_sandbox),
-@@ -1034,6 +1047,62 @@ async fn interrupt_session_execution(
+@@ -1122,6 +1135,62 @@ async fn interrupt_session_execution(
      }))
  }
  
@@ -205,10 +205,10 @@ index 2be6a171..cfdb10b3 100644
  struct DrainQuery {
      /// When true, stop every non-terminal sandbox. Defaults to false, which
 diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
-index 342eb864..11b47532 100644
+index eef69f1c..53deca5f 100644
 --- a/crates/centaur-api-server/src/types.rs
 +++ b/crates/centaur-api-server/src/types.rs
-@@ -149,6 +149,13 @@ pub struct InterruptSessionExecutionRequest {
+@@ -153,6 +153,13 @@ pub struct InterruptSessionExecutionRequest {
      pub reason: Option<String>,
  }
  
@@ -223,7 +223,7 @@ index 342eb864..11b47532 100644
  pub struct InterruptSessionExecutionResponse {
      pub ok: bool,
 diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
-index ef1e8d5c..f18291bd 100644
+index 55f98278..57c5d71a 100644
 --- a/crates/centaur-session-core/src/lib.rs
 +++ b/crates/centaur-session-core/src/lib.rs
 @@ -3,6 +3,8 @@
@@ -406,7 +406,7 @@ index 00000000..4cedec20
 +    }
 +}
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 699ed191..492a5fdc 100644
+index 32af2b83..30153a63 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -5,6 +5,7 @@ mod codemode;
@@ -425,7 +425,7 @@ index 699ed191..492a5fdc 100644
  
  pub const SESSION_OUTPUT_LINE_EVENT: &str = "session.output.line";
  pub const SESSION_FIRST_TOKEN_EVENT: &str = "session.first_token";
-@@ -1943,6 +1945,7 @@ impl SessionRuntime {
+@@ -1972,6 +1974,7 @@ impl SessionRuntime {
                      .await;
              }
              let requester_metadata = metadata.clone();
@@ -433,7 +433,7 @@ index 699ed191..492a5fdc 100644
              let persona_model = self.persona_model(&session);
              let input_lines = match persona_model {
                  Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -5400,6 +5403,12 @@ async fn run_stdout_pump(
+@@ -5519,6 +5522,12 @@ async fn run_stdout_pump(
                  }
                  continue;
              };
@@ -446,7 +446,7 @@ index 699ed191..492a5fdc 100644
              let first_token_execution = active_execution
                  .as_ref()
                  .filter(|execution| {
-@@ -6525,6 +6534,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
+@@ -6665,6 +6674,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
  fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
      match error {
          SessionRuntimeError::BadRequest(_) => "bad_request",
@@ -454,7 +454,7 @@ index 699ed191..492a5fdc 100644
          SessionRuntimeError::ShuttingDown => "shutting_down",
          SessionRuntimeError::Store(_) => "store",
          SessionRuntimeError::Sandbox(SandboxError::NotFound(_)) => "sandbox_not_found",
-@@ -7122,9 +7132,12 @@ fn input_line_with_session_context(
+@@ -7275,9 +7285,12 @@ fn input_line_with_session_context(
              .entry("trace_metadata")
              .or_insert_with(|| Value::Object(serde_json::Map::new()));
          if let Value::Object(metadata) = trace_metadata {
@@ -470,7 +470,7 @@ index 699ed191..492a5fdc 100644
          }
      }
      if let Some(destination) = thread_key.chat_destination() {
-@@ -8011,6 +8024,8 @@ pub enum SessionRuntimeError {
+@@ -8185,6 +8198,8 @@ pub enum SessionRuntimeError {
      BadRequest(String),
      #[error("{0}")]
      SystemPrompt(String),
@@ -479,7 +479,7 @@ index 699ed191..492a5fdc 100644
      #[error("control plane is shutting down")]
      ShuttingDown,
      #[error(transparent)]
-@@ -10195,7 +10210,7 @@ mod tests {
+@@ -10563,7 +10578,7 @@ mod tests {
          let line = input_line_with_session_context(
              &thread_key,
              &trace,
@@ -488,7 +488,7 @@ index 699ed191..492a5fdc 100644
          );
          let value: Value = serde_json::from_str(&line).unwrap();
  
-@@ -11219,6 +11234,140 @@ mod adoption_tests {
+@@ -11587,6 +11602,140 @@ mod adoption_tests {
          )
      }
  
@@ -3165,7 +3165,7 @@ index 6832068f..723f79cf 100644
   * Tools declared in the conversation. Codex's WebSocket transport declares
   * them once, as an `additional_tools` input item grouped into namespaces.
 diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
-index 6058cec7..7c132aec 100644
+index 8017122e..036c942e 100644
 --- a/e2e/lib/index.ts
 +++ b/e2e/lib/index.ts
 @@ -37,6 +37,9 @@ export type ScriptedCall =
@@ -3422,11 +3422,11 @@ index 41e249d0..23efe474 100644
    return true
  }
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index aa60dc6c..deb938f9 100644
+index 57d375c6..f563fcf6 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
-@@ -72,6 +72,8 @@ import {
-   SESSION_PROGRESS_UPDATE_EVENT,
+@@ -71,6 +71,8 @@ import {
+   serializeMessage,
    SESSION_STEERING_DELIVERED_EVENT,
    SESSION_STEERING_FAILED_EVENT,
 +  SESSION_USER_INPUT_REQUESTED_EVENT,
@@ -3434,7 +3434,7 @@ index aa60dc6c..deb938f9 100644
    sessionStreamError,
    slackApiTimeoutMs,
    WORKFLOW_ACTION_PREFIX,
-@@ -114,6 +116,7 @@ import {
+@@ -113,6 +115,7 @@ import {
    slackStreamRecipientUserId
  } from './slack-events'
  import { isSlackStopCommand } from './stop-command'
@@ -3442,7 +3442,7 @@ index aa60dc6c..deb938f9 100644
  import {
    createSteeringReactionController,
    type SteeringReactionAck,
-@@ -725,6 +728,12 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -719,6 +722,12 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
          return new globalThis.Response('ok', { status: 200 })
        }
        const interaction = parseSlackWebhookPayload(rawBody)
@@ -3455,7 +3455,7 @@ index aa60dc6c..deb938f9 100644
        const workflowAction = interaction?.type === 'block_actions'
          && Array.isArray(interaction.actions)
          && interaction.actions.some(action => isJsonObject(action)
-@@ -732,10 +741,6 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -726,10 +735,6 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
            && action.action_id.startsWith(WORKFLOW_ACTION_PREFIX))
        const awaitHandoff = workflowAction || shouldAwaitSlackHandoff(rawBody)
        const handoffTasks: Promise<unknown>[] = []
@@ -3466,7 +3466,7 @@ index aa60dc6c..deb938f9 100644
        const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
        const response = await requestContext.run(context, () => {
          return chat.webhooks.slack(c.req.raw, {
-@@ -2912,7 +2917,7 @@ async function renderExecutionAttempt(
+@@ -2921,7 +2926,7 @@ async function renderExecutionAttempt(
      // otherwise be misclassified as retryable session API errors and re-render
      // the whole stream instead of posting the durable final answer.
      const answerLost = slackAnswerLost(error)
@@ -3475,7 +3475,7 @@ index aa60dc6c..deb938f9 100644
        retry = true
        outcome = 'retry'
        traceLog(
-@@ -3609,6 +3614,7 @@ async function recoverRenderObligation(
+@@ -3618,6 +3623,7 @@ async function recoverRenderObligation(
  
    let rendered = false
    const generativeUi = newGenerativeUiCapture(options)
@@ -3483,7 +3483,7 @@ index aa60dc6c..deb938f9 100644
    try {
      await thread.setState({
        activeExecution: true,
-@@ -3654,6 +3660,11 @@ async function recoverRenderObligation(
+@@ -3663,6 +3669,11 @@ async function recoverRenderObligation(
        divergence_reconciled: divergenceReconciled
      })
    } catch (error) {
@@ -3495,7 +3495,7 @@ index aa60dc6c..deb938f9 100644
      const answerLost = slackAnswerLost(error)
      if (answerLost === false) {
        // The recovered stream broke only after the final answer became
-@@ -3722,7 +3733,7 @@ async function recoverRenderObligation(
+@@ -3731,7 +3742,7 @@ async function recoverRenderObligation(
      })
      const finalized = rendered && owned
      await thread.setState({
@@ -3504,8 +3504,8 @@ index aa60dc6c..deb938f9 100644
        lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
        ...(finalized ? { renderObligation: null } : {})
      })
-@@ -5256,6 +5267,16 @@ async function* restoreAssistantStatusAfterSteering(
-   answerStream?: AnswerStreamProgress
+@@ -5265,6 +5276,16 @@ async function* restoreAssistantStatusAfterSteering(
+   trace?: SlackbotV2Trace
  ): AsyncIterable<SlackbotV2RendererSource> {
    for await (const event of stream) {
 +    try {
@@ -3518,11 +3518,11 @@ index aa60dc6c..deb938f9 100644
 +      traceWarn(options, 'slackbotv2_user_input_close_failed', trace, { error: errorMessage(error) })
 +      if (kind === SESSION_USER_INPUT_RESOLVED_EVENT) continue
 +    }
-     if (sessionEventKind(event) === SESSION_PROGRESS_UPDATE_EVENT) {
-       await postProgressUpdate(thread, event, tracker, options, trace, answerStream)
-       continue
+     const steeringEvent = steeringEventKind(event)
+     if (steeringEvent) {
+       traceLog(
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index a4c33026..2674891e 100644
+index 802c1969..e9be7f55 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -1,5 +1,6 @@
@@ -3532,9 +3532,9 @@ index a4c33026..2674891e 100644
  import { isRetryableCodexErrorNotification } from '@centaur/rendering'
  import type { Attachment, LinkPreview, Message } from 'chat'
  import { isHarnessEnabled } from './overrides'
-@@ -625,6 +626,47 @@ export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
- /** Emitted by api-rs while a long execution is still running. */
- export const SESSION_PROGRESS_UPDATE_EVENT = 'session.progress_update'
+@@ -623,6 +624,47 @@ export const SESSION_STEERING_DELIVERED_EVENT = 'session.steering_delivered'
+ /** Emitted by api-rs when a follow-up could not reach the still-running execution. */
+ export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
  
 +export const SESSION_USER_INPUT_REQUESTED_EVENT = 'session.user_input.requested'
 +export const SESSION_USER_INPUT_RESOLVED_EVENT = 'session.user_input.resolved'
@@ -3580,7 +3580,7 @@ index a4c33026..2674891e 100644
  const approvalDecisionMessages: Record<string, string> = {
    not_approver: 'You are not an approver for this action. Ask a designated approver to review it.',
    self_approval_not_allowed: 'You requested this action, and self-approval is disabled. Ask another designated approver to decide, or have someone else submit a new request.',
-@@ -1538,6 +1580,7 @@ async function executeSession(
+@@ -1532,6 +1574,7 @@ async function executeSession(
        message,
        {
          action: 'execute',
@@ -3588,7 +3588,7 @@ index a4c33026..2674891e 100644
          ...(recordedModel ? { model: recordedModel } : {}),
          ...(metadataHarnessType ? { harness_type: metadataHarnessType } : {})
        },
-@@ -1683,6 +1726,15 @@ function apiSessionUrl(
+@@ -1677,6 +1720,15 @@ function apiSessionUrl(
    return new URL(path, ensureTrailingSlash(options.apiUrl)).toString()
  }
  
@@ -3604,7 +3604,7 @@ index a4c33026..2674891e 100644
  function ensureTrailingSlash(value: string): string {
    return value.endsWith('/') ? value : `${value}/`
  }
-@@ -1875,7 +1927,12 @@ function toCodexInputLineWithStaged(
+@@ -1869,7 +1921,12 @@ function toCodexInputLineWithStaged(
    return JSON.stringify({
      type: 'user',
      thread_key: threadId,
@@ -3618,10 +3618,10 @@ index a4c33026..2674891e 100644
      ...(model ? { model } : {}),
      ...(provider ? { provider } : {}),
      ...(reasoning ? { reasoning } : {}),
-@@ -2210,6 +2267,8 @@ async function* parseSessionEventStream(
+@@ -2203,6 +2260,8 @@ async function* parseSessionEventStream(
+     // Slack hides when a follow-up message lands in the thread.
      if (
        event.event === 'session.activity_summary' ||
-       event.event === SESSION_PROGRESS_UPDATE_EVENT ||
 +      event.event === SESSION_USER_INPUT_REQUESTED_EVENT ||
 +      event.event === SESSION_USER_INPUT_RESOLVED_EVENT ||
        event.event === SESSION_STEERING_DELIVERED_EVENT ||
@@ -3664,10 +3664,10 @@ index ee9ef24f..6a9d10fa 100644
    // The user policy and thread ownership of a protected channel belong to the
    // default bot. A named bot never acts there, whatever the caller or service.
 diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
-index 61421d37..3883e2f5 100644
+index dc967556..dfd06715 100644
 --- a/services/slackbotv2/src/types.ts
 +++ b/services/slackbotv2/src/types.ts
-@@ -123,6 +123,26 @@ export type SlackbotV2InterruptSessionResponse = {
+@@ -125,6 +125,26 @@ export type SlackbotV2InterruptSessionResponse = {
  
  export type SlackbotV2Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
  

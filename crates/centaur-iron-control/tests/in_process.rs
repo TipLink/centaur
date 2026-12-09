@@ -86,7 +86,7 @@ async fn in_process_client_writes_principal_proxy_and_effective_config() {
     // A second refresh must resolve the same row rather than erroring or
     // creating a duplicate.
     let refreshed = client
-        .refresh_principal(&principal_input)
+        .upsert_principal(&principal_input)
         .await
         .expect("refresh principal in-process");
     assert_eq!(refreshed.id, principal.id);
@@ -102,7 +102,7 @@ async fn in_process_client_writes_principal_proxy_and_effective_config() {
         .await
         .expect("write Slack permission in-process");
     client
-        .refresh_slack_channel_permission(&principal.id, &permission)
+        .upsert_slack_channel_permission(&principal.id, &permission)
         .await
         .expect("refresh Slack permission in-process");
 
@@ -348,9 +348,9 @@ async fn in_process_client_upserts_every_secret_kind_the_registrar_uses() {
             .foreign_id
             .as_deref()
             .expect("upserts carry a foreign_id");
-        let stored: i64 = sqlx::query_scalar(&format!(
+        let stored: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE foreign_id = $1"
-        ))
+        )))
         .bind(foreign_id)
         .fetch_one(&pool)
         .await

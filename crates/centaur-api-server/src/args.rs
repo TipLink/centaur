@@ -473,7 +473,7 @@ struct ActivitySummaryArgs {
     #[arg(
         long = "session-activity-summary-min-interval-secs",
         env = "SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS",
-        default_value_t = 20,
+        default_value_t = 5,
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     min_interval_secs: u64,
@@ -1363,6 +1363,16 @@ struct SandboxArgs {
         env = "WORKFLOW_DISCOVERY_PASSTHROUGH_ENV"
     )]
     discovery_passthrough_env: Option<String>,
+    /// Optional explicit comma-separated env allowlist for workflow-host
+    /// sandboxes. When set (even to empty), `workflow_host_env_template`
+    /// forwards only these names instead of `SESSION_SANDBOX_PASSTHROUGH_ENV`,
+    /// keeping workflow-only runtime secrets out of interactive agent session
+    /// sandboxes.
+    #[arg(
+        long = "workflow-host-passthrough-env",
+        env = "WORKFLOW_HOST_PASSTHROUGH_ENV"
+    )]
+    workflow_host_passthrough_env: Option<String>,
     /// Operator-supplied sandbox env as a JSON list of `{"name","value"}`
     /// objects — the chart renders `sandbox.extraEnv` into this (the same
     /// contract as the Python control plane's `KUBERNETES_SANDBOX_EXTRA_ENV`).
@@ -1435,6 +1445,14 @@ struct SandboxArgs {
         env = "SESSION_SANDBOX_SERVICE_ACCOUNT_NAME"
     )]
     service_account_name: Option<String>,
+    /// `serviceAccountName` for iron-proxy pods only (e.g. for dedicated EKS
+    /// Pod Identity). Agent sandbox pods remain controlled by
+    /// `SESSION_SANDBOX_SERVICE_ACCOUNT_NAME`.
+    #[arg(
+        long = "session-sandbox-proxy-service-account-name",
+        env = "SESSION_SANDBOX_PROXY_SERVICE_ACCOUNT_NAME"
+    )]
+    proxy_service_account_name: Option<String>,
     /// `priorityClassName` for sandbox and iron-proxy pods. Giving sandbox
     /// workloads a dedicated (low) PriorityClass lets the cluster scope a
     /// ResourceQuota to them and evict/preempt them before the control plane.
@@ -2035,7 +2053,7 @@ impl SandboxArgs {
             envs.push(("TOOLS_OVERLAY_PATH".to_owned(), value));
         }
 
-        for name in self.passthrough_env_names() {
+        for name in self.workflow_host_passthrough_env_names() {
             if let Ok(value) = env::var(name) {
                 if let Some((_, existing_value)) = envs
                     .iter_mut()
@@ -2097,6 +2115,17 @@ impl SandboxArgs {
             .flat_map(|entry| entry.split(','))
             .map(str::trim)
             .filter(|name| !name.is_empty())
+    }
+
+    fn workflow_host_passthrough_env_names(&self) -> Vec<&str> {
+        match self.workflow_host_passthrough_env.as_deref() {
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect(),
+            None => self.passthrough_env_names().collect(),
+        }
     }
 
     fn discover_tool_proxy_fragment(
@@ -2342,6 +2371,12 @@ impl TryFrom<&SandboxArgs> for AgentSandboxConfig {
             .map(str::to_owned);
         config.service_account_name = args
             .service_account_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        config.proxy_service_account_name = args
+            .proxy_service_account_name
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
@@ -4255,6 +4290,214 @@ mod tests {
     }
 
     #[test]
+    fn workflow_host_passthrough_env_falls_back_to_session_passthrough_when_unset() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            (
+                "SESSION_SANDBOX_PASSTHROUGH_ENV",
+                "SLACK_ETL_ENABLED,NOTEPAD_WEBHOOK_SECRET",
+            ),
+            ("SLACK_ETL_ENABLED", "true"),
+            ("NOTEPAD_WEBHOOK_SECRET", "synthetic-notepad-webhook-secret"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+
+        let workflow_env: BTreeMap<String, String> = args
+            .sandbox
+            .workflow_host_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+        let session_env: BTreeMap<String, String> = args
+            .sandbox
+            .codex_app_server_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            workflow_env.get("SLACK_ETL_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            workflow_env
+                .get("NOTEPAD_WEBHOOK_SECRET")
+                .map(String::as_str),
+            Some("synthetic-notepad-webhook-secret")
+        );
+        assert_eq!(
+            session_env.get("SLACK_ETL_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            session_env
+                .get("NOTEPAD_WEBHOOK_SECRET")
+                .map(String::as_str),
+            Some("synthetic-notepad-webhook-secret")
+        );
+    }
+
+    #[test]
+    fn workflow_host_passthrough_env_isolates_workflow_secrets_from_session_sandboxes() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            (
+                "SESSION_SANDBOX_PASSTHROUGH_ENV",
+                "SLACK_ETL_ENABLED,SESSION_ONLY_FLAG",
+            ),
+            (
+                "WORKFLOW_HOST_PASSTHROUGH_ENV",
+                "SLACK_ETL_ENABLED, NOTEPAD_WEBHOOK_SECRET, NOTEPAD_CALLBACK_URL, NOTEPAD_CALLBACK_BYPASS",
+            ),
+            ("SLACK_ETL_ENABLED", "true"),
+            ("SESSION_ONLY_FLAG", "session-only"),
+            ("NOTEPAD_WEBHOOK_SECRET", "synthetic-notepad-webhook-secret"),
+            (
+                "NOTEPAD_CALLBACK_URL",
+                "https://notepad.example.test/callback",
+            ),
+            ("NOTEPAD_CALLBACK_BYPASS", "1"),
+        ]);
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+
+        let workflow_env: BTreeMap<String, String> = args
+            .sandbox
+            .workflow_host_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+        let workflow_spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        let session_env: BTreeMap<String, String> = args
+            .sandbox
+            .codex_app_server_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            workflow_env.get("SLACK_ETL_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            workflow_env
+                .get("NOTEPAD_WEBHOOK_SECRET")
+                .map(String::as_str),
+            Some("synthetic-notepad-webhook-secret")
+        );
+        assert_eq!(
+            workflow_env.get("NOTEPAD_CALLBACK_URL").map(String::as_str),
+            Some("https://notepad.example.test/callback")
+        );
+        assert_eq!(
+            workflow_env
+                .get("NOTEPAD_CALLBACK_BYPASS")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!workflow_env.contains_key("SESSION_ONLY_FLAG"));
+        assert!(workflow_spec.env.iter().any(|env| {
+            env.name == "NOTEPAD_WEBHOOK_SECRET" && env.value == "synthetic-notepad-webhook-secret"
+        }));
+
+        assert_eq!(
+            session_env.get("SLACK_ETL_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            session_env.get("SESSION_ONLY_FLAG").map(String::as_str),
+            Some("session-only")
+        );
+        for workflow_only in [
+            "NOTEPAD_WEBHOOK_SECRET",
+            "NOTEPAD_CALLBACK_URL",
+            "NOTEPAD_CALLBACK_BYPASS",
+        ] {
+            assert!(
+                !session_env.contains_key(workflow_only),
+                "interactive session sandbox must not receive {workflow_only}"
+            );
+        }
+        assert!(
+            !session_env
+                .values()
+                .any(|value| value == "synthetic-notepad-webhook-secret")
+        );
+    }
+
+    #[test]
+    fn empty_workflow_host_passthrough_env_fails_closed_without_sandbox_fallback() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            (
+                "SESSION_SANDBOX_PASSTHROUGH_ENV",
+                "SLACK_ETL_ENABLED,NOTEPAD_WEBHOOK_SECRET",
+            ),
+            ("WORKFLOW_HOST_PASSTHROUGH_ENV", ""),
+            ("SLACK_ETL_ENABLED", "true"),
+            ("NOTEPAD_WEBHOOK_SECRET", "synthetic-notepad-webhook-secret"),
+        ]);
+
+        let from_empty_env = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+        let workflow_env: BTreeMap<String, String> = from_empty_env
+            .sandbox
+            .workflow_host_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+        let session_env: BTreeMap<String, String> = from_empty_env
+            .sandbox
+            .codex_app_server_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert!(!workflow_env.contains_key("SLACK_ETL_ENABLED"));
+        assert!(!workflow_env.contains_key("NOTEPAD_WEBHOOK_SECRET"));
+        assert_eq!(
+            session_env.get("SLACK_ETL_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            session_env
+                .get("NOTEPAD_WEBHOOK_SECRET")
+                .map(String::as_str),
+            Some("synthetic-notepad-webhook-secret")
+        );
+
+        let from_blank_flag = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--workflow-host-passthrough-env",
+            " , ",
+        ])
+        .unwrap();
+        let blank_workflow_env: BTreeMap<String, String> = from_blank_flag
+            .sandbox
+            .workflow_host_env_template()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(!blank_workflow_env.contains_key("SLACK_ETL_ENABLED"));
+        assert!(!blank_workflow_env.contains_key("NOTEPAD_WEBHOOK_SECRET"));
+    }
+
+    #[test]
     fn codex_app_server_env_template_injects_auth_mode_and_placeholder() {
         let _lock = ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::set(&[("OPENAI_BASE_URL", "https://compatible-api.example/v1")]);
@@ -4513,6 +4756,72 @@ mod tests {
         assert_eq!(
             args.sandbox.priority_class_name.as_deref(),
             Some("centaur-sandbox")
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_service_account_name_wires_independently_to_agent_sandbox_config() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--iron-control-url",
+                "http://console.local:3000",
+                "--iron-control-proxy-sync-url",
+                "http://proxy-sync.local:8080",
+                "--iron-control-database-url",
+                "postgres://console@localhost/console",
+            ];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap()
+        };
+
+        let _lock = ENV_LOCK.lock().unwrap();
+        let unset = parse(&[]);
+        let unset_config = AgentSandboxConfig::try_from(&unset.sandbox).unwrap();
+        assert_eq!(unset_config.service_account_name, None);
+        assert_eq!(unset_config.proxy_service_account_name, None);
+
+        let blank = parse(&[
+            "--session-sandbox-service-account-name",
+            "centaur-sandbox",
+            "--session-sandbox-proxy-service-account-name",
+            "   ",
+        ]);
+        let blank_config = AgentSandboxConfig::try_from(&blank.sandbox).unwrap();
+        assert_eq!(
+            blank_config.service_account_name.as_deref(),
+            Some("centaur-sandbox")
+        );
+        assert_eq!(blank_config.proxy_service_account_name, None);
+
+        let separate = parse(&[
+            "--session-sandbox-service-account-name",
+            "centaur-sandbox",
+            "--session-sandbox-proxy-service-account-name",
+            " centaur-iron-proxy ",
+        ]);
+        let separate_config = AgentSandboxConfig::try_from(&separate.sandbox).unwrap();
+        assert_eq!(
+            separate_config.service_account_name.as_deref(),
+            Some("centaur-sandbox")
+        );
+        assert_eq!(
+            separate_config.proxy_service_account_name.as_deref(),
+            Some("centaur-iron-proxy")
+        );
+
+        let _env = EnvGuard::set(&[(
+            "SESSION_SANDBOX_PROXY_SERVICE_ACCOUNT_NAME",
+            "centaur-iron-proxy-env",
+        )]);
+        let from_env = parse(&[]);
+        let from_env_config = AgentSandboxConfig::try_from(&from_env.sandbox).unwrap();
+        assert_eq!(from_env_config.service_account_name, None);
+        assert_eq!(
+            from_env_config.proxy_service_account_name.as_deref(),
+            Some("centaur-iron-proxy-env")
         );
     }
 

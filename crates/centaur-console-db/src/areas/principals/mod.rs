@@ -96,8 +96,8 @@ pub type Result<T> = std::result::Result<T, PrincipalError>;
 pub const PRINCIPAL_COLUMNS: &str = "id, foreign_id, name, kind, labels, slack_user_id, \
      slack_channel_id, slack_team_id, slack_email, console_user_id, sandbox_repo_cache, \
      sandbox_observability_enabled, sandbox_sessions_read_enabled, \
-     sandbox_workflows_read_enabled, sandbox_workflows_write_enabled, sync_config_cache_version, \
-     created_by_id, created_at, updated_at";
+     sandbox_workflows_read_enabled, sandbox_workflows_write_enabled, default_bot_id, \
+     sync_config_cache_version, created_by_id, created_at, updated_at";
 
 pub const ROLE_COLUMNS: &str = "id, foreign_id, name, labels, assign_by_default, \
      created_by_id, created_at, updated_at";
@@ -153,6 +153,7 @@ pub struct PrincipalRow {
     pub sandbox_sessions_read_enabled: bool,
     pub sandbox_workflows_read_enabled: bool,
     pub sandbox_workflows_write_enabled: bool,
+    pub default_bot_id: Option<i64>,
     pub sync_config_cache_version: i64,
     pub created_by_id: i64,
     pub created_at: PrimitiveDateTime,
@@ -280,24 +281,6 @@ pub(crate) fn role_summary(row: &RoleRow) -> RoleSummaryPayload {
         foreign_id: row.foreign_id.clone(),
         name: row.name.clone(),
     }
-}
-
-/// The distinct principal ids reachable through a grantee's grants.
-pub(crate) async fn grantee_principals(
-    conn: &mut sqlx::PgConnection,
-    principal_id: Option<i64>,
-    role_id: Option<i64>,
-) -> sqlx::Result<Vec<i64>> {
-    if let Some(id) = principal_id {
-        return Ok(vec![id]);
-    }
-    let Some(role_id) = role_id else {
-        return Ok(Vec::new());
-    };
-    sqlx::query_scalar("SELECT principal_id FROM principal_roles WHERE role_id = $1")
-        .bind(role_id)
-        .fetch_all(conn)
-        .await
 }
 
 /// The singleton row a principal write needs, without creating it.

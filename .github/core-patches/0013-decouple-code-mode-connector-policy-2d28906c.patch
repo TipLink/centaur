@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index a9cc993835be0ec488347b17ebf0ca515739ba66..b1315bd059a6e2a3b4e4144b719cd88841a51328 100644
+index 36784f34..45d9b580 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
-@@ -4026,6 +4026,7 @@ mod tests {
+@@ -4175,6 +4175,7 @@ mod tests {
                  {"name":"OTEL_SERVICE_NAME","value":"codex"},
                  {"name":"CODEX_AUTH_MODE","value":"chatgpt"},
                  {"name":" TOOL_ALLOWLIST ","value":123},
@@ -10,7 +10,7 @@ index a9cc993835be0ec488347b17ebf0ca515739ba66..b1315bd059a6e2a3b4e4144b719cd888
                  {"name":"NULL_VALUE"},
                  {"name":"  ","value":"skipped"},
                  {"name":"BAD=NAME","value":"skipped"}
-@@ -4049,6 +4050,7 @@ mod tests {
+@@ -4198,6 +4199,7 @@ mod tests {
          assert_eq!(value("CODEX_AUTH_MODE"), Some("chatgpt"));
          // Names are trimmed and non-string values use their JSON representation.
          assert_eq!(value("TOOL_ALLOWLIST"), Some("123"));
@@ -19,7 +19,7 @@ index a9cc993835be0ec488347b17ebf0ca515739ba66..b1315bd059a6e2a3b4e4144b719cd888
          assert_eq!(value("NULL_VALUE"), Some(""));
          assert!(!env.iter().any(|(name, _)| name == "BAD=NAME"));
 diff --git a/crates/centaur-api-server/src/mcp.rs b/crates/centaur-api-server/src/mcp.rs
-index 9516fa50ee43f2ddcadead8d0ef282e56dd2162e..9a25fc1e259860175b2f8cd86fadf7678a4d8bce 100644
+index 4bb4fef5..cd3a5975 100644
 --- a/crates/centaur-api-server/src/mcp.rs
 +++ b/crates/centaur-api-server/src/mcp.rs
 @@ -1,4 +1,4 @@
@@ -28,7 +28,7 @@ index 9516fa50ee43f2ddcadead8d0ef282e56dd2162e..9a25fc1e259860175b2f8cd86fadf767
  
  use axum::{
      Json,
-@@ -403,21 +403,6 @@ fn prewarm_mcp_codemode_policy(state: &AppState, policy: &ToolHostCallPolicy) {
+@@ -418,21 +418,6 @@ fn prewarm_mcp_codemode_policy(state: &AppState, policy: &ToolHostCallPolicy) {
      }
  }
  
@@ -51,7 +51,7 @@ index 9516fa50ee43f2ddcadead8d0ef282e56dd2162e..9a25fc1e259860175b2f8cd86fadf767
      if !arguments.is_null() && !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
          return Err(ApiError::BadRequest(
 diff --git a/crates/centaur-api-server/src/mcp/codemode.rs b/crates/centaur-api-server/src/mcp/codemode.rs
-index 0848303e7a9e10af9b235a0aabb0fcc2f21c1114..a99b8b122435afa24b6ec413e3ebaf96fe81601a 100644
+index 0848303e..a99b8b12 100644
 --- a/crates/centaur-api-server/src/mcp/codemode.rs
 +++ b/crates/centaur-api-server/src/mcp/codemode.rs
 @@ -46,10 +46,9 @@ fn client() -> &'static reqwest::Client {
@@ -99,7 +99,7 @@ index 0848303e7a9e10af9b235a0aabb0fcc2f21c1114..a99b8b122435afa24b6ec413e3ebaf96
  
      fn text(outcome: &McpToolCallOutcome) -> &str {
 diff --git a/crates/centaur-codemode-protocol/src/token.rs b/crates/centaur-codemode-protocol/src/token.rs
-index 2b87939d8c790b0d7be481bc3402baf3fc3ed24d..617708a3c56487b9bee01be9cb8135057483a4be 100644
+index 96c5eccd..648e5fe3 100644
 --- a/crates/centaur-codemode-protocol/src/token.rs
 +++ b/crates/centaur-codemode-protocol/src/token.rs
 @@ -9,6 +9,7 @@
@@ -143,7 +143,7 @@ index 2b87939d8c790b0d7be481bc3402baf3fc3ed24d..617708a3c56487b9bee01be9cb813505
      /// An allowlist only, from the CLI's `--tools` or the request's `tools`.
      pub fn from_allowlist(names: Vec<String>) -> Self {
          Self {
-@@ -490,3 +517,41 @@ mod tests {
+@@ -507,3 +534,41 @@ mod tests {
          assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
      }
  }
@@ -186,7 +186,7 @@ index 2b87939d8c790b0d7be481bc3402baf3fc3ed24d..617708a3c56487b9bee01be9cb813505
 +    }
 +}
 diff --git a/crates/centaur-codemode/README.md b/crates/centaur-codemode/README.md
-index e354df091b291470e49255e59d9e071fff102326..4e192b7f5aeec6e736a507ab5b60b2420b04e915 100644
+index cae412a0..9251c40b 100644
 --- a/crates/centaur-codemode/README.md
 +++ b/crates/centaur-codemode/README.md
 @@ -33,10 +33,24 @@ curl -s localhost:8790/search -d '{"query": "search organizations"}'
@@ -231,7 +231,7 @@ index e354df091b291470e49255e59d9e071fff102326..4e192b7f5aeec6e736a507ab5b60b242
     including work done inside connectors and hand calls.
  7. Hand targets (`ExecRequest.hand`) are accepted only on the authenticated
 diff --git a/crates/centaur-codemode/src/catalog.rs b/crates/centaur-codemode/src/catalog.rs
-index 0df4c2bc108c668b6f512d93d608854a6cf18cd7..ee33e323fc40e741d6176142255b2883edb85ec4 100644
+index 0df4c2bc..ee33e323 100644
 --- a/crates/centaur-codemode/src/catalog.rs
 +++ b/crates/centaur-codemode/src/catalog.rs
 @@ -96,6 +96,7 @@ pub struct Catalog {
@@ -276,10 +276,10 @@ index 0df4c2bc108c668b6f512d93d608854a6cf18cd7..ee33e323fc40e741d6176142255b2883
              .map(Document::hit)
              .collect()
 diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
-index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146db2ba3fed 100644
+index ab6e091a..ecbcfbbe 100644
 --- a/crates/centaur-codemode/src/engine.rs
 +++ b/crates/centaur-codemode/src/engine.rs
-@@ -354,8 +354,10 @@ impl Engine {
+@@ -363,8 +363,10 @@ impl Engine {
      }
  
      /// Swap in a reloaded catalog; cells already running keep their own.
@@ -292,7 +292,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
      }
  
      /// Per-cell state: the catalog snapshot, the connectors the policy makes
-@@ -2493,6 +2495,14 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -2525,6 +2527,14 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
      }
  
      fn engine_with(files: bool, write_context: bool) -> (tempfile::TempDir, Engine) {
@@ -307,7 +307,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
          let dir = tempfile::tempdir().unwrap();
          let connector = dir.path().join("connectors").join("demo");
          std::fs::create_dir_all(&connector).unwrap();
-@@ -2505,7 +2515,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -2537,7 +2547,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
              "export const loud = (text: string): string => text.toUpperCase() + \"!\";",
          )
          .unwrap();
@@ -317,7 +317,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
          let context_file = dir.path().join("sandbox.json");
          if write_context {
              std::fs::write(
-@@ -3271,20 +3282,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -3362,21 +3373,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
          );
  
          // `invoke` itself refuses, whatever JS calls it with.
@@ -334,6 +334,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
 -            calls: Mutex::new(Vec::new()),
 -            deadline: Deadline::new(Instant::now() + CELL_TIMEOUT),
 -            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
+-            capture_tool_traces: false,
 -        });
 +        let policy = Policy::from_allowlist(vec!["other".to_owned()]);
 +        let request = serde_json::from_value(serde_json::json!({"code": ""})).unwrap();
@@ -341,7 +342,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
          for tool in ["demo.echo", "demo.nope", "nope", "other.echo"] {
              let result = cell.clone().invoke(tool.to_owned(), "{}".to_owned()).await;
              assert!(result.is_err(), "{tool} must be refused");
-@@ -3298,6 +3298,22 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -3390,6 +3389,22 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
          );
      }
  
@@ -364,7 +365,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
      #[tokio::test(flavor = "multi_thread")]
      async fn connectors_read_the_environment_and_everyone_reads_the_context() {
          let (_dir, engine) = engine();
-@@ -3386,7 +3402,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -3478,7 +3493,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                  Some(vec!["demo".to_owned()]),
                  Some(Policy {
                      allowlist: None,
@@ -374,7 +375,7 @@ index 4f07f52f227ff8af0c698aff06117fd4c23da829..6f96eb0356c915904074193fab91146d
              ))
              .await;
 diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
-index 8d2ec1dd8021fdfe1eb0f28c5cf5d3221ed1cf5a..1c16f8a9ca4779f06e5d18244929d54ffc7ff18a 100644
+index 19301b5b..c567e308 100644
 --- a/crates/centaur-codemode/src/executor_tests.rs
 +++ b/crates/centaur-codemode/src/executor_tests.rs
 @@ -98,13 +98,18 @@ async fn fake_proxy() -> (String, Seen) {
@@ -423,7 +424,7 @@ index 8d2ec1dd8021fdfe1eb0f28c5cf5d3221ed1cf5a..1c16f8a9ca4779f06e5d18244929d54f
          url: format!("http://{address}"),
          signer: TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
          seen,
-@@ -426,3 +433,55 @@ fn cleanup_stale_scratch_dirs_removes_only_matching_directories() {
+@@ -428,3 +435,55 @@ fn cleanup_stale_scratch_dirs_removes_only_matching_directories() {
          "symlink must not be followed"
      );
  }
@@ -480,7 +481,7 @@ index 8d2ec1dd8021fdfe1eb0f28c5cf5d3221ed1cf5a..1c16f8a9ca4779f06e5d18244929d54f
 +    }
 +}
 diff --git a/crates/centaur-codemode/src/main.rs b/crates/centaur-codemode/src/main.rs
-index 5e174c2294136be4879dcd25d4f6a248a253d796..dec55dcd4600f9a3f6b62f3eb7461aedf9710ef3 100644
+index 5e174c22..dec55dcd 100644
 --- a/crates/centaur-codemode/src/main.rs
 +++ b/crates/centaur-codemode/src/main.rs
 @@ -11,9 +11,8 @@
@@ -618,7 +619,7 @@ index 5e174c2294136be4879dcd25d4f6a248a253d796..dec55dcd4600f9a3f6b62f3eb7461aed
 -    }
 -}
 diff --git a/crates/centaur-codemode/src/reload.rs b/crates/centaur-codemode/src/reload.rs
-index 63ee52103a70db05ff229391de39839de1c5a40a..6ab1b58da45363dddc8ae50a152af510d947531e 100644
+index 63ee5210..6ab1b58d 100644
 --- a/crates/centaur-codemode/src/reload.rs
 +++ b/crates/centaur-codemode/src/reload.rs
 @@ -5,7 +5,7 @@
@@ -649,7 +650,7 @@ index 63ee52103a70db05ff229391de39839de1c5a40a..6ab1b58da45363dddc8ae50a152af510
      use super::*;
  
 diff --git a/crates/centaur-codemode/src/server.rs b/crates/centaur-codemode/src/server.rs
-index e0aa97ea197e0f926fa0f1b5ee476e9f41719682..31d39f0dc1cbf594ffbfb25f59fd4e6990a62d5a 100644
+index 3506125b..2a4c3352 100644
 --- a/crates/centaur-codemode/src/server.rs
 +++ b/crates/centaur-codemode/src/server.rs
 @@ -203,7 +203,7 @@ async fn healthz(State(state): State<AppState>) -> Response {
@@ -661,7 +662,7 @@ index e0aa97ea197e0f926fa0f1b5ee476e9f41719682..31d39f0dc1cbf594ffbfb25f59fd4e69
      }))
      .into_response()
  }
-@@ -349,6 +349,10 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
+@@ -358,6 +358,10 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
  "#;
  
      fn engine() -> (tempfile::TempDir, Engine) {
@@ -672,7 +673,7 @@ index e0aa97ea197e0f926fa0f1b5ee476e9f41719682..31d39f0dc1cbf594ffbfb25f59fd4e69
          let dir = tempfile::tempdir().unwrap();
          let connector = dir.path().join("connectors").join("demo");
          std::fs::create_dir_all(&connector).unwrap();
-@@ -358,8 +362,9 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
+@@ -367,8 +371,9 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
          )
          .unwrap();
          std::fs::write(connector.join("index.ts"), CONNECTOR).unwrap();
@@ -683,7 +684,7 @@ index e0aa97ea197e0f926fa0f1b5ee476e9f41719682..31d39f0dc1cbf594ffbfb25f59fd4e69
          let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
          (dir, engine)
      }
-@@ -446,6 +451,41 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
+@@ -455,6 +460,41 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
          assert_eq!(response.status(), StatusCode::NOT_FOUND);
      }
  
@@ -727,7 +728,7 @@ index e0aa97ea197e0f926fa0f1b5ee476e9f41719682..31d39f0dc1cbf594ffbfb25f59fd4e69
          let (_dir, engine) = engine();
 diff --git a/crates/centaur-codemode/tests/connector_policy.rs b/crates/centaur-codemode/tests/connector_policy.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6af479b160932ab1084a26adc551431f9567beb3
+index 00000000..6af479b1
 --- /dev/null
 +++ b/crates/centaur-codemode/tests/connector_policy.rs
 @@ -0,0 +1,246 @@
@@ -978,7 +979,7 @@ index 0000000000000000000000000000000000000000..6af479b160932ab1084a26adc551431f
 +    assert_eq!(denied_exec["calls"], json!([]));
 +}
 diff --git a/crates/centaur-session-runtime/src/codemode.rs b/crates/centaur-session-runtime/src/codemode.rs
-index a00c185f631b9561e10ba4dcc19492111511d43e..5c7bf942bcc093efd31c26557aefea938355f50f 100644
+index 1d7c1ce6..b8442608 100644
 --- a/crates/centaur-session-runtime/src/codemode.rs
 +++ b/crates/centaur-session-runtime/src/codemode.rs
 @@ -8,9 +8,8 @@
@@ -1037,7 +1038,7 @@ index a00c185f631b9561e10ba4dcc19492111511d43e..5c7bf942bcc093efd31c26557aefea93
              generation,
          }
      }
-@@ -258,8 +259,7 @@ impl SessionRuntime {
+@@ -260,8 +261,7 @@ impl SessionRuntime {
          let harness = self.default_harness();
          let base =
              (self.sandbox_runtime.spec_factory)(&thread_key, CODEMODE_COMPONENT, &harness, None);
@@ -1047,7 +1048,7 @@ index a00c185f631b9561e10ba4dcc19492111511d43e..5c7bf942bcc093efd31c26557aefea93
          let key = identity.cache_key(principal_id);
  
          let resolving = state.resolving(&key);
-@@ -460,7 +460,9 @@ mod tests {
+@@ -462,7 +462,9 @@ mod tests {
          EnvVar, ObservedSandbox, SandboxBackend, SandboxFile, SandboxHandle, SandboxId, SandboxIo,
          SandboxResult, SandboxSpec, SandboxStatus,
      };
@@ -1058,7 +1059,7 @@ index a00c185f631b9561e10ba4dcc19492111511d43e..5c7bf942bcc093efd31c26557aefea93
      use centaur_session_sqlx::PgSessionStore;
  
      use super::*;
-@@ -591,7 +593,73 @@ mod tests {
+@@ -593,7 +595,73 @@ mod tests {
      }
  
      fn identity(principal_id: &str, capabilities: &SessionSandboxCapabilities) -> CodemodeIdentity {
@@ -1134,10 +1135,10 @@ index a00c185f631b9561e10ba4dcc19492111511d43e..5c7bf942bcc093efd31c26557aefea93
  
      fn observation(
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290bdb37e69 100644
+index 241e9156..6c7d6712 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -584,11 +584,7 @@ pub struct InterruptExecutionOutcome {
+@@ -588,11 +588,7 @@ pub struct InterruptExecutionOutcome {
      pub execution_id: Option<String>,
  }
  
@@ -1150,7 +1151,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
  
  #[derive(Clone, Debug, Eq, PartialEq)]
  pub struct ToolHostCallPolicy {
-@@ -2459,7 +2455,7 @@ impl SessionRuntime {
+@@ -2625,7 +2621,7 @@ impl SessionRuntime {
              requester,
              thread_key: thread_key.as_str().to_owned(),
              execution_id: execution_id.to_owned(),
@@ -1159,7 +1160,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
          };
          match signer.sign(&grant, unix_now_secs()) {
              Ok((token, _)) => Some((token, grant)),
-@@ -6345,18 +6341,12 @@ fn tool_host_tool_filter_from_spec(
+@@ -6554,18 +6550,12 @@ fn tool_host_tool_filter_from_spec(
      capabilities: &SessionSandboxCapabilities,
  ) -> ToolHostToolFilter {
      apply_sandbox_capabilities(&mut spec, capabilities);
@@ -1183,7 +1184,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
  }
  
  fn scope_repo_cache_mounts_to_public(spec: &mut SandboxSpec) {
-@@ -7544,24 +7534,6 @@ fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
+@@ -7770,24 +7760,6 @@ fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
      Some(section)
  }
  
@@ -1208,7 +1209,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
  fn unix_now_secs() -> i64 {
      std::time::SystemTime::now()
          .duration_since(std::time::UNIX_EPOCH)
-@@ -7988,6 +7960,10 @@ mod tests {
+@@ -8237,6 +8209,10 @@ mod tests {
      /// A runtime whose store is a lazy pool: it never connects, so tests that
      /// exercise only brain paths work without Postgres.
      fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
@@ -1219,7 +1220,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
          let pool =
              sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
                  .expect("create lazy pool");
-@@ -7998,7 +7974,7 @@ mod tests {
+@@ -8247,7 +8223,7 @@ mod tests {
                      SandboxStatus::Running,
                      Vec::new(),
                  )),
@@ -1228,7 +1229,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
              ),
              crate::adoption_tests::AdmissionProbeRegistrar,
          )
-@@ -8155,9 +8131,13 @@ mod tests {
+@@ -8404,9 +8380,13 @@ mod tests {
          );
  
          let (private, public) = testing::pair();
@@ -1245,7 +1246,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
          let execution = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
-@@ -8170,6 +8150,7 @@ mod tests {
+@@ -8419,6 +8399,7 @@ mod tests {
              .unwrap()
              .verify(token)
              .expect("the token verifies with the public key");
@@ -1253,8 +1254,8 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
          assert_eq!(claims.sub, "prn_test");
          assert_eq!(claims.thread_key, thread_key.as_str());
          assert_eq!(claims.execution_id, execution.execution_id);
-@@ -8457,23 +8438,6 @@ mod tests {
-         assert!(turns[0].body["input_line"].get("provider").is_none());
+@@ -8900,23 +8881,6 @@ mod tests {
+         assert_eq!(override_exec.metadata["reasoning"], json!("low"));
      }
  
 -    #[test]
@@ -1277,7 +1278,7 @@ index e66cb81cf1af218b3f60299f50d9cbe48e8b90f6..b9314501052edeed36462d9674057290
      #[tokio::test]
      async fn nanocode_execute_rejects_input_that_is_not_one_line() {
          let fake_brain = crate::fake_brain::FakeBrain::start().await;
-@@ -8972,8 +8936,8 @@ mod tests {
+@@ -9415,8 +9379,8 @@ mod tests {
  
          let filter = tool_host_tool_filter_from_spec(spec, &capabilities);
  

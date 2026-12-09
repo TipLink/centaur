@@ -117,7 +117,9 @@ export type SlackbotV2ExecuteSessionResponse = {
    */
   created?: boolean
   execution_id: string
+  model?: string
   ok: boolean
+  reasoning?: string
   status: string
   thread_key: string
 }
@@ -182,7 +184,8 @@ export type SlackbotV2Options = {
   assistantStatus?: string
   /**
    * When enabled, session.activity_summary events update Slack's assistant
-   * status and structured task output is hidden from the Slack stream.
+   * status and a single compact task block in Slack's timeline instead of
+   * raw reasoning or individual tool tasks.
    */
   activitySummaryStatusEnabled?: boolean
   /** Join public channels after Slack channel_created events. */

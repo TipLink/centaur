@@ -2,7 +2,6 @@
 //! before the backends split, and backend mismatches.
 
 use std::{
-    borrow::Cow,
     env,
     error::Error,
     future::Future,
@@ -206,9 +205,8 @@ async fn legacy_bm25_databases_refuse_postgres_until_indexes_are_dropped()
         // Once the operator drops the listed indexes, the database adopts
         // postgres with no BM25 index left behind.
         for index in indexes {
-            database
-                .conn
-                .execute(format!(r#"drop index "{index}""#).as_str())
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"drop index "{index}""#)))
+                .execute(&mut database.conn)
                 .await?;
         }
         migrate(&mut database.conn, TextSearchBackend::Postgres).await?;
@@ -240,7 +238,7 @@ fn legacy_migrations() -> Vec<Migration> {
                     migration.version,
                     migration.description,
                     migration.migration_type,
-                    Cow::Borrowed(sql),
+                    sqlx::SqlStr::from_static(sql),
                     migration.no_tx,
                 ),
                 None => migration,
@@ -364,7 +362,7 @@ async fn queues_created_during_the_cancellation_index_migration_are_indexed()
             .filter(|migration| migration.version <= ABSURD_CANCELLATION_INDEX_VERSION)
             .partition(|migration| migration.version < ABSURD_CANCELLATION_INDEX_VERSION);
         run_list(&mut database.conn, earlier).await?;
-        let sql = index[0].sql.to_string();
+        let sql = index[0].sql.clone();
         let options = PgConnectOptions::from_str(&server.database_url)?.database(&database.name);
         let mut creator = PgConnection::connect_with(&options).await?;
         let mut migrator = PgConnection::connect_with(&options).await?;
@@ -376,7 +374,7 @@ async fn queues_created_during_the_cancellation_index_migration_are_indexed()
         let migrator_pid = backend_pid(&mut migrator).await?;
         let migration = tokio::spawn(async move {
             migrator.execute("begin").await?;
-            migrator.execute(sql.as_str()).await?;
+            sqlx::raw_sql(sql).execute(&mut migrator).await?;
             Ok::<_, sqlx::Error>(migrator)
         });
         wait_for_lock(&mut database.conn, migrator_pid).await?;
@@ -660,8 +658,8 @@ impl TestServer {
     async fn create_database(&self) -> Result<TestDatabase, Box<dyn Error>> {
         let name = self.database_name()?;
         let mut admin = PgConnection::connect(&self.database_url).await?;
-        admin
-            .execute(format!(r#"create database "{name}""#).as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create database "{name}""#)))
+            .execute(&mut admin)
             .await?;
         admin.close().await?;
         let options = PgConnectOptions::from_str(&self.database_url)?.database(&name);
@@ -671,9 +669,11 @@ impl TestServer {
 
     async fn drop_named(&self, name: &str) -> Result<(), Box<dyn Error>> {
         let mut admin = PgConnection::connect(&self.database_url).await?;
-        admin
-            .execute(format!(r#"drop database if exists "{name}""#).as_str())
-            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"drop database if exists "{name}""#
+        )))
+        .execute(&mut admin)
+        .await?;
         admin.close().await?;
         Ok(())
     }
