@@ -476,6 +476,39 @@ function sharesBucketNonEmpty(shares: Record<string, unknown>, bucket: string): 
   return isJsonObject(bucketValue) && Object.keys(bucketValue).length > 0
 }
 
+const SLACK_HUDDLE_TITLE_CHANNEL_PATTERN = /(?:<|&lt;)#([CDG][A-Z0-9]{8,})(?:[|>]|&gt;)/g
+
+export function extractSlackHuddleOriginChannelIds(file: Record<string, unknown>): Set<string> {
+  const channelIds = new Set<string>()
+  const titleBlocks = file.title_blocks
+  if (titleBlocks !== undefined && titleBlocks !== null) {
+    const stack: unknown[] = [titleBlocks]
+    const seen = new Set<unknown>()
+    while (stack.length > 0) {
+      const node = stack.pop()
+      if (node === null || typeof node !== 'object' || seen.has(node)) continue
+      seen.add(node)
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item)
+        continue
+      }
+      if (isJsonObject(node)) {
+        if (node.type === 'channel' && typeof node.channel_id === 'string') {
+          const channelId = node.channel_id.trim()
+          if (channelId.length > 0) channelIds.add(channelId)
+        }
+        for (const value of Object.values(node)) stack.push(value)
+      }
+    }
+  }
+  if (typeof file.title === 'string') {
+    for (const match of file.title.matchAll(SLACK_HUDDLE_TITLE_CHANNEL_PATTERN)) {
+      if (match[1]) channelIds.add(match[1])
+    }
+  }
+  return channelIds
+}
+
 export function shouldSkipSlackHuddleAttachment(
   file: Record<string, unknown>,
   context: SlackAttachmentChannelContext
@@ -485,7 +518,19 @@ export function shouldSkipSlackHuddleAttachment(
   if (file.is_public !== true) return true
   if (Array.isArray(file.ims) && file.ims.length > 0) return true
 
-  if (isJsonObject(file.shares)) {
+  const originChannelIds = extractSlackHuddleOriginChannelIds(file)
+  for (const originChannelId of originChannelIds) {
+    if (
+      originChannelId.startsWith('G')
+      || originChannelId.startsWith('D')
+      || !context.channelId
+      || originChannelId !== context.channelId
+    ) {
+      return true
+    }
+  }
+
+  if (isJsonObject(file.shares) && file.skipped_shares !== true) {
     if (sharesBucketHasUser(file.shares, 'private', 'USLACKBOT')) return true
     const hasPublicSlackbotShare = sharesBucketHasUser(file.shares, 'public', 'USLACKBOT')
     if (!hasPublicSlackbotShare) {
@@ -504,7 +549,15 @@ export function shouldSkipSlackHuddleAttachment(
 
   if (file.skipped_shares === true) {
     if (context.channelType?.toLowerCase() !== 'channel') return true
+    if (!context.channelId || !originChannelIds.has(context.channelId)) return true
     if (Array.isArray(file.groups) && file.groups.length > 0) return true
+    if (isJsonObject(file.shares) && sharesBucketNonEmpty(file.shares, 'private')) return true
+    if (
+      typeof file.private_channels_with_file_access_count === 'number'
+      && file.private_channels_with_file_access_count > 0
+    ) {
+      return true
+    }
     return false
   }
 
