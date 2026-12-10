@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "f0452cfc684b526b8250d6c29f359a5884954000",
+  "result_tree": "f10bf637d96e49d430604e2f529f48eabc19b6f7",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -119,6 +119,10 @@
     {
       "file": "0029-iron-proxy-service-account-name.patch",
       "sha256": "cfe9955424efb987ffbc94fa0a7afc6b6cc03f348bed402d2a5d2bac3ae32df6"
+    },
+    {
+      "file": "0030-slack-public-huddle-canvas-download.patch",
+      "sha256": "64218052d5f10b1f38d80ba553296ff24f93ce37587847c7f8a056aaa6c4b9e3"
     }
   ]
 }

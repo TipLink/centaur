@@ -274,7 +274,7 @@ export async function collectInitialContext(
 
   const serialized: SlackbotV2ApiMessage[] = []
   for (const message of messages) {
-    serialized.push(await serializeMessage(message, options))
+    serialized.push(await serializeMessage(message, options, currentMessage.raw))
   }
   return serialized
 }
@@ -293,19 +293,30 @@ function isSlackThreadNotFoundError(error: unknown): boolean {
 
 export async function serializeMessage(
   message: Message,
-  options?: SlackbotV2Options
+  options?: SlackbotV2Options,
+  channelContextRaw?: unknown
 ): Promise<SlackbotV2ApiMessage> {
   const attachments: SlackbotV2ApiAttachment[] = []
   const rawFiles = slackRawFiles(message.raw)
-  for (const attachment of message.attachments) {
-    const serialized = await serializeAttachment(attachment, options)
-    if (!serialized.fileId) {
-      serialized.fileId = matchSlackRawFileId(serialized, rawFiles)
+  const channelContext = slackAttachmentChannelContext(
+    message.raw,
+    channelContextRaw,
+    message.threadId
+  )
+  if (message.attachments.length > 0) {
+    for (const attachment of message.attachments) {
+      const matchedRawFile = matchSlackRawFile(attachment, rawFiles)
+      if (matchedRawFile && shouldSkipSlackHuddleAttachment(matchedRawFile, channelContext)) {
+        continue
+      }
+      const serialized = await serializeAttachment(attachment, options)
+      if (!serialized.fileId && matchedRawFile) {
+        serialized.fileId = stringValue(matchedRawFile.id)
+      }
+      attachments.push(serialized)
     }
-    attachments.push(serialized)
-  }
-  if (attachments.length === 0) {
-    for (const attachment of slackRawFileAttachments(message.raw, options)) {
+  } else {
+    for (const attachment of slackRawFileAttachments(message.raw, options, channelContext)) {
       attachments.push(await serializeAttachment(attachment, options))
     }
   }
@@ -335,8 +346,13 @@ export async function serializeMessage(
   }
 }
 
-function slackRawFileAttachments(raw: unknown, options?: SlackbotV2Options): Attachment[] {
-  const files = slackRawFiles(raw)
+function slackRawFileAttachments(
+  raw: unknown,
+  options?: SlackbotV2Options,
+  channelContext?: SlackAttachmentChannelContext
+): Attachment[] {
+  const context = channelContext ?? slackAttachmentChannelContext(raw)
+  const files = slackRawFiles(raw).filter(file => !shouldSkipSlackHuddleAttachment(file, context))
   if (files.length === 0) return []
   return files.map(file => slackRawFileAttachment(file, raw, options))
 }
@@ -354,21 +370,153 @@ function slackRawFiles(raw: unknown): JsonObject[] {
   return files
 }
 
-function matchSlackRawFileId(
-  attachment: SlackbotV2ApiAttachment,
-  rawFiles: JsonObject[]
-): string | undefined {
-  const url = attachment.fetchMetadata?.url ?? attachment.url
-  if (!url || rawFiles.length === 0) return undefined
+function matchSlackRawFile(
+  attachment: Pick<Attachment, 'fetchMetadata' | 'url'>,
+  rawFiles: readonly JsonObject[]
+): JsonObject | undefined {
+  if (rawFiles.length === 0) return undefined
+  const fileId = attachment.fetchMetadata?.fileId
+  const fetchUrl = attachment.fetchMetadata?.url
+  const url = attachment.url
   for (const file of rawFiles) {
+    if (fileId && stringValue(file.id) === fileId) return file
     const dl = stringValue(file.url_private_download)
     const priv = stringValue(file.url_private)
-    if (dl === url || priv === url) {
-      const id = stringValue(file.id)
-      if (id) return id
+    if (
+      (fetchUrl && (dl === fetchUrl || priv === fetchUrl))
+      || (url && (dl === url || priv === url))
+    ) {
+      return file
     }
   }
   return undefined
+}
+
+export type SlackAttachmentChannelContext = {
+  channelId?: string
+  channelType?: string
+}
+
+export function slackAttachmentChannelContext(
+  raw: unknown,
+  extraRaw?: unknown,
+  threadId?: string
+): SlackAttachmentChannelContext {
+  const channelId =
+    rawSlackRecordString(raw, 'channel')
+    ?? rawSlackRecordString(extraRaw, 'channel')
+    ?? slackChannelIdFromThreadId(threadId)
+  const channelType =
+    rawSlackRecordString(raw, 'channel_type')
+    ?? rawSlackRecordString(extraRaw, 'channel_type')
+  return { channelId, channelType }
+}
+
+function rawSlackRecordString(raw: unknown, key: string): string | undefined {
+  for (const record of slackRawRecords(raw)) {
+    const value = stringValue(record[key])
+    if (value) return value
+  }
+  return undefined
+}
+
+function slackChannelIdFromThreadId(threadId: string | undefined): string | undefined {
+  if (!threadId) return undefined
+  for (const segment of threadId.split(':').slice(1)) {
+    const first = segment.charAt(0)
+    if (first === 'C' || first === 'D' || first === 'G') return segment
+  }
+  return undefined
+}
+
+export function isSlackHuddleCanvasFile(file: Record<string, unknown>): boolean {
+  if (file.is_huddle_canvas === true) return true
+  if (typeof file.huddle_summary_id === 'string' && file.huddle_summary_id.trim().length > 0) {
+    return true
+  }
+  if (
+    typeof file.huddle_transcript_file_id === 'string'
+    && file.huddle_transcript_file_id.trim().length > 0
+  ) {
+    return true
+  }
+  const start = file.huddle_date_start
+  if (start !== undefined && start !== null && start !== false) {
+    if (typeof start !== 'string' || start.trim().length > 0) return true
+  }
+  return false
+}
+
+function isPrivateSlackChannelContext(context: SlackAttachmentChannelContext): boolean {
+  const channelType = context.channelType?.toLowerCase()
+  if (channelType === 'group' || channelType === 'im' || channelType === 'mpim') return true
+  const channelId = context.channelId
+  if (channelId && (channelId.startsWith('G') || channelId.startsWith('D'))) return true
+  return false
+}
+
+function sharesBucketHasUser(
+  shares: Record<string, unknown>,
+  bucket: string,
+  userId: string
+): boolean {
+  const bucketValue = shares[bucket]
+  if (!isJsonObject(bucketValue)) return false
+  for (const entries of Object.values(bucketValue)) {
+    if (!Array.isArray(entries)) continue
+    for (const entry of entries) {
+      if (isJsonObject(entry) && entry.share_user_id === userId) return true
+    }
+  }
+  return false
+}
+
+function sharesBucketNonEmpty(shares: Record<string, unknown>, bucket: string): boolean {
+  const bucketValue = shares[bucket]
+  return isJsonObject(bucketValue) && Object.keys(bucketValue).length > 0
+}
+
+export function shouldSkipSlackHuddleAttachment(
+  file: Record<string, unknown>,
+  context: SlackAttachmentChannelContext
+): boolean {
+  if (!isSlackHuddleCanvasFile(file)) return false
+  if (isPrivateSlackChannelContext(context)) return true
+  if (file.is_public !== true) return true
+  if (Array.isArray(file.ims) && file.ims.length > 0) return true
+
+  if (isJsonObject(file.shares)) {
+    if (sharesBucketHasUser(file.shares, 'private', 'USLACKBOT')) return true
+    const hasPublicSlackbotShare = sharesBucketHasUser(file.shares, 'public', 'USLACKBOT')
+    if (!hasPublicSlackbotShare) {
+      if (file.canvas_creator_id === 'USLACKBOT') return true
+      if (
+        (Array.isArray(file.groups) && file.groups.length > 0)
+        || sharesBucketNonEmpty(file.shares, 'private')
+        || (typeof file.private_channels_with_file_access_count === 'number'
+          && file.private_channels_with_file_access_count > 0)
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  if (file.skipped_shares === true) {
+    if (context.channelType?.toLowerCase() !== 'channel') return true
+    if (Array.isArray(file.groups) && file.groups.length > 0) return true
+    return false
+  }
+
+  if (context.channelType && context.channelType.toLowerCase() !== 'channel') return true
+  if (Array.isArray(file.groups) && file.groups.length > 0) return true
+  if (
+    typeof file.private_channels_with_file_access_count === 'number'
+    && file.private_channels_with_file_access_count > 0
+  ) {
+    return true
+  }
+  return false
 }
 
 function slackRawFileAttachment(
@@ -407,6 +555,8 @@ function slackRawFileAttachment(
 const SLACK_FILE_ORIGINS = new Set(['https://files.slack.com', 'https://files.slack-gov.com'])
 
 export const NON_SLACK_FILE_URL_ERROR = 'refusing to fetch a file outside Slack with the bot token'
+export const SLACK_FILE_LOGIN_REDIRECT_ERROR =
+  'Slack file download redirected to a Slack web/login page'
 
 export function isSlackFileUrl(url: string): boolean {
   try {
@@ -414,6 +564,33 @@ export function isSlackFileUrl(url: string): boolean {
   } catch {
     return false
   }
+}
+
+export function isSlackLoginRedirectUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  const isSlackHost =
+    host === 'slack.com'
+    || host === 'slack-gov.com'
+    || host.endsWith('.slack.com')
+    || host.endsWith('.slack-gov.com')
+  if (isSlackHost && host !== 'files.slack.com' && host !== 'files.slack-gov.com') {
+    return true
+  }
+  const path = parsed.pathname.toLowerCase()
+  if (path === '/signin' || path.startsWith('/signin/') || path.endsWith('/signin')) {
+    return true
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (key.toLowerCase() === 'redir') return true
+  }
+  return false
 }
 
 async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promise<Buffer> {
@@ -424,6 +601,9 @@ async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promi
   })
   if (!response.ok) {
     throw new Error(`failed to fetch Slack file: ${response.status} ${response.statusText}`)
+  }
+  if (isSlackLoginRedirectUrl(response.url)) {
+    throw new Error(SLACK_FILE_LOGIN_REDIRECT_ERROR)
   }
   return Buffer.from(await response.arrayBuffer())
 }

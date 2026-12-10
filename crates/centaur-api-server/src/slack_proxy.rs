@@ -12,6 +12,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::StreamExt;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -38,6 +40,9 @@ const SLACK_CHANNEL_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(60);
 const SLACK_RATE_LIMIT_MAX_RETRIES: u32 = 2;
 const SLACK_RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(60);
 const SLACK_FILE_SHARE_PROPAGATION_WINDOW: Duration = Duration::from_secs(10);
+const CANVAS_LOGIN_PEEK_BYTES: usize = 8192;
+const PRIVATE_HUDDLE_FORBIDDEN_MESSAGE: &str =
+    "huddle notes in private channels are not accessible";
 const SLACK_FILE_SHARE_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -429,9 +434,19 @@ async fn download_slack_file(
         ));
     }
 
+    download_slack_file_from_url(client, &config.bot_token, &file, &file_id, download_url).await
+}
+
+async fn download_slack_file_from_url(
+    client: &reqwest::Client,
+    bot_token: &str,
+    file: &Value,
+    file_id: &str,
+    download_url: &str,
+) -> Result<Response, ApiError> {
     let upstream = client
         .get(download_url)
-        .bearer_auth(&config.bot_token)
+        .bearer_auth(bot_token)
         .send()
         .await
         .map_err(|error| ApiError::Internal(format!("Slack file download failed: {error}")))?;
@@ -443,22 +458,75 @@ async fn download_slack_file(
     }
 
     let file_mimetype = file.get("mimetype").and_then(Value::as_str);
+    let file_is_html = file_mimetype.is_some_and(|value| value.eq_ignore_ascii_case("text/html"));
+    let file_is_canvas = is_slack_canvas(file);
     // Slack's file host serves login/error pages with a 200 status; without this
     // check they would stream through labeled as the file's real mimetype.
     let upstream_content_type = upstream
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
-    if upstream_body_is_unexpected_html(upstream_content_type, file_mimetype) {
+    let upstream_is_html = is_html_content_type(upstream_content_type);
+    if upstream_body_is_unexpected_html(upstream_content_type, file_mimetype) && !file_is_canvas {
         return Err(ApiError::Internal(
             "Slack file download returned an HTML page instead of the file contents".to_owned(),
         ));
     }
+    if (file_is_html || file_is_canvas) && is_slack_login_redirect_url(upstream.url()) {
+        return Err(ApiError::Internal(
+            "Slack file download redirected to a Slack web/login page".to_owned(),
+        ));
+    }
 
     let upstream_content_length = upstream.headers().get(header::CONTENT_LENGTH).cloned();
-    let mut response = Body::from_stream(upstream.bytes_stream()).into_response();
+    let body = if file_is_canvas && upstream_is_html {
+        let mut stream = upstream.bytes_stream();
+        let mut peeked_chunks = Vec::new();
+        let mut peeked_len = 0usize;
+        while peeked_len < CANVAS_LOGIN_PEEK_BYTES {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    peeked_len = peeked_len.saturating_add(chunk.len());
+                    peeked_chunks.push(chunk);
+                }
+                Some(Err(error)) => {
+                    return Err(ApiError::Internal(format!(
+                        "Slack file download failed: {error}"
+                    )));
+                }
+                None => break,
+            }
+        }
+        let mut prefix = Vec::with_capacity(peeked_len.min(CANVAS_LOGIN_PEEK_BYTES));
+        for chunk in &peeked_chunks {
+            let remaining = CANVAS_LOGIN_PEEK_BYTES.saturating_sub(prefix.len());
+            if remaining == 0 {
+                break;
+            }
+            prefix.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+        if html_looks_like_slack_login_page(&prefix) {
+            return Err(ApiError::Internal(
+                "Slack file download returned a Slack login page instead of canvas contents"
+                    .to_owned(),
+            ));
+        }
+        let chained =
+            futures_util::stream::iter(peeked_chunks.into_iter().map(Ok::<_, reqwest::Error>))
+                .chain(stream);
+        Body::from_stream(chained)
+    } else {
+        Body::from_stream(upstream.bytes_stream())
+    };
+
+    let mut response = body.into_response();
     let headers = response.headers_mut();
-    if let Some(value) = file_mimetype.and_then(|value| value.parse().ok()) {
+    if file_is_canvas && upstream_is_html {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+    } else if let Some(value) = file_mimetype.and_then(|value| value.parse().ok()) {
         headers.insert(header::CONTENT_TYPE, value);
     }
     if let Some(value) = upstream_content_length {
@@ -472,7 +540,7 @@ async fn download_slack_file(
         .get("name")
         .or_else(|| file.get("title"))
         .and_then(Value::as_str)
-        .unwrap_or(&file_id);
+        .unwrap_or(file_id);
     if let Ok(value) = content_disposition_filename(filename).parse::<HeaderValue>() {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
@@ -499,19 +567,32 @@ async fn get_slack_files(
         .channel_id
         .as_deref()
         .expect("validate_slack_files_list_query requires channel_id");
-    let effective_page = slack_files_list_page(&query);
 
     let config = slack_proxy_config()?;
-    let client = http_client();
+    let response =
+        list_authorized_slack_files(&claims, http_client(), config, channel_id, &query).await?;
+    Ok(Json(response))
+}
+
+async fn list_authorized_slack_files(
+    claims: &SlackFileProxyClaims,
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    channel_id: &str,
+    query: &SlackFilesListQuery,
+) -> Result<SlackFilesListResponse, ApiError> {
+    let effective_page = slack_files_list_page(query);
     ensure_slack_channel_allowed(
-        &claims,
+        claims,
         client,
         config,
         channel_id,
         SlackChannelPermission::Download,
     )
     .await?;
-    let mut value = slack_files_list(client, config, channel_id, &query).await?;
+    let channel = slack_channel_info(client, config, channel_id).await?;
+    let channel_is_private = is_private_slack_channel(&channel);
+    let mut value = slack_files_list(client, config, channel_id, query).await?;
     let mut files = Vec::new();
     let mut seen_file_ids = BTreeSet::new();
     let paging = value.get("paging").cloned();
@@ -522,6 +603,11 @@ async fn get_slack_files(
         .map(std::mem::take)
         .unwrap_or_default();
     for file in file_values {
+        if is_huddle_canvas(&file)
+            && (channel_is_private || !huddle_canvas_metadata_is_public(&file))
+        {
+            continue;
+        }
         let Some(file_id) = file.get("id").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };
@@ -535,14 +621,14 @@ async fn get_slack_files(
             .then_with(|| slack_file_id(left).cmp(slack_file_id(right)))
     });
 
-    Ok(Json(SlackFilesListResponse {
+    Ok(SlackFilesListResponse {
         ok: true,
         count: files.len(),
         files,
         page: effective_page,
         paging,
         has_more,
-    }))
+    })
 }
 
 async fn get_slack_file_info(
@@ -572,15 +658,8 @@ async fn authorized_slack_file_info(
     validate_slack_file_id(file_id)?;
 
     let config = slack_proxy_config()?;
-    ensure_slack_channel_allowed(
+    let file = authorized_slack_file_info_with_claims(
         &claims,
-        client,
-        config,
-        channel_id,
-        SlackChannelPermission::Download,
-    )
-    .await?;
-    let file = slack_file_info_with_share_retry(
         client,
         config,
         file_id,
@@ -589,6 +668,30 @@ async fn authorized_slack_file_info(
     )
     .await?;
     Ok((config, file))
+}
+
+async fn authorized_slack_file_info_with_claims(
+    claims: &SlackFileProxyClaims,
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    file_id: &str,
+    channel_id: &str,
+    retry_delays: &[Duration],
+) -> Result<Value, ApiError> {
+    ensure_slack_channel_allowed(
+        claims,
+        client,
+        config,
+        channel_id,
+        SlackChannelPermission::Download,
+    )
+    .await?;
+    let file =
+        slack_file_info_with_share_retry(client, config, file_id, channel_id, retry_delays).await?;
+    if is_huddle_canvas(&file) {
+        ensure_public_huddle_canvas_allowed(client, config, &file, channel_id).await?;
+    }
+    Ok(file)
 }
 
 async fn get_slack_channels(
@@ -1052,18 +1155,263 @@ async fn slack_user_email(
         .map(str::to_owned))
 }
 
-fn upstream_body_is_unexpected_html(
-    upstream_content_type: Option<&str>,
-    file_mimetype: Option<&str>,
-) -> bool {
-    let upstream_is_html = upstream_content_type.is_some_and(|value| {
+fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
         value
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("text/html")
-    });
+    })
+}
+
+fn upstream_body_is_unexpected_html(
+    upstream_content_type: Option<&str>,
+    file_mimetype: Option<&str>,
+) -> bool {
+    let upstream_is_html = is_html_content_type(upstream_content_type);
     let file_is_html = file_mimetype.is_some_and(|value| value.eq_ignore_ascii_case("text/html"));
     upstream_is_html && !file_is_html
+}
+
+fn is_slack_canvas(file: &Value) -> bool {
+    let is_slack_docs = file
+        .get("mimetype")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("application/vnd.slack-docs"));
+    if !is_slack_docs {
+        return false;
+    }
+    let filetype_matches = file
+        .get("filetype")
+        .and_then(Value::as_str)
+        .is_some_and(|value| {
+            value.eq_ignore_ascii_case("quip") || value.eq_ignore_ascii_case("canvas")
+        });
+    let mode_matches = file
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("quip"));
+    filetype_matches || mode_matches
+}
+
+fn is_slack_login_redirect_url(url: &reqwest::Url) -> bool {
+    if let Some(host) = url.host_str() {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let is_slack_host = host == "slack.com"
+            || host == "slack-gov.com"
+            || host.ends_with(".slack.com")
+            || host.ends_with(".slack-gov.com");
+        if is_slack_host && host != "files.slack.com" && host != "files.slack-gov.com" {
+            return true;
+        }
+    }
+    let path = url.path().to_ascii_lowercase();
+    if path == "/signin" || path.starts_with("/signin/") || path.ends_with("/signin") {
+        return true;
+    }
+    url.query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("redir"))
+}
+
+fn html_looks_like_slack_login_page(prefix: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+    if lower.contains("data-qa=\"signin")
+        || lower.contains("data-qa='signin")
+        || lower.contains("slack.com/signin")
+        || lower.contains("slack-gov.com/signin")
+    {
+        return true;
+    }
+    if let Some(title_start) = lower.find("<title")
+        && let Some(tag_end_offset) = lower[title_start..].find('>')
+    {
+        let content_start = title_start + tag_end_offset + 1;
+        let title_slice = match lower[content_start..].find("</title>") {
+            Some(end_offset) => &lower[content_start..content_start + end_offset],
+            None => &lower[content_start..],
+        };
+        if title_slice.trim_start().starts_with("sign in") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_private_slack_channel(channel: &SlackChannel) -> bool {
+    channel.is_private || channel.is_im || channel.is_mpim
+}
+
+fn private_huddle_forbidden() -> ApiError {
+    ApiError::Forbidden(PRIVATE_HUDDLE_FORBIDDEN_MESSAGE.to_owned())
+}
+
+fn non_empty_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn is_huddle_canvas(file: &Value) -> bool {
+    file.get("is_huddle_canvas").and_then(Value::as_bool) == Some(true)
+        || non_empty_string_field(file, "huddle_summary_id").is_some()
+        || non_empty_string_field(file, "huddle_transcript_file_id").is_some()
+        || file.get("huddle_date_start").is_some_and(|value| {
+            !value.is_null()
+                && !matches!(value, Value::Bool(false))
+                && !matches!(value, Value::String(text) if text.trim().is_empty())
+        })
+}
+
+fn json_array_non_empty(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn shares_bucket_non_empty(file: &Value, bucket: &str) -> bool {
+    file.get("shares")
+        .and_then(Value::as_object)
+        .and_then(|shares| shares.get(bucket))
+        .and_then(Value::as_object)
+        .is_some_and(|channels| !channels.is_empty())
+}
+
+fn shares_bucket_has_user(file: &Value, bucket: &str, user_id: &str) -> bool {
+    file.get("shares")
+        .and_then(Value::as_object)
+        .and_then(|shares| shares.get(bucket))
+        .and_then(Value::as_object)
+        .is_some_and(|channels| {
+            channels.values().any(|entries| {
+                entries.as_array().is_some_and(|items| {
+                    items.iter().any(|entry| {
+                        entry
+                            .get("share_user_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id == user_id)
+                    })
+                })
+            })
+        })
+}
+
+fn slack_file_in_public_channel(file: &Value, channel_id: &str) -> bool {
+    let in_channels = file
+        .get("channels")
+        .and_then(Value::as_array)
+        .is_some_and(|channels| {
+            channels
+                .iter()
+                .any(|value| value.as_str() == Some(channel_id))
+        });
+    let in_public_shares = file
+        .get("shares")
+        .and_then(Value::as_object)
+        .and_then(|shares| shares.get("public"))
+        .and_then(Value::as_object)
+        .is_some_and(|public| public.contains_key(channel_id));
+    in_channels || in_public_shares
+}
+
+fn extract_huddle_origin_channel_ids(file: &Value) -> BTreeSet<String> {
+    let mut channel_ids = BTreeSet::new();
+    if let Some(title_blocks) = file.get("title_blocks") {
+        let mut stack = vec![title_blocks];
+        while let Some(node) = stack.pop() {
+            match node {
+                Value::Array(items) => {
+                    for item in items {
+                        stack.push(item);
+                    }
+                }
+                Value::Object(map) => {
+                    if map.get("type").and_then(Value::as_str) == Some("channel")
+                        && let Some(channel_id) = map
+                            .get("channel_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                    {
+                        channel_ids.insert(channel_id.to_owned());
+                    }
+                    for value in map.values() {
+                        stack.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(title) = file.get("title").and_then(Value::as_str) {
+        static TITLE_CHANNEL_RE: OnceLock<Regex> = OnceLock::new();
+        let regex = TITLE_CHANNEL_RE.get_or_init(|| {
+            Regex::new(r"(?:<|&lt;)#([CDG][A-Z0-9]{8,})(?:[|>]|&gt;)")
+                .expect("title channel regex is valid")
+        });
+        for captures in regex.captures_iter(title) {
+            if let Some(matched) = captures.get(1) {
+                channel_ids.insert(matched.as_str().to_owned());
+            }
+        }
+    }
+    channel_ids
+}
+
+fn huddle_canvas_metadata_is_public(file: &Value) -> bool {
+    if file.get("is_public").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if json_array_non_empty(file, "ims") || shares_bucket_has_user(file, "private", "USLACKBOT") {
+        return false;
+    }
+    let has_public_slackbot_share = shares_bucket_has_user(file, "public", "USLACKBOT");
+    if !has_public_slackbot_share {
+        if file.get("canvas_creator_id").and_then(Value::as_str) == Some("USLACKBOT") {
+            return false;
+        }
+        if json_array_non_empty(file, "groups")
+            || shares_bucket_non_empty(file, "private")
+            || file
+                .get("private_channels_with_file_access_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn ensure_public_huddle_canvas_allowed(
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    file: &Value,
+    channel_id: &str,
+) -> Result<(), ApiError> {
+    let channel = slack_channel_info(client, config, channel_id).await?;
+    if is_private_slack_channel(&channel) {
+        return Err(private_huddle_forbidden());
+    }
+    if !slack_file_in_public_channel(file, channel_id) || !huddle_canvas_metadata_is_public(file) {
+        return Err(private_huddle_forbidden());
+    }
+    for origin_id in extract_huddle_origin_channel_ids(file) {
+        if validate_slack_channel_id(&origin_id).is_err() {
+            return Err(private_huddle_forbidden());
+        }
+        let origin_channel = match slack_channel_info(client, config, &origin_id).await {
+            Ok(channel) => channel,
+            Err(_) => return Err(private_huddle_forbidden()),
+        };
+        if is_private_slack_channel(&origin_channel) {
+            return Err(private_huddle_forbidden());
+        }
+    }
+    Ok(())
 }
 
 struct CachedSlackValue<T> {
@@ -3734,6 +4082,751 @@ mod tests {
         assert!(
             matches!(replies, ApiError::BadRequest(message) if message == "Slack conversations.replies failed: thread_not_found")
         );
+        server.abort();
+    }
+
+    fn public_ai_huddle_canvas(file_id: &str, origin_channel: &str) -> Value {
+        json!({
+            "id": file_id,
+            "name": "huddle-notes.html",
+            "title": format!("Huddle notes: <#{origin_channel}|engineering>"),
+            "title_blocks": [
+                {
+                    "type": "rich_text",
+                    "elements": [
+                        {
+                            "type": "rich_text_section",
+                            "elements": [
+                                {"type": "text", "text": "Huddle notes: "},
+                                {"type": "channel", "channel_id": origin_channel}
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "mode": "quip",
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "USLACKBOT",
+            "is_public": true,
+            "channels": [origin_channel],
+            "groups": [],
+            "ims": [],
+            "shares": {
+                "public": {
+                    origin_channel: [{"ts": "1700000000.000100", "share_user_id": "USLACKBOT"}]
+                }
+            },
+            "dm_mpdm_users_with_file_access": [
+                {"user_id": "U111111111", "access": "write"}
+            ]
+        })
+    }
+
+    #[test]
+    fn recognizes_slack_canvas_and_huddle_canvas_metadata() {
+        assert!(is_slack_canvas(&json!({
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip"
+        })));
+        assert!(is_slack_canvas(&json!({
+            "mimetype": "APPLICATION/VND.SLACK-DOCS",
+            "filetype": "canvas"
+        })));
+        assert!(is_slack_canvas(&json!({
+            "mimetype": "application/vnd.slack-docs",
+            "mode": "quip"
+        })));
+        assert!(!is_slack_canvas(&json!({
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "text",
+            "mode": "hosted"
+        })));
+        assert!(!is_slack_canvas(&json!({
+            "mimetype": "application/pdf",
+            "filetype": "quip"
+        })));
+
+        assert!(is_huddle_canvas(&json!({"is_huddle_canvas": true})));
+        assert!(is_huddle_canvas(&json!({"huddle_summary_id": "SUM123"})));
+        assert!(is_huddle_canvas(
+            &json!({"huddle_transcript_file_id": "F123456789"})
+        ));
+        assert!(is_huddle_canvas(&json!({"huddle_date_start": 1700000000})));
+        assert!(!is_huddle_canvas(&json!({
+            "is_huddle_canvas": false,
+            "huddle_summary_id": "",
+            "huddle_transcript_file_id": "   ",
+            "huddle_date_start": null
+        })));
+    }
+
+    #[test]
+    fn detects_slack_login_redirect_urls_and_login_html_bodies() {
+        for blocked in [
+            "https://slack.com/signin",
+            "https://workspace.slack.com/files/T1/F1",
+            "https://app.slack.com/client/T1/C1",
+            "https://workspace.slack-gov.com/signin?redir=%2Ffiles",
+            "https://files.slack.com/signin",
+            "https://files.slack.com/files-pri/T1-F1/doc?redir=%2Ffiles",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(is_slack_login_redirect_url(&url), "{blocked}");
+        }
+        for allowed in [
+            "https://files.slack.com/files-pri/T1-F1/download/canvas.html",
+            "https://files.slack-gov.com/files-pri/T1-F1/download/canvas.html",
+            "http://127.0.0.1:8080/canvas.html",
+        ] {
+            let url = reqwest::Url::parse(allowed).unwrap();
+            assert!(!is_slack_login_redirect_url(&url), "{allowed}");
+        }
+
+        for login_html in [
+            "<!doctype html><html><head><title>Sign in | Slack</title></head></html>",
+            "<div data-qa=\"signin_button\">Sign in</div>",
+            "<form action=\"https://slack.com/signin\"></form>",
+            "<form action=\"https://slack-gov.com/signin\"></form>",
+        ] {
+            assert!(
+                html_looks_like_slack_login_page(login_html.as_bytes()),
+                "{login_html}"
+            );
+        }
+        assert!(!html_looks_like_slack_login_page(
+            b"<html><head><title>Huddle notes: #engineering</title></head><body><p>Agenda</p></body></html>"
+        ));
+    }
+
+    #[tokio::test]
+    async fn canvas_download_streams_html_and_preserves_login_and_non_canvas_guards() {
+        let large_canvas_body = format!(
+            "<html><head><title>Huddle notes</title></head><body><p>{}</p></body></html>",
+            "action-item ".repeat(1024)
+        );
+        let expected_large_body = large_canvas_body.clone();
+        let app = axum::Router::new()
+            .route(
+                "/canvas-ok",
+                axum::routing::get(move || {
+                    let body = large_canvas_body.clone();
+                    async move {
+                        let half = body.len() / 2;
+                        let part1 = axum::body::Bytes::from(body[..half].to_owned());
+                        let part2 = axum::body::Bytes::from(body[half..].to_owned());
+                        let stream = futures_util::stream::iter([
+                            Ok::<_, std::io::Error>(part1),
+                            Ok::<_, std::io::Error>(part2),
+                        ]);
+                        (
+                            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                            Body::from_stream(stream),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/canvas-login-redirect",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/signin") }),
+            )
+            .route(
+                "/canvas-redir-query",
+                axum::routing::get(|| async {
+                    axum::response::Redirect::temporary("/workspace?redir=%2Ffiles")
+                }),
+            )
+            .route(
+                "/signin",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body>Please sign in</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/workspace",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body>Workspace gate</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/canvas-login-body",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><head><title>Sign in | Slack</title></head><body data-qa=\"signin\"></body></html>",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let canvas_file = json!({
+            "id": "F710000001",
+            "name": "Huddle notes.html",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "mode": "quip"
+        });
+        let response = download_slack_file_from_url(
+            http_client(),
+            "test-token",
+            &canvas_file,
+            "F710000001",
+            &format!("http://{address}/canvas-ok"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "attachment; filename=\"Huddle_notes.html\""
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(bytes.to_vec()).unwrap(),
+            expected_large_body
+        );
+
+        // Redirected login pages are rejected for both canvases and text/html files.
+        for path in ["/canvas-login-redirect", "/canvas-redir-query"] {
+            let err = download_slack_file_from_url(
+                http_client(),
+                "test-token",
+                &canvas_file,
+                "F710000001",
+                &format!("http://{address}{path}"),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ApiError::Internal(_)), "{path}: {err:?}");
+        }
+        let html_file = json!({"id": "F710000002", "mimetype": "text/html"});
+        assert!(matches!(
+            download_slack_file_from_url(
+                http_client(),
+                "test-token",
+                &html_file,
+                "F710000002",
+                &format!("http://{address}/canvas-login-redirect"),
+            )
+            .await
+            .unwrap_err(),
+            ApiError::Internal(_)
+        ));
+
+        // Login HTML body served with 200 OK is rejected for canvases.
+        assert!(matches!(
+            download_slack_file_from_url(
+                http_client(),
+                "test-token",
+                &canvas_file,
+                "F710000001",
+                &format!("http://{address}/canvas-login-body"),
+            )
+            .await
+            .unwrap_err(),
+            ApiError::Internal(_)
+        ));
+
+        // Non-canvas non-HTML files still reject HTML responses.
+        let image_file = json!({"id": "F710000003", "mimetype": "image/png"});
+        assert!(matches!(
+            download_slack_file_from_url(
+                http_client(),
+                "test-token",
+                &image_file,
+                "F710000003",
+                &format!("http://{address}/canvas-ok"),
+            )
+            .await
+            .unwrap_err(),
+            ApiError::Internal(_)
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn enforces_public_only_huddle_canvas_isolation() {
+        const PUB_ORIGIN: &str = "C710000001";
+        const PUB_RESHARE: &str = "C710000002";
+        const PRIV_MEMBER: &str = "G710000001";
+        const PRIV_UNKNOWN: &str = "G710000002";
+        const DM_CHANNEL: &str = "D710000001";
+        const MPIM_CHANNEL: &str = "G710000003";
+
+        let mut public_huddle_reshared = public_ai_huddle_canvas("F720000001", PUB_ORIGIN);
+        public_huddle_reshared["channels"] = json!([PUB_ORIGIN, PUB_RESHARE]);
+        public_huddle_reshared["shares"]["public"][PUB_RESHARE] =
+            json!([{"ts": "1700000001.000100", "share_user_id": "U222222222"}]);
+
+        let mut public_huddle_forwarded_private = public_ai_huddle_canvas("F720000002", PUB_ORIGIN);
+        public_huddle_forwarded_private["groups"] = json!([PRIV_MEMBER]);
+        public_huddle_forwarded_private["private_channels_with_file_access_count"] = json!(1);
+        public_huddle_forwarded_private["shares"]["private"] = json!({
+            PRIV_MEMBER: [{"ts": "1700000002.000100", "share_user_id": "U222222222"}]
+        });
+
+        let private_huddle = json!({
+            "id": "F720000003",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "USLACKBOT",
+            "is_public": false,
+            "channels": [],
+            "groups": [PRIV_MEMBER],
+            "ims": [],
+            "shares": {
+                "private": {
+                    PRIV_MEMBER: [{"ts": "1700000003.000100", "share_user_id": "USLACKBOT"}]
+                }
+            }
+        });
+
+        let normal_private_file = json!({
+            "id": "F720000004",
+            "mimetype": "application/pdf",
+            "filetype": "pdf",
+            "is_public": false,
+            "groups": [PRIV_MEMBER]
+        });
+
+        // Private-channel huddle forwarded into a public channel (bot is member of origin).
+        let private_forwarded_member = json!({
+            "id": "F720000005",
+            "title": format!("Huddle notes: <#{PRIV_MEMBER}|secret>"),
+            "title_blocks": [
+                {"type": "rich_text", "elements": [{"type": "channel", "channel_id": PRIV_MEMBER}]}
+            ],
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "USLACKBOT",
+            "is_public": true,
+            "channels": [PUB_ORIGIN],
+            "groups": [PRIV_MEMBER],
+            "ims": [],
+            "shares": {
+                "public": {
+                    PUB_ORIGIN: [{"ts": "1700000005.000100", "share_user_id": "U222222222"}]
+                },
+                "private": {
+                    PRIV_MEMBER: [{"ts": "1700000004.000100", "share_user_id": "USLACKBOT"}]
+                }
+            }
+        });
+
+        // Private-channel huddle forwarded into a public channel (bot is NOT in origin -> channel_not_found).
+        let private_forwarded_non_member = json!({
+            "id": "F720000006",
+            "title": format!("Huddle notes: &lt;#{PRIV_UNKNOWN}|hidden&gt;"),
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "U222222222",
+            "is_public": true,
+            "channels": [PUB_ORIGIN],
+            "groups": [],
+            "ims": [],
+            "shares": {
+                "public": {
+                    PUB_ORIGIN: [{"ts": "1700000006.000100", "share_user_id": "U222222222"}]
+                }
+            }
+        });
+
+        // Renamed private/DM AI huddle forwarded into a public channel (no title channel reference, no private shares visible).
+        let renamed_dm_huddle_forwarded = json!({
+            "id": "F720000007",
+            "title": "Q4 Sync Notes",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "USLACKBOT",
+            "is_public": true,
+            "channels": [PUB_ORIGIN],
+            "groups": [],
+            "ims": [],
+            "shares": {
+                "public": {
+                    PUB_ORIGIN: [{"ts": "1700000007.000100", "share_user_id": "U222222222"}]
+                }
+            }
+        });
+
+        // DM huddle with ims populated.
+        let dm_huddle_with_ims = json!({
+            "id": "F720000008",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "huddle_summary_id": "SUM999",
+            "canvas_creator_id": "U222222222",
+            "is_public": true,
+            "channels": [PUB_ORIGIN],
+            "ims": [DM_CHANNEL],
+            "shares": {
+                "public": {
+                    PUB_ORIGIN: [{"ts": "1700000008.000100", "share_user_id": "U222222222"}]
+                }
+            }
+        });
+
+        // Manual huddle canvas with private access count > 0.
+        let manual_private_access_huddle = json!({
+            "id": "F720000009",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "huddle_date_start": 1700000000,
+            "canvas_creator_id": "U222222222",
+            "is_public": true,
+            "channels": [PUB_ORIGIN],
+            "groups": [],
+            "ims": [],
+            "private_channels_with_file_access_count": 1,
+            "shares": {
+                "public": {
+                    PUB_ORIGIN: [{"ts": "1700000009.000100", "share_user_id": "U222222222"}]
+                }
+            }
+        });
+
+        // Manual huddle canvas created strictly in a public channel.
+        let manual_public_huddle = json!({
+            "id": "F720000010",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "canvas",
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "U222222222",
+            "is_public": true,
+            "channels": [PUB_ORIGIN],
+            "groups": [],
+            "ims": [],
+            "private_channels_with_file_access_count": 0,
+            "shares": {
+                "public": {
+                    PUB_ORIGIN: [{"ts": "1700000010.000100", "share_user_id": "U222222222"}]
+                }
+            }
+        });
+
+        // Huddle in DM/MPIM with explicit JWT grant.
+        let mpim_huddle = json!({
+            "id": "F720000011",
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "is_huddle_canvas": true,
+            "is_public": true,
+            "channels": [MPIM_CHANNEL]
+        });
+
+        let files_by_id = Arc::new(HashMap::from([
+            ("F720000001".to_owned(), public_huddle_reshared),
+            ("F720000002".to_owned(), public_huddle_forwarded_private),
+            ("F720000003".to_owned(), private_huddle),
+            ("F720000004".to_owned(), normal_private_file),
+            ("F720000005".to_owned(), private_forwarded_member),
+            ("F720000006".to_owned(), private_forwarded_non_member),
+            ("F720000007".to_owned(), renamed_dm_huddle_forwarded),
+            ("F720000008".to_owned(), dm_huddle_with_ims),
+            ("F720000009".to_owned(), manual_private_access_huddle),
+            ("F720000010".to_owned(), manual_public_huddle),
+            ("F720000011".to_owned(), mpim_huddle),
+        ]));
+        let handler_files = files_by_id.clone();
+        let app = axum::Router::new()
+            .route(
+                "/conversations.info",
+                axum::routing::post(
+                    |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                        match form["channel"].as_str() {
+                            PUB_ORIGIN => axum::Json(json!({
+                                "ok": true,
+                                "channel": {"id": PUB_ORIGIN, "is_private": false, "is_member": true}
+                            })),
+                            PUB_RESHARE => axum::Json(json!({
+                                "ok": true,
+                                "channel": {"id": PUB_RESHARE, "is_private": false, "is_member": true}
+                            })),
+                            PRIV_MEMBER => axum::Json(json!({
+                                "ok": true,
+                                "channel": {"id": PRIV_MEMBER, "is_private": true, "is_member": true}
+                            })),
+                            DM_CHANNEL => axum::Json(json!({
+                                "ok": true,
+                                "channel": {"id": DM_CHANNEL, "is_private": false, "is_im": true, "is_member": true}
+                            })),
+                            MPIM_CHANNEL => axum::Json(json!({
+                                "ok": true,
+                                "channel": {"id": MPIM_CHANNEL, "is_private": false, "is_mpim": true, "is_member": true}
+                            })),
+                            _ => axum::Json(json!({"ok": false, "error": "channel_not_found"})),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/files.info",
+                axum::routing::post(
+                    move |axum::Form(form): axum::Form<HashMap<String, String>>| {
+                        let files = handler_files.clone();
+                        async move {
+                            let file = files.get(&form["file"]).cloned().unwrap();
+                            axum::Json(json!({"ok": true, "file": file}))
+                        }
+                    },
+                ),
+            );
+        let (config, server) = spawn_slack_api(app).await;
+        let claims = SlackFileProxyClaims {
+            slack: SlackProxyClaims {
+                upload_channels: vec![],
+                // Even explicit JWT download grants on private/DM/MPIM channels must never expose huddles.
+                download_channels: vec![
+                    PRIV_MEMBER.to_owned(),
+                    DM_CHANNEL.to_owned(),
+                    MPIM_CHANNEL.to_owned(),
+                ],
+                history_channels: vec![],
+            },
+        };
+
+        // Allowed: public huddle in originating channel, re-shared public channel,
+        // public huddle later forwarded to a private channel (read from public channel),
+        // manual public huddle, and normal file in private channel with explicit JWT grant.
+        for (file_id, channel_id) in [
+            ("F720000001", PUB_ORIGIN),
+            ("F720000001", PUB_RESHARE),
+            ("F720000002", PUB_ORIGIN),
+            ("F720000010", PUB_ORIGIN),
+            ("F720000004", PRIV_MEMBER),
+        ] {
+            authorized_slack_file_info_with_claims(
+                &claims,
+                http_client(),
+                &config,
+                file_id,
+                channel_id,
+                &[],
+            )
+            .await
+            .unwrap_or_else(|err| panic!("expected {file_id} in {channel_id} allowed: {err:?}"));
+        }
+
+        // Forbidden: private huddle with explicit JWT grant, public huddle read via private channel,
+        // private-origin huddles forwarded to public channel (member, non-member, renamed),
+        // DM/MPIM huddles, and manual huddle with private channel access.
+        for (file_id, channel_id) in [
+            ("F720000003", PRIV_MEMBER),
+            ("F720000002", PRIV_MEMBER),
+            ("F720000005", PUB_ORIGIN),
+            ("F720000006", PUB_ORIGIN),
+            ("F720000007", PUB_ORIGIN),
+            ("F720000008", PUB_ORIGIN),
+            ("F720000009", PUB_ORIGIN),
+            ("F720000011", MPIM_CHANNEL),
+        ] {
+            let err = authorized_slack_file_info_with_claims(
+                &claims,
+                http_client(),
+                &config,
+                file_id,
+                channel_id,
+                &[],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, ApiError::Forbidden(ref msg) if msg == PRIVATE_HUDDLE_FORBIDDEN_MESSAGE),
+                "expected forbidden huddle error for {file_id} in {channel_id}, got {err:?}"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn files_list_filters_private_and_non_public_huddle_canvases() {
+        const PUB_CHANNEL: &str = "C730000001";
+        const PRIV_CHANNEL: &str = "G730000001";
+
+        let valid_public_huddle = public_ai_huddle_canvas("F730000001", PUB_CHANNEL);
+        let non_public_huddle = json!({
+            "id": "F730000002",
+            "created": 100,
+            "is_huddle_canvas": true,
+            "is_public": false,
+            "channels": [PUB_CHANNEL]
+        });
+        let forwarded_private_huddle = json!({
+            "id": "F730000003",
+            "created": 101,
+            "is_huddle_canvas": true,
+            "canvas_creator_id": "USLACKBOT",
+            "is_public": true,
+            "channels": [PUB_CHANNEL],
+            "shares": {
+                "public": {
+                    PUB_CHANNEL: [{"ts": "1.0", "share_user_id": "U222222222"}]
+                }
+            }
+        });
+        let dm_ims_huddle = json!({
+            "id": "F730000004",
+            "created": 102,
+            "huddle_transcript_file_id": "F999999999",
+            "is_public": true,
+            "ims": ["D730000001"],
+            "channels": [PUB_CHANNEL]
+        });
+        let private_slackbot_huddle = json!({
+            "id": "F730000005",
+            "created": 103,
+            "is_huddle_canvas": true,
+            "is_public": true,
+            "shares": {
+                "public": {
+                    PUB_CHANNEL: [{"ts": "1.0", "share_user_id": "USLACKBOT"}]
+                },
+                "private": {
+                    PRIV_CHANNEL: [{"ts": "1.0", "share_user_id": "USLACKBOT"}]
+                }
+            }
+        });
+        let normal_file = json!({
+            "id": "F730000006",
+            "created": 104,
+            "mimetype": "application/pdf",
+            "filetype": "pdf"
+        });
+        let regular_canvas = json!({
+            "id": "F730000007",
+            "created": 105,
+            "mimetype": "application/vnd.slack-docs",
+            "filetype": "quip",
+            "is_huddle_canvas": false
+        });
+
+        let public_files = json!([
+            valid_public_huddle,
+            non_public_huddle,
+            forwarded_private_huddle,
+            dm_ims_huddle,
+            private_slackbot_huddle,
+            normal_file,
+            regular_canvas
+        ]);
+        let private_files = json!([
+            public_ai_huddle_canvas("F730000008", PRIV_CHANNEL),
+            {"id": "F730000009", "created": 104, "mimetype": "application/pdf"},
+            {"id": "F730000010", "created": 105, "mimetype": "application/vnd.slack-docs", "filetype": "quip"}
+        ]);
+
+        let app = axum::Router::new()
+            .route(
+                "/conversations.info",
+                axum::routing::post(
+                    |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                        let is_private = form["channel"] == PRIV_CHANNEL;
+                        axum::Json(json!({
+                            "ok": true,
+                            "channel": {
+                                "id": form["channel"],
+                                "is_private": is_private,
+                                "is_member": true
+                            }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/files.list",
+                axum::routing::post(
+                    move |axum::Form(form): axum::Form<HashMap<String, String>>| {
+                        let public_files = public_files.clone();
+                        let private_files = private_files.clone();
+                        async move {
+                            let files = if form["channel"] == PRIV_CHANNEL {
+                                private_files
+                            } else {
+                                public_files
+                            };
+                            axum::Json(json!({"ok": true, "files": files}))
+                        }
+                    },
+                ),
+            );
+        let (config, server) = spawn_slack_api(app).await;
+        let claims = SlackFileProxyClaims {
+            slack: SlackProxyClaims {
+                upload_channels: vec![],
+                download_channels: vec![PRIV_CHANNEL.to_owned()],
+                history_channels: vec![],
+            },
+        };
+
+        let public_list = list_authorized_slack_files(
+            &claims,
+            http_client(),
+            &config,
+            PUB_CHANNEL,
+            &SlackFilesListQuery {
+                channel_id: Some(PUB_CHANNEL.to_owned()),
+                limit: None,
+                page: None,
+            },
+        )
+        .await
+        .unwrap();
+        let public_ids: Vec<&str> = public_list
+            .files
+            .iter()
+            .filter_map(|file| file.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(public_ids, vec!["F730000007", "F730000006", "F730000001"]);
+        assert_eq!(public_list.count, 3);
+
+        let private_list = list_authorized_slack_files(
+            &claims,
+            http_client(),
+            &config,
+            PRIV_CHANNEL,
+            &SlackFilesListQuery {
+                channel_id: Some(PRIV_CHANNEL.to_owned()),
+                limit: None,
+                page: None,
+            },
+        )
+        .await
+        .unwrap();
+        let private_ids: Vec<&str> = private_list
+            .files
+            .iter()
+            .filter_map(|file| file.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(private_ids, vec!["F730000010", "F730000009"]);
+        assert_eq!(private_list.count, 2);
+
         server.abort();
     }
 }
