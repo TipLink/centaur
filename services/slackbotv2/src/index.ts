@@ -67,6 +67,7 @@ import {
   isRetryableSessionApiError,
   isSessionPrincipalAdmissionDenied,
   isSlackFileUrl,
+  isSlackLoginRedirectUrl,
   NON_SLACK_FILE_URL_ERROR,
   openSessionEventStream,
   renderRetryDelayMs,
@@ -79,7 +80,10 @@ import {
   SESSION_USER_INPUT_REQUESTED_EVENT,
   SESSION_USER_INPUT_RESOLVED_EVENT,
   sessionStreamError,
+  shouldSkipSlackHuddleAttachment,
+  SLACK_FILE_LOGIN_REDIRECT_ERROR,
   slackApiTimeoutMs,
+  slackAttachmentChannelContext,
   SCHEDULE_CANCEL_ACTION,
   WORKFLOW_ACTION_PREFIX,
   workflowActionFeedback,
@@ -5240,6 +5244,7 @@ async function slackApiMessageFromSlack(
       options,
       message,
       rawCurrent,
+      currentMessage.threadId,
       attachmentsAlreadyProvided
     ),
     author: {
@@ -5272,9 +5277,13 @@ async function slackApiAttachmentsFromFiles(
   options: SlackbotV2Options,
   message: Record<string, unknown>,
   rawCurrent: Record<string, unknown>,
+  threadId: string,
   alreadyProvided = false
 ): Promise<SlackbotV2ApiAttachment[]> {
-  const files = slackFiles(message)
+  const channelContext = slackAttachmentChannelContext(message, rawCurrent, threadId)
+  const files = slackFiles(message).filter(
+    file => !shouldSkipSlackHuddleAttachment(file, channelContext)
+  )
   if (files.length === 0) return []
   const teamId =
     stringField(message.team)
@@ -5347,6 +5356,9 @@ async function fetchSlackFile(options: SlackbotV2Options, url: string): Promise<
     )
     if (!response.ok) {
       throw new Error(`failed to fetch Slack file: ${response.status} ${response.statusText}`)
+    }
+    if (isSlackLoginRedirectUrl(response.url)) {
+      throw new Error(SLACK_FILE_LOGIN_REDIRECT_ERROR)
     }
     const body = await withSlackApiTimeout(options, 'read Slack file', () =>
       response.arrayBuffer()
