@@ -488,7 +488,13 @@ impl Fixture {
     }
 
     fn turn_token(&self, principal: i64, requester: Option<i64>, now: i64) -> String {
-        turn_token(&self.turn_signer, principal, requester, now)
+        turn_token(
+            &self.turn_signer,
+            principal,
+            requester,
+            "exe_integration",
+            now,
+        )
     }
 }
 
@@ -939,6 +945,9 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
     );
     let claims = decode_sandbox_token(&secrets[0]);
     assert_eq!(claims["sandbox_id"], f.name("proxy"));
+    for field in ["binding", "thread_key", "execution_id", "requester"] {
+        assert!(claims.get(field).is_none(), "{field}");
+    }
     assert_eq!(
         claims["capabilities"],
         json!([
@@ -1043,6 +1052,7 @@ fn turn_token(
     signer: &TurnTokenSigner,
     principal: i64,
     requester: Option<i64>,
+    execution: &str,
     now: i64,
 ) -> String {
     let (token, _) = signer
@@ -1052,7 +1062,7 @@ fn turn_token(
                 fallback_principal: None,
                 requester: requester.map(|id| centaur_console_db::oid("prn", id)),
                 thread_key: "slack:T1:C1:1.2".to_owned(),
-                execution_id: "exe_integration".to_owned(),
+                execution_id: execution.to_owned(),
                 tools: ToolPolicy::default(),
             },
             now,
@@ -1128,6 +1138,9 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
     assert_eq!(claims["binding"], "codemode");
     assert_eq!(claims["proxy_id"], "");
     assert_eq!(claims["sandbox_id"], "codemode");
+    assert_eq!(claims["thread_key"], "slack:T1:C1:1.2");
+    assert_eq!(claims["execution_id"], "exe_integration");
+    assert!(claims.get("requester").is_none());
     assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
     assert_eq!(
         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
@@ -1136,11 +1149,22 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
 
     // The requester comes from the token and contributes only
     // always-available OAuth wrappers, exactly as on a proxy sync.
-    let requester_token = f.turn_token(principal, Some(requester), now());
+    // The turn expires before the end of the current signing window.
+    let issued = now() - centaur_codemode_protocol::token::TTL_SECS + 100;
+    let requester_token = f.turn_token(principal, Some(requester), issued);
     let (status, with_requester) = f
         .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&requester_token), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{with_requester}");
+    let delegated = decode_sandbox_token(codemode_sandbox_secret(&with_requester));
+    assert_eq!(
+        delegated["exp"],
+        issued + centaur_codemode_protocol::token::TTL_SECS
+    );
+    assert_eq!(
+        delegated["requester"],
+        centaur_console_db::oid("prn", requester)
+    );
     let mut hosts = secret_hosts(&with_requester);
     hosts.sort();
     assert_eq!(
@@ -1286,6 +1310,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
     // Slack channels are unioned, while sessions.read (from bot) and
     // console.delegate are NOT granted on named-bot DM tokens.
     let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
+    assert_eq!(claims["sub"], centaur_console_db::oid("prn", user));
+    assert!(claims.get("requester").is_none());
     let caps: Vec<&str> = claims["capabilities"]
         .as_array()
         .unwrap()
@@ -1512,7 +1538,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
     // A missing, expired, foreign-key, or malformed tenant token is refused.
     let (private, _) = testing::pair();
     let other_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
-    let other_key = turn_token(&other_signer, principal, None, now());
+    let other_key = turn_token(&other_signer, principal, None, "exe_integration", now());
     let expired = f.turn_token(principal, None, now() - TTL_SECS - 120);
     for tenant_token in [
         None,
@@ -1628,7 +1654,9 @@ async fn codemode_api_token_is_stable_within_one_window() {
         return;
     };
     let principal = f.principal("codemode-window").await;
-    let token = f.turn_token(principal, None, now());
+    let issued = now();
+    let token = f.turn_token(principal, None, issued);
+    let other = turn_token(&f.turn_signer, principal, None, "exe_other", issued);
     // Two calls can straddle a window boundary; the next pair in the new window
     // proves the property.
     for _ in 0..5 {
@@ -1644,6 +1672,15 @@ async fn codemode_api_token_is_stable_within_one_window() {
             continue;
         }
         assert_eq!(first["secrets"], second["secrets"]);
+        let (status, different) = f
+            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&other), json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(first["config_hash"], different["config_hash"]);
+        assert_ne!(
+            codemode_sandbox_secret(&first),
+            codemode_sandbox_secret(&different)
+        );
         let claims = decode_sandbox_token(codemode_sandbox_secret(&second));
         assert_eq!(
             claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),

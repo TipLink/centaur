@@ -13,11 +13,11 @@
 //! and the delegated-admin rule on every request.
 //!
 //! A Code Mode tenant has no proxy, so its token carries `binding:
-//! "codemode"`, an empty `proxy_id`, and `sandbox_id: "codemode"`. It lives 15
-//! minutes from a per-principal ten-minute window start, so the config hash
-//! iron-proxy sees stays stable inside the window instead of changing on every
-//! refresh.
+//! "codemode"`, an empty `proxy_id`, and `sandbox_id: "codemode"`. It names the
+//! verified turn and expires at the earlier of the turn's expiry and 15 minutes
+//! from the per-principal window start. Refreshes within that window are stable.
 
+use centaur_codemode_protocol::token::TurnClaims;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -54,7 +54,7 @@ const PROXY_TOKEN_WINDOW: i64 = 86_400;
 const PROXY_TOKEN_LIFETIME: i64 = 259_200;
 
 #[derive(Serialize)]
-struct SandboxTokenClaims {
+struct SandboxTokenClaims<'a> {
     iss: &'static str,
     aud: &'static str,
     iat: i64,
@@ -62,11 +62,20 @@ struct SandboxTokenClaims {
     sub: String,
     sandbox_id: String,
     proxy_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binding: Option<&'static str>,
+    #[serde(flatten)]
+    turn: Option<CodeModeBinding<'a>>,
     capabilities: Vec<&'static str>,
     slack: SlackChannels,
     console_delegate: bool,
+}
+
+#[derive(Serialize)]
+struct CodeModeBinding<'a> {
+    binding: &'static str,
+    thread_key: &'a str,
+    execution_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -80,7 +89,7 @@ struct SlackChannels {
 struct SandboxToken<'a> {
     sandbox_id: &'a str,
     proxy_id: String,
-    binding: Option<&'static str>,
+    turn: Option<CodeModeBinding<'a>>,
     iat: i64,
     exp: i64,
 }
@@ -112,7 +121,7 @@ pub(crate) async fn append_sandbox_token(
     let token = SandboxToken {
         sandbox_id: &proxy.name,
         proxy_id: oid("prx", proxy.id),
-        binding: None,
+        turn: None,
         iat,
         exp: iat + PROXY_TOKEN_LIFETIME,
     };
@@ -128,24 +137,38 @@ pub(crate) async fn append_sandbox_token(
 pub(crate) async fn append_codemode_sandbox_token(
     state: &AppState,
     proxy: &ProxyRecord,
+    claims: &TurnClaims,
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
     let Some(principal_id) = proxy.principal_id else {
         return Ok(());
     };
-    let iat = window_start(&oid("prn", principal_id), now, CODEMODE_TOKEN_WINDOW);
+    let start = window_start(&oid("prn", principal_id), now, CODEMODE_TOKEN_WINDOW);
+    let (iat, exp) = codemode_token_bounds(start, claims.exp);
     let token = SandboxToken {
         sandbox_id: CODEMODE_SANDBOX_ID,
         proxy_id: String::new(),
-        binding: Some(CODEMODE_SYNC_BINDING),
+        turn: Some(CodeModeBinding {
+            binding: CODEMODE_SYNC_BINDING,
+            thread_key: &claims.thread_key,
+            execution_id: &claims.execution_id,
+            requester: claims.requester.as_deref(),
+        }),
         iat,
-        exp: iat + CODEMODE_TOKEN_LIFETIME,
+        exp,
     };
     if let Some(secret) = sandbox_secret(state, proxy, token).await? {
         config.secrets.push(secret);
     }
     Ok(())
+}
+
+// Turn-token verification allows clock skew. A turn that already expired
+// before this window must yield an already-expired credential.
+fn codemode_token_bounds(window_start: i64, turn_exp: i64) -> (i64, i64) {
+    let exp = turn_exp.min(window_start + CODEMODE_TOKEN_LIFETIME);
+    (window_start.min(exp), exp)
 }
 
 /// Builds the injected token secret, or `None` when this deployment does not
@@ -199,7 +222,7 @@ async fn sandbox_secret(
         sub: principal_oid,
         sandbox_id: token.sandbox_id.to_owned(),
         proxy_id: token.proxy_id,
-        binding: token.binding,
+        turn: token.turn,
         capabilities,
         slack: SlackChannels {
             upload_channels: channels.upload,
@@ -240,8 +263,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES, host_rules,
-        window_start,
+        CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES,
+        codemode_token_bounds, host_rules, window_start,
     };
 
     #[test]
@@ -273,6 +296,19 @@ mod tests {
                 CODEMODE_TOKEN_WINDOW
             )
         );
+    }
+
+    #[test]
+    fn turn_expiry_bounds_the_window_even_during_clock_skew() {
+        let start = 10_000;
+        for (turn_exp, expected) in [
+            (start + 901, (start, start + 900)),
+            (start + 1, (start, start + 1)),
+            (start, (start, start)),
+            (start - 1, (start - 1, start - 1)),
+        ] {
+            assert_eq!(codemode_token_bounds(start, turn_exp), expected);
+        }
     }
 
     #[test]

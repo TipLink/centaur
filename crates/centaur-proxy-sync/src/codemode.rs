@@ -56,7 +56,7 @@ pub(crate) async fn tenant_config(
     else {
         return Err(ApiError::not_found("unknown principal"));
     };
-    let config = build_codemode_config(&state, &record, Utc::now().timestamp()).await?;
+    let config = build_codemode_config(&state, &record, &claims, Utc::now().timestamp()).await?;
     let config_value = json!({
         "secrets": config.secrets,
         "transforms": config.transforms,

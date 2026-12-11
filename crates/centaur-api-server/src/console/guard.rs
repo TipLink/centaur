@@ -41,10 +41,7 @@ use crate::{
     auth::{AuthenticatedCaller, CallerClass, Capability, Surface},
     console::{
         http::{ConsoleError, request_origin},
-        sandbox::{
-            SandboxAuthentication, SandboxContext, SandboxJwtConfig, authenticate_sandbox,
-            bearer_token,
-        },
+        sandbox::{SandboxAuthentication, SandboxJwtConfig, authenticate_sandbox, bearer_token},
         session_cookie::ConsoleSession,
     },
     console_session::ConsoleSessionConfig,
@@ -498,10 +495,7 @@ async fn finish(
         request.extensions_mut().insert(SandboxDelegated);
     }
     if let Some(binding) = caller.sandbox().cloned() {
-        request.extensions_mut().insert(SandboxContext {
-            proxy: binding.proxy,
-            claims: binding.claims,
-        });
+        request.extensions_mut().insert(binding);
     }
     request.extensions_mut().insert(caller);
     next.run(request).await

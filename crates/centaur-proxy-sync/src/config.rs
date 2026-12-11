@@ -1,3 +1,4 @@
+use centaur_codemode_protocol::token::TurnClaims;
 use centaur_console_db::{SecretValues, Subject, models::Config, oid};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -24,10 +25,11 @@ pub(crate) async fn build_config(
 pub(crate) async fn build_codemode_config(
     state: &AppState,
     proxy: &ProxyRecord,
+    claims: &TurnClaims,
     now: i64,
 ) -> Result<Config, ApiError> {
     let mut config = assemble_config(state, proxy).await?;
-    append_codemode_sandbox_token(state, proxy, &mut config, now).await?;
+    append_codemode_sandbox_token(state, proxy, claims, &mut config, now).await?;
     Ok(config)
 }
 

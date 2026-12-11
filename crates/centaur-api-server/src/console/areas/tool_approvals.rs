@@ -236,6 +236,7 @@ mod tests {
         }))
         .unwrap();
         SandboxContext {
+            requester: None,
             proxy: proxy.then(|| centaur_console_db::ConsoleProxy {
                 id: 1,
                 name: "sandbox-verified".to_owned(),

@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    struct TestSessionPrincipalRegistrar;
+    pub(super) struct TestSessionPrincipalRegistrar;
 
     #[async_trait]
     impl SessionPrincipalRegistrar for TestSessionPrincipalRegistrar {
@@ -1300,7 +1300,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestBackend {
+    pub(super) struct TestBackend {
         next_id: AtomicU64,
     }
 

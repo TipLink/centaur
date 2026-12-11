@@ -43,7 +43,7 @@ use crate::{
         guard::GuardedRoutes,
         http::{ConsoleError, DataPayload, json_data},
         request::{ConsoleData, ConsoleQuery, nullable_field},
-        sandbox::SandboxContext,
+        sandbox::{SandboxContext, TurnRequester},
     },
 };
 
@@ -3011,8 +3011,18 @@ struct CapabilitiesPayload<'a> {
     sandbox_workflows_write_enabled: bool,
 }
 
+#[derive(Serialize)]
+struct TurnAttestation<'a> {
+    thread_key: &'a centaur_session_core::ThreadKey,
+    execution_id: &'a str,
+    active: bool,
+    requester: Option<TurnRequester>,
+}
+
 #[derive(serde::Serialize)]
 struct PermissionsData<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn: Option<TurnAttestation<'a>>,
     sandbox_id: &'a str,
     proxy_id: String,
     principal_id: String,
@@ -3047,7 +3057,30 @@ async fn sandbox_permissions_show(
         ));
     };
     let record = &permissions.principal;
+    // The verifier accepts this pair only on a Code Mode token.
+    let claims = &context.claims;
+    let turn = if let (Some(thread_key), Some(execution_id)) =
+        (&claims.thread_key, &claims.execution_id)
+    {
+        let active = match state.session_runtime() {
+            Some(runtime) => {
+                runtime
+                    .brain_turn_active(thread_key, execution_id, &claims.sub)
+                    .await
+            }
+            None => false,
+        };
+        Some(TurnAttestation {
+            thread_key,
+            execution_id,
+            active,
+            requester: context.requester,
+        })
+    } else {
+        None
+    };
     let data = PermissionsData {
+        turn,
         sandbox_id: &context.claims.sandbox_id,
         proxy_id: context.claims.proxy_id.clone(),
         principal_id: model::Principal::oid(record.id),

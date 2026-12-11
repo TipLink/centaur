@@ -177,7 +177,11 @@ fn app(fixture: &Fixture) -> Router {
 }
 
 fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&str>) -> Router {
-    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+    build_router_with_app_state(test_state(fixture, disable_admin, create_host))
+}
+
+fn test_state(fixture: &Fixture, disable_admin: bool, create_host: Option<&str>) -> AppState {
+    AppState::unready(ApiAuthConfig::testing("test-secret"))
         .with_console_db(fixture.pool.clone())
         .with_console_write_db(fixture.pool.clone())
         .with_console_session(
@@ -196,8 +200,7 @@ fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&
                 )
                 .unwrap(),
             ),
-        );
-    build_router_with_app_state(state)
+        )
 }
 
 fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: Body) -> Request<Body> {
@@ -1404,6 +1407,255 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+fn codemode_permission_claims(subject: &str) -> Value {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut claims = sandbox_claims("", "codemode", subject, now);
+    claims["binding"] = json!("codemode");
+    claims["exp"] = json!(now + 900);
+    claims
+}
+
+async fn sandbox_permissions(app: &Router, claims: &Value) -> (StatusCode, Value) {
+    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, claims));
+    let response = send(
+        app,
+        request(
+            Method::GET,
+            "/api/v1/sandbox/permissions",
+            &[("authorization", &auth)],
+            Body::empty(),
+        ),
+    )
+    .await;
+    if response.status() == StatusCode::OK {
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    (response.status(), json_body(response).await)
+}
+
+#[tokio::test]
+async fn sandbox_permissions_check_turn_claims_before_attesting() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&f);
+    let subject = f.principal("slack_dm", None, f.admin).await;
+    let subject_oid = oid("prn", subject);
+    let legacy = codemode_permission_claims(&subject_oid);
+    let (status, body) = sandbox_permissions(&app, &legacy).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["data"].get("turn").is_none());
+
+    let key = "slack:C123:10.5";
+    let execution = "request-42";
+    for extra in [
+        json!({"thread_key": key}),
+        json!({"execution_id": execution}),
+        json!({"requester": subject_oid}),
+        json!({"thread_key": null}),
+        json!({"execution_id": null}),
+        json!({"requester": null}),
+        json!({"thread_key": 7, "execution_id": execution}),
+        json!({"thread_key": "bad", "execution_id": execution}),
+        json!({"thread_key": " slack:C:1", "execution_id": execution}),
+        json!({"thread_key": key, "execution_id": 1}),
+        json!({"thread_key": key, "execution_id": ""}),
+        json!({"thread_key": key, "execution_id": "a b"}),
+        json!({"thread_key": key, "execution_id": "a\u{7f}b"}),
+        json!({"thread_key": key, "execution_id": execution, "requester": 7}),
+        json!({"thread_key": key, "execution_id": execution, "requester": null}),
+        json!({"thread_key": key, "execution_id": execution, "requester": "bad"}),
+        json!({"thread_key": key, "execution_id": execution, "requester": oid("prn", i64::MAX)}),
+    ] {
+        let mut claims = legacy.clone();
+        claims
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(
+            sandbox_permissions(&app, &claims).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{extra}"
+        );
+    }
+
+    let (proxy_id, name) = f.proxy(subject).await;
+    let mut proxy = sandbox_claims(
+        &oid("prx", proxy_id),
+        &name,
+        &subject_oid,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
+    let (status, body) = sandbox_permissions(&app, &proxy).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["data"].get("turn").is_none());
+    proxy["thread_key"] = json!(key);
+    proxy["execution_id"] = json!(execution);
+    assert_eq!(
+        sandbox_permissions(&app, &proxy).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut claims = legacy;
+    claims["thread_key"] = json!(key);
+    claims["execution_id"] = json!(execution);
+    let (status, body) = sandbox_permissions(&app, &claims).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["turn"],
+        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null})
+    );
+
+    sqlx::query("UPDATE principals SET slack_user_id = NULL WHERE id = $1")
+        .bind(subject)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    claims["requester"] = json!(subject_oid);
+    let (status, body) = sandbox_permissions(&app, &claims).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["turn"]["requester"],
+        json!({"principal_id": subject_oid, "slack_user_id": null, "slack_team_id": null})
+    );
+    claims["capabilities"] = json!([]);
+    assert_eq!(
+        sandbox_permissions(&app, &claims).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+    use crate::tests::{TestBackend, TestSessionPrincipalRegistrar};
+    use centaur_codemode_protocol::token::{TurnTokenSigner, testing};
+    use centaur_sandbox_core::SandboxSpec;
+    use centaur_session_core::{HarnessType, ThreadKey};
+    use centaur_session_runtime::{SandboxRuntime, SessionRuntime, brain::BrainClient};
+    use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
+    use std::sync::Arc;
+
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let Ok(url) = env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
+        .or_else(|_| env::var("SESSION_SQLX_TEST_DATABASE_URL"))
+    else {
+        assert!(
+            env::var_os("CI").is_none(),
+            "a session test database is required in CI"
+        );
+        eprintln!(
+            "skipping: set SESSION_RUNTIME_TEST_DATABASE_URL or SESSION_SQLX_TEST_DATABASE_URL"
+        );
+        return;
+    };
+    let store = PgSessionStore::connect(&url).await.unwrap();
+    store
+        .run_migrations(TextSearchBackend::Postgres)
+        .await
+        .unwrap();
+
+    let primary = oid(
+        "prn",
+        f.principal("slack_dm", Some("T-owner"), f.admin).await,
+    );
+    let requester = oid(
+        "prn",
+        f.principal("slack_dm", Some("T-requester"), f.admin).await,
+    );
+    let key = ThreadKey::parse(format!("slack:bot:B1:T1:D1:{}", f.unique)).unwrap();
+    let execution = "request-42";
+    let state = test_state(&f, false, None);
+    let app = build_router_with_app_state(state.clone());
+    let mut claims = codemode_permission_claims(&primary);
+    claims["thread_key"] = json!(key);
+    claims["execution_id"] = json!(execution);
+    claims["requester"] = json!(requester);
+    let runtime = SessionRuntime::new(
+        store.clone(),
+        SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+        TestSessionPrincipalRegistrar,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain_url = format!("http://{}", listener.local_addr().unwrap());
+    let (running, status_rx) =
+        tokio::sync::watch::channel(json!({"running": execution, "queued": []}));
+    let expected_thread = key.to_string();
+    let brain_app = Router::new().route(
+        "/v1/threads/{key}",
+        axum::routing::get(
+            move |axum::extract::Path(thread): axum::extract::Path<String>| {
+                assert_eq!(thread, expected_thread);
+                let status = status_rx.borrow().clone();
+                async move { ([(header::CONNECTION, "close")], axum::Json(status)) }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, brain_app).await.unwrap() });
+    let (pem, _) = testing::pair();
+    let brain = BrainClient::new(
+        &brain_url,
+        Arc::new(TurnTokenSigner::from_pem(pem.as_bytes()).unwrap()),
+    )
+    .unwrap();
+    let with_brain = runtime.clone().with_brain(Some(Arc::new(brain)));
+    state.mark_ready(with_brain.clone(), None, None, None);
+    let active = async |claims: &Value| {
+        let (status, body) = sandbox_permissions(&app, claims).await;
+        assert_eq!(status, StatusCode::OK);
+        body["data"]["turn"]["active"].as_bool().unwrap()
+    };
+    assert!(!active(&claims).await); // missing session
+    store
+        .create_or_get_session(
+            &key,
+            &HarnessType::Nanocode,
+            None,
+            json!({}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_iron_control_principal(&key, Some(&primary))
+        .await
+        .unwrap();
+    let (status, body) = sandbox_permissions(&app, &claims).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["turn"],
+        json!({
+            "thread_key": key, "execution_id": execution, "active": true,
+            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T-requester"}
+        })
+    );
+
+    let mut other = claims.clone();
+    other["sub"] = json!(requester);
+    assert!(!active(&other).await);
+    running.send_replace(json!({"running": "request-43", "queued": [execution]}));
+    assert!(!active(&claims).await); // queued behind another execution
+    running.send_replace(json!({"running": null, "queued": []}));
+    assert!(!active(&claims).await); // finished
+    running.send_replace(json!({"running": execution, "queued": []}));
+    state.mark_ready(runtime, None, None, None);
+    assert!(!active(&claims).await); // brain disabled
+    state.mark_ready(with_brain, None, None, None);
+    store
+        .switch_session_harness(&key, &HarnessType::Codex)
+        .await
+        .unwrap();
+    assert!(!active(&claims).await);
+    store
+        .switch_session_harness(&key, &HarnessType::Nanocode)
+        .await
+        .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(!active(&claims).await); // brain unreachable
 }
 
 #[tokio::test]

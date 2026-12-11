@@ -30,6 +30,7 @@ use centaur_console_db::{
     ConsoleProxy, ConsoleUser, ConsoleUserStatus, Principal, decode_oid, find_console_proxy,
     find_console_user, find_principal, oid, slack_bot_home_team,
 };
+use centaur_session_core::ThreadKey;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -116,6 +117,24 @@ pub(crate) struct SandboxClaims {
     /// `codemode` for a tool-host token; empty for a proxy token.
     #[serde(default, deserialize_with = "string_claim")]
     pub(crate) binding: String,
+    #[serde(
+        default,
+        deserialize_with = "present_claim",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) thread_key: Option<ThreadKey>,
+    #[serde(
+        default,
+        deserialize_with = "present_claim",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) execution_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_claim",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) requester: Option<String>,
     #[serde(default)]
     pub(crate) capabilities: Vec<String>,
     #[serde(default)]
@@ -147,6 +166,21 @@ fn string_claim<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D:
     Ok(value.as_str().map(str::to_owned).unwrap_or_default())
 }
 
+// A missing turn claim is optional. An explicitly null one is malformed.
+fn present_claim<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Live Console identity of the requester on a verified turn.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct TurnRequester {
+    principal_id: String,
+    slack_user_id: Option<String>,
+    slack_team_id: Option<String>,
+}
+
 /// What a successfully authenticated sandbox request carries to its handler.
 #[derive(Clone, Debug)]
 pub(crate) struct SandboxBinding {
@@ -154,6 +188,7 @@ pub(crate) struct SandboxBinding {
     /// token.
     pub(crate) proxy: Option<ConsoleProxy>,
     pub(crate) claims: SandboxClaims,
+    pub(crate) requester: Option<TurnRequester>,
 }
 
 impl SandboxBinding {
@@ -218,23 +253,40 @@ pub(crate) async fn authenticate_sandbox(
         return Ok(SandboxAuthentication::InvalidOrMissing);
     };
     let pool = state.console_session_db()?;
-    let (proxy, principal_id) = if claims.binding == CODEMODE_BINDING {
+    let (proxy, principal_id, requester) = if claims.binding == CODEMODE_BINDING {
         if !valid_codemode_claims(&claims) {
             return Ok(SandboxAuthentication::Invalid);
         }
-        let Some(principal_id) = decode_oid("prn", &claims.sub) else {
+        let live_principal = async |principal_oid: &str| {
+            let Some(id) = decode_oid("prn", principal_oid) else {
+                return Ok(None);
+            };
+            find_principal(&pool, id)
+                .await
+                .map_err(|error| ApiError::Internal(error.to_string()))
+        };
+        let Some(subject) = live_principal(&claims.sub).await? else {
             return Ok(SandboxAuthentication::Invalid);
         };
-        // A tool-host token has no proxy row, so the live check is that its
-        // principal still exists.
-        if find_principal(&pool, principal_id)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?
-            .is_none()
-        {
-            return Ok(SandboxAuthentication::Invalid);
-        }
-        (None, Some(principal_id))
+        let principal_id = subject.id;
+        let requester = match claims.requester.as_deref() {
+            None => None,
+            Some(requester_oid) => {
+                let principal = if requester_oid == claims.sub {
+                    subject
+                } else if let Some(principal) = live_principal(requester_oid).await? {
+                    principal
+                } else {
+                    return Ok(SandboxAuthentication::Invalid);
+                };
+                Some(TurnRequester {
+                    principal_id: requester_oid.to_owned(),
+                    slack_user_id: principal.slack_user_id,
+                    slack_team_id: principal.slack_team_id,
+                })
+            }
+        };
+        (None, Some(principal_id), requester)
     } else {
         let Some(proxy) = find_console_proxy(&pool, &claims.proxy_id)
             .await
@@ -246,7 +298,7 @@ pub(crate) async fn authenticate_sandbox(
             return Ok(SandboxAuthentication::Invalid);
         }
         let principal_id = proxy.principal_id;
-        (Some(proxy), principal_id)
+        (Some(proxy), principal_id, None)
     };
 
     let capabilities: Vec<Capability> = claims
@@ -269,6 +321,7 @@ pub(crate) async fn authenticate_sandbox(
     );
     caller.attach_sandbox(SandboxBinding {
         proxy,
+        requester,
         claims: claims.clone(),
     });
 
@@ -385,7 +438,18 @@ pub(crate) fn verify_sandbox_token(
     {
         return None;
     }
-    Some(claims)
+    match (&claims.thread_key, &claims.execution_id, &claims.requester) {
+        (None, None, None) => Some(claims),
+        (Some(thread), Some(id), _)
+            if claims.binding == CODEMODE_BINDING
+                && thread.as_str() == thread.as_str().trim()
+                && !id.is_empty()
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(claims)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -563,6 +627,9 @@ mod tests {
             sandbox_id: "sandbox-name".to_owned(),
             proxy_id: oid("prx", 9),
             binding: String::new(),
+            thread_key: None,
+            execution_id: None,
+            requester: None,
             capabilities: Vec::new(),
             slack: Default::default(),
             console_delegate: false,
@@ -630,6 +697,7 @@ mod tests {
         assert_eq!(
             SandboxBinding {
                 proxy: None,
+                requester: None,
                 claims: claims.clone(),
             }
             .principal_id(),
