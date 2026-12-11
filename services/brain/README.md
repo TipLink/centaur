@@ -194,7 +194,19 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
   (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
   `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
-- `OPENAI_BASE_URL` — optional API base override, from `brain.openaiBaseUrl`.
+- `CODEX_AUTH_MODE` defaults to `api_key`. In `access_token` mode, configure
+  `HTTPS_PROXY` for `chatgpt.com` and leave `OPENAI_BASE_URL` unset. The brain
+  sends stateless Responses requests over HTTPS with SSE and full history
+  replay. The proxy supplies the subscription bearer and account ID. The brain
+  rejects proxy bypasses on startup and rejects requests with local credentials,
+  redirects or a different destination. Authentication failures end the turn.
+  Claude uses its own `BRAIN_ANTHROPIC_AUTH_MODE` independently.
+- `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
+  for enabled activity summaries. Set it via a single Secret key reference.
+  It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,
+  `https://api.openai.com/v1`. An empty override disables summaries. Omitting
+  the override preserves the existing `OPENAI_API_KEY` and base URL behavior.
+- `OPENAI_BASE_URL` — optional API base override in API key mode, from `brain.openaiBaseUrl`.
   Empty uses the provider default, `https://api.openai.com/v1`, and nanocode
   calls its Responses API over HTTPS with SSE (`{base}/responses`,
   `Accept: text/event-stream`).
@@ -209,9 +221,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   built by an init container would also work, but this needs no writable volume,
   no extra container, and no file assembly.
 
-Model traffic goes directly over HTTPS. Production model egress should go
-through a dedicated iron-proxy with a model-only principal; that is a
-follow-up, not part of this deployment wiring.
+For subscription egress, use a dedicated iron-proxy with a model-only
+principal. Restrict network access to that proxy and the internal services
+the brain calls. Keep model credentials out of hand environments.
 
 ## Chart
 

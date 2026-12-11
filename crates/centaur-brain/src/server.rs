@@ -515,7 +515,8 @@ mod tests {
                 database_url: None,
                 default_model: "luna".into(),
                 thinking: "low".into(),
-                openai_base_url: Some(model_url.into()),
+                openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
+                    .unwrap(),
                 anthropic_base_url: Some(model_url.into()),
                 anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
                 gemini_base_url: Some(model_url.into()),
