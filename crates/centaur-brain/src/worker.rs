@@ -644,6 +644,9 @@ impl Thread {
         goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
+        let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
+            .await
+            .map_err(|err| SubmitError::Internal(err.to_owned()))?;
         let running = self.running().await.map_err(|error| internal(&error))?;
         // The turn's Code Mode token lives in its own record, and only there:
         // nanocode stores, resumes, and retires it with this turn. A retry of
