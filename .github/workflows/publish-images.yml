@@ -103,6 +103,8 @@ jobs:
             centaur-company-context \
             centaur-proxy-sync \
             centaur-codemode \
+            centaur-brain \
+            centaur-hand \
             centaur-token-broker \
             centaur-slackbotv2 \
             centaur-linearbot \
@@ -266,6 +268,8 @@ jobs:
           - image: centaur-company-context
           - image: centaur-proxy-sync
           - image: centaur-codemode
+          - image: centaur-brain
+          - image: centaur-hand
           - image: centaur-token-broker
           - image: centaur-slackbotv2
           - image: centaur-linearbot
@@ -439,6 +443,8 @@ jobs:
           company-context	centaur-company-context
           proxy-sync	centaur-proxy-sync
           codemode	centaur-codemode
+          brain	centaur-brain
+          hand	centaur-hand
           token-broker	centaur-token-broker
           slackbotv2	centaur-slackbotv2
           sandbox	centaur-agent

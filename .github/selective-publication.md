@@ -24,16 +24,16 @@ within RUN commands. After publication, lock the images in infra using the
 successful run URL and exact signed publisher head.
 
 The AWS descriptor covers api-rs, company-context, proxy-sync, codemode,
-token-broker, slackbotv2, sandbox (the agent image), and iron-proxy. Publication
+token-broker, brain, hand, slackbotv2, sandbox (the agent image), and iron-proxy. Publication
 also builds linearbot, discordbot, githubbot, and teamsbot. An upstream revision
-change requires a full build of all 12 images.
+change requires a full build of all 14 images.
 
-The first five components use their named stages in the root `Dockerfile.rust`.
+The first seven components use their named stages in the root `Dockerfile.rust`.
 The api-rs stage serves the Console web bundle. The agent uses the `sandbox`
 stage of `services/sandbox/Dockerfile`. Each remaining image uses the final
 stage of its service Dockerfile. Both publication and PR validation build Code
 Mode and agent for linux/amd64 and linux/arm64. Changes to `Dockerfile.rust`
-invalidate all five Rust recipes. BuildKit also tracks each target's source
+invalidate all seven named stages. BuildKit also tracks each target's source
 inputs, including `connectors/` for Code Mode and agent.
 
 The descriptor records the runnable ARM child digest. The AWS lock generator

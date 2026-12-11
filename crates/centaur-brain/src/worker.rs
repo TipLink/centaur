@@ -64,6 +64,13 @@ const DURABLE_KEY: &str = "centaur.durable";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum AnthropicAuthMode {
+    ApiKey,
+    SubscriptionProxy,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub database_url: Option<String>,
@@ -71,6 +78,7 @@ pub struct Config {
     pub thinking: String,
     pub openai_base_url: Option<String>,
     pub anthropic_base_url: Option<String>,
+    pub anthropic_auth_mode: AnthropicAuthMode,
     pub gemini_base_url: Option<String>,
     /// The Code Mode tools every thread gets.
     pub code_mode: Arc<CodeMode>,
@@ -195,6 +203,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         thinking: config.thinking.parse()?,
         openai_base_url: config.openai_base_url,
         anthropic_base_url: config.anthropic_base_url,
+        anthropic_auth_mode: config.anthropic_auth_mode,
         gemini_base_url: config.gemini_base_url,
         code_mode: config.code_mode,
         hands: config.hands,
@@ -235,6 +244,7 @@ struct Brain {
     thinking: Thinking,
     openai_base_url: Option<String>,
     anthropic_base_url: Option<String>,
+    anthropic_auth_mode: AnthropicAuthMode,
     gemini_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
@@ -551,6 +561,7 @@ impl Brain {
             )?)
             .claude(claude(
                 self.anthropic_base_url.as_deref(),
+                self.anthropic_auth_mode,
                 Arc::clone(&instructions),
             ))
             .google(google(self.gemini_base_url.as_deref()))
@@ -1250,18 +1261,37 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
+fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
+    let base = base_url
+        .unwrap_or("https://api.anthropic.com/v1")
+        .trim_end_matches('/');
+    match mode {
+        AnthropicAuthMode::ApiKey => {
+            let key = std::env::var("ANTHROPIC_API_KEY")
+                .unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
+            ClaudeClient::with_api_key(format!("{base}/messages"), key)
+        }
+        AnthropicAuthMode::SubscriptionProxy => ClaudeClient::with_auth_headers(
+            ClaudeClient::http_client(),
+            format!("{base}/messages?beta=true"),
+            Default::default(),
+        )
+        .subscription_compatibility(),
+    }
+}
+
 /// The thread's instructions are the session's project instructions, which
 /// follow the base system prompt. That replaces the environment nanocode
 /// would derive from the process's working directory, which the brain's
 /// agents cannot reach anyway.
-fn claude(base_url: Option<&str>, instructions: Arc<str>) -> ClaudeHarness {
-    let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
-    let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
-        url.trim_end_matches('/')
-    });
+fn claude(
+    base_url: Option<&str>,
+    mode: AnthropicAuthMode,
+    instructions: Arc<str>,
+) -> ClaudeHarness {
     // Without direct tools nanocode runs Claude in Code Mode only, which
     // drops the brain's direct-only tools and sends the model none.
-    ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key))
+    ClaudeHarness::new(claude_client(base_url, mode))
         .direct_tools_for(|_| true)
         .configure(move |builder| {
             Ok(builder.environment(
@@ -1467,6 +1497,57 @@ impl<F: Resident> Route<F> for NoRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subscription_proxy_messages_request() {
+        use axum::{Router, extract::Request, http::StatusCode, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let (send, received) = oneshot::channel();
+        let send = Arc::new(Mutex::new(Some(send)));
+        let app = Router::new().fallback(post(async move |request: Request| {
+            send.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send((request.uri().clone(), request.headers().clone()))
+                .unwrap();
+            StatusCode::BAD_REQUEST
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        tokio::task::spawn_blocking(move || {
+            nanocode_executor::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let client =
+                        claude_client(Some(&base), AnthropicAuthMode::SubscriptionProxy);
+                    assert!(client.uses_subscription());
+                    let request = serde_json::from_value(json!({
+                        "model": "claude-fable-5-2",
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+                    }))
+                    .unwrap();
+                    assert!(client.create(&request).await.is_err());
+                });
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let (uri, headers) = received.await.unwrap();
+        assert_eq!(uri, "/v1/messages?beta=true");
+        assert!(!headers.contains_key("x-api-key"));
+        assert!(!headers.contains_key("authorization"));
+        assert!(
+            headers
+                .get_all("anthropic-beta")
+                .iter()
+                .any(|value| value.to_str().unwrap().contains("oauth-2025-04-20"))
+        );
+    }
 
     #[test]
     fn parse_model_routes_neon_and_gemini_to_antigravity() {

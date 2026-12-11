@@ -602,6 +602,7 @@ dependencies = [
  "base64 0.23.1",
  "centaur-activity-summary",
  "centaur-codemode-protocol",
+ "centaur-session-core",
  "centaur-telemetry",
  "clap",
  "futures-util",

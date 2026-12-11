@@ -11,7 +11,7 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 PLATFORMS = ("linux/amd64", "linux/arm64")
-RUST_TARGETS = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker")
+RUST_TARGETS = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker", "brain", "hand")
 SERVICES = (*RUST_TARGETS, "slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot",
             "agent", "iron-proxy")
 REGISTRY_NAMESPACE = "ghcr.io/tiplink/centaur"
