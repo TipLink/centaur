@@ -610,6 +610,7 @@ dependencies = [
  "nanocode",
  "nanocode-executor",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-partitions",
  "nanocode-store-sql",
  "nanocode-types-core",
