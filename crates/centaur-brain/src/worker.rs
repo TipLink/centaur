@@ -22,6 +22,7 @@ use nanocode::{
     durability::{
         Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
     },
+    http,
     scope::{
         self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
         ScopeError, Wiring, Written,
@@ -71,12 +72,19 @@ pub enum AnthropicAuthMode {
     SubscriptionProxy,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum CodexAuthMode {
+    ApiKey,
+    AccessToken,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub database_url: Option<String>,
     pub default_model: String,
     pub thinking: String,
-    pub openai_base_url: Option<String>,
+    pub openai: OpenAi,
     pub anthropic_base_url: Option<String>,
     pub anthropic_auth_mode: AnthropicAuthMode,
     pub gemini_base_url: Option<String>,
@@ -201,7 +209,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
         default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
-        openai_base_url: config.openai_base_url,
+        openai: config.openai,
         anthropic_base_url: config.anthropic_base_url,
         anthropic_auth_mode: config.anthropic_auth_mode,
         gemini_base_url: config.gemini_base_url,
@@ -242,7 +250,7 @@ struct Brain {
     thread_logs: Arc<ThreadLogs>,
     default_model: ModelSelection,
     thinking: Thinking,
-    openai_base_url: Option<String>,
+    openai: OpenAi,
     anthropic_base_url: Option<String>,
     anthropic_auth_mode: AnthropicAuthMode,
     gemini_base_url: Option<String>,
@@ -555,10 +563,10 @@ impl Brain {
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
         let mut builder = Nanocode::builder()
-            .openai(openai(
-                self.openai_base_url.as_deref(),
-                Arc::clone(&instructions),
-            )?)
+            .openai(CodexHarness::new(self.openai.clone()).configure({
+                let instructions = Arc::clone(&instructions);
+                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
+            }))
             .claude(claude(
                 self.anthropic_base_url.as_deref(),
                 self.anthropic_auth_mode,
@@ -1246,19 +1254,56 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
     }
 }
 
-/// HTTPS SSE: the WebSocket transport does not follow a regional
-/// `OPENAI_BASE_URL`. The thread's instructions follow nanocode's base system
-/// prompt as its additional (developer) instructions.
-fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness, Error> {
-    let key = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "OPENAI_API_KEY".to_owned());
-    let mut builder = OpenAi::builder(key)
-        .transport(nanocode::oai::transport::ResponsesTransport::Https)
-        .websocket_warmup(false);
-    if let Some(base_url) = base_url {
-        builder = builder.api_base_url(base_url.trim_end_matches('/'));
+/// Only Iron Proxy may attach the brokered bearer and matching account ID.
+/// Nanocode requires a host transport layer for gateway-managed auth.
+struct CodexProxy;
+
+impl http::Layer for CodexProxy {
+    fn send<'a>(
+        &'a self,
+        request: http::Request,
+        next: http::Next<'a>,
+    ) -> http::BoxFuture<'a, Result<http::Response, http::Error>> {
+        if request.method != nanocode_http::Method::POST
+            || request.url != "https://chatgpt.com/backend-api/codex/responses"
+            || request.headers.contains_key("authorization")
+            || request.headers.contains_key("chatgpt-account-id")
+        {
+            return Box::pin(async { Err(http::Error::new("invalid subscription proxy request")) });
+        }
+        next.send(request)
     }
-    Ok(CodexHarness::new(builder.build()?)
-        .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
+}
+
+pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
+    let builder = match mode {
+        CodexAuthMode::ApiKey => {
+            let key =
+                std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "OPENAI_API_KEY".to_owned());
+            let mut builder = OpenAi::builder(key);
+            if let Some(base_url) = base_url {
+                builder = builder.api_base_url(base_url.trim_end_matches('/'));
+            }
+            builder
+        }
+        CodexAuthMode::AccessToken => {
+            if base_url.is_some_and(|url| !url.trim().is_empty()) {
+                return Err("CODEX_AUTH_MODE=access_token cannot use OPENAI_BASE_URL".into());
+            }
+            let client = nanocode_http::Client::builder()
+                .https_only(true)
+                .redirect(nanocode_http::redirect::Policy::none())
+                .build()?;
+            OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
+                .http_client(client)
+                .http_layer(CodexProxy)
+        }
+    };
+    // Explicit HTTPS selects full history replay for stateless Responses calls.
+    Ok(builder
+        .transport(nanocode::oai::transport::ResponsesTransport::Https)
+        .websocket_warmup(false)
+        .build()?)
 }
 
 fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
@@ -1497,6 +1542,67 @@ impl<F: Resident> Route<F> for NoRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_access_token_uses_the_subscription_transport_only() {
+        use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
+
+        let client = openai_client(None, CodexAuthMode::AccessToken).unwrap();
+        let config = client.config();
+        assert_eq!(client.auth_mode(), OpenAiAuthMode::ChatGpt);
+        assert_eq!(config.api_base_url, "https://chatgpt.com/backend-api/codex");
+        assert_eq!(config.responses_transport, ResponsesTransport::Https);
+        assert_eq!(config.responses_history, ResponsesHistory::FullReplay);
+        assert!(!config.websocket_warmup && !config.store_responses);
+        assert!(
+            openai_client(Some("https://other.example/v1"), CodexAuthMode::AccessToken).is_err()
+        );
+
+        let api =
+            openai_client(Some("https://regional.example/v1/"), CodexAuthMode::ApiKey).unwrap();
+        assert_eq!(api.auth_mode(), OpenAiAuthMode::ApiKey);
+        assert_eq!(api.config().api_base_url, "https://regional.example/v1");
+    }
+
+    #[tokio::test]
+    async fn codex_proxy_only_forwards_credential_free_responses_posts() {
+        use nanocode::http::{self, Layer};
+        struct Reject;
+        impl http::Sender for Reject {
+            fn send(
+                &self,
+                _: http::Request,
+            ) -> http::BoxFuture<'_, Result<http::Response, http::Error>> {
+                Box::pin(async { Err(http::Error::new("reached proxy")) })
+            }
+        }
+        let request = http::Request {
+            url: "https://chatgpt.com/backend-api/codex/responses".into(),
+            method: nanocode_http::Method::POST,
+            headers: Default::default(),
+            body: Default::default(),
+        };
+        let send = async |req| {
+            CodexProxy
+                .send(req, http::Next::new(&Reject))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(send(request.clone()).await, "reached proxy");
+        for header in ["authorization", "chatgpt-account-id"] {
+            let mut local = request.clone();
+            local.headers.insert(header, "unexpected".parse().unwrap());
+            assert_ne!(send(local).await, "reached proxy");
+        }
+        let mut wrong = request.clone();
+        wrong.url = "https://api.openai.com/v1/responses".into();
+        assert_ne!(send(wrong).await, "reached proxy");
+        let mut wrong = request;
+        wrong.method = nanocode_http::Method::GET;
+        assert_ne!(send(wrong).await, "reached proxy");
+    }
 
     #[tokio::test]
     async fn subscription_proxy_messages_request() {

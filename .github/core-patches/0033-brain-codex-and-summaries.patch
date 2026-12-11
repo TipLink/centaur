@@ -1,0 +1,417 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3f2c1eb8..e8f554d2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -609,6 +609,7 @@ dependencies = [
+  "harness-server",
+  "nanocode",
+  "nanocode-executor",
++ "nanocode-http",
+  "nanocode-partitions",
+  "nanocode-store-sql",
+  "nanocode-types-core",
+diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
+index c704dc29..3ada41ab 100644
+--- a/crates/centaur-brain/Cargo.toml
++++ b/crates/centaur-brain/Cargo.toml
+@@ -18,6 +18,7 @@ futures-util.workspace = true
+ harness-server = { path = "../harness-server" }
+ nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
+ nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
++nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+ nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+ nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+ nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+diff --git a/crates/centaur-brain/src/activity_summary.rs b/crates/centaur-brain/src/activity_summary.rs
+index 85c65081..2eb1df1e 100644
+--- a/crates/centaur-brain/src/activity_summary.rs
++++ b/crates/centaur-brain/src/activity_summary.rs
+@@ -63,12 +63,30 @@ fn from_lookup(
+     if !bool_env("SESSION_ACTIVITY_SUMMARY_ENABLED") {
+         return None;
+     }
+-    let base_url = global_openai_base_url
+-        .map(str::trim)
+-        .filter(|v| !v.is_empty())
+-        .map(ToOwned::to_owned)
+-        .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"))
+-        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
++    // A dedicated summary credential never goes to a general model base URL.
++    // Keep the chart's shared-key behavior when no override is configured.
++    let (base_url, api_key) = match lookup("SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY") {
++        Some(key) => {
++            let key = key.trim();
++            if key.is_empty() {
++                warn!("empty summary credential, skipping activity summaries");
++                return None;
++            }
++            (
++                get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"),
++                key.to_owned(),
++            )
++        }
++        None => (
++            global_openai_base_url
++                .map(str::trim)
++                .filter(|v| !v.is_empty())
++                .map(ToOwned::to_owned)
++                .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL")),
++            get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
++        ),
++    };
++    let base_url = base_url.unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
+     let reasoning_effort = match lookup("SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT") {
+         Some(value) => {
+             let trimmed = value.trim();
+@@ -78,7 +96,7 @@ fn from_lookup(
+     };
+     Some(ActivitySummaryConfig {
+         base_url: base_url.trim_end_matches('/').to_owned(),
+-        api_key: get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
++        api_key,
+         max_facts: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_FACTS", 12) as usize).max(1),
+         max_output_tokens: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_OUTPUT_TOKENS", 128) as u16)
+             .max(16),
+@@ -654,6 +672,45 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn a_dedicated_summary_credential_is_only_sent_to_the_summary_endpoint() {
++        let app = Router::new().route(
++            "/v1/responses",
++            post(
++                |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
++                    assert_eq!(headers["authorization"], "Bearer summary-fixture");
++                    assert_eq!(body["store"], false);
++                    Json(json!({ "output_text": "Checking the result" }))
++                },
++            ),
++        );
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}/v1", listener.local_addr().unwrap());
++        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++        let model_url = Some("http://127.0.0.1:1/v1");
++        let mut env = HashMap::from([
++            ("SESSION_ACTIVITY_SUMMARY_ENABLED", "true"),
++            ("OPENAI_API_KEY", "general-fixture"),
++        ]);
++        let read = |env: &HashMap<&str, &str>| {
++            from_lookup(model_url, |name| env.get(name).map(|v| (*v).to_owned()))
++        };
++        assert_eq!(read(&env).unwrap().api_key, "general-fixture");
++        env.insert("SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY", " ");
++        assert!(read(&env).is_none());
++        env.insert("SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY", "summary-fixture");
++        assert_eq!(read(&env).unwrap().base_url, DEFAULT_OPENAI_BASE_URL);
++        env.insert("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL", url.as_str());
++        let config = read(&env).unwrap();
++        assert_eq!(config.base_url, url);
++        let client = ActivitySummaryClient::new(&config).unwrap();
++        assert_eq!(
++            client.respond("Summarize", "Checking", 128).await.unwrap(),
++            "Checking the result"
++        );
++        server.abort();
++    }
++
+     #[test]
+     fn caps_tool_names_and_reasoning_buffer() {
+         let input = agent_logged(
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index d3565905..21b5d293 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -58,6 +58,8 @@ struct ServeArgs {
+     thinking: String,
+     #[arg(long, env = "OPENAI_BASE_URL")]
+     openai_base_url: Option<String>,
++    #[arg(long, env = "CODEX_AUTH_MODE", value_enum, default_value = "api_key")]
++    codex_auth_mode: worker::CodexAuthMode,
+     #[arg(long, env = "ANTHROPIC_BASE_URL")]
+     anthropic_base_url: Option<String>,
+     #[arg(
+@@ -86,6 +88,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             return Ok(());
+         }
+     };
++    if matches!(args.codex_auth_mode, worker::CodexAuthMode::AccessToken)
++        && (std::env::var("HTTPS_PROXY")
++            .unwrap_or_default()
++            .trim()
++            .is_empty()
++            || !matches!(
++                nanocode_http::connect::Proxy::from_env("chatgpt.com", 443, true),
++                Ok(Some(_))
++            ))
++    {
++        return Err("CODEX_AUTH_MODE=access_token requires HTTPS_PROXY for chatgpt.com".into());
++    }
++    let openai = worker::openai_client(args.openai_base_url.as_deref(), args.codex_auth_mode)?;
+     let sessions = sessions::SessionIds::new(args.database_url.as_deref())?;
+     let setup = codemode::Setup::from_env()?;
+     tracing::info!(executor = %setup.endpoints.executor_url, "Code Mode executor");
+@@ -114,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             database_url: args.database_url,
+             default_model: args.default_model,
+             thinking: args.thinking,
+-            openai_base_url: args.openai_base_url,
++            openai,
+             anthropic_base_url: args.anthropic_base_url,
+             anthropic_auth_mode: args.anthropic_auth_mode,
+             gemini_base_url: args.gemini_base_url,
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index accb592b..0a1815ac 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -515,7 +515,8 @@ mod tests {
+                 database_url: None,
+                 default_model: "luna".into(),
+                 thinking: "low".into(),
+-                openai_base_url: Some(model_url.into()),
++                openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
++                    .unwrap(),
+                 anthropic_base_url: Some(model_url.into()),
+                 anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                 gemini_base_url: Some(model_url.into()),
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 900f066c..615f42a3 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -22,6 +22,7 @@ use nanocode::{
+     durability::{
+         Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
+     },
++    http,
+     scope::{
+         self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
+         ScopeError, Wiring, Written,
+@@ -71,12 +72,19 @@ pub enum AnthropicAuthMode {
+     SubscriptionProxy,
+ }
+ 
++#[derive(Clone, Copy, clap::ValueEnum)]
++#[value(rename_all = "snake_case")]
++pub enum CodexAuthMode {
++    ApiKey,
++    AccessToken,
++}
++
+ #[derive(Clone)]
+ pub struct Config {
+     pub database_url: Option<String>,
+     pub default_model: String,
+     pub thinking: String,
+-    pub openai_base_url: Option<String>,
++    pub openai: OpenAi,
+     pub anthropic_base_url: Option<String>,
+     pub anthropic_auth_mode: AnthropicAuthMode,
+     pub gemini_base_url: Option<String>,
+@@ -201,7 +209,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+         default_model: parse_model(&config.default_model)?,
+         thinking: config.thinking.parse()?,
+-        openai_base_url: config.openai_base_url,
++        openai: config.openai,
+         anthropic_base_url: config.anthropic_base_url,
+         anthropic_auth_mode: config.anthropic_auth_mode,
+         gemini_base_url: config.gemini_base_url,
+@@ -242,7 +250,7 @@ struct Brain {
+     thread_logs: Arc<ThreadLogs>,
+     default_model: ModelSelection,
+     thinking: Thinking,
+-    openai_base_url: Option<String>,
++    openai: OpenAi,
+     anthropic_base_url: Option<String>,
+     anthropic_auth_mode: AnthropicAuthMode,
+     gemini_base_url: Option<String>,
+@@ -555,10 +563,10 @@ impl Brain {
+         // With direct tools the model would also see nanocode's subagent
+         // tools; a brain turn gets exactly the Code Mode and hand tools.
+         let mut builder = Nanocode::builder()
+-            .openai(openai(
+-                self.openai_base_url.as_deref(),
+-                Arc::clone(&instructions),
+-            )?)
++            .openai(CodexHarness::new(self.openai.clone()).configure({
++                let instructions = Arc::clone(&instructions);
++                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
++            }))
+             .claude(claude(
+                 self.anthropic_base_url.as_deref(),
+                 self.anthropic_auth_mode,
+@@ -1246,19 +1254,56 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
+     }
+ }
+ 
+-/// HTTPS SSE: the WebSocket transport does not follow a regional
+-/// `OPENAI_BASE_URL`. The thread's instructions follow nanocode's base system
+-/// prompt as its additional (developer) instructions.
+-fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness, Error> {
+-    let key = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "OPENAI_API_KEY".to_owned());
+-    let mut builder = OpenAi::builder(key)
+-        .transport(nanocode::oai::transport::ResponsesTransport::Https)
+-        .websocket_warmup(false);
+-    if let Some(base_url) = base_url {
+-        builder = builder.api_base_url(base_url.trim_end_matches('/'));
++/// Only Iron Proxy may attach the brokered bearer and matching account ID.
++/// Nanocode requires a host transport layer for gateway-managed auth.
++struct CodexProxy;
++
++impl http::Layer for CodexProxy {
++    fn send<'a>(
++        &'a self,
++        request: http::Request,
++        next: http::Next<'a>,
++    ) -> http::BoxFuture<'a, Result<http::Response, http::Error>> {
++        if request.method != nanocode_http::Method::POST
++            || request.url != "https://chatgpt.com/backend-api/codex/responses"
++            || request.headers.contains_key("authorization")
++            || request.headers.contains_key("chatgpt-account-id")
++        {
++            return Box::pin(async { Err(http::Error::new("invalid subscription proxy request")) });
++        }
++        next.send(request)
+     }
+-    Ok(CodexHarness::new(builder.build()?)
+-        .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
++}
++
++pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
++    let builder = match mode {
++        CodexAuthMode::ApiKey => {
++            let key =
++                std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "OPENAI_API_KEY".to_owned());
++            let mut builder = OpenAi::builder(key);
++            if let Some(base_url) = base_url {
++                builder = builder.api_base_url(base_url.trim_end_matches('/'));
++            }
++            builder
++        }
++        CodexAuthMode::AccessToken => {
++            if base_url.is_some_and(|url| !url.trim().is_empty()) {
++                return Err("CODEX_AUTH_MODE=access_token cannot use OPENAI_BASE_URL".into());
++            }
++            let client = nanocode_http::Client::builder()
++                .https_only(true)
++                .redirect(nanocode_http::redirect::Policy::none())
++                .build()?;
++            OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
++                .http_client(client)
++                .http_layer(CodexProxy)
++        }
++    };
++    // Explicit HTTPS selects full history replay for stateless Responses calls.
++    Ok(builder
++        .transport(nanocode::oai::transport::ResponsesTransport::Https)
++        .websocket_warmup(false)
++        .build()?)
+ }
+ 
+ fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
+@@ -1498,6 +1543,67 @@ impl<F: Resident> Route<F> for NoRoute {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn codex_access_token_uses_the_subscription_transport_only() {
++        use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
++
++        let client = openai_client(None, CodexAuthMode::AccessToken).unwrap();
++        let config = client.config();
++        assert_eq!(client.auth_mode(), OpenAiAuthMode::ChatGpt);
++        assert_eq!(config.api_base_url, "https://chatgpt.com/backend-api/codex");
++        assert_eq!(config.responses_transport, ResponsesTransport::Https);
++        assert_eq!(config.responses_history, ResponsesHistory::FullReplay);
++        assert!(!config.websocket_warmup && !config.store_responses);
++        assert!(
++            openai_client(Some("https://other.example/v1"), CodexAuthMode::AccessToken).is_err()
++        );
++
++        let api =
++            openai_client(Some("https://regional.example/v1/"), CodexAuthMode::ApiKey).unwrap();
++        assert_eq!(api.auth_mode(), OpenAiAuthMode::ApiKey);
++        assert_eq!(api.config().api_base_url, "https://regional.example/v1");
++    }
++
++    #[tokio::test]
++    async fn codex_proxy_only_forwards_credential_free_responses_posts() {
++        use nanocode::http::{self, Layer};
++        struct Reject;
++        impl http::Sender for Reject {
++            fn send(
++                &self,
++                _: http::Request,
++            ) -> http::BoxFuture<'_, Result<http::Response, http::Error>> {
++                Box::pin(async { Err(http::Error::new("reached proxy")) })
++            }
++        }
++        let request = http::Request {
++            url: "https://chatgpt.com/backend-api/codex/responses".into(),
++            method: nanocode_http::Method::POST,
++            headers: Default::default(),
++            body: Default::default(),
++        };
++        let send = async |req| {
++            CodexProxy
++                .send(req, http::Next::new(&Reject))
++                .await
++                .err()
++                .unwrap()
++                .to_string()
++        };
++        assert_eq!(send(request.clone()).await, "reached proxy");
++        for header in ["authorization", "chatgpt-account-id"] {
++            let mut local = request.clone();
++            local.headers.insert(header, "unexpected".parse().unwrap());
++            assert_ne!(send(local).await, "reached proxy");
++        }
++        let mut wrong = request.clone();
++        wrong.url = "https://api.openai.com/v1/responses".into();
++        assert_ne!(send(wrong).await, "reached proxy");
++        let mut wrong = request;
++        wrong.method = nanocode_http::Method::GET;
++        assert_ne!(send(wrong).await, "reached proxy");
++    }
++
+     #[tokio::test]
+     async fn subscription_proxy_messages_request() {
+         use axum::{Router, extract::Request, http::StatusCode, routing::post};
+diff --git a/services/brain/README.md b/services/brain/README.md
+index b69c0c40..14e54fd2 100644
+--- a/services/brain/README.md
++++ b/services/brain/README.md
+@@ -194,7 +194,19 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+   `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
+   (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
+   `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
+-- `OPENAI_BASE_URL` — optional API base override, from `brain.openaiBaseUrl`.
++- `CODEX_AUTH_MODE` defaults to `api_key`. In `access_token` mode, configure
++  `HTTPS_PROXY` for `chatgpt.com` and leave `OPENAI_BASE_URL` unset. The brain
++  sends stateless Responses requests over HTTPS with SSE and full history
++  replay. The proxy supplies the subscription bearer and account ID. The brain
++  rejects proxy bypasses on startup and rejects requests with local credentials,
++  redirects or a different destination. Authentication failures end the turn.
++  Claude uses its own `BRAIN_ANTHROPIC_AUTH_MODE` independently.
++- `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
++  for enabled activity summaries. Set it via a single Secret key reference.
++  It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,
++  `https://api.openai.com/v1`. An empty override disables summaries. Omitting
++  the override preserves the existing `OPENAI_API_KEY` and base URL behavior.
++- `OPENAI_BASE_URL` — optional API base override in API key mode, from `brain.openaiBaseUrl`.
+   Empty uses the provider default, `https://api.openai.com/v1`, and nanocode
+   calls its Responses API over HTTPS with SSE (`{base}/responses`,
+   `Accept: text/event-stream`).
+@@ -209,9 +221,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+   built by an init container would also work, but this needs no writable volume,
+   no extra container, and no file assembly.
+ 
+-Model traffic goes directly over HTTPS. Production model egress should go
+-through a dedicated iron-proxy with a model-only principal; that is a
+-follow-up, not part of this deployment wiring.
++For subscription egress, use a dedicated iron-proxy with a model-only
++principal. Restrict network access to that proxy and the internal services
++the brain calls. Keep model credentials out of hand environments.
+ 
+ ## Chart
+ 

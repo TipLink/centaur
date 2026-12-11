@@ -609,6 +609,7 @@ dependencies = [
  "harness-server",
  "nanocode",
  "nanocode-executor",
+ "nanocode-http",
  "nanocode-partitions",
  "nanocode-store-sql",
  "nanocode-types-core",
