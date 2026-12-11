@@ -400,6 +400,11 @@ impl AppState {
             .json()
             .await
             .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
-        permissions_data(&body)
+        let mut data = permissions_data(&body)?;
+        // Only principal-scoped permissions belong in the shared context cache.
+        if let Some(permissions) = data.as_object_mut() {
+            permissions.remove("turn");
+        }
+        Ok(data)
     }
 }

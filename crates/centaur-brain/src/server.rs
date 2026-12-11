@@ -666,9 +666,11 @@ mod tests {
     #[test]
     fn slack_scope_requires_the_channel_in_the_signed_thread_key() {
         assert!(in_slack_channel("slack:T1:C123:10.5", "C12,C123"));
+        assert!(in_slack_channel("slack:C123:10.5", "C123"));
         assert!(!in_slack_channel("slack:T1:C123:10.5", ""));
         for key in [
             "slack:T1:C12:10.5",
+            "slack:C12:10.5",
             "slack:T1:D123:10.5",
             "github:a/b:1",
             "slack:T1:C12:C123",

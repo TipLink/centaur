@@ -1205,6 +1205,29 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
 }
 ```
 
+### Code Mode turn attestation
+
+`GET /api/v1/sandbox/permissions` includes `data.turn` for an authenticated Code Mode token carrying turn claims. A successful response uses `Cache-Control: no-store`. Proxy-bound tokens and legacy Code Mode tokens omit the entire field.
+
+```json
+{
+  "thread_key": "slack:T123:C123:10.5",
+  "execution_id": "request-42",
+  "active": true,
+  "requester": {
+    "principal_id": "prn_...",
+    "slack_user_id": "U123",
+    "slack_team_id": "T123"
+  }
+}
+```
+
+All four keys are required when `turn` is present. The signed thread key and execution ID are strings. `active` is true only when the token subject owns the nanocode session and its brain reports that exact execution as running. Queued, finished, or unconfirmed turns return HTTP 200 with `active: false`.
+
+`requester` is null when the signed turn names no requester. Otherwise all three requester keys are present. `principal_id` is the live Console principal OID, and each Slack ID is a string or null. A caller acting on behalf of a turn must fetch fresh permissions and require `turn.active === true`.
+
+Invalid or expired tokens, partial or malformed turn claims, turn claims on a proxy-bound token, and unresolvable requester OIDs return HTTP 401. A valid credential lacking the `sandbox.permissions` capability receives HTTP 403.
+
 ### Sandbox-delegated console access
 
 An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.

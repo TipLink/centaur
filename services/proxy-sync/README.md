@@ -55,11 +55,13 @@ unchanged, and otherwise returns the `secrets`/`transforms` from
 omitted because tenants do not open those tunnels. A `codemode` api-rs sandbox
 token is appended as the final secret.
 
-That token carries `binding: "codemode"`, an empty `proxy_id`, and
-`sandbox_id: "codemode"`. It is minted from a per-principal ten-minute window
-(`iat` = window start, `exp` = `iat + 900`) so repeated refreshes inside the
-window produce the same config hash. api-rs re-checks the binding and the
-delegated-admin rule on every request.
+The injected token carries `binding: "codemode"`, an empty `proxy_id`, and
+`sandbox_id: "codemode"`. It copies the verified turn's `thread_key`,
+`execution_id`, and optional `requester`. Its subject is the primary principal.
+Within the principal's ten-minute signing window, `exp` is the earlier of the
+turn expiry and window start plus 900 seconds. The issue time is the earlier
+of window start and `exp`. Refreshes of the same signed turn and unchanged
+grants produce identical tokens within that window.
 
 ## Metrics
 

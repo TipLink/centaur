@@ -29,11 +29,12 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
 }
 
 /** The calling context's thread and principal. */
-export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null }> {
+export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null; hasTurn: boolean }> {
   return {
     thread_key: ctx.context?.thread_key ?? null,
     principal: ctx.context?.sandbox?.principal_id ?? null,
     harness: ctx.context?.harness ?? null,
+    hasTurn: "turn" in (ctx.context?.sandbox ?? {}),
   };
 }
 
@@ -85,8 +86,11 @@ async fn fake_proxy() -> (String, Seen) {
                 return StatusCode::FORBIDDEN.into_response();
             }
             if request.uri().path() == "/api/v1/sandbox/permissions" {
-                return axum::Json(json!({ "data": { "principal_id": "prn_from_console" } }))
-                    .into_response();
+                return axum::Json(json!({ "data": {
+                    "principal_id": "prn_from_console",
+                    "turn": { "execution_id": "exe_1", "active": true }
+                } }))
+                .into_response();
             }
             format!("upstream {}", request.uri().path()).into_response()
         }
@@ -149,6 +153,10 @@ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
 
 impl Fixture {
     fn token(&self, principal: &str, tools: ToolPolicy) -> String {
+        self.turn_token(principal, tools, "exe_1")
+    }
+
+    fn turn_token(&self, principal: &str, tools: ToolPolicy, execution: &str) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -160,7 +168,7 @@ impl Fixture {
                     fallback_principal: None,
                     requester: None,
                     thread_key: format!("slack:T1:C1:{principal}"),
-                    execution_id: "exe_1".to_owned(),
+                    execution_id: execution.to_owned(),
                     tools,
                 },
                 now,
@@ -296,7 +304,19 @@ async fn the_turn_token_decides_policy_and_context() {
     assert_eq!(body["result"]["tools"], json!(["demo"]), "{body}");
     assert_eq!(
         body["result"]["context"],
-        json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode" })
+        json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode", "hasTurn": false })
+    );
+    let second = fx.turn_token("prn_a", ToolPolicy::default(), "exe_2");
+    let cached = fx
+        .exec(&second, "return await tools.demo.context({})")
+        .await;
+    assert_eq!(cached["result"], body["result"]["context"]);
+    assert_eq!(
+        fx.seen()
+            .iter()
+            .filter(|(_, uri, _)| uri.contains("/api/v1/sandbox/permissions"))
+            .count(),
+        1
     );
     // Console permissions came through the proxy, with the turn's credential.
     assert!(

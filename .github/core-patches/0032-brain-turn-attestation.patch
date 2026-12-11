@@ -1,0 +1,1107 @@
+diff --git a/crates/centaur-api-server/Cargo.toml b/crates/centaur-api-server/Cargo.toml
+index 700f170f..51334dc5 100644
+--- a/crates/centaur-api-server/Cargo.toml
++++ b/crates/centaur-api-server/Cargo.toml
+@@ -61,6 +61,7 @@ urlencoding.workspace = true
+ uuid.workspace = true
+ 
+ [dev-dependencies]
++centaur-codemode-protocol = { workspace = true, features = ["testing"] }
+ tempfile.workspace = true
+ tower.workspace = true
+ 
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 0495000f..f90d429a 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -43,7 +43,7 @@ use crate::{
+         guard::GuardedRoutes,
+         http::{ConsoleError, DataPayload, json_data},
+         request::{ConsoleData, ConsoleQuery, nullable_field},
+-        sandbox::SandboxContext,
++        sandbox::{SandboxContext, TurnRequester},
+     },
+ };
+ 
+@@ -3011,8 +3011,18 @@ struct CapabilitiesPayload<'a> {
+     sandbox_workflows_write_enabled: bool,
+ }
+ 
++#[derive(Serialize)]
++struct TurnAttestation<'a> {
++    thread_key: &'a centaur_session_core::ThreadKey,
++    execution_id: &'a str,
++    active: bool,
++    requester: Option<TurnRequester>,
++}
++
+ #[derive(serde::Serialize)]
+ struct PermissionsData<'a> {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    turn: Option<TurnAttestation<'a>>,
+     sandbox_id: &'a str,
+     proxy_id: String,
+     principal_id: String,
+@@ -3047,7 +3057,30 @@ async fn sandbox_permissions_show(
+         ));
+     };
+     let record = &permissions.principal;
++    // The verifier accepts this pair only on a Code Mode token.
++    let claims = &context.claims;
++    let turn = if let (Some(thread_key), Some(execution_id)) =
++        (&claims.thread_key, &claims.execution_id)
++    {
++        let active = match state.session_runtime() {
++            Some(runtime) => {
++                runtime
++                    .brain_turn_active(thread_key, execution_id, &claims.sub)
++                    .await
++            }
++            None => false,
++        };
++        Some(TurnAttestation {
++            thread_key,
++            execution_id,
++            active,
++            requester: context.requester,
++        })
++    } else {
++        None
++    };
+     let data = PermissionsData {
++        turn,
+         sandbox_id: &context.claims.sandbox_id,
+         proxy_id: context.claims.proxy_id.clone(),
+         principal_id: model::Principal::oid(record.id),
+diff --git a/crates/centaur-api-server/src/console/areas/tool_approvals.rs b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
+index 1571f0be..3e510eb4 100644
+--- a/crates/centaur-api-server/src/console/areas/tool_approvals.rs
++++ b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
+@@ -236,6 +236,7 @@ mod tests {
+         }))
+         .unwrap();
+         SandboxContext {
++            requester: None,
+             proxy: proxy.then(|| centaur_console_db::ConsoleProxy {
+                 id: 1,
+                 name: "sandbox-verified".to_owned(),
+diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
+index 7027737f..6dfe56d6 100644
+--- a/crates/centaur-api-server/src/console/guard.rs
++++ b/crates/centaur-api-server/src/console/guard.rs
+@@ -41,10 +41,7 @@ use crate::{
+     auth::{AuthenticatedCaller, CallerClass, Capability, Surface},
+     console::{
+         http::{ConsoleError, request_origin},
+-        sandbox::{
+-            SandboxAuthentication, SandboxContext, SandboxJwtConfig, authenticate_sandbox,
+-            bearer_token,
+-        },
++        sandbox::{SandboxAuthentication, SandboxJwtConfig, authenticate_sandbox, bearer_token},
+         session_cookie::ConsoleSession,
+     },
+     console_session::ConsoleSessionConfig,
+@@ -498,10 +495,7 @@ async fn finish(
+         request.extensions_mut().insert(SandboxDelegated);
+     }
+     if let Some(binding) = caller.sandbox().cloned() {
+-        request.extensions_mut().insert(SandboxContext {
+-            proxy: binding.proxy,
+-            claims: binding.claims,
+-        });
++        request.extensions_mut().insert(binding);
+     }
+     request.extensions_mut().insert(caller);
+     next.run(request).await
+diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
+index 3feb956e..a42d15d7 100644
+--- a/crates/centaur-api-server/src/console/sandbox.rs
++++ b/crates/centaur-api-server/src/console/sandbox.rs
+@@ -30,6 +30,7 @@ use centaur_console_db::{
+     ConsoleProxy, ConsoleUser, ConsoleUserStatus, Principal, decode_oid, find_console_proxy,
+     find_console_user, find_principal, oid, slack_bot_home_team,
+ };
++use centaur_session_core::ThreadKey;
+ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+ use serde::{Deserialize, Deserializer, Serialize};
+ 
+@@ -116,6 +117,24 @@ pub(crate) struct SandboxClaims {
+     /// `codemode` for a tool-host token; empty for a proxy token.
+     #[serde(default, deserialize_with = "string_claim")]
+     pub(crate) binding: String,
++    #[serde(
++        default,
++        deserialize_with = "present_claim",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub(crate) thread_key: Option<ThreadKey>,
++    #[serde(
++        default,
++        deserialize_with = "present_claim",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub(crate) execution_id: Option<String>,
++    #[serde(
++        default,
++        deserialize_with = "present_claim",
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub(crate) requester: Option<String>,
+     #[serde(default)]
+     pub(crate) capabilities: Vec<String>,
+     #[serde(default)]
+@@ -147,6 +166,21 @@ fn string_claim<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D:
+     Ok(value.as_str().map(str::to_owned).unwrap_or_default())
+ }
+ 
++// A missing turn claim is optional. An explicitly null one is malformed.
++fn present_claim<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
++    d: D,
++) -> Result<Option<T>, D::Error> {
++    T::deserialize(d).map(Some)
++}
++
++/// Live Console identity of the requester on a verified turn.
++#[derive(Clone, Debug, Serialize)]
++pub(crate) struct TurnRequester {
++    principal_id: String,
++    slack_user_id: Option<String>,
++    slack_team_id: Option<String>,
++}
++
+ /// What a successfully authenticated sandbox request carries to its handler.
+ #[derive(Clone, Debug)]
+ pub(crate) struct SandboxBinding {
+@@ -154,6 +188,7 @@ pub(crate) struct SandboxBinding {
+     /// token.
+     pub(crate) proxy: Option<ConsoleProxy>,
+     pub(crate) claims: SandboxClaims,
++    pub(crate) requester: Option<TurnRequester>,
+ }
+ 
+ impl SandboxBinding {
+@@ -218,23 +253,40 @@ pub(crate) async fn authenticate_sandbox(
+         return Ok(SandboxAuthentication::InvalidOrMissing);
+     };
+     let pool = state.console_session_db()?;
+-    let (proxy, principal_id) = if claims.binding == CODEMODE_BINDING {
++    let (proxy, principal_id, requester) = if claims.binding == CODEMODE_BINDING {
+         if !valid_codemode_claims(&claims) {
+             return Ok(SandboxAuthentication::Invalid);
+         }
+-        let Some(principal_id) = decode_oid("prn", &claims.sub) else {
+-            return Ok(SandboxAuthentication::Invalid);
++        let live_principal = async |principal_oid: &str| {
++            let Some(id) = decode_oid("prn", principal_oid) else {
++                return Ok(None);
++            };
++            find_principal(&pool, id)
++                .await
++                .map_err(|error| ApiError::Internal(error.to_string()))
+         };
+-        // A tool-host token has no proxy row, so the live check is that its
+-        // principal still exists.
+-        if find_principal(&pool, principal_id)
+-            .await
+-            .map_err(|error| ApiError::Internal(error.to_string()))?
+-            .is_none()
+-        {
++        let Some(subject) = live_principal(&claims.sub).await? else {
+             return Ok(SandboxAuthentication::Invalid);
+-        }
+-        (None, Some(principal_id))
++        };
++        let principal_id = subject.id;
++        let requester = match claims.requester.as_deref() {
++            None => None,
++            Some(requester_oid) => {
++                let principal = if requester_oid == claims.sub {
++                    subject
++                } else if let Some(principal) = live_principal(requester_oid).await? {
++                    principal
++                } else {
++                    return Ok(SandboxAuthentication::Invalid);
++                };
++                Some(TurnRequester {
++                    principal_id: requester_oid.to_owned(),
++                    slack_user_id: principal.slack_user_id,
++                    slack_team_id: principal.slack_team_id,
++                })
++            }
++        };
++        (None, Some(principal_id), requester)
+     } else {
+         let Some(proxy) = find_console_proxy(&pool, &claims.proxy_id)
+             .await
+@@ -246,7 +298,7 @@ pub(crate) async fn authenticate_sandbox(
+             return Ok(SandboxAuthentication::Invalid);
+         }
+         let principal_id = proxy.principal_id;
+-        (Some(proxy), principal_id)
++        (Some(proxy), principal_id, None)
+     };
+ 
+     let capabilities: Vec<Capability> = claims
+@@ -269,6 +321,7 @@ pub(crate) async fn authenticate_sandbox(
+     );
+     caller.attach_sandbox(SandboxBinding {
+         proxy,
++        requester,
+         claims: claims.clone(),
+     });
+ 
+@@ -385,7 +438,18 @@ pub(crate) fn verify_sandbox_token(
+     {
+         return None;
+     }
+-    Some(claims)
++    match (&claims.thread_key, &claims.execution_id, &claims.requester) {
++        (None, None, None) => Some(claims),
++        (Some(thread), Some(id), _)
++            if claims.binding == CODEMODE_BINDING
++                && thread.as_str() == thread.as_str().trim()
++                && !id.is_empty()
++                && !id.chars().any(|c| c.is_whitespace() || c.is_control()) =>
++        {
++            Some(claims)
++        }
++        _ => None,
++    }
+ }
+ 
+ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+@@ -563,6 +627,9 @@ mod tests {
+             sandbox_id: "sandbox-name".to_owned(),
+             proxy_id: oid("prx", 9),
+             binding: String::new(),
++            thread_key: None,
++            execution_id: None,
++            requester: None,
+             capabilities: Vec::new(),
+             slack: Default::default(),
+             console_delegate: false,
+@@ -630,6 +697,7 @@ mod tests {
+         assert_eq!(
+             SandboxBinding {
+                 proxy: None,
++                requester: None,
+                 claims: claims.clone(),
+             }
+             .principal_id(),
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index 400c6916..e50fa1ba 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -177,7 +177,11 @@ fn app(fixture: &Fixture) -> Router {
+ }
+ 
+ fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&str>) -> Router {
+-    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
++    build_router_with_app_state(test_state(fixture, disable_admin, create_host))
++}
++
++fn test_state(fixture: &Fixture, disable_admin: bool, create_host: Option<&str>) -> AppState {
++    AppState::unready(ApiAuthConfig::testing("test-secret"))
+         .with_console_db(fixture.pool.clone())
+         .with_console_write_db(fixture.pool.clone())
+         .with_console_session(
+@@ -196,8 +200,7 @@ fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&
+                 )
+                 .unwrap(),
+             ),
+-        );
+-    build_router_with_app_state(state)
++        )
+ }
+ 
+ fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: Body) -> Request<Body> {
+@@ -1406,6 +1409,255 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
+     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+ }
+ 
++fn codemode_permission_claims(subject: &str) -> Value {
++    let now = time::OffsetDateTime::now_utc().unix_timestamp();
++    let mut claims = sandbox_claims("", "codemode", subject, now);
++    claims["binding"] = json!("codemode");
++    claims["exp"] = json!(now + 900);
++    claims
++}
++
++async fn sandbox_permissions(app: &Router, claims: &Value) -> (StatusCode, Value) {
++    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, claims));
++    let response = send(
++        app,
++        request(
++            Method::GET,
++            "/api/v1/sandbox/permissions",
++            &[("authorization", &auth)],
++            Body::empty(),
++        ),
++    )
++    .await;
++    if response.status() == StatusCode::OK {
++        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
++    }
++    (response.status(), json_body(response).await)
++}
++
++#[tokio::test]
++async fn sandbox_permissions_check_turn_claims_before_attesting() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let app = app(&f);
++    let subject = f.principal("slack_dm", None, f.admin).await;
++    let subject_oid = oid("prn", subject);
++    let legacy = codemode_permission_claims(&subject_oid);
++    let (status, body) = sandbox_permissions(&app, &legacy).await;
++    assert_eq!(status, StatusCode::OK);
++    assert!(body["data"].get("turn").is_none());
++
++    let key = "slack:C123:10.5";
++    let execution = "request-42";
++    for extra in [
++        json!({"thread_key": key}),
++        json!({"execution_id": execution}),
++        json!({"requester": subject_oid}),
++        json!({"thread_key": null}),
++        json!({"execution_id": null}),
++        json!({"requester": null}),
++        json!({"thread_key": 7, "execution_id": execution}),
++        json!({"thread_key": "bad", "execution_id": execution}),
++        json!({"thread_key": " slack:C:1", "execution_id": execution}),
++        json!({"thread_key": key, "execution_id": 1}),
++        json!({"thread_key": key, "execution_id": ""}),
++        json!({"thread_key": key, "execution_id": "a b"}),
++        json!({"thread_key": key, "execution_id": "a\u{7f}b"}),
++        json!({"thread_key": key, "execution_id": execution, "requester": 7}),
++        json!({"thread_key": key, "execution_id": execution, "requester": null}),
++        json!({"thread_key": key, "execution_id": execution, "requester": "bad"}),
++        json!({"thread_key": key, "execution_id": execution, "requester": oid("prn", i64::MAX)}),
++    ] {
++        let mut claims = legacy.clone();
++        claims
++            .as_object_mut()
++            .unwrap()
++            .extend(extra.as_object().unwrap().clone());
++        assert_eq!(
++            sandbox_permissions(&app, &claims).await.0,
++            StatusCode::UNAUTHORIZED,
++            "{extra}"
++        );
++    }
++
++    let (proxy_id, name) = f.proxy(subject).await;
++    let mut proxy = sandbox_claims(
++        &oid("prx", proxy_id),
++        &name,
++        &subject_oid,
++        time::OffsetDateTime::now_utc().unix_timestamp(),
++    );
++    let (status, body) = sandbox_permissions(&app, &proxy).await;
++    assert_eq!(status, StatusCode::OK);
++    assert!(body["data"].get("turn").is_none());
++    proxy["thread_key"] = json!(key);
++    proxy["execution_id"] = json!(execution);
++    assert_eq!(
++        sandbox_permissions(&app, &proxy).await.0,
++        StatusCode::UNAUTHORIZED
++    );
++
++    let mut claims = legacy;
++    claims["thread_key"] = json!(key);
++    claims["execution_id"] = json!(execution);
++    let (status, body) = sandbox_permissions(&app, &claims).await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(
++        body["data"]["turn"],
++        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null})
++    );
++
++    sqlx::query("UPDATE principals SET slack_user_id = NULL WHERE id = $1")
++        .bind(subject)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    claims["requester"] = json!(subject_oid);
++    let (status, body) = sandbox_permissions(&app, &claims).await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(
++        body["data"]["turn"]["requester"],
++        json!({"principal_id": subject_oid, "slack_user_id": null, "slack_team_id": null})
++    );
++    claims["capabilities"] = json!([]);
++    assert_eq!(
++        sandbox_permissions(&app, &claims).await.0,
++        StatusCode::FORBIDDEN
++    );
++}
++
++#[tokio::test]
++async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
++    use crate::tests::{TestBackend, TestSessionPrincipalRegistrar};
++    use centaur_codemode_protocol::token::{TurnTokenSigner, testing};
++    use centaur_sandbox_core::SandboxSpec;
++    use centaur_session_core::{HarnessType, ThreadKey};
++    use centaur_session_runtime::{SandboxRuntime, SessionRuntime, brain::BrainClient};
++    use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
++    use std::sync::Arc;
++
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let Ok(url) = env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
++        .or_else(|_| env::var("SESSION_SQLX_TEST_DATABASE_URL"))
++    else {
++        assert!(
++            env::var_os("CI").is_none(),
++            "a session test database is required in CI"
++        );
++        eprintln!(
++            "skipping: set SESSION_RUNTIME_TEST_DATABASE_URL or SESSION_SQLX_TEST_DATABASE_URL"
++        );
++        return;
++    };
++    let store = PgSessionStore::connect(&url).await.unwrap();
++    store
++        .run_migrations(TextSearchBackend::Postgres)
++        .await
++        .unwrap();
++
++    let primary = oid(
++        "prn",
++        f.principal("slack_dm", Some("T-owner"), f.admin).await,
++    );
++    let requester = oid(
++        "prn",
++        f.principal("slack_dm", Some("T-requester"), f.admin).await,
++    );
++    let key = ThreadKey::parse(format!("slack:bot:B1:T1:D1:{}", f.unique)).unwrap();
++    let execution = "request-42";
++    let state = test_state(&f, false, None);
++    let app = build_router_with_app_state(state.clone());
++    let mut claims = codemode_permission_claims(&primary);
++    claims["thread_key"] = json!(key);
++    claims["execution_id"] = json!(execution);
++    claims["requester"] = json!(requester);
++    let runtime = SessionRuntime::new(
++        store.clone(),
++        SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
++        TestSessionPrincipalRegistrar,
++    );
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let brain_url = format!("http://{}", listener.local_addr().unwrap());
++    let (running, status_rx) =
++        tokio::sync::watch::channel(json!({"running": execution, "queued": []}));
++    let expected_thread = key.to_string();
++    let brain_app = Router::new().route(
++        "/v1/threads/{key}",
++        axum::routing::get(
++            move |axum::extract::Path(thread): axum::extract::Path<String>| {
++                assert_eq!(thread, expected_thread);
++                let status = status_rx.borrow().clone();
++                async move { ([(header::CONNECTION, "close")], axum::Json(status)) }
++            },
++        ),
++    );
++    let server = tokio::spawn(async move { axum::serve(listener, brain_app).await.unwrap() });
++    let (pem, _) = testing::pair();
++    let brain = BrainClient::new(
++        &brain_url,
++        Arc::new(TurnTokenSigner::from_pem(pem.as_bytes()).unwrap()),
++    )
++    .unwrap();
++    let with_brain = runtime.clone().with_brain(Some(Arc::new(brain)));
++    state.mark_ready(with_brain.clone(), None, None, None);
++    let active = async |claims: &Value| {
++        let (status, body) = sandbox_permissions(&app, claims).await;
++        assert_eq!(status, StatusCode::OK);
++        body["data"]["turn"]["active"].as_bool().unwrap()
++    };
++    assert!(!active(&claims).await); // missing session
++    store
++        .create_or_get_session(
++            &key,
++            &HarnessType::Nanocode,
++            None,
++            json!({}),
++            Default::default(),
++        )
++        .await
++        .unwrap();
++    store
++        .set_iron_control_principal(&key, Some(&primary))
++        .await
++        .unwrap();
++    let (status, body) = sandbox_permissions(&app, &claims).await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(
++        body["data"]["turn"],
++        json!({
++            "thread_key": key, "execution_id": execution, "active": true,
++            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T-requester"}
++        })
++    );
++
++    let mut other = claims.clone();
++    other["sub"] = json!(requester);
++    assert!(!active(&other).await);
++    running.send_replace(json!({"running": "request-43", "queued": [execution]}));
++    assert!(!active(&claims).await); // queued behind another execution
++    running.send_replace(json!({"running": null, "queued": []}));
++    assert!(!active(&claims).await); // finished
++    running.send_replace(json!({"running": execution, "queued": []}));
++    state.mark_ready(runtime, None, None, None);
++    assert!(!active(&claims).await); // brain disabled
++    state.mark_ready(with_brain, None, None, None);
++    store
++        .switch_session_harness(&key, &HarnessType::Codex)
++        .await
++        .unwrap();
++    assert!(!active(&claims).await);
++    store
++        .switch_session_harness(&key, &HarnessType::Nanocode)
++        .await
++        .unwrap();
++    server.abort();
++    let _ = server.await;
++    assert!(!active(&claims).await); // brain unreachable
++}
++
+ #[tokio::test]
+ async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation() {
+     let Some(fixture) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 6d4ba761..adbc32a3 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -108,7 +108,7 @@ mod tests {
+     }
+ 
+     #[derive(Clone, Copy)]
+-    struct TestSessionPrincipalRegistrar;
++    pub(super) struct TestSessionPrincipalRegistrar;
+ 
+     #[async_trait]
+     impl SessionPrincipalRegistrar for TestSessionPrincipalRegistrar {
+@@ -1300,7 +1300,7 @@ mod tests {
+     }
+ 
+     #[derive(Default)]
+-    struct TestBackend {
++    pub(super) struct TestBackend {
+         next_id: AtomicU64,
+     }
+ 
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 9e4c7843..accb592b 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -666,9 +666,11 @@ mod tests {
+     #[test]
+     fn slack_scope_requires_the_channel_in_the_signed_thread_key() {
+         assert!(in_slack_channel("slack:T1:C123:10.5", "C12,C123"));
++        assert!(in_slack_channel("slack:C123:10.5", "C123"));
+         assert!(!in_slack_channel("slack:T1:C123:10.5", ""));
+         for key in [
+             "slack:T1:C12:10.5",
++            "slack:C12:10.5",
+             "slack:T1:D123:10.5",
+             "github:a/b:1",
+             "slack:T1:C12:C123",
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index 8a3e5235..11c8f0d5 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -400,6 +400,11 @@ impl AppState {
+             .json()
+             .await
+             .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
+-        permissions_data(&body)
++        let mut data = permissions_data(&body)?;
++        // Only principal-scoped permissions belong in the shared context cache.
++        if let Some(permissions) = data.as_object_mut() {
++            permissions.remove("turn");
++        }
++        Ok(data)
+     }
+ }
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index c567e308..fc81cfc4 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -29,11 +29,12 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
+ }
+ 
+ /** The calling context's thread and principal. */
+-export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null }> {
++export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null; hasTurn: boolean }> {
+   return {
+     thread_key: ctx.context?.thread_key ?? null,
+     principal: ctx.context?.sandbox?.principal_id ?? null,
+     harness: ctx.context?.harness ?? null,
++    hasTurn: "turn" in (ctx.context?.sandbox ?? {}),
+   };
+ }
+ 
+@@ -85,8 +86,11 @@ async fn fake_proxy() -> (String, Seen) {
+                 return StatusCode::FORBIDDEN.into_response();
+             }
+             if request.uri().path() == "/api/v1/sandbox/permissions" {
+-                return axum::Json(json!({ "data": { "principal_id": "prn_from_console" } }))
+-                    .into_response();
++                return axum::Json(json!({ "data": {
++                    "principal_id": "prn_from_console",
++                    "turn": { "execution_id": "exe_1", "active": true }
++                } }))
++                .into_response();
+             }
+             format!("upstream {}", request.uri().path()).into_response()
+         }
+@@ -149,6 +153,10 @@ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
+ 
+ impl Fixture {
+     fn token(&self, principal: &str, tools: ToolPolicy) -> String {
++        self.turn_token(principal, tools, "exe_1")
++    }
++
++    fn turn_token(&self, principal: &str, tools: ToolPolicy, execution: &str) -> String {
+         let now = std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+             .unwrap()
+@@ -160,7 +168,7 @@ impl Fixture {
+                     fallback_principal: None,
+                     requester: None,
+                     thread_key: format!("slack:T1:C1:{principal}"),
+-                    execution_id: "exe_1".to_owned(),
++                    execution_id: execution.to_owned(),
+                     tools,
+                 },
+                 now,
+@@ -296,7 +304,19 @@ async fn the_turn_token_decides_policy_and_context() {
+     assert_eq!(body["result"]["tools"], json!(["demo"]), "{body}");
+     assert_eq!(
+         body["result"]["context"],
+-        json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode" })
++        json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode", "hasTurn": false })
++    );
++    let second = fx.turn_token("prn_a", ToolPolicy::default(), "exe_2");
++    let cached = fx
++        .exec(&second, "return await tools.demo.context({})")
++        .await;
++    assert_eq!(cached["result"], body["result"]["context"]);
++    assert_eq!(
++        fx.seen()
++            .iter()
++            .filter(|(_, uri, _)| uri.contains("/api/v1/sandbox/permissions"))
++            .count(),
++        1
+     );
+     // Console permissions came through the proxy, with the turn's credential.
+     assert!(
+diff --git a/crates/centaur-proxy-sync/src/codemode.rs b/crates/centaur-proxy-sync/src/codemode.rs
+index eaa67643..08b77887 100644
+--- a/crates/centaur-proxy-sync/src/codemode.rs
++++ b/crates/centaur-proxy-sync/src/codemode.rs
+@@ -56,7 +56,7 @@ pub(crate) async fn tenant_config(
+     else {
+         return Err(ApiError::not_found("unknown principal"));
+     };
+-    let config = build_codemode_config(&state, &record, Utc::now().timestamp()).await?;
++    let config = build_codemode_config(&state, &record, &claims, Utc::now().timestamp()).await?;
+     let config_value = json!({
+         "secrets": config.secrets,
+         "transforms": config.transforms,
+diff --git a/crates/centaur-proxy-sync/src/config.rs b/crates/centaur-proxy-sync/src/config.rs
+index a023fdd3..75b94206 100644
+--- a/crates/centaur-proxy-sync/src/config.rs
++++ b/crates/centaur-proxy-sync/src/config.rs
+@@ -1,3 +1,4 @@
++use centaur_codemode_protocol::token::TurnClaims;
+ use centaur_console_db::{SecretValues, Subject, models::Config, oid};
+ use chrono::{DateTime, Utc};
+ use serde_json::Value;
+@@ -24,10 +25,11 @@ pub(crate) async fn build_config(
+ pub(crate) async fn build_codemode_config(
+     state: &AppState,
+     proxy: &ProxyRecord,
++    claims: &TurnClaims,
+     now: i64,
+ ) -> Result<Config, ApiError> {
+     let mut config = assemble_config(state, proxy).await?;
+-    append_codemode_sandbox_token(state, proxy, &mut config, now).await?;
++    append_codemode_sandbox_token(state, proxy, claims, &mut config, now).await?;
+     Ok(config)
+ }
+ 
+diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
+index 13bd21be..ad471896 100644
+--- a/crates/centaur-proxy-sync/src/integration_tests.rs
++++ b/crates/centaur-proxy-sync/src/integration_tests.rs
+@@ -488,7 +488,13 @@ impl Fixture {
+     }
+ 
+     fn turn_token(&self, principal: i64, requester: Option<i64>, now: i64) -> String {
+-        turn_token(&self.turn_signer, principal, requester, now)
++        turn_token(
++            &self.turn_signer,
++            principal,
++            requester,
++            "exe_integration",
++            now,
++        )
+     }
+ }
+ 
+@@ -939,6 +945,9 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
+     );
+     let claims = decode_sandbox_token(&secrets[0]);
+     assert_eq!(claims["sandbox_id"], f.name("proxy"));
++    for field in ["binding", "thread_key", "execution_id", "requester"] {
++        assert!(claims.get(field).is_none(), "{field}");
++    }
+     assert_eq!(
+         claims["capabilities"],
+         json!([
+@@ -1043,6 +1052,7 @@ fn turn_token(
+     signer: &TurnTokenSigner,
+     principal: i64,
+     requester: Option<i64>,
++    execution: &str,
+     now: i64,
+ ) -> String {
+     let (token, _) = signer
+@@ -1052,7 +1062,7 @@ fn turn_token(
+                 fallback_principal: None,
+                 requester: requester.map(|id| centaur_console_db::oid("prn", id)),
+                 thread_key: "slack:T1:C1:1.2".to_owned(),
+-                execution_id: "exe_integration".to_owned(),
++                execution_id: execution.to_owned(),
+                 tools: ToolPolicy::default(),
+             },
+             now,
+@@ -1128,6 +1138,9 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+     assert_eq!(claims["binding"], "codemode");
+     assert_eq!(claims["proxy_id"], "");
+     assert_eq!(claims["sandbox_id"], "codemode");
++    assert_eq!(claims["thread_key"], "slack:T1:C1:1.2");
++    assert_eq!(claims["execution_id"], "exe_integration");
++    assert!(claims.get("requester").is_none());
+     assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
+     assert_eq!(
+         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+@@ -1136,11 +1149,22 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+ 
+     // The requester comes from the token and contributes only
+     // always-available OAuth wrappers, exactly as on a proxy sync.
+-    let requester_token = f.turn_token(principal, Some(requester), now());
++    // The turn expires before the end of the current signing window.
++    let issued = now() - centaur_codemode_protocol::token::TTL_SECS + 100;
++    let requester_token = f.turn_token(principal, Some(requester), issued);
+     let (status, with_requester) = f
+         .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&requester_token), json!({}))
+         .await;
+     assert_eq!(status, StatusCode::OK, "{with_requester}");
++    let delegated = decode_sandbox_token(codemode_sandbox_secret(&with_requester));
++    assert_eq!(
++        delegated["exp"],
++        issued + centaur_codemode_protocol::token::TTL_SECS
++    );
++    assert_eq!(
++        delegated["requester"],
++        centaur_console_db::oid("prn", requester)
++    );
+     let mut hosts = secret_hosts(&with_requester);
+     hosts.sort();
+     assert_eq!(
+@@ -1286,6 +1310,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
+     // Slack channels are unioned, while sessions.read (from bot) and
+     // console.delegate are NOT granted on named-bot DM tokens.
+     let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
++    assert_eq!(claims["sub"], centaur_console_db::oid("prn", user));
++    assert!(claims.get("requester").is_none());
+     let caps: Vec<&str> = claims["capabilities"]
+         .as_array()
+         .unwrap()
+@@ -1512,7 +1538,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
+     // A missing, expired, foreign-key, or malformed tenant token is refused.
+     let (private, _) = testing::pair();
+     let other_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+-    let other_key = turn_token(&other_signer, principal, None, now());
++    let other_key = turn_token(&other_signer, principal, None, "exe_integration", now());
+     let expired = f.turn_token(principal, None, now() - TTL_SECS - 120);
+     for tenant_token in [
+         None,
+@@ -1628,7 +1654,9 @@ async fn codemode_api_token_is_stable_within_one_window() {
+         return;
+     };
+     let principal = f.principal("codemode-window").await;
+-    let token = f.turn_token(principal, None, now());
++    let issued = now();
++    let token = f.turn_token(principal, None, issued);
++    let other = turn_token(&f.turn_signer, principal, None, "exe_other", issued);
+     // Two calls can straddle a window boundary; the next pair in the new window
+     // proves the property.
+     for _ in 0..5 {
+@@ -1644,6 +1672,15 @@ async fn codemode_api_token_is_stable_within_one_window() {
+             continue;
+         }
+         assert_eq!(first["secrets"], second["secrets"]);
++        let (status, different) = f
++            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&other), json!({}))
++            .await;
++        assert_eq!(status, StatusCode::OK);
++        assert_ne!(first["config_hash"], different["config_hash"]);
++        assert_ne!(
++            codemode_sandbox_secret(&first),
++            codemode_sandbox_secret(&different)
++        );
+         let claims = decode_sandbox_token(codemode_sandbox_secret(&second));
+         assert_eq!(
+             claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+diff --git a/crates/centaur-proxy-sync/src/tokens.rs b/crates/centaur-proxy-sync/src/tokens.rs
+index 6ad1f602..a3e77897 100644
+--- a/crates/centaur-proxy-sync/src/tokens.rs
++++ b/crates/centaur-proxy-sync/src/tokens.rs
+@@ -13,11 +13,11 @@
+ //! and the delegated-admin rule on every request.
+ //!
+ //! A Code Mode tenant has no proxy, so its token carries `binding:
+-//! "codemode"`, an empty `proxy_id`, and `sandbox_id: "codemode"`. It lives 15
+-//! minutes from a per-principal ten-minute window start, so the config hash
+-//! iron-proxy sees stays stable inside the window instead of changing on every
+-//! refresh.
++//! "codemode"`, an empty `proxy_id`, and `sandbox_id: "codemode"`. It names the
++//! verified turn and expires at the earlier of the turn's expiry and 15 minutes
++//! from the per-principal window start. Refreshes within that window are stable.
+ 
++use centaur_codemode_protocol::token::TurnClaims;
+ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+ use serde::Serialize;
+ use serde_json::{Value, json};
+@@ -54,7 +54,7 @@ const PROXY_TOKEN_WINDOW: i64 = 86_400;
+ const PROXY_TOKEN_LIFETIME: i64 = 259_200;
+ 
+ #[derive(Serialize)]
+-struct SandboxTokenClaims {
++struct SandboxTokenClaims<'a> {
+     iss: &'static str,
+     aud: &'static str,
+     iat: i64,
+@@ -62,13 +62,22 @@ struct SandboxTokenClaims {
+     sub: String,
+     sandbox_id: String,
+     proxy_id: String,
+-    #[serde(skip_serializing_if = "Option::is_none")]
+-    binding: Option<&'static str>,
++    #[serde(flatten)]
++    turn: Option<CodeModeBinding<'a>>,
+     capabilities: Vec<&'static str>,
+     slack: SlackChannels,
+     console_delegate: bool,
+ }
+ 
++#[derive(Serialize)]
++struct CodeModeBinding<'a> {
++    binding: &'static str,
++    thread_key: &'a str,
++    execution_id: &'a str,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    requester: Option<&'a str>,
++}
++
+ #[derive(Serialize)]
+ struct SlackChannels {
+     upload_channels: Vec<String>,
+@@ -80,7 +89,7 @@ struct SlackChannels {
+ struct SandboxToken<'a> {
+     sandbox_id: &'a str,
+     proxy_id: String,
+-    binding: Option<&'static str>,
++    turn: Option<CodeModeBinding<'a>>,
+     iat: i64,
+     exp: i64,
+ }
+@@ -112,7 +121,7 @@ pub(crate) async fn append_sandbox_token(
+     let token = SandboxToken {
+         sandbox_id: &proxy.name,
+         proxy_id: oid("prx", proxy.id),
+-        binding: None,
++        turn: None,
+         iat,
+         exp: iat + PROXY_TOKEN_LIFETIME,
+     };
+@@ -128,19 +137,26 @@ pub(crate) async fn append_sandbox_token(
+ pub(crate) async fn append_codemode_sandbox_token(
+     state: &AppState,
+     proxy: &ProxyRecord,
++    claims: &TurnClaims,
+     config: &mut Config,
+     now: i64,
+ ) -> Result<(), ApiError> {
+     let Some(principal_id) = proxy.principal_id else {
+         return Ok(());
+     };
+-    let iat = window_start(&oid("prn", principal_id), now, CODEMODE_TOKEN_WINDOW);
++    let start = window_start(&oid("prn", principal_id), now, CODEMODE_TOKEN_WINDOW);
++    let (iat, exp) = codemode_token_bounds(start, claims.exp);
+     let token = SandboxToken {
+         sandbox_id: CODEMODE_SANDBOX_ID,
+         proxy_id: String::new(),
+-        binding: Some(CODEMODE_SYNC_BINDING),
++        turn: Some(CodeModeBinding {
++            binding: CODEMODE_SYNC_BINDING,
++            thread_key: &claims.thread_key,
++            execution_id: &claims.execution_id,
++            requester: claims.requester.as_deref(),
++        }),
+         iat,
+-        exp: iat + CODEMODE_TOKEN_LIFETIME,
++        exp,
+     };
+     if let Some(secret) = sandbox_secret(state, proxy, token).await? {
+         config.secrets.push(secret);
+@@ -148,6 +164,13 @@ pub(crate) async fn append_codemode_sandbox_token(
+     Ok(())
+ }
+ 
++// Turn-token verification allows clock skew. A turn that already expired
++// before this window must yield an already-expired credential.
++fn codemode_token_bounds(window_start: i64, turn_exp: i64) -> (i64, i64) {
++    let exp = turn_exp.min(window_start + CODEMODE_TOKEN_LIFETIME);
++    (window_start.min(exp), exp)
++}
++
+ /// Builds the injected token secret, or `None` when this deployment does not
+ /// mint sandbox tokens.
+ async fn sandbox_secret(
+@@ -199,7 +222,7 @@ async fn sandbox_secret(
+         sub: principal_oid,
+         sandbox_id: token.sandbox_id.to_owned(),
+         proxy_id: token.proxy_id,
+-        binding: token.binding,
++        turn: token.turn,
+         capabilities,
+         slack: SlackChannels {
+             upload_channels: channels.upload,
+@@ -240,8 +263,8 @@ mod tests {
+     use serde_json::json;
+ 
+     use super::{
+-        CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES, host_rules,
+-        window_start,
++        CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES,
++        codemode_token_bounds, host_rules, window_start,
+     };
+ 
+     #[test]
+@@ -275,6 +298,19 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn turn_expiry_bounds_the_window_even_during_clock_skew() {
++        let start = 10_000;
++        for (turn_exp, expected) in [
++            (start + 901, (start, start + 900)),
++            (start + 1, (start, start + 1)),
++            (start, (start, start)),
++            (start - 1, (start - 1, start - 1)),
++        ] {
++            assert_eq!(codemode_token_bounds(start, turn_exp), expected);
++        }
++    }
++
+     #[test]
+     fn the_single_token_rule_is_host_only() {
+         assert_eq!(
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index a1b89bf7..513d1e7d 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -925,6 +925,28 @@ impl SessionRuntime {
+         Ok(self.store.get_session(thread_key).await?)
+     }
+ 
++    /// Whether the named principal still owns this nanocode session and its
++    /// brain is running this exact execution.
++    pub async fn brain_turn_active(
++        &self,
++        thread_key: &ThreadKey,
++        execution_id: &str,
++        principal: &str,
++    ) -> bool {
++        let Ok(session) = self.session(thread_key).await else {
++            return false;
++        };
++        let Some(brain) = self.nanocode_brain(&session) else {
++            return false;
++        };
++        // Only the session owner can attest a turn, including on named-bot DMs.
++        session.iron_control_principal.as_deref() == Some(principal)
++            && brain
++                .thread_status(thread_key)
++                .await
++                .is_ok_and(|status| status.running.as_deref() == Some(execution_id))
++    }
++
+     fn resolve_stored_persona(
+         &self,
+         persona_id: Option<&str>,
+diff --git a/services/console/docs/API.md b/services/console/docs/API.md
+index b0022c52..e70bc524 100644
+--- a/services/console/docs/API.md
++++ b/services/console/docs/API.md
+@@ -1205,6 +1205,29 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
+ }
+ ```
+ 
++### Code Mode turn attestation
++
++`GET /api/v1/sandbox/permissions` includes `data.turn` for an authenticated Code Mode token carrying turn claims. A successful response uses `Cache-Control: no-store`. Proxy-bound tokens and legacy Code Mode tokens omit the entire field.
++
++```json
++{
++  "thread_key": "slack:T123:C123:10.5",
++  "execution_id": "request-42",
++  "active": true,
++  "requester": {
++    "principal_id": "prn_...",
++    "slack_user_id": "U123",
++    "slack_team_id": "T123"
++  }
++}
++```
++
++All four keys are required when `turn` is present. The signed thread key and execution ID are strings. `active` is true only when the token subject owns the nanocode session and its brain reports that exact execution as running. Queued, finished, or unconfirmed turns return HTTP 200 with `active: false`.
++
++`requester` is null when the signed turn names no requester. Otherwise all three requester keys are present. `principal_id` is the live Console principal OID, and each Slack ID is a string or null. A caller acting on behalf of a turn must fetch fresh permissions and require `turn.active === true`.
++
++Invalid or expired tokens, partial or malformed turn claims, turn claims on a proxy-bound token, and unresolvable requester OIDs return HTTP 401. A valid credential lacking the `sandbox.permissions` capability receives HTTP 403.
++
+ ### Sandbox-delegated console access
+ 
+ An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
+diff --git a/services/proxy-sync/README.md b/services/proxy-sync/README.md
+index 34abf330..84d7b3f5 100644
+--- a/services/proxy-sync/README.md
++++ b/services/proxy-sync/README.md
+@@ -55,11 +55,13 @@ unchanged, and otherwise returns the `secrets`/`transforms` from
+ omitted because tenants do not open those tunnels. A `codemode` api-rs sandbox
+ token is appended as the final secret.
+ 
+-That token carries `binding: "codemode"`, an empty `proxy_id`, and
+-`sandbox_id: "codemode"`. It is minted from a per-principal ten-minute window
+-(`iat` = window start, `exp` = `iat + 900`) so repeated refreshes inside the
+-window produce the same config hash. api-rs re-checks the binding and the
+-delegated-admin rule on every request.
++The injected token carries `binding: "codemode"`, an empty `proxy_id`, and
++`sandbox_id: "codemode"`. It copies the verified turn's `thread_key`,
++`execution_id`, and optional `requester`. Its subject is the primary principal.
++Within the principal's ten-minute signing window, `exp` is the earlier of the
++turn expiry and window start plus 900 seconds. The issue time is the earlier
++of window start and `exp`. Refreshes of the same signed turn and unchanged
++grants produce identical tokens within that window.
+ 
+ ## Metrics
+ 

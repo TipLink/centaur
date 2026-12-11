@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "c70a753a6ca8a661dc074ce61c331c49540fa0bd",
+  "result_tree": "869f1a72c90074ae578ce6ce8bef25ceae914ccf",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -127,6 +127,10 @@
     {
       "file": "0031-brain-subscription-proxy.patch",
       "sha256": "041d07f3dbcebc29abe236c8115acc085299a4728a51a52f3eb7f117ae8f5466"
+    },
+    {
+      "file": "0032-brain-turn-attestation.patch",
+      "sha256": "2cd5f5b01044203c36d5573c9a0ad917dd3eb2c957f8203b666b044ba20fb61d"
     }
   ]
 }

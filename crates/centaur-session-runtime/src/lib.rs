@@ -925,6 +925,28 @@ impl SessionRuntime {
         Ok(self.store.get_session(thread_key).await?)
     }
 
+    /// Whether the named principal still owns this nanocode session and its
+    /// brain is running this exact execution.
+    pub async fn brain_turn_active(
+        &self,
+        thread_key: &ThreadKey,
+        execution_id: &str,
+        principal: &str,
+    ) -> bool {
+        let Ok(session) = self.session(thread_key).await else {
+            return false;
+        };
+        let Some(brain) = self.nanocode_brain(&session) else {
+            return false;
+        };
+        // Only the session owner can attest a turn, including on named-bot DMs.
+        session.iron_control_principal.as_deref() == Some(principal)
+            && brain
+                .thread_status(thread_key)
+                .await
+                .is_ok_and(|status| status.running.as_deref() == Some(execution_id))
+    }
+
     fn resolve_stored_persona(
         &self,
         persona_id: Option<&str>,
