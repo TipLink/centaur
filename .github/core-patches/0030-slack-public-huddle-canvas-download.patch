@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/slack_proxy.rs b/crates/centaur-api-server/src/slack_proxy.rs
-index ea1732100ef9f87174cc7153b301b4746e65b8a3..137dc53c785d94b13ec2232bb11639a74707e583 100644
+index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7cd1bbd5d8 100644
 --- a/crates/centaur-api-server/src/slack_proxy.rs
 +++ b/crates/centaur-api-server/src/slack_proxy.rs
 @@ -12,6 +12,8 @@ use axum::{
@@ -243,7 +243,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..137dc53c785d94b13ec2232bb11639a7
  }
  
  async fn get_slack_channels(
-@@ -1052,20 +1155,265 @@ async fn slack_user_email(
+@@ -1052,20 +1155,271 @@ async fn slack_user_email(
          .map(str::to_owned))
  }
  
@@ -312,12 +312,18 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..137dc53c785d94b13ec2232bb11639a7
 +}
 +
 +fn html_looks_like_slack_login_page(prefix: &[u8]) -> bool {
++    static SIGNIN_FORM_ACTION_RE: OnceLock<Regex> = OnceLock::new();
 +    let lower = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-+    if lower.contains("data-qa=\"signin")
-+        || lower.contains("data-qa='signin")
-+        || lower.contains("slack.com/signin")
-+        || lower.contains("slack-gov.com/signin")
-+    {
++    if lower.contains("data-qa=\"signin") || lower.contains("data-qa='signin") {
++        return true;
++    }
++    let form_re = SIGNIN_FORM_ACTION_RE.get_or_init(|| {
++        Regex::new(
++            r#"<form\b[^>]*\saction\s*=\s*(?:"[^"]*/signin(?:[/?#"'\s]|$)|'[^']*/signin(?:[/?#"'\s]|$)|[^\s>"']*/signin(?:[/?#\s>]|$))"#,
++        )
++        .expect("signin form action regex is valid")
++    });
++    if form_re.is_match(&lower) {
 +        return true;
 +    }
 +    if let Some(title_start) = lower.find("<title")
@@ -515,7 +521,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..137dc53c785d94b13ec2232bb11639a7
  struct CachedSlackValue<T> {
      fetched_at: Instant,
      value: T,
-@@ -3736,4 +4084,749 @@ mod tests {
+@@ -3736,4 +4090,776 @@ mod tests {
          );
          server.abort();
      }
@@ -622,8 +628,11 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..137dc53c785d94b13ec2232bb11639a7
 +        for login_html in [
 +            "<!doctype html><html><head><title>Sign in | Slack</title></head></html>",
 +            "<div data-qa=\"signin_button\">Sign in</div>",
++            "<input data-qa=\"signin_email\" type=\"email\">",
++            "<input data-qa='signin_password' type='password'>",
 +            "<form action=\"https://slack.com/signin\"></form>",
-+            "<form action=\"https://slack-gov.com/signin\"></form>",
++            "<form method=\"post\" action=\"https://workspace.slack-gov.com/signin?redir=%2Ffiles\"></form>",
++            "<form action='/signin'></form>",
 +        ] {
 +            assert!(
 +                html_looks_like_slack_login_page(login_html.as_bytes()),
@@ -633,6 +642,30 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..137dc53c785d94b13ec2232bb11639a7
 +        assert!(!html_looks_like_slack_login_page(
 +            b"<html><head><title>Huddle notes: #engineering</title></head><body><p>Agenda</p></body></html>"
 +        ));
++    }
++
++    #[test]
++    fn allows_canvas_html_mentioning_slack_signin_urls() {
++        for canvas_html in [
++            "<html><head><title>Onboarding Notes</title></head><body><p>Go to <a href=\"https://slack.com/signin\">Sign in</a> or https://slack-gov.com/signin to join.</p></body></html>",
++            "<form action=\"https://example.com/feedback\"><a href=\"https://slack.com/signin\">Sign in</a></form>",
++            "<form data-action=\"https://slack.com/signin\" action=\"https://example.com/submit\"></form>",
++        ] {
++            assert!(
++                !html_looks_like_slack_login_page(canvas_html.as_bytes()),
++                "genuine canvas HTML should be allowed: {canvas_html}"
++            );
++        }
++        for login_html in [
++            "<html><head><title>Sign in | Slack</title></head><body></body></html>",
++            "<input data-qa=\"signin_email\" type=\"email\">",
++            "<form action=\"https://slack.com/signin\"></form>",
++        ] {
++            assert!(
++                html_looks_like_slack_login_page(login_html.as_bytes()),
++                "Slack login HTML should be rejected: {login_html}"
++            );
++        }
 +    }
 +
 +    #[tokio::test]
@@ -1322,7 +1355,7 @@ index 93b820b9a7ebb86e4cb966ad4e23fc7031bf3f5c..a354d1229efca2890602a9b8e70a656f
        response.arrayBuffer()
      )
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e89994bae37ee 100644
+index 66616f62feab740ba5a1e810dfd141b9fede91ac..5b5fc8c07ef9613d35df9f45151c55306766ea64 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -274,7 +274,7 @@ export async function collectInitialContext(
@@ -1390,7 +1423,7 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
    if (files.length === 0) return []
    return files.map(file => slackRawFileAttachment(file, raw, options))
  }
-@@ -354,23 +370,155 @@ function slackRawFiles(raw: unknown): JsonObject[] {
+@@ -354,23 +370,208 @@ function slackRawFiles(raw: unknown): JsonObject[] {
    return files
  }
  
@@ -1509,6 +1542,39 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
 +  return isJsonObject(bucketValue) && Object.keys(bucketValue).length > 0
 +}
 +
++const SLACK_HUDDLE_TITLE_CHANNEL_PATTERN = /(?:<|&lt;)#([CDG][A-Z0-9]{8,})(?:[|>]|&gt;)/g
++
++export function extractSlackHuddleOriginChannelIds(file: Record<string, unknown>): Set<string> {
++  const channelIds = new Set<string>()
++  const titleBlocks = file.title_blocks
++  if (titleBlocks !== undefined && titleBlocks !== null) {
++    const stack: unknown[] = [titleBlocks]
++    const seen = new Set<unknown>()
++    while (stack.length > 0) {
++      const node = stack.pop()
++      if (node === null || typeof node !== 'object' || seen.has(node)) continue
++      seen.add(node)
++      if (Array.isArray(node)) {
++        for (const item of node) stack.push(item)
++        continue
++      }
++      if (isJsonObject(node)) {
++        if (node.type === 'channel' && typeof node.channel_id === 'string') {
++          const channelId = node.channel_id.trim()
++          if (channelId.length > 0) channelIds.add(channelId)
++        }
++        for (const value of Object.values(node)) stack.push(value)
++      }
++    }
++  }
++  if (typeof file.title === 'string') {
++    for (const match of file.title.matchAll(SLACK_HUDDLE_TITLE_CHANNEL_PATTERN)) {
++      if (match[1]) channelIds.add(match[1])
++    }
++  }
++  return channelIds
++}
++
 +export function shouldSkipSlackHuddleAttachment(
 +  file: Record<string, unknown>,
 +  context: SlackAttachmentChannelContext
@@ -1518,7 +1584,19 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
 +  if (file.is_public !== true) return true
 +  if (Array.isArray(file.ims) && file.ims.length > 0) return true
 +
-+  if (isJsonObject(file.shares)) {
++  const originChannelIds = extractSlackHuddleOriginChannelIds(file)
++  for (const originChannelId of originChannelIds) {
++    if (
++      originChannelId.startsWith('G')
++      || originChannelId.startsWith('D')
++      || !context.channelId
++      || originChannelId !== context.channelId
++    ) {
++      return true
++    }
++  }
++
++  if (isJsonObject(file.shares) && file.skipped_shares !== true) {
 +    if (sharesBucketHasUser(file.shares, 'private', 'USLACKBOT')) return true
 +    const hasPublicSlackbotShare = sharesBucketHasUser(file.shares, 'public', 'USLACKBOT')
 +    if (!hasPublicSlackbotShare) {
@@ -1537,7 +1615,15 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
 +
 +  if (file.skipped_shares === true) {
 +    if (context.channelType?.toLowerCase() !== 'channel') return true
++    if (!context.channelId || !originChannelIds.has(context.channelId)) return true
 +    if (Array.isArray(file.groups) && file.groups.length > 0) return true
++    if (isJsonObject(file.shares) && sharesBucketNonEmpty(file.shares, 'private')) return true
++    if (
++      typeof file.private_channels_with_file_access_count === 'number'
++      && file.private_channels_with_file_access_count > 0
++    ) {
++      return true
++    }
 +    return false
 +  }
 +
@@ -1555,7 +1641,7 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
  function slackRawFileAttachment(
    file: JsonObject,
    raw: unknown,
-@@ -407,6 +555,8 @@ function slackRawFileAttachment(
+@@ -407,6 +608,8 @@ function slackRawFileAttachment(
  const SLACK_FILE_ORIGINS = new Set(['https://files.slack.com', 'https://files.slack-gov.com'])
  
  export const NON_SLACK_FILE_URL_ERROR = 'refusing to fetch a file outside Slack with the bot token'
@@ -1564,7 +1650,7 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
  
  export function isSlackFileUrl(url: string): boolean {
    try {
-@@ -416,6 +566,33 @@ export function isSlackFileUrl(url: string): boolean {
+@@ -416,6 +619,33 @@ export function isSlackFileUrl(url: string): boolean {
    }
  }
  
@@ -1598,7 +1684,7 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
  async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promise<Buffer> {
    if (!isSlackFileUrl(url)) throw new Error(NON_SLACK_FILE_URL_ERROR)
    const fetchFn = options.fetch ?? fetch
-@@ -425,6 +602,9 @@ async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promi
+@@ -425,6 +655,9 @@ async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promi
    if (!response.ok) {
      throw new Error(`failed to fetch Slack file: ${response.status} ${response.statusText}`)
    }
@@ -1610,10 +1696,10 @@ index 66616f62feab740ba5a1e810dfd141b9fede91ac..53befb3d48dc69e36e65212fbe8e8999
  
 diff --git a/services/slackbotv2/test/huddle-canvas-attachments.test.ts b/services/slackbotv2/test/huddle-canvas-attachments.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..50719ef4515edc2b7d907ddb220ee8f966205cb0
+index 0000000000000000000000000000000000000000..d377efbab9c080ba960061cdc8e4066833dff0e3
 --- /dev/null
 +++ b/services/slackbotv2/test/huddle-canvas-attachments.test.ts
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,505 @@
 +import { describe, expect, test } from 'bun:test'
 +import { Message, parseMarkdown } from 'chat'
 +import {
@@ -1792,8 +1878,10 @@ index 0000000000000000000000000000000000000000..50719ef4515edc2b7d907ddb220ee8f9
 +      )
 +    ).toBe(true)
 +
-+    // skipped_shares: true requires public channel_type, is_public: true, and empty groups/ims.
-+    const skippedSharesPublic = {
++    // skipped_shares: true fails closed unless channel_type is 'channel', an extracted origin
++    // channel matches context.channelId, and groups/ims/private access are empty.
++    const skippedSharesWithoutOrigin = {
++      canvas_creator_id: 'USLACKBOT',
 +      filetype: 'quip',
 +      groups: [],
 +      id: 'F100000010',
@@ -1801,25 +1889,155 @@ index 0000000000000000000000000000000000000000..50719ef4515edc2b7d907ddb220ee8f9
 +      is_huddle_canvas: true,
 +      is_public: true,
 +      mimetype: 'application/vnd.slack-docs',
-+      skipped_shares: true
++      skipped_shares: true,
++      title: 'Q4 Sync Notes'
 +    }
 +    expect(
-+      shouldSkipSlackHuddleAttachment(skippedSharesPublic, {
++      shouldSkipSlackHuddleAttachment(skippedSharesWithoutOrigin, {
++        channelId: 'C123456789',
++        channelType: 'channel'
++      })
++    ).toBe(true)
++
++    const skippedSharesSameChannel = {
++      ...skippedSharesWithoutOrigin,
++      title: 'Huddle notes: <#C123456789|engineering>',
++      title_blocks: [
++        {
++          elements: [
++            {
++              elements: [
++                { text: 'Huddle notes: ', type: 'text' },
++                { channel_id: 'C123456789', type: 'channel' }
++              ],
++              type: 'rich_text_section'
++            }
++          ],
++          type: 'rich_text'
++        }
++      ]
++    }
++    expect(
++      shouldSkipSlackHuddleAttachment(skippedSharesSameChannel, {
 +        channelId: 'C123456789',
 +        channelType: 'channel'
 +      })
 +    ).toBe(false)
 +    expect(
-+      shouldSkipSlackHuddleAttachment(skippedSharesPublic, {
++      shouldSkipSlackHuddleAttachment(skippedSharesSameChannel, {
 +        channelId: 'C123456789'
 +      })
 +    ).toBe(true)
 +    expect(
 +      shouldSkipSlackHuddleAttachment(
-+        { ...skippedSharesPublic, groups: ['G123456789'] },
++        { ...skippedSharesSameChannel, groups: ['G123456789'] },
 +        { channelId: 'C123456789', channelType: 'channel' }
 +      )
 +    ).toBe(true)
++    expect(
++      shouldSkipSlackHuddleAttachment(
++        {
++          ...skippedSharesWithoutOrigin,
++          title: 'Huddle notes: <#C999999999|secret>',
++          title_blocks: [
++            {
++              elements: [{ channel_id: 'C999999999', type: 'channel' }],
++              type: 'rich_text'
++            }
++          ]
++        },
++        { channelId: 'C123456789', channelType: 'channel' }
++      )
++    ).toBe(true)
++
++    // Private-origin manual huddle canvas (F720000006-style: human creator, shares.public,
++    // empty groups, origin channel in title_blocks or HTML-escaped title) shared in a public
++    // channel must be skipped because slackbotv2 cannot verify another channel without API calls.
++    const manualPrivateOriginViaTitleBlocks = {
++      canvas_creator_id: 'U222222222',
++      channels: ['C123456789'],
++      filetype: 'quip',
++      groups: [],
++      id: 'F720000006',
++      ims: [],
++      is_huddle_canvas: true,
++      is_public: true,
++      mimetype: 'application/vnd.slack-docs',
++      shares: {
++        public: {
++          C123456789: [{ share_user_id: 'U222222222', ts: '1700000006.000100' }]
++        }
++      },
++      title: 'Huddle notes: <#C999999999|hidden>',
++      title_blocks: [
++        {
++          elements: [
++            {
++              elements: [
++                { text: 'Huddle notes: ', type: 'text' },
++                { channel_id: 'C999999999', type: 'channel' }
++              ],
++              type: 'rich_text_section'
++            }
++          ],
++          type: 'rich_text'
++        }
++      ]
++    }
++    expect(
++      shouldSkipSlackHuddleAttachment(manualPrivateOriginViaTitleBlocks, {
++        channelId: 'C123456789',
++        channelType: 'channel'
++      })
++    ).toBe(true)
++    expect(
++      shouldSkipSlackHuddleAttachment(
++        {
++          ...manualPrivateOriginViaTitleBlocks,
++          title: 'Huddle notes: &lt;#C999999999|hidden&gt;',
++          title_blocks: undefined
++        },
++        { channelId: 'C123456789', channelType: 'channel' }
++      )
++    ).toBe(true)
++    expect(
++      shouldSkipSlackHuddleAttachment(
++        {
++          ...manualPrivateOriginViaTitleBlocks,
++          title: 'Huddle notes: &lt;#G710000002|hidden&gt;',
++          title_blocks: undefined
++        },
++        { channelId: 'C123456789', channelType: 'channel' }
++      )
++    ).toBe(true)
++    expect(
++      shouldSkipSlackHuddleAttachment(
++        {
++          ...manualPrivateOriginViaTitleBlocks,
++          title: 'Huddle notes',
++          title_blocks: [{ elements: [{ channel_id: 'D123456789', type: 'channel' }], type: 'rich_text' }]
++        },
++        { channelId: 'C123456789', channelType: 'channel' }
++      )
++    ).toBe(true)
++    expect(
++      shouldSkipSlackHuddleAttachment(manualPrivateOriginViaTitleBlocks, {
++        channelType: 'channel'
++      })
++    ).toBe(true)
++    // Same-channel manual public huddle canvas remains allowed.
++    expect(
++      shouldSkipSlackHuddleAttachment(
++        {
++          ...manualPrivateOriginViaTitleBlocks,
++          title: 'Huddle notes: <#C123456789|engineering>',
++          title_blocks: [
++            { elements: [{ channel_id: 'C123456789', type: 'channel' }], type: 'rich_text' }
++          ]
++        },
++        { channelId: 'C123456789', channelType: 'channel' }
++      )
++    ).toBe(false)
 +  })
 +
 +  test('serializeMessage never fetches private huddle canvases while preserving normal private files', async () => {

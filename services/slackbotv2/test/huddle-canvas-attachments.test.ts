@@ -176,8 +176,10 @@ describe('huddle canvas attachment filtering', () => {
       )
     ).toBe(true)
 
-    // skipped_shares: true requires public channel_type, is_public: true, and empty groups/ims.
-    const skippedSharesPublic = {
+    // skipped_shares: true fails closed unless channel_type is 'channel', an extracted origin
+    // channel matches context.channelId, and groups/ims/private access are empty.
+    const skippedSharesWithoutOrigin = {
+      canvas_creator_id: 'USLACKBOT',
       filetype: 'quip',
       groups: [],
       id: 'F100000010',
@@ -185,25 +187,155 @@ describe('huddle canvas attachment filtering', () => {
       is_huddle_canvas: true,
       is_public: true,
       mimetype: 'application/vnd.slack-docs',
-      skipped_shares: true
+      skipped_shares: true,
+      title: 'Q4 Sync Notes'
     }
     expect(
-      shouldSkipSlackHuddleAttachment(skippedSharesPublic, {
+      shouldSkipSlackHuddleAttachment(skippedSharesWithoutOrigin, {
+        channelId: 'C123456789',
+        channelType: 'channel'
+      })
+    ).toBe(true)
+
+    const skippedSharesSameChannel = {
+      ...skippedSharesWithoutOrigin,
+      title: 'Huddle notes: <#C123456789|engineering>',
+      title_blocks: [
+        {
+          elements: [
+            {
+              elements: [
+                { text: 'Huddle notes: ', type: 'text' },
+                { channel_id: 'C123456789', type: 'channel' }
+              ],
+              type: 'rich_text_section'
+            }
+          ],
+          type: 'rich_text'
+        }
+      ]
+    }
+    expect(
+      shouldSkipSlackHuddleAttachment(skippedSharesSameChannel, {
         channelId: 'C123456789',
         channelType: 'channel'
       })
     ).toBe(false)
     expect(
-      shouldSkipSlackHuddleAttachment(skippedSharesPublic, {
+      shouldSkipSlackHuddleAttachment(skippedSharesSameChannel, {
         channelId: 'C123456789'
       })
     ).toBe(true)
     expect(
       shouldSkipSlackHuddleAttachment(
-        { ...skippedSharesPublic, groups: ['G123456789'] },
+        { ...skippedSharesSameChannel, groups: ['G123456789'] },
         { channelId: 'C123456789', channelType: 'channel' }
       )
     ).toBe(true)
+    expect(
+      shouldSkipSlackHuddleAttachment(
+        {
+          ...skippedSharesWithoutOrigin,
+          title: 'Huddle notes: <#C999999999|secret>',
+          title_blocks: [
+            {
+              elements: [{ channel_id: 'C999999999', type: 'channel' }],
+              type: 'rich_text'
+            }
+          ]
+        },
+        { channelId: 'C123456789', channelType: 'channel' }
+      )
+    ).toBe(true)
+
+    // Private-origin manual huddle canvas (F720000006-style: human creator, shares.public,
+    // empty groups, origin channel in title_blocks or HTML-escaped title) shared in a public
+    // channel must be skipped because slackbotv2 cannot verify another channel without API calls.
+    const manualPrivateOriginViaTitleBlocks = {
+      canvas_creator_id: 'U222222222',
+      channels: ['C123456789'],
+      filetype: 'quip',
+      groups: [],
+      id: 'F720000006',
+      ims: [],
+      is_huddle_canvas: true,
+      is_public: true,
+      mimetype: 'application/vnd.slack-docs',
+      shares: {
+        public: {
+          C123456789: [{ share_user_id: 'U222222222', ts: '1700000006.000100' }]
+        }
+      },
+      title: 'Huddle notes: <#C999999999|hidden>',
+      title_blocks: [
+        {
+          elements: [
+            {
+              elements: [
+                { text: 'Huddle notes: ', type: 'text' },
+                { channel_id: 'C999999999', type: 'channel' }
+              ],
+              type: 'rich_text_section'
+            }
+          ],
+          type: 'rich_text'
+        }
+      ]
+    }
+    expect(
+      shouldSkipSlackHuddleAttachment(manualPrivateOriginViaTitleBlocks, {
+        channelId: 'C123456789',
+        channelType: 'channel'
+      })
+    ).toBe(true)
+    expect(
+      shouldSkipSlackHuddleAttachment(
+        {
+          ...manualPrivateOriginViaTitleBlocks,
+          title: 'Huddle notes: &lt;#C999999999|hidden&gt;',
+          title_blocks: undefined
+        },
+        { channelId: 'C123456789', channelType: 'channel' }
+      )
+    ).toBe(true)
+    expect(
+      shouldSkipSlackHuddleAttachment(
+        {
+          ...manualPrivateOriginViaTitleBlocks,
+          title: 'Huddle notes: &lt;#G710000002|hidden&gt;',
+          title_blocks: undefined
+        },
+        { channelId: 'C123456789', channelType: 'channel' }
+      )
+    ).toBe(true)
+    expect(
+      shouldSkipSlackHuddleAttachment(
+        {
+          ...manualPrivateOriginViaTitleBlocks,
+          title: 'Huddle notes',
+          title_blocks: [{ elements: [{ channel_id: 'D123456789', type: 'channel' }], type: 'rich_text' }]
+        },
+        { channelId: 'C123456789', channelType: 'channel' }
+      )
+    ).toBe(true)
+    expect(
+      shouldSkipSlackHuddleAttachment(manualPrivateOriginViaTitleBlocks, {
+        channelType: 'channel'
+      })
+    ).toBe(true)
+    // Same-channel manual public huddle canvas remains allowed.
+    expect(
+      shouldSkipSlackHuddleAttachment(
+        {
+          ...manualPrivateOriginViaTitleBlocks,
+          title: 'Huddle notes: <#C123456789|engineering>',
+          title_blocks: [
+            { elements: [{ channel_id: 'C123456789', type: 'channel' }], type: 'rich_text' }
+          ]
+        },
+        { channelId: 'C123456789', channelType: 'channel' }
+      )
+    ).toBe(false)
   })
 
   test('serializeMessage never fetches private huddle canvases while preserving normal private files', async () => {

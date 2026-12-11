@@ -1214,12 +1214,18 @@ fn is_slack_login_redirect_url(url: &reqwest::Url) -> bool {
 }
 
 fn html_looks_like_slack_login_page(prefix: &[u8]) -> bool {
+    static SIGNIN_FORM_ACTION_RE: OnceLock<Regex> = OnceLock::new();
     let lower = String::from_utf8_lossy(prefix).to_ascii_lowercase();
-    if lower.contains("data-qa=\"signin")
-        || lower.contains("data-qa='signin")
-        || lower.contains("slack.com/signin")
-        || lower.contains("slack-gov.com/signin")
-    {
+    if lower.contains("data-qa=\"signin") || lower.contains("data-qa='signin") {
+        return true;
+    }
+    let form_re = SIGNIN_FORM_ACTION_RE.get_or_init(|| {
+        Regex::new(
+            r#"<form\b[^>]*\saction\s*=\s*(?:"[^"]*/signin(?:[/?#"'\s]|$)|'[^']*/signin(?:[/?#"'\s]|$)|[^\s>"']*/signin(?:[/?#\s>]|$))"#,
+        )
+        .expect("signin form action regex is valid")
+    });
+    if form_re.is_match(&lower) {
         return true;
     }
     if let Some(title_start) = lower.find("<title")
@@ -4187,8 +4193,11 @@ mod tests {
         for login_html in [
             "<!doctype html><html><head><title>Sign in | Slack</title></head></html>",
             "<div data-qa=\"signin_button\">Sign in</div>",
+            "<input data-qa=\"signin_email\" type=\"email\">",
+            "<input data-qa='signin_password' type='password'>",
             "<form action=\"https://slack.com/signin\"></form>",
-            "<form action=\"https://slack-gov.com/signin\"></form>",
+            "<form method=\"post\" action=\"https://workspace.slack-gov.com/signin?redir=%2Ffiles\"></form>",
+            "<form action='/signin'></form>",
         ] {
             assert!(
                 html_looks_like_slack_login_page(login_html.as_bytes()),
@@ -4198,6 +4207,30 @@ mod tests {
         assert!(!html_looks_like_slack_login_page(
             b"<html><head><title>Huddle notes: #engineering</title></head><body><p>Agenda</p></body></html>"
         ));
+    }
+
+    #[test]
+    fn allows_canvas_html_mentioning_slack_signin_urls() {
+        for canvas_html in [
+            "<html><head><title>Onboarding Notes</title></head><body><p>Go to <a href=\"https://slack.com/signin\">Sign in</a> or https://slack-gov.com/signin to join.</p></body></html>",
+            "<form action=\"https://example.com/feedback\"><a href=\"https://slack.com/signin\">Sign in</a></form>",
+            "<form data-action=\"https://slack.com/signin\" action=\"https://example.com/submit\"></form>",
+        ] {
+            assert!(
+                !html_looks_like_slack_login_page(canvas_html.as_bytes()),
+                "genuine canvas HTML should be allowed: {canvas_html}"
+            );
+        }
+        for login_html in [
+            "<html><head><title>Sign in | Slack</title></head><body></body></html>",
+            "<input data-qa=\"signin_email\" type=\"email\">",
+            "<form action=\"https://slack.com/signin\"></form>",
+        ] {
+            assert!(
+                html_looks_like_slack_login_page(login_html.as_bytes()),
+                "Slack login HTML should be rejected: {login_html}"
+            );
+        }
     }
 
     #[tokio::test]

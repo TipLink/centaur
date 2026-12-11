@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "f10bf637d96e49d430604e2f529f48eabc19b6f7",
+  "result_tree": "a80d611c429fd7993ede280f23df5bbb202805a9",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -122,7 +122,7 @@
     },
     {
       "file": "0030-slack-public-huddle-canvas-download.patch",
-      "sha256": "64218052d5f10b1f38d80ba553296ff24f93ce37587847c7f8a056aaa6c4b9e3"
+      "sha256": "f27aa84bd2d2eb8985f3f6d5c9b6512b408251bf6cb089193d1345399ab94165"
     }
   ]
 }
