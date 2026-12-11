@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "970c2a6095e8a05857aa780de5195e005086e443",
+  "result_tree": "782348769dd3b56642e6a674a9145ed9be82c4b1",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -139,6 +139,10 @@
     {
       "file": "0034-prepare-claude-images-before-enqueue.patch",
       "sha256": "4bef52d7aca613a4d416f4f6b2a1761894b951f32299e796f681e72cd4f7db18"
+    },
+    {
+      "file": "0035-hand-python.patch",
+      "sha256": "95a1285e7fc3b08bb8838a50ab4a31eed79d8ed4ef68ef7295786adc9114708c"
     }
   ]
 }

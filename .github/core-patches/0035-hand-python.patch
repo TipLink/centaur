@@ -1,0 +1,67 @@
+diff --git a/Dockerfile.rust b/Dockerfile.rust
+index 6fbcca6..ea6dad9 100644
+--- a/Dockerfile.rust
++++ b/Dockerfile.rust
+@@ -232,6 +232,7 @@ RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sha
+     && apt-get update \
+     && apt-get install -y --no-install-recommends \
+         bash ca-certificates curl git jq less procps ripgrep tini unzip xz-utils \
++        python3 python3-defusedxml python3-openpyxl python3-pil \
+     && curl --fail --location --silent --show-error \
+         --output /usr/share/keyrings/githubcli-archive-keyring.gpg \
+         https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+@@ -268,5 +269,20 @@ ENV HOME=/home/agent \
+     PY_COLORS=0
+ WORKDIR /home/agent/workspace
+ USER agent
++RUN python3 - <<'PY'
++from io import BytesIO
++from openpyxl import Workbook, load_workbook
++from openpyxl.xml import DEFUSEDXML
++from PIL import Image
++
++assert DEFUSEDXML
++assert Image.new("RGB", (2, 2)).resize((1, 1)).size == (1, 1)
++book = Workbook()
++book.active["A1"] = 42
++data = BytesIO()
++book.save(data)
++data.seek(0)
++assert load_workbook(data).active["A1"].value == 42
++PY
+ EXPOSE 7070 7071
+ ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index a47ca7f..0d5562d 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -2,7 +2,7 @@
+ 
+ - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
+ - Installed: bash, git, gh, curl, jq, ripgrep, less, procps, tar, unzip, xz-utils.
+-- No language runtimes or package managers. If a task needs one, install it under `$HOME` when that is quick (for example from a release tarball); otherwise tell the user this hand image lacks it.
++- Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
+ - Git uses HTTPS, and the hand's proxy adds credentials on the wire. Never put tokens in commands or files.
+ 
+diff --git a/services/hand/README.md b/services/hand/README.md
+index be1fbef..c23f43f 100644
+--- a/services/hand/README.md
++++ b/services/hand/README.md
+@@ -1,11 +1,11 @@
+ # Hand image
+ 
+ `services/hand` builds the slim image a Centaur hand runs: a Linux box with a
+-shell, Git, GitHub CLI, and `centaur-hand`, which serves nanocode's Codex
+-workspace tools (`exec_command`, `write_stdin`, `apply_patch`, `job_*`) over
+-HTTP. Code Mode cells call them as `tools.hand.<name>(...)`. It is not the
+-sandbox image and has no harness, session state, repo cache, or credentials of
+-its own.
++shell, Git, GitHub CLI, Python 3, openpyxl, Pillow, and `centaur-hand`.
++The daemon serves nanocode's Codex workspace tools (`exec_command`,
++`write_stdin`, `apply_patch`, `job_*`) over HTTP. Code Mode cells call them as
++`tools.hand.<name>(...)`. The image has no harness, session state, repo cache,
++or credentials of its own.
+ 
+ ## HTTP API
+ 
