@@ -36,6 +36,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub struct AppState {
     pub commands: mpsc::UnboundedSender<Command>,
     pub sessions: SessionIds,
+    pub allowed_slack_channels: Option<String>,
     /// Verifies submitted Code Mode turn tokens.
     pub verifier: TurnTokenVerifier,
     /// Verifies submitted hands tokens.
@@ -113,7 +114,22 @@ async fn require_auth(
         warn!(thread_key, %failure, "refused brain thread request");
         return error(StatusCode::UNAUTHORIZED, "invalid or expired bearer token");
     }
+    if let Some(channels) = &state.allowed_slack_channels
+        && !in_slack_channel(&thread_key, channels)
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "thread outside the allowed Slack channels",
+        );
+    }
     next.run(request).await
+}
+
+fn in_slack_channel(thread_key: &str, channels: &str) -> bool {
+    matches!(
+        centaur_session_core::ThreadKey::parse(thread_key).ok().and_then(|key| key.chat_destination()),
+        Some(centaur_session_core::ChatDestination::Slack { channel_id, .. }) if channels.split(',').any(|id| id.trim() == channel_id && !channel_id.is_empty())
+    )
 }
 
 #[derive(Deserialize)]
@@ -501,6 +517,7 @@ mod tests {
                 thinking: "low".into(),
                 openai_base_url: Some(model_url.into()),
                 anthropic_base_url: Some(model_url.into()),
+                anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
                 gemini_base_url: Some(model_url.into()),
                 code_mode,
                 activity_events: None,
@@ -513,6 +530,7 @@ mod tests {
         .unwrap();
         let sessions = SessionIds::new(None).unwrap();
         let state = AppState {
+            allowed_slack_channels: None,
             commands,
             sessions: sessions.clone(),
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
@@ -603,6 +621,7 @@ mod tests {
         let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
         let (commands, _receiver) = mpsc::unbounded_channel();
         let state = AppState {
+            allowed_slack_channels: None,
             commands,
             sessions: SessionIds::new(None).unwrap(),
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
@@ -642,6 +661,20 @@ mod tests {
         .await;
         let (model_url, bodies) = model_server(gate).await;
         (brain_with(&model_url, &executor, None).await, seen, bodies)
+    }
+
+    #[test]
+    fn slack_scope_requires_the_channel_in_the_signed_thread_key() {
+        assert!(in_slack_channel("slack:T1:C123:10.5", "C12,C123"));
+        assert!(!in_slack_channel("slack:T1:C123:10.5", ""));
+        for key in [
+            "slack:T1:C12:10.5",
+            "slack:T1:D123:10.5",
+            "github:a/b:1",
+            "slack:T1:C12:C123",
+        ] {
+            assert!(!in_slack_channel(key, "C123"));
+        }
     }
 
     /// A token that does not verify is dropped: the turn still runs, and its

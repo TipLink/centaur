@@ -66,7 +66,7 @@ class AdmissionTest(unittest.TestCase):
 
     def test_publication_contract(self):
         planner = importlib.import_module("plan-reviewed-images")
-        rust = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker")
+        rust = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker", "brain", "hand")
         others = ("slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot", "iron-proxy")
         recipes = {service: ("Dockerfile.rust", service) for service in rust}
         recipes.update({service: (f"services/{service}/Dockerfile", "") for service in others})

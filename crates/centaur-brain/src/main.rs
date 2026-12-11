@@ -60,6 +60,16 @@ struct ServeArgs {
     openai_base_url: Option<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
+    #[arg(
+        long,
+        env = "BRAIN_ANTHROPIC_AUTH_MODE",
+        value_enum,
+        default_value = "api_key"
+    )]
+    anthropic_auth_mode: worker::AnthropicAuthMode,
+    /// Comma-separated Slack channel IDs allowed on signed thread requests, when set.
+    #[arg(long, env = "BRAIN_ALLOWED_SLACK_CHANNELS")]
+    allowed_slack_channels: Option<String>,
     #[arg(long, env = "GEMINI_BASE_URL")]
     gemini_base_url: Option<String>,
 }
@@ -106,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             thinking: args.thinking,
             openai_base_url: args.openai_base_url,
             anthropic_base_url: args.anthropic_base_url,
+            anthropic_auth_mode: args.anthropic_auth_mode,
             gemini_base_url: args.gemini_base_url,
             code_mode,
             hands,
@@ -123,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         server::router(server::AppState {
             commands,
             sessions,
+            allowed_slack_channels: args.allowed_slack_channels,
             verifier: setup.verifier,
             hands_verifier: setup.hands_verifier,
         }),
