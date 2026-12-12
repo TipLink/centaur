@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "992be9531662e151561325f32954e2bcedb3071d",
+  "result_tree": "1abfa4da766d9f4c33ca7471fe4b1d6a314b7ab4",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -167,6 +167,14 @@
     {
       "file": "0041-brain-codex-fast-models.patch",
       "sha256": "a5fce480aaf0b6820079e589c4f0f8bc4b6896cef4bf62bbcf418806757e8982"
+    },
+    {
+      "file": "0042-multiplayer-steer-and-personal-thread-guard.patch",
+      "sha256": "78a27956ef14c4cb8b78fa3d9a5a49a95940465f649c3bb7199a2ed5c6b90193"
+    },
+    {
+      "file": "0043-unified-sandbox-requester-and-live-turn-gate.patch",
+      "sha256": "fbec13695b5d0b4ed5442fb0dc4e809ef36d6e605e6d46689a3aef9b7c3de10c"
     }
   ]
 }

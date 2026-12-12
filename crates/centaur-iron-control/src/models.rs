@@ -475,6 +475,11 @@ pub struct PrincipalInput {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Principal {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    pub slack_user_id: Option<String>,
+    pub slack_team_id: Option<String>,
+    pub console_user_id: Option<i64>,
     pub foreign_id: Option<String>,
     pub name: String,
     #[serde(default)]

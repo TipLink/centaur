@@ -816,14 +816,7 @@ async fn channel_requester(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
 ) -> Result<Option<Principal>, ApiError> {
-    // A Code Mode tool-host token has no proxy, so it has no requester.
-    let Some(proxy) = &context.proxy else {
-        return Ok(None);
-    };
-    let Some(requester) = db::proxy_requester(pool, proxy.id)
-        .await
-        .map_err(internal)?
-    else {
+    let Some(requester) = context.requester(pool).await? else {
         return Ok(None);
     };
     if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
@@ -2211,14 +2204,7 @@ async fn sandbox_authoring_user(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
 ) -> Result<Result<ConsoleUser, Response>, ApiError> {
-    // A Code Mode tool-host token has no proxy, so it has no requester.
-    let requester = match &context.proxy {
-        Some(proxy) => db::proxy_requester(pool, proxy.id)
-            .await
-            .map_err(internal)?,
-        None => None,
-    };
-    let Some(requester) = requester else {
+    let Some(requester) = context.requester(pool).await? else {
         return Ok(sandbox_linked_user(pool, context)
             .await?
             .ok_or_else(sandbox_authoring_forbidden));
@@ -3062,19 +3048,11 @@ async fn sandbox_permissions_show(
     let turn = if let (Some(thread_key), Some(execution_id)) =
         (&claims.thread_key, &claims.execution_id)
     {
-        let active = match state.session_runtime() {
-            Some(runtime) => {
-                runtime
-                    .brain_turn_active(thread_key, execution_id, &claims.sub)
-                    .await
-            }
-            None => false,
-        };
         Some(TurnAttestation {
             thread_key,
             execution_id,
-            active,
-            requester: context.requester,
+            active: context.turn_active(&state).await,
+            requester: context.attested_requester(),
         })
     } else {
         None

@@ -143,6 +143,10 @@ mod tests {
 
     fn test_principal(id: &str) -> centaur_iron_control::Principal {
         centaur_iron_control::Principal {
+            kind: "slack_channel".to_owned(),
+            slack_user_id: None,
+            slack_team_id: None,
+            console_user_id: None,
             id: id.to_owned(),
             foreign_id: Some("test".to_owned()),
             name: "Test".to_owned(),
@@ -163,23 +167,20 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
+    async fn test_session(name: &str) -> Option<(PgSessionStore, centaur_session_core::ThreadKey)> {
         let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
         else {
-            return;
+            return None;
         };
         let store = PgSessionStore::connect(&url).await.unwrap();
         store
             .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
             .await
             .unwrap();
-        let key = centaur_session_core::ThreadKey::parse(format!(
-            "test:execute-{}",
-            uuid::Uuid::new_v4()
-        ))
-        .unwrap();
+        let key =
+            centaur_session_core::ThreadKey::parse(format!("test:{name}-{}", uuid::Uuid::new_v4()))
+                .unwrap();
         store
             .create_or_get_session(
                 &key,
@@ -190,6 +191,47 @@ mod tests {
             )
             .await
             .unwrap();
+        Some((store, key))
+    }
+
+    #[tokio::test]
+    async fn append_messages_strips_forged_requester_before_persistence() {
+        let Some((store, key)) = test_session("append").await else {
+            return;
+        };
+        let app = build_router_with_runtime(
+            store.clone(),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+        );
+        let payload = json!({"messages": [{
+            "role": "user",
+            "parts": [{"type":"text","text":"hi"}],
+            "metadata": {"source":"test","requester_principal_foreign_id":"console-user-other"}
+        }]});
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/session/{key}/messages"))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            store.list_messages(&key).await.unwrap()[0].metadata,
+            json!({"source":"test"})
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
+        let Some((store, key)) = test_session("execute").await else {
+            return;
+        };
         let owner = store
             .create_execution(&key, Some("first"), json!({}))
             .await

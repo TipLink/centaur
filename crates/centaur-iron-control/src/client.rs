@@ -480,44 +480,36 @@ fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
     }
 }
 
-fn principal_from_db(row: centaur_console_db::Principal) -> Result<Principal> {
-    principal_from_parts(
-        row.id,
-        row.foreign_id,
-        row.name,
-        row.labels,
-        row.sandbox_repo_cache,
-        row.sandbox_observability_enabled,
-    )
-}
-
 fn principal_from_row(row: PrincipalRow) -> Result<Principal> {
-    principal_from_parts(
-        row.id,
-        row.foreign_id,
-        row.name,
-        row.labels,
-        row.sandbox_repo_cache,
-        row.sandbox_observability_enabled,
-    )
+    principal_from_db(centaur_console_db::Principal {
+        id: row.id,
+        kind: row.kind,
+        foreign_id: row.foreign_id,
+        name: row.name,
+        labels: row.labels,
+        slack_user_id: row.slack_user_id,
+        slack_team_id: row.slack_team_id,
+        slack_channel_id: row.slack_channel_id,
+        slack_email: row.slack_email,
+        console_user_id: row.console_user_id,
+        sandbox_repo_cache: row.sandbox_repo_cache,
+        sandbox_observability_enabled: row.sandbox_observability_enabled,
+    })
 }
 
-fn principal_from_parts(
-    id: i64,
-    foreign_id: Option<String>,
-    name: Option<String>,
-    labels: Value,
-    sandbox_repo_cache: String,
-    sandbox_observability_enabled: bool,
-) -> Result<Principal> {
-    let mut labels = string_labels(labels)?;
-    labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), sandbox_repo_cache);
+fn principal_from_db(row: centaur_console_db::Principal) -> Result<Principal> {
+    let mut labels = string_labels(row.labels)?;
+    labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), row.sandbox_repo_cache);
     Ok(Principal {
-        id: centaur_console_db::oid("prn", id),
-        foreign_id,
-        name: name.unwrap_or_default(),
+        id: centaur_console_db::oid("prn", row.id),
+        kind: row.kind,
+        slack_user_id: row.slack_user_id,
+        slack_team_id: row.slack_team_id,
+        console_user_id: row.console_user_id,
+        foreign_id: row.foreign_id,
+        name: row.name.unwrap_or_default(),
         labels,
-        sandbox_observability_enabled,
+        sandbox_observability_enabled: row.sandbox_observability_enabled,
     })
 }
 

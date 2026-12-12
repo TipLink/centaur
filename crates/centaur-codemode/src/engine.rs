@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use centaur_codemode_protocol::wire::HandTarget;
+use centaur_codemode_protocol::{token::TurnClaims, wire::HandTarget};
 use eyre::{Result, WrapErr};
 use rquickjs::{
     ArrayBuffer, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, FromJs,
@@ -613,11 +613,16 @@ impl ConsoleContext {
     }
 }
 
-/// The calling context for a turn the executor runs: the turn's thread, and
-/// the principal's Console permissions (or why they are missing).
-pub(crate) fn turn_context(console: Result<Json, String>, thread_key: &str) -> Json {
+/// The calling context for a turn the executor runs: the principal's Console
+/// permissions (or why they are missing), which turns of one principal share,
+/// and what the verified turn token says about this turn alone.
+pub(crate) fn turn_context(console: Result<Json, String>, turn: &TurnClaims) -> Json {
     let mut context = build_console_context(console, unix_now());
-    context["thread_key"] = Json::from(thread_key);
+    context["thread_key"] = Json::from(turn.thread_key.as_str());
+    context["turn"] = serde_json::json!({
+        "execution_id": turn.execution_id,
+        "requester": turn.requester,
+    });
     context
 }
 

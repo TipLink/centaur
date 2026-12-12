@@ -340,10 +340,8 @@ impl AppState {
         Ok(egress)
     }
 
-    /// The calling context: the turn's thread and the principal's Console
-    /// permissions, fetched through iron-proxy (which applies the principal's
-    /// credentials for Console) and reused for [`CONTEXT_TTL`]. A failed
-    /// refresh keeps the last good permissions.
+    /// Cache only the principal's Console permissions, keeping the last good
+    /// response on refresh failure. Each call adds its own signed turn claims.
     async fn context(&self, turn: &Turn, egress: &Egress) -> Value {
         let principal = &turn.claims.sub;
         let cached = self
@@ -367,7 +365,7 @@ impl AppState {
                 sandbox
             }
         };
-        turn_context(sandbox, &turn.claims.thread_key)
+        turn_context(sandbox, &turn.claims)
     }
 
     async fn fetch_permissions(&self, egress: &Egress) -> Result<Value, String> {
@@ -401,9 +399,17 @@ impl AppState {
             .await
             .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
         let mut data = permissions_data(&body)?;
-        // Only principal-scoped permissions belong in the shared context cache.
+        // Never share turn or requester data between callers on one principal.
         if let Some(permissions) = data.as_object_mut() {
-            permissions.remove("turn");
+            for key in [
+                "turn",
+                "requester",
+                "requester_principal_id",
+                "thread_key",
+                "execution_id",
+            ] {
+                permissions.remove(key);
+            }
         }
         Ok(data)
     }

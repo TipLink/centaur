@@ -94,7 +94,10 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   turn, verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Nothing runs
   without one. The token's tool filter decides what a cell, search and load
   see; its thread and the principal's Console permissions are the calling
-  context.
+  context. The permissions are shared by the principal's turns for 60 s, so
+  what belongs to one turn comes from its token instead, as
+  `context.turn: { execution_id, requester }` (`requester` is the principal id
+  of the person who sent the turn, or `null`).
 - The executor holds no credentials. Every connector request goes through the
   tenancy iron-proxy (`--egress-proxy`, `CENTAUR_CODEMODE_EGRESS_PROXY`) with
   the turn token as the tunnel's `Proxy-Authorization`, over clients built

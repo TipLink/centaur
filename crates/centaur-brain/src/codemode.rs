@@ -390,6 +390,8 @@ pub struct CentaurTool {
 /// retired with that turn and no other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnToken {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
     pub token: String,
     pub expires_at: i64,
 }
@@ -621,6 +623,7 @@ pub(crate) mod tests {
             thread_key: "thread-1".into(),
             request_id: "exe_1".into(),
             token: token.map(|(token, expires_at)| TurnToken {
+                requester: None,
                 token: token.into(),
                 expires_at,
             }),
@@ -900,6 +903,7 @@ pub(crate) mod tests {
         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
             request_id: "exe_1".into(),
             token: Some(TurnToken {
+                requester: None,
                 token: "t".into(),
                 expires_at: now_secs() + 60,
             }),
@@ -1045,6 +1049,7 @@ pub(crate) mod tests {
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
             request_id: "exe_1".into(),
             token: Some(TurnToken {
+                requester: None,
                 token: "cm-tok".into(),
                 expires_at: now_secs() + 600,
             }),

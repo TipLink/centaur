@@ -618,9 +618,14 @@ async fn create_or_get_session(
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
-    Json(request): Json<CreateSessionRequest>,
+    Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    if api_client.is_none()
+        && let Some(metadata) = &mut request.metadata
+    {
+        sanitize_requester_metadata(caller.class(), metadata);
+    }
     let harness =
         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
     let runtime = state.runtime()?;
@@ -880,10 +885,13 @@ async fn append_messages(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
-    Json(request): Json<AppendMessagesRequest>,
+    Json(mut request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
+    for message in &mut request.messages {
+        sanitize_requester_metadata(caller.class(), &mut message.metadata);
+    }
     let outcome = state
         .runtime()?
         .append_messages_with_steering(&thread_key, &request.messages)
@@ -909,7 +917,10 @@ async fn execute_session(
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
             Some(api_client_metadata(client.client_id(), request.metadata))
         }
-        None => sanitize_execute_metadata(caller.class(), request.metadata),
+        None => request.metadata.map(|mut metadata| {
+            sanitize_requester_metadata(caller.class(), &mut metadata);
+            metadata
+        }),
     };
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
@@ -1112,18 +1123,14 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
 
 /// `requester_principal_foreign_id` is an identity assertion made by the
 /// authenticated Console service, not ordinary caller-controlled metadata.
-/// Strip it from every other caller class before the execution is persisted so
+/// Strip it from every other caller class before persisting metadata so
 /// the runtime can safely honor Console requesters on any thread namespace.
-fn sanitize_execute_metadata(
-    caller_class: CallerClass,
-    mut metadata: Option<Value>,
-) -> Option<Value> {
+fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
     if caller_class != CallerClass::Console
-        && let Some(Value::Object(fields)) = metadata.as_mut()
+        && let Value::Object(fields) = metadata
     {
         fields.remove("requester_principal_foreign_id");
     }
-    metadata
 }
 
 async fn interrupt_session_execution(
@@ -1398,7 +1405,7 @@ mod session_authorization_tests {
 
     use super::{
         CallerClass, caller_may_start_workflow, principal_subject_owns_session,
-        sanitize_execute_metadata,
+        sanitize_requester_metadata,
     };
     use serde_json::json;
 
@@ -1447,19 +1454,17 @@ mod session_authorization_tests {
             "requester_principal_foreign_id": "console-user-ada"
         });
 
-        assert_eq!(
-            sanitize_execute_metadata(CallerClass::Console, Some(metadata.clone())),
-            Some(metadata.clone())
-        );
+        let mut console = metadata.clone();
+        sanitize_requester_metadata(CallerClass::Console, &mut console);
+        assert_eq!(console, metadata);
         for caller_class in [
             CallerClass::Admin,
             CallerClass::Ingress,
             CallerClass::Principal,
         ] {
-            assert_eq!(
-                sanitize_execute_metadata(caller_class, Some(metadata.clone())),
-                Some(json!({ "source": "console" }))
-            );
+            let mut other = metadata.clone();
+            sanitize_requester_metadata(caller_class, &mut other);
+            assert_eq!(other, json!({ "source": "console" }));
         }
     }
 }
