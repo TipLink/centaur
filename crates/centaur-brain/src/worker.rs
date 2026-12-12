@@ -1423,8 +1423,71 @@ impl http::Layer for CodexProxy {
         {
             return Box::pin(async { Err(http::Error::new("invalid subscription proxy request")) });
         }
-        next.send(request)
+        if !request
+            .headers
+            .get("x-openai-internal-codex-responses-lite")
+            .is_some_and(|value| value.as_bytes() == b"true")
+        {
+            return next.send(request);
+        }
+        Box::pin(async move {
+            let mut request = request;
+            let compressed = match request
+                .headers
+                .get("content-encoding")
+                .map(|h| h.as_bytes())
+            {
+                None | Some(b"identity") => false,
+                Some(b"zstd") => true,
+                _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
+            };
+            let body = request.body.collect().await?;
+            let fixed = nanocode::platform::spawn_blocking(move || lite_body(&body, compressed))
+                .await
+                .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
+                .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
+            if let Some(body) = fixed {
+                request.headers.remove("content-length");
+                request.body = body.into();
+            }
+            next.send(request).await
+        })
     }
+}
+
+// Nanocode 8c114a50 treats Centaur's named tools as direct tools, but Responses
+// Lite rejects parallel_tool_calls=true. Remove when the SDK gates it on Lite.
+fn lite_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>>, Error> {
+    #[derive(serde::Deserialize)]
+    struct Options<'a> {
+        #[serde(borrow)]
+        parallel_tool_calls: &'a serde_json::value::RawValue,
+    }
+
+    let mut json = if compressed {
+        nanocode_zstd::StreamingDecoder::default().decompress_reuse(
+            body,
+            Default::default(),
+            None,
+        )?
+    } else {
+        body.to_vec()
+    };
+    let options: Options<'_> = serde_json::from_slice(&json)?;
+    let flag = options.parallel_tool_calls.get();
+    if flag != "true" {
+        return Ok(None);
+    }
+    // Borrow the parsed top-level token so tool schemas, prompts and numbers
+    // retain their exact bytes, even when they contain the same field name.
+    let range = json
+        .subslice_range(flag.as_bytes())
+        .ok_or("unbound Lite option")?;
+    json.splice(range, b"false".iter().copied());
+    if compressed {
+        json = nanocode_zstd::compress(&json, 3)?;
+    }
+    Ok(Some(json))
 }
 
 pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
@@ -1721,6 +1784,78 @@ mod tests {
         let mut wrong = request;
         wrong.method = nanocode_http::Method::GET;
         assert_ne!(send(wrong).await, "reached proxy");
+    }
+
+    #[test]
+    fn codex_proxy_corrects_only_the_top_level_lite_option() {
+        use nanocode::http::Layer;
+        struct Capture(Mutex<Option<http::Request>>);
+        impl http::Sender for Capture {
+            fn send(
+                &self,
+                request: http::Request,
+            ) -> http::BoxFuture<'_, Result<http::Response, http::Error>> {
+                *self.0.lock().unwrap() = Some(request);
+                Box::pin(async { Err(http::Error::new("captured")) })
+            }
+        }
+
+        let runtime = nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input = r#"{"input":[{"parallel_tool_calls":true,"text":"🦀 \"parallel_tool_calls\":true","id":123456789012345678901234567890}],"parallel_tool_calls" : true,"service_tier":"priority","stream":true}"#;
+        let fixed = input.replace(" : true", " : false");
+        for compressed in [true, false] {
+            for (lite, body, expected) in [
+                (true, input, fixed.as_str()),
+                (true, fixed.as_str(), fixed.as_str()),
+                (false, input, input),
+            ] {
+                let mut request = http::Request {
+                    url: "https://chatgpt.com/backend-api/codex/responses".into(),
+                    method: nanocode_http::Method::POST,
+                    headers: Default::default(),
+                    body: Default::default(),
+                };
+                if lite {
+                    request.headers.insert(
+                        "x-openai-internal-codex-responses-lite",
+                        "true".parse().unwrap(),
+                    );
+                }
+                let encoded = if compressed {
+                    request
+                        .headers
+                        .insert("content-encoding", "zstd".parse().unwrap());
+                    nanocode_zstd::compress(body.as_bytes(), 3).unwrap()
+                } else {
+                    body.as_bytes().to_vec()
+                };
+                request
+                    .headers
+                    .insert("content-length", encoded.len().to_string().parse().unwrap());
+                request.body = encoded.clone().into();
+                let capture = Capture(Mutex::new(None));
+                let _ = runtime.block_on(CodexProxy.send(request, http::Next::new(&capture)));
+                let sent = capture.0.into_inner().unwrap().unwrap();
+                let bytes = sent.body.as_bytes().unwrap();
+                if body == expected {
+                    assert_eq!(bytes.as_ref(), encoded);
+                } else {
+                    assert!(!sent.headers.contains_key("content-length"));
+                }
+                assert_eq!(sent.headers.contains_key("content-encoding"), compressed);
+                let decoded = if compressed {
+                    nanocode_zstd::StreamingDecoder::default()
+                        .decompress_reuse(bytes, Default::default(), None)
+                        .unwrap()
+                } else {
+                    bytes.to_vec()
+                };
+                assert_eq!(decoded, expected.as_bytes());
+            }
+        }
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "4cebecdd298746620a1f07f4bc0342dfa06d3372",
+  "result_tree": "464c53b9b09336d8feaa6b25bb60bbd313ceca19",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -179,6 +179,10 @@
     {
       "file": "0044-nanocode-session-checkpoints.patch",
       "sha256": "a429a0d5949152b7b83bb6676fadbbc9190dcc10be9b9858f0779e4cc6ee3f12"
+    },
+    {
+      "file": "0045-codex-responses-lite.patch",
+      "sha256": "6bdeb81125ec74243f2783a6041eec1e7fdf445b77d0401d026af7bd8835bc19"
     }
   ]
 }
