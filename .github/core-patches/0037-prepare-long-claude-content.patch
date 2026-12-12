@@ -1,0 +1,71 @@
+diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
+index 5d5c59e..98b1578 100644
+--- a/crates/centaur-brain/src/blocks.rs
++++ b/crates/centaur-brain/src/blocks.rs
+@@ -25,6 +25,19 @@ pub async fn prepare_prompt(mut prompt: Prompt, backend: &str) -> Result<Prompt,
+     {
+         prompt = nanocode_executor::spawn_blocking(move || {
+             if let PromptInput::Content(items) = &mut prompt.instruction {
++                // Claude replays at most 100 content items. Keep valid prompts unchanged.
++                // Joining adjacent text as in join_or_continue leaves at most 21 items
++                // around the ten images admitted by ImageBudget.
++                if items.len() > 100 {
++                    items.dedup_by(|next, prior| match (next, prior) {
++                        (UserInput::Text { text }, UserInput::Text { text: before }) => {
++                            before.push('\n');
++                            before.push_str(text);
++                            true
++                        }
++                        _ => false,
++                    });
++                }
+                 for item in items {
+                     if let UserInput::Image { image_url, .. } = item
+                         && fit_claude_image(image_url).is_none()
+@@ -479,6 +492,46 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn claude_joins_only_oversized_content_without_crossing_images() {
++        let text = |s: &str| UserInput::Text { text: s.into() };
++        let image = UserInput::Image {
++            image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
++            detail: None,
++        };
++        let mut items = vec![text("  before "), image.clone()];
++        items.extend(vec![text("x"); 96]);
++        items.extend([image.clone(), text("after")]);
++        let encoded = |p: &Prompt| serde_json::to_value(p).unwrap();
++        let valid = Prompt::content(items.clone());
++        items.push(text("  end\n"));
++        let over = Prompt::content(items);
++        nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap()
++            .block_on(async {
++                assert_eq!(
++                    encoded(&prepare_prompt(valid.clone(), "claude").await.unwrap()),
++                    encoded(&valid)
++                );
++                assert_eq!(
++                    encoded(&prepare_prompt(over.clone(), "codex").await.unwrap()),
++                    encoded(&over)
++                );
++                assert_eq!(
++                    encoded(&prepare_prompt(over, "claude").await.unwrap()),
++                    encoded(&Prompt::content([
++                        text("  before "),
++                        image.clone(),
++                        text(&["x"; 96].join("\n")),
++                        image,
++                        text("after\n  end\n"),
++                    ]))
++                );
++            });
++    }
++
+     #[test]
+     fn prepare_only_claude_images_and_keep_surrounding_items() {
+         let pixel =
