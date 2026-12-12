@@ -88,6 +88,18 @@ describe('reasoningForModel', () => {
     }
   })
 
+  test('keeps explicit Astra 6.3 effort on Nanocode without selecting a speed or changing Codex', () => {
+    const model = 'gpt-6.3-astra'
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+      expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
+    }
+    for (const effort of ['none', 'minimal', 'ultra', 'fast']) {
+      expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
+    }
+    expect(reasoningForModel('nanocode', 'gpt-6.3-astra-fast', 'high')).toBeUndefined()
+    expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
+  })
+
   test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
     for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
       for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {
