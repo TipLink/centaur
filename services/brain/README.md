@@ -101,14 +101,10 @@ verifies it (signature, issuer, audience, expiry) and that its `thread_key` is
 the thread's. A token that fails is logged and dropped: the turn still runs,
 only without Code Mode, so a key mismatch never fails every turn.
 
-The token lives in its turn's own nanocode metadata, and nowhere else: nanocode
-stores it with the turn, keeps it across a restart for a resumed turn, and
-retires it with the turn. A tool call reads the thread's running turn and uses
-the token in that turn's record, so a turn queued behind it, with another
-requester's token, never changes the running turn's access, and a turn
-submitted without a token has none. A retry of the same request keeps the
-token it was first submitted with. A steer mints no token and folds into the
-running turn, so it uses that turn's.
+SessionLog stores turn metadata across restarts and retains it after completion.
+Keep it private. A call can use only the running turn's unexpired token. A
+queued request cannot change that access. A duplicate request keeps its
+original metadata. A steer uses the running turn's token.
 
 Each tool call sends the turn's token as `Authorization: Bearer` and
 nothing else, directly rather than through any egress proxy. The executor
@@ -120,10 +116,9 @@ Search and load time out after 20 s, cells after 12 minutes, and answers are
 capped at 24 MiB. A `503` from the executor tells the model to retry; a `401`
 means the turn's access was refused or has expired, and reads as such.
 
-Search and load have no effect class, so a resumed turn simply repeats them.
-`centaur_execute` is an external effect: its call is committed to the session
-log before the cell runs, and a turn resumed after a crash mid-cell records
-the cell's outcome as unknown instead of running it again. Tool calls appear on
+Nanocode checkpoints tool calls. If a process dies during a cell, the resumed
+turn reports an unknown outcome unless a result was committed. Check the
+destination before repeating any action. Tool calls appear on
 the event stream as Codex `mcpToolCall` items (server `centaur`) with their
 arguments and result text or error.
 
@@ -162,7 +157,20 @@ table and out of the brain role's reach. Given `BRAIN_DATABASE_URL` too, it then
 sets the role's login password from that DSN, which must connect as
 `centaur_brain`. The chart runs it as an init container of the brain Deployment
 when `brain.databaseUrl` is set; only that init container receives the owner
-DSN. nanocode creates its own tables inside `nanocode` at runtime.
+DSN.
+
+Nanocode migrates its own tables on startup. `SessionLog` holds the inbox and
+replayable events. `SqlStore` holds provider checkpoints and tool outcomes.
+The runtime role must search only `nanocode`. The SDK temporarily uses
+`events`, `turns` and `blobs` during migration. Startup rejects collisions.
+
+Drain active turns before upgrading and run a single writer. The new brain
+preserves the previous `nanocode_log` and `nanocode_checkpoint` tables. Requests
+for those sessions return a conflict or a stream error. Start a new thread.
+
+After accepting a new-format request, disable brain routing before rollback.
+Keep the old writer offline until it can reject new-format sessions. It cannot
+see their receipts and could repeat a completed action.
 
 ## Environment
 

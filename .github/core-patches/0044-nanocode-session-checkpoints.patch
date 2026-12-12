@@ -1,0 +1,2663 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5bb58db..158899c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -611,8 +611,8 @@ dependencies = [
+  "nanocode-executor",
+  "nanocode-http",
+  "nanocode-image",
+- "nanocode-partitions",
+  "nanocode-store-sql",
++ "nanocode-store-sqlite",
+  "nanocode-types-core",
+  "opentelemetry",
+  "opentelemetry_sdk",
+@@ -1692,7 +1692,7 @@ dependencies = [
+ [[package]]
+ name = "djs-core"
+ version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "djs-libm",
+ ]
+@@ -1700,7 +1700,7 @@ dependencies = [
+ [[package]]
+ name = "djs-embed"
+ version = "0.1.1"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "djs-core",
+  "djs-prelude",
+@@ -1709,12 +1709,12 @@ dependencies = [
+ [[package]]
+ name = "djs-libm"
+ version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "djs-prelude"
+ version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "djs-core",
+ ]
+@@ -1938,6 +1938,18 @@ dependencies = [
+  "once_cell",
+ ]
+ 
++[[package]]
++name = "fallible-iterator"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
++
++[[package]]
++name = "fallible-streaming-iterator"
++version = "0.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
++
+ [[package]]
+ name = "fancy-regex"
+ version = "0.11.0"
+@@ -3169,10 +3181,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "libsqlite3-sys"
+-version = "0.40.0"
++version = "0.36.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
++checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
+ dependencies = [
++ "cc",
+  "pkg-config",
+  "vcpkg",
+ ]
+@@ -3418,7 +3431,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+ [[package]]
+ name = "nanocode"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent",
+  "nanocode-agent-config",
+@@ -3427,12 +3440,17 @@ dependencies = [
+  "nanocode-backend-antigravity",
+  "nanocode-backend-claude",
+  "nanocode-backend-codex",
++ "nanocode-backend-codex-client",
+  "nanocode-code-mode",
+  "nanocode-durability",
++ "nanocode-gatelog",
++ "nanocode-gates",
++ "nanocode-mcp-events",
+  "nanocode-platform",
++ "nanocode-process",
+  "nanocode-process-contracts",
+  "nanocode-scope",
+- "nanocode-store-jsonl",
++ "nanocode-store-sqlite",
+  "nanocode-subagents",
+  "nanocode-tool-host",
+  "nanocode-tool-runtime",
+@@ -3443,7 +3461,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-agent"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-config",
+  "nanocode-agent-core",
+@@ -3453,13 +3471,12 @@ dependencies = [
+  "nanocode-gatelog",
+  "nanocode-gates",
+  "nanocode-platform",
+- "nanocode-scope",
++ "nanocode-process-contracts",
+  "nanocode-subagents",
+  "nanocode-sync",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
+  "nanocode-trace",
+- "nanocode-turnlog",
+  "serde",
+  "serde_json",
+ ]
+@@ -3467,20 +3484,26 @@ dependencies = [
+ [[package]]
+ name = "nanocode-agent-config"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-core",
+  "nanocode-durability",
++ "nanocode-durability-core",
++ "nanocode-gatelog",
++ "nanocode-gates",
++ "nanocode-platform",
+  "nanocode-process-contracts",
+  "nanocode-sync",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
++ "serde",
++ "serde_json",
+ ]
+ 
+ [[package]]
+ name = "nanocode-agent-core"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-types",
+  "nanocode-hedge",
+@@ -3496,17 +3519,18 @@ dependencies = [
+ [[package]]
+ name = "nanocode-agent-host"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent",
+  "nanocode-agent-core",
+  "nanocode-durability",
+  "nanocode-executor",
++ "nanocode-gatelog",
++ "nanocode-gates",
+  "nanocode-home",
+  "nanocode-platform",
+  "nanocode-process",
+  "nanocode-process-contracts",
+- "nanocode-store-jsonl",
+  "nanocode-sync",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
+@@ -3519,7 +3543,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-agent-types"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-tool-contracts",
+  "nanocode-types-core",
+@@ -3530,7 +3554,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-audio"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-sync",
+@@ -3541,13 +3565,15 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-antigravity"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-config",
+  "nanocode-agent-core",
+  "nanocode-backend-antigravity-client",
+  "nanocode-backend-antigravity-tools",
+  "nanocode-durability",
++ "nanocode-gatelog",
++ "nanocode-gates",
+  "nanocode-home",
+  "nanocode-http",
+  "nanocode-platform",
+@@ -3564,7 +3590,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-antigravity-client"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-bytes",
+  "nanocode-digest",
+@@ -3584,7 +3610,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-antigravity-tools"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-platform",
+  "nanocode-process-contracts",
+@@ -3595,8 +3621,9 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-claude"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
++ "memchr",
+  "nanocode-agent-config",
+  "nanocode-agent-core",
+  "nanocode-backend-claude-client",
+@@ -3622,6 +3649,7 @@ dependencies = [
+  "nanocode-trace",
+  "nanocode-types",
+  "nanocode-url",
++ "nanocode-zstd",
+  "serde",
+  "serde_json",
+ ]
+@@ -3629,11 +3657,12 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-claude-client"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "memchr",
+  "nanocode-agent-types",
+  "nanocode-bytes",
++ "nanocode-credential-pool",
+  "nanocode-digest",
+  "nanocode-executor",
+  "nanocode-home",
+@@ -3646,6 +3675,7 @@ dependencies = [
+  "nanocode-trace",
+  "nanocode-types-core",
+  "nanocode-url",
++ "nanocode-zstd",
+  "serde",
+  "serde_json",
+  "unicode-normalization 0.1.25",
+@@ -3654,7 +3684,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-claude-tools"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-home",
+  "nanocode-image",
+@@ -3670,7 +3700,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-codex"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-config",
+  "nanocode-agent-core",
+@@ -3703,13 +3733,14 @@ dependencies = [
+ [[package]]
+ name = "nanocode-backend-codex-client"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "memchr",
+  "nanocode-agent-types",
+  "nanocode-audio",
+  "nanocode-bytes",
+  "nanocode-compression",
++ "nanocode-credential-pool",
+  "nanocode-digest",
+  "nanocode-executor",
+  "nanocode-hedge",
+@@ -3733,7 +3764,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-board"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-board-fold",
+  "nanocode-cost-fold",
+@@ -3750,7 +3781,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-board-fold"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-durability-core",
+  "nanocode-machine",
+@@ -3762,17 +3793,28 @@ dependencies = [
+ [[package]]
+ name = "nanocode-bytes"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+ 
++[[package]]
++name = "nanocode-cell-journal"
++version = "0.7.0"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
++dependencies = [
++ "nanocode-sync",
++ "serde",
++ "serde_json",
++]
++
+ [[package]]
+ name = "nanocode-code-mode"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-audio",
++ "nanocode-cell-journal",
+  "nanocode-code-mode-engine",
+  "nanocode-digest",
+  "nanocode-image",
+@@ -3783,6 +3825,7 @@ dependencies = [
+  "nanocode-tools",
+  "nanocode-trace",
+  "nanocode-types-core",
++ "nanocode-zstd",
+  "serde",
+  "serde_json",
+ ]
+@@ -3790,9 +3833,10 @@ dependencies = [
+ [[package]]
+ name = "nanocode-code-mode-engine"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "djs-embed",
++ "nanocode-cell-journal",
+  "nanocode-compression",
+  "nanocode-digest",
+  "nanocode-executor",
+@@ -3808,7 +3852,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-compression"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+@@ -3816,17 +3860,27 @@ dependencies = [
+ [[package]]
+ name = "nanocode-cost-fold"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-types",
+  "serde",
+  "serde_json",
+ ]
+ 
++[[package]]
++name = "nanocode-credential-pool"
++version = "0.7.0"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
++dependencies = [
++ "nanocode-digest",
++ "nanocode-platform",
++ "nanocode-trace",
++]
++
+ [[package]]
+ name = "nanocode-digest"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+@@ -3834,7 +3888,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-dispatch"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-board-fold",
+ ]
+@@ -3842,7 +3896,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-dispatcher"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-board",
+  "nanocode-dispatch",
+@@ -3852,7 +3906,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-durability"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-core",
+  "nanocode-durability-core",
+@@ -3867,7 +3921,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-durability-core"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-platform",
+@@ -3880,7 +3934,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-executor"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-io",
+  "nanocode-sys",
+@@ -3889,7 +3943,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-gatelog"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-durability-core",
+@@ -3903,26 +3957,30 @@ dependencies = [
+ [[package]]
+ name = "nanocode-gates"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
++ "nanocode-code-mode",
+  "nanocode-durability-core",
+  "nanocode-gatelog",
++ "nanocode-platform",
+  "nanocode-sync",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
++ "nanocode-trace",
+  "nanocode-workspace-fs",
++ "serde",
+  "serde_json",
+ ]
+ 
+ [[package]]
+ name = "nanocode-gif"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "nanocode-google-auth"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "graviola",
+  "nanocode-digest",
+@@ -3937,7 +3995,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-hedge"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-platform",
+  "nanocode-sync",
+@@ -3947,10 +4005,11 @@ dependencies = [
+ [[package]]
+ name = "nanocode-home"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-platform",
++ "nanocode-sync",
+  "nanocode-sys",
+  "serde",
+ ]
+@@ -3958,7 +4017,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-http"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-bytes",
+  "nanocode-compression",
+@@ -3977,7 +4036,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-image"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "memchr",
+  "nanocode-compression",
+@@ -3996,7 +4055,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-io"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+@@ -4004,15 +4063,27 @@ dependencies = [
+ [[package]]
+ name = "nanocode-jpeg"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+ 
++[[package]]
++name = "nanocode-log-query"
++version = "0.7.0"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
++dependencies = [
++ "nanocode-durability-core",
++ "nanocode-platform",
++ "nanocode-sync",
++ "serde",
++ "serde_json",
++]
++
+ [[package]]
+ name = "nanocode-machine"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-trace",
+ ]
+@@ -4020,12 +4091,12 @@ dependencies = [
+ [[package]]
+ name = "nanocode-macro-support"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "nanocode-mcp"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "memchr",
+  "nanocode-digest",
+@@ -4037,10 +4108,26 @@ dependencies = [
+  "serde_json",
+ ]
+ 
++[[package]]
++name = "nanocode-mcp-events"
++version = "0.7.0"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
++dependencies = [
++ "nanocode-durability-core",
++ "nanocode-http",
++ "nanocode-mcp",
++ "nanocode-mcp-http",
++ "nanocode-platform",
++ "nanocode-sync",
++ "nanocode-trace",
++ "serde",
++ "serde_json",
++]
++
+ [[package]]
+ name = "nanocode-mcp-http"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-executor",
+  "nanocode-http",
+@@ -4058,7 +4145,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-mcp-tools"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-executor",
+@@ -4066,6 +4153,7 @@ dependencies = [
+  "nanocode-http",
+  "nanocode-io",
+  "nanocode-mcp",
++ "nanocode-mcp-events",
+  "nanocode-mcp-http",
+  "nanocode-platform",
+  "nanocode-process",
+@@ -4074,7 +4162,6 @@ dependencies = [
+  "nanocode-tool-provider",
+  "nanocode-tools",
+  "nanocode-trace",
+- "nanocode-turnlog",
+  "nanocode-types",
+  "serde",
+  "serde_json",
+@@ -4083,12 +4170,12 @@ dependencies = [
+ [[package]]
+ name = "nanocode-partitions"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "nanocode-platform"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-executor",
+@@ -4100,7 +4187,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-png"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-compression",
+ ]
+@@ -4108,7 +4195,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-process"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-executor",
+  "nanocode-home",
+@@ -4124,7 +4211,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-process-contracts"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-home",
+  "serde",
+@@ -4134,9 +4221,10 @@ dependencies = [
+ [[package]]
+ name = "nanocode-schema"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "memchr",
++ "nanocode-compression",
+  "nanocode-sys",
+  "nanocode-url",
+  "serde",
+@@ -4147,7 +4235,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-scope"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-durability-core",
+@@ -4159,54 +4247,38 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "nanocode-shell"
+-version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-dependencies = [
+- "nanocode-bytes",
+- "psh-classify",
+- "psh-engine",
+- "psh-syntax",
+- "psh-utils",
+-]
+-
+-[[package]]
+-name = "nanocode-store-jsonl"
++name = "nanocode-store-sql"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-durability-core",
++ "nanocode-executor",
++ "nanocode-io",
++ "nanocode-log-query",
+  "nanocode-platform",
+  "nanocode-sync",
+  "nanocode-sys",
+- "nanocode-trace",
+- "nanocode-zstd",
+- "serde",
+- "serde_json",
++ "nanocode-tls",
++ "rustls",
+ ]
+ 
+ [[package]]
+-name = "nanocode-store-sql"
++name = "nanocode-store-sqlite"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+- "nanocode-digest",
+  "nanocode-durability-core",
+- "nanocode-executor",
+- "nanocode-io",
+- "nanocode-platform",
++ "nanocode-gatelog",
+  "nanocode-sync",
+- "nanocode-sys",
+- "nanocode-tls",
+- "nanocode-zstd",
+- "rustls",
++ "rusqlite",
++ "serde_json",
+ ]
+ 
+ [[package]]
+ name = "nanocode-subagents"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-agent-core",
+  "nanocode-board",
+@@ -4226,7 +4298,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-sync"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-executor",
+  "nanocode-io",
+@@ -4238,7 +4310,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-sys"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "djs-libm",
+ ]
+@@ -4246,12 +4318,12 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tempo"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "nanocode-tls"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "graviola",
+  "nanocode-io",
+@@ -4265,7 +4337,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tool-contracts"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-types-core",
+  "serde",
+@@ -4275,7 +4347,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tool-host"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-code-mode",
+  "nanocode-digest",
+@@ -4289,7 +4361,6 @@ dependencies = [
+  "nanocode-tool-provider",
+  "nanocode-tools",
+  "nanocode-trace",
+- "nanocode-turnlog",
+  "nanocode-types",
+  "nanocode-types-core",
+  "serde",
+@@ -4299,7 +4370,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tool-provider"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-home",
+  "nanocode-tool-contracts",
+@@ -4309,9 +4380,10 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tool-runtime"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-code-mode",
++ "nanocode-digest",
+  "nanocode-durability-core",
+  "nanocode-executor",
+  "nanocode-home",
+@@ -4336,7 +4408,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tools"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-tool-contracts",
+  "nanocode-tools-macros",
+@@ -4347,7 +4419,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-tools-macros"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-macro-support",
+ ]
+@@ -4355,7 +4427,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-trace"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+@@ -4363,7 +4435,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-turnlog"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-compression",
+  "nanocode-digest",
+@@ -4372,7 +4444,7 @@ dependencies = [
+  "nanocode-platform",
+  "nanocode-sync",
+  "nanocode-sys",
+- "nanocode-trace",
++ "nanocode-types-core",
+  "serde",
+  "serde_json",
+ ]
+@@ -4380,7 +4452,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-types"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-platform",
+  "nanocode-sync",
+@@ -4393,7 +4465,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-types-core"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+  "serde",
+@@ -4403,12 +4475,12 @@ dependencies = [
+ [[package]]
+ name = "nanocode-url"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "nanocode-webp"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-sys",
+ ]
+@@ -4416,7 +4488,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-websocket"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-digest",
+  "nanocode-executor",
+@@ -4431,13 +4503,12 @@ dependencies = [
+ [[package]]
+ name = "nanocode-workspace-fs"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ dependencies = [
+  "nanocode-bytes",
+  "nanocode-digest",
+  "nanocode-durability-core",
+  "nanocode-platform",
+- "nanocode-shell",
+  "nanocode-sync",
+  "nanocode-sys",
+  "serde_json",
+@@ -4446,7 +4517,7 @@ dependencies = [
+ [[package]]
+ name = "nanocode-zstd"
+ version = "0.7.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "nix"
+@@ -5590,58 +5661,6 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
+-[[package]]
+-name = "psh-classify"
+-version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-dependencies = [
+- "psh-syntax",
+-]
+-
+-[[package]]
+-name = "psh-engine"
+-version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-dependencies = [
+- "psh-regex",
+- "psh-syntax",
+-]
+-
+-[[package]]
+-name = "psh-pattern"
+-version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-dependencies = [
+- "memchr",
+- "nanocode-sys",
+-]
+-
+-[[package]]
+-name = "psh-regex"
+-version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-
+-[[package]]
+-name = "psh-syntax"
+-version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-
+-[[package]]
+-name = "psh-utils"
+-version = "0.0.0"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
+-dependencies = [
+- "djs-libm",
+- "memchr",
+- "nanocode-compression",
+- "nanocode-digest",
+- "nanocode-sys",
+- "psh-classify",
+- "psh-engine",
+- "psh-pattern",
+- "psh-regex",
+-]
+-
+ [[package]]
+ name = "psm"
+ version = "0.1.32"
+@@ -6173,6 +6192,31 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "rsqlite-vfs"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
++dependencies = [
++ "hashbrown 0.16.1",
++ "thiserror 2.0.21",
++]
++
++[[package]]
++name = "rusqlite"
++version = "0.38.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
++dependencies = [
++ "bitflags 2.13.2",
++ "fallible-iterator",
++ "fallible-streaming-iterator",
++ "hashlink",
++ "libsqlite3-sys",
++ "smallvec",
++ "sqlite-wasm-rs",
++]
++
+ [[package]]
+ name = "rustc-hash"
+ version = "2.1.3"
+@@ -6752,6 +6796,18 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
++[[package]]
++name = "sqlite-wasm-rs"
++version = "0.5.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
++dependencies = [
++ "cc",
++ "js-sys",
++ "rsqlite-vfs",
++ "wasm-bindgen",
++]
++
+ [[package]]
+ name = "sqlx"
+ version = "0.9.1"
+@@ -7665,7 +7721,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+ [[package]]
+ name = "unicode-normalization"
+ version = "0.1.25"
+-source = "git+https://github.com/nanocodexyz/nanocode?rev=ba599897ba2de77f72f846cd60296a079c18dd9a#ba599897ba2de77f72f846cd60296a079c18dd9a"
++source = "git+https://github.com/nanocodexyz/nanocode?rev=8c114a505122ef5da8d3b5e00e1005ba52d43121#8c114a505122ef5da8d3b5e00e1005ba52d43121"
+ 
+ [[package]]
+ name = "unicode-normalization"
+diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
+index 57c0ad6..d145d07 100644
+--- a/crates/centaur-brain/Cargo.toml
++++ b/crates/centaur-brain/Cargo.toml
+@@ -16,13 +16,13 @@ centaur-telemetry.workspace = true
+ clap.workspace = true
+ futures-util.workspace = true
+ harness-server = { path = "../harness-server" }
+-nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
+-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+-nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+-nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+-nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+-nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+-nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
++nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121", default-features = false, features = ["antigravity", "code-mode", "codex", "subagents"] }
++nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
++nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
++nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
++nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
++nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
++nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
+ opentelemetry.workspace = true
+ opentelemetry_sdk.workspace = true
+ reqwest.workspace = true
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index b2653fc..8916917 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -28,7 +28,6 @@ use centaur_codemode_protocol::{
+ use nanocode::{
+     session_host::TurnState,
+     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
+-    turnlog::{EffectClass, Effects, OneLog},
+ };
+ use reqwest::StatusCode;
+ use serde::{Deserialize, Serialize};
+@@ -132,19 +131,6 @@ impl Kind {
+     }
+ }
+ 
+-/// How the session log treats each tool. nanocode looks a call's class up by
+-/// tool name when it runs (undeclared tools are `External`). Search and load
+-/// only read the catalog, so they get no log row and are simply re-run on
+-/// resume. A cell can act on the world: its call is committed to the log
+-/// before it runs, and a turn resumed after a crash mid-cell records that
+-/// call's outcome as unknown instead of running it again.
+-pub fn effects() -> Effects {
+-    Effects::default()
+-        .declare(tools::SEARCH, EffectClass::None)
+-        .declare(tools::LOAD, EffectClass::None)
+-        .declare(tools::EXECUTE, EffectClass::External)
+-}
+-
+ /// Calls the executor for every thread's tools.
+ pub struct CodeMode {
+     endpoints: Endpoints,
+@@ -386,8 +372,7 @@ pub struct CentaurTool {
+ }
+ 
+ /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
+-/// it in the turn's own nanocode metadata, so it is stored, resumed, and
+-/// retired with that turn and no other.
++/// it in the turn's metadata and reads it only while that turn is running.
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct TurnToken {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -444,7 +429,7 @@ pub trait Turns: Send + Sync {
+     fn running(&self) -> RunningFuture<'_>;
+ }
+ 
+-impl Turns for OneLog {
++impl Turns for crate::worker::ThreadLog {
+     fn running(&self) -> RunningFuture<'_> {
+         Box::pin(async move {
+             #[derive(Default, Deserialize)]
+@@ -966,37 +951,6 @@ pub(crate) mod tests {
+         assert!(seen.lock().unwrap().is_empty());
+     }
+ 
+-    #[test]
+-    fn the_session_log_journals_only_cells() {
+-        use nanocode::turnlog::{MemoryLog, Policy};
+-        let runtime = nanocode_executor::Builder::new_multi_thread()
+-            .enable_all()
+-            .build()
+-            .unwrap();
+-        runtime.block_on(async {
+-            let policy = Policy {
+-                effects: effects(),
+-                ..Policy::default()
+-            };
+-            let session_id = uuid::Uuid::now_v7().to_string();
+-            let logs = crate::worker::thread_logs(Arc::new(MemoryLog::new()));
+-            let parts = crate::worker::open_turnlog(&logs, &session_id, &policy)
+-                .await
+-                .unwrap();
+-            assert_eq!(parts.gate.effect(tools::SEARCH), EffectClass::None);
+-            assert_eq!(parts.gate.effect(tools::LOAD), EffectClass::None);
+-            assert_eq!(parts.gate.effect(tools::EXECUTE), EffectClass::External);
+-            assert!(parts.gate.effect(tools::EXECUTE).needs_row());
+-            assert!(!parts.gate.effect(tools::SEARCH).needs_row());
+-            // The first store in the process starts nanocode's shared store
+-            // runtime from a task on this runtime. Wait for the store to answer
+-            // so that task runs before this runtime drops; otherwise later
+-            // stores in this test binary report "shared durability store
+-            // stopped".
+-            assert!(parts.store.summary(&session_id).await.unwrap().is_none());
+-        });
+-    }
+-
+     #[test]
+     fn code_mode_must_be_fully_configured() {
+         let (_, public) = keys::pair();
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index 6a29873..b0a73a9 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -16,9 +16,8 @@ use std::{
+ };
+ 
+ use centaur_codemode_protocol::wire::HandTarget;
+-use nanocode::{
+-    tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
+-    turnlog::{EffectClass, Effects},
++use nanocode::tool_contract::{
++    Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
+ };
+ use reqwest::StatusCode;
+ use serde::Deserialize;
+@@ -26,7 +25,7 @@ use serde_json::json;
+ use tracing::{info, warn};
+ 
+ use crate::{
+-    codemode::{self, AbortOnDrop, HandsToken, Turns},
++    codemode::{AbortOnDrop, HandsToken, Turns},
+     http::{self, Reply},
+ };
+ 
+@@ -70,14 +69,6 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
+ 
+ type Error = Box<dyn std::error::Error + Send + Sync>;
+ 
+-/// How the session log treats the hand tool. Checkout acts on the pool, whose
+-/// effects a crash cannot take back, so its call is committed before it runs
+-/// and an interrupted call is recorded as unknown. Checking out again is
+-/// always safe: it returns the thread's live hand.
+-pub fn effects() -> Effects {
+-    codemode::effects().declare(CHECKOUT, EffectClass::External)
+-}
+-
+ /// The brain's hand configuration, from its environment.
+ pub fn from_env() -> Result<Option<Arc<Hands>>, Error> {
+     let Some(base_url) = std::env::var(URL_ENV)
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 7cc0344..ab0bfd6 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -24,7 +24,7 @@ use crate::{
+     codemode::{HandsToken, TurnToken},
+     projector::{Entry, Projector, StreamEvent},
+     sessions::SessionIds,
+-    worker::{Command, Page, SubmitError, ThreadRef},
++    worker::{Command, Page, ThreadError, ThreadRef},
+ };
+ 
+ /// Re-read the log at least this often, in case a wake-up was missed.
+@@ -217,11 +217,7 @@ async fn submit(
+             "reasoning": submitted.reasoning,
+         }))
+         .into_response(),
+-        Some(Err(SubmitError::BadRequest(message))) => error(StatusCode::BAD_REQUEST, &message),
+-        Some(Err(SubmitError::Conflict(message))) => error(StatusCode::CONFLICT, &message),
+-        Some(Err(SubmitError::Internal(message))) => {
+-            error(StatusCode::INTERNAL_SERVER_ERROR, &message)
+-        }
++        Some(Err(error)) => error.into_response(),
+         None => unavailable(),
+     }
+ }
+@@ -289,7 +285,7 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
+             "queued": status.queued,
+         }))
+         .into_response(),
+-        Some(Err(message)) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
++        Some(Err(error)) => error.into_response(),
+         None => unavailable(),
+     }
+ }
+@@ -305,7 +301,7 @@ async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>
+             "request_id": request_id,
+         }))
+         .into_response(),
+-        Some(Err(message)) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
++        Some(Err(error)) => error.into_response(),
+         None => unavailable(),
+     }
+ }
+@@ -460,6 +456,16 @@ async fn ask<T>(
+     answer.await.ok()
+ }
+ 
++impl IntoResponse for ThreadError {
++    fn into_response(self) -> Response {
++        match self {
++            Self::BadRequest(message) => error(StatusCode::BAD_REQUEST, &message),
++            Self::Conflict(message) => error(StatusCode::CONFLICT, &message),
++            Self::Internal(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
++        }
++    }
++}
++
+ fn error(status: StatusCode, message: &str) -> Response {
+     (status, Json(json!({"error": message}))).into_response()
+ }
+diff --git a/crates/centaur-brain/src/translate.rs b/crates/centaur-brain/src/translate.rs
+index 62e7f7b..5d6f94a 100644
+--- a/crates/centaur-brain/src/translate.rs
++++ b/crates/centaur-brain/src/translate.rs
+@@ -150,7 +150,11 @@ impl Turn {
+         // A call the turn ended during never completes on its own.
+         let mut out = Vec::new();
+         let mut open = self.tool_calls.drain().collect::<Vec<_>>();
+-        open.sort_by_key(|(_, call)| call.started_at_ms);
++        // SessionLog assigns one timestamp to a batch. Keep item offsets
++        // stable across replay even when several calls start together.
++        open.sort_by(|(a, left), (b, right)| {
++            (left.started_at_ms, a).cmp(&(right.started_at_ms, b))
++        });
+         for (id, call) in open {
+             let at_ms = call.started_at_ms;
+             let item = self.tool_item(
+@@ -531,6 +535,27 @@ mod tests {
+         assert_eq!(item["error"]["message"], "Unknown or unavailable tool x.");
+     }
+ 
++    #[test]
++    fn interrupted_batch_replays_in_timestamp_then_call_id_order() {
++        let (mut turn, _) = Turn::start("t", "turn-1", false);
++        for (id, time) in [("z", 9), ("b", 10), ("a", 10)] {
++            turn.event(
++                "tool.call",
++                &json!({
++                    "call_id": id, "tool": "centaur_execute", "arguments": {"code": "1"}
++                }),
++                time,
++            );
++        }
++        let end = turn.interrupt();
++        let ids = end
++            .iter()
++            .take(3)
++            .map(|line| parse(line)["params"]["item"]["id"].clone())
++            .collect::<Vec<_>>();
++        assert_eq!(ids, ["z", "a", "b"]);
++    }
++
+     #[test]
+     fn a_turn_ending_mid_call_fails_the_call_first() {
+         let (mut turn, _) = Turn::start("t", "turn-1", false);
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index cc67567..b3abad5 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -20,25 +20,16 @@ use nanocode::{
+     backend::Prompt,
+     claude::ClaudeEnvironment,
+     durability::{
+-        Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
++        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlStatement, TurnStatus,
+     },
+     http,
+-    scope::{
+-        self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
+-        ScopeError, Wiring, Written,
+-    },
+     session_host::{
+-        Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox,
+-        TurnState,
++        Driven, InboxError, InboxHost, LogEntry, LoggedEvent, MovedQueued, SessionLog, Submission,
++        Submitted, TurnInbox, TurnState,
+     },
+     tools::ToolExposure,
+-    turnlog::{
+-        FinishedFilter, LogHost, MemoryLog, OneLog, Parts as TurnLogParts, Policy, SqlLog,
+-        ThreadFold, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy,
+-    },
+ };
+-use nanocode_partitions::{Partition, Row as PartitionRow};
+-use nanocode_store_sql::{PgOptions, PgPool, PgSql};
++use nanocode_store_sql::{PgLimits, PgOptions, PgPool, PgSql};
+ use opentelemetry_sdk::trace::SdkTracer;
+ use serde_json::{Map, Value, json, value::to_raw_value};
+ use tokio::sync::{mpsc, oneshot, watch};
+@@ -60,9 +51,6 @@ pub const PAGE_LIMIT: usize = 500;
+ /// How many times a turn interrupted by a crash is resumed before it fails,
+ /// so a turn that crashes the brain cannot crash-loop it.
+ const TURN_RESTARTS: u64 = 3;
+-/// The host record that commits the log up to a published event.
+-const DURABLE_KEY: &str = "centaur.durable";
+-
+ type Error = Box<dyn std::error::Error + Send + Sync>;
+ 
+ #[derive(Clone, Copy, clap::ValueEnum)]
+@@ -129,11 +117,11 @@ pub enum Command {
+         metadata: Option<Value>,
+         /// Optional W3C `traceparent` header from the caller.
+         traceparent: Option<String>,
+-        reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
++        reply: oneshot::Sender<Result<SubmitOutcome, ThreadError>>,
+     },
+     Interrupt {
+         thread: ThreadRef,
+-        reply: oneshot::Sender<Result<Option<String>, String>>,
++        reply: oneshot::Sender<Result<Option<String>, ThreadError>>,
+     },
+     Page {
+         thread: ThreadRef,
+@@ -142,7 +130,7 @@ pub enum Command {
+     },
+     Status {
+         thread: ThreadRef,
+-        reply: oneshot::Sender<Result<ThreadStatus, String>>,
++        reply: oneshot::Sender<Result<ThreadStatus, ThreadError>>,
+     },
+     /// Durably append a host-generated event (activity summary or progress
+     /// update) to an open thread if `request_id` is still running.
+@@ -172,12 +160,22 @@ pub struct SubmitOutcome {
+ }
+ 
+ #[derive(Debug)]
+-pub enum SubmitError {
++pub enum ThreadError {
+     BadRequest(String),
+     Conflict(String),
+     Internal(String),
+ }
+ 
++impl From<Error> for ThreadError {
++    fn from(error: Error) -> Self {
++        if error.is::<LegacySession>() {
++            Self::Conflict(error.to_string())
++        } else {
++            Self::Internal(error.to_string())
++        }
++    }
++}
++
+ pub struct Page {
+     pub session_id: String,
+     pub events: Vec<LoggedEvent>,
+@@ -208,7 +206,7 @@ pub fn spawn(
+ 
+ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
+     let brain = Arc::new(Brain {
+-        thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
++        thread_logs: thread_logs(config.database_url.as_deref()).await?,
+         default_model: parse_model(&config.default_model)?,
+         thinking: config.thinking.parse()?,
+         codex_fast_models: config.codex_fast_models,
+@@ -234,23 +232,49 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+     Ok(())
+ }
+ 
+-async fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
+-    Ok(match database_url {
+-        Some(url) => {
+-            let pool = PgPool::new(PgOptions::parse(url)?, PG_CONNECTIONS);
+-            let sql = Arc::new(PgSql::reading(pool.clone(), pool));
+-            let migrated = SqlLog::migrate(&*sql).await?;
+-            Arc::new(SqlLog::new(sql, &migrated))
+-        }
+-        None => {
+-            warn!("BRAIN_DATABASE_URL is unset; sessions do not survive a restart");
+-            Arc::new(MemoryLog::new())
++pub(crate) type ThreadLog = SessionLog<dyn Sql + Send + Sync>;
++pub(crate) struct ThreadLogs {
++    sql: Arc<dyn Sql + Send + Sync>,
++    migrated: Migrated,
++    store: SessionStore,
++    has_legacy_logs: bool,
++}
++
++#[derive(Debug)]
++struct LegacySession;
++
++impl std::fmt::Display for LegacySession {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("This thread uses an older session format. Start a new thread.")
++    }
++}
++impl std::error::Error for LegacySession {}
++
++impl ThreadLogs {
++    // Never resubmit a legacy turn against an empty inbox. The two stores
++    // deliberately share only the Centaur thread-to-session mapping.
++    async fn is_legacy(&self, id: &str) -> Result<bool, Error> {
++        if !self.has_legacy_logs {
++            return Ok(false);
+         }
+-    })
++        let rows = self
++            .sql
++            .transaction(
++                "check legacy session",
++                &[SqlStatement {
++                    sql: "SELECT 'old'::text
++                  WHERE EXISTS (SELECT FROM nanocode.nanocode_log WHERE scope = $1::text)
++                     OR EXISTS (SELECT FROM nanocode.nanocode_checkpoint WHERE scope = $1::text)",
++                    params: vec![id],
++                }],
++            )
++            .await?;
++        Ok(!rows[0].is_empty())
++    }
+ }
+ 
+ struct Brain {
+-    thread_logs: Arc<ThreadLogs>,
++    thread_logs: ThreadLogs,
+     default_model: ModelSelection,
+     thinking: Thinking,
+     codex_fast_models: Vec<String>,
+@@ -289,8 +313,8 @@ enum Open {
+ struct Thread {
+     session_id: String,
+     model: ModelSelection,
+-    thinking: Thinking,
+-    inbox: TurnInbox<OneLog>,
++    initial: InitialSettings,
++    inbox: TurnInbox<ThreadLog>,
+     wake: watch::Sender<u64>,
+     driving: AtomicBool,
+     capture_transcripts: bool,
+@@ -330,20 +354,20 @@ impl Brain {
+             }
+             Command::Interrupt { thread, reply } => {
+                 let outcome = match self.thread(&thread, Open::Existing).await {
+-                    Ok(Some(thread)) => thread.interrupt().await,
++                    Ok(Some(thread)) => thread.interrupt().await.map_err(ThreadError::Internal),
+                     Ok(None) => Ok(None),
+-                    Err(error) => Err(error.to_string()),
++                    Err(error) => Err(ThreadError::from(error)),
+                 };
+                 let _ = reply.send(outcome);
+             }
+             Command::Status { thread, reply } => {
+                 let outcome = match self.thread(&thread, Open::Existing).await {
+-                    Ok(Some(thread)) => thread.status().await,
++                    Ok(Some(thread)) => thread.status().await.map_err(ThreadError::Internal),
+                     Ok(None) => Ok(ThreadStatus {
+                         running: None,
+                         queued: Vec::new(),
+                     }),
+-                    Err(error) => Err(error.to_string()),
++                    Err(error) => Err(ThreadError::from(error)),
+                 };
+                 let _ = reply.send(outcome);
+             }
+@@ -398,13 +422,13 @@ impl Brain {
+         hands_token: Option<codemode::HandsToken>,
+         caller_metadata: Option<&Value>,
+         traceparent: Option<&str>,
+-    ) -> Result<SubmitOutcome, SubmitError> {
++    ) -> Result<SubmitOutcome, ThreadError> {
+         let line = serde_json::to_string(input_line)
+-            .map_err(|error| SubmitError::BadRequest(error.to_string()))?;
+-        let turn = match blocks::parse(&line).map_err(SubmitError::BadRequest)? {
++            .map_err(|error| ThreadError::BadRequest(error.to_string()))?;
++        let turn = match blocks::parse(&line).map_err(ThreadError::BadRequest)? {
+             Input::User(turn) => turn,
+             _ => {
+-                return Err(SubmitError::BadRequest(
++                return Err(ThreadError::BadRequest(
+                     "input_line must be a user line".into(),
+                 ));
+             }
+@@ -422,9 +446,9 @@ impl Brain {
+         let thread = self
+             .thread(thread_ref, Open::Create { model, thinking })
+             .await
+-            .map_err(|error| SubmitError::Internal(error.to_string()))?
++            .map_err(ThreadError::from)?
+             .ok_or_else(|| {
+-                SubmitError::Internal("the thread's system prompt is not pinned".into())
++                ThreadError::Internal("the thread's system prompt is not pinned".into())
+             })?;
+         let outcome = thread
+             .submit(
+@@ -450,7 +474,7 @@ impl Brain {
+                 &turn.goal_text,
+             ));
+         }
+-        thread.drive();
++        thread.drive(self, thread_ref);
+         Ok(outcome)
+     }
+ 
+@@ -460,14 +484,14 @@ impl Brain {
+     /// so it has none either.
+     async fn thread(
+         self: &Arc<Self>,
+-        thread: &ThreadRef,
++        thread_ref: &ThreadRef,
+         open: Open,
+     ) -> Result<Option<Arc<Thread>>, Error> {
+-        let session_id = thread.session_id.clone();
++        let session_id = thread_ref.session_id.clone();
+         if let Some(open) = self.open_thread(&session_id) {
+             return Ok(Some(open));
+         }
+-        let Some(system_prompt) = thread.system_prompt.as_deref() else {
++        let Some(system_prompt) = thread_ref.system_prompt.as_deref() else {
+             return Ok(None);
+         };
+         let _opening = self.opening.lock().await;
+@@ -475,7 +499,10 @@ impl Brain {
+             return Ok(Some(open));
+         }
+         let custom = prompt::custom(Some(system_prompt));
+-        let Some(thread) = self.open(&session_id, &thread.key, open, custom).await? else {
++        let Some(thread) = self
++            .open(&session_id, &thread_ref.key, open, custom)
++            .await?
++        else {
+             return Ok(None);
+         };
+         let thread = Arc::new(thread);
+@@ -484,7 +511,7 @@ impl Brain {
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .insert(session_id, Arc::clone(&thread));
+         self.opened.send_modify(|opened| *opened += 1);
+-        thread.drive();
++        thread.drive(self, thread_ref);
+         Ok(Some(thread))
+     }
+ 
+@@ -506,34 +533,33 @@ impl Brain {
+         custom: Option<String>,
+     ) -> Result<Option<Thread>, Error> {
+         let hands_on = self.hands.is_some();
+-        let policy = Policy {
+-            restarts: TURN_RESTARTS,
+-            effects: if hands_on {
+-                hands::effects()
+-            } else {
+-                codemode::effects()
+-            },
+-            ..Policy::default()
+-        };
+-        let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
+-        let existing = parts.store.summary(session_id).await?;
+-        let (session_model, initial) = match (open, existing) {
+-            (_, Some(summary)) => (
+-                summary.record.model,
+-                summary.record.initial.unwrap_or(InitialSettings {
+-                    thinking: self.thinking,
+-                    service_tier: ServiceTier::default(),
+-                }),
+-            ),
+-            (Open::Create { model, thinking }, None) => {
+-                let model = model.unwrap_or_else(|| self.default_model.clone());
+-                let initial = InitialSettings {
+-                    thinking: thinking.unwrap_or(self.thinking),
+-                    service_tier: codex_tier(&model, &self.codex_fast_models),
+-                };
+-                (model, initial)
++        if self.thread_logs.is_legacy(session_id).await? {
++            return Err(LegacySession.into());
++        }
++        let store = &self.thread_logs.store;
++        let log = Arc::new(ThreadLog::new(
++            Arc::clone(&self.thread_logs.sql),
++            session_id,
++            &self.thread_logs.migrated,
++        ));
++        let (session_model, initial) = match first_settings(&log).await? {
++            Some(settings) => settings,
++            None => {
++                if store.summary(session_id).await?.is_some() {
++                    return Err("session has model history but no durable inbox".into());
++                }
++                match open {
++                    Open::Create { model, thinking } => {
++                        let model = model.unwrap_or_else(|| self.default_model.clone());
++                        let settings = InitialSettings {
++                            thinking: thinking.unwrap_or(self.thinking),
++                            service_tier: codex_tier(&model, &self.codex_fast_models),
++                        };
++                        (model, settings)
++                    }
++                    Open::Existing => return Ok(None),
++                }
+             }
+-            (Open::Existing, None) => return Ok(None),
+         };
+         if initial.service_tier == ServiceTier::Fast
+             && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
+@@ -547,8 +573,6 @@ impl Brain {
+         // too.
+         let mut tools = Tools::builder()
+             .without_defaults()
+-            .effect_gate(Arc::clone(&parts.gate))
+-            .cell_journals(parts.journals.clone())
+             .exposure(ToolExposure::DirectOnly);
+         let tracer = self.tracer.clone().map(|tracer| {
+             Arc::new(otel::ThreadTracer::new(
+@@ -562,14 +586,14 @@ impl Brain {
+                 self.capture_tool_traces,
+             ))
+         });
+-        let log: Arc<dyn codemode::Turns> = parts.log.clone();
++        let turns: Arc<dyn codemode::Turns> = log.clone();
+         let hands = self
+             .hands
+             .as_ref()
+-            .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
++            .map(|hands| hands.thread(thread_key, Arc::clone(&turns)));
+         for tool in self
+             .code_mode
+-            .tools(thread_key, &log, hands.clone(), tracer.clone())
++            .tools(thread_key, &turns, hands.clone(), tracer.clone())
+         {
+             tools = tools.tool(tool);
+         }
+@@ -583,18 +607,10 @@ impl Brain {
+         let mut builder = Nanocode::builder()
+             .openai(CodexHarness::new(self.openai.clone()).configure({
+                 let instructions = Arc::clone(&instructions);
+-                let astra_63 = session_model.as_str() == "gpt-6.3-astra";
+                 move |builder| {
+-                    // This SDK pin treats Astra 6.3 as custom and would truncate an
+-                    // already budgeted Code Mode result again when building history.
+-                    let builder = if astra_63 {
+-                        builder.custom_tool_output_tokens(
+-                            centaur_codemode_protocol::tools::MAX_OUTPUT_TOKENS,
+-                        )
+-                    } else {
+-                        builder
+-                    };
+-                    Ok(builder.additional_instructions(Arc::clone(&instructions)))
++                    Ok(builder
++                        .service_tier(initial.service_tier)
++                        .additional_instructions(Arc::clone(&instructions)))
+                 }
+             }))
+             .claude(claude(
+@@ -607,35 +623,26 @@ impl Brain {
+             .without_cua()
+             .runner_management(false)
+             .thinking(session_thinking)
+-            .durability(parts.store.clone())
++            .durability(store.clone())
+             .without_subagents();
+         if session_model.backend.as_str() == antigravity::FAMILY {
+             builder = builder.model_instructions(session_model.clone(), instructions);
+         }
+         let runtime = builder.build_async().await?;
+-        // Everything already in the log is durable; later events become
+-        // visible only once the host has committed them.
+-        let durable = last_seq(&parts.log).await?;
+-        let (wake, _) = watch::channel(durable);
++        check_restart_budget(&log, store, session_id).await?;
++        let (wake, _) = watch::channel(0);
+         let host = Arc::new(Host {
+-            log: Arc::clone(&parts.log),
++            log: Arc::clone(&log),
+             wake: wake.clone(),
+-            last_forwarded_seq: AtomicU64::new(durable),
++            last_forwarded_seq: AtomicU64::new(0),
+             session_id: session_id.to_owned(),
+             activity_events: self.activity_events.clone(),
+             tracer: tracer.clone(),
+         });
+         let mut record = SessionRecord::root(session_id, session_model.clone(), None);
+         record.initial = Some(initial);
+-        let (inbox, pump) = TurnInbox::open(
+-            (*runtime).clone(),
+-            &parts.store,
+-            record,
+-            parts.log,
+-            host,
+-            LOG_WINDOW,
+-        )
+-        .await?;
++        let (inbox, pump) =
++            TurnInbox::open((*runtime).clone(), store, record, log, host, LOG_WINDOW).await?;
+         nanocode_executor::spawn(pump);
+         info!(
+             session_id,
+@@ -645,7 +652,7 @@ impl Brain {
+         Ok(Some(Thread {
+             session_id: session_id.to_owned(),
+             model: session_model,
+-            thinking: session_thinking,
++            initial,
+             inbox,
+             wake,
+             driving: AtomicBool::new(false),
+@@ -670,11 +677,11 @@ impl Thread {
+         requested_model: Option<&str>,
+         traceparent: Option<&str>,
+         goal_text: &str,
+-    ) -> Result<SubmitOutcome, SubmitError> {
+-        let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
++    ) -> Result<SubmitOutcome, ThreadError> {
++        let internal = |error: &dyn std::fmt::Display| ThreadError::Internal(error.to_string());
+         let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
+             .await
+-            .map_err(|err| SubmitError::Internal(err.to_owned()))?;
++            .map_err(|err| ThreadError::Internal(err.to_owned()))?;
+         // Check the token and capture its turn id from the same log snapshot.
+         // A refusal must leave no queued submission for the driver to pick up.
+         let running = if steer {
+@@ -684,9 +691,9 @@ impl Thread {
+                 .running()
+                 .await
+                 .map_err(|error| internal(&error))?
+-                .ok_or_else(|| SubmitError::Conflict("no running turn to steer".into()))?;
++                .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
+             if requester != running.token.and_then(|token| token.requester) {
+-                return Err(SubmitError::Conflict(
++                return Err(ThreadError::Conflict(
+                     "steer requester differs from running turn".into(),
+                 ));
+             }
+@@ -694,10 +701,12 @@ impl Thread {
+         } else {
+             None
+         };
+-        // The turn's Code Mode token lives in its own record, and only there:
+-        // nanocode stores, resumes, and retires it with this turn. A retry of
+-        // the same request keeps the first submission's metadata.
+-        let mut metadata = json!({"thread_key": thread_key});
++        // Tokens belong only to this turn. The SDK retains metadata for
++        // idempotent retries, but only the running turn can use a token.
++        let mut metadata = json!({
++            "thread_key": thread_key,
++            "session": { "model": self.model, "thinking": self.initial.thinking, "service_tier": self.initial.service_tier },
++        });
+         if let Some(token) = tool_token {
+             metadata["tool_token"] = json!(token);
+         }
+@@ -741,16 +750,16 @@ impl Thread {
+                     created: false,
+                     steered: false,
+                     model: self.model.as_str().to_owned(),
+-                    reasoning: self.thinking.as_str().to_owned(),
++                    reasoning: self.initial.thinking.as_str().to_owned(),
+                 });
+             }
+             Submitted::Conflict(_) => {
+-                return Err(SubmitError::Conflict(format!(
++                return Err(ThreadError::Conflict(format!(
+                     "request {request_id} was already submitted with different input"
+                 )));
+             }
+             Submitted::TooLarge { bytes, limit } => {
+-                return Err(SubmitError::BadRequest(format!(
++                return Err(ThreadError::BadRequest(format!(
+                     "the turn is {bytes} bytes; the limit is {limit}"
+                 )));
+             }
+@@ -770,7 +779,7 @@ impl Thread {
+             created: true,
+             steered,
+             model: self.model.as_str().to_owned(),
+-            reasoning: self.thinking.as_str().to_owned(),
++            reasoning: self.initial.thinking.as_str().to_owned(),
+         })
+     }
+ 
+@@ -844,41 +853,34 @@ impl Thread {
+             .await
+             .map_err(|error| error.to_string())?;
+         if let Some(seq) = appended.iter().map(|event| event.seq).max() {
+-            let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
+-            self.inbox
+-                .log()
+-                .effect(DURABLE_KEY, marker)
+-                .await
+-                .map_err(|error| error.to_string())?;
+             self.wake(seq);
+         }
+         Ok(true)
+     }
+ 
+     async fn page(&self, after: u64) -> Result<Page, String> {
++        // Subscribe first so a commit during the read cannot leave the
++        // stream asleep until its next poll. SessionLog pages include only
++        // committed rows from the database, including after a restart.
++        let wake = self.wake.subscribe();
+         let page = self
+             .inbox
+             .log()
+             .page(after, PAGE_LIMIT)
+             .await
+             .map_err(|error| error.to_string())?;
+-        // Serve only committed events: a client must never see an event that
+-        // a crash could take back.
+-        let durable = *self.wake.borrow();
+-        let complete = page.events.iter().all(|event| event.seq <= durable);
+         let events = page
+             .events
+             .into_iter()
+-            .filter(|event| event.seq <= durable)
+             .map(|event| event.expanded(&self.session_id))
+             .collect::<Result<Vec<_>, _>>()
+             .map_err(|error| error.to_string())?;
+         Ok(Page {
+             session_id: self.session_id.clone(),
+-            next_cursor: events.last().map_or(after, |event| event.seq),
+-            has_more: complete && page.has_more,
++            next_cursor: page.next_cursor,
++            has_more: page.has_more,
+             events,
+-            wake: self.wake.subscribe(),
++            wake,
+         })
+     }
+ 
+@@ -891,11 +893,13 @@ impl Thread {
+     }
+ 
+     /// Run queued turns until the inbox is idle. One driver per thread.
+-    fn drive(self: &Arc<Self>) {
++    fn drive(self: &Arc<Self>, brain: &Arc<Brain>, thread_ref: &ThreadRef) {
+         if self.driving.swap(true, Ordering::AcqRel) {
+             return;
+         }
+         let thread = Arc::clone(self);
++        let brain = Arc::clone(brain);
++        let thread_ref = thread_ref.clone();
+         nanocode_executor::spawn(async move {
+             loop {
+                 match thread.inbox.drive(None).await {
+@@ -906,8 +910,35 @@ impl Thread {
+                         }
+                         nanocode_executor::sleep(DRIVE_POLL).await;
+                     }
+-                    Ok(Driven::Busy) => nanocode_executor::sleep(DRIVE_POLL).await,
+-                    Ok(_) => {}
++                    Ok(Driven::Busy | Driven::Waiting(_)) => {
++                        nanocode_executor::sleep(DRIVE_POLL).await
++                    }
++                    Ok(Driven::Interrupted(_)) | Err(InboxError::Events(_)) => {
++                        // A stopped event pump cannot deliver a second attempt.
++                        // Reopen through the normal restart budget even if no
++                        // client is currently tailing the queued turns.
++                        warn!(session_id = %thread.session_id, "retiring interrupted nanocode session");
++                        let _ = thread.inbox.shutdown().await;
++                        {
++                            let mut threads = brain
++                                .threads
++                                .lock()
++                                .unwrap_or_else(std::sync::PoisonError::into_inner);
++                            if threads
++                                .get(&thread.session_id)
++                                .is_some_and(|t| Arc::ptr_eq(t, &thread))
++                            {
++                                threads.remove(&thread.session_id);
++                            }
++                        }
++                        thread.wake.send_modify(|_| {});
++                        nanocode_executor::sleep(DRIVE_POLL).await;
++                        if let Err(error) = brain.thread(&thread_ref, Open::Existing).await {
++                            warn!(session_id = %thread.session_id, %error, "reopening interrupted session failed");
++                        }
++                        return;
++                    }
++                    Ok(Driven::Finished(_) | Driven::Resumed(_)) => {}
+                     Err(error) => {
+                         warn!(session_id = %thread.session_id, %error, "drive failed");
+                         nanocode_executor::sleep(DRIVE_POLL).await;
+@@ -923,18 +954,15 @@ impl Thread {
+                 .await
+                 .is_ok_and(|pending| !pending.is_empty())
+             {
+-                thread.drive();
++                thread.drive(&brain, &thread_ref);
+             }
+         });
+     }
+ }
+ 
+-/// Commits what the inbox logs, then wakes event streams up to it. The log
+-/// buffers events between its own commit points and replays a turn from the
+-/// last one after a crash; committing on publish keeps every event a client
+-/// sees durable, so a client never sees one that a crash takes back.
++/// Flush the inbox before publishing the corresponding event cursor.
+ struct Host {
+-    log: Arc<OneLog>,
++    log: Arc<ThreadLog>,
+     /// The highest committed seq.
+     wake: watch::Sender<u64>,
+     /// The highest seq already forwarded to `activity_events`, tracked
+@@ -953,11 +981,7 @@ impl InboxHost for Host {
+                 return Ok(());
+             };
+             if seq > *self.wake.borrow() {
+-                let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
+-                self.log
+-                    .effect(DURABLE_KEY, marker)
+-                    .await
+-                    .map_err(|error| error.to_string())?;
++                self.log.flush().await.map_err(|error| error.to_string())?;
+                 self.wake.send_if_modified(|latest| {
+                     let newer = seq > *latest;
+                     *latest = (*latest).max(seq);
+@@ -1056,7 +1080,7 @@ struct TurnTraceMetadata {
+ }
+ 
+ async fn turn_trace_metadata(
+-    log: &OneLog,
++    log: &ThreadLog,
+     request_id: &str,
+     capture_transcripts: bool,
+ ) -> TurnTraceMetadata {
+@@ -1291,16 +1315,95 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
+     }
+ }
+ 
+-/// The last seq in a session log.
+-async fn last_seq(log: &OneLog) -> Result<u64, Error> {
+-    let mut cursor = 0;
+-    loop {
+-        let page = log.page(cursor, PAGE_LIMIT).await?;
+-        cursor = page.next_cursor;
+-        if !page.has_more {
+-            return Ok(cursor);
++// The SDK lists a session only after its first checkpoint. SessionLog
++// already holds the accepted prompt and its effective settings before that,
++// even if the process exits before the driver starts.
++async fn first_settings(
++    log: &ThreadLog,
++) -> Result<Option<(ModelSelection, InitialSettings)>, Error> {
++    #[derive(serde::Deserialize)]
++    struct Settings {
++        model: ModelSelection,
++        thinking: Thinking,
++        #[serde(default)]
++        service_tier: ServiceTier,
++    }
++    #[derive(serde::Deserialize)]
++    struct Metadata {
++        session: Settings,
++    }
++    let page = log.page(0, 1).await?;
++    let Some(first) = page.events.first() else {
++        return Ok(None);
++    };
++    let id = first
++        .request_id
++        .as_deref()
++        .ok_or("first session event has no turn")?;
++    let first = log.turn(id).await?.ok_or("first session turn is missing")?;
++    let Metadata { session } = serde_json::from_str(first.metadata.get())?;
++    Ok(Some((
++        session.model,
++        InitialSettings {
++            thinking: session.thinking,
++            service_tier: session.service_tier,
++        },
++    )))
++}
++
++// Keep the existing restart budget using the lifecycle events already in SessionLog.
++// Only repeated starts of the same unfinished request count. Leave cancellation
++// to TurnInbox, and never charge an interrupted turn to the next queued prompt.
++async fn check_restart_budget(
++    log: &ThreadLog,
++    store: &SessionStore,
++    session_id: &str,
++) -> Result<(), Error> {
++    for turn in log.pending().await? {
++        if turn.state != TurnState::Running || turn.cancel_requested {
++            continue;
++        }
++        let id = &turn.request_id;
++        let mut starts = 0_u64;
++        let mut cursor = turn.first_seq;
++        loop {
++            let page = log.turn_page(id, cursor, PAGE_LIMIT).await?;
++            for entry in page.events {
++                let body: Value = serde_json::from_str(entry.event.get())?;
++                if body["type"] == "running" {
++                    starts += 1;
++                } else if body["source"] == "agent"
++                    && matches!(
++                        body["event"]["type"].as_str(),
++                        Some("assistant.message" | "tool.call" | "tool.result")
++                    )
++                {
++                    starts = 1;
++                }
++            }
++            if !page.has_more {
++                break;
++            }
++            cursor = page.next_cursor;
++        }
++        if starts <= TURN_RESTARTS {
++            continue;
+         }
++        // The checkpoint can be terminal before the inbox publishes its
++        // receipt. Let TurnInbox replay that result without running it again.
++        if store.summary(session_id).await?.is_some()
++            && store
++                .turn(session_id, id)
++                .await?
++                .is_some_and(|t| t.status != TurnStatus::Pending)
++        {
++            continue;
++        }
++        let message = format!("the turn restarted {TURN_RESTARTS} times without progress");
++        let fields = Map::from_iter([("error".to_owned(), Value::String(message))]);
++        log.finish(id, TurnState::Failed, &fields).await?;
+     }
++    Ok(())
+ }
+ 
+ /// Only Iron Proxy may attach the brokered bearer and matching account ID.
+@@ -1450,148 +1553,88 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
+     trimmed.parse()
+ }
+ 
+-/// Single-node [`ThreadLogs`] over `log` using the legacy `OneLog` path,
+-/// preserving compatibility with the existing `nanocode_log` table.
+-pub(crate) fn thread_logs(log: Arc<dyn LogHost>) -> Arc<ThreadLogs> {
+-    Arc::new(
+-        ThreadLogs::new(Wiring {
+-            fold: Arc::new(ThreadFold::new(ThreadPolicy {
+-                part_rows: 64,
+-                finished_max: None,
+-                row_bytes_max: None,
+-                recent_rows: 64,
+-                events_ahead: 64,
+-                finished_filter: FinishedFilter {
+-                    bytes: 1024,
+-                    hashes: 4,
+-                },
+-            })),
+-            log,
+-            leases: Arc::new(LocalLeases),
+-            checkpoints: Arc::new(NoCheckpoints),
+-            route: Arc::new(NoRoute),
+-            policy: scope::Policy {
+-                checkpoint_rows: 64,
+-                checkpoint_ms: 60_000,
+-                resident_bytes_max: 64 * 1024 * 1024,
+-                forward_ms: 5_000,
+-                admit_ms: 5_000,
+-            },
+-            clock: Arc::new(|| {
+-                std::time::SystemTime::now()
+-                    .duration_since(std::time::UNIX_EPOCH)
+-                    .map_or(0, |d| d.as_millis() as u64)
+-            }),
+-            claimed: None,
+-        })
+-        .with_paths(Arc::new(LegacyPaths)),
+-    )
+-}
+-
+-pub(crate) async fn open_turnlog(
+-    logs: &Arc<ThreadLogs>,
+-    session_id: &str,
+-    policy: &Policy,
+-) -> Result<TurnLogParts, DurabilityError> {
+-    let over = OneLog::over(Arc::clone(logs), session_id, policy).await?;
+-    let log = over
+-        .legacy()
+-        .ok_or_else(|| StoreError::Backend("expected legacy OneLog".into()))?;
+-    let store = nanocode::session_store(log.store())?.with_logged_prompts();
+-    let journals = log.journals().await?;
+-    Ok(TurnLogParts {
+-        gate: log.gate(),
+-        journals,
++// Both SDK migrators use unqualified names. On first install they stage
++// and DROP events, turns and blobs. Check the role's dedicated search path
++// and refuse to adopt unrelated tables before running either migrator.
++async fn check_brain_schema(host: &dyn Sql) -> Result<bool, Error> {
++    let scan = SqlStatement {
++        sql: "SELECT current_schemas(false)::text,
++                     to_regclass('events')::text, to_regclass('turns')::text,
++                     to_regclass('blobs')::text,
++                     to_regclass('nanocode_log')::text, to_regclass('nanocode_checkpoint')::text,
++                     to_regclass('nanocode_formats')::text,
++                     count(*) FILTER (WHERE relname IN ('log_turns','log_parts','log_chunks','log_heads'))::text,
++                     count(*) FILTER (WHERE relname IN ('states','owners','records','state_records'))::text
++              FROM pg_class WHERE relnamespace = to_regnamespace('nanocode')",
++        params: vec![],
++    };
++    let rows = host.transaction("check brain schema", &[scan]).await?;
++    let [
++        Some(path),
++        None,
++        None,
++        None,
+         log,
+-        store,
+-    })
+-}
+-
+-struct LegacyPaths;
+-
+-impl ThreadPaths for LegacyPaths {
+-    fn path(&self, _thread: &str) -> ThreadPath {
+-        ThreadPath::Legacy
+-    }
+-}
+-
+-struct LocalLeases;
+-
+-impl Leases for LocalLeases {
+-    fn node(&self) -> &str {
+-        "local"
+-    }
+-
+-    fn partition(&self, _scope: &str) -> Partition {
+-        Partition(0)
+-    }
+-
+-    fn held(&self, _part: Partition) -> Option<u64> {
+-        Some(1)
+-    }
+-
+-    fn row(&self, _part: Partition) -> StoreFuture<'_, Result<PartitionRow<String>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(PartitionRow::Held {
+-            holder: "local".to_owned(),
+-            epoch: 1,
+-            expires_at: u64::MAX,
+-            cursor: 0,
+-        })))
+-    }
+-
+-    fn claim(&self, _part: Partition) -> StoreFuture<'_, Result<u64, StoreError>> {
+-        Box::pin(std::future::ready(Ok(1)))
+-    }
+-
+-    fn release(&self, _part: Partition) -> StoreFuture<'_, Result<(), StoreError>> {
+-        Box::pin(std::future::ready(Ok(())))
+-    }
+-
+-    fn renew(&self) -> StoreFuture<'_, Result<Vec<Partition>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(vec![Partition(0)])))
+-    }
+-}
+-
+-struct NoCheckpoints;
+-
+-impl Checkpoints for NoCheckpoints {
+-    fn latest<'a>(
+-        &'a self,
+-        _scope: &'a str,
+-    ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(None)))
++        checkpoint,
++        formats,
++        Some(inbox),
++        Some(store),
++    ] = rows[0][0].as_slice()
++    else {
++        return Err(
++            "brain schema contains a reserved migration name (events, turns or blobs)".into(),
++        );
++    };
++    if path != "{nanocode}" || log.is_some() != checkpoint.is_some() {
++        return Err("unexpected brain search path or incomplete legacy log".into());
+     }
+-
+-    fn parts<'a>(
+-        &'a self,
+-        _digests: &'a [String],
+-    ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(Vec::new())))
++    // The two SDK stores migrate independently. A restart between them is
++    // safe. Partial or unversioned installations must not be silently reused.
++    let mut logged = false;
++    let mut recorded = false;
++    if formats.is_some() {
++        let versions = SqlStatement {
++            sql: "SELECT component FROM nanocode_formats WHERE component IN ('session_log','records')",
++            params: vec![],
++        };
++        let components = host.transaction("check brain formats", &[versions]).await?;
++        for row in &components[0] {
++            match row[0].as_deref() {
++                Some("session_log") => logged = true,
++                Some("records") => recorded = true,
++                _ => {}
++            }
++        }
+     }
+-
+-    fn write<'a>(
+-        &'a self,
+-        _fence: &'a Fence,
+-        _manifest: &'a Manifest,
+-        _listing: &'a Listing,
+-        _parts: &'a [(String, String)],
+-    ) -> StoreFuture<'a, Result<Written, StoreError>> {
+-        Box::pin(std::future::ready(Ok(Written::Landed)))
++    if inbox != if logged { "4" } else { "0" } || store != if recorded { "4" } else { "0" } {
++        return Err("incomplete or unversioned brain storage".into());
+     }
++    Ok(log.is_some())
+ }
+ 
+-struct NoRoute;
+-
+-impl<F: Resident> Route<F> for NoRoute {
+-    fn forward<'a>(
+-        &'a self,
+-        holder: &'a str,
+-        _scope: &'a str,
+-        _command: F::Command,
+-    ) -> StoreFuture<'a, Result<Committed<F::Reply>, ScopeError>> {
+-        let holder = holder.to_owned();
+-        Box::pin(std::future::ready(Err(ScopeError::Routed { holder })))
+-    }
++async fn thread_logs(database_url: Option<&str>) -> Result<ThreadLogs, Error> {
++    let mut has_legacy_logs = false;
++    let sql: Arc<dyn Sql + Send + Sync> = if let Some(url) = database_url {
++        let pool = PgPool::limited(PgOptions::parse(url)?, PG_CONNECTIONS, PgLimits::default());
++        let host = Arc::new(PgSql::reading(pool.clone(), pool));
++        has_legacy_logs = check_brain_schema(&*host).await?;
++        host
++    } else {
++        use nanocode_store_sqlite::{Sqlite, Synchronous};
++        warn!("BRAIN_DATABASE_URL is unset; sessions do not survive a restart");
++        let local = Sqlite::open(std::path::Path::new(":memory:"), Synchronous::Normal)?;
++        Arc::new(local)
++    };
++    let migrated = ThreadLog::migrate(&*sql).await?;
++    let mut state = nanocode::durability::SqlStore::shared(Arc::clone(&sql));
++    state.migrate().await?;
++    let store = nanocode::session_store(state)?;
++    Ok(ThreadLogs {
++        sql,
++        migrated,
++        store,
++        has_legacy_logs,
++    })
+ }
+ 
+ #[cfg(test)]
+@@ -1873,4 +1916,223 @@ mod tests {
+         assert!(!has_model_telemetry(&delta.to_string()));
+         assert_eq!(parse_model_telemetry(&delta), None);
+     }
++
++    fn submission(id: &str, effort: Thinking) -> Submission {
++        Submission {
++            request_id: id.into(),
++            prompt: Prompt::new(format!("question {id}")),
++            hand: None,
++            metadata: to_raw_value(&json!({
++                "session": {
++                    "model": parse_model("claude-fable-5-2").unwrap(),
++                    "thinking": effort,
++                }
++            }))
++            .unwrap(),
++        }
++    }
++
++    #[test]
++    fn the_first_accepted_turn_pins_settings_even_before_a_driver_starts() {
++        let runtime = nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let logs = thread_logs(None).await.unwrap();
++            let id = uuid::Uuid::now_v7().to_string();
++            let first = submission("first", Thinking::Medium);
++            {
++                let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
++                assert!(first_settings(&log).await.unwrap().is_none());
++                assert!(matches!(
++                    log.submit(&first).await.unwrap(),
++                    Submitted::Accepted { .. }
++                ));
++                log.submit(&submission("second", Thinking::High))
++                    .await
++                    .unwrap();
++            }
++            let log = ThreadLog::new(Arc::clone(&logs.sql), id, &logs.migrated);
++            for _ in 0..2 {
++                let settings = first_settings(&log).await.unwrap().unwrap();
++                assert_eq!(settings.0.as_str(), "claude-fable-5-2");
++                assert_eq!(settings.1.thinking, Thinking::Medium);
++                assert_eq!(settings.1.service_tier, ServiceTier::Standard);
++                assert!(matches!(
++                    log.submit(&first).await.unwrap(),
++                    Submitted::Existing(_)
++                ));
++                let mut other = first.clone();
++                other.prompt = Prompt::new("different");
++                assert!(matches!(
++                    log.submit(&other).await.unwrap(),
++                    Submitted::Conflict(_)
++                ));
++                log.finish("first", TurnState::Completed, &Map::new())
++                    .await
++                    .unwrap();
++            }
++        });
++    }
++
++    #[test]
++    fn resumed_tools_use_only_the_running_turns_original_grants() {
++        let runtime = nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let logs = thread_logs(None).await.unwrap();
++            let id = uuid::Uuid::now_v7().to_string();
++            let open = || ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
++            let log = open();
++            let grant = |name: &str| {
++                let mut turn = submission("first", Thinking::High);
++                turn.metadata = to_raw_value(&json!({
++                    "tool_token": {"requester": name, "token":name, "expires_at": 100},
++                    "hands_token": {"token":name, "principal":"channel", "expires_at": 100}
++                }))
++                .unwrap();
++                turn
++            };
++            log.submit(&grant("original")).await.unwrap();
++            log.start("first").await.unwrap().unwrap();
++            log.submit(&submission("next", Thinking::High))
++                .await
++                .unwrap();
++            drop(log);
++
++            let log = open();
++            assert!(matches!(
++                log.submit(&grant("replacement")).await.unwrap(),
++                Submitted::Existing(_)
++            ));
++            let running = log.running().await.unwrap().unwrap();
++            assert_eq!(running.request_id, "first");
++            let token = running.token.unwrap();
++            assert_eq!(token.requester.as_deref(), Some("original"));
++            assert_eq!(token.token, "original");
++            assert_eq!(running.hands_token.unwrap().token, "original");
++            log.finish("first", TurnState::Completed, &Map::new())
++                .await
++                .unwrap();
++            assert!(log.running().await.unwrap().is_none());
++            log.start("next").await.unwrap().unwrap();
++            let next = log.running().await.unwrap().unwrap();
++            assert!(next.token.is_none() && next.hands_token.is_none());
++        });
++    }
++
++    #[test]
++    fn replay_sees_only_committed_events_without_a_process_local_cursor() {
++        let runtime = nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let logs = thread_logs(None).await.unwrap();
++            let id = uuid::Uuid::now_v7().to_string();
++            let open = || ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
++            let log = open();
++            log.submit(&submission("first", Thinking::High))
++                .await
++                .unwrap();
++            let start = log.page(0, PAGE_LIMIT).await.unwrap().next_cursor;
++            let staged = log
++                .stage(&[LogEntry {
++                    request_id: Some("first".to_owned()),
++                    event: to_raw_value(&json!({"type": "progress"})).unwrap(),
++                }])
++                .await
++                .unwrap();
++            let live = log.page(start, PAGE_LIMIT).await.unwrap();
++            drop(log);
++            let replay = open().page(start, PAGE_LIMIT).await.unwrap();
++            assert_eq!(replay.events.len(), 1);
++            assert_eq!(replay.next_cursor, live.next_cursor);
++            assert_eq!(replay.events[0].event.get(), live.events[0].event.get());
++            assert_eq!(replay.next_cursor, staged[0].seq);
++        });
++    }
++
++    #[test]
++    fn repeated_crashes_exhaust_only_the_interrupted_turn() {
++        let runtime = nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let logs = thread_logs(None).await.unwrap();
++            let id = uuid::Uuid::now_v7().to_string();
++            let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
++            log.submit(&submission("first", Thinking::High))
++                .await
++                .unwrap();
++            log.submit(&submission("next", Thinking::High))
++                .await
++                .unwrap();
++            for _ in 0..TURN_RESTARTS {
++                log.start("first").await.unwrap().unwrap();
++                check_restart_budget(&log, &logs.store, &id).await.unwrap();
++                assert_eq!(
++                    log.turn("first").await.unwrap().unwrap().state,
++                    TurnState::Running
++                );
++            }
++            log.start("first").await.unwrap().unwrap();
++            check_restart_budget(&log, &logs.store, &id).await.unwrap();
++            let cursor = log.page(0, PAGE_LIMIT).await.unwrap().next_cursor;
++            assert_eq!(
++                log.turn("first").await.unwrap().unwrap().state,
++                TurnState::Failed
++            );
++            assert_eq!(
++                log.turn("next").await.unwrap().unwrap().state,
++                TurnState::Queued
++            );
++            check_restart_budget(&log, &logs.store, &id).await.unwrap();
++            assert_eq!(log.page(0, PAGE_LIMIT).await.unwrap().next_cursor, cursor);
++        });
++    }
++
++    #[test]
++    fn durable_progress_resets_the_restart_count_and_cancellation_precedes_failure() {
++        let runtime = nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let logs = thread_logs(None).await.unwrap();
++            let id = uuid::Uuid::now_v7().to_string();
++            let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
++            log.submit(&submission("first", Thinking::Medium))
++                .await
++                .unwrap();
++            for _ in 0..TURN_RESTARTS {
++                log.start("first").await.unwrap().unwrap();
++            }
++            log.append(&[LogEntry {
++                request_id: Some("first".to_owned()),
++                event: to_raw_value(&json!({"source":"agent","event":{"type":"tool.result"}}))
++                    .unwrap(),
++            }])
++            .await
++            .unwrap();
++            log.start("first").await.unwrap().unwrap();
++            check_restart_budget(&log, &logs.store, &id).await.unwrap();
++            assert_eq!(
++                log.turn("first").await.unwrap().unwrap().state,
++                TurnState::Running
++            );
++            for _ in 0..TURN_RESTARTS {
++                log.start("first").await.unwrap().unwrap();
++            }
++            log.cancel("first", &Map::new()).await.unwrap().unwrap();
++            check_restart_budget(&log, &logs.store, &id).await.unwrap();
++            let first = log.turn("first").await.unwrap().unwrap();
++            assert!(first.cancel_requested);
++            assert_ne!(first.state, TurnState::Failed);
++        });
++    }
+ }
+diff --git a/crates/centaur-hand/Cargo.toml b/crates/centaur-hand/Cargo.toml
+index ba7a9e5..9b1f5a1 100644
+--- a/crates/centaur-hand/Cargo.toml
++++ b/crates/centaur-hand/Cargo.toml
+@@ -21,9 +21,9 @@ axum.workspace = true
+ clap.workspace = true
+ futures-util.workspace = true
+ rustix = { version = "1.1", features = ["fs"] }
+-nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
+-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+-nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
++nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121", default-features = false, features = ["codex"] }
++nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
++nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
+ serde.workspace = true
+ serde_json.workspace = true
+ subtle.workspace = true
+diff --git a/crates/centaur-hand/src/lib.rs b/crates/centaur-hand/src/lib.rs
+index 437012c..a98e338 100644
+--- a/crates/centaur-hand/src/lib.rs
++++ b/crates/centaur-hand/src/lib.rs
+@@ -332,6 +332,17 @@ async fn call_tool(
+             &[],
+             DEFAULT_TOOL_OUTPUT_TOKENS,
+         );
++        // The SDK now floors short non-TTY waits at four seconds. A hand
++        // must honor exec_command's requested yield before returning the
++        // session ID. Leave write_stdin polling and patch validation alone.
++        let context = if name == "exec_command" {
++            context.with_tool_settings(nanocode::tool_contract::ToolSettings {
++                min_wait_ms: Some(0),
++                ..nanocode::tool_contract::ToolSettings::DEFAULT
++            })
++        } else {
++            context
++        };
+         tool.execute(input, context).await
+     });
+     let response = match AbortOnDrop(handle).await {
+diff --git a/services/brain/README.md b/services/brain/README.md
+index ec5c306..bcd4ced 100644
+--- a/services/brain/README.md
++++ b/services/brain/README.md
+@@ -101,14 +101,10 @@ verifies it (signature, issuer, audience, expiry) and that its `thread_key` is
+ the thread's. A token that fails is logged and dropped: the turn still runs,
+ only without Code Mode, so a key mismatch never fails every turn.
+ 
+-The token lives in its turn's own nanocode metadata, and nowhere else: nanocode
+-stores it with the turn, keeps it across a restart for a resumed turn, and
+-retires it with the turn. A tool call reads the thread's running turn and uses
+-the token in that turn's record, so a turn queued behind it, with another
+-requester's token, never changes the running turn's access, and a turn
+-submitted without a token has none. A retry of the same request keeps the
+-token it was first submitted with. A steer mints no token and folds into the
+-running turn, so it uses that turn's.
++SessionLog stores turn metadata across restarts and retains it after completion.
++Keep it private. A call can use only the running turn's unexpired token. A
++queued request cannot change that access. A duplicate request keeps its
++original metadata. A steer uses the running turn's token.
+ 
+ Each tool call sends the turn's token as `Authorization: Bearer` and
+ nothing else, directly rather than through any egress proxy. The executor
+@@ -120,10 +116,9 @@ Search and load time out after 20 s, cells after 12 minutes, and answers are
+ capped at 24 MiB. A `503` from the executor tells the model to retry; a `401`
+ means the turn's access was refused or has expired, and reads as such.
+ 
+-Search and load have no effect class, so a resumed turn simply repeats them.
+-`centaur_execute` is an external effect: its call is committed to the session
+-log before the cell runs, and a turn resumed after a crash mid-cell records
+-the cell's outcome as unknown instead of running it again. Tool calls appear on
++Nanocode checkpoints tool calls. If a process dies during a cell, the resumed
++turn reports an unknown outcome unless a result was committed. Check the
++destination before repeating any action. Tool calls appear on
+ the event stream as Codex `mcpToolCall` items (server `centaur`) with their
+ arguments and result text or error.
+ 
+@@ -162,7 +157,20 @@ table and out of the brain role's reach. Given `BRAIN_DATABASE_URL` too, it then
+ sets the role's login password from that DSN, which must connect as
+ `centaur_brain`. The chart runs it as an init container of the brain Deployment
+ when `brain.databaseUrl` is set; only that init container receives the owner
+-DSN. nanocode creates its own tables inside `nanocode` at runtime.
++DSN.
++
++Nanocode migrates its own tables on startup. `SessionLog` holds the inbox and
++replayable events. `SqlStore` holds provider checkpoints and tool outcomes.
++The runtime role must search only `nanocode`. The SDK temporarily uses
++`events`, `turns` and `blobs` during migration. Startup rejects collisions.
++
++Drain active turns before upgrading and run a single writer. The new brain
++preserves the previous `nanocode_log` and `nanocode_checkpoint` tables. Requests
++for those sessions return a conflict or a stream error. Start a new thread.
++
++After accepting a new-format request, disable brain routing before rollback.
++Keep the old writer offline until it can reject new-format sessions. It cannot
++see their receipts and could repeat a completed action.
+ 
+ ## Environment
+ 

@@ -24,7 +24,7 @@ use crate::{
     codemode::{HandsToken, TurnToken},
     projector::{Entry, Projector, StreamEvent},
     sessions::SessionIds,
-    worker::{Command, Page, SubmitError, ThreadRef},
+    worker::{Command, Page, ThreadError, ThreadRef},
 };
 
 /// Re-read the log at least this often, in case a wake-up was missed.
@@ -217,11 +217,7 @@ async fn submit(
             "reasoning": submitted.reasoning,
         }))
         .into_response(),
-        Some(Err(SubmitError::BadRequest(message))) => error(StatusCode::BAD_REQUEST, &message),
-        Some(Err(SubmitError::Conflict(message))) => error(StatusCode::CONFLICT, &message),
-        Some(Err(SubmitError::Internal(message))) => {
-            error(StatusCode::INTERNAL_SERVER_ERROR, &message)
-        }
+        Some(Err(error)) => error.into_response(),
         None => unavailable(),
     }
 }
@@ -289,7 +285,7 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
             "queued": status.queued,
         }))
         .into_response(),
-        Some(Err(message)) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        Some(Err(error)) => error.into_response(),
         None => unavailable(),
     }
 }
@@ -305,7 +301,7 @@ async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>
             "request_id": request_id,
         }))
         .into_response(),
-        Some(Err(message)) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        Some(Err(error)) => error.into_response(),
         None => unavailable(),
     }
 }
@@ -458,6 +454,16 @@ async fn ask<T>(
     let (reply, answer) = oneshot::channel();
     state.commands.send(command(reply)).ok()?;
     answer.await.ok()
+}
+
+impl IntoResponse for ThreadError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BadRequest(message) => error(StatusCode::BAD_REQUEST, &message),
+            Self::Conflict(message) => error(StatusCode::CONFLICT, &message),
+            Self::Internal(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        }
+    }
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
