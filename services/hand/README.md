@@ -1,11 +1,11 @@
 # Hand image
 
 `services/hand` builds the slim image a Centaur hand runs: a Linux box with a
-shell, Git, GitHub CLI, and `centaur-hand`, which serves nanocode's Codex
-workspace tools (`exec_command`, `write_stdin`, `apply_patch`, `job_*`) over
-HTTP. Code Mode cells call them as `tools.hand.<name>(...)`. It is not the
-sandbox image and has no harness, session state, repo cache, or credentials of
-its own.
+shell, Git, GitHub CLI, Python 3, openpyxl, Pillow, and `centaur-hand`.
+The daemon serves nanocode's Codex workspace tools (`exec_command`,
+`write_stdin`, `apply_patch`, `job_*`) over HTTP. Code Mode cells call them as
+`tools.hand.<name>(...)`. The image has no harness, session state, repo cache,
+or credentials of its own.
 
 ## HTTP API
 
