@@ -55,6 +55,8 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
 ])
 // Claude Code `effortLevel` values; applied per turn by the harness server.
 const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+// Match the exact Claude model IDs accepted by the Nanocode backend.
+const NANOCODE_FABLE_MODELS = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-fable-5-5'])
 // Pi thinking levels (`none` runs with thinking off); applied per turn by the
 // harness server. Pi clamps a level to what the selected model supports.
 // OMP uses the same levels.
@@ -235,6 +237,9 @@ export function reasoningForModel(
   }
   if (!selectedModel || !effort) return undefined
   if (harness !== 'codex' && harness !== 'nanocode') return undefined
+  if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
+    return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
+  }
   if (selectedModel === 'gpt-5.6') {
     return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
   }

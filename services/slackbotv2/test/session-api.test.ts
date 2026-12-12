@@ -766,6 +766,28 @@ describe('Slack display text fallback', () => {
     expect(otherContext?.text).not.toContain('session_context.slack.message_ts')
   })
 
+  test('a large steering attachment keeps the file reference and marks the missing bytes', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const message = apiMessage('check this chart', {
+      attachments: [{
+        dataBase64: 'A'.repeat(8 * 1024 * 1024),
+        fileId: 'F123456789',
+        mimeType: 'image/png',
+        name: 'chart.png',
+        type: 'image'
+      }]
+    })
+    await forwardToSessionApi(options(fetchFn), forwardInput(message, { executeMessage: undefined }))
+    const append = requests.find(request => request.url.endsWith('/messages'))?.body as {
+      messages: Array<{ parts: JsonObject[] }>
+    }
+    const part = append.messages[0]?.parts.find(item => item.type === 'attachment')
+    expect(part?.fileId).toBe('F123456789')
+    expect(part?.dataBase64).toBeUndefined()
+    expect(part?.dataBase64Omitted).toBeTruthy()
+    expect(requests.some(request => request.url.endsWith('/execute'))).toBe(false)
+  })
+
   test('a thread attachment the session already has is named in context and not sent', async () => {
     const { fetchFn, requests } = fakeApi()
     const provided = attachmentAlreadyProvided({

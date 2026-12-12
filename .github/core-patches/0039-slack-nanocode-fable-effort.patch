@@ -1,0 +1,49 @@
+diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
+index 129b55b..88d705a 100644
+--- a/services/slackbotv2/src/response-context.ts
++++ b/services/slackbotv2/src/response-context.ts
+@@ -55,6 +55,8 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
+ ])
+ // Claude Code `effortLevel` values; applied per turn by the harness server.
+ const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
++// Match the exact Claude model IDs accepted by the Nanocode backend.
++const NANOCODE_FABLE_MODELS = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-fable-5-5'])
+ // Pi thinking levels (`none` runs with thinking off); applied per turn by the
+ // harness server. Pi clamps a level to what the selected model supports.
+ // OMP uses the same levels.
+@@ -235,6 +237,9 @@ export function reasoningForModel(
+   }
+   if (!selectedModel || !effort) return undefined
+   if (harness !== 'codex' && harness !== 'nanocode') return undefined
++  if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
++    return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
++  }
+   if (selectedModel === 'gpt-5.6') {
+     return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
+   }
+diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
+index c11b46f..26bf53a 100644
+--- a/services/slackbotv2/test/response-context.test.ts
++++ b/services/slackbotv2/test/response-context.test.ts
+@@ -88,6 +88,21 @@ describe('reasoningForModel', () => {
+     }
+   })
+ 
++  test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
++    for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
++      for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {
++        expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
++      }
++      for (const effort of ['none', 'minimal', 'ultra']) {
++        expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
++      }
++      expect(reasoningForModel('codex', model, 'medium')).toBeUndefined()
++    }
++    for (const model of ['claude-fable-5', 'claude-fable-5-2-20261201', 'CLAUDE-FABLE-5-2']) {
++      expect(reasoningForModel('nanocode', model, 'medium')).toBeUndefined()
++    }
++  })
++
+   test('supports current model aliases and snapshots without widening their effort sets', () => {
+     expect(reasoningForModel('codex', 'gpt-5.6', 'max')).toBe('max')
+     expect(reasoningForModel('nanocode', 'gpt-5.6', 'max')).toBe('max')

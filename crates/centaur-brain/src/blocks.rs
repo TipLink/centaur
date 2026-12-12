@@ -1,7 +1,7 @@
 //! The input half of the blocks protocol that api-rs writes to a harness.
 
 use base64::Engine as _;
-use nanocode::backend::Prompt;
+use nanocode::backend::{Prompt, PromptInput};
 use nanocode_types_core::UserInput;
 use serde_json::Value;
 
@@ -11,6 +11,85 @@ const MAX_INLINE_TEXT_BYTES: usize = 64 * 1024;
 const MAX_IMAGES_PER_TURN: usize = 10;
 /// Maximum aggregate base64 image payload across a single turn (24 MiB).
 const MAX_IMAGE_BASE64_BYTES_PER_TURN: usize = 24 * 1024 * 1024;
+
+// The pinned Claude adapter validates the *original* prompt when reconstructing a
+// durable turn, before its normal image preparation. Match its decoded-byte limit.
+const CLAUDE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+pub async fn prepare_prompt(mut prompt: Prompt, backend: &str) -> Result<Prompt, &'static str> {
+    if backend == "claude"
+        && let PromptInput::Content(items) = &prompt.instruction
+        && items
+            .iter()
+            .any(|item| matches!(item, UserInput::Image { .. }))
+    {
+        prompt = nanocode_executor::spawn_blocking(move || {
+            if let PromptInput::Content(items) = &mut prompt.instruction {
+                // Claude replays at most 100 content items. Keep valid prompts unchanged.
+                // Joining adjacent text as in join_or_continue leaves at most 21 items
+                // around the ten images admitted by ImageBudget.
+                if items.len() > 100 {
+                    items.dedup_by(|next, prior| match (next, prior) {
+                        (UserInput::Text { text }, UserInput::Text { text: before }) => {
+                            before.push('\n');
+                            before.push_str(text);
+                            true
+                        }
+                        _ => false,
+                    });
+                }
+                for item in items {
+                    if let UserInput::Image { image_url, .. } = item
+                        && fit_claude_image(image_url).is_none()
+                    {
+                        *item = UserInput::Text {
+                            text: "[image omitted: unable to prepare this image. Ask for a smaller PNG or JPEG before comparing it.]".to_owned(),
+                        };
+                    }
+                }
+            }
+            prompt
+        })
+        .await
+        .map_err(|_| "image preparation failed")?;
+    }
+    Ok(prompt)
+}
+
+fn fit_claude_image(url: &mut String) -> Option<()> {
+    let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()?;
+    let format = nanocode_image::guess_format(&bytes)?;
+    if !matches!(
+        mime,
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) || format.mime_type() != mime
+    {
+        return None;
+    }
+    if bytes.len() > CLAUDE_IMAGE_BYTES {
+        drop(bytes);
+        // fit_data_url budgets the whole JPEG URL. Round down to full base64 groups.
+        let budget = "data:image/jpeg;base64,".len() + CLAUDE_IMAGE_BYTES / 3 * 4;
+        *url = nanocode_image::fit_data_url(url, budget).ok()?;
+    } else {
+        // fit_data_url returns in-budget input untouched, even a bare
+        // file signature. Decode once before admitting it to the log.
+        let limits = nanocode_image::Limits {
+            alloc_bytes_max: nanocode_image::DEFAULT_ALLOC_BYTES_MAX,
+            dimension_max: None,
+        };
+        let image = nanocode_image::Decoder::new(&bytes, format, limits)
+            .and_then(nanocode_image::Decoder::decode)
+            .ok()?
+            .image;
+        // Let Nanocode reuse the validation for images that need no resizing.
+        nanocode_image::remember(&bytes, image.width(), image.height());
+    }
+    Some(())
+}
 
 #[derive(Debug)]
 pub enum Input {
@@ -216,7 +295,12 @@ fn push_attachment(
     let file_id = str_field(part, &["fileId", "file_id"]);
     let data_base64 = str_field(part, &["dataBase64"]);
     let fetch_error = str_field(part, &["fetchError"]);
-    let label = attachment_label(name, mime_type, size, file_id, channel, fetch_error);
+    let mut label = attachment_label(name, mime_type, size, file_id, channel, fetch_error);
+    // A steer carries the stored message, without the execution's staged chunks.
+    // Keep its file reference and distinguish metadata from actual content.
+    if data_base64.is_none() && str_field(part, &["dataBase64Omitted"]).is_some() {
+        label.push_str(" (content omitted from this message)");
+    }
 
     if let (Some(mime), Some(data)) = (image_mime(mime_type, name), data_base64) {
         let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -399,9 +483,151 @@ fn decode_small_utf8(data_base64: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use nanocode::backend::PromptInput;
-
     use super::*;
+
+    fn test_png() -> Vec<u8> {
+        let pixel =
+            nanocode_image::Image::new(1, 1, nanocode_image::Pixels::Rgb8(vec![0, 0, 0])).unwrap();
+        nanocode_image::encode_png(&pixel)
+    }
+
+    fn png_url(bytes: &[u8]) -> String {
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    #[test]
+    fn claude_checks_decoded_size_and_media_type_before_enqueue() {
+        let mut png = test_png();
+        let mut small = png_url(&png);
+        assert_eq!(fit_claude_image(&mut small), Some(()));
+        assert_eq!(small, png_url(&png));
+        png.resize(CLAUDE_IMAGE_BYTES, 0);
+        let mut exact = png_url(&png);
+        let original = exact.clone();
+        assert_eq!(fit_claude_image(&mut exact), Some(()));
+        assert_eq!(exact, original);
+        let mut invalid = b"\x89PNG\r\n\x1a\n".to_vec();
+        assert_eq!(fit_claude_image(&mut png_url(&invalid)), None);
+        invalid.resize(CLAUDE_IMAGE_BYTES + 1, 0);
+        assert_eq!(fit_claude_image(&mut png_url(&invalid)), None);
+        assert_eq!(
+            fit_claude_image(&mut "data:image/png;base64,not-base64".into()),
+            None
+        );
+        assert_eq!(
+            fit_claude_image(&mut small.replace("image/png", "image/jpeg")),
+            None
+        );
+    }
+
+    #[test]
+    fn steering_attachments_report_missing_content_without_losing_the_file_reference() {
+        let line = r#"{"type":"user","thread_key":"slack:T1:C123:1.2","message":{"content":[{"type":"attachment","name":"chart.png","mimeType":"image/png","fileId":"F123","dataBase64Omitted":"8388608 base64 chars omitted from stored session message"}]}}"#;
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
+        let PromptInput::Text(text) = turn.prompt.instruction else {
+            panic!("expected text")
+        };
+        assert!(text.contains("file_id=F123 channel=C123"));
+        assert!(text.contains("content omitted"));
+        assert!(!text.contains("8388608"));
+        assert_eq!(turn.goal_text, text);
+    }
+
+    #[test]
+    fn claude_joins_only_oversized_content_without_crossing_images() {
+        let text = |s: &str| UserInput::Text { text: s.into() };
+        let image = UserInput::Image {
+            image_url: png_url(&test_png()),
+            detail: None,
+        };
+        let mut items = vec![text("  before "), image.clone()];
+        items.extend(vec![text("x"); 96]);
+        items.extend([image.clone(), text("after")]);
+        let encoded = |p: &Prompt| serde_json::to_value(p).unwrap();
+        let valid = Prompt::content(items.clone());
+        items.push(text("  end\n"));
+        let over = Prompt::content(items);
+        nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert_eq!(
+                    encoded(&prepare_prompt(valid.clone(), "claude").await.unwrap()),
+                    encoded(&valid)
+                );
+                assert_eq!(
+                    encoded(&prepare_prompt(over.clone(), "codex").await.unwrap()),
+                    encoded(&over)
+                );
+                assert_eq!(
+                    encoded(&prepare_prompt(over, "claude").await.unwrap()),
+                    encoded(&Prompt::content([
+                        text("  before "),
+                        image.clone(),
+                        text(&["x"; 96].join("\n")),
+                        image,
+                        text("after\n  end\n"),
+                    ]))
+                );
+            });
+    }
+
+    #[test]
+    fn prepare_only_claude_images_and_keep_surrounding_items() {
+        let mut png = test_png();
+        png.resize(CLAUDE_IMAGE_BYTES + 1, 0);
+        let url = png_url(&png);
+        let input = Prompt::content(vec![
+            UserInput::Text {
+                text: "compare".into(),
+            },
+            UserInput::Image {
+                image_url: url.clone(),
+                detail: None,
+            },
+            UserInput::Image {
+                image_url: "data:image/png;base64,broken".into(),
+                detail: None,
+            },
+        ]);
+        nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let other = prepare_prompt(input.clone(), "codex").await.unwrap();
+                let PromptInput::Content(items) = other.instruction else {
+                    panic!("expected content")
+                };
+                assert!(matches!(&items[1],UserInput::Image { image_url,.. } if image_url == &url));
+                let prepared = prepare_prompt(input, "claude").await.unwrap();
+                let PromptInput::Content(items) = prepared.instruction else {
+                    panic!("expected content")
+                };
+                assert!(matches!(&items[0],UserInput::Text { text } if text == "compare"));
+                let UserInput::Image { image_url, .. } = &items[1] else {
+                    panic!("expected fitted image")
+                };
+                let jpeg = image_url.strip_prefix("data:image/jpeg;base64,").unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(jpeg)
+                    .unwrap();
+                assert!(bytes.len() <= CLAUDE_IMAGE_BYTES);
+                assert_eq!(
+                    nanocode_image::guess_format(&bytes),
+                    Some(nanocode_image::Format::Jpeg)
+                );
+                assert!(
+                    matches!(&items[2],UserInput::Text { text } if text.contains("image omitted"))
+                );
+            });
+    }
 
     #[test]
     fn parses_a_user_line() {
