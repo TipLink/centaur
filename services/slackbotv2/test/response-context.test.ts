@@ -88,6 +88,21 @@ describe('reasoningForModel', () => {
     }
   })
 
+  test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
+    for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
+      for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
+      }
+      for (const effort of ['none', 'minimal', 'ultra']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
+      }
+      expect(reasoningForModel('codex', model, 'medium')).toBeUndefined()
+    }
+    for (const model of ['claude-fable-5', 'claude-fable-5-2-20261201', 'CLAUDE-FABLE-5-2']) {
+      expect(reasoningForModel('nanocode', model, 'medium')).toBeUndefined()
+    }
+  })
+
   test('supports current model aliases and snapshots without widening their effort sets', () => {
     expect(reasoningForModel('codex', 'gpt-5.6', 'max')).toBe('max')
     expect(reasoningForModel('nanocode', 'gpt-5.6', 'max')).toBe('max')

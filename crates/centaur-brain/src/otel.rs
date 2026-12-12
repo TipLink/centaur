@@ -618,14 +618,13 @@ fn add_usage_attributes(
     );
     push_u64(attributes, "gen_ai.usage.reasoning_tokens", reasoning);
 
-    let counts = [input, output, cache_write, cached, reasoning];
-    if counts.iter().any(Option::is_some)
-        && let Some(total) = counts
-            .into_iter()
-            .flatten()
-            .try_fold(0_u64, u64::checked_add)
-    {
-        push_u64(attributes, "gen_ai.usage.total_tokens", Some(total));
+    // Cache and reasoning details are already included in the provider counts.
+    if let (Some(input), Some(output)) = (input, output) {
+        push_u64(
+            attributes,
+            "gen_ai.usage.total_tokens",
+            input.checked_add(output),
+        );
     }
 }
 
@@ -693,6 +692,24 @@ mod tests {
             .iter()
             .find(|kv| kv.key.as_str() == key)
             .map(|kv| kv.value.as_str().into_owned())
+    }
+
+    #[test]
+    fn token_total_needs_both_provider_counts_and_fits_the_span() {
+        for (input, output) in [
+            (None, Some(2)),
+            (Some(3), None),
+            (Some(u64::MAX), Some(1)),
+            (Some(i64::MAX as u64), Some(1)),
+        ] {
+            let mut attrs = Vec::new();
+            add_usage_attributes(&mut attrs, input, output, Some(1), None, None);
+            assert!(
+                attrs
+                    .iter()
+                    .all(|kv| kv.key.as_str() != "gen_ai.usage.total_tokens")
+            );
+        }
     }
 
     #[test]
@@ -857,7 +874,7 @@ mod tests {
         );
         assert_eq!(
             attr(llm, "gen_ai.usage.total_tokens").as_deref(),
-            Some("2400")
+            Some("1450")
         );
 
         assert_eq!(attr(tool, "lmnr.span.type").as_deref(), Some("TOOL"));

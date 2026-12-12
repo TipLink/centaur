@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "87ac7166e26b49bb4438a46c3dac1c3c0ef913ca",
+  "result_tree": "f325c7126d5752449a1ad46098fa910737cf1860",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -155,6 +155,14 @@
     {
       "file": "0038-slack-upload-receipts.patch",
       "sha256": "4121a5a143c1da378fa9910c444ee0c46c47ce7b676e1c178f37bd113a28bf22"
+    },
+    {
+      "file": "0039-slack-nanocode-fable-effort.patch",
+      "sha256": "65bacce235b527d8b53081611d6ce453972dd6649b6d211cdc0fc10cca1aad6e"
+    },
+    {
+      "file": "0040-brain-token-totals.patch",
+      "sha256": "47ae209cb8e2853ad09ea14338eb88cece55950e88188982cb77a8c3e92191bb"
     }
   ]
 }
