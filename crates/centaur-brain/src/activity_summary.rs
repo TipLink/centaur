@@ -63,12 +63,30 @@ fn from_lookup(
     if !bool_env("SESSION_ACTIVITY_SUMMARY_ENABLED") {
         return None;
     }
-    let base_url = global_openai_base_url
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"))
-        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
+    // A dedicated summary credential never goes to a general model base URL.
+    // Keep the chart's shared-key behavior when no override is configured.
+    let (base_url, api_key) = match lookup("SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY") {
+        Some(key) => {
+            let key = key.trim();
+            if key.is_empty() {
+                warn!("empty summary credential, skipping activity summaries");
+                return None;
+            }
+            (
+                get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"),
+                key.to_owned(),
+            )
+        }
+        None => (
+            global_openai_base_url
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL")),
+            get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
+        ),
+    };
+    let base_url = base_url.unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
     let reasoning_effort = match lookup("SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT") {
         Some(value) => {
             let trimmed = value.trim();
@@ -78,7 +96,7 @@ fn from_lookup(
     };
     Some(ActivitySummaryConfig {
         base_url: base_url.trim_end_matches('/').to_owned(),
-        api_key: get("OPENAI_API_KEY").unwrap_or_else(|| "OPENAI_API_KEY".to_owned()),
+        api_key,
         max_facts: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_FACTS", 12) as usize).max(1),
         max_output_tokens: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_OUTPUT_TOKENS", 128) as u16)
             .max(16),
@@ -652,6 +670,45 @@ mod tests {
             from_lookup(None, lookup).unwrap().base_url,
             "https://legacy.example/v1"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_summary_credential_is_only_sent_to_the_summary_endpoint() {
+        let app = Router::new().route(
+            "/v1/responses",
+            post(
+                |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], "Bearer summary-fixture");
+                    assert_eq!(body["store"], false);
+                    Json(json!({ "output_text": "Checking the result" }))
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let model_url = Some("http://127.0.0.1:1/v1");
+        let mut env = HashMap::from([
+            ("SESSION_ACTIVITY_SUMMARY_ENABLED", "true"),
+            ("OPENAI_API_KEY", "general-fixture"),
+        ]);
+        let read = |env: &HashMap<&str, &str>| {
+            from_lookup(model_url, |name| env.get(name).map(|v| (*v).to_owned()))
+        };
+        assert_eq!(read(&env).unwrap().api_key, "general-fixture");
+        env.insert("SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY", " ");
+        assert!(read(&env).is_none());
+        env.insert("SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY", "summary-fixture");
+        assert_eq!(read(&env).unwrap().base_url, DEFAULT_OPENAI_BASE_URL);
+        env.insert("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL", url.as_str());
+        let config = read(&env).unwrap();
+        assert_eq!(config.base_url, url);
+        let client = ActivitySummaryClient::new(&config).unwrap();
+        assert_eq!(
+            client.respond("Summarize", "Checking", 128).await.unwrap(),
+            "Checking the result"
+        );
+        server.abort();
     }
 
     #[test]

@@ -14,6 +14,8 @@ use thiserror::Error;
 pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("Slack did not confirm the file upload. Check the destination before retrying.")]
+    SlackUploadUnconfirmed,
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
@@ -71,6 +73,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::SlackUploadUnconfirmed => StatusCode::CONFLICT,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::BotAccessDenied(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
@@ -138,6 +141,9 @@ impl IntoResponse for ApiError {
             "ok": false,
             "error": message,
         });
+        if matches!(&self, Self::SlackUploadUnconfirmed) {
+            body["code"] = json!("slack_upload_unconfirmed");
+        }
         if let Self::Workflow(WorkflowRuntimeError::ApprovalDecisionRejected(reason)) = &self {
             body["code"] = json!("approval_decision_rejected");
             body["reason"] = json!(reason);

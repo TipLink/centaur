@@ -58,6 +58,8 @@ struct ServeArgs {
     thinking: String,
     #[arg(long, env = "OPENAI_BASE_URL")]
     openai_base_url: Option<String>,
+    #[arg(long, env = "CODEX_AUTH_MODE", value_enum, default_value = "api_key")]
+    codex_auth_mode: worker::CodexAuthMode,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
     #[arg(
@@ -86,6 +88,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Ok(());
         }
     };
+    if matches!(args.codex_auth_mode, worker::CodexAuthMode::AccessToken)
+        && (std::env::var("HTTPS_PROXY")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+            || !matches!(
+                nanocode_http::connect::Proxy::from_env("chatgpt.com", 443, true),
+                Ok(Some(_))
+            ))
+    {
+        return Err("CODEX_AUTH_MODE=access_token requires HTTPS_PROXY for chatgpt.com".into());
+    }
+    let openai = worker::openai_client(args.openai_base_url.as_deref(), args.codex_auth_mode)?;
     let sessions = sessions::SessionIds::new(args.database_url.as_deref())?;
     let setup = codemode::Setup::from_env()?;
     tracing::info!(executor = %setup.endpoints.executor_url, "Code Mode executor");
@@ -114,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             database_url: args.database_url,
             default_model: args.default_model,
             thinking: args.thinking,
-            openai_base_url: args.openai_base_url,
+            openai,
             anthropic_base_url: args.anthropic_base_url,
             anthropic_auth_mode: args.anthropic_auth_mode,
             gemini_base_url: args.gemini_base_url,

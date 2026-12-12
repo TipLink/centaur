@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "869f1a72c90074ae578ce6ce8bef25ceae914ccf",
+  "result_tree": "631a67c827a6fa13d59d58808d4ee207cb8ca368",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -131,6 +131,38 @@
     {
       "file": "0032-brain-turn-attestation.patch",
       "sha256": "2cd5f5b01044203c36d5573c9a0ad917dd3eb2c957f8203b666b044ba20fb61d"
+    },
+    {
+      "file": "0033-brain-codex-and-summaries.patch",
+      "sha256": "324b6fc4c46309ebfce698328ee4bc50030e69de5db8f61068b314af4e23ada8"
+    },
+    {
+      "file": "0034-prepare-claude-images-before-enqueue.patch",
+      "sha256": "4bef52d7aca613a4d416f4f6b2a1761894b951f32299e796f681e72cd4f7db18"
+    },
+    {
+      "file": "0035-hand-python.patch",
+      "sha256": "95a1285e7fc3b08bb8838a50ab4a31eed79d8ed4ef68ef7295786adc9114708c"
+    },
+    {
+      "file": "0036-keep-complete-code-mode-results.patch",
+      "sha256": "31125c95809bbfcbb21126b036840cc2856c800a82777397cedbaf46738accc2"
+    },
+    {
+      "file": "0037-prepare-long-claude-content.patch",
+      "sha256": "ef32d1b8626dd69158135f87d0c9c7a7eb37d920cb58553b59b598b4eb156b08"
+    },
+    {
+      "file": "0038-slack-upload-receipts.patch",
+      "sha256": "eb92c802242eaac4965b9e9a285bc852a93272ed043aa29feb295afc27340316"
+    },
+    {
+      "file": "0039-slack-nanocode-fable-effort.patch",
+      "sha256": "65bacce235b527d8b53081611d6ce453972dd6649b6d211cdc0fc10cca1aad6e"
+    },
+    {
+      "file": "0040-brain-token-totals.patch",
+      "sha256": "47ae209cb8e2853ad09ea14338eb88cece55950e88188982cb77a8c3e92191bb"
     }
   ]
 }
