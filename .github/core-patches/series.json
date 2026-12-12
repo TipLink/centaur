@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "f325c7126d5752449a1ad46098fa910737cf1860",
+  "result_tree": "631a67c827a6fa13d59d58808d4ee207cb8ca368",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -150,11 +150,11 @@
     },
     {
       "file": "0037-prepare-long-claude-content.patch",
-      "sha256": "57b9d99dda4da498bf5c0716f4173e357b12f7c439ba54c498ebbc5e7e2eccb2"
+      "sha256": "ef32d1b8626dd69158135f87d0c9c7a7eb37d920cb58553b59b598b4eb156b08"
     },
     {
       "file": "0038-slack-upload-receipts.patch",
-      "sha256": "4121a5a143c1da378fa9910c444ee0c46c47ce7b676e1c178f37bd113a28bf22"
+      "sha256": "eb92c802242eaac4965b9e9a285bc852a93272ed043aa29feb295afc27340316"
     },
     {
       "file": "0039-slack-nanocode-fable-effort.patch",

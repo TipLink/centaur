@@ -1596,17 +1596,36 @@ async fn complete_upload(
         ("initial_comment", initial_comment.unwrap_or("").to_owned()),
     ];
     form.retain(|(_, value)| !value.is_empty());
-    let value = slack_api_post_form(client, config, "files.completeUploadExternal", &form).await?;
+    let result = slack_api_call(client, config, "files.completeUploadExternal", &form).await;
+    upload_receipt(file_id, result)
+}
+
+// Slack permits only one completion. Transport loss and Slack's internal
+// errors can follow a successful share, so callers must inspect the thread.
+fn upload_receipt(
+    file_id: &str,
+    result: Result<Result<Value, String>, ApiError>,
+) -> Result<Value, ApiError> {
+    let value = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(code))
+            if !matches!(
+                code.as_str(),
+                "internal_error" | "fatal_error" | "unknown_error" | ""
+            ) =>
+        {
+            return Err(slack_method_error("files.completeUploadExternal", &code));
+        }
+        Err(error @ ApiError::ServiceUnavailable(_)) => return Err(error),
+        _ => return Err(ApiError::SlackUploadUnconfirmed),
+    };
     match value
         .get("files")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
     {
         Some([file]) if slack_file_id(file) == file_id => Ok(file.clone()),
-        _ => Err(ApiError::BadRequest(
-            "Slack did not confirm the expected file. Check the destination before retrying."
-                .to_owned(),
-        )),
+        _ => Err(ApiError::SlackUploadUnconfirmed),
     }
 }
 
@@ -3851,6 +3870,32 @@ mod tests {
                 ApiError::BadRequest(_)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_upload_receipt_is_distinct_from_a_rejected_request() {
+        for result in [
+            Ok(Ok(json!({"ok":true,"files":[{"id":"F000000000"}]}))),
+            Ok(Ok(json!({"ok":true,"files":[]}))),
+            Ok(Err("internal_error".to_owned())),
+            Ok(Err("fatal_error".to_owned())),
+            Err(ApiError::Internal("private detail".to_owned())),
+        ] {
+            let response = upload_receipt("F123456789", result)
+                .unwrap_err()
+                .into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "slack_upload_unconfirmed");
+            assert!(!body.to_string().contains("private detail"));
+        }
+        assert!(matches!(
+            upload_receipt("F123456789", Ok(Err("channel_not_found".to_owned()))),
+            Err(ApiError::BadRequest(_))
+        ));
     }
 
     #[tokio::test]

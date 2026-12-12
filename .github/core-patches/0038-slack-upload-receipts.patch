@@ -1,5 +1,36 @@
+diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
+index 9ee2d28..db937a5 100644
+--- a/crates/centaur-api-server/src/error.rs
++++ b/crates/centaur-api-server/src/error.rs
+@@ -14,6 +14,8 @@ use thiserror::Error;
+ pub enum ApiError {
+     #[error("{0}")]
+     BadRequest(String),
++    #[error("Slack did not confirm the file upload. Check the destination before retrying.")]
++    SlackUploadUnconfirmed,
+     #[error("{0}")]
+     Unauthorized(String),
+     #[error("{0}")]
+@@ -71,6 +73,7 @@ impl IntoResponse for ApiError {
+     fn into_response(self) -> Response {
+         let status = match &self {
+             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
++            Self::SlackUploadUnconfirmed => StatusCode::CONFLICT,
+             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+             Self::Forbidden(_) | Self::BotAccessDenied(_) => StatusCode::FORBIDDEN,
+             Self::NotFound(_) => StatusCode::NOT_FOUND,
+@@ -138,6 +141,9 @@ impl IntoResponse for ApiError {
+             "ok": false,
+             "error": message,
+         });
++        if matches!(&self, Self::SlackUploadUnconfirmed) {
++            body["code"] = json!("slack_upload_unconfirmed");
++        }
+         if let Self::Workflow(WorkflowRuntimeError::ApprovalDecisionRejected(reason)) = &self {
+             body["code"] = json!("approval_decision_rejected");
+             body["reason"] = json!(reason);
 diff --git a/crates/centaur-api-server/src/slack_proxy.rs b/crates/centaur-api-server/src/slack_proxy.rs
-index 8ab07d1..b5e6555 100644
+index 8ab07d1..b36b391 100644
 --- a/crates/centaur-api-server/src/slack_proxy.rs
 +++ b/crates/centaur-api-server/src/slack_proxy.rs
 @@ -1527,9 +1527,11 @@ async fn get_upload_url(
@@ -25,11 +56,35 @@ index 8ab07d1..b5e6555 100644
          return Err(ApiError::BadRequest(format!(
              "Slack upload failed with status {}",
              response.status().as_u16()
-@@ -1594,14 +1597,17 @@ async fn complete_upload(
+@@ -1593,15 +1596,37 @@ async fn complete_upload(
+         ("initial_comment", initial_comment.unwrap_or("").to_owned()),
      ];
      form.retain(|(_, value)| !value.is_empty());
-     let value = slack_api_post_form(client, config, "files.completeUploadExternal", &form).await?;
+-    let value = slack_api_post_form(client, config, "files.completeUploadExternal", &form).await?;
 -    value
++    let result = slack_api_call(client, config, "files.completeUploadExternal", &form).await;
++    upload_receipt(file_id, result)
++}
++
++// Slack permits only one completion. Transport loss and Slack's internal
++// errors can follow a successful share, so callers must inspect the thread.
++fn upload_receipt(
++    file_id: &str,
++    result: Result<Result<Value, String>, ApiError>,
++) -> Result<Value, ApiError> {
++    let value = match result {
++        Ok(Ok(value)) => value,
++        Ok(Err(code))
++            if !matches!(
++                code.as_str(),
++                "internal_error" | "fatal_error" | "unknown_error" | ""
++            ) =>
++        {
++            return Err(slack_method_error("files.completeUploadExternal", &code));
++        }
++        Err(error @ ApiError::ServiceUnavailable(_)) => return Err(error),
++        _ => return Err(ApiError::SlackUploadUnconfirmed),
++    };
 +    match value
          .get("files")
          .and_then(Value::as_array)
@@ -41,18 +96,41 @@ index 8ab07d1..b5e6555 100644
 +        .map(Vec::as_slice)
 +    {
 +        Some([file]) if slack_file_id(file) == file_id => Ok(file.clone()),
-+        _ => Err(ApiError::BadRequest(
-+            "Slack did not confirm the expected file. Check the destination before retrying."
-+                .to_owned(),
-+        )),
++        _ => Err(ApiError::SlackUploadUnconfirmed),
 +    }
  }
  
  async fn slack_file_info(
-@@ -3847,6 +3853,58 @@ mod tests {
+@@ -3847,6 +3872,84 @@ mod tests {
          }
      }
  
++    #[tokio::test]
++    async fn a_missing_upload_receipt_is_distinct_from_a_rejected_request() {
++        for result in [
++            Ok(Ok(json!({"ok":true,"files":[{"id":"F000000000"}]}))),
++            Ok(Ok(json!({"ok":true,"files":[]}))),
++            Ok(Err("internal_error".to_owned())),
++            Ok(Err("fatal_error".to_owned())),
++            Err(ApiError::Internal("private detail".to_owned())),
++        ] {
++            let response = upload_receipt("F123456789", result)
++                .unwrap_err()
++                .into_response();
++            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
++            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
++                .await
++                .unwrap();
++            let body: Value = serde_json::from_slice(&bytes).unwrap();
++            assert_eq!(body["code"], "slack_upload_unconfirmed");
++            assert!(!body.to_string().contains("private detail"));
++        }
++        assert!(matches!(
++            upload_receipt("F123456789", Ok(Err("channel_not_found".to_owned()))),
++            Err(ApiError::BadRequest(_))
++        ));
++    }
++
 +    #[tokio::test]
 +    async fn upload_requires_valid_ticket_byte_status_and_matching_completion() {
 +        let app = axum::Router::new()
