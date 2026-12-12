@@ -65,6 +65,17 @@ impl Projector {
         };
         let mut out = Out::new(entry.seq, request_id);
         match entry.body["type"].as_str() {
+            Some("session.user_message") => {
+                // A queued turn has not started yet, and a folded steer never will.
+                if let Some(mut payload) = entry.body["payload"].as_object().cloned() {
+                    payload.insert("created_at_ms".into(), json!(entry.created_at_ms));
+                    out.push(
+                        "session.user_message",
+                        Value::Object(payload).to_string(),
+                        false,
+                    );
+                }
+            }
             Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
             Some("result") => self.finish(&mut out, request_id, entry.body),
             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {

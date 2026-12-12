@@ -403,22 +403,7 @@ impl ApiAuthConfig {
             let Some(token) = optional_env(spec.env_var) else {
                 continue;
             };
-            let mut capabilities = vec![Capability::SessionsRead, Capability::SessionsWrite];
-            if spec.workflow_events {
-                capabilities.push(Capability::WorkflowsEvents);
-            }
-            if spec.identity == "slackbot" {
-                capabilities.push(Capability::WorkflowsActions);
-                capabilities.push(Capability::SlackExternalTeamsRead);
-                capabilities.push(Capability::SlackBotsRead);
-            }
-            callers.push(static_caller(
-                spec.identity,
-                CallerClass::Ingress,
-                token,
-                capabilities,
-                Some(spec.platform_prefixes),
-            ));
+            callers.push(spec.caller(token));
         }
 
         validate_unique_tokens(&callers)?;
@@ -458,25 +443,17 @@ impl ApiAuthConfig {
         slack_key: impl Into<String>,
         jwt_secret: impl Into<String>,
     ) -> Self {
-        let callers = vec![static_caller(
-            "slackbot",
-            CallerClass::Ingress,
-            slack_key.into(),
-            [
-                Capability::SessionsRead,
-                Capability::SessionsWrite,
-                Capability::WorkflowsEvents,
-                Capability::WorkflowsActions,
-                Capability::SlackExternalTeamsRead,
-                Capability::SlackBotsRead,
-            ],
-            Some(&["slack:"]),
-        )];
-        Self {
-            static_callers: Arc::new(callers),
-            jwt_secret: Arc::from(jwt_secret.into()),
-            api_clients_enabled: true,
-        }
+        Self::testing(jwt_secret).with_test_ingress("slackbot", slack_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_ingress(mut self, identity: &str, key: impl Into<String>) -> Self {
+        let spec = INGRESS_SPECS
+            .iter()
+            .find(|s| s.identity == identity)
+            .expect("ingress spec");
+        Arc::make_mut(&mut self.static_callers).push(spec.caller(key.into()));
+        self
     }
 
     /// Enables or disables API clients, overriding the environment.
@@ -638,6 +615,12 @@ pub enum ApiAuthConfigError {
 /// out of its own sessions.
 const INGRESS_SPECS: &[IngressSpec] = &[
     IngressSpec {
+        env_var: "FIN_APP_EDGE_API_KEY",
+        identity: "fin-app-edge",
+        platform_prefixes: &["app:", "slack:"],
+        workflow_events: false,
+    },
+    IngressSpec {
         env_var: "SLACKBOT_API_KEY",
         identity: "slackbot",
         platform_prefixes: &["slack:"],
@@ -680,6 +663,27 @@ struct IngressSpec {
     /// Every session thread-key prefix this ingress mints.
     platform_prefixes: &'static [&'static str],
     workflow_events: bool,
+}
+
+impl IngressSpec {
+    fn caller(&self, token: String) -> StaticCaller {
+        let mut capabilities = vec![Capability::SessionsRead, Capability::SessionsWrite];
+        if self.workflow_events {
+            capabilities.push(Capability::WorkflowsEvents);
+        }
+        if self.identity == "slackbot" {
+            capabilities.push(Capability::WorkflowsActions);
+            capabilities.push(Capability::SlackExternalTeamsRead);
+            capabilities.push(Capability::SlackBotsRead);
+        }
+        static_caller(
+            self.identity,
+            CallerClass::Ingress,
+            token,
+            capabilities,
+            Some(self.platform_prefixes),
+        )
+    }
 }
 
 fn static_caller(
@@ -899,6 +903,22 @@ mod tests {
                 "{thread_key}"
             );
         }
+    }
+
+    #[test]
+    fn app_edge_only_has_session_read_and_write() {
+        let spec = INGRESS_SPECS
+            .iter()
+            .find(|s| s.env_var == "FIN_APP_EDGE_API_KEY")
+            .unwrap();
+        let caller = spec.caller("test".into()).caller;
+        assert_eq!(caller.class(), CallerClass::Ingress);
+        assert_eq!(caller.identity(), "fin-app-edge");
+        assert_eq!(
+            caller.capabilities,
+            BTreeSet::from([Capability::SessionsRead, Capability::SessionsWrite])
+        );
+        assert_eq!(spec.platform_prefixes, ["app:", "slack:"]);
     }
 
     #[test]

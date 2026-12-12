@@ -743,6 +743,13 @@ mod tests {
         let brain = FakeBrain::start().await;
         brain.set_event_frames(vec![
             frame(
+                base - 64,
+                "session.user_message",
+                json!({
+                    "execution_id":"exe_running", "text":"hello", "steered":false
+                }),
+            ),
+            frame(
                 base,
                 "session.execution_started",
                 json!({
@@ -775,8 +782,12 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>()
             .await;
-        assert_eq!(events.len(), 3);
         let events = events.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].event_type, "session.user_message");
+        assert_eq!(events[0].payload["text"], "hello");
+        assert_eq!(events[0].execution_id.as_deref(), Some("exe_running"));
+        let events = &events[1..];
         assert_eq!(
             events
                 .iter()
@@ -806,7 +817,7 @@ mod tests {
             .unwrap()
             .collect::<Vec<_>>()
             .await;
-        assert_eq!(session_scoped.len(), 3);
+        assert_eq!(session_scoped.len(), 4);
 
         let requests = brain.recorded_event_requests();
         assert_eq!(requests[0].thread_key, thread_key().as_str());

@@ -474,6 +474,12 @@ async fn finish(
     let route = matched_route(&request);
     let thread_key = crate::routes::session_thread_key_from_request(&request);
 
+    if let Some(key) = &thread_key
+        && let Err(error) = crate::routes::authorize_session_target(key, &caller)
+    {
+        record_outcome(caller.class().as_str(), "forbidden");
+        return error.into_response();
+    }
     if let Some(prefixes) = caller.platform_prefixes()
         && route.starts_with("/api/session/")
         && let Some(thread_key) = thread_key.clone()

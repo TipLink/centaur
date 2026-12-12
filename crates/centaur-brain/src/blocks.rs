@@ -104,6 +104,7 @@ pub struct UserTurn {
     pub reasoning: Option<String>,
     pub prompt: Prompt,
     pub goal_text: String,
+    pub client_user_message_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -142,6 +143,7 @@ pub fn parse(line: &str) -> Result<Input, String> {
                 reasoning: string(&value, "reasoning"),
                 prompt,
                 goal_text,
+                client_user_message_id: string(&value, "client_user_message_id"),
             }))
         }
         "interrupt" => Ok(Input::Interrupt),

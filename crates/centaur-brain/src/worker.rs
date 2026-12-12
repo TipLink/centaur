@@ -463,6 +463,7 @@ impl Brain {
                 turn.model.as_deref(),
                 traceparent,
                 &turn.goal_text,
+                turn.client_user_message_id.as_deref(),
             )
             .await?;
         if outcome.created
@@ -677,6 +678,7 @@ impl Thread {
         requested_model: Option<&str>,
         traceparent: Option<&str>,
         goal_text: &str,
+        client_user_message_id: Option<&str>,
     ) -> Result<SubmitOutcome, ThreadError> {
         let internal = |error: &dyn std::fmt::Display| ThreadError::Internal(error.to_string());
         let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
@@ -774,6 +776,34 @@ impl Thread {
                 MovedQueued::Moved
             );
         }
+        // Only accepted input gets a public event. Never copy submission
+        // metadata (including turn credentials) into the session stream.
+        let mut payload = json!({
+            "execution_id": request_id, "thread_key": thread_key,
+            "text": goal_text, "steered": steered,
+        });
+        if let Some(id) = client_user_message_id {
+            payload["client_user_message_id"] = json!(id);
+        }
+        if let Some(fields) = caller_metadata {
+            for key in [
+                "source",
+                "platform",
+                "principal_id",
+                "slack_user_id",
+                "slack_team_id",
+                "slack_display_name",
+                "user_id",
+                "user_name",
+            ] {
+                if let Some(value) = fields[key].as_str().filter(|s| !s.is_empty()) {
+                    payload[key] = json!(value);
+                }
+            }
+        }
+        self.log_event(request_id, "session.user_message", payload)
+            .await
+            .map_err(ThreadError::Internal)?;
         Ok(SubmitOutcome {
             status: record.state.as_str(),
             created: true,
@@ -837,6 +867,16 @@ impl Thread {
         if self.running().await?.as_deref() != Some(request_id) {
             return Ok(false);
         }
+        self.log_event(request_id, event_type, payload).await?;
+        Ok(true)
+    }
+
+    async fn log_event(
+        &self,
+        request_id: &str,
+        event_type: &'static str,
+        payload: Value,
+    ) -> Result<(), String> {
         let body = json!({
             "type": event_type,
             "request_id": request_id,
@@ -855,7 +895,7 @@ impl Thread {
         if let Some(seq) = appended.iter().map(|event| event.seq).max() {
             self.wake(seq);
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn page(&self, after: u64) -> Result<Page, String> {

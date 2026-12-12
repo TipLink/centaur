@@ -621,10 +621,8 @@ async fn create_or_get_session(
     Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    if api_client.is_none()
-        && let Some(metadata) = &mut request.metadata
-    {
-        sanitize_requester_metadata(caller.class(), metadata);
+    if let Some(metadata) = &mut request.metadata {
+        sanitize_requester_metadata(&caller, metadata);
     }
     let harness =
         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
@@ -665,6 +663,22 @@ async fn create_or_get_session(
             return Err(ApiError::BadRequest(
                 "principal is accepted only from API clients".to_owned(),
             ));
+        }
+        None if thread_key.app_user_principal().is_some() => {
+            let foreign_id =
+                metadata_str(request.metadata.as_ref(), "requester_principal_foreign_id")
+                    .ok_or_else(|| ApiError::BadRequest("app sessions require a requester".into()))?
+                    .to_owned();
+            runtime
+                .create_or_get_session_with_principal(
+                    &thread_key,
+                    harness,
+                    request.persona_id.as_deref(),
+                    request.metadata,
+                    on_harness_conflict,
+                    Some(&foreign_id),
+                )
+                .await?
         }
         None => match target
             .admit(&state, &caller, &thread_key, request.metadata.as_ref())
@@ -890,7 +904,7 @@ async fn append_messages(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     for message in &mut request.messages {
-        sanitize_requester_metadata(caller.class(), &mut message.metadata);
+        sanitize_requester_metadata(&caller, &mut message.metadata);
     }
     let outcome = state
         .runtime()?
@@ -912,16 +926,14 @@ async fn execute_session(
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    let metadata = match api_client {
-        Some(Extension(client)) => {
-            admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
-            Some(api_client_metadata(client.client_id(), request.metadata))
-        }
-        None => request.metadata.map(|mut metadata| {
-            sanitize_requester_metadata(caller.class(), &mut metadata);
-            metadata
-        }),
-    };
+    let mut metadata = request.metadata;
+    if let Some(fields) = &mut metadata {
+        sanitize_requester_metadata(&caller, fields);
+    }
+    if let Some(Extension(client)) = api_client {
+        admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
+        metadata = Some(api_client_metadata(client.client_id(), metadata));
+    }
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
@@ -995,6 +1007,33 @@ async fn get_active_slack_bots(
             ApiError::Internal(format!("failed to load active Slack bots: {error}"))
         })?;
     Ok(Json(serde_json::json!({ "bots": bots })))
+}
+
+fn is_app_edge(caller: &AuthenticatedCaller) -> bool {
+    caller.class() == CallerClass::Ingress && caller.identity() == "fin-app-edge"
+}
+
+/// Apply namespace restrictions to every session route, including reads and interrupts.
+pub(crate) fn authorize_session_target(
+    key: &ThreadKey,
+    caller: &AuthenticatedCaller,
+) -> Result<(), ApiError> {
+    if key.as_str().starts_with("app:") {
+        if key.app_user_principal().is_none() {
+            return Err(ApiError::BadRequest("invalid app user thread key".into()));
+        }
+        if !is_app_edge(caller)
+            && !matches!(caller.class(), CallerClass::Console | CallerClass::Admin)
+        {
+            return Err(ApiError::Forbidden(
+                "caller is not authorized for this session".into(),
+            ));
+        }
+    }
+    if is_app_edge(caller) {
+        SessionTarget::from_thread_key(key).admit_ingress_only(caller)?;
+    }
+    Ok(())
 }
 
 enum SessionTarget<'a> {
@@ -1121,12 +1160,10 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// `requester_principal_foreign_id` is an identity assertion made by the
-/// authenticated Console service, not ordinary caller-controlled metadata.
-/// Strip it from every other caller class before persisting metadata so
-/// the runtime can safely honor Console requesters on any thread namespace.
-fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
-    if caller_class != CallerClass::Console
+/// Only Console and the authenticated app ingress can assert requester identity.
+fn sanitize_requester_metadata(caller: &AuthenticatedCaller, metadata: &mut Value) {
+    if caller.class() != CallerClass::Console
+        && !is_app_edge(caller)
         && let Value::Object(fields) = metadata
     {
         fields.remove("requester_principal_foreign_id");
@@ -1448,23 +1485,40 @@ mod session_authorization_tests {
     }
 
     #[test]
-    fn only_console_callers_may_assert_a_requester_principal_foreign_id() {
+    fn only_console_and_app_edge_may_assert_a_requester_principal_foreign_id() {
         let metadata = json!({
             "source": "console",
             "requester_principal_foreign_id": "console-user-ada"
         });
 
-        let mut console = metadata.clone();
-        sanitize_requester_metadata(CallerClass::Console, &mut console);
-        assert_eq!(console, metadata);
-        for caller_class in [
-            CallerClass::Admin,
-            CallerClass::Ingress,
-            CallerClass::Principal,
+        let key = super::ThreadKey::parse("app:user:prn_ada:thread").unwrap();
+        for (class, identity, trusted, allowed) in [
+            (CallerClass::Console, "console", true, true),
+            (CallerClass::Ingress, "fin-app-edge", true, true),
+            (CallerClass::Admin, "fin-app-edge", false, true),
+            (CallerClass::ApiClient, "fin-app-edge", false, false),
+            (CallerClass::Principal, "fin-app-edge", false, false),
+            (CallerClass::Ingress, "slackbot", false, false),
+            (CallerClass::Ingress, "discordbot", false, false),
+            (CallerClass::Ingress, "githubbot", false, false),
+            (CallerClass::Ingress, "linearbot", false, false),
+            (CallerClass::Ingress, "teamsbot", false, false),
         ] {
-            let mut other = metadata.clone();
-            sanitize_requester_metadata(caller_class, &mut other);
-            assert_eq!(other, json!({ "source": "console" }));
+            let caller = super::AuthenticatedCaller::new(class, identity, [], None, None);
+            let mut fields = metadata.clone();
+            sanitize_requester_metadata(&caller, &mut fields);
+            assert_eq!(
+                fields,
+                if trusted {
+                    metadata.clone()
+                } else {
+                    json!({"source":"console"})
+                }
+            );
+            assert_eq!(
+                super::authorize_session_target(&key, &caller).is_ok(),
+                allowed
+            );
         }
     }
 }
