@@ -614,6 +614,7 @@ dependencies = [
  "nanocode-store-sql",
  "nanocode-store-sqlite",
  "nanocode-types-core",
+ "nanocode-zstd",
  "opentelemetry",
  "opentelemetry_sdk",
  "reqwest",
