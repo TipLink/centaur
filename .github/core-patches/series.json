@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "782348769dd3b56642e6a674a9145ed9be82c4b1",
+  "result_tree": "5bf214af160ac96247135e7cc68349e0f87e0a76",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -143,6 +143,10 @@
     {
       "file": "0035-hand-python.patch",
       "sha256": "95a1285e7fc3b08bb8838a50ab4a31eed79d8ed4ef68ef7295786adc9114708c"
+    },
+    {
+      "file": "0036-keep-complete-code-mode-results.patch",
+      "sha256": "31125c95809bbfcbb21126b036840cc2856c800a82777397cedbaf46738accc2"
     }
   ]
 }
