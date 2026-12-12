@@ -237,6 +237,10 @@ export function reasoningForModel(
   }
   if (!selectedModel || !effort) return undefined
   if (harness !== 'codex' && harness !== 'nanocode') return undefined
+  if (harness === 'nanocode' && model?.trim() === 'gpt-6.3-astra') {
+    // The pinned Nanocode version treats this as a custom model and lacks ultra.
+    return CODEX_MODEL_REASONING_EFFORTS.has(effort) || effort === 'max' ? effort : undefined
+  }
   if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
     return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
   }

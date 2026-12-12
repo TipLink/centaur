@@ -84,6 +84,7 @@ pub struct Config {
     pub database_url: Option<String>,
     pub default_model: String,
     pub thinking: String,
+    pub codex_fast_models: Vec<String>,
     pub openai: OpenAi,
     pub anthropic_base_url: Option<String>,
     pub anthropic_auth_mode: AnthropicAuthMode,
@@ -209,6 +210,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
         default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
+        codex_fast_models: config.codex_fast_models,
         openai: config.openai,
         anthropic_base_url: config.anthropic_base_url,
         anthropic_auth_mode: config.anthropic_auth_mode,
@@ -250,6 +252,7 @@ struct Brain {
     thread_logs: Arc<ThreadLogs>,
     default_model: ModelSelection,
     thinking: Thinking,
+    codex_fast_models: Vec<String>,
     openai: OpenAi,
     anthropic_base_url: Option<String>,
     anthropic_auth_mode: AnthropicAuthMode,
@@ -509,20 +512,30 @@ impl Brain {
         };
         let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
         let existing = parts.store.summary(session_id).await?;
-        let (session_model, session_thinking) = match (open, existing) {
-            (_, Some(summary)) => {
-                let thinking = summary
-                    .record
-                    .initial
-                    .map_or(self.thinking, |initial| initial.thinking);
-                (summary.record.model, thinking)
-            }
-            (Open::Create { model, thinking }, None) => (
-                model.unwrap_or_else(|| self.default_model.clone()),
-                thinking.unwrap_or(self.thinking),
+        let (session_model, initial) = match (open, existing) {
+            (_, Some(summary)) => (
+                summary.record.model,
+                summary.record.initial.unwrap_or(InitialSettings {
+                    thinking: self.thinking,
+                    service_tier: ServiceTier::default(),
+                }),
             ),
+            (Open::Create { model, thinking }, None) => {
+                let model = model.unwrap_or_else(|| self.default_model.clone());
+                let initial = InitialSettings {
+                    thinking: thinking.unwrap_or(self.thinking),
+                    service_tier: codex_tier(&model, &self.codex_fast_models),
+                };
+                (model, initial)
+            }
             (Open::Existing, None) => return Ok(None),
         };
+        if initial.service_tier == ServiceTier::Fast
+            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
+        {
+            return Err("resuming a Fast thread requires Codex subscription auth".into());
+        }
+        let session_thinking = initial.thinking;
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
         // calls; with direct tools, the subagent tools are direct functions
@@ -565,7 +578,19 @@ impl Brain {
         let mut builder = Nanocode::builder()
             .openai(CodexHarness::new(self.openai.clone()).configure({
                 let instructions = Arc::clone(&instructions);
-                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
+                let astra_63 = session_model.as_str() == "gpt-6.3-astra";
+                move |builder| {
+                    // This SDK pin treats Astra 6.3 as custom and would truncate an
+                    // already budgeted Code Mode result again when building history.
+                    let builder = if astra_63 {
+                        builder.custom_tool_output_tokens(
+                            centaur_codemode_protocol::tools::MAX_OUTPUT_TOKENS,
+                        )
+                    } else {
+                        builder
+                    };
+                    Ok(builder.additional_instructions(Arc::clone(&instructions)))
+                }
             }))
             .claude(claude(
                 self.anthropic_base_url.as_deref(),
@@ -596,10 +621,7 @@ impl Brain {
             tracer: tracer.clone(),
         });
         let mut record = SessionRecord::root(session_id, session_model.clone(), None);
-        record.initial = Some(InitialSettings {
-            thinking: session_thinking,
-            service_tier: ServiceTier::default(),
-        });
+        record.initial = Some(initial);
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
             &parts.store,
@@ -1369,6 +1391,12 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
     harness
 }
 
+fn codex_tier(model: &ModelSelection, fast_models: &[String]) -> ServiceTier {
+    ServiceTier::from_fast_mode(
+        model.as_codex().is_some() && fast_models.iter().any(|id| id == model.as_str()),
+    )
+}
+
 /// Parse a model name into a nanocode [`ModelSelection`].
 ///
 /// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
@@ -1545,6 +1573,27 @@ impl<F: Resident> Route<F> for NoRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_matches_only_the_selected_codex_model() {
+        let astra = parse_model("gpt-6.3-astra").unwrap();
+        let models = ["gpt-6.3-astra".to_string()];
+        assert_eq!(codex_tier(&astra, &[]), ServiceTier::Standard);
+        assert_eq!(codex_tier(&astra, &models), ServiceTier::Fast);
+        for id in [
+            "astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra-fast",
+            "claude-fable-5-2",
+            "google/gpt-6.3-astra",
+        ] {
+            assert_eq!(
+                codex_tier(&parse_model(id).unwrap(), &models),
+                ServiceTier::Standard,
+                "{id}"
+            );
+        }
+    }
 
     #[test]
     fn codex_access_token_uses_the_subscription_transport_only() {

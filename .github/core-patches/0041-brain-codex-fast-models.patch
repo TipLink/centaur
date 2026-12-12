@@ -1,0 +1,330 @@
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 21b5d29..ffe7101 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -60,6 +60,12 @@ struct ServeArgs {
+     openai_base_url: Option<String>,
+     #[arg(long, env = "CODEX_AUTH_MODE", value_enum, default_value = "api_key")]
+     codex_auth_mode: worker::CodexAuthMode,
++    /// Exact subscription model IDs that request Fast on new threads.
++    #[arg(
++        long, env = "BRAIN_CODEX_FAST_MODELS", value_delimiter = ',',
++        value_parser = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
++    )]
++    codex_fast_models: Vec<String>,
+     #[arg(long, env = "ANTHROPIC_BASE_URL")]
+     anthropic_base_url: Option<String>,
+     #[arg(
+@@ -88,6 +94,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             return Ok(());
+         }
+     };
++    if !args.codex_fast_models.is_empty()
++        && !matches!(args.codex_auth_mode, worker::CodexAuthMode::AccessToken)
++    {
++        return Err("BRAIN_CODEX_FAST_MODELS requires CODEX_AUTH_MODE=access_token".into());
++    }
+     if matches!(args.codex_auth_mode, worker::CodexAuthMode::AccessToken)
+         && (std::env::var("HTTPS_PROXY")
+             .unwrap_or_default()
+@@ -129,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             database_url: args.database_url,
+             default_model: args.default_model,
+             thinking: args.thinking,
++            codex_fast_models: args.codex_fast_models,
+             openai,
+             anthropic_base_url: args.anthropic_base_url,
+             anthropic_auth_mode: args.anthropic_auth_mode,
+@@ -161,3 +173,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     telemetry.shutdown();
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn codex_fast_models_require_explicit_subscription_ids() {
++        let parse = |models: &str| {
++            Cli::try_parse_from([
++                "brain",
++                "serve",
++                "--codex-auth-mode",
++                "access_token",
++                "--codex-fast-models",
++                models,
++            ])
++        };
++        for invalid in [
++            "astra",
++            "gpt-6.3-astr",
++            "claude-fable-5-2",
++            "gpt-6.3-astra,*",
++        ] {
++            assert!(parse(invalid).is_err(), "{invalid}");
++        }
++        assert!(parse("gpt-6.3-astra,gpt-6.2-sol").is_ok());
++    }
++}
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 0a1815a..7bc1a74 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -515,6 +515,7 @@ mod tests {
+                 database_url: None,
+                 default_model: "luna".into(),
+                 thinking: "low".into(),
++                codex_fast_models: Vec::new(),
+                 openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
+                     .unwrap(),
+                 anthropic_base_url: Some(model_url.into()),
+@@ -952,6 +953,49 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn astra_63_receives_the_entire_in_budget_code_mode_result() {
++        use crate::codemode::tests::{Seen, serve};
++        let value = format!("{}middle{}", "a".repeat(17_000), "z".repeat(17_000));
++        let executor = serve(
++            vec![(
++                "/v1/exec",
++                200,
++                json!({"ok": true, "result": value, "logs": []}),
++            )],
++            &Seen::default(),
++        )
++        .await;
++        let (model_url, bodies) = model_server(None).await;
++        let brain = brain_with(&model_url, &executor, None).await;
++        let thread = "slack:T:C:astra";
++        let (token, _) = brain.token(thread, now());
++        let (status, body) = brain.submit_body(thread, json!({
++            "request_id": "exe_1",
++            "input_line": {"type":"user","model":"gpt-6.3-astra","reasoning":"high",
++                           "message":{"content":[{"type":"text","text":"read the result"}]}},
++            "tool_token":token
++        })).await;
++        assert_eq!(status, 200, "{body}");
++        assert!(
++            events(&brain, thread, "exe_1")
++                .await
++                .contains("session.execution_completed")
++        );
++        let bodies = bodies.lock().unwrap();
++        let last = bodies.last().unwrap();
++        assert_eq!(last["model"], "gpt-6.3-astra");
++        assert_eq!(last["reasoning"]["effort"], "high");
++        assert!(last.get("service_tier").is_none());
++        let result = last["input"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|item| item["type"] == "function_call_output")
++            .unwrap();
++        assert!(result["output"].to_string().contains(&value));
++    }
++
+     /// A model's Code Mode call reaches the executor with the turn's token,
+     /// its result reaches the model, and the stream shows it as an MCP call.
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index eda60ab..c0956ba 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -84,6 +84,7 @@ pub struct Config {
+     pub database_url: Option<String>,
+     pub default_model: String,
+     pub thinking: String,
++    pub codex_fast_models: Vec<String>,
+     pub openai: OpenAi,
+     pub anthropic_base_url: Option<String>,
+     pub anthropic_auth_mode: AnthropicAuthMode,
+@@ -209,6 +210,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+         default_model: parse_model(&config.default_model)?,
+         thinking: config.thinking.parse()?,
++        codex_fast_models: config.codex_fast_models,
+         openai: config.openai,
+         anthropic_base_url: config.anthropic_base_url,
+         anthropic_auth_mode: config.anthropic_auth_mode,
+@@ -250,6 +252,7 @@ struct Brain {
+     thread_logs: Arc<ThreadLogs>,
+     default_model: ModelSelection,
+     thinking: Thinking,
++    codex_fast_models: Vec<String>,
+     openai: OpenAi,
+     anthropic_base_url: Option<String>,
+     anthropic_auth_mode: AnthropicAuthMode,
+@@ -509,20 +512,30 @@ impl Brain {
+         };
+         let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
+         let existing = parts.store.summary(session_id).await?;
+-        let (session_model, session_thinking) = match (open, existing) {
+-            (_, Some(summary)) => {
+-                let thinking = summary
+-                    .record
+-                    .initial
+-                    .map_or(self.thinking, |initial| initial.thinking);
+-                (summary.record.model, thinking)
+-            }
+-            (Open::Create { model, thinking }, None) => (
+-                model.unwrap_or_else(|| self.default_model.clone()),
+-                thinking.unwrap_or(self.thinking),
++        let (session_model, initial) = match (open, existing) {
++            (_, Some(summary)) => (
++                summary.record.model,
++                summary.record.initial.unwrap_or(InitialSettings {
++                    thinking: self.thinking,
++                    service_tier: ServiceTier::default(),
++                }),
+             ),
++            (Open::Create { model, thinking }, None) => {
++                let model = model.unwrap_or_else(|| self.default_model.clone());
++                let initial = InitialSettings {
++                    thinking: thinking.unwrap_or(self.thinking),
++                    service_tier: codex_tier(&model, &self.codex_fast_models),
++                };
++                (model, initial)
++            }
+             (Open::Existing, None) => return Ok(None),
+         };
++        if initial.service_tier == ServiceTier::Fast
++            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
++        {
++            return Err("resuming a Fast thread requires Codex subscription auth".into());
++        }
++        let session_thinking = initial.thinking;
+         // Direct function tools. By default nanocode offers only its own code
+         // mode (`exec`, calling the tools from JavaScript) and refuses direct
+         // calls; with direct tools, the subagent tools are direct functions
+@@ -565,7 +578,19 @@ impl Brain {
+         let mut builder = Nanocode::builder()
+             .openai(CodexHarness::new(self.openai.clone()).configure({
+                 let instructions = Arc::clone(&instructions);
+-                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
++                let astra_63 = session_model.as_str() == "gpt-6.3-astra";
++                move |builder| {
++                    // This SDK pin treats Astra 6.3 as custom and would truncate an
++                    // already budgeted Code Mode result again when building history.
++                    let builder = if astra_63 {
++                        builder.custom_tool_output_tokens(
++                            centaur_codemode_protocol::tools::MAX_OUTPUT_TOKENS,
++                        )
++                    } else {
++                        builder
++                    };
++                    Ok(builder.additional_instructions(Arc::clone(&instructions)))
++                }
+             }))
+             .claude(claude(
+                 self.anthropic_base_url.as_deref(),
+@@ -596,10 +621,7 @@ impl Brain {
+             tracer: tracer.clone(),
+         });
+         let mut record = SessionRecord::root(session_id, session_model.clone(), None);
+-        record.initial = Some(InitialSettings {
+-            thinking: session_thinking,
+-            service_tier: ServiceTier::default(),
+-        });
++        record.initial = Some(initial);
+         let (inbox, pump) = TurnInbox::open(
+             (*runtime).clone(),
+             &parts.store,
+@@ -1369,6 +1391,12 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
+     harness
+ }
+ 
++fn codex_tier(model: &ModelSelection, fast_models: &[String]) -> ServiceTier {
++    ServiceTier::from_fast_mode(
++        model.as_codex().is_some() && fast_models.iter().any(|id| id == model.as_str()),
++    )
++}
++
+ /// Parse a model name into a nanocode [`ModelSelection`].
+ ///
+ /// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
+@@ -1546,6 +1574,27 @@ impl<F: Resident> Route<F> for NoRoute {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn fast_matches_only_the_selected_codex_model() {
++        let astra = parse_model("gpt-6.3-astra").unwrap();
++        let models = ["gpt-6.3-astra".to_string()];
++        assert_eq!(codex_tier(&astra, &[]), ServiceTier::Standard);
++        assert_eq!(codex_tier(&astra, &models), ServiceTier::Fast);
++        for id in [
++            "astra",
++            "gpt-6.2-astra",
++            "gpt-6.3-astra-fast",
++            "claude-fable-5-2",
++            "google/gpt-6.3-astra",
++        ] {
++            assert_eq!(
++                codex_tier(&parse_model(id).unwrap(), &models),
++                ServiceTier::Standard,
++                "{id}"
++            );
++        }
++    }
++
+     #[test]
+     fn codex_access_token_uses_the_subscription_transport_only() {
+         use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
+diff --git a/services/brain/README.md b/services/brain/README.md
+index 14e54fd..ec5c306 100644
+--- a/services/brain/README.md
++++ b/services/brain/README.md
+@@ -201,6 +201,12 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+   rejects proxy bypasses on startup and rejects requests with local credentials,
+   redirects or a different destination. Authentication failures end the turn.
+   Claude uses its own `BRAIN_ANTHROPIC_AUTH_MODE` independently.
++- `BRAIN_CODEX_FAST_MODELS` is an optional comma-separated list of exact model
++  IDs for new Codex threads in `access_token` mode. Leave it unset for Standard.
++  For example, set `brain.extraEnv.BRAIN_CODEX_FAST_MODELS` to `gpt-6.3-astra`
++  to request Fast only for that model. The provider decides availability and
++  may charge more. The tier is independent of reasoning effort and stays with
++  the thread after restarts. Removing the setting affects new threads.
+ - `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
+   for enabled activity summaries. Set it via a single Secret key reference.
+   It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,
+diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
+index 88d705a..84303d4 100644
+--- a/services/slackbotv2/src/response-context.ts
++++ b/services/slackbotv2/src/response-context.ts
+@@ -237,6 +237,10 @@ export function reasoningForModel(
+   }
+   if (!selectedModel || !effort) return undefined
+   if (harness !== 'codex' && harness !== 'nanocode') return undefined
++  if (harness === 'nanocode' && model?.trim() === 'gpt-6.3-astra') {
++    // The pinned Nanocode version treats this as a custom model and lacks ultra.
++    return CODEX_MODEL_REASONING_EFFORTS.has(effort) || effort === 'max' ? effort : undefined
++  }
+   if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
+     return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
+   }
+diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
+index 26bf53a..4fa94a5 100644
+--- a/services/slackbotv2/test/response-context.test.ts
++++ b/services/slackbotv2/test/response-context.test.ts
+@@ -88,6 +88,18 @@ describe('reasoningForModel', () => {
+     }
+   })
+ 
++  test('keeps explicit Astra 6.3 effort on Nanocode without selecting a speed or changing Codex', () => {
++    const model = 'gpt-6.3-astra'
++    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
++      expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
++    }
++    for (const effort of ['none', 'minimal', 'ultra', 'fast']) {
++      expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
++    }
++    expect(reasoningForModel('nanocode', 'gpt-6.3-astra-fast', 'high')).toBeUndefined()
++    expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
++  })
++
+   test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
+     for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
+       for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {

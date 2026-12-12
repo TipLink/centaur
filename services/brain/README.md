@@ -201,6 +201,12 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   rejects proxy bypasses on startup and rejects requests with local credentials,
   redirects or a different destination. Authentication failures end the turn.
   Claude uses its own `BRAIN_ANTHROPIC_AUTH_MODE` independently.
+- `BRAIN_CODEX_FAST_MODELS` is an optional comma-separated list of exact model
+  IDs for new Codex threads in `access_token` mode. Leave it unset for Standard.
+  For example, set `brain.extraEnv.BRAIN_CODEX_FAST_MODELS` to `gpt-6.3-astra`
+  to request Fast only for that model. The provider decides availability and
+  may charge more. The tier is independent of reasoning effort and stays with
+  the thread after restarts. Removing the setting affects new threads.
 - `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
   for enabled activity summaries. Set it via a single Secret key reference.
   It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,

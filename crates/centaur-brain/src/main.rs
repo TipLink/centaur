@@ -60,6 +60,12 @@ struct ServeArgs {
     openai_base_url: Option<String>,
     #[arg(long, env = "CODEX_AUTH_MODE", value_enum, default_value = "api_key")]
     codex_auth_mode: worker::CodexAuthMode,
+    /// Exact subscription model IDs that request Fast on new threads.
+    #[arg(
+        long, env = "BRAIN_CODEX_FAST_MODELS", value_delimiter = ',',
+        value_parser = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
+    )]
+    codex_fast_models: Vec<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
     #[arg(
@@ -88,6 +94,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Ok(());
         }
     };
+    if !args.codex_fast_models.is_empty()
+        && !matches!(args.codex_auth_mode, worker::CodexAuthMode::AccessToken)
+    {
+        return Err("BRAIN_CODEX_FAST_MODELS requires CODEX_AUTH_MODE=access_token".into());
+    }
     if matches!(args.codex_auth_mode, worker::CodexAuthMode::AccessToken)
         && (std::env::var("HTTPS_PROXY")
             .unwrap_or_default()
@@ -129,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             database_url: args.database_url,
             default_model: args.default_model,
             thinking: args.thinking,
+            codex_fast_models: args.codex_fast_models,
             openai,
             anthropic_base_url: args.anthropic_base_url,
             anthropic_auth_mode: args.anthropic_auth_mode,
@@ -160,4 +172,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .await?;
     telemetry.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_fast_models_require_explicit_subscription_ids() {
+        let parse = |models: &str| {
+            Cli::try_parse_from([
+                "brain",
+                "serve",
+                "--codex-auth-mode",
+                "access_token",
+                "--codex-fast-models",
+                models,
+            ])
+        };
+        for invalid in [
+            "astra",
+            "gpt-6.3-astr",
+            "claude-fable-5-2",
+            "gpt-6.3-astra,*",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(parse("gpt-6.3-astra,gpt-6.2-sol").is_ok());
+    }
 }

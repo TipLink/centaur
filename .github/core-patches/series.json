@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "631a67c827a6fa13d59d58808d4ee207cb8ca368",
+  "result_tree": "992be9531662e151561325f32954e2bcedb3071d",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -163,6 +163,10 @@
     {
       "file": "0040-brain-token-totals.patch",
       "sha256": "47ae209cb8e2853ad09ea14338eb88cece55950e88188982cb77a8c3e92191bb"
+    },
+    {
+      "file": "0041-brain-codex-fast-models.patch",
+      "sha256": "a5fce480aaf0b6820079e589c4f0f8bc4b6896cef4bf62bbcf418806757e8982"
     }
   ]
 }

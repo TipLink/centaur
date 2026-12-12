@@ -515,6 +515,7 @@ mod tests {
                 database_url: None,
                 default_model: "luna".into(),
                 thinking: "low".into(),
+                codex_fast_models: Vec::new(),
                 openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
                     .unwrap(),
                 anthropic_base_url: Some(model_url.into()),
@@ -950,6 +951,49 @@ mod tests {
             [format!("Bearer {first}"), format!("Bearer {second}")],
             "each turn used its own token"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn astra_63_receives_the_entire_in_budget_code_mode_result() {
+        use crate::codemode::tests::{Seen, serve};
+        let value = format!("{}middle{}", "a".repeat(17_000), "z".repeat(17_000));
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": value, "logs": []}),
+            )],
+            &Seen::default(),
+        )
+        .await;
+        let (model_url, bodies) = model_server(None).await;
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:T:C:astra";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit_body(thread, json!({
+            "request_id": "exe_1",
+            "input_line": {"type":"user","model":"gpt-6.3-astra","reasoning":"high",
+                           "message":{"content":[{"type":"text","text":"read the result"}]}},
+            "tool_token":token
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            events(&brain, thread, "exe_1")
+                .await
+                .contains("session.execution_completed")
+        );
+        let bodies = bodies.lock().unwrap();
+        let last = bodies.last().unwrap();
+        assert_eq!(last["model"], "gpt-6.3-astra");
+        assert_eq!(last["reasoning"]["effort"], "high");
+        assert!(last.get("service_tier").is_none());
+        let result = last["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        assert!(result["output"].to_string().contains(&value));
     }
 
     /// A model's Code Mode call reaches the executor with the turn's token,
