@@ -272,6 +272,21 @@ async fn authorize_bearer(
         .or_else(SandboxJwtConfig::from_env);
     match authenticate_sandbox(&guard.state, request.headers(), sandbox_config).await {
         Ok(SandboxAuthentication::Authenticated(caller)) => {
+            // Code Mode credentials outlive individual brain turns. Check all
+            // task and skill mutations, including runs and access management.
+            if matches!(
+                required,
+                Capability::SandboxTasks | Capability::SandboxSkills
+            ) && !request.method().is_safe()
+                && caller.has_capability(required)
+                && let Some(binding) = caller.sandbox()
+                && binding.proxy.is_none()
+                && !binding.turn_active(&guard.state).await
+            {
+                record_outcome(caller.class().as_str(), "forbidden");
+                return ConsoleError::new(StatusCode::FORBIDDEN, "Code Mode turn is not active")
+                    .into_response();
+            }
             if surface == Surface::Console
                 && caller.sandbox().is_some()
                 && guard

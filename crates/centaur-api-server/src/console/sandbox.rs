@@ -188,10 +188,46 @@ pub(crate) struct SandboxBinding {
     /// token.
     pub(crate) proxy: Option<ConsoleProxy>,
     pub(crate) claims: SandboxClaims,
-    pub(crate) requester: Option<TurnRequester>,
+    /// The verified Code Mode requester, resolved once during authentication.
+    pub(super) requester: Option<Principal>,
 }
 
 impl SandboxBinding {
+    /// Code Mode's signed requester was resolved against Console when this
+    /// request authenticated. Proxy assignments are read live from the proxy.
+    pub(crate) async fn requester(
+        &self,
+        pool: &sqlx::PgPool,
+    ) -> Result<Option<Principal>, ApiError> {
+        match &self.proxy {
+            Some(proxy) => centaur_console_db::areas::automation::proxy_requester(pool, proxy.id)
+                .await
+                .map_err(|error| ApiError::Internal(error.to_string())),
+            None => Ok(self.requester.clone()),
+        }
+    }
+
+    pub(crate) fn attested_requester(&self) -> Option<TurnRequester> {
+        self.requester.as_ref().map(|principal| TurnRequester {
+            principal_id: oid("prn", principal.id),
+            slack_user_id: principal.slack_user_id.clone(),
+            slack_team_id: principal.slack_team_id.clone(),
+        })
+    }
+
+    pub(crate) async fn turn_active(&self, state: &crate::AppState) -> bool {
+        let (Some(runtime), Some(thread), Some(execution)) = (
+            state.session_runtime(),
+            &self.claims.thread_key,
+            &self.claims.execution_id,
+        ) else {
+            return false;
+        };
+        runtime
+            .brain_turn_active(thread, execution, &self.claims.sub)
+            .await
+    }
+
     /// The Console principal this credential acts for.
     pub(crate) fn principal_id(&self) -> Option<i64> {
         match &self.proxy {
@@ -271,20 +307,11 @@ pub(crate) async fn authenticate_sandbox(
         let principal_id = subject.id;
         let requester = match claims.requester.as_deref() {
             None => None,
-            Some(requester_oid) => {
-                let principal = if requester_oid == claims.sub {
-                    subject
-                } else if let Some(principal) = live_principal(requester_oid).await? {
-                    principal
-                } else {
-                    return Ok(SandboxAuthentication::Invalid);
-                };
-                Some(TurnRequester {
-                    principal_id: requester_oid.to_owned(),
-                    slack_user_id: principal.slack_user_id,
-                    slack_team_id: principal.slack_team_id,
-                })
-            }
+            Some(oid) if oid == claims.sub => Some(subject),
+            Some(oid) => match live_principal(oid).await? {
+                Some(principal) => Some(principal),
+                None => return Ok(SandboxAuthentication::Invalid),
+            },
         };
         (None, Some(principal_id), requester)
     } else {

@@ -477,6 +477,10 @@ mod tests {
     #[test]
     fn principal_write_creates_only_when_allowed() {
         let existing = Principal {
+            kind: "slack_channel".to_owned(),
+            slack_user_id: None,
+            slack_team_id: None,
+            console_user_id: None,
             id: "prn_existing".to_owned(),
             foreign_id: Some("slack-channel-t123-c123".to_owned()),
             name: "Slack Channel #general".to_owned(),

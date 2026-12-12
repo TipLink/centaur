@@ -138,6 +138,8 @@ struct SubmitRequest {
     input_line: Value,
     #[serde(default)]
     steer: bool,
+    /// Only for steers. A new turn takes its requester from the signed token.
+    requester: Option<String>,
     /// The turn's Code Mode token, minted by api-rs. It is kept per thread,
     /// not in the nanocode submission: api-rs mints a fresh one on every
     /// retry of a request, which must not look like a different turn.
@@ -197,7 +199,8 @@ async fn submit(
         request_id: request.request_id.clone(),
         input_line: request.input_line,
         steer: request.steer,
-        tool_token,
+        requester: request.requester,
+        tool_token: tool_token.map(Box::new),
         hands_token,
         metadata: request.metadata,
         traceparent,
@@ -256,6 +259,7 @@ fn verified(
 fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
     let (token, claims) = verified(&state.verifier, "Code Mode", thread_key, token)?;
     Some(TurnToken {
+        requester: claims.requester,
         token,
         expires_at: claims.exp,
     })
@@ -915,6 +919,61 @@ mod tests {
         .await
         .expect("the turn ends")
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn steer_requires_the_running_requester_before_inbox_submission() {
+        for requester in [Some("prn_ada"), None] {
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+            let thread = "slack:T:C:8";
+            let grant = TurnGrant {
+                principal: "prn_channel".into(),
+                fallback_principal: None,
+                requester: requester.map(str::to_owned),
+                thread_key: thread.into(),
+                execution_id: "exe_1".into(),
+                tools: ToolPolicy::default(),
+            };
+            let (token, _) = brain.signer.sign(&grant, now()).unwrap();
+            // An unsigned field on a fresh submit cannot replace the signed claim.
+            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+            let turn = json!({"request_id":"exe_1", "tool_token":token, "requester":"prn_grace", "input_line":input});
+            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while bodies.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert!(
+                !serde_json::to_string(&*bodies.lock().unwrap())
+                    .unwrap()
+                    .contains("prn_ada")
+            );
+            let steer = |speaker: Option<&str>| {
+                json!({
+                    "request_id": "exe_2", "steer": true, "requester": speaker,
+                    "input_line": input
+                })
+            };
+            assert_eq!(
+                brain.submit_body(thread, steer(Some("prn_grace"))).await.0,
+                409
+            );
+            if requester.is_some() {
+                assert_eq!(brain.submit_body(thread, steer(None)).await.0, 409);
+            }
+            // Reusing the refused request id proves it never reached the log.
+            let (status, body) = brain.submit_body(thread, steer(requester)).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["created"], true);
+            assert_eq!(body["steered"], true);
+            gate.add_permits(2);
+            events(&brain, thread, "exe_1").await;
+        }
     }
 
     /// A running turn's tool calls use its own token, even after another

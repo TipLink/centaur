@@ -1228,6 +1228,8 @@ All four keys are required when `turn` is present. The signed thread key and exe
 
 Invalid or expired tokens, partial or malformed turn claims, turn claims on a proxy-bound token, and unresolvable requester OIDs return HTTP 401. A valid credential lacking the `sandbox.permissions` capability receives HTTP 403.
 
+Sandbox scheduled tasks and skill authoring use the proxy's current requester or the live principal named by the signed Code Mode `requester` claim. Code Mode writes, including task runs and skill sharing or access changes, require `turn.active` to be true. A missing or inactive turn returns HTTP 403. Reads and proxy-bound tokens do not require a running brain turn.
+
 ### Sandbox-delegated console access
 
 An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.

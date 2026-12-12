@@ -91,6 +91,7 @@ impl IntoResponse for ApiError {
             Self::Runtime(SessionRuntimeError::UserInput(UserInputError::Conflict(_))) => {
                 StatusCode::CONFLICT
             }
+            Self::Runtime(SessionRuntimeError::ForeignRequester) => StatusCode::FORBIDDEN,
             Self::Runtime(SessionRuntimeError::ShuttingDown) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
             Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {

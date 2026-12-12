@@ -868,6 +868,72 @@ impl SessionRuntime {
         Ok(())
     }
 
+    /// Personal threads carry the owner's direct grants, even when this
+    /// speaker would get no supplemental requester credentials.
+    async fn check_personal_owner<'a>(
+        &self,
+        session: &Session,
+        metadata: impl Iterator<Item = &'a Value>,
+    ) -> Result<(), SessionRuntimeError> {
+        let Some(id) = session.iron_control_principal.as_deref() else {
+            return Ok(());
+        };
+        let mut owner = None;
+        for speaker in metadata {
+            if !has_speaker(speaker) {
+                continue;
+            }
+            let principal = match &owner {
+                Some(principal) => principal,
+                None => owner.insert(self.iron_control.get_principal(id).await?),
+            };
+            self.check_speaker(&session.thread_key, principal, speaker)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_speaker(
+        &self,
+        thread_key: &ThreadKey,
+        owner: &Principal,
+        metadata: &Value,
+    ) -> Result<(), SessionRuntimeError> {
+        if !matches!(owner.kind.as_str(), "slack_dm" | "console_user" | "user") {
+            return Ok(());
+        }
+        // DM senders never get a supplemental requester. Compare their
+        // workspace and user directly, even on named-bot DM keys.
+        if let Some(user) = speaker_field(metadata, "slack_user_id") {
+            if owner.slack_user_id.as_deref() != Some(user)
+                || owner.slack_team_id.is_none()
+                || owner.slack_team_id.as_deref() != speaker_field(metadata, "slack_team_id")
+            {
+                return Err(SessionRuntimeError::ForeignRequester);
+            }
+            if speaker_field(metadata, "requester_principal_foreign_id").is_none() {
+                return Ok(());
+            }
+        }
+        // A Console user and their Slack DM can be two principals for one
+        // person. A missing principal or two absent links prove no identity.
+        match self
+            .iron_control
+            .register_requester(thread_key.as_str(), Some(metadata), false)
+            .await
+        {
+            Ok(Some(actor))
+                if actor.id == owner.id
+                    || (owner.console_user_id.is_some()
+                        && actor.console_user_id == owner.console_user_id) =>
+            {
+                Ok(())
+            }
+            Err(error) if !error.is_not_found() => Err(error.into()),
+            _ => Err(SessionRuntimeError::ForeignRequester),
+        }
+    }
+
     pub async fn ensure_unreserved_principal_reference(
         &self,
         reference: &str,
@@ -1353,6 +1419,10 @@ impl SessionRuntime {
                         .await?
                 }
             };
+            if principal_foreign_id.is_some() && has_speaker(&session_metadata) {
+                self.check_speaker(thread_key, &registered_principal, &session_metadata)
+                    .await?;
+            }
             let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
             self.ensure_unreserved_record(&registered_principal)?;
             // A session's persona is fixed by the first successful create.
@@ -1584,6 +1654,14 @@ impl SessionRuntime {
                 message_count = messages.len(),
                 "appending session messages"
             );
+            let session = if messages.iter().any(|m| m.role == MessageRole::User) {
+                let session = self.store.get_session(thread_key).await?;
+                self.check_personal_owner(&session, user_metadata(messages))
+                    .await?;
+                Some(session)
+            } else {
+                None
+            };
             let message_ids = self.store.append_messages(thread_key, messages).await?;
             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                 warn!(
@@ -1602,13 +1680,13 @@ impl SessionRuntime {
                 message_id_count = message_ids.len(),
                 "session messages appended"
             );
-            Ok(message_ids)
+            Ok((session, message_ids))
         }
         .instrument(span)
         .await;
 
-        let message_ids = match result {
-            Ok(message_ids) => message_ids,
+        let (session, message_ids) = match result {
+            Ok(outcome) => outcome,
             Err(error) => {
                 error!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1621,9 +1699,13 @@ impl SessionRuntime {
                 return Err(error);
             }
         };
-        let steering = self
-            .forward_messages_to_active_execution(thread_key, messages, &message_ids)
-            .await;
+        let steering = match session {
+            Some(session) => {
+                self.forward_messages_to_active_execution(&session, messages, &message_ids)
+                    .await
+            }
+            None => None,
+        };
         self.spawn_session_title_generation(thread_key);
         Ok(AppendMessagesOutcome {
             message_ids,
@@ -2006,6 +2088,7 @@ impl SessionRuntime {
             // `ensure_session_sandbox` so they fail durably instead of looping.
             if persisted_execution_id.is_none() {
                 self.admit_harness(&session.harness_type)?;
+                self.check_personal_owner(&session, metadata.iter()).await?;
             }
             if let Some(principal) = session.iron_control_principal.as_deref() {
                 self.ensure_unreserved_principal_reference(principal).await?;
@@ -2132,6 +2215,14 @@ impl SessionRuntime {
                     return Err(error);
                 }
             };
+            // A replay already owns a durable row. Fail it here so a refused
+            // request cannot stay queued for the next recovery pass.
+            if persisted_execution_id.is_some()
+                && let Err(error) = self.check_personal_owner(&session, requester_metadata.iter()).await
+            {
+                self.record_execution_failure(thread_key, &execution.execution_id, &error).await;
+                return Err(error);
+            }
             // Until its input reaches a sandbox, this execution belongs to this
             // dispatch, not to a stdout pump left over from an earlier turn.
             let dispatching =
@@ -2344,6 +2435,8 @@ impl SessionRuntime {
             return Err(SessionRuntimeError::ShuttingDown);
         }
         let session = self.store.get_session(thread_key).await?;
+        self.check_personal_owner(&session, input.metadata.iter())
+            .await?;
         // Fail the HTTP request before persisting an execution row: without a
         // configured brain this harness cannot run anywhere.
         self.admit_harness(&session.harness_type)?;
@@ -2515,6 +2608,7 @@ impl SessionRuntime {
                 &request_id,
                 input_line,
                 false,
+                None,
                 grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
@@ -2782,18 +2876,37 @@ impl SessionRuntime {
         })
     }
 
+    /// Resolve one speaker without provisioning. Different unprovisioned
+    /// speakers can both resolve to None, so compare ingress identities first.
+    async fn steer_requester<'a>(
+        &self,
+        thread_key: &ThreadKey,
+        mut metadata: impl Iterator<Item = &'a Value>,
+    ) -> Result<Option<String>, ()> {
+        let first = metadata.next().ok_or(())?;
+        if metadata.any(|other| {
+            SPEAKER_FIELDS
+                .into_iter()
+                .chain(["slack_team_id", "slack_home_team_id"])
+                .any(|key| first.get(key) != other.get(key))
+        }) {
+            return Err(());
+        }
+        self.iron_control
+            .register_requester(thread_key.as_str(), Some(first), false)
+            .await
+            .map(|principal| principal.map(|p| p.id))
+            .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
+    }
+
     /// Fold appended user messages into the thread's running brain turn.
-    ///
-    /// The brain turns a steer with no running turn into a queued turn of its
-    /// own, so this asks the brain for the thread's unfinished turns first and
-    /// only submits when one is running. Without a running turn it reports
-    /// `NoActiveExecution` and the caller starts a turn instead.
-    async fn submit_brain_steer(
+    async fn submit_brain_steer<'a>(
         &self,
         brain: &BrainClient,
         thread_key: &ThreadKey,
         session: &Session,
         input_lines: Vec<String>,
+        metadata: impl Iterator<Item = &'a Value>,
     ) -> SteeringOutcome {
         let status = match brain.thread_status(thread_key).await {
             Ok(status) => status,
@@ -2824,6 +2937,12 @@ impl SessionRuntime {
             return SteeringOutcome {
                 status: SteeringStatus::NoActiveExecution,
                 execution_id: None,
+            };
+        };
+        let Ok(requester) = self.steer_requester(thread_key, metadata).await else {
+            return SteeringOutcome {
+                status: SteeringStatus::NotDelivered,
+                execution_id: Some(active_request_id),
             };
         };
         let input_lines = fold_brain_input_lines(input_lines);
@@ -2860,6 +2979,7 @@ impl SessionRuntime {
                     &brain::new_request_id(),
                     input_line,
                     true,
+                    requester.as_deref(),
                     None,
                     None,
                     None,
@@ -3049,31 +3169,20 @@ impl SessionRuntime {
 
     async fn forward_messages_to_active_execution(
         &self,
-        thread_key: &ThreadKey,
+        session: &Session,
         messages: &[SessionMessageInput],
         message_ids: &[String],
     ) -> Option<SteeringOutcome> {
+        let thread_key = &session.thread_key;
         let input_lines = steering_input_lines(thread_key, messages, message_ids);
         if input_lines.is_empty() {
             return None;
         }
 
-        // A steer that lands after the turn ends starts a new turn, which must
-        // run the pinned model too.
-        let session = match self.store.get_session(thread_key).await {
-            Ok(session) => Some(session),
-            Err(error) => {
-                warn!(%thread_key, %error, "session lookup failed during steering");
-                None
-            }
-        };
-        // `nanocode` turns are owned by the brain: there is no execution row
-        // and no sandbox pipe to write the steer to.
-        if let Some(session) = session.as_ref()
-            && let Some(brain) = self.nanocode_brain(session)
-        {
+        let metadata = user_metadata(messages);
+        if let Some(brain) = self.nanocode_brain(session) {
             return Some(
-                self.submit_brain_steer(&brain, thread_key, session, input_lines)
+                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata)
                     .await,
             );
         }
@@ -3107,10 +3216,14 @@ impl SessionRuntime {
             })
         };
 
-        let input_lines = match session
-            .as_ref()
-            .and_then(|session| self.persona_model(session))
-        {
+        let running = self
+            .steer_requester(thread_key, std::iter::once(&execution.metadata))
+            .await;
+        let incoming = self.steer_requester(thread_key, metadata).await;
+        if !matches!((running, incoming), (Ok(a), Ok(b)) if a == b) {
+            return failed(SteeringStatus::NotDelivered, &execution.execution_id);
+        }
+        let input_lines = match self.persona_model(session) {
             Some(model) => input_lines_with_persona_model(input_lines, model),
             None => input_lines,
         };
@@ -6754,6 +6867,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
 fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
     match error {
         SessionRuntimeError::BadRequest(_) => "bad_request",
+        SessionRuntimeError::ForeignRequester => "foreign_requester",
         SessionRuntimeError::UserInput(_) => "user_input",
         SessionRuntimeError::ShuttingDown => "shutting_down",
         SessionRuntimeError::Store(_) => "store",
@@ -7494,6 +7608,34 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
     };
     context.insert(platform_key.to_owned(), Value::Object(block));
     Some(context)
+}
+
+fn speaker_field<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
+    metadata
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+const SPEAKER_FIELDS: [&str; 4] = [
+    "requester_principal_foreign_id",
+    "slack_user_id",
+    "aad_object_id",
+    "user_id",
+];
+
+fn has_speaker(metadata: &Value) -> bool {
+    SPEAKER_FIELDS
+        .iter()
+        .any(|key| speaker_field(metadata, key).is_some())
+}
+
+fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Value> {
+    messages
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .map(|m| &m.metadata)
 }
 
 fn steering_input_lines(
@@ -8262,6 +8404,8 @@ pub enum SessionRuntimeError {
     SystemPrompt(String),
     #[error(transparent)]
     UserInput(#[from] UserInputError),
+    #[error("requester does not own this personal session")]
+    ForeignRequester,
     #[error("control plane is shutting down")]
     ShuttingDown,
     #[error(transparent)]
@@ -9177,6 +9321,7 @@ mod tests {
                 &thread_key,
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
+                std::iter::once(&json!({})),
             )
             .await;
         assert_eq!(steered.status, SteeringStatus::Delivered);
@@ -9227,6 +9372,7 @@ mod tests {
                     &thread_key,
                     &session,
                     vec![nanocode_steer_line(&thread_key)],
+                    std::iter::once(&json!({})),
                 )
                 .await;
             assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
@@ -9261,6 +9407,7 @@ mod tests {
                 &thread_key,
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
+                std::iter::once(&json!({})),
             )
             .await;
         assert_eq!(outcome.status, SteeringStatus::Delivered);
@@ -9288,6 +9435,7 @@ mod tests {
                 &thread_key,
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
+                std::iter::once(&json!({})),
             )
             .await;
         assert_eq!(outcome.status, SteeringStatus::NotDelivered);
@@ -9484,6 +9632,10 @@ mod tests {
         labels: std::collections::BTreeMap<String, String>,
     ) -> centaur_iron_control::Principal {
         centaur_iron_control::Principal {
+            kind: "slack_channel".to_owned(),
+            slack_user_id: None,
+            slack_team_id: None,
+            console_user_id: None,
             id: "prn_test".to_owned(),
             foreign_id: Some("slack-channel-t-c".to_owned()),
             name: "Test".to_owned(),
@@ -11140,6 +11292,10 @@ mod adoption_tests {
 
     fn test_principal(id: &str) -> Principal {
         Principal {
+            kind: "slack_channel".to_owned(),
+            slack_user_id: None,
+            slack_team_id: None,
+            console_user_id: None,
             id: id.to_owned(),
             foreign_id: Some("test".to_owned()),
             name: "Test".to_owned(),
@@ -13410,6 +13566,212 @@ mod adoption_tests {
             )
             .await
             .expect("execute session")
+    }
+
+    #[tokio::test]
+    async fn steer_resolves_one_speaker_read_only_for_both_backends() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, _)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let team = format!(
+            "T{}",
+            uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase()
+        );
+        let key = ThreadKey::parse(format!("slack:{team}:C12345678:1")).unwrap();
+        let message = |user: &str| SessionMessageInput {
+            role: MessageRole::User,
+            client_message_id: None,
+            parts: vec![json!({"type":"text","text":"hi"})],
+            metadata: json!({"slack_user_id":user,"slack_team_id":team,"slack_home_team_id":team}),
+        };
+        let ada = message("U12345678");
+        let grace = message("U87654321");
+        let speaker = registrar
+            .register_requester(key.as_str(), Some(&ada.metadata))
+            .await
+            .unwrap()
+            .unwrap();
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        fake.set_thread_status(json!({"running":"exe_active","queued":[]}));
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
+        let (io, _stdout, stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with_registrar(&store, backend, registrar.clone())
+            .with_brain(Some(Arc::new(brain)));
+        runtime
+            .create_or_get_session(
+                &key,
+                &HarnessType::Nanocode,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap();
+        let steer = async |messages: &[SessionMessageInput]| {
+            runtime
+                .append_messages_with_steering(&key, messages)
+                .await
+                .unwrap()
+                .steering
+                .unwrap()
+        };
+        let refused = |id: &str| SteeringOutcome {
+            status: SteeringStatus::NotDelivered,
+            execution_id: Some(id.to_owned()),
+        };
+        // Neither author has a principal. Comparing only resolved ids would fold them together.
+        let mixed = [grace.clone(), message("U98765432")];
+        assert_eq!(steer(&mixed).await, refused("exe_active"));
+        let unknown = SessionMessageInput {
+            metadata: json!({"requester_principal_foreign_id":"console-user-missing"}),
+            ..ada.clone()
+        };
+        assert_eq!(steer(&[unknown]).await, refused("exe_active"));
+        assert!(fake.recorded_turns().is_empty());
+        assert_eq!(
+            steer(std::slice::from_ref(&ada)).await.status,
+            SteeringStatus::Delivered
+        );
+        assert_eq!(fake.recorded_turns()[0].body["requester"], speaker.id);
+        fake.reject_turns(409, "different requester");
+        assert_eq!(
+            steer(std::slice::from_ref(&grace)).await,
+            refused("exe_active")
+        );
+        assert_eq!(fake.recorded_turns().len(), 2);
+        assert!(
+            registrar
+                .resolve_requester(key.as_str(), Some(&grace.metadata), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .switch_session_harness(&key, &HarnessType::Codex)
+            .await
+            .unwrap();
+        let id = execute_with_metadata(&runtime, &key, ada.metadata.clone())
+            .await
+            .execution_id;
+        assert_eq!(steer(&[grace]).await, refused(&id));
+        assert_eq!(steer(&mixed).await, refused(&id));
+        assert_eq!(steer(&[ada]).await.status, SteeringStatus::Delivered);
+        // The first line after the kickoff belongs to Ada, with no earlier
+        // rejected message leaking into the pipe.
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stdin).lines();
+        lines.next_line().await.unwrap().unwrap();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let delivered: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            delivered["trace_metadata"]["metadata"]["slack_user_id"],
+            "U12345678"
+        );
+        store.complete_execution(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_thread_rejects_foreign_execute_and_append_before_storage() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, console)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let key =
+            ThreadKey::parse(format!("slack:bot:helper:T12345678:D12345678:{suffix}")).unwrap();
+        let runtime = runtime_with_registrar(
+            &store,
+            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
+            registrar.clone(),
+        );
+        let session = runtime
+            .create_or_get_session(
+                &key,
+                &HarnessType::Codex,
+                None,
+                Some(json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .unwrap()
+            .session;
+        runtime
+            .check_personal_owner(
+                &session,
+                [&json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})].into_iter(),
+            )
+            .await
+            .unwrap();
+        for metadata in [
+            json!({"slack_user_id":"U87654321","slack_team_id":"T12345678"}),
+            json!({"slack_user_id":"U12345678","slack_team_id":"T87654321"}),
+            json!({"requester_principal_foreign_id":"console-user-other"}),
+        ] {
+            let input = ExecuteSessionInput {
+                metadata: Some(metadata.clone()),
+                input_lines: vec!["{}".into()],
+                idempotency_key: None,
+                idle_timeout_ms: None,
+                max_duration_ms: None,
+            };
+            assert!(matches!(
+                runtime.enqueue_session_execution(&key, input.clone()).await,
+                Err(SessionRuntimeError::ForeignRequester)
+            ));
+            assert!(matches!(
+                runtime.execute_session(&key, input).await,
+                Err(SessionRuntimeError::ForeignRequester)
+            ));
+            let message = SessionMessageInput {
+                role: MessageRole::User,
+                client_message_id: None,
+                parts: vec![],
+                metadata,
+            };
+            assert!(matches!(
+                runtime
+                    .append_messages_with_steering(&key, &[message])
+                    .await,
+                Err(SessionRuntimeError::ForeignRequester)
+            ));
+        }
+        assert!(store.list_messages(&key).await.unwrap().is_empty());
+        assert!(
+            store
+                .latest_execution_for_thread(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Distinct Console and DM principals may belong to the same human.
+        let user = centaur_console_db::system_user_id(&console).await.unwrap();
+        let console_id = format!("console-user-{suffix}");
+        sqlx::query("INSERT INTO principals (kind, foreign_id, console_user_id, created_by_id, created_at, updated_at)
+                     VALUES ('console_user', $1, $2, $2, now(), now())")
+            .bind(&console_id).bind(user).execute(&console).await.unwrap();
+        let mut owner = registrar.get_principal(&console_id).await.unwrap();
+        let linked = json!({"requester_principal_foreign_id": console_id});
+        let stranger = json!({"requester_principal_foreign_id": "console-user-absent"});
+        for kind in ["console_user", "user", "slack_dm"] {
+            owner.kind = kind.into();
+            runtime.check_speaker(&key, &owner, &linked).await.unwrap();
+            assert!(matches!(
+                runtime.check_speaker(&key, &owner, &stranger).await,
+                Err(SessionRuntimeError::ForeignRequester)
+            ));
+            owner.id = "prn_other".into();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

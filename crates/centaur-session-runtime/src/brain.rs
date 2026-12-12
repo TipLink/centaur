@@ -157,6 +157,7 @@ impl BrainClient {
         request_id: &str,
         input_line: Value,
         steer: bool,
+        requester: Option<&str>,
         tool_token: Option<&str>,
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
@@ -174,6 +175,7 @@ impl BrainClient {
                 request_id,
                 input_line,
                 steer,
+                requester: if steer { requester } else { None },
                 tool_token,
                 hands_token,
                 system_prompt,
@@ -303,6 +305,8 @@ struct SubmitTurn<'a> {
     request_id: &'a str,
     input_line: Value,
     steer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester: Option<&'a str>,
     /// The turn's Code Mode token, minted by api-rs for the session's
     /// principal; absent when the turn gets no Code Mode tools.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -630,6 +634,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -652,6 +657,7 @@ mod tests {
                 "exe_abc",
                 line,
                 false,
+                None,
                 Some("token"),
                 None,
                 Some("Answer in French."),
@@ -692,6 +698,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,

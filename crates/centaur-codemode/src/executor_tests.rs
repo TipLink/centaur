@@ -88,7 +88,15 @@ async fn fake_proxy() -> (String, Seen) {
             if request.uri().path() == "/api/v1/sandbox/permissions" {
                 return axum::Json(json!({ "data": {
                     "principal_id": "prn_from_console",
-                    "turn": { "execution_id": "exe_1", "active": true }
+                    "requester": "prn_stale",
+                    "requester_principal_id": "prn_stale",
+                    "thread_key": "old_thread",
+                    "execution_id": "exe_stale",
+                    "turn": {
+                        "execution_id": "exe_1",
+                        "active": true,
+                        "requester": { "principal_id": "prn_first" }
+                    }
                 } }))
                 .into_response();
             }
@@ -153,10 +161,16 @@ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
 
 impl Fixture {
     fn token(&self, principal: &str, tools: ToolPolicy) -> String {
-        self.turn_token(principal, tools, "exe_1")
+        self.turn_token(principal, None, tools, "exe_1")
     }
 
-    fn turn_token(&self, principal: &str, tools: ToolPolicy, execution: &str) -> String {
+    fn turn_token(
+        &self,
+        principal: &str,
+        requester: Option<&str>,
+        tools: ToolPolicy,
+        execution: &str,
+    ) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -166,7 +180,7 @@ impl Fixture {
                 &TurnGrant {
                     principal: principal.to_owned(),
                     fallback_principal: None,
-                    requester: None,
+                    requester: requester.map(str::to_owned),
                     thread_key: format!("slack:T1:C1:{principal}"),
                     execution_id: execution.to_owned(),
                     tools,
@@ -241,6 +255,42 @@ async fn nothing_runs_without_a_valid_turn_token() {
 }
 
 #[tokio::test]
+async fn a_turns_requester_comes_from_its_own_token_not_the_shared_context() {
+    let fx = executor().await;
+    // Three turns of one channel principal, inside one cache lifetime. Console
+    // attests the first turn's requester in the permissions they share.
+    for (execution, requester) in [
+        ("exe_1", Some("prn_first")),
+        ("exe_2", Some("prn_second")),
+        ("exe_3", None),
+    ] {
+        let token = fx.turn_token("prn_channel", requester, ToolPolicy::default(), execution);
+        let body = fx
+            .exec(
+                &token,
+                "return { turn: context.turn, sandbox: context.sandbox };",
+            )
+            .await;
+        assert_eq!(
+            body["result"],
+            json!({
+                "turn": { "execution_id": execution, "requester": requester },
+                "sandbox": { "principal_id": "prn_from_console" },
+            }),
+            "{execution}"
+        );
+    }
+    assert_eq!(
+        fx.seen()
+            .iter()
+            .filter(|(_, uri, _)| uri.contains("/api/v1/sandbox/permissions"))
+            .count(),
+        1,
+        "the principal's permissions are fetched once for all three turns"
+    );
+}
+
+#[tokio::test]
 async fn connector_requests_go_through_the_proxy_with_the_turn_token() {
     let fx = executor().await;
     let token_a = fx.token("prn_a", ToolPolicy::default());
@@ -306,7 +356,7 @@ async fn the_turn_token_decides_policy_and_context() {
         body["result"]["context"],
         json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode", "hasTurn": false })
     );
-    let second = fx.turn_token("prn_a", ToolPolicy::default(), "exe_2");
+    let second = fx.turn_token("prn_a", None, ToolPolicy::default(), "exe_2");
     let cached = fx
         .exec(&second, "return await tools.demo.context({})")
         .await;

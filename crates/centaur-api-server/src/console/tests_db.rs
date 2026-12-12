@@ -1558,15 +1558,23 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
         .await
         .unwrap();
 
-    let primary = oid(
-        "prn",
-        f.principal("slack_dm", Some("T-owner"), f.admin).await,
-    );
-    let requester = oid(
-        "prn",
-        f.principal("slack_dm", Some("T-requester"), f.admin).await,
-    );
-    let key = ThreadKey::parse(format!("slack:bot:B1:T1:D1:{}", f.unique)).unwrap();
+    let team = "T98765432";
+    let channel = format!("C{}", f.unique.to_ascii_uppercase());
+    let channel_id = f.linked_principal("slack_channel", None).await;
+    sqlx::query("UPDATE principals SET slack_team_id = $1, slack_channel_id = $2 WHERE id = $3")
+        .bind(team)
+        .bind(&channel)
+        .bind(channel_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
+                 VALUES ($1, $2, 'team', 'U12345678', false, true, false, now(), now())")
+        .bind(team).bind(&channel).execute(&f.pool).await.unwrap();
+    f.principal("console_user", Some(team), f.admin).await;
+    let primary = oid("prn", channel_id);
+    let requester = oid("prn", f.principal("slack_dm", Some(team), f.admin).await);
+    let key = ThreadKey::parse(format!("slack:bot:B1:{team}:{channel}:1")).unwrap();
     let execution = "request-42";
     let state = test_state(&f, false, None);
     let app = build_router_with_app_state(state.clone());
@@ -1629,9 +1637,11 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
         body["data"]["turn"],
         json!({
             "thread_key": key, "execution_id": execution, "active": true,
-            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T-requester"}
+            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T98765432"}
         })
     );
+
+    check_brain_automation(&f, &app, &claims, &running).await;
 
     let mut other = claims.clone();
     other["sub"] = json!(requester);
@@ -1656,6 +1666,87 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
     server.abort();
     let _ = server.await;
     assert!(!active(&claims).await); // brain unreachable
+}
+
+async fn check_brain_automation(
+    f: &Fixture,
+    app: &Router,
+    claims: &Value,
+    running: &tokio::sync::watch::Sender<Value>,
+) {
+    use {Method as M, StatusCode as S};
+    let auth = |c: &Value| format!("Bearer {}", sandbox_token(JWT_SECRET, c));
+    let token = auth(claims);
+    let tasks = "/api/v1/sandbox/scheduled_tasks";
+    let skills = "/api/v1/sandbox/skills";
+    let skill = || skill_data(&f.name("turn"), "Written from a channel");
+    let task = || json!({"data":{"name":unique(), "prompt":"test", "cron_expression":"0 9 * * *", "enabled":false}});
+    let mut missing = claims.clone();
+    missing.as_object_mut().unwrap().remove("requester");
+    let mut guest = claims.clone();
+    guest["requester"] = json!(oid("prn", f.linked_principal("slack_dm", None).await));
+    for denied in [auth(&missing), auth(&guest)] {
+        assert_eq!(
+            call(app, M::GET, tasks, &denied, None).await.0,
+            S::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, M::POST, skills, &denied, skill()).await.0,
+            S::FORBIDDEN
+        );
+    }
+    let (status, created) = call(app, M::POST, skills, &token, skill()).await;
+    assert_eq!(status, S::CREATED, "{created}");
+    let skill_id = created["data"]["id"].as_str().unwrap();
+    assert_eq!(f.skill_owner(skill_id).await, f.admin);
+    let skill_path = format!("{skills}/{skill_id}");
+    let (status, created) = call(app, M::POST, tasks, &token, Some(task())).await;
+    assert_eq!(status, S::CREATED, "{created}");
+    let task_path = format!("{tasks}/{}", created["data"]["id"].as_str().unwrap());
+
+    // A personal task created from the channel is visible only to its author.
+    let mut personal = task();
+    personal["data"]["owner"] = json!("me");
+    let (status, created) = call(app, M::POST, tasks, &token, Some(personal)).await;
+    assert_eq!(status, S::CREATED, "{created}");
+    let path = format!("{tasks}/{}", created["data"]["id"].as_str().unwrap());
+    let dm = auth(&codemode_permission_claims(
+        claims["requester"].as_str().unwrap(),
+    ));
+    assert_eq!(call(app, M::GET, &path, &token, None).await.0, S::NOT_FOUND);
+    assert_eq!(call(app, M::GET, &path, &dm, None).await.0, S::OK);
+
+    let current = running.send_replace(json!({"running":null,"queued":[]}));
+    assert_eq!(call(app, M::GET, &task_path, &token, None).await.0, S::OK);
+    for (method, path) in [
+        (M::POST, tasks),
+        (M::PATCH, &task_path),
+        (M::DELETE, &task_path),
+        (M::POST, &format!("{task_path}/run")),
+        (M::POST, skills),
+        (M::PATCH, &skill_path),
+        (M::DELETE, &skill_path),
+        (M::POST, &format!("{skill_path}/share")),
+        (M::POST, &format!("{skill_path}/unshare")),
+        (M::POST, &format!("{skill_path}/editors")),
+        (M::DELETE, &format!("{skill_path}/editors")),
+        (M::POST, &format!("{skill_path}/readers")),
+        (M::DELETE, &format!("{skill_path}/readers")),
+    ] {
+        // Require the guard's envelope, not an unrelated handler refusal.
+        for credential in [&token, &dm] {
+            let (status, body) = call(app, method.clone(), path, credential, None).await;
+            assert_eq!(status, S::FORBIDDEN, "{method} {path}");
+            assert_eq!(body["error"]["message"], "Code Mode turn is not active");
+        }
+    }
+    running.send_replace(current);
+    for path in [task_path, skill_path] {
+        assert_eq!(
+            call(app, M::DELETE, &path, &token, None).await.0,
+            S::NO_CONTENT
+        );
+    }
 }
 
 #[tokio::test]

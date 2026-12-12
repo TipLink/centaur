@@ -47,7 +47,7 @@ use tracing::{info, warn};
 use crate::{
     activity_summary::ActivityInput,
     blocks::{self, Input},
-    codemode::{self, CodeMode},
+    codemode::{self, CodeMode, Turns},
     hands, otel, prompt,
 };
 
@@ -119,8 +119,9 @@ pub enum Command {
         request_id: String,
         input_line: Value,
         steer: bool,
+        requester: Option<String>,
         /// The turn's verified Code Mode token, kept in its own metadata.
-        tool_token: Option<codemode::TurnToken>,
+        tool_token: Option<Box<codemode::TurnToken>>,
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
@@ -305,6 +306,7 @@ impl Brain {
                 request_id,
                 input_line,
                 steer,
+                requester,
                 tool_token,
                 hands_token,
                 metadata,
@@ -317,7 +319,8 @@ impl Brain {
                         &request_id,
                         &input_line,
                         steer,
-                        tool_token,
+                        requester,
+                        tool_token.map(|token| *token),
                         hands_token,
                         metadata.as_ref(),
                         traceparent.as_deref(),
@@ -390,6 +393,7 @@ impl Brain {
         request_id: &str,
         input_line: &Value,
         steer: bool,
+        requester: Option<String>,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         caller_metadata: Option<&Value>,
@@ -428,6 +432,7 @@ impl Brain {
                 turn.prompt,
                 &thread_ref.key,
                 steer,
+                requester,
                 tool_token,
                 hands_token,
                 caller_metadata,
@@ -658,6 +663,7 @@ impl Thread {
         prompt: Prompt,
         thread_key: &str,
         steer: bool,
+        requester: Option<String>,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         caller_metadata: Option<&Value>,
@@ -669,7 +675,25 @@ impl Thread {
         let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
             .await
             .map_err(|err| SubmitError::Internal(err.to_owned()))?;
-        let running = self.running().await.map_err(|error| internal(&error))?;
+        // Check the token and capture its turn id from the same log snapshot.
+        // A refusal must leave no queued submission for the driver to pick up.
+        let running = if steer {
+            let running = self
+                .inbox
+                .log()
+                .running()
+                .await
+                .map_err(|error| internal(&error))?
+                .ok_or_else(|| SubmitError::Conflict("no running turn to steer".into()))?;
+            if requester != running.token.and_then(|token| token.requester) {
+                return Err(SubmitError::Conflict(
+                    "steer requester differs from running turn".into(),
+                ));
+            }
+            Some(running.request_id)
+        } else {
+            None
+        };
         // The turn's Code Mode token lives in its own record, and only there:
         // nanocode stores, resumes, and retires it with this turn. A retry of
         // the same request keeps the first submission's metadata.
@@ -732,7 +756,7 @@ impl Thread {
             }
         };
         let mut steered = false;
-        if steer && let Some(running) = running {
+        if let Some(running) = running {
             steered = matches!(
                 self.inbox
                     .move_queued(request_id, Some(&running))

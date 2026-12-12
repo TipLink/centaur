@@ -1,0 +1,1215 @@
+diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
+index db937a5..d4d49b1 100644
+--- a/crates/centaur-api-server/src/error.rs
++++ b/crates/centaur-api-server/src/error.rs
+@@ -91,6 +91,7 @@ impl IntoResponse for ApiError {
+             Self::Runtime(SessionRuntimeError::UserInput(UserInputError::Conflict(_))) => {
+                 StatusCode::CONFLICT
+             }
++            Self::Runtime(SessionRuntimeError::ForeignRequester) => StatusCode::FORBIDDEN,
+             Self::Runtime(SessionRuntimeError::ShuttingDown) => StatusCode::SERVICE_UNAVAILABLE,
+             Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
+             Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index adbc32a..1b055a3 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -143,6 +143,10 @@ mod tests {
+ 
+     fn test_principal(id: &str) -> centaur_iron_control::Principal {
+         centaur_iron_control::Principal {
++            kind: "slack_channel".to_owned(),
++            slack_user_id: None,
++            slack_team_id: None,
++            console_user_id: None,
+             id: id.to_owned(),
+             foreign_id: Some("test".to_owned()),
+             name: "Test".to_owned(),
+@@ -163,23 +167,20 @@ mod tests {
+         )
+     }
+ 
+-    #[tokio::test]
+-    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
++    async fn test_session(name: &str) -> Option<(PgSessionStore, centaur_session_core::ThreadKey)> {
+         let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
+             .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
+         else {
+-            return;
++            return None;
+         };
+         let store = PgSessionStore::connect(&url).await.unwrap();
+         store
+             .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+             .await
+             .unwrap();
+-        let key = centaur_session_core::ThreadKey::parse(format!(
+-            "test:execute-{}",
+-            uuid::Uuid::new_v4()
+-        ))
+-        .unwrap();
++        let key =
++            centaur_session_core::ThreadKey::parse(format!("test:{name}-{}", uuid::Uuid::new_v4()))
++                .unwrap();
+         store
+             .create_or_get_session(
+                 &key,
+@@ -190,6 +191,47 @@ mod tests {
+             )
+             .await
+             .unwrap();
++        Some((store, key))
++    }
++
++    #[tokio::test]
++    async fn append_messages_strips_forged_requester_before_persistence() {
++        let Some((store, key)) = test_session("append").await else {
++            return;
++        };
++        let app = build_router_with_runtime(
++            store.clone(),
++            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
++        );
++        let payload = json!({"messages": [{
++            "role": "user",
++            "parts": [{"type":"text","text":"hi"}],
++            "metadata": {"source":"test","requester_principal_foreign_id":"console-user-other"}
++        }]});
++        let response = app
++            .oneshot(
++                Request::builder()
++                    .method(Method::POST)
++                    .uri(format!("/api/session/{key}/messages"))
++                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
++                    .header(header::CONTENT_TYPE, "application/json")
++                    .body(Body::from(payload.to_string()))
++                    .unwrap(),
++            )
++            .await
++            .unwrap();
++        assert_eq!(response.status(), StatusCode::OK);
++        assert_eq!(
++            store.list_messages(&key).await.unwrap()[0].metadata,
++            json!({"source":"test"})
++        );
++    }
++
++    #[tokio::test]
++    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
++        let Some((store, key)) = test_session("execute").await else {
++            return;
++        };
+         let owner = store
+             .create_execution(&key, Some("first"), json!({}))
+             .await
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 339e7d3..e11b495 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -618,9 +618,14 @@ async fn create_or_get_session(
+     Extension(caller): Extension<AuthenticatedCaller>,
+     api_client: Option<Extension<ApiClientContext>>,
+     Path(raw_thread_key): Path<String>,
+-    Json(request): Json<CreateSessionRequest>,
++    Json(mut request): Json<CreateSessionRequest>,
+ ) -> Result<Json<CreateSessionResponse>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
++    if api_client.is_none()
++        && let Some(metadata) = &mut request.metadata
++    {
++        sanitize_requester_metadata(caller.class(), metadata);
++    }
+     let harness =
+         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
+     let runtime = state.runtime()?;
+@@ -880,10 +885,13 @@ async fn append_messages(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+     Path(raw_thread_key): Path<String>,
+-    Json(request): Json<AppendMessagesRequest>,
++    Json(mut request): Json<AppendMessagesRequest>,
+ ) -> Result<Json<AppendMessagesResponse>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
++    for message in &mut request.messages {
++        sanitize_requester_metadata(caller.class(), &mut message.metadata);
++    }
+     let outcome = state
+         .runtime()?
+         .append_messages_with_steering(&thread_key, &request.messages)
+@@ -909,7 +917,10 @@ async fn execute_session(
+             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
+             Some(api_client_metadata(client.client_id(), request.metadata))
+         }
+-        None => sanitize_execute_metadata(caller.class(), request.metadata),
++        None => request.metadata.map(|mut metadata| {
++            sanitize_requester_metadata(caller.class(), &mut metadata);
++            metadata
++        }),
+     };
+     SessionTarget::from_thread_key(&thread_key)
+         .admit(&state, &caller, &thread_key, metadata.as_ref())
+@@ -1112,18 +1123,14 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+ 
+ /// `requester_principal_foreign_id` is an identity assertion made by the
+ /// authenticated Console service, not ordinary caller-controlled metadata.
+-/// Strip it from every other caller class before the execution is persisted so
++/// Strip it from every other caller class before persisting metadata so
+ /// the runtime can safely honor Console requesters on any thread namespace.
+-fn sanitize_execute_metadata(
+-    caller_class: CallerClass,
+-    mut metadata: Option<Value>,
+-) -> Option<Value> {
++fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
+     if caller_class != CallerClass::Console
+-        && let Some(Value::Object(fields)) = metadata.as_mut()
++        && let Value::Object(fields) = metadata
+     {
+         fields.remove("requester_principal_foreign_id");
+     }
+-    metadata
+ }
+ 
+ async fn interrupt_session_execution(
+@@ -1398,7 +1405,7 @@ mod session_authorization_tests {
+ 
+     use super::{
+         CallerClass, caller_may_start_workflow, principal_subject_owns_session,
+-        sanitize_execute_metadata,
++        sanitize_requester_metadata,
+     };
+     use serde_json::json;
+ 
+@@ -1447,19 +1454,17 @@ mod session_authorization_tests {
+             "requester_principal_foreign_id": "console-user-ada"
+         });
+ 
+-        assert_eq!(
+-            sanitize_execute_metadata(CallerClass::Console, Some(metadata.clone())),
+-            Some(metadata.clone())
+-        );
++        let mut console = metadata.clone();
++        sanitize_requester_metadata(CallerClass::Console, &mut console);
++        assert_eq!(console, metadata);
+         for caller_class in [
+             CallerClass::Admin,
+             CallerClass::Ingress,
+             CallerClass::Principal,
+         ] {
+-            assert_eq!(
+-                sanitize_execute_metadata(caller_class, Some(metadata.clone())),
+-                Some(json!({ "source": "console" }))
+-            );
++            let mut other = metadata.clone();
++            sanitize_requester_metadata(caller_class, &mut other);
++            assert_eq!(other, json!({ "source": "console" }));
+         }
+     }
+ }
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index cff457d..b2653fc 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -390,6 +390,8 @@ pub struct CentaurTool {
+ /// retired with that turn and no other.
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct TurnToken {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub requester: Option<String>,
+     pub token: String,
+     pub expires_at: i64,
+ }
+@@ -621,6 +623,7 @@ pub(crate) mod tests {
+             thread_key: "thread-1".into(),
+             request_id: "exe_1".into(),
+             token: token.map(|(token, expires_at)| TurnToken {
++                requester: None,
+                 token: token.into(),
+                 expires_at,
+             }),
+@@ -900,6 +903,7 @@ pub(crate) mod tests {
+         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+             request_id: "exe_1".into(),
+             token: Some(TurnToken {
++                requester: None,
+                 token: "t".into(),
+                 expires_at: now_secs() + 60,
+             }),
+@@ -1045,6 +1049,7 @@ pub(crate) mod tests {
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+             request_id: "exe_1".into(),
+             token: Some(TurnToken {
++                requester: None,
+                 token: "cm-tok".into(),
+                 expires_at: now_secs() + 600,
+             }),
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 7bc1a74..7cc0344 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -138,6 +138,8 @@ struct SubmitRequest {
+     input_line: Value,
+     #[serde(default)]
+     steer: bool,
++    /// Only for steers. A new turn takes its requester from the signed token.
++    requester: Option<String>,
+     /// The turn's Code Mode token, minted by api-rs. It is kept per thread,
+     /// not in the nanocode submission: api-rs mints a fresh one on every
+     /// retry of a request, which must not look like a different turn.
+@@ -197,7 +199,8 @@ async fn submit(
+         request_id: request.request_id.clone(),
+         input_line: request.input_line,
+         steer: request.steer,
+-        tool_token,
++        requester: request.requester,
++        tool_token: tool_token.map(Box::new),
+         hands_token,
+         metadata: request.metadata,
+         traceparent,
+@@ -256,6 +259,7 @@ fn verified(
+ fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
+     let (token, claims) = verified(&state.verifier, "Code Mode", thread_key, token)?;
+     Some(TurnToken {
++        requester: claims.requester,
+         token,
+         expires_at: claims.exp,
+     })
+@@ -917,6 +921,61 @@ mod tests {
+         .unwrap()
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn steer_requires_the_running_requester_before_inbox_submission() {
++        for requester in [Some("prn_ada"), None] {
++            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
++            let thread = "slack:T:C:8";
++            let grant = TurnGrant {
++                principal: "prn_channel".into(),
++                fallback_principal: None,
++                requester: requester.map(str::to_owned),
++                thread_key: thread.into(),
++                execution_id: "exe_1".into(),
++                tools: ToolPolicy::default(),
++            };
++            let (token, _) = brain.signer.sign(&grant, now()).unwrap();
++            // An unsigned field on a fresh submit cannot replace the signed claim.
++            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
++            let turn = json!({"request_id":"exe_1", "tool_token":token, "requester":"prn_grace", "input_line":input});
++            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
++            tokio::time::timeout(Duration::from_secs(30), async {
++                while bodies.lock().unwrap().is_empty() {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++            })
++            .await
++            .unwrap();
++
++            assert!(
++                !serde_json::to_string(&*bodies.lock().unwrap())
++                    .unwrap()
++                    .contains("prn_ada")
++            );
++            let steer = |speaker: Option<&str>| {
++                json!({
++                    "request_id": "exe_2", "steer": true, "requester": speaker,
++                    "input_line": input
++                })
++            };
++            assert_eq!(
++                brain.submit_body(thread, steer(Some("prn_grace"))).await.0,
++                409
++            );
++            if requester.is_some() {
++                assert_eq!(brain.submit_body(thread, steer(None)).await.0, 409);
++            }
++            // Reusing the refused request id proves it never reached the log.
++            let (status, body) = brain.submit_body(thread, steer(requester)).await;
++            assert_eq!(status, 200, "{body}");
++            assert_eq!(body["created"], true);
++            assert_eq!(body["steered"], true);
++            gate.add_permits(2);
++            events(&brain, thread, "exe_1").await;
++        }
++    }
++
+     /// A running turn's tool calls use its own token, even after another
+     /// requester's turn, with a later-expiring token, is queued behind it; the
+     /// queued turn then runs with its own.
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index c0956ba..cc67567 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -47,7 +47,7 @@ use tracing::{info, warn};
+ use crate::{
+     activity_summary::ActivityInput,
+     blocks::{self, Input},
+-    codemode::{self, CodeMode},
++    codemode::{self, CodeMode, Turns},
+     hands, otel, prompt,
+ };
+ 
+@@ -119,8 +119,9 @@ pub enum Command {
+         request_id: String,
+         input_line: Value,
+         steer: bool,
++        requester: Option<String>,
+         /// The turn's verified Code Mode token, kept in its own metadata.
+-        tool_token: Option<codemode::TurnToken>,
++        tool_token: Option<Box<codemode::TurnToken>>,
+         /// The turn's verified hands token, kept next to the Code Mode token.
+         /// It carries the immutable identity a hand is bound to.
+         hands_token: Option<codemode::HandsToken>,
+@@ -305,6 +306,7 @@ impl Brain {
+                 request_id,
+                 input_line,
+                 steer,
++                requester,
+                 tool_token,
+                 hands_token,
+                 metadata,
+@@ -317,7 +319,8 @@ impl Brain {
+                         &request_id,
+                         &input_line,
+                         steer,
+-                        tool_token,
++                        requester,
++                        tool_token.map(|token| *token),
+                         hands_token,
+                         metadata.as_ref(),
+                         traceparent.as_deref(),
+@@ -390,6 +393,7 @@ impl Brain {
+         request_id: &str,
+         input_line: &Value,
+         steer: bool,
++        requester: Option<String>,
+         tool_token: Option<codemode::TurnToken>,
+         hands_token: Option<codemode::HandsToken>,
+         caller_metadata: Option<&Value>,
+@@ -428,6 +432,7 @@ impl Brain {
+                 turn.prompt,
+                 &thread_ref.key,
+                 steer,
++                requester,
+                 tool_token,
+                 hands_token,
+                 caller_metadata,
+@@ -658,6 +663,7 @@ impl Thread {
+         prompt: Prompt,
+         thread_key: &str,
+         steer: bool,
++        requester: Option<String>,
+         tool_token: Option<codemode::TurnToken>,
+         hands_token: Option<codemode::HandsToken>,
+         caller_metadata: Option<&Value>,
+@@ -669,7 +675,25 @@ impl Thread {
+         let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
+             .await
+             .map_err(|err| SubmitError::Internal(err.to_owned()))?;
+-        let running = self.running().await.map_err(|error| internal(&error))?;
++        // Check the token and capture its turn id from the same log snapshot.
++        // A refusal must leave no queued submission for the driver to pick up.
++        let running = if steer {
++            let running = self
++                .inbox
++                .log()
++                .running()
++                .await
++                .map_err(|error| internal(&error))?
++                .ok_or_else(|| SubmitError::Conflict("no running turn to steer".into()))?;
++            if requester != running.token.and_then(|token| token.requester) {
++                return Err(SubmitError::Conflict(
++                    "steer requester differs from running turn".into(),
++                ));
++            }
++            Some(running.request_id)
++        } else {
++            None
++        };
+         // The turn's Code Mode token lives in its own record, and only there:
+         // nanocode stores, resumes, and retires it with this turn. A retry of
+         // the same request keeps the first submission's metadata.
+@@ -732,7 +756,7 @@ impl Thread {
+             }
+         };
+         let mut steered = false;
+-        if steer && let Some(running) = running {
++        if let Some(running) = running {
+             steered = matches!(
+                 self.inbox
+                     .move_queued(request_id, Some(&running))
+diff --git a/crates/centaur-iron-control/src/client.rs b/crates/centaur-iron-control/src/client.rs
+index 517b346..bc8aaad 100644
+--- a/crates/centaur-iron-control/src/client.rs
++++ b/crates/centaur-iron-control/src/client.rs
+@@ -480,44 +480,36 @@ fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
+     }
+ }
+ 
+-fn principal_from_db(row: centaur_console_db::Principal) -> Result<Principal> {
+-    principal_from_parts(
+-        row.id,
+-        row.foreign_id,
+-        row.name,
+-        row.labels,
+-        row.sandbox_repo_cache,
+-        row.sandbox_observability_enabled,
+-    )
+-}
+-
+ fn principal_from_row(row: PrincipalRow) -> Result<Principal> {
+-    principal_from_parts(
+-        row.id,
+-        row.foreign_id,
+-        row.name,
+-        row.labels,
+-        row.sandbox_repo_cache,
+-        row.sandbox_observability_enabled,
+-    )
++    principal_from_db(centaur_console_db::Principal {
++        id: row.id,
++        kind: row.kind,
++        foreign_id: row.foreign_id,
++        name: row.name,
++        labels: row.labels,
++        slack_user_id: row.slack_user_id,
++        slack_team_id: row.slack_team_id,
++        slack_channel_id: row.slack_channel_id,
++        slack_email: row.slack_email,
++        console_user_id: row.console_user_id,
++        sandbox_repo_cache: row.sandbox_repo_cache,
++        sandbox_observability_enabled: row.sandbox_observability_enabled,
++    })
+ }
+ 
+-fn principal_from_parts(
+-    id: i64,
+-    foreign_id: Option<String>,
+-    name: Option<String>,
+-    labels: Value,
+-    sandbox_repo_cache: String,
+-    sandbox_observability_enabled: bool,
+-) -> Result<Principal> {
+-    let mut labels = string_labels(labels)?;
+-    labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), sandbox_repo_cache);
++fn principal_from_db(row: centaur_console_db::Principal) -> Result<Principal> {
++    let mut labels = string_labels(row.labels)?;
++    labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), row.sandbox_repo_cache);
+     Ok(Principal {
+-        id: centaur_console_db::oid("prn", id),
+-        foreign_id,
+-        name: name.unwrap_or_default(),
++        id: centaur_console_db::oid("prn", row.id),
++        kind: row.kind,
++        slack_user_id: row.slack_user_id,
++        slack_team_id: row.slack_team_id,
++        console_user_id: row.console_user_id,
++        foreign_id: row.foreign_id,
++        name: row.name.unwrap_or_default(),
+         labels,
+-        sandbox_observability_enabled,
++        sandbox_observability_enabled: row.sandbox_observability_enabled,
+     })
+ }
+ 
+diff --git a/crates/centaur-iron-control/src/models.rs b/crates/centaur-iron-control/src/models.rs
+index 01a28a0..ad21af9 100644
+--- a/crates/centaur-iron-control/src/models.rs
++++ b/crates/centaur-iron-control/src/models.rs
+@@ -475,6 +475,11 @@ pub struct PrincipalInput {
+ #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+ pub struct Principal {
+     pub id: String,
++    #[serde(default)]
++    pub kind: String,
++    pub slack_user_id: Option<String>,
++    pub slack_team_id: Option<String>,
++    pub console_user_id: Option<i64>,
+     pub foreign_id: Option<String>,
+     pub name: String,
+     #[serde(default)]
+diff --git a/crates/centaur-iron-control/src/session.rs b/crates/centaur-iron-control/src/session.rs
+index 1cfa03a..34bbaee 100644
+--- a/crates/centaur-iron-control/src/session.rs
++++ b/crates/centaur-iron-control/src/session.rs
+@@ -477,6 +477,10 @@ mod tests {
+     #[test]
+     fn principal_write_creates_only_when_allowed() {
+         let existing = Principal {
++            kind: "slack_channel".to_owned(),
++            slack_user_id: None,
++            slack_team_id: None,
++            console_user_id: None,
+             id: "prn_existing".to_owned(),
+             foreign_id: Some("slack-channel-t123-c123".to_owned()),
+             name: "Slack Channel #general".to_owned(),
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 584432b..3fc8dc2 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -157,6 +157,7 @@ impl BrainClient {
+         request_id: &str,
+         input_line: Value,
+         steer: bool,
++        requester: Option<&str>,
+         tool_token: Option<&str>,
+         hands_token: Option<&str>,
+         system_prompt: Option<&str>,
+@@ -174,6 +175,7 @@ impl BrainClient {
+                 request_id,
+                 input_line,
+                 steer,
++                requester: if steer { requester } else { None },
+                 tool_token,
+                 hands_token,
+                 system_prompt,
+@@ -303,6 +305,8 @@ struct SubmitTurn<'a> {
+     request_id: &'a str,
+     input_line: Value,
+     steer: bool,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    requester: Option<&'a str>,
+     /// The turn's Code Mode token, minted by api-rs for the session's
+     /// principal; absent when the turn gets no Code Mode tools.
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -630,6 +634,7 @@ mod tests {
+                 None,
+                 None,
+                 None,
++                None,
+             )
+             .await
+             .unwrap();
+@@ -652,6 +657,7 @@ mod tests {
+                 "exe_abc",
+                 line,
+                 false,
++                None,
+                 Some("token"),
+                 None,
+                 Some("Answer in French."),
+@@ -697,6 +703,7 @@ mod tests {
+                 None,
+                 None,
+                 None,
++                None,
+             )
+             .await
+             .unwrap_err();
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 513d1e7..7af5626 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -868,6 +868,72 @@ impl SessionRuntime {
+         Ok(())
+     }
+ 
++    /// Personal threads carry the owner's direct grants, even when this
++    /// speaker would get no supplemental requester credentials.
++    async fn check_personal_owner<'a>(
++        &self,
++        session: &Session,
++        metadata: impl Iterator<Item = &'a Value>,
++    ) -> Result<(), SessionRuntimeError> {
++        let Some(id) = session.iron_control_principal.as_deref() else {
++            return Ok(());
++        };
++        let mut owner = None;
++        for speaker in metadata {
++            if !has_speaker(speaker) {
++                continue;
++            }
++            let principal = match &owner {
++                Some(principal) => principal,
++                None => owner.insert(self.iron_control.get_principal(id).await?),
++            };
++            self.check_speaker(&session.thread_key, principal, speaker)
++                .await?;
++        }
++        Ok(())
++    }
++
++    async fn check_speaker(
++        &self,
++        thread_key: &ThreadKey,
++        owner: &Principal,
++        metadata: &Value,
++    ) -> Result<(), SessionRuntimeError> {
++        if !matches!(owner.kind.as_str(), "slack_dm" | "console_user" | "user") {
++            return Ok(());
++        }
++        // DM senders never get a supplemental requester. Compare their
++        // workspace and user directly, even on named-bot DM keys.
++        if let Some(user) = speaker_field(metadata, "slack_user_id") {
++            if owner.slack_user_id.as_deref() != Some(user)
++                || owner.slack_team_id.is_none()
++                || owner.slack_team_id.as_deref() != speaker_field(metadata, "slack_team_id")
++            {
++                return Err(SessionRuntimeError::ForeignRequester);
++            }
++            if speaker_field(metadata, "requester_principal_foreign_id").is_none() {
++                return Ok(());
++            }
++        }
++        // A Console user and their Slack DM can be two principals for one
++        // person. A missing principal or two absent links prove no identity.
++        match self
++            .iron_control
++            .register_requester(thread_key.as_str(), Some(metadata), false)
++            .await
++        {
++            Ok(Some(actor))
++                if actor.id == owner.id
++                    || (owner.console_user_id.is_some()
++                        && actor.console_user_id == owner.console_user_id) =>
++            {
++                Ok(())
++            }
++            Err(error) if !error.is_not_found() => Err(error.into()),
++            _ => Err(SessionRuntimeError::ForeignRequester),
++        }
++    }
++
+     pub async fn ensure_unreserved_principal_reference(
+         &self,
+         reference: &str,
+@@ -1353,6 +1419,10 @@ impl SessionRuntime {
+                         .await?
+                 }
+             };
++            if principal_foreign_id.is_some() && has_speaker(&session_metadata) {
++                self.check_speaker(thread_key, &registered_principal, &session_metadata)
++                    .await?;
++            }
+             let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
+             self.ensure_unreserved_record(&registered_principal)?;
+             // A session's persona is fixed by the first successful create.
+@@ -1584,6 +1654,14 @@ impl SessionRuntime {
+                 message_count = messages.len(),
+                 "appending session messages"
+             );
++            let session = if messages.iter().any(|m| m.role == MessageRole::User) {
++                let session = self.store.get_session(thread_key).await?;
++                self.check_personal_owner(&session, user_metadata(messages))
++                    .await?;
++                Some(session)
++            } else {
++                None
++            };
+             let message_ids = self.store.append_messages(thread_key, messages).await?;
+             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
+                 warn!(
+@@ -1602,13 +1680,13 @@ impl SessionRuntime {
+                 message_id_count = message_ids.len(),
+                 "session messages appended"
+             );
+-            Ok(message_ids)
++            Ok((session, message_ids))
+         }
+         .instrument(span)
+         .await;
+ 
+-        let message_ids = match result {
+-            Ok(message_ids) => message_ids,
++        let (session, message_ids) = match result {
++            Ok(outcome) => outcome,
+             Err(error) => {
+                 error!(
+                     component = COMPONENT_SESSION_RUNTIME,
+@@ -1621,9 +1699,13 @@ impl SessionRuntime {
+                 return Err(error);
+             }
+         };
+-        let steering = self
+-            .forward_messages_to_active_execution(thread_key, messages, &message_ids)
+-            .await;
++        let steering = match session {
++            Some(session) => {
++                self.forward_messages_to_active_execution(&session, messages, &message_ids)
++                    .await
++            }
++            None => None,
++        };
+         self.spawn_session_title_generation(thread_key);
+         Ok(AppendMessagesOutcome {
+             message_ids,
+@@ -2006,6 +2088,7 @@ impl SessionRuntime {
+             // `ensure_session_sandbox` so they fail durably instead of looping.
+             if persisted_execution_id.is_none() {
+                 self.admit_harness(&session.harness_type)?;
++                self.check_personal_owner(&session, metadata.iter()).await?;
+             }
+             if let Some(principal) = session.iron_control_principal.as_deref() {
+                 self.ensure_unreserved_principal_reference(principal).await?;
+@@ -2132,6 +2215,14 @@ impl SessionRuntime {
+                     return Err(error);
+                 }
+             };
++            // A replay already owns a durable row. Fail it here so a refused
++            // request cannot stay queued for the next recovery pass.
++            if persisted_execution_id.is_some()
++                && let Err(error) = self.check_personal_owner(&session, requester_metadata.iter()).await
++            {
++                self.record_execution_failure(thread_key, &execution.execution_id, &error).await;
++                return Err(error);
++            }
+             // Until its input reaches a sandbox, this execution belongs to this
+             // dispatch, not to a stdout pump left over from an earlier turn.
+             let dispatching =
+@@ -2344,6 +2435,8 @@ impl SessionRuntime {
+             return Err(SessionRuntimeError::ShuttingDown);
+         }
+         let session = self.store.get_session(thread_key).await?;
++        self.check_personal_owner(&session, input.metadata.iter())
++            .await?;
+         // Fail the HTTP request before persisting an execution row: without a
+         // configured brain this harness cannot run anywhere.
+         self.admit_harness(&session.harness_type)?;
+@@ -2515,6 +2608,7 @@ impl SessionRuntime {
+                 &request_id,
+                 input_line,
+                 false,
++                None,
+                 grant.as_ref().map(|(token, _)| token.as_str()),
+                 hands_token.as_deref(),
+                 system_prompt.as_deref(),
+@@ -2782,18 +2876,37 @@ impl SessionRuntime {
+         })
+     }
+ 
++    /// Resolve one speaker without provisioning. Different unprovisioned
++    /// speakers can both resolve to None, so compare ingress identities first.
++    async fn steer_requester<'a>(
++        &self,
++        thread_key: &ThreadKey,
++        mut metadata: impl Iterator<Item = &'a Value>,
++    ) -> Result<Option<String>, ()> {
++        let first = metadata.next().ok_or(())?;
++        if metadata.any(|other| {
++            SPEAKER_FIELDS
++                .into_iter()
++                .chain(["slack_team_id", "slack_home_team_id"])
++                .any(|key| first.get(key) != other.get(key))
++        }) {
++            return Err(());
++        }
++        self.iron_control
++            .register_requester(thread_key.as_str(), Some(first), false)
++            .await
++            .map(|principal| principal.map(|p| p.id))
++            .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
++    }
++
+     /// Fold appended user messages into the thread's running brain turn.
+-    ///
+-    /// The brain turns a steer with no running turn into a queued turn of its
+-    /// own, so this asks the brain for the thread's unfinished turns first and
+-    /// only submits when one is running. Without a running turn it reports
+-    /// `NoActiveExecution` and the caller starts a turn instead.
+-    async fn submit_brain_steer(
++    async fn submit_brain_steer<'a>(
+         &self,
+         brain: &BrainClient,
+         thread_key: &ThreadKey,
+         session: &Session,
+         input_lines: Vec<String>,
++        metadata: impl Iterator<Item = &'a Value>,
+     ) -> SteeringOutcome {
+         let status = match brain.thread_status(thread_key).await {
+             Ok(status) => status,
+@@ -2826,6 +2939,12 @@ impl SessionRuntime {
+                 execution_id: None,
+             };
+         };
++        let Ok(requester) = self.steer_requester(thread_key, metadata).await else {
++            return SteeringOutcome {
++                status: SteeringStatus::NotDelivered,
++                execution_id: Some(active_request_id),
++            };
++        };
+         let input_lines = fold_brain_input_lines(input_lines);
+         let input_lines = match self.persona_model(session) {
+             Some(model) => input_lines_with_persona_model(input_lines, model),
+@@ -2860,6 +2979,7 @@ impl SessionRuntime {
+                     &brain::new_request_id(),
+                     input_line,
+                     true,
++                    requester.as_deref(),
+                     None,
+                     None,
+                     None,
+@@ -3049,31 +3169,20 @@ impl SessionRuntime {
+ 
+     async fn forward_messages_to_active_execution(
+         &self,
+-        thread_key: &ThreadKey,
++        session: &Session,
+         messages: &[SessionMessageInput],
+         message_ids: &[String],
+     ) -> Option<SteeringOutcome> {
++        let thread_key = &session.thread_key;
+         let input_lines = steering_input_lines(thread_key, messages, message_ids);
+         if input_lines.is_empty() {
+             return None;
+         }
+ 
+-        // A steer that lands after the turn ends starts a new turn, which must
+-        // run the pinned model too.
+-        let session = match self.store.get_session(thread_key).await {
+-            Ok(session) => Some(session),
+-            Err(error) => {
+-                warn!(%thread_key, %error, "session lookup failed during steering");
+-                None
+-            }
+-        };
+-        // `nanocode` turns are owned by the brain: there is no execution row
+-        // and no sandbox pipe to write the steer to.
+-        if let Some(session) = session.as_ref()
+-            && let Some(brain) = self.nanocode_brain(session)
+-        {
++        let metadata = user_metadata(messages);
++        if let Some(brain) = self.nanocode_brain(session) {
+             return Some(
+-                self.submit_brain_steer(&brain, thread_key, session, input_lines)
++                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata)
+                     .await,
+             );
+         }
+@@ -3107,10 +3216,14 @@ impl SessionRuntime {
+             })
+         };
+ 
+-        let input_lines = match session
+-            .as_ref()
+-            .and_then(|session| self.persona_model(session))
+-        {
++        let running = self
++            .steer_requester(thread_key, std::iter::once(&execution.metadata))
++            .await;
++        let incoming = self.steer_requester(thread_key, metadata).await;
++        if !matches!((running, incoming), (Ok(a), Ok(b)) if a == b) {
++            return failed(SteeringStatus::NotDelivered, &execution.execution_id);
++        }
++        let input_lines = match self.persona_model(session) {
+             Some(model) => input_lines_with_persona_model(input_lines, model),
+             None => input_lines,
+         };
+@@ -6754,6 +6867,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
+ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
+     match error {
+         SessionRuntimeError::BadRequest(_) => "bad_request",
++        SessionRuntimeError::ForeignRequester => "foreign_requester",
+         SessionRuntimeError::UserInput(_) => "user_input",
+         SessionRuntimeError::ShuttingDown => "shutting_down",
+         SessionRuntimeError::Store(_) => "store",
+@@ -7496,6 +7610,34 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
+     Some(context)
+ }
+ 
++fn speaker_field<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
++    metadata
++        .get(key)?
++        .as_str()
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++}
++
++const SPEAKER_FIELDS: [&str; 4] = [
++    "requester_principal_foreign_id",
++    "slack_user_id",
++    "aad_object_id",
++    "user_id",
++];
++
++fn has_speaker(metadata: &Value) -> bool {
++    SPEAKER_FIELDS
++        .iter()
++        .any(|key| speaker_field(metadata, key).is_some())
++}
++
++fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Value> {
++    messages
++        .iter()
++        .filter(|m| m.role == MessageRole::User)
++        .map(|m| &m.metadata)
++}
++
+ fn steering_input_lines(
+     thread_key: &ThreadKey,
+     messages: &[SessionMessageInput],
+@@ -8262,6 +8404,8 @@ pub enum SessionRuntimeError {
+     SystemPrompt(String),
+     #[error(transparent)]
+     UserInput(#[from] UserInputError),
++    #[error("requester does not own this personal session")]
++    ForeignRequester,
+     #[error("control plane is shutting down")]
+     ShuttingDown,
+     #[error(transparent)]
+@@ -9177,6 +9321,7 @@ mod tests {
+                 &thread_key,
+                 &session,
+                 vec![nanocode_steer_line(&thread_key)],
++                std::iter::once(&json!({})),
+             )
+             .await;
+         assert_eq!(steered.status, SteeringStatus::Delivered);
+@@ -9227,6 +9372,7 @@ mod tests {
+                     &thread_key,
+                     &session,
+                     vec![nanocode_steer_line(&thread_key)],
++                    std::iter::once(&json!({})),
+                 )
+                 .await;
+             assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
+@@ -9261,6 +9407,7 @@ mod tests {
+                 &thread_key,
+                 &session,
+                 vec![nanocode_steer_line(&thread_key)],
++                std::iter::once(&json!({})),
+             )
+             .await;
+         assert_eq!(outcome.status, SteeringStatus::Delivered);
+@@ -9288,6 +9435,7 @@ mod tests {
+                 &thread_key,
+                 &session,
+                 vec![nanocode_steer_line(&thread_key)],
++                std::iter::once(&json!({})),
+             )
+             .await;
+         assert_eq!(outcome.status, SteeringStatus::NotDelivered);
+@@ -9484,6 +9632,10 @@ mod tests {
+         labels: std::collections::BTreeMap<String, String>,
+     ) -> centaur_iron_control::Principal {
+         centaur_iron_control::Principal {
++            kind: "slack_channel".to_owned(),
++            slack_user_id: None,
++            slack_team_id: None,
++            console_user_id: None,
+             id: "prn_test".to_owned(),
+             foreign_id: Some("slack-channel-t-c".to_owned()),
+             name: "Test".to_owned(),
+@@ -11140,6 +11292,10 @@ mod adoption_tests {
+ 
+     fn test_principal(id: &str) -> Principal {
+         Principal {
++            kind: "slack_channel".to_owned(),
++            slack_user_id: None,
++            slack_team_id: None,
++            console_user_id: None,
+             id: id.to_owned(),
+             foreign_id: Some("test".to_owned()),
+             name: "Test".to_owned(),
+@@ -13412,6 +13568,212 @@ mod adoption_tests {
+             .expect("execute session")
+     }
+ 
++    #[tokio::test]
++    async fn steer_resolves_one_speaker_read_only_for_both_backends() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let Some((registrar, _)) = console_registrar().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let team = format!(
++            "T{}",
++            uuid::Uuid::new_v4().simple().to_string()[..10].to_uppercase()
++        );
++        let key = ThreadKey::parse(format!("slack:{team}:C12345678:1")).unwrap();
++        let message = |user: &str| SessionMessageInput {
++            role: MessageRole::User,
++            client_message_id: None,
++            parts: vec![json!({"type":"text","text":"hi"})],
++            metadata: json!({"slack_user_id":user,"slack_team_id":team,"slack_home_team_id":team}),
++        };
++        let ada = message("U12345678");
++        let grace = message("U87654321");
++        let speaker = registrar
++            .register_requester(key.as_str(), Some(&ada.metadata))
++            .await
++            .unwrap()
++            .unwrap();
++        let fake = crate::fake_brain::FakeBrain::start().await;
++        fake.set_thread_status(json!({"running":"exe_active","queued":[]}));
++        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
++        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
++        let (io, _stdout, stdin) = mock_io();
++        backend.push_io(io).await;
++        let runtime = runtime_with_registrar(&store, backend, registrar.clone())
++            .with_brain(Some(Arc::new(brain)));
++        runtime
++            .create_or_get_session(
++                &key,
++                &HarnessType::Nanocode,
++                None,
++                None,
++                HarnessConflictPolicy::Reject,
++            )
++            .await
++            .unwrap();
++        let steer = async |messages: &[SessionMessageInput]| {
++            runtime
++                .append_messages_with_steering(&key, messages)
++                .await
++                .unwrap()
++                .steering
++                .unwrap()
++        };
++        let refused = |id: &str| SteeringOutcome {
++            status: SteeringStatus::NotDelivered,
++            execution_id: Some(id.to_owned()),
++        };
++        // Neither author has a principal. Comparing only resolved ids would fold them together.
++        let mixed = [grace.clone(), message("U98765432")];
++        assert_eq!(steer(&mixed).await, refused("exe_active"));
++        let unknown = SessionMessageInput {
++            metadata: json!({"requester_principal_foreign_id":"console-user-missing"}),
++            ..ada.clone()
++        };
++        assert_eq!(steer(&[unknown]).await, refused("exe_active"));
++        assert!(fake.recorded_turns().is_empty());
++        assert_eq!(
++            steer(std::slice::from_ref(&ada)).await.status,
++            SteeringStatus::Delivered
++        );
++        assert_eq!(fake.recorded_turns()[0].body["requester"], speaker.id);
++        fake.reject_turns(409, "different requester");
++        assert_eq!(
++            steer(std::slice::from_ref(&grace)).await,
++            refused("exe_active")
++        );
++        assert_eq!(fake.recorded_turns().len(), 2);
++        assert!(
++            registrar
++                .resolve_requester(key.as_str(), Some(&grace.metadata), false)
++                .await
++                .unwrap()
++                .is_none()
++        );
++
++        store
++            .switch_session_harness(&key, &HarnessType::Codex)
++            .await
++            .unwrap();
++        let id = execute_with_metadata(&runtime, &key, ada.metadata.clone())
++            .await
++            .execution_id;
++        assert_eq!(steer(&[grace]).await, refused(&id));
++        assert_eq!(steer(&mixed).await, refused(&id));
++        assert_eq!(steer(&[ada]).await.status, SteeringStatus::Delivered);
++        // The first line after the kickoff belongs to Ada, with no earlier
++        // rejected message leaking into the pipe.
++        use tokio::io::AsyncBufReadExt;
++        let mut lines = tokio::io::BufReader::new(stdin).lines();
++        lines.next_line().await.unwrap().unwrap();
++        let line = lines.next_line().await.unwrap().unwrap();
++        let delivered: Value = serde_json::from_str(&line).unwrap();
++        assert_eq!(
++            delivered["trace_metadata"]["metadata"]["slack_user_id"],
++            "U12345678"
++        );
++        store.complete_execution(&id).await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn personal_thread_rejects_foreign_execute_and_append_before_storage() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let Some((registrar, console)) = console_registrar().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let suffix = uuid::Uuid::new_v4().simple().to_string();
++        let key =
++            ThreadKey::parse(format!("slack:bot:helper:T12345678:D12345678:{suffix}")).unwrap();
++        let runtime = runtime_with_registrar(
++            &store,
++            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
++            registrar.clone(),
++        );
++        let session = runtime
++            .create_or_get_session(
++                &key,
++                &HarnessType::Codex,
++                None,
++                Some(json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})),
++                HarnessConflictPolicy::Reject,
++            )
++            .await
++            .unwrap()
++            .session;
++        runtime
++            .check_personal_owner(
++                &session,
++                [&json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})].into_iter(),
++            )
++            .await
++            .unwrap();
++        for metadata in [
++            json!({"slack_user_id":"U87654321","slack_team_id":"T12345678"}),
++            json!({"slack_user_id":"U12345678","slack_team_id":"T87654321"}),
++            json!({"requester_principal_foreign_id":"console-user-other"}),
++        ] {
++            let input = ExecuteSessionInput {
++                metadata: Some(metadata.clone()),
++                input_lines: vec!["{}".into()],
++                idempotency_key: None,
++                idle_timeout_ms: None,
++                max_duration_ms: None,
++            };
++            assert!(matches!(
++                runtime.enqueue_session_execution(&key, input.clone()).await,
++                Err(SessionRuntimeError::ForeignRequester)
++            ));
++            assert!(matches!(
++                runtime.execute_session(&key, input).await,
++                Err(SessionRuntimeError::ForeignRequester)
++            ));
++            let message = SessionMessageInput {
++                role: MessageRole::User,
++                client_message_id: None,
++                parts: vec![],
++                metadata,
++            };
++            assert!(matches!(
++                runtime
++                    .append_messages_with_steering(&key, &[message])
++                    .await,
++                Err(SessionRuntimeError::ForeignRequester)
++            ));
++        }
++        assert!(store.list_messages(&key).await.unwrap().is_empty());
++        assert!(
++            store
++                .latest_execution_for_thread(&key)
++                .await
++                .unwrap()
++                .is_none()
++        );
++
++        // Distinct Console and DM principals may belong to the same human.
++        let user = centaur_console_db::system_user_id(&console).await.unwrap();
++        let console_id = format!("console-user-{suffix}");
++        sqlx::query("INSERT INTO principals (kind, foreign_id, console_user_id, created_by_id, created_at, updated_at)
++                     VALUES ('console_user', $1, $2, $2, now(), now())")
++            .bind(&console_id).bind(user).execute(&console).await.unwrap();
++        let mut owner = registrar.get_principal(&console_id).await.unwrap();
++        let linked = json!({"requester_principal_foreign_id": console_id});
++        let stranger = json!({"requester_principal_foreign_id": "console-user-absent"});
++        for kind in ["console_user", "user", "slack_dm"] {
++            owner.kind = kind.into();
++            runtime.check_speaker(&key, &owner, &linked).await.unwrap();
++            assert!(matches!(
++                runtime.check_speaker(&key, &owner, &stranger).await,
++                Err(SessionRuntimeError::ForeignRequester)
++            ));
++            owner.id = "prn_other".into();
++        }
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn non_slack_execute_binds_no_requester() {
+         let Some(store) = test_store().await else {
