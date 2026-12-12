@@ -332,6 +332,17 @@ async fn call_tool(
             &[],
             DEFAULT_TOOL_OUTPUT_TOKENS,
         );
+        // The SDK now floors short non-TTY waits at four seconds. A hand
+        // must honor exec_command's requested yield before returning the
+        // session ID. Leave write_stdin polling and patch validation alone.
+        let context = if name == "exec_command" {
+            context.with_tool_settings(nanocode::tool_contract::ToolSettings {
+                min_wait_ms: Some(0),
+                ..nanocode::tool_contract::ToolSettings::DEFAULT
+            })
+        } else {
+            context
+        };
         tool.execute(input, context).await
     });
     let response = match AbortOnDrop(handle).await {

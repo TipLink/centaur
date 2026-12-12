@@ -16,9 +16,8 @@ use std::{
 };
 
 use centaur_codemode_protocol::wire::HandTarget;
-use nanocode::{
-    tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
-    turnlog::{EffectClass, Effects},
+use nanocode::tool_contract::{
+    Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -26,7 +25,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::{
-    codemode::{self, AbortOnDrop, HandsToken, Turns},
+    codemode::{AbortOnDrop, HandsToken, Turns},
     http::{self, Reply},
 };
 
@@ -69,14 +68,6 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |Git uses HTTPS, and the hand's proxy adds this conversation's credentials on the wire. Never put tokens in commands or files."#;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-
-/// How the session log treats the hand tool. Checkout acts on the pool, whose
-/// effects a crash cannot take back, so its call is committed before it runs
-/// and an interrupted call is recorded as unknown. Checking out again is
-/// always safe: it returns the thread's live hand.
-pub fn effects() -> Effects {
-    codemode::effects().declare(CHECKOUT, EffectClass::External)
-}
 
 /// The brain's hand configuration, from its environment.
 pub fn from_env() -> Result<Option<Arc<Hands>>, Error> {

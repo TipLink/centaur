@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "1abfa4da766d9f4c33ca7471fe4b1d6a314b7ab4",
+  "result_tree": "4cebecdd298746620a1f07f4bc0342dfa06d3372",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -175,6 +175,10 @@
     {
       "file": "0043-unified-sandbox-requester-and-live-turn-gate.patch",
       "sha256": "fbec13695b5d0b4ed5442fb0dc4e809ef36d6e605e6d46689a3aef9b7c3de10c"
+    },
+    {
+      "file": "0044-nanocode-session-checkpoints.patch",
+      "sha256": "a429a0d5949152b7b83bb6676fadbbc9190dcc10be9b9858f0779e4cc6ee3f12"
     }
   ]
 }

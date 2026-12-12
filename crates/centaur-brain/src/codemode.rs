@@ -28,7 +28,6 @@ use centaur_codemode_protocol::{
 use nanocode::{
     session_host::TurnState,
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
-    turnlog::{EffectClass, Effects, OneLog},
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -130,19 +129,6 @@ impl Kind {
             .find(|spec| spec.name == self.name())
             .expect("the protocol defines every Code Mode tool")
     }
-}
-
-/// How the session log treats each tool. nanocode looks a call's class up by
-/// tool name when it runs (undeclared tools are `External`). Search and load
-/// only read the catalog, so they get no log row and are simply re-run on
-/// resume. A cell can act on the world: its call is committed to the log
-/// before it runs, and a turn resumed after a crash mid-cell records that
-/// call's outcome as unknown instead of running it again.
-pub fn effects() -> Effects {
-    Effects::default()
-        .declare(tools::SEARCH, EffectClass::None)
-        .declare(tools::LOAD, EffectClass::None)
-        .declare(tools::EXECUTE, EffectClass::External)
 }
 
 /// Calls the executor for every thread's tools.
@@ -386,8 +372,7 @@ pub struct CentaurTool {
 }
 
 /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
-/// it in the turn's own nanocode metadata, so it is stored, resumed, and
-/// retired with that turn and no other.
+/// it in the turn's metadata and reads it only while that turn is running.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnToken {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,7 +429,7 @@ pub trait Turns: Send + Sync {
     fn running(&self) -> RunningFuture<'_>;
 }
 
-impl Turns for OneLog {
+impl Turns for crate::worker::ThreadLog {
     fn running(&self) -> RunningFuture<'_> {
         Box::pin(async move {
             #[derive(Default, Deserialize)]
@@ -964,37 +949,6 @@ pub(crate) mod tests {
             assert_eq!(output.output.structured_result(), json!(UNAVAILABLE));
         }
         assert!(seen.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn the_session_log_journals_only_cells() {
-        use nanocode::turnlog::{MemoryLog, Policy};
-        let runtime = nanocode_executor::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let policy = Policy {
-                effects: effects(),
-                ..Policy::default()
-            };
-            let session_id = uuid::Uuid::now_v7().to_string();
-            let logs = crate::worker::thread_logs(Arc::new(MemoryLog::new()));
-            let parts = crate::worker::open_turnlog(&logs, &session_id, &policy)
-                .await
-                .unwrap();
-            assert_eq!(parts.gate.effect(tools::SEARCH), EffectClass::None);
-            assert_eq!(parts.gate.effect(tools::LOAD), EffectClass::None);
-            assert_eq!(parts.gate.effect(tools::EXECUTE), EffectClass::External);
-            assert!(parts.gate.effect(tools::EXECUTE).needs_row());
-            assert!(!parts.gate.effect(tools::SEARCH).needs_row());
-            // The first store in the process starts nanocode's shared store
-            // runtime from a task on this runtime. Wait for the store to answer
-            // so that task runs before this runtime drops; otherwise later
-            // stores in this test binary report "shared durability store
-            // stopped".
-            assert!(parts.store.summary(&session_id).await.unwrap().is_none());
-        });
     }
 
     #[test]
