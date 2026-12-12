@@ -902,16 +902,19 @@ impl SessionRuntime {
         if !matches!(owner.kind.as_str(), "slack_dm" | "console_user" | "user") {
             return Ok(());
         }
-        // DM senders never get a supplemental requester. Compare their
-        // workspace and user directly, even on named-bot DM keys.
-        if let Some(user) = speaker_field(metadata, "slack_user_id") {
+        // A Console owner may have Slack identity on a separate principal.
+        // Only a trusted requester can prove ownership without a direct match.
+        let requester = speaker_field(metadata, "requester_principal_foreign_id");
+        if let Some(user) = speaker_field(metadata, "slack_user_id")
+            && (owner.slack_user_id.is_some() || requester.is_none())
+        {
             if owner.slack_user_id.as_deref() != Some(user)
                 || owner.slack_team_id.is_none()
                 || owner.slack_team_id.as_deref() != speaker_field(metadata, "slack_team_id")
             {
                 return Err(SessionRuntimeError::ForeignRequester);
             }
-            if speaker_field(metadata, "requester_principal_foreign_id").is_none() {
+            if requester.is_none() {
                 return Ok(());
             }
         }
@@ -1407,9 +1410,29 @@ impl SessionRuntime {
             let mut harness_switched = false;
             let mut session_metadata = default_metadata(metadata);
             let proxy_labels = proxy_labels_from_session_metadata(thread_key, &session_metadata);
-            let registered_principal = match principal_foreign_id {
-                Some(foreign_id) => self.iron_control.get_principal(foreign_id).await?,
-                None => {
+            // Check the very record we bind. Never derive or provision an app owner.
+            let app_owner = thread_key.app_user_principal();
+            let registered_principal = match (app_owner, principal_foreign_id) {
+                (Some(_), None) => return Err(SessionRuntimeError::ForeignRequester),
+                (Some(oid), Some(foreign_id)) => {
+                    let principal = match self.iron_control.get_principal(foreign_id).await {
+                        Err(error) if error.is_not_found() => {
+                            return Err(SessionRuntimeError::ForeignRequester);
+                        }
+                        result => result?,
+                    };
+                    if principal.id != oid
+                        || !matches!(
+                            principal.kind.as_str(),
+                            "slack_dm" | "console_user" | "user"
+                        )
+                    {
+                        return Err(SessionRuntimeError::ForeignRequester);
+                    }
+                    principal
+                }
+                (None, Some(foreign_id)) => self.iron_control.get_principal(foreign_id).await?,
+                (None, None) => {
                     self.iron_control
                         .register_session(
                             thread_key.as_str(),
@@ -1430,7 +1453,21 @@ impl SessionRuntime {
             // flags cannot change or invalidate an existing thread. Its
             // context is resolved once from the post-create session below.
             let existing = match self.store.get_session(thread_key).await {
-                Ok(session) => Some((session.persona_id, session.harness_type)),
+                Ok(session) => {
+                    // Reject a conflicting app binding before a harness restart can mutate it.
+                    if let (Some(requested), Some(existing)) =
+                        (app_owner, session.iron_control_principal)
+                        && existing != requested
+                    {
+                        return Err(SessionStoreError::PrincipalConflict {
+                            thread_key: thread_key.to_string(),
+                            existing,
+                            requested: requested.to_owned(),
+                        }
+                        .into());
+                    }
+                    Some((session.persona_id, session.harness_type))
+                }
                 Err(SessionStoreError::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
             };
@@ -13761,6 +13798,41 @@ mod adoption_tests {
                      VALUES ('console_user', $1, $2, $2, now(), now())")
             .bind(&console_id).bind(user).execute(&console).await.unwrap();
         let mut owner = registrar.get_principal(&console_id).await.unwrap();
+        let app = ThreadKey::parse(format!("app:user:{}:thread", owner.id)).unwrap();
+        let alice = json!({"requester_principal_foreign_id": console_id,
+                           "slack_user_id":"U12345678", "slack_team_id":"T12345678"});
+        let mut bob = alice.clone();
+        let other = registrar
+            .get_principal(session.iron_control_principal.as_deref().unwrap())
+            .await
+            .unwrap();
+        bob["requester_principal_foreign_id"] = json!(other.foreign_id.unwrap());
+        runtime.check_speaker(&app, &owner, &alice).await.unwrap();
+        for foreign in [
+            bob,
+            json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"}),
+        ] {
+            assert!(matches!(
+                runtime.check_speaker(&app, &owner, &foreign).await,
+                Err(SessionRuntimeError::ForeignRequester)
+            ));
+        }
+        let mut slack = owner.clone();
+        slack.slack_user_id = Some("U12345678".into());
+        slack.slack_team_id = Some("T12345678".into());
+        for kind in ["slack_dm", "user"] {
+            slack.kind = kind.into();
+            runtime.check_speaker(&app, &slack, &alice).await.unwrap();
+            for field in ["slack_team_id", "slack_user_id"] {
+                let mut wrong = alice.clone();
+                wrong[field] = json!("other");
+                assert!(matches!(
+                    runtime.check_speaker(&app, &slack, &wrong).await,
+                    Err(SessionRuntimeError::ForeignRequester)
+                ));
+            }
+        }
+
         let linked = json!({"requester_principal_foreign_id": console_id});
         let stranger = json!({"requester_principal_foreign_id": "console-user-absent"});
         for kind in ["console_user", "user", "slack_dm"] {

@@ -556,7 +556,11 @@ describe('session event streaming', () => {
       ])
     ).toEqual(['delivered to sbx-1', 'session.output.line'])
     expect(
-      await run([sandboxReady, ['session.execution_completed', { result_text: 'done' }]])
+      await run([
+        ['session.user_message', { execution_id: 'exec-1', text: 'hi', steered: false }],
+        sandboxReady,
+        ['session.execution_completed', { result_text: 'done' }]
+      ])
     ).toEqual(['delivered to sbx-1', 'session.execution_completed'])
     // The sandbox named is the one this execution ran in.
     expect(

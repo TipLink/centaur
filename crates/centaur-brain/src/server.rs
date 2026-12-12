@@ -908,12 +908,16 @@ mod tests {
     }
 
     async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
+        events_after(brain, thread, execution_id, 0).await
+    }
+
+    async fn events_after(brain: &Brain, thread: &str, execution_id: &str, cursor: u64) -> String {
         tokio::time::timeout(
             Duration::from_secs(60),
             brain
                 .client
                 .get(format!(
-                    "{}/v1/threads/{thread}/events?execution_id={execution_id}",
+                    "{}/v1/threads/{thread}/events?execution_id={execution_id}&after_event_id={cursor}",
                     brain.url
                 ))
                 .header(AUTHORIZATION, brain.auth_header(thread))
@@ -925,6 +929,71 @@ mod tests {
         .await
         .expect("the turn ends")
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn user_message_replays_once_with_only_public_fields() {
+        let (brain, _, _) = brain_with_cells(None).await;
+        let thread = "app:user:prn_ada:one";
+        let (token, _) = brain.token(thread, now());
+        let turn = json!({
+            "request_id":"exe_1", "tool_token":token,
+            "input_line":{"type":"user","client_user_message_id":"client-1",
+                          "message":{"content":[{"type":"text","text":"hello"}]}},
+            "metadata":{"source":"app","platform":"slack","principal_id":"prn_ada",
+                "slack_user_id":"U1","slack_team_id":"T1","slack_display_name":"Ada",
+                "user_id":"", "user_name":42,
+                "authorization":"private", "tool_token":"private", "hands_token":"private",
+                "requester_principal_foreign_id":"private", "unknown":"private",
+                "slack_user_email":"private", "console_user_email":"private"}
+        });
+        assert_eq!(
+            brain.submit_body(thread, turn.clone()).await.1["created"],
+            true
+        );
+        assert_eq!(brain.submit_body(thread, turn).await.1["created"], false);
+        let stream = events(&brain, thread, "exe_1").await;
+        let (first, rest) = stream.split_once("\n\n").unwrap();
+        assert!(first.contains("event: session.user_message"));
+        assert!(
+            rest.split_once("\n\n")
+                .unwrap()
+                .0
+                .contains("event: session.execution_started")
+        );
+        assert!(!rest.contains("event: session.user_message"));
+        let data = first
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let mut payload: Value = serde_json::from_str(data).unwrap();
+        assert!(
+            payload
+                .as_object_mut()
+                .unwrap()
+                .remove("created_at_ms")
+                .unwrap()
+                .is_u64()
+        );
+        assert_eq!(
+            payload,
+            json!({
+                "execution_id":"exe_1","thread_key":thread,"text":"hello","steered":false,
+                "client_user_message_id":"client-1","source":"app","platform":"slack",
+                "principal_id":"prn_ada","slack_user_id":"U1","slack_team_id":"T1","slack_display_name":"Ada"
+            })
+        );
+        let event_ids = |s: &str| {
+            s.lines()
+                .filter_map(|line| line.strip_prefix("id: "))
+                .map(|id| id.parse::<u64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let ids = event_ids(&stream);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        let replay = events_after(&brain, thread, "exe_1", ids[0]).await;
+        assert_eq!(event_ids(&replay), ids[1..]);
+        assert!(!replay.contains("event: session.user_message"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -977,8 +1046,35 @@ mod tests {
             assert_eq!(status, 200, "{body}");
             assert_eq!(body["created"], true);
             assert_eq!(body["steered"], true);
+            // A folded steer has no execution stream of its own. Follow the session.
+            let mut response = brain
+                .client
+                .get(format!("{}/v1/threads/{thread}/events", brain.url))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap();
             gate.add_permits(2);
-            events(&brain, thread, "exe_1").await;
+            let mut stream = String::new();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !stream.contains("event: session.execution_completed") {
+                    let chunk = response.chunk().await.unwrap().unwrap();
+                    stream.push_str(std::str::from_utf8(&chunk).unwrap());
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                stream.matches("event: session.execution_started").count(),
+                1
+            );
+            assert_eq!(stream.matches("event: session.user_message").count(), 2);
+            let steer = stream
+                .split("\n\n")
+                .find(|frame| frame.contains("exe_2"))
+                .unwrap();
+            assert!(steer.contains("event: session.user_message"));
+            assert!(steer.contains(r#""steered":true"#));
         }
     }
 
