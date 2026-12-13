@@ -25,7 +25,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::{
-    codemode::{AbortOnDrop, HandsToken, Turns},
+    codemode::{AbortOnDrop, ExecutionLock, HandsToken, Turns, acquire},
     http::{self, Reply},
 };
 
@@ -147,9 +147,10 @@ pub struct ThreadHands {
 
 impl ThreadHands {
     /// The `centaur_hand_checkout` tool, registered direct-only on the thread.
-    pub fn tool(self: &Arc<Self>) -> CheckoutTool {
+    pub fn tool(self: &Arc<Self>, execution: Option<ExecutionLock>) -> CheckoutTool {
         CheckoutTool {
             thread: Arc::clone(self),
+            execution,
         }
     }
 
@@ -305,15 +306,21 @@ fn checkout_text(lease: &Lease) -> String {
 
 pub struct CheckoutTool {
     thread: Arc<ThreadHands>,
+    execution: Option<ExecutionLock>,
+}
+
+pub(super) fn checkout_spec() -> centaur_codemode_protocol::tools::ToolSpec {
+    centaur_codemode_protocol::tools::ToolSpec {
+        name: CHECKOUT,
+        description: "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
+        input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+    }
 }
 
 impl Tool for CheckoutTool {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition::function(
-            CHECKOUT,
-            "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        )
+        let spec = checkout_spec();
+        ToolDefinition::function(spec.name, spec.description, spec.input_schema)
     }
 
     fn execute<'life0, 'life1, 'async_trait>(
@@ -335,6 +342,7 @@ impl Tool for CheckoutTool {
                     "Invalid arguments for {CHECKOUT}: {error}"
                 )));
             }
+            let slot = acquire(&self.execution).await;
             let token = match self.thread.log.running().await {
                 Ok(Some(running)) => running.hands_token,
                 Ok(None) => None,
@@ -351,11 +359,10 @@ impl Tool for CheckoutTool {
                 return Ok(ToolOutput::error(EXPIRED));
             }
             let thread = Arc::clone(&self.thread);
-            let task = self
-                .thread
-                .hands
-                .runtime
-                .spawn(async move { thread.checkout(&token).await });
+            let task = self.thread.hands.runtime.spawn(async move {
+                let _slot = slot;
+                thread.checkout(&token).await
+            });
             Ok(match AbortOnDrop(task).await {
                 Ok(Ok(text)) => ToolOutput::text(text),
                 Ok(Err(message)) => ToolOutput::error(message),

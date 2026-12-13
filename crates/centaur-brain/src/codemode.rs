@@ -22,8 +22,7 @@ use centaur_codemode_protocol::{
     token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{
-        CellCode, EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH,
-        SearchRequest,
+        EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
     },
 };
 use nanocode::{
@@ -132,10 +131,21 @@ impl Kind {
     }
 }
 
+/// One per Codex thread. Move the guard into the spawned task so a cancelled
+/// wait releases its slot only when the local task has actually stopped.
+pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<()>>;
+
+pub(super) async fn acquire(
+    lock: &Option<ExecutionLock>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    match lock {
+        Some(lock) => Some(lock.clone().lock_owned().await),
+        None => None,
+    }
+}
+
 /// Calls the executor for every thread's tools.
-#[derive(Clone)]
 pub struct CodeMode {
-    methods: Option<Vec<String>>,
     endpoints: Endpoints,
     client: reqwest::Client,
     runtime: tokio::runtime::Handle,
@@ -152,18 +162,10 @@ impl CodeMode {
             .connect_timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
-            methods: None,
             endpoints,
             client,
             runtime,
         })
-    }
-
-    pub fn restricted(&self, methods: Vec<String>) -> Self {
-        Self {
-            methods: Some(methods),
-            ..self.clone()
-        }
     }
 
     /// The three tools, bound to one thread. `log` is the thread's session
@@ -177,12 +179,14 @@ impl CodeMode {
         log: &Arc<dyn Turns>,
         hands: Option<Arc<crate::hands::ThreadHands>>,
         tracer: Option<Arc<crate::otel::ThreadTracer>>,
+        execution: Option<&ExecutionLock>,
     ) -> Vec<CentaurTool> {
         Kind::ALL
             .into_iter()
             .map(|kind| CentaurTool {
                 code_mode: Arc::clone(self),
                 kind,
+                execution: execution.filter(|_| kind == Kind::Execute).cloned(),
                 spec: kind.spec(),
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
@@ -193,12 +197,20 @@ impl CodeMode {
     }
 
     /// Run one call on the tokio runtime, from any executor.
-    async fn run(self: &Arc<Self>, kind: Kind, turn: Turn, call_id: &str, args: Value) -> Rendered {
+    async fn run(
+        self: &Arc<Self>,
+        kind: Kind,
+        turn: Turn,
+        call_id: &str,
+        args: Value,
+        slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Rendered {
         let this = Arc::clone(self);
         let call_id = call_id.to_owned();
-        let task = self
-            .runtime
-            .spawn(async move { this.call(kind, &turn, &call_id, args).await });
+        let task = self.runtime.spawn(async move {
+            let _slot = slot;
+            this.call(kind, &turn, &call_id, args).await
+        });
         match AbortOnDrop(task).await {
             Ok(rendered) => rendered,
             Err(error) => Rendered::error(format!("The Code Mode call did not finish: {error}")),
@@ -299,13 +311,7 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let body = ExecRequest {
-                    code: match &self.methods {
-                        Some(methods) => CellCode::Restricted {
-                            source: code,
-                            methods: methods.clone(),
-                        },
-                        None => CellCode::Plain(code),
-                    },
+                    code,
                     cell_id: call_id.to_owned(),
                     hand: turn.hand.clone(),
                 };
@@ -381,6 +387,7 @@ impl<T> Drop for AbortOnDrop<T> {
 pub struct CentaurTool {
     code_mode: Arc<CodeMode>,
     kind: Kind,
+    execution: Option<ExecutionLock>,
     spec: ToolSpec,
     thread_key: String,
     log: Arc<dyn Turns>,
@@ -508,6 +515,7 @@ impl Tool for CentaurTool {
         let call_id = context.call_id().to_owned();
         let args = input.decode_json::<Value>();
         Box::pin(async move {
+            let slot = acquire(&self.execution).await;
             // Read here, on nanocode's executor, where the session log lives.
             let running = match self.log.running().await {
                 Ok(Some(running)) => running,
@@ -538,7 +546,11 @@ impl Tool for CentaurTool {
                 traceparent,
             };
             let rendered = match args {
-                Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
+                Ok(args) => {
+                    self.code_mode
+                        .run(self.kind, turn, &call_id, args, slot)
+                        .await
+                }
                 Err(error) => Rendered::error(format!(
                     "Invalid arguments for {}: {error}",
                     self.kind.name()
@@ -642,6 +654,43 @@ pub(crate) mod tests {
             let running = self.0.clone();
             Box::pin(async move { Ok(running) })
         }
+    }
+
+    #[tokio::test]
+    async fn codex_orders_checkout_and_cells_but_not_catalog_tools() {
+        // With no running turn the handler refuses immediately, unless it is
+        // waiting for the thread's slot. No HTTP call or timer is involved.
+        let turns: Arc<dyn Turns> = Arc::new(Fixed(None));
+        let code = code_mode("http://localhost");
+        let hands = Arc::new(
+            crate::hands::Hands::new("http://localhost", tokio::runtime::Handle::current())
+                .unwrap(),
+        );
+        let slot = Arc::new(tokio::sync::Mutex::new(()));
+        let active = slot.lock().await;
+        let tools = code.tools("one", &turns, None, None, Some(&slot));
+        let checkout = hands
+            .thread("one", Arc::clone(&turns))
+            .tool(Some(slot.clone()));
+        let input = || ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
+        let context = ToolContext::new("codex", "one", "call", &[], usize::MAX);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut cancelled = checkout.execute(input(), context);
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        for tool in &tools {
+            let mut call = tool.execute(input(), context);
+            assert_eq!(
+                call.as_mut().poll(&mut cx).is_pending(),
+                tool.kind() == Kind::Execute
+            );
+        }
+        let cell = tools.iter().find(|t| t.kind() == Kind::Execute).unwrap();
+        let mut next = cell.execute(input(), context);
+        drop(cancelled);
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(active);
+        assert!(next.as_mut().poll(&mut cx).is_ready());
+        assert!(slot.try_lock().is_ok());
     }
 
     #[tokio::test]
@@ -924,7 +973,7 @@ pub(crate) mod tests {
         hands: Option<Arc<crate::hands::ThreadHands>>,
         code: &str,
     ) -> ToolOutput {
-        let tools = code_mode.tools("thread-1", &turns, hands, None);
+        let tools = code_mode.tools("thread-1", &turns, hands, None, None);
         let input =
             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -1037,7 +1086,14 @@ pub(crate) mod tests {
         .await;
         let input = ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
         let context = ToolContext::new("luna", "session-1", "call-co", &[], usize::MAX);
-        assert!(thread.tool().execute(input, context).await.unwrap().success);
+        assert!(
+            thread
+                .tool(None)
+                .execute(input, context)
+                .await
+                .unwrap()
+                .success
+        );
         execute_on_nanocode(&code_mode, turns, Some(thread), "1").await;
 
         let seen = seen.lock().unwrap();

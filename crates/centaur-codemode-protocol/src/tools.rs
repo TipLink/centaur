@@ -86,16 +86,19 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: LOAD,
             description: concat!(
-                "Load a connector's full TypeScript declarations and JSDoc, for a connector found ",
-                "with `centaur_catalog_search`. Use it when the one-line signature from search is ",
-                "not enough to call the connector correctly."
+                "Load a connector's full TypeScript declarations and JSDoc when ",
+                "a `centaur_catalog_search` signature is insufficient."
             ),
             input_schema: json!({
                 "type": "object",
                 "required": ["tool"],
                 "additionalProperties": false,
                 "properties": {
-                    "tool": {"type": "string", "minLength": 1},
+                    "tool": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Copy the search result's `tool` field verbatim (connector name only).",
+                    },
                 },
             }),
         },
