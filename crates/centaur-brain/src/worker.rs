@@ -40,6 +40,7 @@ use crate::{
     blocks::{self, Input},
     codemode::{self, CodeMode, Turns},
     hands, otel, prompt,
+    responses_eval::{self, Arm, Experiment, Trial},
 };
 
 const PG_CONNECTIONS: usize = 8;
@@ -74,6 +75,7 @@ pub struct Config {
     pub thinking: String,
     pub codex_fast_models: Vec<String>,
     pub openai: OpenAi,
+    pub experiment: Option<Arc<Experiment>>,
     pub anthropic_base_url: Option<String>,
     pub anthropic_auth_mode: AnthropicAuthMode,
     pub gemini_base_url: Option<String>,
@@ -168,7 +170,7 @@ pub enum ThreadError {
 
 impl From<Error> for ThreadError {
     fn from(error: Error) -> Self {
-        if error.is::<LegacySession>() {
+        if error.is::<SessionConflict>() {
             Self::Conflict(error.to_string())
         } else {
             Self::Internal(error.to_string())
@@ -211,6 +213,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         thinking: config.thinking.parse()?,
         codex_fast_models: config.codex_fast_models,
         openai: config.openai,
+        experiment: config.experiment,
         anthropic_base_url: config.anthropic_base_url,
         anthropic_auth_mode: config.anthropic_auth_mode,
         gemini_base_url: config.gemini_base_url,
@@ -241,14 +244,14 @@ pub(crate) struct ThreadLogs {
 }
 
 #[derive(Debug)]
-struct LegacySession;
+struct SessionConflict(&'static str);
 
-impl std::fmt::Display for LegacySession {
+impl std::fmt::Display for SessionConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This thread uses an older session format. Start a new thread.")
+        f.write_str(self.0)
     }
 }
-impl std::error::Error for LegacySession {}
+impl std::error::Error for SessionConflict {}
 
 impl ThreadLogs {
     // Never resubmit a legacy turn against an empty inbox. The two stores
@@ -279,6 +282,7 @@ struct Brain {
     thinking: Thinking,
     codex_fast_models: Vec<String>,
     openai: OpenAi,
+    experiment: Option<Arc<Experiment>>,
     anthropic_base_url: Option<String>,
     anthropic_auth_mode: AnthropicAuthMode,
     gemini_base_url: Option<String>,
@@ -314,6 +318,7 @@ struct Thread {
     session_id: String,
     model: ModelSelection,
     initial: InitialSettings,
+    trial: Option<Trial>,
     inbox: TurnInbox<ThreadLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
@@ -533,9 +538,19 @@ impl Brain {
         open: Open,
         custom: Option<String>,
     ) -> Result<Option<Thread>, Error> {
-        let hands_on = self.hands.is_some();
+        let (trial, openai, code_mode) = match self
+            .experiment
+            .as_ref()
+            .and_then(|e| e.select(thread_key, &self.openai))
+        {
+            Some((trial, client, code_mode)) => (Some(trial), client, code_mode),
+            None => (None, self.openai.clone(), self.code_mode.clone()),
+        };
         if self.thread_logs.is_legacy(session_id).await? {
-            return Err(LegacySession.into());
+            return Err(SessionConflict(
+                "This thread uses an older session format. Start a new thread.",
+            )
+            .into());
         }
         let store = &self.thread_logs.store;
         let log = Arc::new(ThreadLog::new(
@@ -543,7 +558,7 @@ impl Brain {
             session_id,
             &self.thread_logs.migrated,
         ));
-        let (session_model, initial) = match first_settings(&log).await? {
+        let (session_model, initial) = match first_settings(&log, trial.as_ref()).await? {
             Some(settings) => settings,
             None => {
                 if store.summary(session_id).await?.is_some() {
@@ -562,6 +577,12 @@ impl Brain {
                 }
             }
         };
+        if let Some(trial) = &trial {
+            if session_model.as_codex().is_none() || session_model.as_str() != "gpt-6.3-astra" {
+                return Err(SessionConflict("Responses evaluation requires gpt-6.3-astra").into());
+            }
+            info!(thread_key, arm = ?trial.arm, "Astra Responses evaluation");
+        }
         if initial.service_tier == ServiceTier::Fast
             && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
         {
@@ -591,11 +612,10 @@ impl Brain {
         let hands = self
             .hands
             .as_ref()
+            .filter(|_| trial.is_none())
             .map(|hands| hands.thread(thread_key, Arc::clone(&turns)));
-        for tool in self
-            .code_mode
-            .tools(thread_key, &turns, hands.clone(), tracer.clone())
-        {
+        let hands_on = hands.is_some();
+        for tool in code_mode.tools(thread_key, &turns, hands.clone(), tracer.clone()) {
             tools = tools.tool(tool);
         }
         if let Some(hands) = &hands {
@@ -606,7 +626,7 @@ impl Brain {
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
         let mut builder = Nanocode::builder()
-            .openai(CodexHarness::new(self.openai.clone()).configure({
+            .openai(CodexHarness::new(openai).configure({
                 let instructions = Arc::clone(&instructions);
                 move |builder| {
                     Ok(builder
@@ -654,6 +674,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             model: session_model,
             initial,
+            trial,
             inbox,
             wake,
             driving: AtomicBool::new(false),
@@ -705,14 +726,12 @@ impl Thread {
         };
         // Tokens belong only to this turn. The SDK retains metadata for
         // idempotent retries, but only the running turn can use a token.
-        let mut metadata = json!({
-            "thread_key": thread_key,
-            "session": { "model": self.model, "thinking": self.initial.thinking, "service_tier": self.initial.service_tier },
-        });
+        let mut metadata =
+            session_metadata(thread_key, &self.model, &self.initial, self.trial.as_ref());
         if let Some(token) = tool_token {
             metadata["tool_token"] = json!(token);
         }
-        if let Some(token) = hands_token {
+        if let Some(token) = hands_token.filter(|_| self.trial.is_none()) {
             metadata["hands_token"] = json!(token);
         }
         if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
@@ -1355,11 +1374,31 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
     }
 }
 
+fn session_metadata(
+    key: &str,
+    model: &ModelSelection,
+    initial: &InitialSettings,
+    trial: Option<&Trial>,
+) -> Value {
+    let mut session = json!({
+        "model": model, "thinking": initial.thinking, "service_tier": initial.service_tier
+    });
+    if let Some(trial) = trial {
+        // A pre-evaluation brain requires "session". It must refuse to resume
+        // an unfinished trial without the cell restrictions after rollback.
+        session["responses_eval"] = json!(trial);
+        json!({"thread_key": key, "responses_eval_session": session})
+    } else {
+        json!({"thread_key": key, "session": session})
+    }
+}
+
 // The SDK lists a session only after its first checkpoint. SessionLog
 // already holds the accepted prompt and its effective settings before that,
 // even if the process exits before the driver starts.
 async fn first_settings(
     log: &ThreadLog,
+    trial: Option<&Trial>,
 ) -> Result<Option<(ModelSelection, InitialSettings)>, Error> {
     #[derive(serde::Deserialize)]
     struct Settings {
@@ -1367,9 +1406,12 @@ async fn first_settings(
         thinking: Thinking,
         #[serde(default)]
         service_tier: ServiceTier,
+        #[serde(default)]
+        responses_eval: Option<Trial>,
     }
     #[derive(serde::Deserialize)]
     struct Metadata {
+        #[serde(alias = "responses_eval_session")]
         session: Settings,
     }
     let page = log.page(0, 1).await?;
@@ -1382,6 +1424,11 @@ async fn first_settings(
         .ok_or("first session event has no turn")?;
     let first = log.turn(id).await?.ok_or("first session turn is missing")?;
     let Metadata { session } = serde_json::from_str(first.metadata.get())?;
+    if session.responses_eval.as_ref() != trial {
+        return Err(
+            SessionConflict("cannot change the evaluation profile of an existing thread").into(),
+        );
+    }
     Ok(Some((
         session.model,
         InitialSettings {
@@ -1448,7 +1495,7 @@ async fn check_restart_budget(
 
 /// Only Iron Proxy may attach the brokered bearer and matching account ID.
 /// Nanocode requires a host transport layer for gateway-managed auth.
-struct CodexProxy;
+struct CodexProxy(Arm);
 
 impl http::Layer for CodexProxy {
     fn send<'a>(
@@ -1468,8 +1515,14 @@ impl http::Layer for CodexProxy {
             .get("x-openai-internal-codex-responses-lite")
             .is_some_and(|value| value.as_bytes() == b"true")
         {
+            if self.0 != Arm::Lite {
+                return Box::pin(async {
+                    Err(http::Error::new("expected a Lite evaluation request"))
+                });
+            }
             return next.send(request);
         }
+        let arm = self.0;
         Box::pin(async move {
             let mut request = request;
             let compressed = match request
@@ -1482,12 +1535,19 @@ impl http::Layer for CodexProxy {
                 _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
             };
             let body = request.body.collect().await?;
-            let fixed = nanocode::platform::spawn_blocking(move || lite_body(&body, compressed))
-                .await
-                .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
-                .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
+            let fixed =
+                nanocode::platform::spawn_blocking(move || responses_body(&body, compressed, arm))
+                    .await
+                    .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
+                    .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
             if let Some(body) = fixed {
                 request.headers.remove("content-length");
+                if arm != Arm::Lite {
+                    request
+                        .headers
+                        .remove("x-openai-internal-codex-responses-lite");
+                    request.headers.remove("x-codex-beta-features");
+                }
                 request.body = body.into();
             }
             next.send(request).await
@@ -1497,7 +1557,7 @@ impl http::Layer for CodexProxy {
 
 // Nanocode 8c114a50 treats Centaur's named tools as direct tools, but Responses
 // Lite rejects parallel_tool_calls=true. Remove when the SDK gates it on Lite.
-fn lite_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>>, Error> {
+fn responses_body(body: &[u8], compressed: bool, arm: Arm) -> Result<Option<Vec<u8>>, Error> {
     #[derive(serde::Deserialize)]
     struct Options<'a> {
         #[serde(borrow)]
@@ -1513,17 +1573,21 @@ fn lite_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>>, Error> {
     } else {
         body.to_vec()
     };
-    let options: Options<'_> = serde_json::from_slice(&json)?;
-    let flag = options.parallel_tool_calls.get();
-    if flag != "true" {
-        return Ok(None);
+    if arm != Arm::Lite {
+        json = responses_eval::ordinary(&json, arm == Arm::OrdinaryOn)?;
+    } else {
+        let options: Options<'_> = serde_json::from_slice(&json)?;
+        let flag = options.parallel_tool_calls.get();
+        if flag != "true" {
+            return Ok(None);
+        }
+        // Borrow the parsed top-level token so tool schemas, prompts and numbers
+        // retain their exact bytes, even when they contain the same field name.
+        let range = json
+            .subslice_range(flag.as_bytes())
+            .ok_or("unbound Lite option")?;
+        json.splice(range, b"false".iter().copied());
     }
-    // Borrow the parsed top-level token so tool schemas, prompts and numbers
-    // retain their exact bytes, even when they contain the same field name.
-    let range = json
-        .subslice_range(flag.as_bytes())
-        .ok_or("unbound Lite option")?;
-    json.splice(range, b"false".iter().copied());
     if compressed {
         json = nanocode_zstd::compress(&json, 3)?;
     }
@@ -1531,6 +1595,14 @@ fn lite_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>>, Error> {
 }
 
 pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
+    client(base_url, mode, Arm::Lite)
+}
+
+pub(crate) fn client(
+    base_url: Option<&str>,
+    mode: CodexAuthMode,
+    arm: Arm,
+) -> Result<OpenAi, Error> {
     let builder = match mode {
         CodexAuthMode::ApiKey => {
             let key =
@@ -1551,7 +1623,7 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Open
                 .build()?;
             OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
                 .http_client(client)
-                .http_layer(CodexProxy)
+                .http_layer(CodexProxy(arm))
         }
     };
     // Explicit HTTPS selects full history replay for stateless Responses calls.
@@ -1805,7 +1877,7 @@ mod tests {
             body: Default::default(),
         };
         let send = async |req| {
-            CodexProxy
+            CodexProxy(Arm::Lite)
                 .send(req, http::Next::new(&Reject))
                 .await
                 .err()
@@ -1877,7 +1949,8 @@ mod tests {
                     .insert("content-length", encoded.len().to_string().parse().unwrap());
                 request.body = encoded.clone().into();
                 let capture = Capture(Mutex::new(None));
-                let _ = runtime.block_on(CodexProxy.send(request, http::Next::new(&capture)));
+                let _ = runtime
+                    .block_on(CodexProxy(Arm::Lite).send(request, http::Next::new(&capture)));
                 let sent = capture.0.into_inner().unwrap().unwrap();
                 let bytes = sent.body.as_bytes().unwrap();
                 if body == expected {
@@ -2119,7 +2192,7 @@ mod tests {
             let first = submission("first", Thinking::Medium);
             {
                 let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
-                assert!(first_settings(&log).await.unwrap().is_none());
+                assert!(first_settings(&log, None).await.unwrap().is_none());
                 assert!(matches!(
                     log.submit(&first).await.unwrap(),
                     Submitted::Accepted { .. }
@@ -2130,7 +2203,7 @@ mod tests {
             }
             let log = ThreadLog::new(Arc::clone(&logs.sql), id, &logs.migrated);
             for _ in 0..2 {
-                let settings = first_settings(&log).await.unwrap().unwrap();
+                let settings = first_settings(&log, None).await.unwrap().unwrap();
                 assert_eq!(settings.0.as_str(), "claude-fable-5-2");
                 assert_eq!(settings.1.thinking, Thinking::Medium);
                 assert_eq!(settings.1.service_tier, ServiceTier::Standard);
@@ -2147,6 +2220,58 @@ mod tests {
                 log.finish("first", TurnState::Completed, &Map::new())
                     .await
                     .unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn reopening_cannot_add_change_or_remove_an_evaluation() {
+        let runtime = nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let logs = thread_logs(None).await.unwrap();
+            let trial = |arm, method| {
+                serde_json::from_value::<Trial>(json!({"arm":arm,"methods":[method]})).unwrap()
+            };
+            let on = trial("ordinary_on", "demo.read");
+            let off = trial("ordinary_off", "demo.read");
+            let other = trial("ordinary_on", "demo.list");
+            for initial in [None, Some(&on)] {
+                let id = uuid::Uuid::now_v7().to_string();
+                let log = ThreadLog::new(Arc::clone(&logs.sql), id, &logs.migrated);
+                let mut turn = submission("first", Thinking::Medium);
+                let metadata = session_metadata(
+                    "slack:C123:eval-0123456789abcd",
+                    &parse_model("gpt-6.3-astra").unwrap(),
+                    &InitialSettings {
+                        thinking: Thinking::Medium,
+                        service_tier: ServiceTier::Fast,
+                    },
+                    initial,
+                );
+                #[derive(serde::Deserialize)]
+                struct Previous {
+                    #[serde(rename = "session")]
+                    _session: Value,
+                }
+                assert_eq!(
+                    serde_json::from_value::<Previous>(metadata.clone()).is_ok(),
+                    initial.is_none()
+                );
+                turn.metadata = to_raw_value(&metadata).unwrap();
+                log.submit(&turn).await.unwrap();
+                for next in [None, Some(&on), Some(&off), Some(&other)] {
+                    match first_settings(&log, next).await {
+                        Ok(Some(_)) => assert!(initial == next),
+                        Err(e) => {
+                            assert!(initial != next);
+                            assert!(matches!(ThreadError::from(e), ThreadError::Conflict(_)));
+                        }
+                        Ok(None) => panic!("missing durable settings"),
+                    }
+                }
             }
         });
     }

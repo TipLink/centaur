@@ -9,6 +9,7 @@ mod migrate;
 mod otel;
 mod projector;
 mod prompt;
+mod responses_eval;
 mod server;
 mod sessions;
 mod translate;
@@ -66,6 +67,9 @@ struct ServeArgs {
         value_parser = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
     )]
     codex_fast_models: Vec<String>,
+    /// Optional JSON manifest of exact evaluation threads and reviewed read methods.
+    #[arg(long, env = "BRAIN_CODEX_RESPONSES_EVAL", hide_env_values = true)]
+    codex_responses_eval: Option<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
     #[arg(
@@ -119,6 +123,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         setup.endpoints,
         tokio::runtime::Handle::current(),
     )?);
+    let experiment = args
+        .codex_responses_eval
+        .as_deref()
+        .map(|raw| {
+            responses_eval::Experiment::new(
+                raw,
+                args.codex_auth_mode,
+                args.allowed_slack_channels.as_deref(),
+                &code_mode,
+            )
+        })
+        .transpose()?
+        .map(std::sync::Arc::new);
     let hands = hands::from_env()?;
     match &hands {
         Some(_) => tracing::info!("hand tools are on"),
@@ -142,6 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             thinking: args.thinking,
             codex_fast_models: args.codex_fast_models,
             openai,
+            experiment,
             anthropic_base_url: args.anthropic_base_url,
             anthropic_auth_mode: args.anthropic_auth_mode,
             gemini_base_url: args.gemini_base_url,

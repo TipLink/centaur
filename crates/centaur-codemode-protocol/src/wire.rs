@@ -41,11 +41,23 @@ impl fmt::Debug for HandTarget {
     }
 }
 
+/// A restricted cell uses an object so a string-only executor rejects it
+/// instead of running the code without the additional restriction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CellCode {
+    Plain(String),
+    Restricted {
+        source: String,
+        methods: Vec<String>,
+    },
+}
+
 /// Run one cell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// The body of an async function.
-    pub code: String,
+    pub code: CellCode,
     /// Identifies the cell in logs; the brain uses the model's tool call id.
     pub cell_id: String,
     /// Optional leased hand exposed as `tools.hand.*` inside the cell.
@@ -70,6 +82,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_executors_refuse_restricted_code() {
+        let restricted = CellCode::Restricted {
+            source: "return 1".into(),
+            methods: vec!["reports.read".into()],
+        };
+        let encoded = serde_json::to_value(&restricted).unwrap();
+        assert!(serde_json::from_value::<String>(encoded.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<CellCode>(encoded).unwrap(),
+            restricted
+        );
+        assert!(serde_json::from_str::<CellCode>(r#"{"source":"return 1"}"#).is_err());
+        assert_eq!(
+            serde_json::to_string(&CellCode::Plain("return 1".into())).unwrap(),
+            r#""return 1""#
+        );
+    }
+
+    #[test]
     fn hand_target_debug_redacts_token_and_exec_request_skips_none() {
         let target = HandTarget {
             url: "http://10.0.0.5:7070".to_owned(),
@@ -80,7 +111,7 @@ mod tests {
         assert!(!debug.contains("secret-hand-token"));
 
         let without = ExecRequest {
-            code: "return 1".to_owned(),
+            code: CellCode::Plain("return 1".to_owned()),
             cell_id: "c1".to_owned(),
             hand: None,
         };
@@ -88,7 +119,7 @@ mod tests {
         assert!(!json.contains("hand"), "{json}");
 
         let with = ExecRequest {
-            code: "return 1".to_owned(),
+            code: CellCode::Plain("return 1".to_owned()),
             cell_id: "c1".to_owned(),
             hand: Some(target.clone()),
         };

@@ -215,6 +215,33 @@ see their receipts and could repeat a completed action.
   to request Fast only for that model. The provider decides availability and
   may charge more. The tier is independent of reasoning effort and stays with
   the thread after restarts. Removing the setting affects new threads.
+- `BRAIN_CODEX_RESPONSES_EVAL` is unset by default. For a temporary comparison
+  in `access_token` mode, assign fresh signed API threads to `lite` (the current
+  path), `ordinary_off` or `ordinary_on`. Compare the two ordinary groups to
+  isolate `parallel_tool_calls`. Hold the model (`gpt-6.3-astra`), effort, tier,
+  prompt and connector policy fixed. For example, supply this JSON string in
+  `brain.extraEnv`.
+
+  ```json
+  {
+    "threads": {
+      "slack:C123:eval-0123456789abcd": "lite",
+      "slack:C123:eval-0123456789abce": "ordinary_off",
+      "slack:C123:eval-0123456789abcf": "ordinary_on"
+    },
+    "read_methods": ["reports.read"]
+  }
+  ```
+
+  Use exact keys in an allowed channel with 14 lowercase hex digits after
+  `eval-`. **Unlisted keys run normally.** Verify the deployed assignment before
+  dispatch. Review every method for read-only behavior. The executor enforces
+  exact names and cannot infer side effects. All three groups retain normal catalog discovery,
+  disable hands and limit execution to the listed functions within the signed
+  grant. Update the executor first. Older executors reject restricted cells.
+  Drain the trials before removing the setting or rolling back. A changed or
+  missing assignment or method set blocks reopening those trials. The previous
+  brain also refuses to resume them. Ordinary sessions keep their original format.
 - `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
   for enabled activity summaries. Set it via a single Secret key reference.
   It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,

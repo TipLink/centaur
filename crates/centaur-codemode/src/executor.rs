@@ -29,7 +29,8 @@ use axum::{
 use centaur_codemode_protocol::{
     token::{TurnClaims, TurnTokenVerifier, bearer},
     wire::{
-        EXEC_PATH, ExecRequest as WireExec, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+        CellCode, EXEC_PATH, ExecRequest as WireExec, LOAD_PATH, LoadRequest, SEARCH_PATH,
+        SearchRequest,
     },
 };
 use serde_json::{Value, json};
@@ -256,18 +257,25 @@ async fn exec(
         .and_then(|value| value.to_str().ok())
         .and_then(TraceParent::parse)
         .map(|trace| trace.with_session(&turn.claims.thread_key, &turn.claims.execution_id));
+    let (code, methods) = match request.code {
+        CellCode::Plain(code) => (code, None),
+        CellCode::Restricted { source, methods } => (source, Some(methods)),
+    };
     let response = state
         .engine
-        .exec(ExecRequest {
-            code: request.code,
-            tools: None,
-            policy: Some(policy(&turn.claims)),
-            trace,
-            egress: Some(egress),
-            context: Some(context.to_string()),
-            hand: request.hand,
-            files: Some(files),
-        })
+        .exec_with_methods(
+            ExecRequest {
+                code,
+                tools: None,
+                policy: Some(policy(&turn.claims)),
+                trace,
+                egress: Some(egress),
+                context: Some(context.to_string()),
+                hand: request.hand,
+                files: Some(files),
+            },
+            methods,
+        )
         .await;
     drop(scratch);
     // Cell code, arguments, results and logs are never logged.
