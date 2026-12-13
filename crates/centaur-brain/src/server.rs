@@ -125,7 +125,7 @@ async fn require_auth(
     next.run(request).await
 }
 
-fn in_slack_channel(thread_key: &str, channels: &str) -> bool {
+pub(crate) fn in_slack_channel(thread_key: &str, channels: &str) -> bool {
     matches!(
         centaur_session_core::ThreadKey::parse(thread_key).ok().and_then(|key| key.chat_destination()),
         Some(centaur_session_core::ChatDestination::Slack { channel_id, .. }) if channels.split(',').any(|id| id.trim() == channel_id && !channel_id.is_empty())
@@ -526,6 +526,7 @@ mod tests {
                 default_model: "luna".into(),
                 thinking: "low".into(),
                 codex_fast_models: Vec::new(),
+                experiment: None,
                 openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
                     .unwrap(),
                 anthropic_base_url: Some(model_url.into()),

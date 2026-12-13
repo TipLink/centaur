@@ -22,7 +22,8 @@ use centaur_codemode_protocol::{
     token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{
-        EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+        CellCode, EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH,
+        SearchRequest,
     },
 };
 use nanocode::{
@@ -132,7 +133,9 @@ impl Kind {
 }
 
 /// Calls the executor for every thread's tools.
+#[derive(Clone)]
 pub struct CodeMode {
+    methods: Option<Vec<String>>,
     endpoints: Endpoints,
     client: reqwest::Client,
     runtime: tokio::runtime::Handle,
@@ -149,10 +152,18 @@ impl CodeMode {
             .connect_timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
+            methods: None,
             endpoints,
             client,
             runtime,
         })
+    }
+
+    pub fn restricted(&self, methods: Vec<String>) -> Self {
+        Self {
+            methods: Some(methods),
+            ..self.clone()
+        }
     }
 
     /// The three tools, bound to one thread. `log` is the thread's session
@@ -288,7 +299,13 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let body = ExecRequest {
-                    code,
+                    code: match &self.methods {
+                        Some(methods) => CellCode::Restricted {
+                            source: code,
+                            methods: methods.clone(),
+                        },
+                        None => CellCode::Plain(code),
+                    },
                     cell_id: call_id.to_owned(),
                     hand: turn.hand.clone(),
                 };
