@@ -121,7 +121,10 @@ impl Experiment {
 }
 
 fn definitions() -> Vec<nanocode::oai::ToolDefinition> {
-    tools::specs()
+    // Match the SDK's direct-tool order in both the Lite inventory and ordinary requests.
+    let mut specs = tools::specs();
+    specs.sort_unstable_by_key(|s| s.name);
+    specs
         .into_iter()
         .map(|s| nanocode::oai::ToolDefinition::function(s.name, s.description, s.input_schema))
         .collect()
@@ -254,13 +257,28 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("context");
-        assert_eq!(expected["tools"].as_array().unwrap().len(), 3);
+        // The SDK sorts direct tools before building its additional_tools item.
+        assert_eq!(
+            expected["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [tools::LOAD, tools::SEARCH, tools::EXECUTE]
+        );
         for parallel in [true, false] {
             expected["parallel_tool_calls"] = json!(parallel);
             let result = ordinary(raw.as_bytes(), parallel).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), expected);
         }
+        let mut duplicate = inventory.clone();
+        duplicate["tools"][0]["tools"][0] = inventory["tools"][0]["tools"][1].clone();
+        let mut changed = inventory.clone();
+        changed["tools"][0]["tools"][0]["parameters"] = json!({});
         for (k, v) in [
+            ("input", json!([duplicate])),
+            ("input", json!([changed])),
             ("store", json!(true)),
             ("model", json!("gpt-6.2-astra")),
             ("previous_response_id", json!("old")),
