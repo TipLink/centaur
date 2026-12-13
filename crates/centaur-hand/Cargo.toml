@@ -21,9 +21,9 @@ axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 rustix = { version = "1.1", features = ["fs"] }
-nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121", default-features = false, features = ["codex"] }
-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
-nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "8c114a505122ef5da8d3b5e00e1005ba52d43121" }
+nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "887f3bdb4c3c7ae90c29e72d703ba7f7dbe937bb", default-features = false, features = ["codex"] }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "887f3bdb4c3c7ae90c29e72d703ba7f7dbe937bb" }
+nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "887f3bdb4c3c7ae90c29e72d703ba7f7dbe937bb" }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "2123c3b245f23ac53a794bee172a48e3d512d9dc",
+  "result_tree": "3598c2c77578e3c8d272dbf1340d098c82f5390d",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -195,6 +195,10 @@
     {
       "file": "0048-durable-user-input.patch",
       "sha256": "87c250c9e15fe27ecae044ef5756aaaeea190517df0640485d94f15ef66631f7"
+    },
+    {
+      "file": "0049-nanocode-direct-tool-order.patch",
+      "sha256": "18842b8f0b4c45cd292f5e22df50cd9b4d8aed01e76717f471a0f76ded78bf97"
     }
   ]
 }
