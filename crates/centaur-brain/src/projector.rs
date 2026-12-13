@@ -37,6 +37,7 @@ pub struct Projector {
     thread_key: String,
     thread_announced: bool,
     turns: HashMap<String, Running>,
+    pending_steers: HashMap<String, Value>,
 }
 
 struct Running {
@@ -52,6 +53,7 @@ impl Projector {
             thread_key: thread_key.to_owned(),
             thread_announced: false,
             turns: HashMap::new(),
+            pending_steers: HashMap::new(),
         }
     }
 
@@ -64,16 +66,35 @@ impl Projector {
             return Vec::new();
         };
         let mut out = Out::new(entry.seq, request_id);
-        match entry.body["type"].as_str() {
+        let kind = entry.body["type"].as_str();
+        // The outcome marker and the lifecycle can arrive in either order.
+        // Emit once, at the resolving entry's cursor, even across pages.
+        if matches!(kind, Some("session.steer_outcome" | "running" | "result"))
+            && let Some(mut message) = self.pending_steers.remove(request_id)
+        {
+            message["steered"] = json!(match kind {
+                Some("session.steer_outcome") => entry.body["payload"]["steered"] == true,
+                Some("result") =>
+                    entry.body["status"] == "cancelled" && entry.body["steered"] == true,
+                _ => false,
+            });
+            out.push("session.user_message", message.to_string(), false);
+        }
+        match kind {
             Some("session.user_message") => {
                 // A queued turn has not started yet, and a folded steer never will.
                 if let Some(mut payload) = entry.body["payload"].as_object().cloned() {
                     payload.insert("created_at_ms".into(), json!(entry.created_at_ms));
-                    out.push(
-                        "session.user_message",
-                        Value::Object(payload).to_string(),
-                        false,
-                    );
+                    if entry.body["await_steer"] == true {
+                        self.pending_steers
+                            .insert(request_id.to_owned(), Value::Object(payload));
+                    } else {
+                        out.push(
+                            "session.user_message",
+                            Value::Object(payload).to_string(),
+                            false,
+                        );
+                    }
                 }
             }
             Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
@@ -244,6 +265,37 @@ mod tests {
             request_id: Some(request_id),
             created_at_ms: at,
             body,
+        }
+    }
+
+    #[test]
+    fn steer_replay_resolves_once_at_the_first_definitive_entry() {
+        let input =
+            json!({"type":"session.user_message","await_steer":true,"payload":{"text":"hello"}});
+        let moved = json!({"type":"session.steer_outcome","payload":{"steered":true}});
+        for (outcome, steered) in [
+            (moved.clone(), true),
+            (
+                json!({"type":"session.steer_outcome","payload":{"steered":false}}),
+                false,
+            ),
+            (
+                json!({"type":"result","status":"cancelled","steered":true}),
+                true,
+            ),
+            (json!({"type":"result","status":"cancelled"}), false),
+            (json!({"type":"running"}), false),
+        ] {
+            let mut projector = Projector::new("session", "thread");
+            assert!(projector.project(&entry(1, "b", 100, &input)).is_empty());
+            let events = projector.project(&entry(5, "b", 200, &outcome));
+            assert_eq!(events[0].id, 5 * EVENTS_PER_ENTRY);
+            assert_eq!(events[0].event_type, "session.user_message");
+            assert_eq!(
+                serde_json::from_str::<Value>(&events[0].data).unwrap(),
+                json!({"text":"hello","steered":steered,"created_at_ms":100})
+            );
+            assert!(projector.project(&entry(6, "b", 300, &moved)).is_empty());
         }
     }
 

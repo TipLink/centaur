@@ -20,7 +20,8 @@ use nanocode::{
     backend::Prompt,
     claude::ClaudeEnvironment,
     durability::{
-        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlStatement, TurnStatus,
+        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlAccess, SqlStatement,
+        TurnStatus,
     },
     http,
     session_host::{
@@ -748,6 +749,34 @@ impl Thread {
         if self.capture_transcripts && !goal_text.trim().is_empty() {
             metadata["trace_input"] = json!(otel::bounded_span_value(goal_text.trim()));
         }
+        // SessionLog commits this public subset and the queued event atomically.
+        // An idempotent retry keeps the original speaker and client message ID.
+        let mut payload = json!({
+            "execution_id": request_id, "thread_key": thread_key,
+            "text": goal_text, "steered": false,
+        });
+        if let Some(id) = client_user_message_id {
+            payload["client_user_message_id"] = json!(id);
+        }
+        if let Some(fields) = caller_metadata {
+            for key in [
+                "source",
+                "platform",
+                "principal_id",
+                "slack_user_id",
+                "slack_team_id",
+                "slack_display_name",
+                "user_id",
+                "user_name",
+            ] {
+                if let Some(value) = fields[key].as_str().filter(|s| !s.is_empty()) {
+                    payload[key] = json!(value);
+                }
+            }
+        }
+        metadata["public_input"] = json!({
+            "type": "session.user_message", "payload": payload, "await_steer": steer
+        });
         let submission = Submission {
             request_id: request_id.to_owned(),
             prompt,
@@ -795,34 +824,17 @@ impl Thread {
                 MovedQueued::Moved
             );
         }
-        // Only accepted input gets a public event. Never copy submission
-        // metadata (including turn credentials) into the session stream.
-        let mut payload = json!({
-            "execution_id": request_id, "thread_key": thread_key,
-            "text": goal_text, "steered": steered,
-        });
-        if let Some(id) = client_user_message_id {
-            payload["client_user_message_id"] = json!(id);
-        }
-        if let Some(fields) = caller_metadata {
-            for key in [
-                "source",
-                "platform",
-                "principal_id",
-                "slack_user_id",
-                "slack_team_id",
-                "slack_display_name",
-                "user_id",
-                "user_name",
-            ] {
-                if let Some(value) = fields[key].as_str().filter(|s| !s.is_empty()) {
-                    payload[key] = json!(value);
-                }
-            }
-        }
-        self.log_event(request_id, "session.user_message", payload)
+        // A move is decided after acceptance. Show it immediately when possible.
+        // If this marker is lost, the SDK lifecycle still settles the outcome.
+        if steer {
+            self.log_event(
+                request_id,
+                "session.steer_outcome",
+                json!({"steered": steered}),
+            )
             .await
             .map_err(ThreadError::Internal)?;
+        }
         Ok(SubmitOutcome {
             status: record.state.as_str(),
             created: true,
@@ -928,11 +940,14 @@ impl Thread {
             .page(after, PAGE_LIMIT)
             .await
             .map_err(|error| error.to_string())?;
-        let events = page
+        let mut events = page
             .events
             .into_iter()
             .map(|event| event.expanded(&self.session_id))
             .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        project_inputs(self.inbox.log(), &mut events)
+            .await
             .map_err(|error| error.to_string())?;
         Ok(Page {
             session_id: self.session_id.clone(),
@@ -1372,6 +1387,62 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
             );
         }
     }
+}
+
+/// Read only the public input, in one scoped lookup per page containing
+/// submissions. SessionLog::turn would also fetch prompts and results, once
+/// per turn. Match both keys and the first sequence before projecting.
+async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(), Error> {
+    let mut queued = HashMap::new();
+    for event in events {
+        // Only decode potential lifecycle entries. Agent output can also
+        // contain the word "queued", including inside tool results.
+        let raw = event.event.get();
+        if raw.contains("\"queued\"") && serde_json::from_str::<Value>(raw)?["type"] == "queued" {
+            let id = event
+                .request_id
+                .as_deref()
+                .ok_or("queued turn is missing its id")?;
+            queued.insert(id, (event.seq, &mut event.event));
+        }
+    }
+    if queued.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(&queued.keys().collect::<Vec<_>>())?;
+    let select = SqlStatement {
+        sql: log.host().dialect().pick(&[
+            "SELECT request_id, CAST(first_seq AS TEXT), json_extract(metadata, '$.public_input')
+             FROM log_turns WHERE scope = ?1 AND request_id IN (SELECT value FROM json_each(?2))",
+            "SELECT request_id, first_seq::text, (metadata::json -> 'public_input')::text
+             FROM log_turns WHERE scope = $1::text AND request_id IN
+             (SELECT json_array_elements_text($2::text::json))",
+        ]),
+        params: vec![log.scope(), &ids],
+    };
+    let rows = log
+        .host()
+        .run(SqlAccess::Read, "read queued user messages", &[select])
+        .await?;
+    for row in &rows[0] {
+        let [Some(id), Some(seq), message] = row.as_slice() else {
+            return Err("invalid queued user message row".into());
+        };
+        let Some((first, body)) = queued.remove(id.as_str()) else {
+            return Err("unexpected queued user message".into());
+        };
+        if first != seq.parse::<u64>()? {
+            return Err("queued user message sequence mismatch".into());
+        }
+        // Older turns use a separate session.user_message entry.
+        if let Some(message) = message {
+            *body = serde_json::from_str(message)?;
+        }
+    }
+    if !queued.is_empty() {
+        return Err("missing queued turn".into());
+    }
+    Ok(())
 }
 
 fn session_metadata(
@@ -2178,6 +2249,53 @@ mod tests {
             }))
             .unwrap(),
         }
+    }
+
+    #[test]
+    fn committed_input_survives_reopen_without_a_second_append() {
+        let runtime = nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let logs = thread_logs(None).await.unwrap();
+            let open =
+                |id: &str| ThreadLog::new(Arc::clone(&logs.sql), id.to_owned(), &logs.migrated);
+            let mut turn = submission("same-id", Thinking::Medium);
+            let input = json!({"type":"session.user_message","payload":{"text":"original"}});
+            turn.metadata =
+                to_raw_value(&json!({"public_input": input, "tool_token":"private"})).unwrap();
+            {
+                let log = open("one");
+                log.submit(&submission("legacy", Thinking::Medium))
+                    .await
+                    .unwrap();
+                log.submit(&turn).await.unwrap();
+                log.finish("same-id", TurnState::Completed, &Map::new())
+                    .await
+                    .unwrap();
+            }
+            turn.metadata =
+                to_raw_value(&json!({"public_input":{"payload":{"text":"other"}}})).unwrap();
+            open("two").submit(&turn).await.unwrap();
+            let log = open("one");
+            assert!(matches!(
+                log.submit(&turn).await.unwrap(),
+                Submitted::Existing(_)
+            ));
+            let mut events = log.page(0, PAGE_LIMIT).await.unwrap().events;
+            let mut wrong = events[1].clone();
+            wrong.seq += 1;
+            assert!(project_inputs(&log, &mut [wrong]).await.is_err());
+            project_inputs(&log, &mut events).await.unwrap();
+            let bodies: Vec<Value> = events
+                .iter()
+                .map(|e| serde_json::from_str(e.event.get()).unwrap())
+                .collect();
+            assert_eq!(bodies[0]["type"], "queued"); // Legacy public event keeps its original cursor.
+            assert_eq!(bodies[1], input);
+            assert_eq!(bodies[2]["type"], "result");
+        });
     }
 
     #[test]
