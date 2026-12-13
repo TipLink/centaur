@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "fa6c201592a56b9433dae6d09f2810cd2a481b0b",
+  "result_tree": "2123c3b245f23ac53a794bee172a48e3d512d9dc",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -191,6 +191,10 @@
     {
       "file": "0047-astra-responses-evaluation.patch",
       "sha256": "bac05a81adf7c6a1de99f4cf253cc57a0d02c49f11b0d8eeaedced60a8f5bb08"
+    },
+    {
+      "file": "0048-durable-user-input.patch",
+      "sha256": "87c250c9e15fe27ecae044ef5756aaaeea190517df0640485d94f15ef66631f7"
     }
   ]
 }

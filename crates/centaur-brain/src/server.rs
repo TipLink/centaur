@@ -952,8 +952,17 @@ mod tests {
             brain.submit_body(thread, turn.clone()).await.1["created"],
             true
         );
-        assert_eq!(brain.submit_body(thread, turn).await.1["created"], false);
         let stream = events(&brain, thread, "exe_1").await;
+        let mut retry = turn;
+        retry["metadata"]["principal_id"] = json!("prn_other");
+        retry["input_line"]["client_user_message_id"] = json!("client-other");
+        assert_eq!(brain.submit_body(thread, retry).await.1["created"], false);
+        let retried = events(&brain, thread, "exe_1").await;
+        assert_eq!(
+            retried.split_once("\n\n").unwrap().0,
+            stream.split_once("\n\n").unwrap().0
+        );
+        assert_eq!(retried.matches("event: session.user_message").count(), 1);
         let (first, rest) = stream.split_once("\n\n").unwrap();
         assert!(first.contains("event: session.user_message"));
         assert!(
@@ -991,6 +1000,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let ids = event_ids(&stream);
+        assert_eq!(event_ids(&retried), ids);
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
         let replay = events_after(&brain, thread, "exe_1", ids[0]).await;
         assert_eq!(event_ids(&replay), ids[1..]);
@@ -1055,9 +1065,14 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            gate.add_permits(2);
             let mut stream = String::new();
             tokio::time::timeout(Duration::from_secs(30), async {
+                // The user sees their steer even while the provider is blocked.
+                while stream.matches("event: session.user_message").count() < 2 {
+                    let chunk = response.chunk().await.unwrap().unwrap();
+                    stream.push_str(std::str::from_utf8(&chunk).unwrap());
+                }
+                gate.add_permits(2);
                 while !stream.contains("event: session.execution_completed") {
                     let chunk = response.chunk().await.unwrap().unwrap();
                     stream.push_str(std::str::from_utf8(&chunk).unwrap());
