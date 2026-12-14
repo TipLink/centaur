@@ -384,7 +384,6 @@ impl Engine {
             .unwrap_or_else(|| self.egress.clone());
         Cell {
             catalog,
-            methods: None,
             allowed,
             context,
             http: egress.http,
@@ -432,36 +431,14 @@ impl Engine {
     }
 
     pub async fn exec(&self, request: ExecRequest) -> ExecResponse {
-        self.exec_with_methods(request, None).await
-    }
-
-    /// A per-cell restriction can only narrow deployment and signed turn policy.
-    pub(crate) async fn exec_with_methods(
-        &self,
-        request: ExecRequest,
-        methods: Option<Vec<String>>,
-    ) -> ExecResponse {
         let started = Instant::now();
         let filter = request.filter();
-        let mut cell = self.cell(&request, filter.as_ref(), started).await;
-        if methods.is_some() {
-            cell.hand = None;
-            cell.methods = methods;
-        }
-        let cell = Arc::new(cell);
+        let cell = Arc::new(self.cell(&request, filter.as_ref(), started).await);
         let connectors: BTreeMap<&str, Vec<&str>> = cell
             .catalog
             .visible(filter.as_ref())
             .map(|connector| {
-                let functions = connector
-                    .functions
-                    .iter()
-                    .filter(|f| {
-                        cell.methods.as_ref().is_none_or(|allowed| {
-                            allowed.contains(&format!("{}.{}", connector.name, f.name))
-                        })
-                    })
-                    .map(|f| f.name.as_str());
+                let functions = connector.functions.iter().map(|f| f.name.as_str());
                 (connector.name.as_str(), functions.collect())
             })
             .collect();
@@ -790,7 +767,6 @@ impl Deadline {
 struct Cell {
     catalog: Arc<Catalog>,
     allowed: Vec<String>,
-    methods: Option<Vec<String>>,
     /// The sandbox context file as JSON text, or `null`.
     context: String,
     http: reqwest::Client,
@@ -1082,15 +1058,6 @@ impl Cell {
         args: String,
         id: usize,
     ) -> Result<String, ExecError> {
-        if self
-            .methods
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&tool))
-        {
-            return Err(ExecError::new(format!(
-                "unknown or unavailable tool {tool:?}"
-            )));
-        }
         let (name, function) = tool
             .split_once('.')
             .ok_or_else(|| ExecError::new(format!("unknown tool {tool:?}")))?;
@@ -3552,7 +3519,6 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         let cell = Cell {
             catalog: engine.catalog(),
             allowed: Vec::new(),
-            methods: None,
             context: "null".to_owned(),
             http: engine.egress.http.clone(),
             ws_http: engine.egress.ws_http.clone(),
@@ -3677,46 +3643,6 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             })
         );
         assert_eq!(response.calls.len(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn restricted_methods_intersect_the_grant_even_for_direct_calls() {
-        let (_dir, engine) = engine();
-        let make_request = |policy: Policy| {
-            let mut request: ExecRequest = serde_json::from_value(serde_json::json!({
-                "code": "return Object.keys(tools.demo || {});"
-            }))
-            .unwrap();
-            request.policy = Some(policy);
-            request
-        };
-        let methods = vec!["demo.echo".to_owned()];
-        let request = make_request(Policy::default());
-        let mut cell = engine
-            .cell(&request, request.policy.as_ref(), Instant::now())
-            .await;
-        cell.methods = Some(methods.clone());
-        let cell = Arc::new(cell);
-        for name in ["demo.shout", "demo.echo.more", "demo", "hand.exec"] {
-            let err = cell
-                .clone()
-                .invoke(name.into(), "{}".into())
-                .await
-                .unwrap_err();
-            assert!(err.message.contains("unavailable"), "{name}");
-        }
-        let allowed = engine
-            .exec_with_methods(request, Some(methods.clone()))
-            .await;
-        assert_eq!(allowed.result.unwrap(), serde_json::json!(["echo"]));
-        let empty = engine
-            .exec_with_methods(make_request(Policy::default()), Some(vec![]))
-            .await;
-        assert_eq!(empty.result.unwrap(), serde_json::json!([]));
-        let denied = engine
-            .exec_with_methods(make_request(Policy::from_allowlist(vec![])), Some(methods))
-            .await;
-        assert_eq!(denied.result.unwrap(), serde_json::json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

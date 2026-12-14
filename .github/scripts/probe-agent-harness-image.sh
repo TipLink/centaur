@@ -57,6 +57,7 @@ cp /home/agent/harness/codex/config.toml "$CODEX_HOME/config.toml"
 python3 - <<'PY'
 from __future__ import annotations
 
+import io
 import json
 import os
 import select
@@ -135,6 +136,9 @@ def send(process: subprocess.Popen[str], request: dict) -> None:
 def read_response(process: subprocess.Popen[str], request_id: int) -> dict:
     assert process.stdout is not None
     deadline = time.monotonic() + 10
+    # readline() can buffer a reply behind a notification. select() only
+    # sees the pipe, so drain complete lines before waiting for more bytes.
+    pending = bytearray()
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -142,19 +146,22 @@ def read_response(process: subprocess.Popen[str], request_id: int) -> dict:
         readable, _, _ = select.select([process.stdout], [], [], remaining)
         if not readable:
             raise AssertionError(f"timed out waiting for app-server response {request_id}")
-        line = process.stdout.readline()
-        if not line:
+        data = os.read(process.stdout.fileno(), io.DEFAULT_BUFFER_SIZE)
+        if not data:
             raise AssertionError(
                 f"app-server exited before response {request_id}: {process.poll()}"
             )
-        message = json.loads(line)
-        if message.get("id") != request_id:
-            continue
-        if "error" in message:
-            raise AssertionError(
-                f"app-server rejected response {request_id}: {message['error']!r}"
-            )
-        return message
+        pending.extend(data)
+        while b"\n" in pending:
+            line, _, pending = pending.partition(b"\n")
+            message = json.loads(line)
+            if message.get("id") != request_id:
+                continue
+            if "error" in message:
+                raise AssertionError(
+                    f"app-server rejected response {request_id}: {message['error']!r}"
+                )
+            return message
 
 
 def probe_provider(provider: str, model: str) -> None:
