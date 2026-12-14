@@ -99,14 +99,14 @@ impl SyncCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use chrono::{TimeZone, Utc};
     use serde_json::json;
 
     use super::SyncCache;
     use crate::{models::ProxyRecord, tokens::TokenWindows};
 
-    fn proxy() -> ProxyRecord {
+    pub(crate) fn proxy() -> ProxyRecord {
         ProxyRecord {
             id: 7,
             name: "sandbox-7".to_owned(),

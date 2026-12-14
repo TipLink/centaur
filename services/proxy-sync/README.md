@@ -27,8 +27,28 @@ requests to Console and configures managed proxies to poll this service through
 - `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — SPKI PEM Ed25519 public key turn tokens are verified with. Without it the route refuses every tenant token.
 - `CENTAUR_CONSOLE_URL` — Console URL. The Console host is an api-rs host, so the sandbox token is injected there too.
 - `CENTAUR_API_URL` / `CENTAUR_API_SERVER_PROXY_HOSTS` — api-rs hosts the sandbox token is injected for.
+- `CENTAUR_HAND_GITHUB_CHECKOUT` — optional JSON object for read-only hand checkout. See below.
 - `BIND_ADDR` — listen address; defaults to `0.0.0.0:8080`.
 - `DATABASE_MAX_CONNECTIONS` — SQLx pool limit; defaults to `5`.
+
+## Read-only GitHub checkout for a channel
+
+Leave the setting unset to keep the existing proxy configuration. To opt in, give
+`proxy-sync` a rotating, read-only GitHub App installation token at
+`/github-token/token`. Scope the App to the same repositories, secure the
+authenticated sync transport, and put only the literal `GITHUB_TOKEN` placeholder
+in the hand environment.
+
+```json
+{"channel_id":"CEXAMPLE","repositories":["example/project"],"secret_id":"example/runtime","region":"us-east-1"}
+```
+
+The secret ID and region identify an existing Console grant. Only an assigned
+channel hand with full repo-cache permission and that grant can receive the
+checkout rules. The proxy substitutes the read-only token for Git fetch and
+commit or content reads on the granted hosts. A missing file or revoked grant
+removes the credential on the next successful sync. Previously fetched files
+remain in the thread workspace.
 
 ## Code Mode principal config
 

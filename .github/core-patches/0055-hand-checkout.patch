@@ -1,0 +1,499 @@
+diff --git a/crates/centaur-proxy-sync/src/cache.rs b/crates/centaur-proxy-sync/src/cache.rs
+index 242d0f3..2daa6fe 100644
+--- a/crates/centaur-proxy-sync/src/cache.rs
++++ b/crates/centaur-proxy-sync/src/cache.rs
+@@ -101,3 +101,3 @@ impl SyncCache {
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use chrono::{TimeZone, Utc};
+@@ -108,3 +108,3 @@ mod tests {
+ 
+-    fn proxy() -> ProxyRecord {
++    pub(crate) fn proxy() -> ProxyRecord {
+         ProxyRecord {
+diff --git a/crates/centaur-proxy-sync/src/hand_checkout.rs b/crates/centaur-proxy-sync/src/hand_checkout.rs
+new file mode 100644
+index 0000000..9f4ffc9
+--- /dev/null
++++ b/crates/centaur-proxy-sync/src/hand_checkout.rs
+@@ -0,0 +1,251 @@
++//! A hand can reuse a channel grant for checkout without receiving the
++//! sandbox's more powerful GitHub credential. Only proxy-sync reads the
++//! rotating file, after Console resolves grants and host conflicts.
++use serde::Deserialize;
++use serde_json::{Value, json};
++use std::path::PathBuf;
++
++use crate::models::ProxyRecord;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct Checkout {
++    channel_id: String,
++    repositories: Vec<String>,
++    secret_id: String,
++    region: String,
++    #[serde(skip, default = "token_path")]
++    pub(crate) token_path: PathBuf,
++}
++
++fn token_path() -> PathBuf {
++    "/github-token/token".into()
++}
++
++pub(crate) fn is_hand(proxy: &ProxyRecord) -> bool {
++    proxy.labels["centaur.ai/workload"] == "hand" || proxy.name.starts_with("hnd_")
++}
++
++impl Checkout {
++    pub(crate) fn restrict(&self, proxy: &ProxyRecord, secrets: &mut Vec<Value>) {
++        self.narrow(proxy, secrets, || {
++            std::fs::read_to_string(&self.token_path).ok()
++        });
++    }
++
++    fn narrow(
++        &self,
++        proxy: &ProxyRecord,
++        secrets: &mut Vec<Value>,
++        read_token: impl Fn() -> Option<String>,
++    ) {
++        let channel = &self.channel_id;
++        let assigned = proxy.labels["centaur.ai/workload"] == "hand"
++            && proxy.labels["centaur.ai/managed-by"] == "api-rs"
++            && proxy.labels["centaur.ai/hand-id"] == proxy.name
++            && proxy
++                .name
++                .strip_prefix("hnd_")
++                .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
++            && proxy.principal_id.is_some()
++            && proxy.principal_assigned_at.is_some()
++            && proxy.requester_principal_id.is_none()
++            && proxy.fallback_principal_id.is_none()
++            && proxy.principal_field("kind") == "slack_channel"
++            && !channel.is_empty()
++            && !self.secret_id.is_empty()
++            && !self.region.is_empty()
++            && proxy.principal_field("slack_channel_id") == channel
++            && proxy.principal_field("foreign_id")
++                == &format!("slack-channel-{}", channel.to_ascii_lowercase())
++            && proxy.principal_field("sandbox_repo_cache") == "all";
++
++        secrets.retain_mut(|entry| {
++            let source = &entry["source"];
++            let runtime = source["type"] == "aws_sm" && source["secret_id"] == self.secret_id;
++            if !runtime && entry["replace"]["proxy_value"] != "GITHUB_TOKEN" {
++                return true;
++            }
++            if !assigned
++                || !runtime
++                || source["json_key"] != "token"
++                || source["region"] != self.region
++                || entry.get("inject").is_some()
++                || entry["replace"] != json!({
++                    "match_headers": ["Authorization"], "proxy_value": "GITHUB_TOKEN", "require": false
++                })
++            {
++                return false;
++            }
++            let Some(granted) = entry["rules"].as_array() else {
++                return false;
++            };
++            let rules = read_rules(granted, &self.repositories);
++            if rules.is_empty() {
++                return false;
++            }
++            let Some(token) = read_token()
++                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
++            else {
++                return false;
++            };
++            entry["source"] = json!({"type": "control_plane", "value": token});
++            entry["rules"] = Value::Array(rules);
++            true
++        });
++    }
++}
++
++// Only a whole-host grant covers the corresponding fixed routes. A narrower
++// Console policy fails closed instead of treating its path globs as supersets.
++fn read_rules(granted: &[Value], repos: &[String]) -> Vec<Value> {
++    let mut api = Vec::new();
++    let mut refs = Vec::new();
++    let mut upload = Vec::new();
++    for repo in repos {
++        let Some((owner, name)) = repo.split_once('/') else {
++            return Vec::new();
++        };
++        if ![owner, name].iter().all(|part| {
++            !matches!(*part, "" | "." | "..")
++                && part
++                    .bytes()
++                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
++        }) {
++            return Vec::new();
++        }
++        api.push(format!("/repos/{repo}/commits/*"));
++        api.push(format!("/repos/{repo}/contents/*"));
++        for suffix in ["", ".git"] {
++            refs.push(format!("/{repo}{suffix}/info/refs"));
++            upload.push(format!("/{repo}{suffix}/git-upload-pack"));
++        }
++    }
++    let mut rules = Vec::new();
++    if !api.is_empty() && granted.contains(&json!({"host": "api.github.com"})) {
++        rules.push(json!({"host": "api.github.com", "methods": ["GET"], "paths": api}));
++    }
++    if !refs.is_empty() && granted.contains(&json!({"host": "github.com"})) {
++        rules.push(json!({"host": "github.com", "methods": ["GET"], "paths": refs}));
++        rules.push(json!({"host": "github.com", "methods": ["POST"], "paths": upload}));
++    }
++    rules
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::cache::tests::proxy;
++    fn policy() -> Checkout {
++        Checkout {
++            channel_id: "CEXAMPLE".into(),
++            secret_id: "example/runtime".into(),
++            region: "us-east-1".into(),
++            repositories: vec!["example/project".into()],
++            token_path: token_path(),
++        }
++    }
++
++    fn hand() -> ProxyRecord {
++        let mut p = proxy();
++        p.name = "hnd_123456789abc".into();
++        p.labels = json!({
++            "centaur.ai/managed-by": "api-rs", "centaur.ai/workload": "hand",
++            "centaur.ai/hand-id": "hnd_123456789abc"
++        });
++        p.principal = Some(json!({
++            "kind": "slack_channel", "slack_channel_id": "CEXAMPLE",
++            "foreign_id": "slack-channel-cexample", "sandbox_repo_cache": "all"
++        }));
++        p
++    }
++
++    fn grant() -> Value {
++        json!({
++            "source": {"type":"aws_sm", "secret_id":"example/runtime","region":"us-east-1","json_key":"token"},
++            "replace":{"match_headers":["Authorization"],"proxy_value":"GITHUB_TOKEN","require":false},
++            "rules":[{"host":"github.com"},{"host":"api.github.com"},{"host":"api.githubcopilot.com"}]
++        })
++    }
++
++    #[test]
++    fn only_the_bound_channel_can_use_the_projection() {
++        for change in [
++            (|p: &mut ProxyRecord| p.principal_id = None) as fn(&mut ProxyRecord),
++            |p| p.labels["centaur.ai/workload"] = json!("other"),
++            |p| p.principal_assigned_at = None,
++            |p| {
++                p.name = "hnd_invalid".into();
++                p.labels["centaur.ai/hand-id"] = json!(p.name);
++            },
++            |p| p.requester_principal_id = Some(23),
++            |p| p.fallback_principal_id = Some(24),
++            |p| p.labels["centaur.ai/hand-id"] = json!("hnd_another"),
++            |p| p.labels["centaur.ai/managed-by"] = json!("other"),
++            |p| p.principal.as_mut().unwrap()["slack_channel_id"] = json!("COTHER"),
++            |p| p.principal.as_mut().unwrap()["foreign_id"] = json!("other"),
++            |p| p.principal.as_mut().unwrap()["sandbox_repo_cache"] = json!("public"),
++            |p| p.principal.as_mut().unwrap()["kind"] = json!("workflow"),
++        ] {
++            let mut p = hand();
++            change(&mut p);
++            let mut secrets = vec![grant()];
++            policy().narrow(&p, &mut secrets, || panic!("read before authorization"));
++            assert!(secrets.is_empty());
++        }
++    }
++
++    #[test]
++    fn no_grant_or_changed_scope_cannot_inherit_checkout_access() {
++        let other = json!({"source":{"type":"env","var":"UNRELATED"}});
++        for change in [
++            (|g: &mut Value| g["rules"] = json!([])) as fn(&mut Value),
++            |g| g["rules"] = json!([{"host":"github.com","methods":["GET"],"paths":["/other/*"]}]),
++            |g| g["source"]["secret_id"] = json!("other"),
++            |g| g["replace"]["match_headers"] = json!(["X-Other"]),
++            |g| g["source"]["json_key"] = json!("other"),
++            |g| g["inject"] = json!({"header": "Authorization"}),
++            |g| g["source"]["region"] = json!("us-west-2"),
++            |g| g["source"]["type"] = json!("env"),
++        ] {
++            let mut entry = grant();
++            change(&mut entry);
++            let mut secrets = vec![entry, other.clone()];
++            policy().narrow(&hand(), &mut secrets, || panic!("not granted"));
++            assert_eq!(secrets, vec![other.clone()]);
++        }
++        let mut unrelated = vec![other.clone()];
++        policy().narrow(&hand(), &mut unrelated, || panic!("no GitHub grant"));
++        assert_eq!(unrelated, vec![other]);
++    }
++
++    #[test]
++    fn missing_or_malformed_projection_never_restores_the_runtime_app() {
++        for value in [None, Some(""), Some(" "), Some("invalid\nvalue")] {
++            let mut secrets = vec![grant()];
++            policy().narrow(&hand(), &mut secrets, || value.map(str::to_owned));
++            assert!(secrets.is_empty());
++        }
++        for repos in ["", "example/*", "../project", "example/project/other"] {
++            let mut secrets = vec![grant()];
++            Checkout {
++                repositories: vec![repos.into()],
++                ..policy()
++            }
++            .narrow(&hand(), &mut secrets, || panic!("invalid scope"));
++            assert!(secrets.is_empty());
++        }
++    }
++
++    #[test]
++    fn git_only_grant_has_fetch_but_no_push_or_api_routes() {
++        let rules = read_rules(&[json!({"host":"github.com"})], &policy().repositories);
++        assert_eq!(
++            rules,
++            vec![
++                json!({"host":"github.com","methods":["GET"],"paths":["/example/project/info/refs","/example/project.git/info/refs"]}),
++                json!({"host":"github.com","methods":["POST"],"paths":["/example/project/git-upload-pack","/example/project.git/git-upload-pack"]})
++            ]
++        );
++    }
++}
+diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
+index ad47189..b904f20 100644
+--- a/crates/centaur-proxy-sync/src/integration_tests.rs
++++ b/crates/centaur-proxy-sync/src/integration_tests.rs
+@@ -79,2 +79,3 @@ impl Fixture {
+         let state = AppState {
++            hand_checkout: None,
+             ssh_targets: vec![],
+@@ -2417 +2418,129 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
+ }
++
++#[tokio::test]
++async fn checkout_requires_a_live_grant_and_rotates_without_changing_the_sandbox() {
++    let Some(mut f) = Fixture::new().await else {
++        return;
++    };
++    let channel = format!("C{}", &f.unique[..10]);
++    let principal = sqlx::query_scalar(
++        "INSERT INTO principals (foreign_id, kind, slack_team_id, slack_channel_id, sandbox_repo_cache, created_by_id, created_at, updated_at) \
++         VALUES ($1, 'slack_channel', 'TEXAMPLE', $2, 'all', $3, now(), now()) RETURNING id"
++    )
++    .bind(format!("slack-channel-{}", channel.to_ascii_lowercase()))
++    .bind(&channel)
++    .bind(f.admin)
++    .fetch_one(&f.pool)
++    .await
++    .unwrap();
++    let credential = f
++        .static_secret_row(
++            "github",
++            None,
++            Some(json!({
++                "match_headers":["Authorization"], "proxy_value":"GITHUB_TOKEN","require":false
++            })),
++            None,
++        )
++        .await;
++    f.source(
++        "static_secret_id",
++        credential,
++        "aws_sm",
++        json!({
++            "secret_id":"example/runtime", "region":"us-east-1", "json_key":"token", "ttl":"5m"
++        }),
++        None,
++    )
++    .await;
++    f.rule("static_secret_id", credential, "api.github.com")
++        .await;
++    let id = format!("hnd_{}", &f.unique[..12]);
++    let labels = json!({
++        "centaur.ai/managed-by": "api-rs",
++        "centaur.ai/workload": "hand",
++        "centaur.ai/hand-id": id
++    });
++    let proxy = f.proxy(Some(principal), None, labels).await;
++    sqlx::query("UPDATE proxies SET name = $1 WHERE name = $2")
++        .bind(id)
++        .bind(f.name("proxy"))
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    let sandbox = f.proxy(Some(principal), None, json!({})).await;
++    let path = env::temp_dir().join(f.name("checkout"));
++    let first = f.name("first");
++    let second = f.name("second");
++    std::fs::write(&path, &first).unwrap();
++    let mut policy: crate::hand_checkout::Checkout = serde_json::from_value(json!({
++        "channel_id": channel, "repositories": ["example/project"],
++        "secret_id": "example/runtime", "region": "us-east-1"
++    }))
++    .unwrap();
++    policy.token_path = path.clone();
++    f.state.hand_checkout = Some(Arc::new(policy));
++    assert!(secret_hosts(&f.sync(&proxy).await).is_empty());
++    f.grant(
++        Grantee::Principal(principal),
++        "static_secret_id",
++        credential,
++        DIRECT,
++    )
++    .await;
++    let ordinary = f.sync(&sandbox).await;
++    assert_eq!(ordinary["secrets"][0]["source"]["type"], "aws_sm");
++    let policy = f.state.hand_checkout.take();
++    assert_eq!(f.sync(&proxy).await["secrets"], ordinary["secrets"]);
++    f.state.hand_checkout = policy;
++    let served = f.sync(&proxy).await;
++    assert_eq!(served["secrets"][0]["source"]["type"], "control_plane");
++    assert!(served["secrets"][0]["source"]["value"] == first);
++    assert_eq!(
++        served["secrets"][0]["rules"],
++        json!([{
++            "host":"api.github.com","methods":["GET"],
++            "paths":["/repos/example/project/commits/*","/repos/example/project/contents/*"]
++        }])
++    );
++    std::fs::write(&path, &second).unwrap();
++    let (status, changed) = f
++        .post(
++            "/api/v1/proxy/sync",
++            Some(&proxy),
++            json!({"config_hash":served["config_hash"]}),
++        )
++        .await;
++    assert_eq!(status, StatusCode::OK);
++    assert!(changed["secrets"][0]["source"]["value"] == second);
++    std::fs::remove_file(&path).unwrap();
++    let (_, missing) = f
++        .post(
++            "/api/v1/proxy/sync",
++            Some(&proxy),
++            json!({"config_hash":changed["config_hash"]}),
++        )
++        .await;
++    assert!(secret_hosts(&missing).is_empty());
++    assert_eq!(
++        f.sync(&sandbox).await["config_hash"],
++        ordinary["config_hash"]
++    );
++    std::fs::write(&path, &second).unwrap();
++    assert_eq!(f.sync(&proxy).await["config_hash"], changed["config_hash"]);
++    sqlx::query("DELETE FROM grants WHERE principal_id = $1 AND static_secret_id = $2")
++        .bind(principal)
++        .bind(credential)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    let (_, revoked) = f
++        .post(
++            "/api/v1/proxy/sync",
++            Some(&proxy),
++            json!({"config_hash":changed["config_hash"]}),
++        )
++        .await;
++    std::fs::remove_file(&path).unwrap();
++    assert!(secret_hosts(&revoked).is_empty());
++}
+diff --git a/crates/centaur-proxy-sync/src/main.rs b/crates/centaur-proxy-sync/src/main.rs
+index c9bed12..2a01a67 100644
+--- a/crates/centaur-proxy-sync/src/main.rs
++++ b/crates/centaur-proxy-sync/src/main.rs
+@@ -4,2 +4,3 @@ mod config;
+ mod database;
++mod hand_checkout;
+ #[cfg(test)]
+@@ -156,2 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let state = AppState {
++        hand_checkout: env::var("CENTAUR_HAND_GITHUB_CHECKOUT")
++            .ok()
++            .map(|value| serde_json::from_str(&value).map(Arc::new))
++            .transpose()
++            .map_err(|_| "invalid CENTAUR_HAND_GITHUB_CHECKOUT")?,
+         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
+@@ -255,6 +261,13 @@ async fn sync(
+     let token_windows = token_windows(&state, &proxy, now);
+-    if let Some(client_hash) = request
+-        .config_hash
++    // A projected token rotates independently of the Console cache version.
++    // Always recheck those grants and compare the final hash after projection.
++    let checkout = state
++        .hand_checkout
+         .as_deref()
+-        .filter(|value| !value.is_empty())
++        .filter(|_| hand_checkout::is_hand(&proxy));
++    if checkout.is_none()
++        && let Some(client_hash) = request
++            .config_hash
++            .as_deref()
++            .filter(|value| !value.is_empty())
+     {
+@@ -271,3 +284,6 @@ async fn sync(
+ 
+-    let config = build_config(&state, &proxy, now).await?;
++    let mut config = build_config(&state, &proxy, now).await?;
++    if let Some(checkout) = checkout {
++        checkout.restrict(&proxy, &mut config.secrets);
++    }
+     let config_value = json!({
+@@ -278,5 +294,7 @@ async fn sync(
+     let config_hash = config_hash(&proxy, &config_value)?;
+-    state
+-        .sync_cache
+-        .store(&proxy, token_windows, config_hash.clone());
++    if checkout.is_none() {
++        state
++            .sync_cache
++            .store(&proxy, token_windows, config_hash.clone());
++    }
+     if request
+diff --git a/crates/centaur-proxy-sync/src/models.rs b/crates/centaur-proxy-sync/src/models.rs
+index e0cbf4c..ceecc30 100644
+--- a/crates/centaur-proxy-sync/src/models.rs
++++ b/crates/centaur-proxy-sync/src/models.rs
+@@ -13,2 +13,3 @@ use crate::cache::SyncCache;
+ pub(crate) struct AppState {
++    pub(crate) hand_checkout: Option<Arc<crate::hand_checkout::Checkout>>,
+     pub(crate) ssh_targets: Vec<crate::ssh::TargetPolicy>,
+diff --git a/services/proxy-sync/README.md b/services/proxy-sync/README.md
+index 84d7b3f..b8a4ac6 100644
+--- a/services/proxy-sync/README.md
++++ b/services/proxy-sync/README.md
+@@ -29,2 +29,3 @@ requests to Console and configures managed proxies to poll this service through
+ - `CENTAUR_API_URL` / `CENTAUR_API_SERVER_PROXY_HOSTS` — api-rs hosts the sandbox token is injected for.
++- `CENTAUR_HAND_GITHUB_CHECKOUT` — optional JSON object for read-only hand checkout. See below.
+ - `BIND_ADDR` — listen address; defaults to `0.0.0.0:8080`.
+@@ -32,2 +33,21 @@ requests to Console and configures managed proxies to poll this service through
+ 
++## Read-only GitHub checkout for a channel
++
++Leave the setting unset to keep the existing proxy configuration. To opt in, give
++`proxy-sync` a rotating, read-only GitHub App installation token at
++`/github-token/token`. Scope the App to the same repositories, secure the
++authenticated sync transport, and put only the literal `GITHUB_TOKEN` placeholder
++in the hand environment.
++
++```json
++{"channel_id":"CEXAMPLE","repositories":["example/project"],"secret_id":"example/runtime","region":"us-east-1"}
++```
++
++The secret ID and region identify an existing Console grant. Only an assigned
++channel hand with full repo-cache permission and that grant can receive the
++checkout rules. The proxy substitutes the read-only token for Git fetch and
++commit or content reads on the granted hosts. A missing file or revoked grant
++removes the credential on the next successful sync. Previously fetched files
++remain in the thread workspace.
++
+ ## Code Mode principal config

@@ -11,6 +11,7 @@ use crate::cache::SyncCache;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    pub(crate) hand_checkout: Option<Arc<crate::hand_checkout::Checkout>>,
     pub(crate) ssh_targets: Vec<crate::ssh::TargetPolicy>,
     pub(crate) pool: PgPool,
     pub(crate) encryption: Arc<ActiveRecordEncryption>,
