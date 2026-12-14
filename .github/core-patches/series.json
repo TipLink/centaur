@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "b6da8ebdd4ad1c7804f65cdca75c47db18c805a0",
+  "result_tree": "d6d5ff56dac131d31164bec4bc76224556ca2a77",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -219,6 +219,10 @@
     {
       "file": "0054-hand-compute.patch",
       "sha256": "59f22fb389d25b8a437b6e6ff4089b1cfef72df510019e23959c9794c3a6179c"
+    },
+    {
+      "file": "0055-hand-checkout.patch",
+      "sha256": "269a6e5b95b19eacfa6cd7c6c656a7c66bf34fd362acff6ea42a9ef0054af5e0"
     }
   ]
 }

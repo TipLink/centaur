@@ -77,6 +77,7 @@ impl Fixture {
         let (private, public) = testing::pair();
         let turn_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let state = AppState {
+            hand_checkout: None,
             ssh_targets: vec![],
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
@@ -2414,4 +2415,132 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
     sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, 'T000000002', now(), now())")
         .bind(f.admin).bind(format!("W{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
+}
+
+#[tokio::test]
+async fn checkout_requires_a_live_grant_and_rotates_without_changing_the_sandbox() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    let channel = format!("C{}", &f.unique[..10]);
+    let principal = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, kind, slack_team_id, slack_channel_id, sandbox_repo_cache, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'slack_channel', 'TEXAMPLE', $2, 'all', $3, now(), now()) RETURNING id"
+    )
+    .bind(format!("slack-channel-{}", channel.to_ascii_lowercase()))
+    .bind(&channel)
+    .bind(f.admin)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let credential = f
+        .static_secret_row(
+            "github",
+            None,
+            Some(json!({
+                "match_headers":["Authorization"], "proxy_value":"GITHUB_TOKEN","require":false
+            })),
+            None,
+        )
+        .await;
+    f.source(
+        "static_secret_id",
+        credential,
+        "aws_sm",
+        json!({
+            "secret_id":"example/runtime", "region":"us-east-1", "json_key":"token", "ttl":"5m"
+        }),
+        None,
+    )
+    .await;
+    f.rule("static_secret_id", credential, "api.github.com")
+        .await;
+    let id = format!("hnd_{}", &f.unique[..12]);
+    let labels = json!({
+        "centaur.ai/managed-by": "api-rs",
+        "centaur.ai/workload": "hand",
+        "centaur.ai/hand-id": id
+    });
+    let proxy = f.proxy(Some(principal), None, labels).await;
+    sqlx::query("UPDATE proxies SET name = $1 WHERE name = $2")
+        .bind(id)
+        .bind(f.name("proxy"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let sandbox = f.proxy(Some(principal), None, json!({})).await;
+    let path = env::temp_dir().join(f.name("checkout"));
+    let first = f.name("first");
+    let second = f.name("second");
+    std::fs::write(&path, &first).unwrap();
+    let mut policy: crate::hand_checkout::Checkout = serde_json::from_value(json!({
+        "channel_id": channel, "repositories": ["example/project"],
+        "secret_id": "example/runtime", "region": "us-east-1"
+    }))
+    .unwrap();
+    policy.token_path = path.clone();
+    f.state.hand_checkout = Some(Arc::new(policy));
+    assert!(secret_hosts(&f.sync(&proxy).await).is_empty());
+    f.grant(
+        Grantee::Principal(principal),
+        "static_secret_id",
+        credential,
+        DIRECT,
+    )
+    .await;
+    let ordinary = f.sync(&sandbox).await;
+    assert_eq!(ordinary["secrets"][0]["source"]["type"], "aws_sm");
+    let policy = f.state.hand_checkout.take();
+    assert_eq!(f.sync(&proxy).await["secrets"], ordinary["secrets"]);
+    f.state.hand_checkout = policy;
+    let served = f.sync(&proxy).await;
+    assert_eq!(served["secrets"][0]["source"]["type"], "control_plane");
+    assert!(served["secrets"][0]["source"]["value"] == first);
+    assert_eq!(
+        served["secrets"][0]["rules"],
+        json!([{
+            "host":"api.github.com","methods":["GET"],
+            "paths":["/repos/example/project/commits/*","/repos/example/project/contents/*"]
+        }])
+    );
+    std::fs::write(&path, &second).unwrap();
+    let (status, changed) = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&proxy),
+            json!({"config_hash":served["config_hash"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(changed["secrets"][0]["source"]["value"] == second);
+    std::fs::remove_file(&path).unwrap();
+    let (_, missing) = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&proxy),
+            json!({"config_hash":changed["config_hash"]}),
+        )
+        .await;
+    assert!(secret_hosts(&missing).is_empty());
+    assert_eq!(
+        f.sync(&sandbox).await["config_hash"],
+        ordinary["config_hash"]
+    );
+    std::fs::write(&path, &second).unwrap();
+    assert_eq!(f.sync(&proxy).await["config_hash"], changed["config_hash"]);
+    sqlx::query("DELETE FROM grants WHERE principal_id = $1 AND static_secret_id = $2")
+        .bind(principal)
+        .bind(credential)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (_, revoked) = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&proxy),
+            json!({"config_hash":changed["config_hash"]}),
+        )
+        .await;
+    std::fs::remove_file(&path).unwrap();
+    assert!(secret_hosts(&revoked).is_empty());
 }

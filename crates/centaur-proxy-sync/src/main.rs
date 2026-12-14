@@ -2,6 +2,7 @@ mod cache;
 mod codemode;
 mod config;
 mod database;
+mod hand_checkout;
 #[cfg(test)]
 mod integration_tests;
 mod models;
@@ -154,6 +155,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         api_hosts.push(console_host);
     }
     let state = AppState {
+        hand_checkout: env::var("CENTAUR_HAND_GITHUB_CHECKOUT")
+            .ok()
+            .map(|value| serde_json::from_str(&value).map(Arc::new))
+            .transpose()
+            .map_err(|_| "invalid CENTAUR_HAND_GITHUB_CHECKOUT")?,
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
         encryption: Arc::new(ActiveRecordEncryption::new(&primary_key, &salt)),
@@ -253,10 +259,17 @@ async fn sync(
         .ok_or_else(ApiError::unauthorized)?;
     let now = Utc::now().timestamp();
     let token_windows = token_windows(&state, &proxy, now);
-    if let Some(client_hash) = request
-        .config_hash
+    // A projected token rotates independently of the Console cache version.
+    // Always recheck those grants and compare the final hash after projection.
+    let checkout = state
+        .hand_checkout
         .as_deref()
-        .filter(|value| !value.is_empty())
+        .filter(|_| hand_checkout::is_hand(&proxy));
+    if checkout.is_none()
+        && let Some(client_hash) = request
+            .config_hash
+            .as_deref()
+            .filter(|value| !value.is_empty())
     {
         if let Some(config_hash) =
             state
@@ -269,16 +282,21 @@ async fn sync(
         record_cache_lookup("miss");
     }
 
-    let config = build_config(&state, &proxy, now).await?;
+    let mut config = build_config(&state, &proxy, now).await?;
+    if let Some(checkout) = checkout {
+        checkout.restrict(&proxy, &mut config.secrets);
+    }
     let config_value = json!({
         "secrets": config.secrets,
         "transforms": config.transforms,
         "postgres": config.postgres,
     });
     let config_hash = config_hash(&proxy, &config_value)?;
-    state
-        .sync_cache
-        .store(&proxy, token_windows, config_hash.clone());
+    if checkout.is_none() {
+        state
+            .sync_cache
+            .store(&proxy, token_windows, config_hash.clone());
+    }
     if request
         .config_hash
         .as_deref()
