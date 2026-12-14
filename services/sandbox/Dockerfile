@@ -93,7 +93,7 @@ RUN useradd -m -s /bin/bash -u 1001 agent \
 ARG CLAUDE_CODE_VERSION=2.1.332
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
-ARG CODEX_VERSION=0.172.0
+ARG CODEX_VERSION=0.177.4
 ARG PI_CODING_AGENT_VERSION=1.6.1
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
@@ -363,7 +363,7 @@ COPY --link --chmod=755 services/sandbox/repo_cache_sync.py /usr/local/bin/repo-
 COPY --link --chmod=755 services/sandbox/repo_cache_watch.py /usr/local/bin/repo-cache-watch
 COPY --link --chmod=755 services/sandbox/configure_codex_models.py /usr/local/bin/configure-codex-models
 # Codex's generic base prompt (Apache-2.0, vendored from openai/codex
-# rust-v0.167.1 codex-rs/models-manager/prompt.md) for custom catalog models.
+# rust-v0.177.4 codex-rs/models-manager/prompt.md) for custom catalog models.
 COPY --link --chmod=644 services/sandbox/codex-base-instructions.md /etc/centaur/codex-base-instructions.md
 COPY --link --chmod=755 services/sandbox/entrypoint.sh /entrypoint.sh
 COPY --link --chown=1001:1001 --from=harness-server-build /home/agent/harness-server/bin/harness-server /home/agent/.local/bin/harness-server
