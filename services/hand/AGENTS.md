@@ -1,7 +1,9 @@
 # This hand
 
 - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
-- Installed: bash, git, gh, curl, jq, ripgrep, less, procps, tar, unzip, xz-utils.
+- Shell tools include bash, git, gh, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
+- Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
+- Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
 - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
 - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
 - For edits, `git-branch owner/repo short-slug` prints a writable checkout under the workspace. Verify its branch and status before reusing it.
