@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "30ad425fcfa32616d802c738fe2bd4f0d69b22e9",
+  "result_tree": "021a53f3d4ce47960b65912dc4fbbd730572f761",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -211,6 +211,10 @@
     {
       "file": "0052-company-context-search-types.patch",
       "sha256": "25469f338a926f0822c41efe032e39734114c4d3308312651c282048c9c78154"
+    },
+    {
+      "file": "0053-sandbox-codex-astra-catalog.patch",
+      "sha256": "acd09def23fafe739177906b31ee196251bf119f7c7815b4fa7252928a7c2694"
     }
   ]
 }
