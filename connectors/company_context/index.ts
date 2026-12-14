@@ -105,24 +105,22 @@ function documentBody(args: CustomDocumentInput): Record<string, unknown> {
 }
 
 /**
- * Search indexed company history visible to the caller: Slack channel-day transcripts and
- * files, Google Docs and PDFs, Calendar events, Granola notes, and custom documents (archives,
- * notes, memory). Filters combine with AND; `channel_ids` applies only to Slack types,
- * `file_ids` to Slack and Drive files, and `sources`/`metadata` only to custom documents, so a
- * request whose `types` cannot satisfy every filter is rejected.
- *
- * Default (hybrid) mode ranks by keyword and embedding similarity and is not paged; narrow it
- * with filters. `keyword: true` returns every document containing all query terms, newest
- * first and unranked; pass `next_cursor` back as `cursor` (with the same query and filters) for
- * the next page. Use keyword mode with `channel_ids` and a time window to enumerate a channel's
- * history of a topic, and for exact identifiers or phrases.
+ * Search indexed company history visible to the caller. At least one requested type must
+ * support every filter. Default hybrid search ranks keyword and embedding matches without
+ * paging. For exact identifiers or channel history (`channel_ids` and a time window), use
+ * `keyword: true` (all terms, newest first).
+ * Pass `next_cursor` as `cursor` with the same query and filters.
  */
 export async function search(
   args: {
     query: string;
     /** Max results; API default 10, at most 50. */
     limit?: number;
-    /** Data types to search; defaults to every type. */
+    /**
+     * Omit to search all document types. Choose from slack_message (channel-day transcripts),
+     * slack_file, drive_doc (Google Docs and PDF files), calendar_event, granola_note and
+     * custom_doc (archives, notes, memory).
+     */
     types?: DocumentType[];
     /** Inclusive lower bound: RFC 3339 time, or YYYY-MM-DD (midnight UTC). */
     occurred_after?: string;
