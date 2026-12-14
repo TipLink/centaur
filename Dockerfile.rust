@@ -259,16 +259,21 @@ RUN printf '%s\n' \
     > /etc/gitconfig
 
 COPY --from=rust-builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
+COPY --chmod=755 services/sandbox/git-branch.sh /usr/local/bin/git-branch
+COPY --chmod=755 services/sandbox/git_commit_verified.py /usr/local/bin/git-commit-verified
 # The model reads ~/AGENTS.md after checkout; derived images append to it.
 COPY --chown=agent:agent services/hand/AGENTS.md /home/agent/AGENTS.md
 COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
 
 # Plain output: color escapes only cost the model tokens.
 ENV HOME=/home/agent \
+    CENTAUR_HAND_WORKSPACE=/home/agent/workspace \
     NO_COLOR=1 \
     PY_COLORS=0
 WORKDIR /home/agent/workspace
 USER agent
+RUN git-branch --help >/dev/null 2>&1 \
+    && git-commit-verified --help >/dev/null
 RUN python3 - <<'PY'
 from io import BytesIO
 from openpyxl import Workbook, load_workbook

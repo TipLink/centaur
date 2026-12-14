@@ -268,6 +268,57 @@ class GitBranchTest(unittest.TestCase):
         )
         self.assertEqual(list(destination.parent.glob(".git-branch.*")), [])
 
+    def test_hand_keeps_a_rewritten_checkout_inside_the_file_workspace(self) -> None:
+        workspace = self.home / "hand workspace"
+        upstream = self.root / "upstream"
+        self.source.rename(upstream)
+        self._git("-C", str(upstream), "config", "uploadpack.allowFilter", "true")
+        destination = self._run_git_branch(
+            {
+                "CENTAUR_HAND_WORKSPACE": str(workspace),
+                "GITHUB_TOKEN": "",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{upstream.as_uri()}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/acme/centaur",
+            }
+        )
+
+        self.assertEqual(destination, workspace / "branches/acme/centaur")
+        self.assertEqual((destination / "README.md").read_text(), "seed\n")
+        config = self._git(
+            "-C", str(destination), "config", "--local", "--name-only", "--list"
+        )
+        self.assertNotIn("remote.origin.partialclonefilter", config.stdout.splitlines())
+
+    def test_hand_checkout_does_not_query_the_proxy_for_a_user_identity(self) -> None:
+        gh = self.root / "gh"
+        gh.write_text('#!/bin/sh\ntouch "$HOME/user-lookup"\n')
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        options = {
+            "CENTAUR_HAND_WORKSPACE": str(self.home / "workspace"),
+            "GITHUB_TOKEN": "GITHUB_TOKEN",
+            "PATH": f"{self.root}:{os.environ['PATH']}",
+        }
+        self._run_git_branch(options)
+        self._run_git_branch(options)
+        self.assertFalse((self.home / "user-lookup").exists())
+
+    def test_hand_filters_direct_clones_without_contacting_github(self) -> None:
+        self.source.rename(self.root / "uncached")
+        trace = self.root / "trace"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self._run_git_branch(
+                {
+                    "CENTAUR_HAND_WORKSPACE": str(self.home / "workspace"),
+                    "GITHUB_TOKEN": "",
+                    "GIT_ALLOW_PROTOCOL": "file",
+                    "GIT_TRACE": str(trace),
+                }
+            )
+        self.assertIn(
+            "--filter=blob:none https://github.com/acme/centaur", trace.read_text()
+        )
+
     def test_reuses_clone_when_cache_is_missing(self) -> None:
         upstream_head = self._advance_upstream()
         destination = self.home / "branches" / "acme" / "centaur"

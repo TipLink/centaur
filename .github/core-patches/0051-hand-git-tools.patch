@@ -1,0 +1,755 @@
+diff --git a/Dockerfile.rust b/Dockerfile.rust
+index ea6dad9..63ddfb1 100644
+--- a/Dockerfile.rust
++++ b/Dockerfile.rust
+@@ -259,16 +259,21 @@ RUN printf '%s\n' \
+     > /etc/gitconfig
+ 
+ COPY --from=rust-builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
++COPY --chmod=755 services/sandbox/git-branch.sh /usr/local/bin/git-branch
++COPY --chmod=755 services/sandbox/git_commit_verified.py /usr/local/bin/git-commit-verified
+ # The model reads ~/AGENTS.md after checkout; derived images append to it.
+ COPY --chown=agent:agent services/hand/AGENTS.md /home/agent/AGENTS.md
+ COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
+ 
+ # Plain output: color escapes only cost the model tokens.
+ ENV HOME=/home/agent \
++    CENTAUR_HAND_WORKSPACE=/home/agent/workspace \
+     NO_COLOR=1 \
+     PY_COLORS=0
+ WORKDIR /home/agent/workspace
+ USER agent
++RUN git-branch --help >/dev/null 2>&1 \
++    && git-commit-verified --help >/dev/null
+ RUN python3 - <<'PY'
+ from io import BytesIO
+ from openpyxl import Workbook, load_workbook
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index 0d5562d..cbfff9c 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -4,6 +4,8 @@
+ - Installed: bash, git, gh, curl, jq, ripgrep, less, procps, tar, unzip, xz-utils.
+ - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
+-- Git uses HTTPS, and the hand's proxy adds credentials on the wire. Never put tokens in commands or files.
++- For edits, `git-branch owner/repo short-slug` prints a writable checkout under the workspace. Verify its branch and status before reusing it.
++- For authorized publication, `git-commit-verified -m "message"` publishes staged changes to GitHub. Check its receipt before retrying.
++- Git uses HTTPS. Access depends on the hand's proxy grants. Never put tokens in commands or files.
+ 
+ Images built `FROM centaur-hand` add a section below describing what they install.
+diff --git a/services/hand/README.md b/services/hand/README.md
+index c23f43f..2e57d5e 100644
+--- a/services/hand/README.md
++++ b/services/hand/README.md
+@@ -44,6 +44,22 @@ private clones, pushes, and `gh`, set `GITHUB_TOKEN` in `hands.extraEnv` to the
+ principal's iron-proxy replace placeholder (by convention the literal
+ `GITHUB_TOKEN`, never a real token); the hand's sidecar swaps it on the wire.
+ 
++For edits, `git-branch owner/repo short-slug` prints the checkout path under
++`$CENTAUR_HAND_WORKSPACE/branches`. A fresh GitHub clone starts from the
++advertised default branch and fetches historical file contents on demand.
++Calling it again updates remote refs and keeps the local branch and edits.
++
++For authorized publication, `git-commit-verified -m "message"` publishes
++the staged tree to the current branch, including both parents of a resolved
++merge. It checks GitHub’s verification, tree and parents before asking GitHub
++to advance the expected branch head without force. Read the JSON receipt.
++If `published` is true but `local_synced` is false, reconcile the checkout
++without publishing again. Check the remote head after an uncertain result.
++
++The helper uses `gh api` and needs a proxy grant that supports GitHub signing
++and branch updates. Installing it grants no access. A hand is shared across
++turns, so a proxy grant applies to other commands in the hand as well.
++
+ ## Extending the image
+ 
+ Deployments build their own hand image with the toolchains their repositories
+diff --git a/services/sandbox/git-branch.sh b/services/sandbox/git-branch.sh
+index 9f440a4..2247f65 100755
+--- a/services/sandbox/git-branch.sh
++++ b/services/sandbox/git-branch.sh
+@@ -4,10 +4,9 @@
+ # Usage:  git-branch <org/repo> <branch slug>
+ # Example: git-branch owner/centaur fix-flaky-slack-delivery
+ #
+-# Creates ~/branches/<org>/<repo> with a unique agent branch checked out: a
++# Creates a writable branch under the hand workspace or ~/branches using a
+ # --shared clone from the read-only mount at ~/github/<org>/<repo> when cached,
+-# otherwise a clone from GitHub using the sandbox git credentials. New branches
+-# start at the upstream default branch, not a stale or pinned cache HEAD.
++# otherwise a clone from GitHub. Start at the upstream default branch.
+ 
+ set -euo pipefail
+ 
+@@ -30,7 +29,8 @@ fi
+ REPO="$1"
+ SLUG="$2"
+ SRC="$HOME/github/$REPO"
+-DEST="$HOME/branches/$REPO"
++# File transfers can only see paths under the hand daemon's workspace.
++DEST="${CENTAUR_HAND_WORKSPACE:-$HOME}/branches/$REPO"
+ 
+ # Match commit authorship to the account that will publish the PR so GitHub does
+ # not preserve a separate sandbox identity as a squash-merge co-author.
+@@ -47,7 +47,10 @@ configure_git_identity() {
+                 "must be set together" >&2
+             return 1
+         fi
+-    elif command -v gh >/dev/null 2>&1 && [ -n "${GITHUB_TOKEN:-}" ]; then
++    elif [[ -n "${CENTAUR_HAND_WORKSPACE:-}" ]]; then
++        # Hands are shared. GitHub chooses the author for verified commits.
++        return 0
++    elif [[ -n "${GITHUB_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
+         local identity
+         identity="$({
+             GH_PROMPT_DISABLED=1 gh api user --jq "$github_identity_query"
+@@ -97,19 +100,26 @@ if [ -d "$SRC/.git" ] || git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
+     if [ -n "$UPSTREAM_URL" ]; then
+         git -C "$CLONE_DIR" remote set-url origin "$UPSTREAM_URL"
+     fi
++
++    # A cached ref can be pinned or stale. A direct clone already resolved
++    # origin/HEAD and downloaded the current refs.
++    git -C "$CLONE_DIR" fetch --quiet --no-tags origin
++    git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
+ else
+     echo "$REPO is not in the local repo cache; cloning from GitHub" >&2
+-    if ! git clone --quiet "https://github.com/$REPO" "$CLONE_DIR"; then
++    origin="https://github.com/$REPO"
++    options=(--quiet)
++    # GitHub serves complete history and can defer old blobs. A rewritten
++    # origin may be a local or shallow mirror without that guarantee.
++    if [[ -n "${CENTAUR_HAND_WORKSPACE:-}" && "$(git ls-remote --get-url "$origin")" == "$origin" ]]; then
++        options+=(--filter=blob:none)
++    fi
++    if ! git clone "${options[@]}" "$origin" "$CLONE_DIR"; then
+         echo "Error: could not clone $REPO from GitHub — check the org/repo name and that the active GitHub credential can read it" >&2
+         exit 1
+     fi
+ fi
+ 
+-# Fetch branches only: moved upstream tags must not prevent a fresh checkout.
+-# Fail rather than silently create a branch from the cached commit.
+-git -C "$CLONE_DIR" fetch --quiet --no-tags origin
+-git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
+-
+ BRANCH="centaur/$SLUG-$(date +%s)"
+ git -C "$CLONE_DIR" checkout -q -b "$BRANCH" refs/remotes/origin/HEAD
+ mv "$CLONE_DIR" "$DEST"
+diff --git a/services/sandbox/git_commit_verified.py b/services/sandbox/git_commit_verified.py
+new file mode 100644
+index 0000000..96446c3
+--- /dev/null
++++ b/services/sandbox/git_commit_verified.py
+@@ -0,0 +1,431 @@
++#!/usr/bin/env python3
++"""Publish staged changes or a resolved merge as a GitHub-verified commit."""
++
++from __future__ import annotations
++
++import argparse
++import base64
++import json
++import pathlib
++import re
++import subprocess
++import sys
++import urllib.parse
++from typing import Any
++
++MUTATION = """
++mutation($input: UpdateRefsInput!) {
++  updateRefs(input: $input) { clientMutationId }
++}
++"""
++ZERO_OID = "0" * 40
++EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
++REMOTE_RE = re.compile(
++    r"^(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)"
++    r"(?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?/?$"
++)
++
++
++class VerifiedCommitError(RuntimeError):
++    pass
++
++
++def command(
++    args: list[str], *, cwd: pathlib.Path | None = None, stdin: bytes | None = None
++) -> subprocess.CompletedProcess[bytes]:
++    return subprocess.run(
++        args,
++        cwd=cwd,
++        input=stdin,
++        capture_output=True,
++        check=False,
++    )
++
++
++def output(result: subprocess.CompletedProcess[bytes], action: str) -> bytes:
++    if result.returncode:
++        detail = (result.stderr or result.stdout).decode(errors="replace").strip()
++        raise VerifiedCommitError(f"{action}: {detail or 'command failed'}")
++    return result.stdout
++
++
++def git(root: pathlib.Path, *args: str) -> bytes:
++    return output(command(["git", *args], cwd=root), f"git {' '.join(args)}")
++
++
++def gh_api(
++    endpoint: str,
++    *,
++    method: str = "GET",
++    payload: dict[str, Any] | None = None,
++    allow_not_found: bool = False,
++) -> dict[str, Any] | None:
++    args = ["gh", "api"]
++    if method != "GET":
++        args += ["--method", method]
++    args.append(endpoint)
++    body = None
++    if payload is not None:
++        args += ["--input", "-"]
++        body = json.dumps(payload, separators=(",", ":")).encode()
++    result = command(args, stdin=body)
++    error = result.stderr.decode(errors="replace")
++    if allow_not_found and result.returncode and "HTTP 404" in error:
++        return None
++    raw = output(result, f"GitHub {method} {endpoint}")
++    try:
++        value = json.loads(raw)
++    except json.JSONDecodeError as exc:
++        raise VerifiedCommitError("GitHub API returned invalid JSON") from exc
++    if not isinstance(value, dict):
++        raise VerifiedCommitError("GitHub API returned an unexpected value")
++    return value
++
++
++def repository_from_remote(remote_url: str) -> str:
++    match = REMOTE_RE.fullmatch(remote_url.strip())
++    if not match:
++        raise VerifiedCommitError("cannot derive GitHub owner/repository from remote")
++    return match.group("repo")
++
++
++def git_state_path(root: pathlib.Path, name: str) -> pathlib.Path:
++    return root / git(root, "rev-parse", "--git-path", name).decode().strip()
++
++
++def commit_parents(root: pathlib.Path, head: str) -> list[str]:
++    for state in (
++        "rebase-merge",
++        "rebase-apply",
++        "sequencer",
++        "CHERRY_PICK_HEAD",
++        "REVERT_HEAD",
++    ):
++        if git_state_path(root, state).exists():
++            raise VerifiedCommitError(
++                "finish or abort the in-progress rebase/cherry-pick/revert first; "
++                "this command publishes staged changes and resolved merges"
++            )
++    merge_head = git_state_path(root, "MERGE_HEAD")
++    parents = [head]
++    if merge_head.exists():
++        parents.extend(merge_head.read_text().splitlines())
++    if any(not re.fullmatch(r"[0-9a-f]{40}", parent) for parent in parents):
++        raise VerifiedCommitError("invalid Git commit parent")
++    return parents
++
++
++def staged_tree(root: pathlib.Path, parents: list[str]) -> str:
++    if git(root, "ls-files", "--unmerged", "-z"):
++        raise VerifiedCommitError(
++            "the Git index contains merge conflicts; resolve and stage them first"
++        )
++    tree = git(root, "write-tree").decode().strip()
++    if (
++        len(parents) == 1
++        and tree == git(root, "rev-parse", f"{parents[0]}^{{tree}}").decode().strip()
++    ):
++        raise VerifiedCommitError("there are no staged changes to publish")
++    return tree
++
++
++def tree_entries(root: pathlib.Path, oid: str | None) -> list[dict[str, str]]:
++    if oid is None:
++        return []
++    entries = []
++    for record in git(root, "ls-tree", "-z", oid).split(b"\0"):
++        if not record:
++            continue
++        metadata, path = record.split(b"\t", 1)
++        mode, kind, sha = metadata.decode("ascii").split()
++        try:
++            name = path.decode("utf-8")
++        except UnicodeDecodeError as exc:
++            raise VerifiedCommitError(
++                "GitHub publishing requires UTF-8 file names"
++            ) from exc
++        entries.append({"path": name, "mode": mode, "type": kind, "sha": sha})
++    return entries
++
++
++def upload_tree(
++    root: pathlib.Path, repository: str, oid: str, base_oid: str | None
++) -> None:
++    """Upload changed objects, reusing unchanged subtrees from the remote parent."""
++    # GitHub accepts the canonical empty tree on commits but rejects tree=[].
++    if oid in (base_oid, EMPTY_TREE):
++        return
++    entries = tree_entries(root, oid)
++    previous = {entry["path"]: entry for entry in tree_entries(root, base_oid)}
++    for entry in entries:
++        old = previous.get(entry["path"], {})
++        if entry["sha"] == old.get("sha"):
++            continue
++        if entry["type"] == "tree":
++            old_tree = old.get("sha") if old.get("type") == "tree" else None
++            upload_tree(root, repository, entry["sha"], old_tree)
++        elif entry["type"] == "blob":
++            contents = git(root, "cat-file", "blob", entry["sha"])
++            try:
++                text = contents.decode("utf-8")
++            except UnicodeDecodeError:
++                pass
++            else:
++                # Batch text files in the tree request. Binary files use blobs.
++                del entry["sha"]
++                entry["content"] = text
++                continue
++            response = gh_api(
++                f"repos/{repository}/git/blobs",
++                method="POST",
++                payload={
++                    "encoding": "base64",
++                    "content": base64.b64encode(contents).decode("ascii"),
++                },
++            )
++            if response is None or response.get("sha") != entry["sha"]:
++                raise VerifiedCommitError(
++                    f"GitHub blob differs from the staged object: {entry['path']}"
++                )
++    # Full immediate entries preserve deleted directories and file/directory swaps.
++    response = gh_api(
++        f"repos/{repository}/git/trees", method="POST", payload={"tree": entries}
++    )
++    if response is None or response.get("sha") != oid:
++        raise VerifiedCommitError(f"GitHub tree differs from the staged Git tree {oid}")
++
++
++def branch_head(repository: str, branch: str) -> str | None:
++    encoded = urllib.parse.quote(branch, safe="/")
++    response = gh_api(
++        f"repos/{repository}/git/ref/heads/{encoded}", allow_not_found=True
++    )
++    if response is None:
++        return None
++    oid = response.get("object", {}).get("sha")
++    if not isinstance(oid, str):
++        raise VerifiedCommitError("GitHub branch response has no commit SHA")
++    return oid
++
++
++def verify_commit(
++    repository: str, oid: str, expected_tree: str, parents: list[str]
++) -> dict[str, Any]:
++    response = gh_api(f"repos/{repository}/git/commits/{oid}")
++    if response is None:
++        raise VerifiedCommitError("GitHub returned no commit")
++    verification = response.get("verification", {})
++    if verification.get("verified") is not True:
++        raise VerifiedCommitError(
++            f"GitHub did not verify commit {oid}: {verification.get('reason', 'unknown')}"
++        )
++    if response.get("tree", {}).get("sha") != expected_tree:
++        raise VerifiedCommitError(
++            f"GitHub commit {oid} does not match the staged Git tree {expected_tree}"
++        )
++    if [parent.get("sha") for parent in response.get("parents", [])] != parents:
++        raise VerifiedCommitError(f"GitHub commit {oid} has unexpected parents")
++    return {"verified": True, "verification_reason": verification.get("reason")}
++
++
++def update_branch(
++    repository: str, repository_id: str, branch: str, before: str, oid: str
++) -> None:
++    try:
++        response = gh_api(
++            "graphql",
++            method="POST",
++            payload={
++                "query": MUTATION,
++                "variables": {
++                    "input": {
++                        "repositoryId": repository_id,
++                        "refUpdates": [
++                            {
++                                "name": f"refs/heads/{branch}",
++                                "beforeOid": before,
++                                "afterOid": oid,
++                                "force": False,
++                            }
++                        ],
++                    }
++                },
++            },
++        )
++        if (
++            response is None
++            or response.get("errors")
++            or not isinstance((response.get("data") or {}).get("updateRefs"), dict)
++        ):
++            raise VerifiedCommitError(f"GitHub rejected the branch update: {response}")
++    except VerifiedCommitError as exc:
++        # A lost response may follow a successful update. Confirm before retrying.
++        try:
++            actual = branch_head(repository, branch)
++        except VerifiedCommitError:
++            actual = "unknown"
++        if actual != oid:
++            raise VerifiedCommitError(
++                f"could not confirm publication of verified commit {oid}; remote head is {actual}. "
++                f"Inspect the branch history before retrying. {exc}"
++            ) from exc
++
++
++def sync_local_branch(
++    root: pathlib.Path,
++    remote: str,
++    branch: str,
++    expected_head: str,
++    oid: str,
++    parents: list[str],
++) -> tuple[bool, str | None]:
++    """Return sync success and any error or recovery guidance."""
++    result = command(["git", "fetch", remote, branch], cwd=root)
++    if result.returncode:
++        return False, result.stderr.decode(errors="replace").strip()
++    if (
++        git(root, "branch", "--show-current").decode().strip() != branch
++        or git(root, "rev-parse", "HEAD").decode().strip() != expected_head
++        or commit_parents(root, expected_head) != parents
++    ):
++        return (
++            False,
++            "local Git state changed during publication; inspect it before syncing",
++        )
++    # The index already contains the published snapshot. Moving only the ref also
++    # preserves any edits staged or left unstaged while the API calls were running.
++    result = command(
++        ["git", "update-ref", f"refs/heads/{branch}", oid, expected_head], cwd=root
++    )
++    if result.returncode:
++        return False, result.stderr.decode(errors="replace").strip()
++    if len(parents) > 1:
++        autostash_path = git_state_path(root, "MERGE_AUTOSTASH")
++        autostash = (
++            autostash_path.read_text().strip() if autostash_path.exists() else None
++        )
++        result = command(["git", "merge", "--quit"], cwd=root)
++        if result.returncode:
++            return False, result.stderr.decode(errors="replace").strip()
++        if autostash:
++            return (
++                True,
++                (
++                    f"Pre-merge edits were saved in the stash as {autostash}. "
++                    f"Inspect the working tree, then run git stash apply {autostash} to restore them."
++                ),
++            )
++    return True, None
++
++
++def publish_verified_commit(
++    root: pathlib.Path,
++    *,
++    repository: str,
++    branch: str,
++    remote: str,
++    message: str,
++    body: str,
++) -> dict[str, Any]:
++    expected_head = git(root, "rev-parse", "HEAD").decode().strip()
++    parents = commit_parents(root, expected_head)
++    tree = staged_tree(root, parents)
++    before = branch_head(repository, branch)
++    if before is not None and before != expected_head:
++        raise VerifiedCommitError(
++            f"remote branch head changed: expected {expected_head}, found {before}"
++        )
++    repo = gh_api(f"repos/{repository}")
++    if repo is None or not isinstance(repo.get("node_id"), str):
++        raise VerifiedCommitError("GitHub repository response has no node ID")
++    for parent in parents:
++        if (
++            gh_api(f"repos/{repository}/git/commits/{parent}", allow_not_found=True)
++            is None
++        ):
++            raise VerifiedCommitError(
++                f"cannot publish local-only history: parent {parent} is absent from GitHub"
++            )
++    base_tree = git(root, "rev-parse", f"{expected_head}^{{tree}}").decode().strip()
++    upload_tree(root, repository, tree, base_tree)
++    # GitHub App signing requires GitHub to choose the author and committer.
++    created = gh_api(
++        f"repos/{repository}/git/commits",
++        method="POST",
++        payload={
++            "message": message + (f"\n\n{body}" if body else ""),
++            "tree": tree,
++            "parents": parents,
++        },
++    )
++    if created is None or not isinstance(created.get("sha"), str):
++        raise VerifiedCommitError("GitHub commit response has no commit SHA")
++    oid = created["sha"]
++    verification = verify_commit(repository, oid, tree, parents)
++    update_branch(repository, repo["node_id"], branch, before or ZERO_OID, oid)
++    try:
++        synced, sync_detail = sync_local_branch(
++            root, remote, branch, expected_head, oid, parents
++        )
++    except VerifiedCommitError as exc:
++        synced, sync_detail = False, str(exc)
++    return {
++        "repository": repository,
++        "branch": branch,
++        "oid": oid,
++        "url": f"https://github.com/{repository}/commit/{oid}",
++        "tree_oid": tree,
++        "parents": parents,
++        "published": True,
++        **verification,
++        "local_synced": synced,
++        "local_sync_error": None if synced else sync_detail,
++        "local_sync_warning": sync_detail if synced else None,
++    }
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(
++        description=__doc__,
++        epilog=(
++            "For a merge, run git merge --no-commit --no-ff, resolve conflicts and stage the result. "
++            "The command preserves MERGE_HEAD parents and existing history. "
++            "It publishes one verified commit with a guarded fast-forward branch update. "
++            "Author-preserving rebases require a separately configured signing identity."
++        ),
++    )
++    parser.add_argument("-m", "--message", required=True)
++    parser.add_argument("--body", default="")
++    parser.add_argument("--repository")
++    parser.add_argument("--remote", default="origin")
++    parser.add_argument("--repo-root", default=".")
++    args = parser.parse_args()
++    try:
++        root = pathlib.Path(
++            git(pathlib.Path(args.repo_root).resolve(), "rev-parse", "--show-toplevel")
++            .decode()
++            .strip()
++        )
++        branch = git(root, "branch", "--show-current").decode().strip()
++        if not branch:
++            raise VerifiedCommitError("detached HEAD is not supported")
++        repository = args.repository or repository_from_remote(
++            git(root, "remote", "get-url", args.remote).decode()
++        )
++        result = publish_verified_commit(
++            root,
++            repository=repository,
++            branch=branch,
++            remote=args.remote,
++            message=args.message,
++            body=args.body,
++        )
++    except VerifiedCommitError as exc:
++        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
++        return 1
++    print(json.dumps({"ok": True, **result}, sort_keys=True))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/services/sandbox/test_git_branch.py b/services/sandbox/test_git_branch.py
+index e6f4e4e..8d74caf 100644
+--- a/services/sandbox/test_git_branch.py
++++ b/services/sandbox/test_git_branch.py
+@@ -268,6 +268,57 @@ class GitBranchTest(unittest.TestCase):
+         )
+         self.assertEqual(list(destination.parent.glob(".git-branch.*")), [])
+ 
++    def test_hand_keeps_a_rewritten_checkout_inside_the_file_workspace(self) -> None:
++        workspace = self.home / "hand workspace"
++        upstream = self.root / "upstream"
++        self.source.rename(upstream)
++        self._git("-C", str(upstream), "config", "uploadpack.allowFilter", "true")
++        destination = self._run_git_branch(
++            {
++                "CENTAUR_HAND_WORKSPACE": str(workspace),
++                "GITHUB_TOKEN": "",
++                "GIT_CONFIG_COUNT": "1",
++                "GIT_CONFIG_KEY_0": f"url.{upstream.as_uri()}.insteadOf",
++                "GIT_CONFIG_VALUE_0": "https://github.com/acme/centaur",
++            }
++        )
++
++        self.assertEqual(destination, workspace / "branches/acme/centaur")
++        self.assertEqual((destination / "README.md").read_text(), "seed\n")
++        config = self._git(
++            "-C", str(destination), "config", "--local", "--name-only", "--list"
++        )
++        self.assertNotIn("remote.origin.partialclonefilter", config.stdout.splitlines())
++
++    def test_hand_checkout_does_not_query_the_proxy_for_a_user_identity(self) -> None:
++        gh = self.root / "gh"
++        gh.write_text('#!/bin/sh\ntouch "$HOME/user-lookup"\n')
++        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
++        options = {
++            "CENTAUR_HAND_WORKSPACE": str(self.home / "workspace"),
++            "GITHUB_TOKEN": "GITHUB_TOKEN",
++            "PATH": f"{self.root}:{os.environ['PATH']}",
++        }
++        self._run_git_branch(options)
++        self._run_git_branch(options)
++        self.assertFalse((self.home / "user-lookup").exists())
++
++    def test_hand_filters_direct_clones_without_contacting_github(self) -> None:
++        self.source.rename(self.root / "uncached")
++        trace = self.root / "trace"
++        with self.assertRaises(subprocess.CalledProcessError):
++            self._run_git_branch(
++                {
++                    "CENTAUR_HAND_WORKSPACE": str(self.home / "workspace"),
++                    "GITHUB_TOKEN": "",
++                    "GIT_ALLOW_PROTOCOL": "file",
++                    "GIT_TRACE": str(trace),
++                }
++            )
++        self.assertIn(
++            "--filter=blob:none https://github.com/acme/centaur", trace.read_text()
++        )
++
+     def test_reuses_clone_when_cache_is_missing(self) -> None:
+         upstream_head = self._advance_upstream()
+         destination = self.home / "branches" / "acme" / "centaur"
+diff --git a/services/sandbox/test_git_commit_verified.py b/services/sandbox/test_git_commit_verified.py
+new file mode 100644
+index 0000000..ccdfbbb
+--- /dev/null
++++ b/services/sandbox/test_git_commit_verified.py
+@@ -0,0 +1,111 @@
++"""Exercise the staged snapshot and branch update without network access."""
++
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++import git_commit_verified as helper
++
++
++class VerifiedCommitTest(unittest.TestCase):
++    def setUp(self) -> None:
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++        self.git("init", "-q", "-b", "topic")
++        self.git("config", "user.name", "Test")
++        self.git("config", "user.email", "test@example.com")
++        self.git("commit", "-qm", "base", "--allow-empty")
++        self.parent = self.git("rev-parse", "HEAD")
++        (self.root / "file").write_text("staged\n")
++        self.git("add", "file")
++        self.tree = self.git("write-tree")
++        (self.root / "file").write_text("unstaged\n")
++        self.oid = "a" * 40
++        self.commit = {
++            "sha": self.oid,
++            "verification": {"verified": True},
++            "tree": {"sha": self.tree},
++            "parents": [{"sha": self.parent}],
++        }
++        self.remote = self.parent
++        self.updates = []
++
++    def git(self, *args):
++        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
++
++    def api(self, endpoint, *, method="GET", payload=None, allow_not_found=False):
++        if endpoint == "repos/example/project/git/ref/heads/topic":
++            return {"object": {"sha": self.remote}} if self.remote else None
++        if endpoint == "repos/example/project":
++            return {"node_id": "project"}
++        if endpoint == f"repos/example/project/git/commits/{self.parent}":
++            return {"sha": self.parent}
++        if endpoint == "repos/example/project/git/trees":
++            self.assertEqual(payload["tree"][0]["content"], "staged\n")
++            return {"sha": self.tree}
++        if endpoint == "repos/example/project/git/commits":
++            self.assertEqual(
++                payload,
++                {"message": "edit", "tree": self.tree, "parents": [self.parent]},
++            )
++            return {"sha": self.oid}
++        if endpoint == f"repos/example/project/git/commits/{self.oid}":
++            return self.commit
++        if endpoint == "graphql":
++            self.updates.extend(payload["variables"]["input"]["refUpdates"])
++            return {"data": {"updateRefs": {}}}
++        self.fail(f"unexpected GitHub request: {method} {endpoint}")
++
++    def publish(self):
++        with (
++            patch.object(helper, "gh_api", self.api),
++            patch.object(helper, "sync_local_branch", return_value=(True, None)),
++        ):
++            return helper.publish_verified_commit(
++                self.root,
++                repository="example/project",
++                branch="topic",
++                remote="origin",
++                message="edit",
++                body="",
++            )
++
++    def test_staged_tree_and_guarded_update(self):
++        for before in (self.parent, None):
++            with self.subTest(before=before):
++                self.remote = before
++                self.updates.clear()
++                self.assertTrue(self.publish()["verified"])
++                self.assertEqual(
++                    self.updates,
++                    [
++                        {
++                            "name": "refs/heads/topic",
++                            "beforeOid": before or "0" * 40,
++                            "afterOid": self.oid,
++                            "force": False,
++                        }
++                    ],
++                )
++
++    def test_no_branch_update_on_mismatched_receipt(self):
++        for field, value in [
++            ("verification", {"verified": False}),
++            ("tree", {"sha": helper.EMPTY_TREE}),
++            ("parents", []),
++        ]:
++            with self.subTest(field=field), patch.dict(self.commit, {field: value}):
++                with self.assertRaises(helper.VerifiedCommitError):
++                    self.publish()
++                self.assertEqual(self.updates, [])
++
++    def test_stale_head_stops_before_upload(self):
++        self.remote = "b" * 40
++        with patch.object(helper, "upload_tree") as upload:
++            with self.assertRaisesRegex(helper.VerifiedCommitError, "head changed"):
++                self.publish()
++            upload.assert_not_called()
++            self.assertEqual(self.updates, [])

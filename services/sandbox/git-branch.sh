@@ -4,10 +4,9 @@
 # Usage:  git-branch <org/repo> <branch slug>
 # Example: git-branch owner/centaur fix-flaky-slack-delivery
 #
-# Creates ~/branches/<org>/<repo> with a unique agent branch checked out: a
+# Creates a writable branch under the hand workspace or ~/branches using a
 # --shared clone from the read-only mount at ~/github/<org>/<repo> when cached,
-# otherwise a clone from GitHub using the sandbox git credentials. New branches
-# start at the upstream default branch, not a stale or pinned cache HEAD.
+# otherwise a clone from GitHub. Start at the upstream default branch.
 
 set -euo pipefail
 
@@ -30,7 +29,8 @@ fi
 REPO="$1"
 SLUG="$2"
 SRC="$HOME/github/$REPO"
-DEST="$HOME/branches/$REPO"
+# File transfers can only see paths under the hand daemon's workspace.
+DEST="${CENTAUR_HAND_WORKSPACE:-$HOME}/branches/$REPO"
 
 # Match commit authorship to the account that will publish the PR so GitHub does
 # not preserve a separate sandbox identity as a squash-merge co-author.
@@ -47,7 +47,10 @@ configure_git_identity() {
                 "must be set together" >&2
             return 1
         fi
-    elif command -v gh >/dev/null 2>&1 && [ -n "${GITHUB_TOKEN:-}" ]; then
+    elif [[ -n "${CENTAUR_HAND_WORKSPACE:-}" ]]; then
+        # Hands are shared. GitHub chooses the author for verified commits.
+        return 0
+    elif [[ -n "${GITHUB_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
         local identity
         identity="$({
             GH_PROMPT_DISABLED=1 gh api user --jq "$github_identity_query"
@@ -97,18 +100,25 @@ if [ -d "$SRC/.git" ] || git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
     if [ -n "$UPSTREAM_URL" ]; then
         git -C "$CLONE_DIR" remote set-url origin "$UPSTREAM_URL"
     fi
+
+    # A cached ref can be pinned or stale. A direct clone already resolved
+    # origin/HEAD and downloaded the current refs.
+    git -C "$CLONE_DIR" fetch --quiet --no-tags origin
+    git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
 else
     echo "$REPO is not in the local repo cache; cloning from GitHub" >&2
-    if ! git clone --quiet "https://github.com/$REPO" "$CLONE_DIR"; then
+    origin="https://github.com/$REPO"
+    options=(--quiet)
+    # GitHub serves complete history and can defer old blobs. A rewritten
+    # origin may be a local or shallow mirror without that guarantee.
+    if [[ -n "${CENTAUR_HAND_WORKSPACE:-}" && "$(git ls-remote --get-url "$origin")" == "$origin" ]]; then
+        options+=(--filter=blob:none)
+    fi
+    if ! git clone "${options[@]}" "$origin" "$CLONE_DIR"; then
         echo "Error: could not clone $REPO from GitHub — check the org/repo name and that the active GitHub credential can read it" >&2
         exit 1
     fi
 fi
-
-# Fetch branches only: moved upstream tags must not prevent a fresh checkout.
-# Fail rather than silently create a branch from the cached commit.
-git -C "$CLONE_DIR" fetch --quiet --no-tags origin
-git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
 
 BRANCH="centaur/$SLUG-$(date +%s)"
 git -C "$CLONE_DIR" checkout -q -b "$BRANCH" refs/remotes/origin/HEAD
