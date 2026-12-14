@@ -1,0 +1,81 @@
+diff --git a/Dockerfile.rust b/Dockerfile.rust
+index 63ddfb1..e8ca8b1 100644
+--- a/Dockerfile.rust
++++ b/Dockerfile.rust
+@@ -225,2 +225,3 @@ CMD ["serve"]
+ # ── Target: hand ─────────────────────────────────────────────────────────────
++FROM docker.io/library/node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS hand-node
+ FROM ubuntu:24.04 AS hand
+@@ -235,2 +236,3 @@ RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sha
+         python3 python3-defusedxml python3-openpyxl python3-pil \
++        ffmpeg file fonts-dejavu-core libcairo2 poppler-utils zip \
+     && curl --fail --location --silent --show-error \
+@@ -250,2 +252,10 @@ RUN groupadd --gid 1001 agent \
+ 
++COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /usr/local/bin/
++COPY --from=hand-node /usr/local/bin/node /usr/local/bin/
++COPY --from=hand-node /usr/local/lib/node_modules/npm/ /usr/local/lib/node_modules/npm/
++RUN --mount=type=cache,target=/root/.npm \
++    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
++    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
++    && npm install --global --ignore-scripts --no-fund --no-audit pnpm@10.34.10
++
+ # Git is forced to HTTPS so a clone never tries an SSH key the hand does not
+@@ -274,3 +284,7 @@ WORKDIR /home/agent/workspace
+ USER agent
+-RUN git-branch --help >/dev/null 2>&1 \
++RUN node --version && npm --version && npx --version && pnpm --version \
++    && uv --version && uvx --version \
++    && ffmpeg -version >/dev/null && ffprobe -version >/dev/null \
++    && pdftoppm -v && pdftotext -v \
++    && git-branch --help >/dev/null 2>&1 \
+     && git-commit-verified --help >/dev/null
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index cbfff9c..6756166 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -3,3 +3,5 @@
+ - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
+-- Installed: bash, git, gh, curl, jq, ripgrep, less, procps, tar, unzip, xz-utils.
++- Shell tools include bash, git, gh, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
++- Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
++- Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
+ - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+diff --git a/services/hand/README.md b/services/hand/README.md
+index 2e57d5e..3a2b49a 100644
+--- a/services/hand/README.md
++++ b/services/hand/README.md
+@@ -2,4 +2,5 @@
+ 
+-`services/hand` builds the slim image a Centaur hand runs: a Linux box with a
+-shell, Git, GitHub CLI, Python 3, openpyxl, Pillow, and `centaur-hand`.
++`services/hand` builds the Linux image that runs `centaur-hand`.
++It includes Git and GitHub CLI, Python 3 with uv, openpyxl and Pillow, Node.js
++with npm and pnpm, FFmpeg and Poppler. See [AGENTS.md](AGENTS.md) for usage.
+ The daemon serves nanocode's Codex workspace tools (`exec_command`,
+@@ -66,4 +67,3 @@ Deployments build their own hand image with the toolchains their repositories
+ need, and describe them in `~/AGENTS.md`, which the model reads after checkout.
+-The base image's `~/AGENTS.md` describes the base; append a section for what
+-you add:
++For example, a deployment can add a compiler and describe it to the model.
+ 
+@@ -74,10 +74,6 @@ USER root
+ RUN apt-get update \
+-    && apt-get install -y --no-install-recommends python3 python3-venv \
+-    && rm -rf /var/lib/apt/lists/* \
+-    && curl -fsSL https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz \
+-       | tar -xz --strip-components=1 -C /usr/local/bin uv-x86_64-unknown-linux-gnu/uv
++    && apt-get install -y --no-install-recommends build-essential \
++    && rm -rf /var/lib/apt/lists/*
+ USER agent
+-RUN printf '%s\n' '' '## Python' \
+-    '- Python 3.12 and uv are installed. Use `uv venv` and `uv pip install`; system pip refuses installs.' \
+-    >> /home/agent/AGENTS.md
++RUN printf '%s\n' '' '- Use gcc and make for native builds.' >> /home/agent/AGENTS.md
+ ```
+@@ -85,4 +81,3 @@ RUN printf '%s\n' '' '## Python' \
+ Keep the full entrypoint, `["/usr/bin/tini", "--", "/entrypoint.sh"]`, and the
+-`agent` user at uid/gid 1001. Add runtimes, CLIs, and libraries; never
+-per-lease files or secrets.
++`agent` user at uid/gid 1001. Keep per-lease files and secrets out of the image.
+ 

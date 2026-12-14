@@ -1,7 +1,8 @@
 # Hand image
 
-`services/hand` builds the slim image a Centaur hand runs: a Linux box with a
-shell, Git, GitHub CLI, Python 3, openpyxl, Pillow, and `centaur-hand`.
+`services/hand` builds the Linux image that runs `centaur-hand`.
+It includes Git and GitHub CLI, Python 3 with uv, openpyxl and Pillow, Node.js
+with npm and pnpm, FFmpeg and Poppler. See [AGENTS.md](AGENTS.md) for usage.
 The daemon serves nanocode's Codex workspace tools (`exec_command`,
 `write_stdin`, `apply_patch`, `job_*`) over HTTP. Code Mode cells call them as
 `tools.hand.<name>(...)`. The image has no harness, session state, repo cache,
@@ -64,27 +65,21 @@ turns, so a proxy grant applies to other commands in the hand as well.
 
 Deployments build their own hand image with the toolchains their repositories
 need, and describe them in `~/AGENTS.md`, which the model reads after checkout.
-The base image's `~/AGENTS.md` describes the base; append a section for what
-you add:
+For example, a deployment can add a compiler and describe it to the model.
 
 ```dockerfile
 FROM centaur-hand:latest
 
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz \
-       | tar -xz --strip-components=1 -C /usr/local/bin uv-x86_64-unknown-linux-gnu/uv
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
 USER agent
-RUN printf '%s\n' '' '## Python' \
-    '- Python 3.12 and uv are installed. Use `uv venv` and `uv pip install`; system pip refuses installs.' \
-    >> /home/agent/AGENTS.md
+RUN printf '%s\n' '' '- Use gcc and make for native builds.' >> /home/agent/AGENTS.md
 ```
 
 Keep the full entrypoint, `["/usr/bin/tini", "--", "/entrypoint.sh"]`, and the
-`agent` user at uid/gid 1001. Add runtimes, CLIs, and libraries; never
-per-lease files or secrets.
+`agent` user at uid/gid 1001. Keep per-lease files and secrets out of the image.
 
 ## Running locally
 

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "021a53f3d4ce47960b65912dc4fbbd730572f761",
+  "result_tree": "b6da8ebdd4ad1c7804f65cdca75c47db18c805a0",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -215,6 +215,10 @@
     {
       "file": "0053-sandbox-codex-astra-catalog.patch",
       "sha256": "acd09def23fafe739177906b31ee196251bf119f7c7815b4fa7252928a7c2694"
+    },
+    {
+      "file": "0054-hand-compute.patch",
+      "sha256": "59f22fb389d25b8a437b6e6ff4089b1cfef72df510019e23959c9794c3a6179c"
     }
   ]
 }
