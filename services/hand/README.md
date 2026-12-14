@@ -44,6 +44,22 @@ private clones, pushes, and `gh`, set `GITHUB_TOKEN` in `hands.extraEnv` to the
 principal's iron-proxy replace placeholder (by convention the literal
 `GITHUB_TOKEN`, never a real token); the hand's sidecar swaps it on the wire.
 
+For edits, `git-branch owner/repo short-slug` prints the checkout path under
+`$CENTAUR_HAND_WORKSPACE/branches`. A fresh GitHub clone starts from the
+advertised default branch and fetches historical file contents on demand.
+Calling it again updates remote refs and keeps the local branch and edits.
+
+For authorized publication, `git-commit-verified -m "message"` publishes
+the staged tree to the current branch, including both parents of a resolved
+merge. It checks GitHub’s verification, tree and parents before asking GitHub
+to advance the expected branch head without force. Read the JSON receipt.
+If `published` is true but `local_synced` is false, reconcile the checkout
+without publishing again. Check the remote head after an uncertain result.
+
+The helper uses `gh api` and needs a proxy grant that supports GitHub signing
+and branch updates. Installing it grants no access. A hand is shared across
+turns, so a proxy grant applies to other commands in the hand as well.
+
 ## Extending the image
 
 Deployments build their own hand image with the toolchains their repositories

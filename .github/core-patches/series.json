@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "6bc4cce96211d68781fbece7efe9e5534986892b",
+  "result_tree": "00946805cbca14c095481a2236989a4d1b2fdd8d",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -203,6 +203,10 @@
     {
       "file": "0050-astra-fast-ordered-cells.patch",
       "sha256": "8ddea8f99fc7dadbb06948c35a53e8b52b2a0315ca5a8117a66d8446c4e4189c"
+    },
+    {
+      "file": "0051-hand-git-tools.patch",
+      "sha256": "77d7eb12975d4632ed802928fae46e09f308bf3d7c237fd5de009bfa94bb0e46"
     }
   ]
 }
