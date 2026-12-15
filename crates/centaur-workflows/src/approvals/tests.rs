@@ -61,6 +61,7 @@ async fn child_admission_uses_the_same_access_gate_without_enqueuing() {
         input: json!({}),
         harness_type: HarnessType::Codex,
         slack_button_feedback: None,
+        started_by: None,
     };
     assert_eq!(
         access::classify("ordinary", &policies, None),

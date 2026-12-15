@@ -123,7 +123,8 @@ without deleting its stored record.
 
 A turn started from a shared channel, such as a Slack thread, runs `create`,
 `edit` and `delete` as the person whose message started the turn, provided that
-person's principal is linked to an active Console user. The channel principal
+person’s home-workspace Slack identity matches their active Console account.
+Only shared skills can be edited or archived in a channel. The channel principal
 stays unowned, so a requester can only change skills they own or edit. Reads,
 sharing and access management still use the channel's own principal, which
 means a requester's private skills are never listed or read there. A requester

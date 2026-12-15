@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index ef0f1699..3f2c1eb8 100644
+index 41c7da12f2615315585859ea42f343b3252092a7..c614090c367a9e3aa4cfeb64948e61b4e75aaf26 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -602,6 +602,7 @@ dependencies = [
+@@ -605,6 +605,7 @@ dependencies = [
   "base64 0.23.1",
   "centaur-activity-summary",
   "centaur-codemode-protocol",
@@ -11,7 +11,7 @@ index ef0f1699..3f2c1eb8 100644
   "clap",
   "futures-util",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index d73dc1e0..c704dc29 100644
+index d73dc1e03f70c0838f47a65bd3061ba2abb8b9e6..c704dc29fc8b05800332717ec1cfc1518fcc859e 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -11,6 +11,7 @@ axum.workspace = true
@@ -23,7 +23,7 @@ index d73dc1e0..c704dc29 100644
  clap.workspace = true
  futures-util.workspace = true
 diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
-index 96e0bd32..d3565905 100644
+index 96e0bd32359fa97863e5cd076c7e441ee06f10cd..d3565905360bd9ed90461bc76d1c6b1220de2188 100644
 --- a/crates/centaur-brain/src/main.rs
 +++ b/crates/centaur-brain/src/main.rs
 @@ -60,6 +60,16 @@ struct ServeArgs {
@@ -60,7 +60,7 @@ index 96e0bd32..d3565905 100644
              hands_verifier: setup.hands_verifier,
          }),
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index d2c53aac..9e4c7843 100644
+index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e744682e914 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -36,6 +36,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -96,7 +96,7 @@ index d2c53aac..9e4c7843 100644
  #[derive(Deserialize)]
  struct SubmitRequest {
      request_id: String,
-@@ -501,6 +517,7 @@ mod tests {
+@@ -510,6 +526,7 @@ mod tests {
                  thinking: "low".into(),
                  openai_base_url: Some(model_url.into()),
                  anthropic_base_url: Some(model_url.into()),
@@ -104,7 +104,7 @@ index d2c53aac..9e4c7843 100644
                  gemini_base_url: Some(model_url.into()),
                  code_mode,
                  activity_events: None,
-@@ -513,6 +530,7 @@ mod tests {
+@@ -522,6 +539,7 @@ mod tests {
          .unwrap();
          let sessions = SessionIds::new(None).unwrap();
          let state = AppState {
@@ -112,7 +112,7 @@ index d2c53aac..9e4c7843 100644
              commands,
              sessions: sessions.clone(),
              verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
-@@ -603,6 +621,7 @@ mod tests {
+@@ -623,6 +641,7 @@ mod tests {
          let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
          let (commands, _receiver) = mpsc::unbounded_channel();
          let state = AppState {
@@ -120,7 +120,7 @@ index d2c53aac..9e4c7843 100644
              commands,
              sessions: SessionIds::new(None).unwrap(),
              verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
-@@ -644,6 +663,20 @@ mod tests {
+@@ -664,6 +683,20 @@ mod tests {
          (brain_with(&model_url, &executor, None).await, seen, bodies)
      }
  
@@ -142,10 +142,10 @@ index d2c53aac..9e4c7843 100644
      /// tool calls reach no executor.
      #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 08bf01b9..900f066c 100644
+index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f19afaeb07 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -64,6 +64,13 @@ const DURABLE_KEY: &str = "centaur.durable";
+@@ -65,6 +65,13 @@ const AS_OF_KEY: &str = "centaur.as_of";
  
  type Error = Box<dyn std::error::Error + Send + Sync>;
  
@@ -159,7 +159,7 @@ index 08bf01b9..900f066c 100644
  #[derive(Clone)]
  pub struct Config {
      pub database_url: Option<String>,
-@@ -71,6 +78,7 @@ pub struct Config {
+@@ -72,6 +79,7 @@ pub struct Config {
      pub thinking: String,
      pub openai_base_url: Option<String>,
      pub anthropic_base_url: Option<String>,
@@ -167,7 +167,7 @@ index 08bf01b9..900f066c 100644
      pub gemini_base_url: Option<String>,
      /// The Code Mode tools every thread gets.
      pub code_mode: Arc<CodeMode>,
-@@ -195,6 +203,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+@@ -197,6 +205,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
          thinking: config.thinking.parse()?,
          openai_base_url: config.openai_base_url,
          anthropic_base_url: config.anthropic_base_url,
@@ -175,7 +175,7 @@ index 08bf01b9..900f066c 100644
          gemini_base_url: config.gemini_base_url,
          code_mode: config.code_mode,
          hands: config.hands,
-@@ -235,6 +244,7 @@ struct Brain {
+@@ -237,6 +246,7 @@ struct Brain {
      thinking: Thinking,
      openai_base_url: Option<String>,
      anthropic_base_url: Option<String>,
@@ -183,16 +183,16 @@ index 08bf01b9..900f066c 100644
      gemini_base_url: Option<String>,
      code_mode: Arc<CodeMode>,
      hands: Option<Arc<hands::Hands>>,
-@@ -551,6 +561,7 @@ impl Brain {
+@@ -579,6 +589,7 @@ impl Brain {
              )?)
              .claude(claude(
                  self.anthropic_base_url.as_deref(),
 +                self.anthropic_auth_mode,
                  Arc::clone(&instructions),
+                 as_of.as_deref(),
              ))
-             .google(google(self.gemini_base_url.as_deref()))
-@@ -1250,18 +1261,37 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
-         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
+@@ -1315,6 +1326,25 @@ async fn persisted_as_of(log: &OneLog) -> Option<String> {
+     })
  }
  
 +fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
@@ -217,8 +217,11 @@ index 08bf01b9..900f066c 100644
  /// The thread's instructions are the session's project instructions, which
  /// follow the base system prompt. That replaces the environment nanocode
  /// would derive from the process's working directory, which the brain's
- /// agents cannot reach anyway.
--fn claude(base_url: Option<&str>, instructions: Arc<str>) -> ClaudeHarness {
+@@ -1323,15 +1353,16 @@ async fn persisted_as_of(log: &OneLog) -> Option<String> {
+ /// When `as_of` is set, nanocode's built-in `WebSearch` and `WebFetch` tools
+ /// are stripped so the session cannot bypass time-bounded connectors, and the
+ /// environment date is pinned to the cutoff day.
+-fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -> ClaudeHarness {
 -    let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
 -    let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
 -        url.trim_end_matches('/')
@@ -227,15 +230,17 @@ index 08bf01b9..900f066c 100644
 +    base_url: Option<&str>,
 +    mode: AnthropicAuthMode,
 +    instructions: Arc<str>,
++    as_of: Option<&str>,
 +) -> ClaudeHarness {
+     let as_of_date = as_of.map(|value| value.get(..10).unwrap_or(value).to_owned());
      // Without direct tools nanocode runs Claude in Code Mode only, which
      // drops the brain's direct-only tools and sends the model none.
 -    ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key))
 +    ClaudeHarness::new(claude_client(base_url, mode))
          .direct_tools_for(|_| true)
-         .configure(move |builder| {
-             Ok(builder.environment(
-@@ -1468,6 +1498,57 @@ impl<F: Resident> Route<F> for NoRoute {
+         .direct_subagents(true)
+         .configure(move |mut builder| {
+@@ -1565,6 +1596,57 @@ impl<F: Resident> Route<F> for NoRoute {
  mod tests {
      use super::*;
  

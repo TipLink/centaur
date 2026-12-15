@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index e8f554d..5bb58db 100644
+index 5c8454d9652c32ef5a8ee946faf482299c69a2fe..4eba1dc47525c64f87b5bd602726ba48046330b3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -610,6 +610,7 @@ dependencies = [
+@@ -613,6 +613,7 @@ dependencies = [
   "nanocode",
   "nanocode-executor",
   "nanocode-http",
@@ -11,7 +11,7 @@ index e8f554d..5bb58db 100644
   "nanocode-store-sql",
   "nanocode-types-core",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index 3ada41a..57c0ad6 100644
+index 3ada41ab136a0d4138a591634ae67d580bb5376b..57c0ad68fad5c1274005a6a532887f54eb09ef10 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -19,6 +19,7 @@ harness-server = { path = "../harness-server" }
@@ -23,7 +23,7 @@ index 3ada41a..57c0ad6 100644
  nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
  nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
-index e1e7699..5d5c59e 100644
+index e1e769989c4228be31f20cbda4f98395b6f13ecf..5d5c59eaf9d83bcb9e6ce3ad827e3e573e0c43f6 100644
 --- a/crates/centaur-brain/src/blocks.rs
 +++ b/crates/centaur-brain/src/blocks.rs
 @@ -1,7 +1,7 @@
@@ -189,12 +189,12 @@ index e1e7699..5d5c59e 100644
      fn parses_a_user_line() {
          let line = r#"{"type":"user","thread_key":"slack:T1:C1:1.2","client_user_message_id":"m1","model":"luna","reasoning":"high","message":{"role":"user","content":[{"type":"text","text":"hi"},{"type":"text","text":"there"}]},"trace_metadata":{"execution_id":"e1"}}"#;
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 615f42a..eda60ab 100644
+index d30a921a1913e1c31e4f7fb45764052ffac79654..9ae8e13a4283fd0e737de711af2a341fe5c33cdd 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -644,6 +644,9 @@ impl Thread {
-         goal_text: &str,
-     ) -> Result<SubmitOutcome, SubmitError> {
+@@ -680,6 +680,9 @@ impl Thread {
+             )));
+         }
          let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
 +        let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
 +            .await

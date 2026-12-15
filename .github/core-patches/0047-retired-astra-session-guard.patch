@@ -1,0 +1,71 @@
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 9a063506d461caf3f6fa49246f90f4e3db8fb565..0211ad8b3aab4f6b604ea33a4ac66e4fc6842948 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -1395,7 +1395,8 @@ async fn first_settings(
+     #[derive(serde::Deserialize)]
+     struct Metadata {
+         tool_token: Option<codemode::TurnToken>,
+-        session: Settings,
++        session: Option<Settings>,
++        responses_eval_session: Option<serde::de::IgnoredAny>,
+     }
+     let page = log.page(0, 1).await?;
+     let Some(first) = page.events.first() else {
+@@ -1406,17 +1407,19 @@ async fn first_settings(
+         .as_deref()
+         .ok_or("first session event has no turn")?;
+     let first = log.turn(id).await?.ok_or("first session turn is missing")?;
+-    let Metadata {
+-        session,
+-        tool_token,
+-    } = serde_json::from_str(first.metadata.get())?;
++    let metadata: Metadata = serde_json::from_str(first.metadata.get())?;
++    // Restricted sessions must never resume with ordinary tool access.
++    if metadata.responses_eval_session.is_some() {
++        return Err(LegacySession.into());
++    }
++    let session = metadata.session.ok_or("missing first session settings")?;
+     Ok(Some((
+         session.model,
+         InitialSettings {
+             thinking: session.thinking,
+             service_tier: session.service_tier,
+         },
+-        tool_token.and_then(|token| token.as_of),
++        metadata.tool_token.and_then(|token| token.as_of),
+     )))
+ }
+ 
+@@ -2182,6 +2185,31 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn retired_restricted_threads_cannot_resume_as_ordinary_sessions() {
++        let runtime = nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let logs = thread_logs(None).await.unwrap();
++            let log = ThreadLog::new(
++                Arc::clone(&logs.sql),
++                uuid::Uuid::now_v7().to_string(),
++                &logs.migrated,
++            );
++            let mut turn = submission("retired", Thinking::High);
++            turn.metadata =
++                to_raw_value(&json!({"responses_eval_session": {"model":"gpt-6.3-astra"}}))
++                    .unwrap();
++            log.submit(&turn).await.unwrap();
++            let Err(error) = first_settings(&log).await else {
++                panic!("retired session was accepted");
++            };
++            assert!(matches!(ThreadError::from(error), ThreadError::Conflict(_)));
++        });
++    }
++
+     #[test]
+     fn the_first_accepted_turn_pins_settings_even_before_a_driver_starts() {
+         let runtime = nanocode_executor::Builder::new_multi_thread()

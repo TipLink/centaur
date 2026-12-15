@@ -1,9 +1,9 @@
 diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
-index 129b55b..88d705a 100644
+index ae25d95e7ac30fb2acc53124cdc93f7ea205268a..781defee87471e1de07ed9bd9ca1ff4d333c24f2 100644
 --- a/services/slackbotv2/src/response-context.ts
 +++ b/services/slackbotv2/src/response-context.ts
-@@ -55,6 +55,8 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
- ])
+@@ -56,6 +56,8 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
+ const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
  // Claude Code `effortLevel` values; applied per turn by the harness server.
  const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 +// Match the exact Claude model IDs accepted by the Nanocode backend.
@@ -11,21 +11,21 @@ index 129b55b..88d705a 100644
  // Pi thinking levels (`none` runs with thinking off); applied per turn by the
  // harness server. Pi clamps a level to what the selected model supports.
  // OMP uses the same levels.
-@@ -235,6 +237,9 @@ export function reasoningForModel(
+@@ -237,6 +239,9 @@ export function reasoningForModel(
    }
    if (!selectedModel || !effort) return undefined
    if (harness !== 'codex' && harness !== 'nanocode') return undefined
 +  if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
 +    return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
 +  }
-   if (selectedModel === 'gpt-5.6') {
-     return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
-   }
+   if (harness === 'nanocode') {
+     const bareModel = selectedModel.replace(/^(?:google|antigravity)\//, '')
+     if (
 diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
-index c11b46f..26bf53a 100644
+index 39819d92d42634adfe070a7fe6bdfffdb16af498..815c12d0dd92e9f4cce41a98bd15bdad7209de32 100644
 --- a/services/slackbotv2/test/response-context.test.ts
 +++ b/services/slackbotv2/test/response-context.test.ts
-@@ -88,6 +88,21 @@ describe('reasoningForModel', () => {
+@@ -89,6 +89,21 @@ describe('reasoningForModel', () => {
      }
    })
  

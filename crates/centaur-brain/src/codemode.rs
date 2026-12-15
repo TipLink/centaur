@@ -403,6 +403,8 @@ pub struct TurnToken {
     pub requester: Option<String>,
     pub token: String,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
 }
 
 /// A verified hands token and the principal it was minted for. A hand belongs
@@ -640,6 +642,7 @@ pub(crate) mod tests {
                 requester: None,
                 token: token.into(),
                 expires_at,
+                as_of: None,
             }),
             hand: None,
             traceparent: None,
@@ -957,6 +960,7 @@ pub(crate) mod tests {
                 requester: None,
                 token: "t".into(),
                 expires_at: now_secs() + 60,
+                as_of: None,
             }),
             hands_token: None,
         })));
@@ -1072,6 +1076,7 @@ pub(crate) mod tests {
                 requester: None,
                 token: "cm-tok".into(),
                 expires_at: now_secs() + 600,
+                as_of: None,
             }),
             hands_token: Some(tests::hands_token("prn_ok", now_secs() + 600)),
         })));

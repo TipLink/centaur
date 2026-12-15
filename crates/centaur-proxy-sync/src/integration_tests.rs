@@ -1064,6 +1064,7 @@ fn turn_token(
                 thread_key: "slack:T1:C1:1.2".to_owned(),
                 execution_id: execution.to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             now,
         )
@@ -1140,8 +1141,8 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
     assert_eq!(claims["sandbox_id"], "codemode");
     assert_eq!(claims["thread_key"], "slack:T1:C1:1.2");
     assert_eq!(claims["execution_id"], "exe_integration");
-    assert!(claims.get("requester").is_none());
     assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
+    assert!(claims.get("requester").is_none());
     assert_eq!(
         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
         900
@@ -1267,6 +1268,7 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
                 thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
                 execution_id: "exe_dm_union".to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             now(),
         )
@@ -1451,6 +1453,7 @@ async fn fallback_principal_edge_cases_and_owner_only_isolation() {
                 thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
                 execution_id: "exe_edge".to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             now(),
         )
@@ -1568,6 +1571,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
                     thread_key: "slack:T1:C1:1.2".to_owned(),
                     execution_id: "exe_integration".to_owned(),
                     tools: ToolPolicy::default(),
+                    as_of: None,
                 },
                 now(),
             )

@@ -1677,6 +1677,43 @@ async fn check_brain_automation(
     use {Method as M, StatusCode as S};
     let auth = |c: &Value| format!("Bearer {}", sandbox_token(JWT_SECRET, c));
     let token = auth(claims);
+    let mut unprivileged = claims.clone();
+    unprivileged["capabilities"] = json!(["sandbox.permissions"]);
+    let unprivileged = auth(&unprivileged);
+    // The public Console host hides API routes before authorization.
+    let item = "/api/workflows/runs/shared";
+    assert_eq!(
+        call(app, M::GET, item, &unprivileged, None).await.0,
+        S::NOT_FOUND
+    );
+    // Exercise the actual internal route and require the capability guard's
+    // denial, before any run lookup or workflow validation.
+    let run = json!({"workflow_name":"echo","input":{}});
+    for (method, path, body) in [
+        (M::GET, item, Body::empty()),
+        (M::POST, "/api/workflows/runs", Body::from(run.to_string())),
+    ] {
+        let response = send(
+            app,
+            request(
+                method,
+                path,
+                &[
+                    ("host", "centaur-api.centaur.svc.cluster.local"),
+                    ("authorization", &unprivileged),
+                    ("content-type", "application/json"),
+                ],
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), S::FORBIDDEN, "{path}");
+        assert_eq!(
+            json_body(response).await,
+            json!({"ok": false, "error": "caller is not authorized for this route"}),
+            "{path}"
+        );
+    }
     let tasks = "/api/v1/sandbox/scheduled_tasks";
     let skills = "/api/v1/sandbox/skills";
     let skill = || skill_data(&f.name("turn"), "Written from a channel");
@@ -1700,6 +1737,25 @@ async fn check_brain_automation(
     let skill_id = created["data"]["id"].as_str().unwrap();
     assert_eq!(f.skill_owner(skill_id).await, f.admin);
     let skill_path = format!("{skills}/{skill_id}");
+    let edit = Some(json!({"data":{"instructions":"Updated from the active turn"}}));
+    assert_eq!(
+        call(app, M::PATCH, &skill_path, &token, edit).await.0,
+        S::OK
+    );
+    for suffix in ["share", "unshare"] {
+        assert_eq!(
+            call(
+                app,
+                M::POST,
+                &format!("{skill_path}/{suffix}"),
+                &token,
+                None
+            )
+            .await
+            .0,
+            S::FORBIDDEN,
+        );
+    }
     let (status, created) = call(app, M::POST, tasks, &token, Some(task())).await;
     assert_eq!(status, S::CREATED, "{created}");
     let task_path = format!("{tasks}/{}", created["data"]["id"].as_str().unwrap());
@@ -1746,6 +1802,169 @@ async fn check_brain_automation(
             call(app, M::DELETE, &path, &token, None).await.0,
             S::NO_CONTENT
         );
+    }
+}
+
+#[tokio::test]
+async fn console_session_db_codemode_channel_token_uses_requester_claim_for_scheduled_tasks() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let channel_principal = fixture
+        .principal("slack_channel", Some("T01CRONHOME"), fixture.admin)
+        .await;
+    let home_requester = fixture
+        .principal("slack_dm", Some("T01CRONHOME"), fixture.admin)
+        .await;
+    let guest_requester = fixture
+        .principal("slack_dm", Some("T02EXTERNAL"), fixture.admin)
+        .await;
+    let channel_id = format!(
+        "C{}",
+        unique()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_uppercase()
+    );
+    sqlx::query("UPDATE principals SET slack_channel_id = $1 WHERE id = $2")
+        .bind(&channel_id)
+        .bind(channel_principal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ('T01CRONHOME', $1, 'ops', 'U-bot', now(), now())",
+    )
+    .bind(&channel_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+        .with_console_db(fixture.pool.clone())
+        .with_console_write_db(fixture.pool.clone())
+        .with_console_session(
+            ConsoleSessionConfig::from_settings(
+                Some(SESSION_SECRET),
+                Some("https://console.example.test"),
+            )
+            .unwrap()
+            .unwrap()
+            .with_sandbox_jwt(
+                SandboxJwtConfig::new(
+                    JWT_SECRET,
+                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                    crate::auth::SANDBOX_TOKEN_ISSUER,
+                )
+                .unwrap(),
+            ),
+        );
+    let app = build_router_with_app_state(state);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let channel_oid = oid("prn", channel_principal);
+    let token_for = |requester: Option<String>| {
+        let mut claims = sandbox_claims("", "codemode", &channel_oid, now);
+        claims["binding"] = json!("codemode");
+        claims["thread_key"] = json!("slack:T01CRONHOME:C12345678:1");
+        claims["execution_id"] = json!("inactive");
+        claims["exp"] = json!(now + 900);
+        claims["console_delegate"] = json!(false);
+        if let Some(requester) = requester {
+            claims["requester"] = json!(requester);
+        }
+        format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
+    };
+
+    // An inactive home-workspace requester can list schedules. Only a live
+    // turn can create one, as exercised by check_brain_automation.
+    let home_auth = token_for(Some(oid("prn", home_requester)));
+    let list_response = send(
+        &app,
+        request(
+            Method::GET,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[("authorization", &home_auth)],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(list_response.status(), StatusCode::OK);
+
+    let create_body = json!({
+        "data": {
+            "name": "Channel digest",
+            "prompt": "Summarize updates",
+            "cron_expression": "0 9 * * 1-5",
+            "delivery_channel": channel_id,
+        }
+    });
+    let create_response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[
+                ("authorization", &home_auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(create_body.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(create_response.status(), StatusCode::FORBIDDEN);
+
+    // Personal tasks require the same active turn.
+    let personal_body = json!({
+        "data": {
+            "name": "Personal reminder",
+            "prompt": "Remind me",
+            "cron_expression": "0 9 * * 1-5",
+            "owner": "me",
+        }
+    });
+    let personal_response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[
+                ("authorization", &home_auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(personal_body.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(personal_response.status(), StatusCode::FORBIDDEN);
+
+    // An unknown signed subject fails authentication before authorization.
+    for (case, requester, expected) in [
+        ("missing requester", None, StatusCode::FORBIDDEN),
+        (
+            "guest requester",
+            Some(oid("prn", guest_requester)),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "unknown requester",
+            Some(oid("prn", home_requester + 1_000_000)),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let auth = token_for(requester);
+        let response = send(
+            &app,
+            request(
+                Method::GET,
+                "/api/v1/sandbox/scheduled_tasks",
+                &[("authorization", &auth)],
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), expected, "{case}");
     }
 }
 
@@ -3120,13 +3339,15 @@ impl Fixture {
             "INSERT INTO principals \
                 (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
                  created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', $2, '{}', 'U12345678', 'T0123456789', $3, $4, now(), now()) \
+             VALUES ($1, 'Example', $2, '{}', $5, $6, $3, $4, now(), now()) \
              RETURNING id",
         )
         .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
         .bind(kind)
         .bind(console_user)
         .bind(self.admin)
+        .bind(format!("U{:09}", console_user.unwrap_or_default()))
+        .bind(format!("T{}", self.unique[..10].to_ascii_uppercase()))
         .fetch_one(&self.pool)
         .await
         .unwrap()
@@ -3194,6 +3415,18 @@ async fn console_session_db_shared_channel_turn_authors_skills_as_its_linked_req
     let channel = fixture.channel_sandbox().await;
     let c = &*channel.sandbox;
     let name = fixture.name("channel-authored");
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U-bot', now(), now())",
+    )
+    .bind(format!("T{}", fixture.unique[..10].to_ascii_uppercase()))
+    .bind(fixture.name("bot-channel"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    for id in [member.id, other.id] {
+        fixture.linked_principal("console_user", Some(id)).await;
+    }
 
     // Without a requester the unowned channel principal cannot author.
     let (status, body) = call(
@@ -3481,5 +3714,303 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
     assert_eq!(
         call(&app, Method::GET, &path, r, None).await.0,
         S::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_codemode() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    let home_team = format!("T0{}", fixture.unique.to_ascii_uppercase());
+    let guest_team = format!("T9{}", fixture.unique.to_ascii_uppercase());
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U-bot', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(fixture.name("bot-channel"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // Channel principal has no console_user_id.
+    let channel_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals \
+            (foreign_id, name, kind, labels, slack_channel_id, slack_team_id, \
+             created_by_id, created_at, updated_at) \
+         VALUES ($1, 'General', 'slack_channel', '{}', 'C12345678', $2, $3, now(), now()) \
+         RETURNING id",
+    )
+    .bind(fixture.name("channel-prn"))
+    .bind(&home_team)
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let (author_user, _) = fixture.user("channel-author", "active", false).await;
+    let author_slack_user = format!("U{}", fixture.unique[..10].to_ascii_uppercase());
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
+         VALUES ($1, 'slack', $2, $3, now(), now())",
+    )
+    .bind(author_user)
+    .bind(&author_slack_user)
+    .bind(&home_team)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let author_dm = fixture
+        .principal("slack_dm", Some(&home_team), author_user)
+        .await;
+    sqlx::query("UPDATE principals SET slack_user_id = $1 WHERE id = $2")
+        .bind(&author_slack_user)
+        .bind(author_dm)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (guest_user, _) = fixture.user("channel-guest", "active", false).await;
+    let guest_dm = fixture
+        .principal("slack_dm", Some(&guest_team), guest_user)
+        .await;
+
+    // Seed a private skill owned by author_user to verify channel turns never
+    // read or mutate private skills.
+    let (dm_proxy, dm_proxy_name) = fixture.proxy(author_dm).await;
+    let dm_auth = format!(
+        "Bearer {}",
+        sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(
+                &oid("prx", dm_proxy),
+                &dm_proxy_name,
+                &oid("prn", author_dm),
+                now,
+            ),
+        )
+    );
+    let (status, private_created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &dm_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-private"),
+            "description": "Private runbook",
+            "instructions": "Secret instructions",
+            "visibility": "private",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let private_id = private_created["data"]["id"].as_str().unwrap().to_owned();
+    let private_path = format!("/api/v1/sandbox/skills/{private_id}");
+
+    // Proxy-bound channel request with no requester is forbidden to create,
+    // even if a spoofed `requester` claim is present in the JWT.
+    let (chan_proxy, chan_proxy_name) = fixture.proxy(channel_principal).await;
+    let mut spoofed_claims = sandbox_claims(
+        &oid("prx", chan_proxy),
+        &chan_proxy_name,
+        &oid("prn", channel_principal),
+        now,
+    );
+    spoofed_claims["requester"] = json!(oid("prn", author_dm));
+    let spoofed_proxy_auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &spoofed_claims));
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &spoofed_proxy_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-spoofed"),
+            "description": "Should fail",
+            "instructions": "Should fail",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Assigning a Slack Connect guest as requester is still forbidden.
+    sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+        .bind(guest_dm)
+        .bind(chan_proxy)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let proxy_auth = format!(
+        "Bearer {}",
+        sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(
+                &oid("prx", chan_proxy),
+                &chan_proxy_name,
+                &oid("prn", channel_principal),
+                now,
+            ),
+        )
+    );
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &proxy_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-guest"),
+            "description": "Should fail",
+            "instructions": "Should fail",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Assigning the home-workspace requester allows creating & updating a
+    // shared skill through the proxy-bound token.
+    sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+        .bind(author_dm)
+        .bind(chan_proxy)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &proxy_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-proxy"),
+            "description": "Created from channel",
+            "instructions": "Follow these steps",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let proxy_skill_id = created["data"]["id"].as_str().unwrap().to_owned();
+    let proxy_skill_path = format!("/api/v1/sandbox/skills/{proxy_skill_id}");
+    assert_eq!(created["data"]["visibility"], "shared");
+
+    let (status, updated) = call(
+        &app,
+        Method::PATCH,
+        &proxy_skill_path,
+        &proxy_auth,
+        Some(json!({ "data": { "instructions": "Updated from channel proxy" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        updated["data"]["document"]
+            .as_str()
+            .unwrap()
+            .contains("Updated from channel proxy")
+    );
+
+    // Channel turns cannot read or mutate the requester's private skill.
+    assert_eq!(
+        call(&app, Method::GET, &private_path, &proxy_auth, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::PATCH,
+            &private_path,
+            &proxy_auth,
+            Some(json!({ "data": { "instructions": "Leaked?" } })),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A signed but inactive Code Mode credential cannot author. The active
+    // mutation cases use the live brain fixture in check_brain_automation.
+    let codemode_auth = |requester: Option<i64>| {
+        let mut claims = sandbox_claims("", "codemode", &oid("prn", channel_principal), now);
+        claims["binding"] = json!("codemode");
+        claims["thread_key"] = json!("slack:T12345678:C12345678:1");
+        claims["execution_id"] = json!("inactive");
+        claims["exp"] = json!(now + 900);
+        if let Some(requester) = requester {
+            claims["requester"] = json!(oid("prn", requester));
+        }
+        format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
+    };
+
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/sandbox/skills",
+            &codemode_auth(None),
+            Some(json!({ "data": {
+                "name": fixture.name("chan-cm-none"),
+                "description": "No requester",
+                "instructions": "No requester",
+            }})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/sandbox/skills",
+            &codemode_auth(Some(guest_dm)),
+            Some(json!({ "data": {
+                "name": fixture.name("chan-cm-guest"),
+                "description": "Guest requester",
+                "instructions": "Guest requester",
+            }})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let cm_auth = codemode_auth(Some(author_dm));
+    let (status, cm_created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &cm_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-codemode"),
+            "description": "Created from codemode in channel",
+            "instructions": "Codemode steps",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        cm_created["error"]["message"],
+        "Code Mode turn is not active"
+    );
+    assert_eq!(
+        call(&app, Method::GET, &private_path, &cm_auth, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::PATCH,
+            &private_path,
+            &cm_auth,
+            Some(json!({ "data": { "instructions": "Leaked?" } })),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
     );
 }

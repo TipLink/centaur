@@ -1622,7 +1622,7 @@ Console stores and validates `name`, `description`, and Markdown `instructions` 
 
 ### Sandbox Operations
 
-These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals can see public skills only. Mutations require an active Console user linked to the sandbox principal. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
+These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals (including `slack_channel` principals) can see public skills only. Creating, editing and archiving skills use the attested requester when present. In a Slack channel this requires a home-workspace requester whose Slack identity matches their active Console account. Sharing and access management still require the conversation principal’s own linked user. Channel turns can only read and mutate `shared` skills so private skills cannot be exposed in a shared channel. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
@@ -2096,7 +2096,7 @@ Console-only actions:
 | `POST` | `/api/v1/console/principals` | Create, as the bearer `POST`. |
 | `PUT`/`PATCH` | `/api/v1/console/principals/:id` | [Upsert](#upsert-put--patch), as the bearer endpoint (the SPA sends only the changed fields, e.g. sandbox access). |
 | `DELETE` | `/api/v1/console/principals/:id` | Delete by OID. Removes direct grants, role assignments, Slack channel permissions, scheduled tasks, MCP OAuth codes and refresh tokens, and sync snapshots; assigned proxies are unassigned. Returns `204`. |
-| `GET` | `/api/v1/console/principals/:id/effective_grants` | Paginated secrets the principal resolves to, directly or through roles (below). |
+| `GET` | `/api/v1/console/principals/:id/effective_grants` | Paginated secrets the principal resolves to, directly or through roles (below). `q` matches secret `name` or `foreign_id` case-insensitively. |
 | `GET`/`POST`/`DELETE` | `/api/v1/console/principals/:principal_id/roles[/:id]` | [Role assignments](#role-assignments). |
 | `GET` | `/api/v1/console/principals/:principal_id/grants` | [Direct grants](#list-by-grantee), with `grantable`. |
 | `PUT` | `/api/v1/console/principals/:id/slack_channel_permissions` | Replace the direct Slack channel permissions with `data.slack_channel_permissions`. DM rows (`D…`) are API-managed: stored DM rows are kept and submitted DM rows ignored. An unchanged submission writes nothing. Returns the stored rows. |

@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 196ec783dd3ec3745de9607b434a9f9121a3e614..737b1b1a2d6ce326258b67f7ef5fbd678f0b5e86 100644
+index 45d9b580708b6bade549e25f29a3a61a9235d0a8..6ab4dd35251bd98f6947578901ac94d0392022a7 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
 @@ -352,6 +352,16 @@ impl Args {
@@ -33,7 +33,7 @@ index 196ec783dd3ec3745de9607b434a9f9121a3e614..737b1b1a2d6ce326258b67f7ef5fbd67
      #[arg(long = "console-public-url", env = "CENTAUR_CONSOLE_PUBLIC_URL")]
      public_url: Option<String>,
 diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index 8edc8ba6e0b2b32c7a902d7c1763b71b0a517a99..0495000f428206a347c12f551aa48d016ddd075a 100644
+index cfe37f9a5ea4479b41a9516f64c83bc9154b045a..584a45967df8c474fa211e1d5939e50b5117c5af 100644
 --- a/crates/centaur-api-server/src/console/areas/automation.rs
 +++ b/crates/centaur-api-server/src/console/areas/automation.rs
 @@ -11,8 +11,8 @@
@@ -97,7 +97,7 @@ index 8edc8ba6e0b2b32c7a902d7c1763b71b0a517a99..0495000f428206a347c12f551aa48d01
      context: SandboxContext,
      ConsoleData(data): ConsoleData<SandboxTaskData>,
 diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
-index 249fbf7e7e5147ac7b4cfb5e71c601039694199e..84981c2034e121fad7b8adf2075fb9766dd5754d 100644
+index 249fbf7e7e5147ac7b4cfb5e71c601039694199e..7027737f43caf02c1b389406cdf8f77cd3247675 100644
 --- a/crates/centaur-api-server/src/console/guard.rs
 +++ b/crates/centaur-api-server/src/console/guard.rs
 @@ -275,6 +275,19 @@ async fn authorize_bearer(
@@ -121,7 +121,7 @@ index 249fbf7e7e5147ac7b4cfb5e71c601039694199e..84981c2034e121fad7b8adf2075fb976
          }
          Ok(SandboxAuthentication::Invalid) => {
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index b4b69bdd63106c97a0916cc4c9b2ac2bb4766fa2..400c69164b4a1f847cb1d12d6d9bfcc9d96c1c93 100644
+index 3d4761193a17a42c8d867d36719d06a8560bed79..8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
 @@ -173,6 +173,10 @@ async fn insert_user(
@@ -143,8 +143,8 @@ index b4b69bdd63106c97a0916cc4c9b2ac2bb4766fa2..400c69164b4a1f847cb1d12d6d9bfcc9
              .with_sandbox_jwt(
                  SandboxJwtConfig::new(
                      JWT_SECRET,
-@@ -1401,6 +1406,80 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
-     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+@@ -1567,6 +1572,80 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+     }
  }
  
 +#[tokio::test]
@@ -225,7 +225,7 @@ index b4b69bdd63106c97a0916cc4c9b2ac2bb4766fa2..400c69164b4a1f847cb1d12d6d9bfcc9
  async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
      let Some(fixture) = Fixture::new().await else {
 diff --git a/crates/centaur-api-server/src/console_session.rs b/crates/centaur-api-server/src/console_session.rs
-index 35d60a8f93a0787822403ace46cf2e1604945282..9588da1e6d48afb4f5cc25da771dc5f7480a58e2 100644
+index ecf27ff188959aa3d5bd78c5867265da9e27c346..6fcb6fa5808614091a06719e663219bda3e89b5b 100644
 --- a/crates/centaur-api-server/src/console_session.rs
 +++ b/crates/centaur-api-server/src/console_session.rs
 @@ -40,6 +40,8 @@ pub struct ConsoleSessionConfig {

@@ -65,6 +65,7 @@ describe('reasoningForModel', () => {
     'gpt-6.1-terra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     'gpt-6.2-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     'gpt-6-luna': [...standardEfforts, 'max']
   }
 
@@ -86,18 +87,6 @@ describe('reasoningForModel', () => {
         )
       }
     }
-  })
-
-  test('keeps explicit Astra 6.3 effort on Nanocode without selecting a speed or changing Codex', () => {
-    const model = 'gpt-6.3-astra'
-    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
-      expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
-    }
-    for (const effort of ['none', 'minimal', 'ultra', 'fast']) {
-      expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
-    }
-    expect(reasoningForModel('nanocode', 'gpt-6.3-astra-fast', 'high')).toBeUndefined()
-    expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
   })
 
   test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
@@ -122,6 +111,18 @@ describe('reasoningForModel', () => {
     expect(reasoningForModel('codex', 'gpt-5.5-pro-2026-07-01', 'low')).toBeUndefined()
     expect(reasoningForModel('codex', 'gpt-5.4-2026-03-05', 'xhigh')).toBe('xhigh')
     expect(reasoningForModel('codex', 'gpt-5.3', 'high')).toBeUndefined()
+  })
+
+  test('validates Gemini 4 efforts on Nanocode', () => {
+    for (const model of ['gemini-4-hydrogen', 'hydrogen', 'google/gemini-4-hydrogen', 'gemini-4-neon', 'neon', 'antigravity/gemini-4-neon']) {
+      for (const effort of ['low', 'medium', 'high', 'xhigh']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
+      }
+      for (const effort of ['none', 'minimal', 'max', 'ultra']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
+      }
+      expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
+    }
   })
 
   test('forwards Claude Code effort levels and rejects Codex-only efforts', () => {
@@ -248,6 +249,7 @@ describe('modelDisplayName', () => {
     expect(modelDisplayName('gpt-6.1-terra')).toBe('Terra 6.1')
     expect(modelDisplayName('gpt-6.2-sol')).toBe('Sol 6.2')
     expect(modelDisplayName('gpt-6.2-astra')).toBe('Astra 6.2')
+    expect(modelDisplayName('gpt-6.3-astra')).toBe('Astra 6.3')
     expect(modelDisplayName('claude-haiku-4-5-20251001')).toBe('Haiku 4.5')
     expect(modelDisplayName('claude-opus-5-fast')).toBe('Opus 5 Fast')
     expect(modelDisplayName('gpt-5.6-sol')).toBe('Sol 5.6')
@@ -260,6 +262,8 @@ describe('modelDisplayName', () => {
     expect(modelDisplayName('gpt-5.6-sol-2026-07-01')).toBe('Sol 5.6')
     expect(modelDisplayName('gemini-4-neon')).toBe('Gemini 4 Neon')
     expect(modelDisplayName('neon')).toBe('Gemini 4 Neon')
+    expect(modelDisplayName('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen')
+    expect(modelDisplayName('hydrogen')).toBe('Gemini 4 Hydrogen')
     expect(modelDisplayName('gemini-2.5-pro')).toBe('Gemini 2.5 Pro')
   })
 

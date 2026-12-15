@@ -100,9 +100,10 @@ impl IntoResponse for ApiError {
             Self::Runtime(SessionRuntimeError::Store(SessionStoreError::HarnessConflict {
                 ..
             })) => StatusCode::CONFLICT,
-            Self::Runtime(SessionRuntimeError::Store(SessionStoreError::PrincipalConflict {
-                ..
-            })) => StatusCode::CONFLICT,
+            Self::Runtime(SessionRuntimeError::Store(
+                SessionStoreError::PrincipalConflict { .. }
+                | SessionStoreError::AsOfConflict { .. },
+            )) => StatusCode::CONFLICT,
             Self::Runtime(SessionRuntimeError::Store(
                 SessionStoreError::ExecutionActive { .. }
                 | SessionStoreError::WorkflowOwnedSandbox { .. },
@@ -171,6 +172,16 @@ impl IntoResponse for ApiError {
             body["code"] = json!("principal_conflict");
             body["existing_principal"] = json!(existing);
             body["requested_principal"] = json!(requested);
+        }
+        if let Self::Runtime(SessionRuntimeError::Store(SessionStoreError::AsOfConflict {
+            existing,
+            requested,
+            ..
+        })) = &self
+        {
+            body["code"] = json!("as_of_conflict");
+            body["existing_as_of"] = json!(existing);
+            body["requested_as_of"] = json!(requested);
         }
         if let Self::Runtime(SessionRuntimeError::Store(SessionStoreError::ExecutionActive {
             execution_id,

@@ -37,4 +37,4 @@
 |Credentials are injected outside the cell. Never put keys in a cell. Each cell gets an isolated temporary directory for connector file operations (such as downloads, uploads, and chart rendering); files are deleted when the cell ends, so chain producer and uploader calls in the same cell.
 |Do not post replies with `slack.send_message`, `discord.post_message`, `linear.add_comment`, or similar functions unless explicitly asked. When the chat-surface note says Centaur delivers or posts your reply, it does so itself.
 |For a mutating external action, the first successful response is authoritative. Do not repeat a mutation to get cleaner output. If a retry could duplicate state, explain the risk and ask first.
-|When a task matches a Centaur skill, `tools.centaur_skills.read` returns its instructions and `tools.centaur_skills.search` finds skills not listed under [Console skills], if that connector is available. Skills never expand tool or credential grants.
+|Follow [Console skills] for listed skills. For others, search the catalog for `skills` to find available lookup and read functions. Skills never expand tool or credential grants.

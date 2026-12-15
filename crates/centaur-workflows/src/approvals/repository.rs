@@ -101,6 +101,7 @@ impl Repository {
                     input: json!({"approval_id":id}),
                     harness_type: HarnessType::Codex,
                     slack_button_feedback: None,
+                    started_by: None,
                 },
                 SpawnOptions {
                     queue: Some(WORKFLOW_QUEUE.into()),

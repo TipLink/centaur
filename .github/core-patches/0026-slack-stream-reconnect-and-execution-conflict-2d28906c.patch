@@ -1,10 +1,10 @@
 diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
-index 297bdb31..9ee2d28f 100644
+index c2cab8af1c469e6cb1d324d6a0cee2e631a05083..9290e59e87d4986a8a221c36cf99b45e6484d0a3 100644
 --- a/crates/centaur-api-server/src/error.rs
 +++ b/crates/centaur-api-server/src/error.rs
-@@ -165,6 +165,14 @@ impl IntoResponse for ApiError {
-             body["existing_principal"] = json!(existing);
-             body["requested_principal"] = json!(requested);
+@@ -176,6 +176,14 @@ impl IntoResponse for ApiError {
+             body["existing_as_of"] = json!(existing);
+             body["requested_as_of"] = json!(requested);
          }
 +        if let Self::Runtime(SessionRuntimeError::Store(SessionStoreError::ExecutionActive {
 +            execution_id,
@@ -18,7 +18,7 @@ index 297bdb31..9ee2d28f 100644
              body["code"] = json!("bot_access_denied");
          }
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 383e808b..6d4ba761 100644
+index dbbc2d5a669e12025e41694fac92a020f7d0912e..dad12503292bccab97b1ce01e0709d12367ad10a 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -163,6 +163,77 @@ mod tests {
@@ -100,10 +100,10 @@ index 383e808b..6d4ba761 100644
      async fn metrics_endpoint_renders_http_request_metrics() {
          let pool =
 diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
-index e336ba86..386cc92c 100644
+index 896802bbbda9d6b196d82098f19e987beb3e0141..65a4cfae325b9fc619d59f0eb4890455de546538 100644
 --- a/crates/centaur-session-sqlx/src/lib.rs
 +++ b/crates/centaur-session-sqlx/src/lib.rs
-@@ -465,8 +465,7 @@ impl PgSessionStore {
+@@ -498,8 +498,7 @@ impl PgSessionStore {
          request: Value,
      ) -> Result<CreateExecutionResult, SessionStoreError> {
          let execution_id = prefixed_id("exe");
@@ -113,7 +113,7 @@ index e336ba86..386cc92c 100644
              insert into session_executions
                  (execution_id, thread_key, idempotency_key, status, metadata, request)
              values ($1, $2, $3, $4, $5, $6)
-@@ -490,18 +489,38 @@ impl PgSessionStore {
+@@ -523,18 +522,38 @@ impl PgSessionStore {
                  updated_at,
                  started_at,
                  completed_at
@@ -164,7 +164,7 @@ index e336ba86..386cc92c 100644
      }
  
      pub async fn execution_request(&self, execution_id: &str) -> Result<Value, SessionStoreError> {
-@@ -2809,6 +2828,15 @@ mod tests {
+@@ -2850,6 +2869,15 @@ mod tests {
              .await
              .expect("replay idempotent execution request");
  
@@ -181,7 +181,7 @@ index e336ba86..386cc92c 100644
          assert!(!replay.created);
          assert_eq!(replay.execution.execution_id, first.execution.execution_id);
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index 25e68702..93b820b9 100644
+index 9fe75469d3c2774f52d10ccf78eab9b9a6cbb4c1..fd1980b099ddecdf66df6d2c1c8f5b46e86db656 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -57,16 +57,19 @@ import { slackUserIdForMessage } from './slack-user'
@@ -204,7 +204,7 @@ index 25e68702..93b820b9 100644
    namesProvidedAttachments,
    serializeAttachment,
    serializeMessageLinks,
-@@ -228,8 +231,6 @@ const RENDER_LEASE_REFRESH_INTERVAL_MS = 60 * 1000
+@@ -230,8 +233,6 @@ const RENDER_LEASE_REFRESH_INTERVAL_MS = 60 * 1000
  const RENDER_RECOVERY_MAX_OBLIGATION_AGE_MS = 24 * 60 * 60 * 1000
  const RENDER_RECOVERY_THREAD_TIMEOUT_MS = 2 * 60 * 1000
  const RENDER_RECOVERY_MAX_THREAD_FAILURES = 5
@@ -213,7 +213,7 @@ index 25e68702..93b820b9 100644
  const ASSISTANT_STATUS_MAX_CHARS = 50
  const SLACK_TASK_DETAILS_MAX_CHARS = 256
  const SLACK_FALLBACK_TEXT_MAX_CHARS = 35_000
-@@ -2425,6 +2426,7 @@ async function syncThreadMessageToSession(
+@@ -2669,6 +2670,7 @@ async function syncThreadMessageToSession(
        : undefined
    const forwardInput: ForwardSessionInput = {
      afterEventId: lastEventId,
@@ -221,7 +221,7 @@ index 25e68702..93b820b9 100644
      executeContextMessages:
        shouldStartExecution && shouldIncludeContext ? candidateMessages : undefined,
      executeMessage: shouldStartExecution ? serializedMessage : undefined,
-@@ -2561,34 +2563,76 @@ async function syncThreadMessageToSession(
+@@ -2805,34 +2807,76 @@ async function syncThreadMessageToSession(
      })
    }
  
@@ -310,7 +310,7 @@ index 25e68702..93b820b9 100644
      if (holdSteeringReaction) {
        input.steeringReactions.hold(steeringReactionAck)
        input.steeringReactionAck = undefined
-@@ -2725,10 +2769,14 @@ async function syncThreadMessageToSession(
+@@ -2969,10 +3013,14 @@ async function syncThreadMessageToSession(
    let responseContextParams: Parameters<typeof buildSlackResponseContextBlock>[0] | undefined
    let stoppedBeforeExecute = false
    try {
@@ -326,7 +326,7 @@ index 25e68702..93b820b9 100644
          const latest = (await thread.state) ?? {}
          stoppedBeforeExecute = stopRequestedFor(latest, message)
            || (input.proactive === true && proactiveMuted(latest))
-@@ -2830,6 +2878,11 @@ async function syncThreadMessageToSession(
+@@ -3074,6 +3122,11 @@ async function syncThreadMessageToSession(
        onSessionRestarted: handleSessionRestarted
      })
      finishSteeringReaction(input, trace)
@@ -338,7 +338,7 @@ index 25e68702..93b820b9 100644
      if (stoppedBeforeExecute) {
        const latest = (await thread.state) ?? {}
        const latestExecutedMessageIds = new Set(latest.executedMessageIds ?? [])
-@@ -2871,6 +2924,15 @@ async function syncThreadMessageToSession(
+@@ -3115,6 +3168,15 @@ async function syncThreadMessageToSession(
      // The live render is not happening; let the recovery sweep claim the
      // obligation (if one was committed) as soon as it scans.
      await renderLease.release?.()
@@ -354,7 +354,7 @@ index 25e68702..93b820b9 100644
      const latest = (await thread.state) ?? {}
      await thread.setState({
        activeExecution: false,
-@@ -3070,7 +3132,7 @@ async function renderExecutionAttempt(
+@@ -3314,7 +3376,7 @@ async function renderExecutionAttempt(
      // otherwise be misclassified as retryable session API errors and re-render
      // the whole stream instead of posting the durable final answer.
      const answerLost = slackAnswerLost(error)
@@ -363,7 +363,7 @@ index 25e68702..93b820b9 100644
        retry = true
        outcome = 'retry'
        traceLog(
-@@ -3272,7 +3334,7 @@ const FALLBACK_OPEN_MAX_ATTEMPTS = 4
+@@ -3516,7 +3578,7 @@ const FALLBACK_OPEN_MAX_ATTEMPTS = 4
   * guarantee. Returns null when nothing could be delivered.
   */
  async function renderFallbackFinalAnswer(
@@ -372,7 +372,7 @@ index 25e68702..93b820b9 100644
    options: SlackbotV2Options,
    source: {
      afterEventId: number
-@@ -3287,6 +3349,8 @@ async function renderFallbackFinalAnswer(
+@@ -3531,6 +3593,8 @@ async function renderFallbackFinalAnswer(
    const startedAtMs = nowMs()
    let outcome = 'error'
    let lastEventId = source.afterEventId
@@ -381,7 +381,7 @@ index 25e68702..93b820b9 100644
    try {
      let stream: AsyncIterable<SlackbotV2RendererSource> | undefined
      for (let attempt = 0; ; attempt++) {
-@@ -3294,6 +3358,7 @@ async function renderFallbackFinalAnswer(
+@@ -3538,6 +3602,7 @@ async function renderFallbackFinalAnswer(
          stream = await openSessionEventStream(options, {
            afterEventId: source.afterEventId,
            executionId: source.executionId,
@@ -389,7 +389,7 @@ index 25e68702..93b820b9 100644
            onEventId: eventId => {
              lastEventId = Math.max(lastEventId, eventId)
            },
-@@ -3302,7 +3367,7 @@ async function renderFallbackFinalAnswer(
+@@ -3546,7 +3611,7 @@ async function renderFallbackFinalAnswer(
          })
          break
        } catch (error) {
@@ -398,7 +398,7 @@ index 25e68702..93b820b9 100644
            throw error
          }
          await sleep(renderRetryDelayMs(attempt))
-@@ -3320,6 +3385,11 @@ async function renderFallbackFinalAnswer(
+@@ -3564,6 +3629,11 @@ async function renderFallbackFinalAnswer(
      for await (const _chunk of chatStream) {
        void _chunk
      }
@@ -410,7 +410,7 @@ index 25e68702..93b820b9 100644
      const capturedText = fallback.text()
      if (!capturedText && !fallback.isInterrupted()) {
        outcome = 'empty'
-@@ -3458,10 +3528,12 @@ function scheduleRenderObligationRecovery(
+@@ -3702,10 +3772,12 @@ function scheduleRenderObligationRecovery(
    )
  }
  
@@ -425,7 +425,7 @@ index 25e68702..93b820b9 100644
  ): Promise<void> {
    const { options } = runner
    // Wait for the startup Postgres connection before scanning for obligations.
-@@ -3470,7 +3542,7 @@ async function recoverRenderObligationsWithRetry(
+@@ -3714,7 +3786,7 @@ async function recoverRenderObligationsWithRetry(
    let attempt = 0
    while (true) {
      try {
@@ -434,7 +434,7 @@ index 25e68702..93b820b9 100644
        if (deferredCount === 0) return
        const delayMs = renderRetryDelayMs(attempt)
        attempt += 1
-@@ -3497,15 +3569,19 @@ async function recoverRenderObligationsWithRetry(
+@@ -3741,15 +3813,19 @@ async function recoverRenderObligationsWithRetry(
  }
  
  async function recoverRenderObligations(
@@ -458,7 +458,7 @@ index 25e68702..93b820b9 100644
    const maxObligationAgeMs =
      options.renderRecoveryMaxObligationAgeMs ?? RENDER_RECOVERY_MAX_OBLIGATION_AGE_MS
    const timeoutMs = options.renderRecoveryThreadTimeoutMs ?? RENDER_RECOVERY_THREAD_TIMEOUT_MS
-@@ -3526,7 +3602,7 @@ async function recoverRenderObligations(
+@@ -3770,7 +3846,7 @@ async function recoverRenderObligations(
  
    for (const threadId of threadIds) {
      try {
@@ -467,7 +467,7 @@ index 25e68702..93b820b9 100644
        const threadState = await thread.state
        const obligation = threadState?.renderObligation
        if (!obligation) {
-@@ -3610,7 +3686,7 @@ async function recoverRenderObligations(
+@@ -3854,7 +3930,7 @@ async function recoverRenderObligations(
        // Race a deadline; on timeout move on and leave the attempt running
        // detached - it may still finish and clear the obligation, which is why
        // the lease is renewed until the detached attempt actually settles.
@@ -476,7 +476,7 @@ index 25e68702..93b820b9 100644
          .finally(releaseLease)
        let outcome: { timedOut: true } | { timedOut: false; deferred: boolean }
        let timeout: ReturnType<typeof setTimeout> | undefined
-@@ -3699,12 +3775,15 @@ async function recoverRenderObligations(
+@@ -3943,12 +4019,15 @@ async function recoverRenderObligations(
  }
  
  async function recoverRenderObligation(
@@ -494,7 +494,7 @@ index 25e68702..93b820b9 100644
    const trace: SlackbotV2Trace = {
      includeContext: false,
      messageId: obligation.message.id,
-@@ -3713,7 +3792,6 @@ async function recoverRenderObligation(
+@@ -3957,7 +4036,6 @@ async function recoverRenderObligation(
      startedAtMs: nowMs(),
      threadId
    }
@@ -502,7 +502,7 @@ index 25e68702..93b820b9 100644
    // Replay from the obligation's starting position, not the thread's
    // lastEventId: the failed render may have consumed events (including the
    // terminal result) past which a resumed stream would never see the final
-@@ -3722,6 +3800,7 @@ async function recoverRenderObligation(
+@@ -3966,6 +4044,7 @@ async function recoverRenderObligation(
    const input: ForwardSessionInput = {
      afterEventId: obligation.afterEventId,
      executionId: obligation.executionId,
@@ -510,7 +510,7 @@ index 25e68702..93b820b9 100644
      messages: [],
      onEventId: eventId => {
        lastEventId = Math.max(lastEventId, eventId)
-@@ -3737,7 +3816,7 @@ async function recoverRenderObligation(
+@@ -3981,7 +4060,7 @@ async function recoverRenderObligation(
    try {
      openedStream = await openSessionEventStream(options, input)
    } catch (error) {
@@ -519,7 +519,7 @@ index 25e68702..93b820b9 100644
      traceLog(options, 'slackbotv2_render_recovery_deferred', trace, {
        error: errorMessage(error),
        last_event_id: lastEventId,
-@@ -3771,8 +3850,7 @@ async function recoverRenderObligation(
+@@ -4015,8 +4094,7 @@ async function recoverRenderObligation(
    try {
      await thread.setState({
        activeExecution: true,
@@ -529,7 +529,7 @@ index 25e68702..93b820b9 100644
      })
      const streamResult = await renderRecoveredExecutionStream(
        thread,
-@@ -3891,7 +3969,10 @@ async function recoverRenderObligation(
+@@ -4135,7 +4213,10 @@ async function recoverRenderObligation(
        lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
        ...(finalized ? { renderObligation: null } : {})
      })
@@ -541,7 +541,7 @@ index 25e68702..93b820b9 100644
      traceLog(options, 'slackbotv2_render_recovery_finalized', trace, {
        execution_owned: owned,
        obligation_cleared: finalized,
-@@ -4646,7 +4727,7 @@ async function* streamSessionAfterHandoff(
+@@ -4890,7 +4971,7 @@ async function* streamSessionAfterHandoff(
      traceLog(options, 'slackbotv2_forward_failed', input.trace, {
        error: errorMessage(error)
      })
@@ -550,7 +550,7 @@ index 25e68702..93b820b9 100644
      yield sessionStreamError(error)
      return
    }
-@@ -5546,10 +5627,6 @@ function fallbackRendererOptions(options: SlackbotV2Options): CodexAppServerToCh
+@@ -5790,10 +5871,6 @@ function fallbackRendererOptions(options: SlackbotV2Options): CodexAppServerToCh
    }
  }
  
@@ -562,7 +562,7 @@ index 25e68702..93b820b9 100644
    await new Promise(resolve => setTimeout(resolve, ms))
  }
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index a9e8a5f5..66616f62 100644
+index 67d87e3cc2213f4df2effba8eb4e673c92ef5fbf..b6202afafa070e87ed1e329bfb4d600b32308fa9 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -1,4 +1,5 @@
@@ -726,7 +726,7 @@ index a9e8a5f5..66616f62 100644
  }
  
  export async function interruptSessionExecution(
-@@ -1856,14 +1939,12 @@ function isRetryableApiStatus(status: number): boolean {
+@@ -1862,14 +1945,12 @@ function isRetryableApiStatus(status: number): boolean {
    return status === 408 || status === 425 || status === 429 || status >= 500
  }
  
@@ -744,7 +744,7 @@ index a9e8a5f5..66616f62 100644
    const fetchFn = options.fetch ?? fetch
    const url = new URL(apiSessionUrl(options, threadId, 'events'))
    url.searchParams.set('after_event_id', String(afterEventId))
-@@ -1879,8 +1960,7 @@ async function streamSessionNotifications(
+@@ -1885,8 +1966,7 @@ async function streamSessionNotifications(
      'stream events'
    )
    await ensureApiOk(response, 'stream events')
@@ -754,7 +754,7 @@ index a9e8a5f5..66616f62 100644
  }
  
  export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
-@@ -2436,10 +2516,10 @@ type ParsedSessionEvent = {
+@@ -2442,10 +2522,10 @@ type ParsedSessionEvent = {
  }
  
  async function* parseSessionEventStream(
@@ -767,7 +767,7 @@ index a9e8a5f5..66616f62 100644
    // The sandbox api-rs readied for this execution, which then gets its input.
    let sandboxId: string | undefined
    // Reported before the event that shows it is yielded, so the caller has
-@@ -2447,7 +2527,7 @@ async function* parseSessionEventStream(
+@@ -2453,7 +2533,7 @@ async function* parseSessionEventStream(
    const inputDelivered = async (): Promise<void> => {
      if (sandboxId) await onInputDelivered?.(sandboxId)
    }
@@ -776,7 +776,7 @@ index a9e8a5f5..66616f62 100644
      if (typeof event.id === 'number') onEventId(event.id)
      if (event.event === SESSION_SANDBOX_READY_EVENT) {
        sandboxId = rawSlackString(sessionEventData(event), 'sandbox_id')
-@@ -2513,8 +2593,7 @@ async function* parseSessionEventStream(
+@@ -2519,8 +2599,7 @@ async function* parseSessionEventStream(
    }
  }
  
@@ -786,7 +786,7 @@ index a9e8a5f5..66616f62 100644
    // Tracks the underlying network connection. Each open stream occupies one
    // slot of Bun's global fetch pool (BUN_CONFIG_MAX_HTTP_REQUESTS, default
    // 256); the 2026-07-06 incident wedged Slackbot by leaking one abandoned
-@@ -2560,17 +2639,8 @@ async function* parseSseEvents(stream: ReadableStream<Uint8Array>): AsyncIterabl
+@@ -2566,17 +2645,8 @@ async function* parseSseEvents(stream: ReadableStream<Uint8Array>): AsyncIterabl
        }
      }
  
@@ -807,10 +807,10 @@ index a9e8a5f5..66616f62 100644
      // Runs when a consumer abandons this generator early — typically
      // parseSessionEventStream returning on a terminal event. Cancelling the
 diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
-index 173bbf76..5ad7d1a7 100644
+index 53077325a1a3e60987c168051aa324c5a8b97e7e..de8bd715680dfa2149fb7831d07790dfa81a689a 100644
 --- a/services/slackbotv2/src/types.ts
 +++ b/services/slackbotv2/src/types.ts
-@@ -491,6 +491,7 @@ export type ForwardSessionInput = {
+@@ -499,6 +499,7 @@ export type ForwardSessionInput = {
    /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
    reasoning?: string
    onEventId(eventId: number): void
@@ -819,7 +819,7 @@ index 173bbf76..5ad7d1a7 100644
     * Called, and awaited, when the execution's events show that the harness in
     * sandbox `sandboxId` took the execute input and completed a turn on it
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 42bf5215..8e0e7c23 100644
+index 782521faf49eebdf86a03efeb390a0f7ed8e0725..4587f8a3dd5540922cb63070ca3baa02f85336a1 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -2718,7 +2718,7 @@ describe('slackbotv2', () => {
@@ -1066,7 +1066,7 @@ index 42bf5215..8e0e7c23 100644
      const sharedState = createMemoryState()
      await sharedState.connect()
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index 9ea6de45..bbad9950 100644
+index 9e593146b2669e5349ec20c18b26d7bf76e41d9c..8f4063b9091b217afa0e067f23c356ef2d6ce8e5 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -11,6 +11,8 @@ import {

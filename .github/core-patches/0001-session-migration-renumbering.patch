@@ -18,6 +18,10 @@ diff --git a/crates/centaur-session-sqlx/migrations/0061_hand_boxes.sql b/crates
 similarity index 100%
 rename from crates/centaur-session-sqlx/migrations/0061_hand_boxes.sql
 rename to crates/centaur-session-sqlx/migrations/0065_hand_boxes.sql
+diff --git a/crates/centaur-session-sqlx/migrations/0062_session_as_of.sql b/crates/centaur-session-sqlx/migrations/0066_session_as_of.sql
+similarity index 100%
+rename from crates/centaur-session-sqlx/migrations/0062_session_as_of.sql
+rename to crates/centaur-session-sqlx/migrations/0066_session_as_of.sql
 diff --git a/crates/centaur-session-sqlx/search-migrations/paradedb/0056_company_context_text_search.sql b/crates/centaur-session-sqlx/search-migrations/paradedb/0058_company_context_text_search.sql
 similarity index 100%
 rename from crates/centaur-session-sqlx/search-migrations/paradedb/0056_company_context_text_search.sql

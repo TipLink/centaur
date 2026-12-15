@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
-index 78bc38b9..297bdb31 100644
+index f46025ada63c487bb259f2ecc8b9ffbcfa6f3ccd..c2cab8af1c469e6cb1d324d6a0cee2e631a05083 100644
 --- a/crates/centaur-api-server/src/error.rs
 +++ b/crates/centaur-api-server/src/error.rs
 @@ -4,7 +4,7 @@ use axum::{
@@ -28,10 +28,10 @@ index 78bc38b9..297bdb31 100644
              Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
              Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index b880d82d..91c0fec9 100644
+index dbd43591a21c2dd39c138ef78f53db89a8c0ca33..5f67adef284cef441da55bac1c5385ecc58a81c7 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
-@@ -307,6 +307,66 @@ mod tests {
+@@ -317,6 +317,66 @@ mod tests {
          }
      }
  
@@ -99,7 +99,7 @@ index b880d82d..91c0fec9 100644
      async fn admin_key_passes_every_capability_route_family() {
          for request in [
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 3e7f840a..b57dae27 100644
+index 2cf6a6794500c3c97bd0de60939567578a68aab4..234ba8dc300f994d2377d57277fe0e6d97383510 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -55,12 +55,12 @@ use crate::{
@@ -141,7 +141,7 @@ index 3e7f840a..b57dae27 100644
          .methods(
              "/api/session/{thread_key}/pause",
              post(pause_session_sandbox),
-@@ -1122,6 +1135,62 @@ async fn interrupt_session_execution(
+@@ -1142,6 +1155,62 @@ async fn interrupt_session_execution(
      }))
  }
  
@@ -205,10 +205,10 @@ index 3e7f840a..b57dae27 100644
  struct DrainQuery {
      /// When true, stop every non-terminal sandbox. Defaults to false, which
 diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
-index eef69f1c..53deca5f 100644
+index 1058bb2163ca3d48580561d8d5a6c9f8c128531a..3ee7b924f2a2d95c18478f1062c7806b952fd893 100644
 --- a/crates/centaur-api-server/src/types.rs
 +++ b/crates/centaur-api-server/src/types.rs
-@@ -153,6 +153,13 @@ pub struct InterruptSessionExecutionRequest {
+@@ -157,6 +157,13 @@ pub struct InterruptSessionExecutionRequest {
      pub reason: Option<String>,
  }
  
@@ -223,7 +223,7 @@ index eef69f1c..53deca5f 100644
  pub struct InterruptSessionExecutionResponse {
      pub ok: bool,
 diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
-index 55f98278..57c5d71a 100644
+index 3d2476f46b48315b64fbcea70954042918131fa0..c39b1c59ffc6e343b662fa16460ec50198ca10a3 100644
 --- a/crates/centaur-session-core/src/lib.rs
 +++ b/crates/centaur-session-core/src/lib.rs
 @@ -3,6 +3,8 @@
@@ -237,7 +237,7 @@ index 55f98278..57c5d71a 100644
  use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 diff --git a/crates/centaur-session-core/src/user_input.rs b/crates/centaur-session-core/src/user_input.rs
 new file mode 100644
-index 00000000..4cedec20
+index 0000000000000000000000000000000000000000..4cedec20434dcc3eb7adb0adb07d426bd85d54f5
 --- /dev/null
 +++ b/crates/centaur-session-core/src/user_input.rs
 @@ -0,0 +1,164 @@
@@ -406,18 +406,18 @@ index 00000000..4cedec20
 +    }
 +}
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 32af2b83..30153a63 100644
+index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148bb86bc9c 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -5,6 +5,7 @@ mod codemode;
- mod fake_brain;
+@@ -6,6 +6,7 @@ mod fake_brain;
+ mod model_router;
  mod retention;
  mod title_generator;
 +mod user_input;
  
  use std::{
      collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-@@ -68,6 +69,7 @@ pub use title_generator::SessionTitleGenerationError;
+@@ -72,6 +73,7 @@ pub use title_generator::SessionTitleGenerationError;
  use title_generator::{
      OpenAiSessionTitleGenerator, sanitize_session_title, session_title_source_from_parts,
  };
@@ -425,15 +425,15 @@ index 32af2b83..30153a63 100644
  
  pub const SESSION_OUTPUT_LINE_EVENT: &str = "session.output.line";
  pub const SESSION_FIRST_TOKEN_EVENT: &str = "session.first_token";
-@@ -1972,6 +1974,7 @@ impl SessionRuntime {
-                     .await;
+@@ -2072,6 +2074,7 @@ impl SessionRuntime {
+                 ));
              }
              let requester_metadata = metadata.clone();
 +            let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
              let persona_model = self.persona_model(&session);
              let input_lines = match persona_model {
                  Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -5519,6 +5522,12 @@ async fn run_stdout_pump(
+@@ -5717,6 +5720,12 @@ async fn run_stdout_pump(
                  }
                  continue;
              };
@@ -446,7 +446,7 @@ index 32af2b83..30153a63 100644
              let first_token_execution = active_execution
                  .as_ref()
                  .filter(|execution| {
-@@ -6665,6 +6674,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
+@@ -6863,6 +6872,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
  fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
      match error {
          SessionRuntimeError::BadRequest(_) => "bad_request",
@@ -454,7 +454,7 @@ index 32af2b83..30153a63 100644
          SessionRuntimeError::ShuttingDown => "shutting_down",
          SessionRuntimeError::Store(_) => "store",
          SessionRuntimeError::Sandbox(SandboxError::NotFound(_)) => "sandbox_not_found",
-@@ -7275,9 +7285,12 @@ fn input_line_with_session_context(
+@@ -7473,9 +7483,12 @@ fn input_line_with_session_context(
              .entry("trace_metadata")
              .or_insert_with(|| Value::Object(serde_json::Map::new()));
          if let Value::Object(metadata) = trace_metadata {
@@ -470,7 +470,7 @@ index 32af2b83..30153a63 100644
          }
      }
      if let Some(destination) = thread_key.chat_destination() {
-@@ -8185,6 +8198,8 @@ pub enum SessionRuntimeError {
+@@ -8383,6 +8396,8 @@ pub enum SessionRuntimeError {
      BadRequest(String),
      #[error("{0}")]
      SystemPrompt(String),
@@ -479,7 +479,7 @@ index 32af2b83..30153a63 100644
      #[error("control plane is shutting down")]
      ShuttingDown,
      #[error(transparent)]
-@@ -10563,7 +10578,7 @@ mod tests {
+@@ -10856,7 +10871,7 @@ mod tests {
          let line = input_line_with_session_context(
              &thread_key,
              &trace,
@@ -488,7 +488,7 @@ index 32af2b83..30153a63 100644
          );
          let value: Value = serde_json::from_str(&line).unwrap();
  
-@@ -11587,6 +11602,140 @@ mod adoption_tests {
+@@ -11881,6 +11896,140 @@ mod adoption_tests {
          )
      }
  
@@ -631,7 +631,7 @@ index 32af2b83..30153a63 100644
          let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
 diff --git a/crates/centaur-session-runtime/src/user_input.rs b/crates/centaur-session-runtime/src/user_input.rs
 new file mode 100644
-index 00000000..5f3ef213
+index 0000000000000000000000000000000000000000..5f3ef213a254dc97f4004142c0e19fc0b198c6e5
 --- /dev/null
 +++ b/crates/centaur-session-runtime/src/user_input.rs
 @@ -0,0 +1,263 @@
@@ -900,7 +900,7 @@ index 00000000..5f3ef213
 +}
 diff --git a/crates/centaur-session-sqlx/migrations/0063_session_user_input_requests.sql b/crates/centaur-session-sqlx/migrations/0063_session_user_input_requests.sql
 new file mode 100644
-index 00000000..bbe6b0b1
+index 0000000000000000000000000000000000000000..bbe6b0b1fba02185d8a039fc9b4e355e8826bfb6
 --- /dev/null
 +++ b/crates/centaur-session-sqlx/migrations/0063_session_user_input_requests.sql
 @@ -0,0 +1,48 @@
@@ -953,7 +953,7 @@ index 00000000..bbe6b0b1
 +    after update of status on session_executions
 +    for each row execute function cancel_execution_user_input_requests();
 diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
-index f73607b3..ce94a1d4 100644
+index 46df21537b9ff77867a39ff15bb12431ce8bdbb4..8acda43f285506a8e92b733cd55eede10d13de4d 100644
 --- a/crates/centaur-session-sqlx/src/lib.rs
 +++ b/crates/centaur-session-sqlx/src/lib.rs
 @@ -23,6 +23,9 @@ use time::{Duration as TimeDuration, OffsetDateTime};
@@ -968,7 +968,7 @@ index f73607b3..ce94a1d4 100644
  
 diff --git a/crates/centaur-session-sqlx/src/user_input.rs b/crates/centaur-session-sqlx/src/user_input.rs
 new file mode 100644
-index 00000000..3fa12620
+index 0000000000000000000000000000000000000000..3fa12620d742979c20f6523139227d4939b138ed
 --- /dev/null
 +++ b/crates/centaur-session-sqlx/src/user_input.rs
 @@ -0,0 +1,484 @@
@@ -1457,7 +1457,7 @@ index 00000000..3fa12620
 +    }
 +}
 diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
-index d0610ccd..e29fa4af 100644
+index d0610ccd2b8db761dc45f300570d656b43cf7cce..e29fa4afe243ee62333f477f5dbf3d5dcce5c166 100644
 --- a/crates/harness-server/src/claude.rs
 +++ b/crates/harness-server/src/claude.rs
 @@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
@@ -1661,7 +1661,7 @@ index d0610ccd..e29fa4af 100644
      fn normalize(normalizer: &mut ClaudeEventNormalizer, event: Value) -> Vec<NormalizedEvent> {
          normalizer.normalize(serde_json::from_value(event).unwrap())
 diff --git a/crates/harness-server/src/codex.rs b/crates/harness-server/src/codex.rs
-index 86e824c6..6ee8aae8 100644
+index 86e824c645e88f30b77b76096f15aafdd0a52f60..6ee8aae88c3930f6ef78a75ea72438234fdc6b2e 100644
 --- a/crates/harness-server/src/codex.rs
 +++ b/crates/harness-server/src/codex.rs
 @@ -19,6 +19,7 @@ use crate::server::{
@@ -1982,7 +1982,7 @@ index 86e824c6..6ee8aae8 100644
                      if interrupt_request_id.is_some() {
                          eprintln!("Codex blocks interrupt ignored: interrupt already requested");
 diff --git a/crates/harness-server/src/hermes.rs b/crates/harness-server/src/hermes.rs
-index 2fe1be90..f104aeaf 100644
+index 2fe1be90859949e8238684c1b11cf62019bf1717..f104aeaf39bd71f0ec858e402ab29e7f914e2b89 100644
 --- a/crates/harness-server/src/hermes.rs
 +++ b/crates/harness-server/src/hermes.rs
 @@ -125,6 +125,9 @@ pub fn run_hermes_blocks_server() -> Result<()> {
@@ -1996,7 +1996,7 @@ index 2fe1be90..f104aeaf 100644
                  eprintln!("invalid Hermes blocks input: {error}");
                  write_blocks_error(&mut stdout, &thread_id, "input", error)?;
 diff --git a/crates/harness-server/src/lib.rs b/crates/harness-server/src/lib.rs
-index 2f92443a..48fcf671 100644
+index 2f92443a2b22dafd4a060b4d4f59bd03664ec936..48fcf671d8736120905a506634fd793b1c9e9e0b 100644
 --- a/crates/harness-server/src/lib.rs
 +++ b/crates/harness-server/src/lib.rs
 @@ -14,6 +14,7 @@ mod session_prompt;
@@ -2008,7 +2008,7 @@ index 2f92443a..48fcf671 100644
  pub mod wire;
  
 diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
-index 94d54247..63641ceb 100644
+index 94d54247930e7becaf24dc83354aef9fcfaebca9..63641ceb5f2901c3be81afcbcfbdee8e2c8cb664 100644
 --- a/crates/harness-server/src/server.rs
 +++ b/crates/harness-server/src/server.rs
 @@ -37,6 +37,7 @@ use crate::traits::{
@@ -2337,7 +2337,7 @@ index 94d54247..63641ceb 100644
                  return Err(HarnessServerError::TurnInterrupted {
                      kind: harness.kind(),
 diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
-index d6783850..38f02a54 100644
+index d678385004fe3cdfcd4c6c9481fb02fbda17a4c6..38f02a54d8974d60869bf05f841a98ae14f0cf78 100644
 --- a/crates/harness-server/src/traits.rs
 +++ b/crates/harness-server/src/traits.rs
 @@ -34,6 +34,8 @@ pub struct ThreadState {
@@ -2391,7 +2391,7 @@ index d6783850..38f02a54 100644
  }
 diff --git a/crates/harness-server/src/user_input.rs b/crates/harness-server/src/user_input.rs
 new file mode 100644
-index 00000000..a561ae6c
+index 0000000000000000000000000000000000000000..a561ae6cbcef9fbe2c9097533226573b9ab3ba1c
 --- /dev/null
 +++ b/crates/harness-server/src/user_input.rs
 @@ -0,0 +1,367 @@
@@ -2763,7 +2763,7 @@ index 00000000..a561ae6c
 +    }
 +}
 diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
-index 56abf962..3a42f32f 100644
+index 56abf9625a70818bdd65933b6a1c7ecb461d7584..3a42f32fc5a9ab057f76db9015a67b0b1a1bde2e 100644
 --- a/crates/harness-server/tests/app_server_stdio.rs
 +++ b/crates/harness-server/tests/app_server_stdio.rs
 @@ -107,6 +107,218 @@ fn fake_claude_app_server_streams_codex_v2_notifications() {
@@ -3013,7 +3013,7 @@ index 56abf962..3a42f32f 100644
      );
      let _ = std::fs::remove_file(format!("{}.args", log.display()));
 diff --git a/e2e/fakes/fake-slack.ts b/e2e/fakes/fake-slack.ts
-index 58913997..ac27fdca 100644
+index 58913997763aaa1d766daed97edd203c5383e21e..ac27fdca303c153b5625cfd6e32ee6741269842d 100644
 --- a/e2e/fakes/fake-slack.ts
 +++ b/e2e/fakes/fake-slack.ts
 @@ -42,6 +42,8 @@ const eventsUrl = requiredEnv('SLACK_EVENTS_URL')
@@ -3089,7 +3089,7 @@ index 58913997..ac27fdca 100644
        action_id: element.action_id,
        block_id: element.block_id ?? 'e2e-block',
 diff --git a/e2e/fakes/model-server.ts b/e2e/fakes/model-server.ts
-index 6832068f..723f79cf 100644
+index 6832068fc08e2dc710a13923fdd390d44e623ab2..723f79cf180ef5dca058976faf1083d511178de1 100644
 --- a/e2e/fakes/model-server.ts
 +++ b/e2e/fakes/model-server.ts
 @@ -33,6 +33,8 @@ type ScriptedCall = {
@@ -3165,7 +3165,7 @@ index 6832068f..723f79cf 100644
   * Tools declared in the conversation. Codex's WebSocket transport declares
   * them once, as an `additional_tools` input item grouped into namespaces.
 diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
-index 8017122e..036c942e 100644
+index 8017122ee584bbd0c8eb564d8b96ee890d181828..036c942ef1e65f1d4ff5b117e4818c18367893ce 100644
 --- a/e2e/lib/index.ts
 +++ b/e2e/lib/index.ts
 @@ -37,6 +37,9 @@ export type ScriptedCall =
@@ -3287,7 +3287,7 @@ index 8017122e..036c942e 100644
    const recorded = (await response.json()) as Array<
 diff --git a/e2e/tests/user-input.test.ts b/e2e/tests/user-input.test.ts
 new file mode 100644
-index 00000000..72558ee9
+index 0000000000000000000000000000000000000000..72558ee92d90633df5a3c847f79478ceb1be7b8f
 --- /dev/null
 +++ b/e2e/tests/user-input.test.ts
 @@ -0,0 +1,69 @@
@@ -3361,7 +3361,7 @@ index 00000000..72558ee9
 +  }, turnTimeoutMs)
 +}
 diff --git a/services/slackbotv2/src/channel-user-policy.ts b/services/slackbotv2/src/channel-user-policy.ts
-index 41e249d0..23efe474 100644
+index 41e249d04d997aae1c50f1d6549a00ca655633f0..23efe474724b3fb4fd018e54780342653cabc1c7 100644
 --- a/services/slackbotv2/src/channel-user-policy.ts
 +++ b/services/slackbotv2/src/channel-user-policy.ts
 @@ -33,18 +33,44 @@ function object(value: unknown): Record<string, unknown> {
@@ -3422,7 +3422,7 @@ index 41e249d0..23efe474 100644
    return true
  }
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index 57d375c6..f563fcf6 100644
+index c438fcce1a222966115da96c1d4eac3b87dd0dec..57110161b8cda93e2d316587fe9a8e3589d12dc1 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -71,6 +71,8 @@ import {
@@ -3442,7 +3442,7 @@ index 57d375c6..f563fcf6 100644
  import {
    createSteeringReactionController,
    type SteeringReactionAck,
-@@ -719,6 +722,12 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -739,6 +742,12 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
          return new globalThis.Response('ok', { status: 200 })
        }
        const interaction = parseSlackWebhookPayload(rawBody)
@@ -3455,7 +3455,7 @@ index 57d375c6..f563fcf6 100644
        const workflowAction = interaction?.type === 'block_actions'
          && Array.isArray(interaction.actions)
          && interaction.actions.some(action => isJsonObject(action)
-@@ -726,10 +735,6 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -746,10 +755,6 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
            && action.action_id.startsWith(WORKFLOW_ACTION_PREFIX))
        const awaitHandoff = workflowAction || shouldAwaitSlackHandoff(rawBody)
        const handoffTasks: Promise<unknown>[] = []
@@ -3464,9 +3464,9 @@ index 57d375c6..f563fcf6 100644
 -        waitUntil(c, promise)
 -      }
        const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
-       const response = await requestContext.run(context, () => {
-         return chat.webhooks.slack(c.req.raw, {
-@@ -2921,7 +2926,7 @@ async function renderExecutionAttempt(
+       const verifiedRequest = new globalThis.Request(c.req.raw.url, {
+         body: rawBody,
+@@ -3165,7 +3170,7 @@ async function renderExecutionAttempt(
      // otherwise be misclassified as retryable session API errors and re-render
      // the whole stream instead of posting the durable final answer.
      const answerLost = slackAnswerLost(error)
@@ -3475,7 +3475,7 @@ index 57d375c6..f563fcf6 100644
        retry = true
        outcome = 'retry'
        traceLog(
-@@ -3618,6 +3623,7 @@ async function recoverRenderObligation(
+@@ -3862,6 +3867,7 @@ async function recoverRenderObligation(
  
    let rendered = false
    const generativeUi = newGenerativeUiCapture(options)
@@ -3483,7 +3483,7 @@ index 57d375c6..f563fcf6 100644
    try {
      await thread.setState({
        activeExecution: true,
-@@ -3663,6 +3669,11 @@ async function recoverRenderObligation(
+@@ -3907,6 +3913,11 @@ async function recoverRenderObligation(
        divergence_reconciled: divergenceReconciled
      })
    } catch (error) {
@@ -3495,7 +3495,7 @@ index 57d375c6..f563fcf6 100644
      const answerLost = slackAnswerLost(error)
      if (answerLost === false) {
        // The recovered stream broke only after the final answer became
-@@ -3731,7 +3742,7 @@ async function recoverRenderObligation(
+@@ -3975,7 +3986,7 @@ async function recoverRenderObligation(
      })
      const finalized = rendered && owned
      await thread.setState({
@@ -3504,7 +3504,7 @@ index 57d375c6..f563fcf6 100644
        lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
        ...(finalized ? { renderObligation: null } : {})
      })
-@@ -5265,6 +5276,16 @@ async function* restoreAssistantStatusAfterSteering(
+@@ -5509,6 +5520,16 @@ async function* restoreAssistantStatusAfterSteering(
    trace?: SlackbotV2Trace
  ): AsyncIterable<SlackbotV2RendererSource> {
    for await (const event of stream) {
@@ -3522,7 +3522,7 @@ index 57d375c6..f563fcf6 100644
      if (steeringEvent) {
        traceLog(
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 802c1969..e9be7f55 100644
+index 6dd25538e898c3ee28990e16c1479d9f34a912f8..059b1cb057919f955195c9ed467bb4a9fafe8931 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -1,5 +1,6 @@
@@ -3580,7 +3580,7 @@ index 802c1969..e9be7f55 100644
  const approvalDecisionMessages: Record<string, string> = {
    not_approver: 'You are not an approver for this action. Ask a designated approver to review it.',
    self_approval_not_allowed: 'You requested this action, and self-approval is disabled. Ask another designated approver to decide, or have someone else submit a new request.',
-@@ -1532,6 +1574,7 @@ async function executeSession(
+@@ -1538,6 +1580,7 @@ async function executeSession(
        message,
        {
          action: 'execute',
@@ -3588,7 +3588,7 @@ index 802c1969..e9be7f55 100644
          ...(recordedModel ? { model: recordedModel } : {}),
          ...(metadataHarnessType ? { harness_type: metadataHarnessType } : {})
        },
-@@ -1677,6 +1720,15 @@ function apiSessionUrl(
+@@ -1683,6 +1726,15 @@ function apiSessionUrl(
    return new URL(path, ensureTrailingSlash(options.apiUrl)).toString()
  }
  
@@ -3604,7 +3604,7 @@ index 802c1969..e9be7f55 100644
  function ensureTrailingSlash(value: string): string {
    return value.endsWith('/') ? value : `${value}/`
  }
-@@ -1869,7 +1921,12 @@ function toCodexInputLineWithStaged(
+@@ -1875,7 +1927,12 @@ function toCodexInputLineWithStaged(
    return JSON.stringify({
      type: 'user',
      thread_key: threadId,
@@ -3618,7 +3618,7 @@ index 802c1969..e9be7f55 100644
      ...(model ? { model } : {}),
      ...(provider ? { provider } : {}),
      ...(reasoning ? { reasoning } : {}),
-@@ -2203,6 +2260,8 @@ async function* parseSessionEventStream(
+@@ -2209,6 +2266,8 @@ async function* parseSessionEventStream(
      // Slack hides when a follow-up message lands in the thread.
      if (
        event.event === 'session.activity_summary' ||
@@ -3628,7 +3628,7 @@ index 802c1969..e9be7f55 100644
        event.event === SESSION_STEERING_FAILED_EVENT
      ) {
 diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
-index 629d891a..a975b8ec 100644
+index 629d891af290cee8a9bb98b8bf0532a8cf933efd..a975b8ecc0de3fdab7e1ff60164a677a7e1c5d9c 100644
 --- a/services/slackbotv2/src/slack-events.ts
 +++ b/services/slackbotv2/src/slack-events.ts
 @@ -85,7 +85,7 @@ export async function isAllowedSlackWebhookBody(
@@ -3641,7 +3641,7 @@ index 629d891a..a975b8ec 100644
    }
    if (!isRawSlackEnvelope(payload) || payload.type !== 'event_callback') return true
 diff --git a/services/slackbotv2/src/thread-admission.ts b/services/slackbotv2/src/thread-admission.ts
-index ee9ef24f..6a9d10fa 100644
+index ee9ef24fa2940cdec71ceb8a36c777f0a8d644ea..6a9d10faa52df6fc588429e1c1307a7612b87be9 100644
 --- a/services/slackbotv2/src/thread-admission.ts
 +++ b/services/slackbotv2/src/thread-admission.ts
 @@ -1,5 +1,6 @@
@@ -3664,7 +3664,7 @@ index ee9ef24f..6a9d10fa 100644
    // The user policy and thread ownership of a protected channel belong to the
    // default bot. A named bot never acts there, whatever the caller or service.
 diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
-index dc967556..dfd06715 100644
+index 986b26168f9701f0df542a5e69a36dc0576d7b85..db369c9f961fb705f9541b268c01a6f20eee8c86 100644
 --- a/services/slackbotv2/src/types.ts
 +++ b/services/slackbotv2/src/types.ts
 @@ -125,6 +125,26 @@ export type SlackbotV2InterruptSessionResponse = {
@@ -3696,7 +3696,7 @@ index dc967556..dfd06715 100644
    action_id: string
 diff --git a/services/slackbotv2/src/user-input.ts b/services/slackbotv2/src/user-input.ts
 new file mode 100644
-index 00000000..8fcb3beb
+index 0000000000000000000000000000000000000000..8fcb3bebdba095429d319ccff7dac29e12ff86fc
 --- /dev/null
 +++ b/services/slackbotv2/src/user-input.ts
 @@ -0,0 +1,505 @@
@@ -4206,7 +4206,7 @@ index 00000000..8fcb3beb
 +  return Response.json({ response_action: 'errors', errors: { [blockId]: text } })
 +}
 diff --git a/services/slackbotv2/test/channel-user-policy.test.ts b/services/slackbotv2/test/channel-user-policy.test.ts
-index aabf60d0..b19aac34 100644
+index aabf60d0d01f92cac075932a0e8f60c0bb8071ad..b19aac34ccbf50eedc169829cefccb9f5afc8cab 100644
 --- a/services/slackbotv2/test/channel-user-policy.test.ts
 +++ b/services/slackbotv2/test/channel-user-policy.test.ts
 @@ -52,4 +52,12 @@ describe('channel user admission', () => {
@@ -4223,7 +4223,7 @@ index aabf60d0..b19aac34 100644
 +  })
  })
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index d4f6d547..cb8fc9ce 100644
+index 1b0382713f19d51d8e48904dfa451a9b627e694c..374d5579ebed49291dceb6321ef90b548af7d4fc 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -4,6 +4,7 @@ import {
@@ -4308,7 +4308,7 @@ index d4f6d547..cb8fc9ce 100644
    })
  
 diff --git a/services/slackbotv2/test/thread-admission.test.ts b/services/slackbotv2/test/thread-admission.test.ts
-index 835b332c..822262ac 100644
+index 835b332c7d726b4b974a324cd88a497027a75ea4..822262ac135a2f8a6aa78db7460a71f4d4b199b1 100644
 --- a/services/slackbotv2/test/thread-admission.test.ts
 +++ b/services/slackbotv2/test/thread-admission.test.ts
 @@ -45,3 +45,15 @@ test('a named bot is denied in a protected channel without consulting the owner
@@ -4329,7 +4329,7 @@ index 835b332c..822262ac 100644
 +})
 diff --git a/services/slackbotv2/test/user-input.test.ts b/services/slackbotv2/test/user-input.test.ts
 new file mode 100644
-index 00000000..cc323bb1
+index 0000000000000000000000000000000000000000..cc323bb153d5d4a24b3e642b93c4d3640ed73b62
 --- /dev/null
 +++ b/services/slackbotv2/test/user-input.test.ts
 @@ -0,0 +1,499 @@

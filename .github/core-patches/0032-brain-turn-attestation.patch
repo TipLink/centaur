@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/Cargo.toml b/crates/centaur-api-server/Cargo.toml
-index 700f170f..51334dc5 100644
+index 700f170fed1ea316046ab9c1f41563ab1e3c8392..51334dc5fd67332ceb4de37e9f6f506fedb800c4 100644
 --- a/crates/centaur-api-server/Cargo.toml
 +++ b/crates/centaur-api-server/Cargo.toml
 @@ -61,6 +61,7 @@ urlencoding.workspace = true
@@ -11,7 +11,7 @@ index 700f170f..51334dc5 100644
  tower.workspace = true
  
 diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index 0495000f..f90d429a 100644
+index 584a45967df8c474fa211e1d5939e50b5117c5af..fa1587d33dfef4a111e759cbdbdc7375a9eb230f 100644
 --- a/crates/centaur-api-server/src/console/areas/automation.rs
 +++ b/crates/centaur-api-server/src/console/areas/automation.rs
 @@ -43,7 +43,7 @@ use crate::{
@@ -23,7 +23,27 @@ index 0495000f..f90d429a 100644
      },
  };
  
-@@ -3011,8 +3011,18 @@ struct CapabilitiesPayload<'a> {
+@@ -816,18 +816,7 @@ async fn channel_requester(
+     pool: &sqlx::PgPool,
+     context: &SandboxContext,
+ ) -> Result<Option<Principal>, ApiError> {
+-    let requester = match &context.proxy {
+-        Some(proxy) => db::proxy_requester(pool, proxy.id)
+-            .await
+-            .map_err(internal)?,
+-        None => match centaur_console_db::decode_oid("prn", &context.claims.requester) {
+-            Some(requester_id) => centaur_console_db::find_principal(pool, requester_id)
+-                .await
+-                .map_err(internal)?,
+-            None => None,
+-        },
+-    };
+-    let Some(requester) = requester else {
++    let Some(requester) = context.requester(pool).await? else {
+         return Ok(None);
+     };
+     if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
+@@ -2991,8 +2980,18 @@ struct CapabilitiesPayload<'a> {
      sandbox_workflows_write_enabled: bool,
  }
  
@@ -42,7 +62,7 @@ index 0495000f..f90d429a 100644
      sandbox_id: &'a str,
      proxy_id: String,
      principal_id: String,
-@@ -3047,7 +3057,30 @@ async fn sandbox_permissions_show(
+@@ -3027,7 +3026,22 @@ async fn sandbox_permissions_show(
          ));
      };
      let record = &permissions.principal;
@@ -51,19 +71,11 @@ index 0495000f..f90d429a 100644
 +    let turn = if let (Some(thread_key), Some(execution_id)) =
 +        (&claims.thread_key, &claims.execution_id)
 +    {
-+        let active = match state.session_runtime() {
-+            Some(runtime) => {
-+                runtime
-+                    .brain_turn_active(thread_key, execution_id, &claims.sub)
-+                    .await
-+            }
-+            None => false,
-+        };
 +        Some(TurnAttestation {
 +            thread_key,
 +            execution_id,
-+            active,
-+            requester: context.requester,
++            active: context.turn_active(&state).await,
++            requester: context.attested_requester(),
 +        })
 +    } else {
 +        None
@@ -74,7 +86,7 @@ index 0495000f..f90d429a 100644
          proxy_id: context.claims.proxy_id.clone(),
          principal_id: model::Principal::oid(record.id),
 diff --git a/crates/centaur-api-server/src/console/areas/tool_approvals.rs b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
-index 1571f0be..3e510eb4 100644
+index 1571f0bea14df7aaf21cfffec5482659587be063..3e510eb42b9c129decb08cb31f44c7a46cf8b0db 100644
 --- a/crates/centaur-api-server/src/console/areas/tool_approvals.rs
 +++ b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
 @@ -236,6 +236,7 @@ mod tests {
@@ -86,7 +98,7 @@ index 1571f0be..3e510eb4 100644
                  id: 1,
                  name: "sandbox-verified".to_owned(),
 diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
-index 7027737f..6dfe56d6 100644
+index 7027737f43caf02c1b389406cdf8f77cd3247675..6dfe56d65ce955f497d5dfe895060bcf8062a31c 100644
 --- a/crates/centaur-api-server/src/console/guard.rs
 +++ b/crates/centaur-api-server/src/console/guard.rs
 @@ -41,10 +41,7 @@ use crate::{
@@ -114,7 +126,7 @@ index 7027737f..6dfe56d6 100644
      request.extensions_mut().insert(caller);
      next.run(request).await
 diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
-index 3feb956e..a42d15d7 100644
+index b13a2fb76f030b55093a149b8ab0916402ecdd4d..c7a6f4dd59874d6a10219c84b3f056c692600194 100644
 --- a/crates/centaur-api-server/src/console/sandbox.rs
 +++ b/crates/centaur-api-server/src/console/sandbox.rs
 @@ -30,6 +30,7 @@ use centaur_console_db::{
@@ -125,10 +137,15 @@ index 3feb956e..a42d15d7 100644
  use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
  use serde::{Deserialize, Deserializer, Serialize};
  
-@@ -116,6 +117,24 @@ pub(crate) struct SandboxClaims {
+@@ -116,11 +117,24 @@ pub(crate) struct SandboxClaims {
      /// `codemode` for a tool-host token; empty for a proxy token.
      #[serde(default, deserialize_with = "string_claim")]
      pub(crate) binding: String,
+-    /// Requesting user's principal (`prn_...`) on a Code Mode shared-channel
+-    /// turn; empty for proxy tokens (which read the requester from the proxy
+-    /// row) and turns without a requester.
+-    #[serde(default, deserialize_with = "string_claim")]
+-    pub(crate) requester: String,
 +    #[serde(
 +        default,
 +        deserialize_with = "present_claim",
@@ -150,7 +167,7 @@ index 3feb956e..a42d15d7 100644
      #[serde(default)]
      pub(crate) capabilities: Vec<String>,
      #[serde(default)]
-@@ -147,6 +166,21 @@ fn string_claim<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D:
+@@ -152,6 +166,21 @@ fn string_claim<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D:
      Ok(value.as_str().map(str::to_owned).unwrap_or_default())
  }
  
@@ -172,15 +189,54 @@ index 3feb956e..a42d15d7 100644
  /// What a successfully authenticated sandbox request carries to its handler.
  #[derive(Clone, Debug)]
  pub(crate) struct SandboxBinding {
-@@ -154,6 +188,7 @@ pub(crate) struct SandboxBinding {
+@@ -159,9 +188,46 @@ pub(crate) struct SandboxBinding {
      /// token.
      pub(crate) proxy: Option<ConsoleProxy>,
      pub(crate) claims: SandboxClaims,
-+    pub(crate) requester: Option<TurnRequester>,
++    /// The verified Code Mode requester, resolved once during authentication.
++    pub(super) requester: Option<Principal>,
  }
  
  impl SandboxBinding {
-@@ -218,23 +253,40 @@ pub(crate) async fn authenticate_sandbox(
++    /// Code Mode's signed requester was resolved against Console when this
++    /// request authenticated. Proxy assignments are read live from the proxy.
++    pub(crate) async fn requester(
++        &self,
++        pool: &sqlx::PgPool,
++    ) -> Result<Option<Principal>, ApiError> {
++        match &self.proxy {
++            Some(proxy) => centaur_console_db::areas::automation::proxy_requester(pool, proxy.id)
++                .await
++                .map_err(|error| ApiError::Internal(error.to_string())),
++            None => Ok(self.requester.clone()),
++        }
++    }
++
++    pub(crate) fn attested_requester(&self) -> Option<TurnRequester> {
++        self.requester.as_ref().map(|principal| TurnRequester {
++            principal_id: oid("prn", principal.id),
++            slack_user_id: principal.slack_user_id.clone(),
++            slack_team_id: principal.slack_team_id.clone(),
++        })
++    }
++
++    pub(crate) async fn turn_active(&self, state: &crate::AppState) -> bool {
++        let (Some(runtime), Some(thread), Some(execution)) = (
++            state.session_runtime(),
++            &self.claims.thread_key,
++            &self.claims.execution_id,
++        ) else {
++            return false;
++        };
++        runtime
++            .brain_turn_active(thread, execution, &self.claims.sub)
++            .await
++    }
++
+     /// The Console principal this credential acts for.
+     pub(crate) fn principal_id(&self) -> Option<i64> {
+         match &self.proxy {
+@@ -223,23 +289,31 @@ pub(crate) async fn authenticate_sandbox(
          return Ok(SandboxAuthentication::InvalidOrMissing);
      };
      let pool = state.console_session_db()?;
@@ -214,26 +270,17 @@ index 3feb956e..a42d15d7 100644
 +        let principal_id = subject.id;
 +        let requester = match claims.requester.as_deref() {
 +            None => None,
-+            Some(requester_oid) => {
-+                let principal = if requester_oid == claims.sub {
-+                    subject
-+                } else if let Some(principal) = live_principal(requester_oid).await? {
-+                    principal
-+                } else {
-+                    return Ok(SandboxAuthentication::Invalid);
-+                };
-+                Some(TurnRequester {
-+                    principal_id: requester_oid.to_owned(),
-+                    slack_user_id: principal.slack_user_id,
-+                    slack_team_id: principal.slack_team_id,
-+                })
-+            }
++            Some(oid) if oid == claims.sub => Some(subject),
++            Some(oid) => match live_principal(oid).await? {
++                Some(principal) => Some(principal),
++                None => return Ok(SandboxAuthentication::Invalid),
++            },
 +        };
 +        (None, Some(principal_id), requester)
      } else {
          let Some(proxy) = find_console_proxy(&pool, &claims.proxy_id)
              .await
-@@ -246,7 +298,7 @@ pub(crate) async fn authenticate_sandbox(
+@@ -251,7 +325,7 @@ pub(crate) async fn authenticate_sandbox(
              return Ok(SandboxAuthentication::Invalid);
          }
          let principal_id = proxy.principal_id;
@@ -242,7 +289,7 @@ index 3feb956e..a42d15d7 100644
      };
  
      let capabilities: Vec<Capability> = claims
-@@ -269,6 +321,7 @@ pub(crate) async fn authenticate_sandbox(
+@@ -274,6 +348,7 @@ pub(crate) async fn authenticate_sandbox(
      );
      caller.attach_sandbox(SandboxBinding {
          proxy,
@@ -250,7 +297,7 @@ index 3feb956e..a42d15d7 100644
          claims: claims.clone(),
      });
  
-@@ -385,7 +438,18 @@ pub(crate) fn verify_sandbox_token(
+@@ -390,7 +465,18 @@ pub(crate) fn verify_sandbox_token(
      {
          return None;
      }
@@ -270,17 +317,32 @@ index 3feb956e..a42d15d7 100644
  }
  
  pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-@@ -563,6 +627,9 @@ mod tests {
+@@ -535,13 +621,11 @@ mod tests {
+             "sub": 7,
+             "sandbox_id": false,
+             "proxy_id": 9,
+-            "requester": 42,
+         }));
+         let claims = verify_sandbox_token(&malformed_bindings, &config).unwrap();
+         assert!(claims.sub.is_empty());
+         assert!(claims.sandbox_id.is_empty());
+         assert!(claims.proxy_id.is_empty());
+-        assert!(claims.requester.is_empty());
+         let expired = token(json!({
+             "iss": SANDBOX_TOKEN_ISSUER,
+             "aud": SANDBOX_TOKEN_AUDIENCE,
+@@ -570,7 +654,9 @@ mod tests {
              sandbox_id: "sandbox-name".to_owned(),
              proxy_id: oid("prx", 9),
              binding: String::new(),
+-            requester: String::new(),
 +            thread_key: None,
 +            execution_id: None,
 +            requester: None,
              capabilities: Vec::new(),
              slack: Default::default(),
              console_delegate: false,
-@@ -630,6 +697,7 @@ mod tests {
+@@ -638,6 +724,7 @@ mod tests {
          assert_eq!(
              SandboxBinding {
                  proxy: None,
@@ -289,7 +351,7 @@ index 3feb956e..a42d15d7 100644
              }
              .principal_id(),
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index 400c6916..e50fa1ba 100644
+index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d2588a6552f 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
 @@ -177,7 +177,11 @@ fn app(fixture: &Fixture) -> Router {
@@ -569,10 +631,10 @@ index 400c6916..e50fa1ba 100644
 +}
 +
  #[tokio::test]
- async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation() {
+ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_scheduled_tasks() {
      let Some(fixture) = Fixture::new().await else {
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 6d4ba761..adbc32a3 100644
+index dad12503292bccab97b1ce01e0709d12367ad10a..9e31182f98a0a4354b9c8e36b91013fbffbdecf6 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -108,7 +108,7 @@ mod tests {
@@ -584,7 +646,7 @@ index 6d4ba761..adbc32a3 100644
  
      #[async_trait]
      impl SessionPrincipalRegistrar for TestSessionPrincipalRegistrar {
-@@ -1300,7 +1300,7 @@ mod tests {
+@@ -1337,7 +1337,7 @@ mod tests {
      }
  
      #[derive(Default)]
@@ -594,10 +656,10 @@ index 6d4ba761..adbc32a3 100644
      }
  
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 9e4c7843..accb592b 100644
+index 6ebf9f75bca6e6305f005955b7311e744682e914..6915c924d02e1945c882ac66244d7ccddbbf1fb1 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -666,9 +666,11 @@ mod tests {
+@@ -686,9 +686,11 @@ mod tests {
      #[test]
      fn slack_scope_requires_the_channel_in_the_signed_thread_key() {
          assert!(in_slack_channel("slack:T1:C123:10.5", "C12,C123"));
@@ -610,10 +672,10 @@ index 9e4c7843..accb592b 100644
              "github:a/b:1",
              "slack:T1:C12:C123",
 diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
-index 8a3e5235..11c8f0d5 100644
+index 03d8733ed38870af926f2cdeb7bd9ace377a88d6..5943d513b9c43e87663537480cdb521b43121afb 100644
 --- a/crates/centaur-codemode/src/executor.rs
 +++ b/crates/centaur-codemode/src/executor.rs
-@@ -400,6 +400,11 @@ impl AppState {
+@@ -410,6 +410,11 @@ impl AppState {
              .json()
              .await
              .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
@@ -627,7 +689,7 @@ index 8a3e5235..11c8f0d5 100644
      }
  }
 diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
-index c567e308..fc81cfc4 100644
+index 48b919aa021e835ac9ee54a8c84e2fb53167c0bd..a59f465b195e21f1ad4211b29cf30b3d7b4e544a 100644
 --- a/crates/centaur-codemode/src/executor_tests.rs
 +++ b/crates/centaur-codemode/src/executor_tests.rs
 @@ -29,11 +29,12 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
@@ -676,9 +738,9 @@ index c567e308..fc81cfc4 100644
 -                    execution_id: "exe_1".to_owned(),
 +                    execution_id: execution.to_owned(),
                      tools,
+                     as_of: None,
                  },
-                 now,
-@@ -296,7 +304,19 @@ async fn the_turn_token_decides_policy_and_context() {
+@@ -298,7 +306,19 @@ async fn the_turn_token_decides_policy_and_context() {
      assert_eq!(body["result"]["tools"], json!(["demo"]), "{body}");
      assert_eq!(
          body["result"]["context"],
@@ -700,7 +762,7 @@ index c567e308..fc81cfc4 100644
      // Console permissions came through the proxy, with the turn's credential.
      assert!(
 diff --git a/crates/centaur-proxy-sync/src/codemode.rs b/crates/centaur-proxy-sync/src/codemode.rs
-index eaa67643..08b77887 100644
+index eaa676436f04ef5fc4341aeb627be55d2d4e948a..08b7788772dca3408ccb8c6868cdde28e3683ec3 100644
 --- a/crates/centaur-proxy-sync/src/codemode.rs
 +++ b/crates/centaur-proxy-sync/src/codemode.rs
 @@ -56,7 +56,7 @@ pub(crate) async fn tenant_config(
@@ -713,7 +775,7 @@ index eaa67643..08b77887 100644
          "secrets": config.secrets,
          "transforms": config.transforms,
 diff --git a/crates/centaur-proxy-sync/src/config.rs b/crates/centaur-proxy-sync/src/config.rs
-index a023fdd3..75b94206 100644
+index a023fdd342adfbdc24085bd5fb31d958d3e9393b..75b94206c5c33314d3fd8c4e95fd6f36ceb82d92 100644
 --- a/crates/centaur-proxy-sync/src/config.rs
 +++ b/crates/centaur-proxy-sync/src/config.rs
 @@ -1,3 +1,4 @@
@@ -735,7 +797,7 @@ index a023fdd3..75b94206 100644
  }
  
 diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
-index 13bd21be..ad471896 100644
+index f207688291180b8310a1bee62b2c7226fefe7ff6..7ad6ad1c4561876e0a0aef0ca0d9e488ac4d9c2e 100644
 --- a/crates/centaur-proxy-sync/src/integration_tests.rs
 +++ b/crates/centaur-proxy-sync/src/integration_tests.rs
 @@ -488,7 +488,13 @@ impl Fixture {
@@ -778,23 +840,27 @@ index 13bd21be..ad471896 100644
 -                execution_id: "exe_integration".to_owned(),
 +                execution_id: execution.to_owned(),
                  tools: ToolPolicy::default(),
+                 as_of: None,
              },
-             now,
-@@ -1128,6 +1138,9 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+@@ -1129,6 +1139,8 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
      assert_eq!(claims["binding"], "codemode");
      assert_eq!(claims["proxy_id"], "");
      assert_eq!(claims["sandbox_id"], "codemode");
 +    assert_eq!(claims["thread_key"], "slack:T1:C1:1.2");
 +    assert_eq!(claims["execution_id"], "exe_integration");
-+    assert!(claims.get("requester").is_none());
      assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
+     assert!(claims.get("requester").is_none());
      assert_eq!(
-         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
-@@ -1136,11 +1149,22 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+@@ -1136,17 +1148,22 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+         900
+     );
  
-     // The requester comes from the token and contributes only
-     // always-available OAuth wrappers, exactly as on a proxy sync.
+-    // The requester comes from the token, is carried on the minted Code Mode
+-    // sandbox token, and contributes only always-available OAuth wrappers,
+-    // exactly as on a proxy sync.
 -    let requester_token = f.turn_token(principal, Some(requester), now());
++    // The requester comes from the token and contributes only
++    // always-available OAuth wrappers, exactly as on a proxy sync.
 +    // The turn expires before the end of the current signing window.
 +    let issued = now() - centaur_codemode_protocol::token::TTL_SECS + 100;
 +    let requester_token = f.turn_token(principal, Some(requester), issued);
@@ -802,19 +868,19 @@ index 13bd21be..ad471896 100644
          .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&requester_token), json!({}))
          .await;
      assert_eq!(status, StatusCode::OK, "{with_requester}");
+-    let with_requester_claims = decode_sandbox_token(codemode_sandbox_secret(&with_requester));
 +    let delegated = decode_sandbox_token(codemode_sandbox_secret(&with_requester));
 +    assert_eq!(
 +        delegated["exp"],
 +        issued + centaur_codemode_protocol::token::TTL_SECS
 +    );
-+    assert_eq!(
-+        delegated["requester"],
-+        centaur_console_db::oid("prn", requester)
-+    );
-     let mut hosts = secret_hosts(&with_requester);
-     hosts.sort();
      assert_eq!(
-@@ -1286,6 +1310,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
+-        with_requester_claims["requester"],
++        delegated["requester"],
+         centaur_console_db::oid("prn", requester)
+     );
+     let mut hosts = secret_hosts(&with_requester);
+@@ -1295,6 +1312,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
      // Slack channels are unioned, while sessions.read (from bot) and
      // console.delegate are NOT granted on named-bot DM tokens.
      let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
@@ -823,7 +889,7 @@ index 13bd21be..ad471896 100644
      let caps: Vec<&str> = claims["capabilities"]
          .as_array()
          .unwrap()
-@@ -1512,7 +1538,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
+@@ -1522,7 +1541,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
      // A missing, expired, foreign-key, or malformed tenant token is refused.
      let (private, _) = testing::pair();
      let other_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
@@ -832,7 +898,7 @@ index 13bd21be..ad471896 100644
      let expired = f.turn_token(principal, None, now() - TTL_SECS - 120);
      for tenant_token in [
          None,
-@@ -1628,7 +1654,9 @@ async fn codemode_api_token_is_stable_within_one_window() {
+@@ -1639,7 +1658,9 @@ async fn codemode_api_token_is_stable_within_one_window() {
          return;
      };
      let principal = f.principal("codemode-window").await;
@@ -843,7 +909,7 @@ index 13bd21be..ad471896 100644
      // Two calls can straddle a window boundary; the next pair in the new window
      // proves the property.
      for _ in 0..5 {
-@@ -1644,6 +1672,15 @@ async fn codemode_api_token_is_stable_within_one_window() {
+@@ -1655,6 +1676,15 @@ async fn codemode_api_token_is_stable_within_one_window() {
              continue;
          }
          assert_eq!(first["secrets"], second["secrets"]);
@@ -860,7 +926,7 @@ index 13bd21be..ad471896 100644
          assert_eq!(
              claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
 diff --git a/crates/centaur-proxy-sync/src/tokens.rs b/crates/centaur-proxy-sync/src/tokens.rs
-index 6ad1f602..a3e77897 100644
+index e77ba577b0a9aa537e7a83002c68a4590e7d9093..a3e7789704badca8032d093feb7fa01f3960f0d7 100644
 --- a/crates/centaur-proxy-sync/src/tokens.rs
 +++ b/crates/centaur-proxy-sync/src/tokens.rs
 @@ -13,11 +13,11 @@
@@ -888,12 +954,14 @@ index 6ad1f602..a3e77897 100644
      iss: &'static str,
      aud: &'static str,
      iat: i64,
-@@ -62,13 +62,22 @@ struct SandboxTokenClaims {
+@@ -62,15 +62,22 @@ struct SandboxTokenClaims {
      sub: String,
      sandbox_id: String,
      proxy_id: String,
 -    #[serde(skip_serializing_if = "Option::is_none")]
 -    binding: Option<&'static str>,
+-    #[serde(skip_serializing_if = "Option::is_none")]
+-    requester: Option<String>,
 +    #[serde(flatten)]
 +    turn: Option<CodeModeBinding<'a>>,
      capabilities: Vec<&'static str>,
@@ -913,25 +981,27 @@ index 6ad1f602..a3e77897 100644
  #[derive(Serialize)]
  struct SlackChannels {
      upload_channels: Vec<String>,
-@@ -80,7 +89,7 @@ struct SlackChannels {
+@@ -82,8 +89,7 @@ struct SlackChannels {
  struct SandboxToken<'a> {
      sandbox_id: &'a str,
      proxy_id: String,
 -    binding: Option<&'static str>,
+-    requester: Option<String>,
 +    turn: Option<CodeModeBinding<'a>>,
      iat: i64,
      exp: i64,
  }
-@@ -112,7 +121,7 @@ pub(crate) async fn append_sandbox_token(
+@@ -115,8 +121,7 @@ pub(crate) async fn append_sandbox_token(
      let token = SandboxToken {
          sandbox_id: &proxy.name,
          proxy_id: oid("prx", proxy.id),
 -        binding: None,
+-        requester: None,
 +        turn: None,
          iat,
          exp: iat + PROXY_TOKEN_LIFETIME,
      };
-@@ -128,19 +137,26 @@ pub(crate) async fn append_sandbox_token(
+@@ -132,20 +137,26 @@ pub(crate) async fn append_sandbox_token(
  pub(crate) async fn append_codemode_sandbox_token(
      state: &AppState,
      proxy: &ProxyRecord,
@@ -949,6 +1019,7 @@ index 6ad1f602..a3e77897 100644
          sandbox_id: CODEMODE_SANDBOX_ID,
          proxy_id: String::new(),
 -        binding: Some(CODEMODE_SYNC_BINDING),
+-        requester: proxy.requester_principal_id.map(|id| oid("prn", id)),
 +        turn: Some(CodeModeBinding {
 +            binding: CODEMODE_SYNC_BINDING,
 +            thread_key: &claims.thread_key,
@@ -961,7 +1032,7 @@ index 6ad1f602..a3e77897 100644
      };
      if let Some(secret) = sandbox_secret(state, proxy, token).await? {
          config.secrets.push(secret);
-@@ -148,6 +164,13 @@ pub(crate) async fn append_codemode_sandbox_token(
+@@ -153,6 +164,13 @@ pub(crate) async fn append_codemode_sandbox_token(
      Ok(())
  }
  
@@ -975,16 +1046,17 @@ index 6ad1f602..a3e77897 100644
  /// Builds the injected token secret, or `None` when this deployment does not
  /// mint sandbox tokens.
  async fn sandbox_secret(
-@@ -199,7 +222,7 @@ async fn sandbox_secret(
+@@ -204,8 +222,7 @@ async fn sandbox_secret(
          sub: principal_oid,
          sandbox_id: token.sandbox_id.to_owned(),
          proxy_id: token.proxy_id,
 -        binding: token.binding,
+-        requester: token.requester,
 +        turn: token.turn,
          capabilities,
          slack: SlackChannels {
              upload_channels: channels.upload,
-@@ -240,8 +263,8 @@ mod tests {
+@@ -246,8 +263,8 @@ mod tests {
      use serde_json::json;
  
      use super::{
@@ -995,7 +1067,7 @@ index 6ad1f602..a3e77897 100644
      };
  
      #[test]
-@@ -275,6 +298,19 @@ mod tests {
+@@ -281,6 +298,19 @@ mod tests {
          );
      }
  
@@ -1016,10 +1088,10 @@ index 6ad1f602..a3e77897 100644
      fn the_single_token_rule_is_host_only() {
          assert_eq!(
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index a1b89bf7..513d1e7d 100644
+index 465fd9981871b2938a017f5c93f5d5226284c17f..4bda3398d8742c5b67f2e2f6a6840ec7af53ab0f 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -925,6 +925,28 @@ impl SessionRuntime {
+@@ -964,6 +964,28 @@ impl SessionRuntime {
          Ok(self.store.get_session(thread_key).await?)
      }
  
@@ -1049,7 +1121,7 @@ index a1b89bf7..513d1e7d 100644
          &self,
          persona_id: Option<&str>,
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index b0022c52..e70bc524 100644
+index 52680eca650311f09fd1bed7a75a15a453b9d072..2f33ac50d5053041519fccd744e7cffa3b3b7bde 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -1205,6 +1205,29 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
@@ -1083,7 +1155,7 @@ index b0022c52..e70bc524 100644
  
  An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 diff --git a/services/proxy-sync/README.md b/services/proxy-sync/README.md
-index 34abf330..84d7b3f5 100644
+index 34abf330a1688054ff6116821c7f9e2fda4b4696..84d7b3f51615f2b1bad43d6e796edb27950cfe1a 100644
 --- a/services/proxy-sync/README.md
 +++ b/services/proxy-sync/README.md
 @@ -55,11 +55,13 @@ unchanged, and otherwise returns the `secrets`/`transforms` from
