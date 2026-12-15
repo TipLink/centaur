@@ -54,6 +54,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_instructions_do_not_assume_a_skills_connector() {
+        for hands in [false, true] {
+            assert!(!compose(None, hands).contains("tools.centaur_skills."));
+        }
+    }
+
+    #[test]
     fn blank_custom_prompts_add_nothing() {
         for blank in [None, Some(""), Some("  \n\t")] {
             assert_eq!(custom(blank), None);

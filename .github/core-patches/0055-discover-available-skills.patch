@@ -1,0 +1,22 @@
+diff --git a/crates/centaur-brain/src/prompt.rs b/crates/centaur-brain/src/prompt.rs
+index d0f831b..f95c320 100644
+--- a/crates/centaur-brain/src/prompt.rs
++++ b/crates/centaur-brain/src/prompt.rs
+@@ -55,2 +55,9 @@ mod tests {
+
++    #[test]
++    fn default_instructions_do_not_assume_a_skills_connector() {
++        for hands in [false, true] {
++            assert!(!compose(None, hands).contains("tools.centaur_skills."));
++        }
++    }
++
+     #[test]
+diff --git a/crates/centaur-brain/src/prompts/base.md b/crates/centaur-brain/src/prompts/base.md
+index 80cc75d..bc9469a 100644
+--- a/crates/centaur-brain/src/prompts/base.md
++++ b/crates/centaur-brain/src/prompts/base.md
+@@ -39,2 +39,2 @@
+ |For a mutating external action, the first successful response is authoritative. Do not repeat a mutation to get cleaner output. If a retry could duplicate state, explain the risk and ask first.
+-|When a task matches a Centaur skill, `tools.centaur_skills.read` returns its instructions and `tools.centaur_skills.search` finds skills not listed under [Console skills], if that connector is available. Skills never expand tool or credential grants.
++|Follow [Console skills] for listed skills. For others, search the catalog for `skills` to find available lookup and read functions. Skills never expand tool or credential grants.

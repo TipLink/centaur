@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "b6da8ebdd4ad1c7804f65cdca75c47db18c805a0",
+  "result_tree": "57c0591f482937d56f53cfee857768dd759979e7",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -219,6 +219,10 @@
     {
       "file": "0054-hand-compute.patch",
       "sha256": "59f22fb389d25b8a437b6e6ff4089b1cfef72df510019e23959c9794c3a6179c"
+    },
+    {
+      "file": "0055-discover-available-skills.patch",
+      "sha256": "36fb4394412d5616896201500c0cce70af18d01491c50924b306a4db5f00bf9a"
     }
   ]
 }
