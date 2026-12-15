@@ -137,6 +137,8 @@ pub struct Rendered {
     pub text: String,
     pub is_error: bool,
     pub structured: Option<Value>,
+    /// Requested image from the executor, separate from cell-controlled JSON.
+    pub preview: Option<String>,
 }
 
 impl Rendered {
@@ -145,6 +147,7 @@ impl Rendered {
         Self {
             text: text.into(),
             is_error: true,
+            preview: None,
             structured: None,
         }
     }
@@ -210,6 +213,7 @@ pub fn render_search(body: Value) -> Rendered {
     Rendered {
         text,
         is_error: false,
+        preview: None,
         structured: (!truncated).then_some(body),
     }
 }
@@ -228,6 +232,7 @@ pub fn render_load(body: &Value) -> Rendered {
     Rendered {
         text,
         is_error: false,
+        preview: None,
         structured: None,
     }
 }
@@ -242,7 +247,17 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
 
 /// A cell response (`{ok, result?, error?, logs}`). A failed cell is an error
 /// result carrying its message, the failing tool, its stack and the logs.
-pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
+pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
+    let preview = body
+        .as_object_mut()
+        .and_then(|obj| obj.remove("preview"))
+        .and_then(|v| {
+            if let Value::String(data) = v {
+                Some(data)
+            } else {
+                None
+            }
+        });
     let response: ExecOutcome = serde_json::from_value(body)?;
     if response.ok {
         let mut raw = match response.result.as_ref() {
@@ -273,6 +288,7 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
         return Ok(Rendered {
             text,
             is_error: false,
+            preview,
             structured: (!truncated).then(|| {
                 json!({
                     "result": response.result,

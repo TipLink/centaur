@@ -1,0 +1,1595 @@
+diff --git a/crates/centaur-brain/src/astra.rs b/crates/centaur-brain/src/astra.rs
+index 8a18698113005e43199a9db6f7248da783b953b2..fb804ba57137b6a03c61666c779eb380efceb39f 100644
+--- a/crates/centaur-brain/src/astra.rs
++++ b/crates/centaur-brain/src/astra.rs
+@@ -8,9 +8,15 @@ use serde_json::{
+ use std::collections::BTreeMap;
+ type Error = Box<dyn std::error::Error + Send + Sync>;
+ 
+-fn definitions(with_hand: bool) -> Vec<nanocode::oai::ToolDefinition> {
++fn definitions(with_hand: bool, images: bool) -> Vec<nanocode::oai::ToolDefinition> {
+     // Match the SDK's direct-tool order in both the Lite inventory and ordinary requests.
+     let mut specs = tools::specs();
++    if images {
++        for spec in &mut specs {
++            crate::images::extend(spec);
++        }
++        specs.push(crate::images::spec());
++    }
+     if with_hand {
+         specs.push(crate::hands::checkout_spec());
+     }
+@@ -24,7 +30,7 @@ fn definitions(with_hand: bool) -> Vec<nanocode::oai::ToolDefinition> {
+ // The pinned SDK has no ordinary-format override for native Astra. Accept only
+ // the stateless HTTPS shape with the registered direct tools. Preserve
+ // input items as raw JSON, including nested schemas, large numbers and text.
+-pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
++pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Error> {
+     let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(body)?;
+     let take = |name: &str| fields.get(name).map(|v| v.get());
+     if take("model") != Some(r#""gpt-6.3-astra""#)
+@@ -44,14 +50,14 @@ pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+     let input: Vec<&RawValue> = serde_json::from_str(take("input").ok_or("missing input")?)?;
+     let (first, rest) = input.split_first().ok_or("empty input")?;
+     let received: Value = serde_json::from_str(first.get())?;
+-    let with_hand = received["tools"][0]["tools"]
+-        .as_array()
+-        .is_some_and(|items| {
+-            items
+-                .iter()
+-                .any(|tool| tool["name"] == crate::hands::CHECKOUT)
+-        });
+-    let functions = definitions(with_hand);
++    let has = |name: &str| {
++        received["tools"][0]["tools"]
++            .as_array()
++            .is_some_and(|items| items.iter().any(|tool| tool["name"] == name))
++    };
++    let with_hand = has(crate::hands::CHECKOUT);
++    let saved_images = has(crate::images::GENERATE);
++    let functions = definitions(with_hand, saved_images);
+     let inventory = json!({
+         "id": received["id"], "type": "additional_tools", "role": "developer",
+         "tools": [{"type":"namespace", "name":"functions", "description":"", "tools":functions}]
+@@ -79,6 +85,13 @@ pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+             _ => {}
+         }
+     }
++    // Nanocode checkpoints retain the original tool list. Only after validating
++    // that exact schema, reflect the image capability registered on this thread.
++    let functions = if saved_images == images {
++        functions
++    } else {
++        definitions(with_hand, images)
++    };
+     let tools = to_raw_value(&functions)?;
+     let input = to_raw_value(rest)?;
+     let reasoning = to_raw_value(&reasoning)?;
+@@ -100,17 +113,18 @@ mod tests {
+     #[test]
+     fn ordinary_preserves_declared_tools_and_parallelism() {
+         for with_hand in [false, true] {
+-            check_wire(with_hand);
++            check_wire(with_hand, false);
++            check_wire(with_hand, true);
+         }
+     }
+-    fn check_wire(with_hand: bool) {
++    fn check_wire(with_hand: bool, images: bool) {
+         let mut cfg = ModelConfig::for_sim(Model::Astra63);
+         cfg.responses_transport = ResponsesTransport::Https;
+         cfg.store_responses = false;
+         cfg.service_tier = nanocode::ServiceTier::Fast;
+         cfg.thinking = nanocode::Thinking::High;
+ 
+-        let mut inventory = ResponseItem::additional_tools(definitions(with_hand));
++        let mut inventory = ResponseItem::additional_tools(definitions(with_hand, images));
+         inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
+         let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
+         let template =
+@@ -136,12 +150,23 @@ mod tests {
+             .unwrap()
+             .remove("context");
+         assert_eq!(expected["parallel_tool_calls"], json!(true));
+-        let result = ordinary(raw.as_bytes()).unwrap().unwrap();
++        let result = ordinary(raw.as_bytes(), images).unwrap().unwrap();
+         assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), expected);
+         assert_eq!(
+             expected["tools"].as_array().unwrap().len(),
+-            if with_hand { 4 } else { 3 }
++            3 + usize::from(with_hand) + usize::from(images)
+         );
++        // A resumed SDK session can retain the previous release's tool declarations.
++        // Only the active brain decides whether pictures are available for this request.
++        let mut view = None;
++        let mut resumed = expected.clone();
++        resumed["tools"] = json!(definitions(with_hand, !images));
++        let (body, converted) =
++            crate::worker::lite_body(raw.as_bytes(), false, (!images).then_some(&mut view))
++                .unwrap()
++                .unwrap();
++        assert!(converted);
++        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), resumed);
+         let mut duplicate = inventory.clone();
+         duplicate["tools"][0]["tools"][0] = inventory["tools"][0]["tools"][1].clone();
+         let mut changed = inventory.clone();
+@@ -154,8 +179,10 @@ mod tests {
+             let mut lite: Value = serde_json::from_str(&raw).unwrap();
+             lite["input"] = input;
+             let body = serde_json::to_vec(&lite).unwrap();
+-            assert!(ordinary(&body).unwrap().is_none());
+-            let (wire, converted) = crate::worker::lite_body(&body, false).unwrap().unwrap();
++            assert!(ordinary(&body, !images).unwrap().is_none());
++            let (wire, converted) = crate::worker::lite_body(&body, false, None)
++                .unwrap()
++                .unwrap();
+             assert!(!converted);
+             lite["parallel_tool_calls"] = json!(false);
+             assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), lite);
+@@ -170,7 +197,7 @@ mod tests {
+         ] {
+             let mut invalid: Value = serde_json::from_str(&raw).unwrap();
+             invalid[k] = v;
+-            assert!(ordinary(&serde_json::to_vec(&invalid).unwrap()).is_err());
++            assert!(ordinary(&serde_json::to_vec(&invalid).unwrap(), images).is_err());
+         }
+     }
+ }
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c17c93f12 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -22,7 +22,8 @@ use centaur_codemode_protocol::{
+     token::{HANDS_AUDIENCE, TurnTokenVerifier},
+     tools::{self, Rendered, ToolSpec},
+     wire::{
+-        EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
++        EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
++        SEARCH_PATH, SearchRequest,
+     },
+ };
+ use nanocode::{
+@@ -40,7 +41,7 @@ use crate::http::{self, Reply};
+ const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+ /// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
+ const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
+-const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
++use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+ const SERVICE: http::Service = http::Service {
+     name: "Code Mode",
+     max_response_bytes: MAX_RESPONSE_BYTES,
+@@ -133,11 +134,11 @@ impl Kind {
+ 
+ /// One per Codex thread. Move the guard into the spawned task so a cancelled
+ /// wait releases its slot only when the local task has actually stopped.
+-pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<()>>;
++pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<crate::images::View>>;
+ 
+ pub(super) async fn acquire(
+     lock: &Option<ExecutionLock>,
+-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
++) -> Option<tokio::sync::OwnedMutexGuard<crate::images::View>> {
+     match lock {
+         Some(lock) => Some(lock.clone().lock_owned().await),
+         None => None,
+@@ -188,6 +189,7 @@ impl CodeMode {
+                 kind,
+                 execution: execution.filter(|_| kind == Kind::Execute).cloned(),
+                 spec: kind.spec(),
++                images: false,
+                 thread_key: thread_key.to_owned(),
+                 log: Arc::clone(log),
+                 hands: hands.clone(),
+@@ -203,7 +205,7 @@ impl CodeMode {
+         turn: Turn,
+         call_id: &str,
+         args: Value,
+-        slot: Option<tokio::sync::OwnedMutexGuard<()>>,
++        slot: Option<tokio::sync::OwnedMutexGuard<crate::images::View>>,
+     ) -> Rendered {
+         let this = Arc::clone(self);
+         let call_id = call_id.to_owned();
+@@ -305,8 +307,14 @@ impl CodeMode {
+                 #[derive(Deserialize)]
+                 struct Args {
+                     code: String,
++                    generated_image: Option<String>,
++                    preview_image: Option<String>,
+                 }
+-                let Args { code } = match serde_json::from_value(args) {
++                let Args {
++                    code,
++                    generated_image,
++                    preview_image,
++                } = match serde_json::from_value(args) {
+                     Ok(args) => args,
+                     Err(error) => return invalid(error),
+                 };
+@@ -315,7 +323,17 @@ impl CodeMode {
+                     cell_id: call_id.to_owned(),
+                     hand: turn.hand.clone(),
+                 };
+-                let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
++                let path = if generated_image.is_some() || preview_image.is_some() {
++                    IMAGE_EXEC_PATH
++                } else {
++                    EXEC_PATH
++                };
++                let body = ImageCell {
++                    cell: body,
++                    generated_png: generated_image,
++                    preview_image,
++                };
++                let url = format!("{}{path}", self.endpoints.executor_url);
+                 match http::post_json(
+                     &self.client,
+                     &SERVICE,
+@@ -360,7 +378,7 @@ impl Reply {
+     }
+ }
+ 
+-fn now_secs() -> i64 {
++pub(super) fn now_secs() -> i64 {
+     std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map_or(0, |elapsed| elapsed.as_secs() as i64)
+@@ -389,6 +407,7 @@ pub struct CentaurTool {
+     kind: Kind,
+     execution: Option<ExecutionLock>,
+     spec: ToolSpec,
++    images: bool,
+     thread_key: String,
+     log: Arc<dyn Turns>,
+     hands: Option<Arc<crate::hands::ThreadHands>>,
+@@ -485,6 +504,13 @@ impl Turns for crate::worker::ThreadLog {
+ }
+ 
+ impl CentaurTool {
++    pub fn enable_images(&mut self) {
++        if self.kind == Kind::Execute {
++            self.images = true;
++            crate::images::extend(&mut self.spec);
++        }
++    }
++
+     #[cfg(test)]
+     pub const fn kind(&self) -> Kind {
+         self.kind
+@@ -547,17 +573,46 @@ impl Tool for CentaurTool {
+                 hand,
+                 traceparent,
+             };
+-            let rendered = match args {
+-                Ok(args) => {
+-                    self.code_mode
+-                        .run(self.kind, turn, &call_id, args, slot)
+-                        .await
++            let mut args = match args {
++                Ok(args) => args,
++                Err(error) => {
++                    return Ok(ToolOutput::error(format!(
++                        "Invalid arguments for {}: {error}",
++                        self.kind.name()
++                    )));
+                 }
+-                Err(error) => Rendered::error(format!(
+-                    "Invalid arguments for {}: {error}",
+-                    self.kind.name()
+-                )),
+             };
++            let preview = args.get("preview_image").is_some();
++            if preview || args.get("generated_image").is_some() {
++                if !self.images || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()) {
++                    return Ok(ToolOutput::error(UNAVAILABLE));
++                }
++                if preview && args["preview_image"].as_str().is_none_or(str::is_empty) {
++                    return Ok(ToolOutput::error("Supply a cell-relative image path."));
++                }
++                if let Some(reference) = args.get_mut("generated_image") {
++                    let history = slot
++                        .as_deref()
++                        .and_then(Option::as_ref)
++                        .map_or_else(|| context.history(), |view| view.items().as_slice());
++                    let Some(png) = reference
++                        .as_str()
++                        .and_then(|id| crate::images::generated(history, id))
++                    else {
++                        return Ok(ToolOutput::error(
++                            "No matching generated PNG in this conversation. The cell did not run.",
++                        ));
++                    };
++                    *reference = Value::String(png.to_owned());
++                }
++            }
++            let rendered = self
++                .code_mode
++                .run(self.kind, turn, &call_id, args, slot)
++                .await;
++            if preview && !rendered.is_error {
++                return Ok(crate::images::preview(rendered.text, rendered.preview).await);
++            }
+             Ok(output(rendered))
+         })
+     }
+@@ -650,7 +705,7 @@ pub(crate) mod tests {
+     }
+ 
+     /// A thread whose running turn is fixed.
+-    struct Fixed(Option<Running>);
++    pub(crate) struct Fixed(pub(crate) Option<Running>);
+ 
+     impl Turns for Fixed {
+         fn running(&self) -> RunningFuture<'_> {
+@@ -669,7 +724,7 @@ pub(crate) mod tests {
+             crate::hands::Hands::new("http://localhost", tokio::runtime::Handle::current())
+                 .unwrap(),
+         );
+-        let slot = Arc::new(tokio::sync::Mutex::new(()));
++        let slot = Arc::new(tokio::sync::Mutex::new(None));
+         let active = slot.lock().await;
+         let tools = code.tools("one", &turns, None, None, Some(&slot));
+         let checkout = hands
+diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ea4b232297e48a445a3af8d89d70d1a4619033c
+--- /dev/null
++++ b/crates/centaur-brain/src/images.rs
+@@ -0,0 +1,574 @@
++//! Images stay in the thread as typed content. A single cell can explicitly
++//! import a generated PNG or show a file. Neither operation exposes a brain path.
++use std::{
++    path::{Path, PathBuf},
++    sync::Arc,
++    time::Duration,
++};
++
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use centaur_codemode_protocol::tools::{EXECUTE, ToolSpec};
++use nanocode::{
++    oai::{
++        ResponseItem,
++        responses::{FunctionOutputBody, FunctionOutputContent},
++        transport::host::{
++            ConnectedHost, HostConnectRequest, HostConnectionMetadata, HostError, HostFuture,
++            HostHttpBody, HostHttpResponse, HostTransport,
++        },
++    },
++    process::{FileHost, ProcessFuture},
++    tool_contract::{
++        SharedHistory, Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput,
++        ToolResult,
++    },
++};
++use nanocode_types_core::{
++    ImageDetail,
++    tools::{ToolOutputBody, ToolOutputContent},
++};
++use serde_json::{Value, json};
++
++use crate::codemode;
++
++pub const GENERATE: &str = "centaur_generate_image";
++const BASE: &str = "https://chatgpt.com/backend-api/codex";
++const PNG: &str = "data:image/png;base64,";
++
++pub fn spec() -> ToolSpec {
++    ToolSpec {
++        name: GENERATE,
++        description: "Generate an image or edit the last images in this thread. The result is visible to you. Use its call ID in centaur_execute to deliver it.",
++        input_schema: json!({
++            "type":"object", "additionalProperties":false, "required":["prompt"],
++            "properties": {
++                "prompt":{"type":"string","minLength":1},
++                "transparent_background":{"type":"boolean"},
++                "num_last_images_to_include":{"type":"integer","minimum":1,"maximum":5,
++                    "description":"Edit the last N images, including previews. Omit to generate a new image."}
++            }
++        }),
++    }
++}
++
++pub fn extend(spec: &mut ToolSpec) {
++    if spec.name == EXECUTE {
++        let props = &mut spec.input_schema["properties"];
++        props["generated_image"] = json!({"type":"string","minLength":1,
++            "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
++        props["preview_image"] = json!({"type":"string","minLength":1,
++            "description":"Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."});
++    }
++}
++
++// Nanocode's direct tools currently receive an empty ToolContext history. Use
++// only typed image inputs from this thread's current stateless model request.
++// No prompt text, local paths or previous request are needed to edit an image.
++pub type View = Option<Arc<SharedHistory>>;
++
++pub fn capture(input: &serde_json::value::RawValue) -> View {
++    if !input.get().contains("\"input_image\"") {
++        return None;
++    }
++    let raw: Vec<&serde_json::value::RawValue> = serde_json::from_str(input.get()).ok()?;
++    let mut items = Vec::new();
++    let mut has_image = false;
++    for raw in raw {
++        let text = raw.get();
++        if !text.contains("\"input_image\"")
++            && !text.contains("\"function_call\"")
++            && !text.contains("\"compaction_trigger\"")
++        {
++            continue;
++        }
++        let mut item: Value = serde_json::from_str(text).ok()?;
++        let field = match item["type"].as_str()? {
++            "compaction_trigger" => return None,
++            "function_call" => {
++                items.push(serde_json::from_value(json!({
++                    "type":"function_call","call_id":item["call_id"],"name":item["name"],"arguments":""
++                })).ok()?);
++                continue;
++            }
++            "message" if item["role"] == "user" => "content",
++            "function_call_output" => "output",
++            _ => continue,
++        };
++        let Some(parts) = item[field].as_array_mut() else {
++            continue;
++        };
++        parts.retain(|part| part["type"] == "input_image");
++        if parts.is_empty() {
++            continue;
++        }
++        // Do not skip an unsupported recent reference and silently edit an older one.
++        if parts.iter().any(|part| {
++            part["image_url"]
++                .as_str()
++                .is_none_or(|url| !url.starts_with("data:image/"))
++        }) {
++            return None;
++        }
++        for part in parts {
++            let url = part["image_url"].take();
++            *part = json!({"type":"input_image"});
++            part["image_url"] = url;
++        }
++        item.as_object_mut()?
++            .retain(|key, _| matches!(key.as_str(), "type" | "role" | "call_id") || key == field);
++        items.push(serde_json::from_value(item).ok()?);
++        has_image = true;
++    }
++    has_image.then(|| Arc::new(SharedHistory::new(Arc::new(items))))
++}
++
++pub struct Generate {
++    pub execution: codemode::ExecutionLock,
++    pub turns: Arc<dyn codemode::Turns>,
++    pub backend: Arc<dyn Tool>,
++}
++
++impl Tool for Generate {
++    fn definition(&self) -> ToolDefinition {
++        let s = spec();
++        ToolDefinition::function(s.name, s.description, s.input_schema)
++    }
++
++    fn execute<'a, 'b, 'f>(
++        &'a self,
++        input: ToolInput,
++        context: ToolContext<'b>,
++    ) -> ToolCallFuture<'f, ToolResult>
++    where
++        'a: 'f,
++        'b: 'f,
++        Self: 'f,
++    {
++        Box::pin(async move {
++            let Ok(args) = input.decode_json::<Value>() else {
++                return Ok(ToolOutput::error("Expected image generation arguments."));
++            };
++            if args.get("referenced_image_paths").is_some()
++                || args["prompt"].as_str().is_none_or(|s| s.trim().is_empty())
++            {
++                return Ok(ToolOutput::error(
++                    "Supply a prompt. For edits, use recent thread images, not paths.",
++                ));
++            }
++            let saved;
++            let context = if let Some(count) = args.get("num_last_images_to_include") {
++                if !matches!(count.as_u64(), Some(1..=5)) {
++                    return Ok(ToolOutput::error("Specify one to five recent images."));
++                }
++                if context.history().is_empty() {
++                    let Some(view) = self.execution.lock().await.clone() else {
++                        return Ok(ToolOutput::error(
++                            "No recent images available. Supply an image before editing.",
++                        ));
++                    };
++                    saved = view;
++                    context.with_shared_history(&saved)
++                } else {
++                    context
++                }
++            } else {
++                context
++            };
++            // Check access after any wait for a preceding cell.
++            let Ok(Some(turn)) = self.turns.running().await else {
++                return Ok(ToolOutput::error(codemode::UNAVAILABLE));
++            };
++            let Some(token) = turn.token.filter(|t| t.as_of.is_none()) else {
++                return Ok(ToolOutput::error(codemode::UNAVAILABLE));
++            };
++            if token.expires_at <= codemode::now_secs() {
++                return Ok(ToolOutput::error(codemode::EXPIRED));
++            }
++            let id = context.call_id();
++            let result = self.backend.execute(input, context).await?;
++            // Do not project provider error bodies, file-system hints, or base64 into text.
++            if result.success
++                && let ToolOutputBody::Content(items) = result.output
++            {
++                for item in items {
++                    if let ToolOutputContent::InputImage { image_url, .. } = item
++                        && let Some(png) = image_url.strip_prefix(PNG)
++                        && let Some(image) = checked_image(png.to_owned(), true).await
++                    {
++                        return Ok(with_image(
++                            format!(
++                                "Image ready. Use generated_image={id:?} in centaur_execute for generated.png. Nothing delivered yet."
++                            ),
++                            image,
++                        ));
++                    }
++                }
++            }
++            Ok(ToolOutput::error(
++                "The image service did not return a usable PNG. No image was delivered.",
++            ))
++        })
++    }
++}
++
++// Resolve only the image produced by this exact tool in the current conversation.
++// A textual claim or an arbitrary connector result cannot supply the file.
++pub fn generated<'a>(history: &'a [ResponseItem], id: &str) -> Option<&'a str> {
++    let mut seen = false;
++    let mut png = None;
++    for item in history {
++        match item {
++            ResponseItem::FunctionCall { name, call_id, .. } if &**call_id == id => {
++                if seen || &**name != GENERATE {
++                    return None;
++                }
++                seen = true;
++            }
++            ResponseItem::FunctionCallOutput {
++                call_id, output, ..
++            } if &**call_id == id => {
++                if !seen || png.is_some() {
++                    return None;
++                }
++                let FunctionOutputBody::Content(content) = output else {
++                    return None;
++                };
++                let mut images = content.iter().filter_map(|part| match part {
++                    FunctionOutputContent::InputImage { image_url, .. } => Some(image_url.as_ref()),
++                    _ => None,
++                });
++                png = Some(images.next()?.strip_prefix(PNG)?);
++                if images.next().is_some() {
++                    return None;
++                }
++            }
++            _ => {}
++        }
++    }
++    png
++}
++
++pub async fn preview(text: String, preview: Option<String>) -> ToolOutput {
++    if let Some(bytes) = preview
++        && let Some(image) = checked_image(bytes, false).await
++    {
++        return with_image(text, image);
++    }
++    ToolOutput::text(format!(
++        "{text}\nThe cell ran, but the preview was missing or invalid. Do not repeat any actions for a preview."
++    ))
++}
++
++fn with_image(text: String, image_url: String) -> ToolOutput {
++    ToolOutput::content(vec![
++        ToolOutputContent::InputText { text },
++        ToolOutputContent::InputImage {
++            image_url,
++            detail: ImageDetail::Original,
++        },
++    ])
++}
++
++async fn checked_image(encoded: String, require_png: bool) -> Option<String> {
++    nanocode_executor::spawn_blocking(move || {
++        let bytes = STANDARD.decode(&encoded).ok()?;
++        let format = nanocode_image::guess_format(&bytes)?;
++        let mime = format.mime_type();
++        if !matches!(
++            mime,
++            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
++        ) || (require_png && mime != "image/png")
++        {
++            return None;
++        }
++        let image = nanocode_image::Decoder::new(
++            &bytes,
++            format,
++            nanocode_image::Limits {
++                alloc_bytes_max: nanocode_image::DEFAULT_ALLOC_BYTES_MAX,
++                dimension_max: None,
++            },
++        )
++        .and_then(nanocode_image::Decoder::decode)
++        .ok()?
++        .image;
++        nanocode_image::remember(&bytes, image.width(), image.height());
++        Some(format!("data:{mime};base64,{encoded}"))
++    })
++    .await
++    .ok()
++    .flatten()
++}
++
++pub fn backend(client: nanocode_http::Client) -> Arc<dyn Tool> {
++    Arc::new(nanocode::codex_tools::image_generation_tool(
++        BASE,
++        Arc::new(Images(client)),
++        Arc::new(NoFiles),
++        PathBuf::new(),
++    ))
++}
++
++// Only the ordinary Iron Proxy path supplies the subscription identity.
++// Do not forward Responses headers, browser sessions, hints or credentials.
++struct Images(nanocode_http::Client);
++struct Body(nanocode_http::Response);
++
++impl HostHttpBody for Body {
++    fn next(&mut self) -> HostFuture<'_, Result<Option<Vec<u8>>, HostError>> {
++        Box::pin(async move {
++            self.0
++                .chunk()
++                .await
++                .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
++                .map_err(|_| HostError::new("image response interrupted"))
++        })
++    }
++}
++
++impl HostTransport for Images {
++    fn connect<'a>(
++        &'a self,
++        _: HostConnectRequest<'a>,
++    ) -> HostFuture<'a, Result<ConnectedHost, HostError>> {
++        Box::pin(async { Err(HostError::new("image requests require HTTPS")) })
++    }
++
++    fn http<'a>(
++        &'a self,
++        request: HostConnectRequest<'a>,
++        body: &'a str,
++    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
++        Box::pin(async move {
++            if !matches!(
++                request.endpoint().strip_prefix(BASE),
++                Some("/images/generations" | "/images/edits")
++            ) || request.sends_bearer_token()
++                || request.account_id().is_some()
++            {
++                return Err(HostError::new("unexpected image request"));
++            }
++            let response = self
++                .0
++                .post(request.endpoint())
++                .header("content-type", "application/json")
++                .body(body.to_owned())
++                .send()
++                .await
++                .map_err(|_| HostError::new("image service unavailable"))?;
++            if !response.status().is_success() {
++                return Err(HostError::new("image request refused"));
++            }
++            Ok(HostHttpResponse {
++                metadata: HostConnectionMetadata::new(response.status().as_u16()),
++                body: Box::new(Body(response)),
++            })
++        })
++    }
++
++    fn sleep<'a>(&'a self, _: &'a str, duration: Duration) -> HostFuture<'a, ()> {
++        Box::pin(nanocode_executor::sleep(duration))
++    }
++}
++
++// The SDK normally reads local paths and saves a copy. The brain has no
++// user workspace. Its only input and output are typed session images.
++struct NoFiles;
++impl FileHost for NoFiles {
++    fn read<'a>(&'a self, _: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>> {
++        Box::pin(async { Ok(None) })
++    }
++    fn write<'a>(&'a self, _: &'a Path, _: &'a str) -> ProcessFuture<'a, Result<(), String>> {
++        Box::pin(async { Err("no brain filesystem".into()) })
++    }
++    fn remove<'a>(&'a self, _: &'a Path) -> ProcessFuture<'a, Result<(), String>> {
++        Box::pin(async { Err("no brain filesystem".into()) })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::value::to_raw_value;
++
++    const SAMPLE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
++
++    #[tokio::test]
++    async fn direct_edit_uses_the_current_thread_pixels_only_while_authorized() {
++        use codemode::{Running, TurnToken, tests::Fixed};
++
++        struct Edit;
++        struct Reply(Option<Vec<u8>>);
++        impl HostHttpBody for Reply {
++            fn next(&mut self) -> HostFuture<'_, Result<Option<Vec<u8>>, HostError>> {
++                Box::pin(async { Ok(self.0.take()) })
++            }
++        }
++        impl HostTransport for Edit {
++            fn connect<'a>(
++                &'a self,
++                _: HostConnectRequest<'a>,
++            ) -> HostFuture<'a, Result<ConnectedHost, HostError>> {
++                panic!("no websocket")
++            }
++            fn sleep<'a>(&'a self, _: &'a str, _: Duration) -> HostFuture<'a, ()> {
++                panic!("no retries")
++            }
++            fn http<'a>(
++                &'a self,
++                req: HostConnectRequest<'a>,
++                body: &'a str,
++            ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
++                Box::pin(async move {
++                    assert_eq!(req.endpoint(), format!("{BASE}/images/edits"));
++                    let request: Value = serde_json::from_str(body).unwrap();
++                    assert_eq!(request["images"][0]["image_url"], SAMPLE);
++                    let data = json!({"data":[{"b64_json":SAMPLE.strip_prefix(PNG).unwrap()}]});
++                    Ok(HostHttpResponse {
++                        metadata: HostConnectionMetadata::new(200),
++                        body: Box::new(Reply(Some(data.to_string().into_bytes()))),
++                    })
++                })
++            }
++        }
++        let view = capture(
++            &to_raw_value(&json!([{"type":"message","role":"user","content":[
++            {"type":"input_image","image_url":SAMPLE}]}]))
++            .unwrap(),
++        );
++        let token = TurnToken {
++            requester: None,
++            token: "test".into(),
++            expires_at: i64::MAX,
++            as_of: None,
++        };
++        let turns = |token| {
++            Arc::new(Fixed(Some(Running {
++                request_id: "run".into(),
++                token,
++                hands_token: None,
++            })))
++        };
++        let mut tool = Generate {
++            backend: Arc::new(nanocode::codex_tools::image_generation_tool(
++                BASE,
++                Arc::new(Edit),
++                Arc::new(NoFiles),
++                PathBuf::new(),
++            )),
++            execution: Arc::new(tokio::sync::Mutex::new(view)),
++            turns: turns(Some(token.clone())),
++        };
++        async fn edit(tool: &Generate) -> ToolResult {
++            let context = ToolContext::new("codex", "one", "call", &[], usize::MAX);
++            let args = json!({"prompt":"Change the color","num_last_images_to_include":1});
++            tool.execute(ToolInput::Function(to_raw_value(&args).unwrap()), context)
++                .await
++        }
++        assert!(edit(&tool).await.unwrap().success);
++        for denied in [
++            None,
++            Some(TurnToken {
++                expires_at: 0,
++                ..token.clone()
++            }),
++            Some(TurnToken {
++                as_of: Some("yesterday".into()),
++                ..token.clone()
++            }),
++        ] {
++            tool.turns = turns(denied);
++            assert!(!edit(&tool).await.unwrap().success);
++        }
++        tool.turns = turns(Some(token));
++        *tool.execution.lock().await = None;
++        assert!(!edit(&tool).await.unwrap().success);
++    }
++
++    #[test]
++    fn only_typed_images_are_visible_and_delivery_needs_a_unique_generation_call() {
++        let user = json!({"type":"message","role":"user","content":[
++            {"type":"input_text","text":"not retained"},
++            {"type":"input_image","image_url":SAMPLE}]});
++        let call = json!({"type":"function_call","call_id":"a","name":GENERATE,"arguments":"not retained"});
++        let result = json!({"type":"function_call_output","call_id":"a","output":[
++            {"type":"input_text","text":"not retained"},
++            {"type":"input_image","image_url":SAMPLE}]});
++        let read = |items: Value| capture(&to_raw_value(&items).unwrap()).unwrap();
++        let view = read(json!([user, call, result]));
++        assert_eq!(view.items().len(), 3);
++        assert!(
++            !serde_json::to_string(view.items().as_slice())
++                .unwrap()
++                .contains("not retained")
++        );
++        assert_eq!(generated(view.items(), "a"), SAMPLE.strip_prefix(PNG));
++        assert_eq!(generated(view.items(), "b"), None);
++        for invalid in [
++            json!([user]),
++            json!([result, call]),
++            json!([call, call, result]),
++            json!([call, result, result]),
++            json!([{"type":"function_call","name":EXECUTE,"call_id":"a"},result]),
++        ] {
++            assert_eq!(generated(read(invalid).items(), "a"), None);
++        }
++        for invalid in [
++            json!({"file_id":"other"}),
++            json!({"image_url":"https://example.invalid/image"}),
++        ] {
++            let mut last = invalid;
++            last["type"] = json!("input_image");
++            let input = json!([user,{"type":"message","role":"user","content":[last]}]);
++            assert!(capture(&to_raw_value(&input).unwrap()).is_none());
++        }
++    }
++
++    #[test]
++    fn the_request_replaces_the_view_including_for_empty_or_partial_replays() {
++        let mut body = json!({"model":"gpt-6.3-astra","store":false,"parallel_tool_calls":true,
++            "input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":SAMPLE}]}]});
++        let mut view = None;
++        let mut compact = body["input"].clone();
++        compact
++            .as_array_mut()
++            .unwrap()
++            .push(json!({"type":"compaction_trigger"}));
++        assert!(capture(&to_raw_value(&compact).unwrap()).is_none());
++        for key in ["previous_response_id", "compaction_trigger", "input"] {
++            let bytes = nanocode_zstd::compress(&serde_json::to_vec(&body).unwrap(), 3).unwrap();
++            crate::worker::lite_body(&bytes, true, Some(&mut view)).unwrap();
++            assert!(view.is_some());
++            let mut other = body.clone();
++            other[key] = if key == "input" {
++                json!([])
++            } else {
++                json!("previous")
++            };
++            crate::worker::lite_body(&serde_json::to_vec(&other).unwrap(), false, Some(&mut view))
++                .unwrap();
++            assert!(view.is_none());
++        }
++        body["input"] = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":SAMPLE}]}]);
++        assert!(capture(&to_raw_value(&body["input"]).unwrap()).is_none());
++    }
++
++    #[tokio::test]
++    async fn preview_rejects_truncated_png_and_keeps_the_cell_receipt() {
++        let result = preview(
++            "posted once".into(),
++            Some(STANDARD.encode(b"\x89PNG\r\n\x1a\n")),
++        )
++        .await;
++        let ToolOutputBody::Text(text) = result.output else {
++            panic!("accepted a PNG header")
++        };
++        assert!(result.success && text.contains("posted once") && text.contains("Do not repeat"));
++        assert_eq!(
++            checked_image(SAMPLE.strip_prefix(PNG).unwrap().into(), true)
++                .await
++                .as_deref(),
++            Some(SAMPLE)
++        );
++    }
++}
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 38a93845ca1db1be9f81f2a53b4f29a0275678ea..415c2d21ecd98729ff6c60d55c32595676cc0328 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -6,6 +6,7 @@ mod blocks;
+ mod codemode;
+ mod hands;
+ mod http;
++mod images;
+ mod migrate;
+ mod otel;
+ mod projector;
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c51f5504eb 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -74,7 +74,7 @@ pub struct Config {
+     pub default_model: String,
+     pub thinking: String,
+     pub codex_fast_models: Vec<String>,
+-    pub openai: OpenAi,
++    pub openai: CodexClients,
+     pub anthropic_base_url: Option<String>,
+     pub anthropic_auth_mode: AnthropicAuthMode,
+     pub gemini_base_url: Option<String>,
+@@ -280,7 +280,7 @@ struct Brain {
+     default_model: ModelSelection,
+     thinking: Thinking,
+     codex_fast_models: Vec<String>,
+-    openai: OpenAi,
++    openai: CodexClients,
+     anthropic_base_url: Option<String>,
+     anthropic_auth_mode: AnthropicAuthMode,
+     gemini_base_url: Option<String>,
+@@ -321,6 +321,7 @@ struct Thread {
+     inbox: TurnInbox<ThreadLog>,
+     wake: watch::Sender<u64>,
+     driving: AtomicBool,
++    image_view: Option<codemode::ExecutionLock>,
+     capture_transcripts: bool,
+     /// Kept alive for the inbox's lifetime.
+     _runtime: Nanocode,
+@@ -578,7 +579,7 @@ impl Brain {
+             }
+         };
+         if initial.service_tier == ServiceTier::Fast
+-            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
++            && self.openai.default.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
+         {
+             return Err("resuming a Fast thread requires Codex subscription auth".into());
+         }
+@@ -609,21 +610,41 @@ impl Brain {
+         let execution = session_model
+             .as_codex()
+             .is_some()
+-            .then(|| Arc::new(tokio::sync::Mutex::new(())));
++            .then(|| Arc::new(tokio::sync::Mutex::new(None)));
+         let hands = self
+             .hands
+             .as_ref()
+             .filter(|_| hands_on)
+             .map(|hands| hands.thread(thread_key, Arc::clone(&turns)));
+-        for tool in self.code_mode.tools(
++        let images = self
++            .openai
++            .subscription
++            .as_ref()
++            .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
++        for mut tool in self.code_mode.tools(
+             thread_key,
+             &turns,
+             hands.clone(),
+             tracer.clone(),
+             execution.as_ref(),
+         ) {
++            if images.is_some() {
++                tool.enable_images();
++            }
+             tools = tools.tool(tool);
+         }
++        let mut model_client = self.openai.default.clone();
++        let mut image_view = None;
++        if let Some(client) = images {
++            let slot = execution.clone().ok_or("Astra requires a Codex thread")?;
++            image_view = Some(slot.clone());
++            model_client = subscription_model(client.clone(), image_view.clone())?;
++            tools = tools.tool(crate::images::Generate {
++                turns,
++                execution: slot,
++                backend: crate::images::backend(client.clone()),
++            });
++        }
+         if let Some(hands) = &hands {
+             tools = tools.tool(hands.tool(execution));
+         }
+@@ -631,7 +652,7 @@ impl Brain {
+         let instructions: Arc<str> =
+             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
+         let mut builder = Nanocode::builder()
+-            .openai(CodexHarness::new(self.openai.clone()).configure({
++            .openai(CodexHarness::new(model_client).configure({
+                 let instructions = Arc::clone(&instructions);
+                 move |builder| {
+                     Ok(builder
+@@ -684,6 +705,7 @@ impl Brain {
+             inbox,
+             wake,
+             driving: AtomicBool::new(false),
++            image_view,
+             capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
+             _runtime: runtime,
+         }))
+@@ -1031,6 +1053,9 @@ impl Thread {
+                     }
+                 }
+             }
++            if let Some(slot) = &thread.image_view {
++                *slot.lock().await = None;
++            }
+             thread.driving.store(false, Ordering::Release);
+             // A turn submitted between the last check and the flag reset.
+             if thread
+@@ -1560,7 +1585,10 @@ async fn check_restart_budget(
+ 
+ /// Only Iron Proxy may attach the brokered bearer and matching account ID.
+ /// Nanocode requires a host transport layer for gateway-managed auth.
+-struct CodexProxy;
++#[derive(Default)]
++struct CodexProxy {
++    image_view: Option<codemode::ExecutionLock>,
++}
+ 
+ impl http::Layer for CodexProxy {
+     fn send<'a>(
+@@ -1580,7 +1608,12 @@ impl http::Layer for CodexProxy {
+             .get("x-openai-internal-codex-responses-lite")
+             .is_some_and(|value| value.as_bytes() == b"true")
+         {
+-            return next.send(request);
++            return Box::pin(async move {
++                if let Some(slot) = &self.image_view {
++                    *slot.lock().await = None;
++                }
++                next.send(request).await
++            });
+         }
+         Box::pin(async move {
+             let mut request = request;
+@@ -1594,10 +1627,18 @@ impl http::Layer for CodexProxy {
+                 _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
+             };
+             let body = request.body.collect().await?;
+-            let fixed = nanocode::platform::spawn_blocking(move || lite_body(&body, compressed))
+-                .await
+-                .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
+-                .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
++            let capture = self.image_view.is_some();
++            let (fixed, view) = nanocode::platform::spawn_blocking(move || {
++                let mut view = None;
++                let fixed = lite_body(&body, compressed, capture.then_some(&mut view))?;
++                Ok::<_, Error>((fixed, view))
++            })
++            .await
++            .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
++            .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
++            if let Some(slot) = &self.image_view {
++                *slot.lock().await = view;
++            }
+             if let Some((body, ordinary)) = fixed {
+                 if ordinary {
+                     request
+@@ -1615,13 +1656,22 @@ impl http::Layer for CodexProxy {
+ 
+ // The SDK renders nominal Codex models as Lite. The subscription backend
+ // accepts concurrent tool declarations only on ordinary Responses.
+-pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>, bool)>, Error> {
++pub(super) fn lite_body(
++    body: &[u8],
++    compressed: bool,
++    view: Option<&mut crate::images::View>,
++) -> Result<Option<(Vec<u8>, bool)>, Error> {
+     #[derive(serde::Deserialize)]
+     struct Options<'a> {
+         model: Option<&'a str>,
+         service_tier: Option<&'a str>,
+         #[serde(borrow)]
+         parallel_tool_calls: &'a serde_json::value::RawValue,
++        #[serde(borrow)]
++        input: Option<&'a serde_json::value::RawValue>,
++        previous_response_id: Option<serde::de::IgnoredAny>,
++        compaction_trigger: Option<serde::de::IgnoredAny>,
++        store: Option<bool>,
+     }
+ 
+     let mut json = if compressed {
+@@ -1634,13 +1684,25 @@ pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>
+         body.to_vec()
+     };
+     let options: Options<'_> = serde_json::from_slice(&json)?;
++    let images = view.is_some();
++    if let Some(view) = view {
++        *view = options
++            .input
++            .filter(|_| {
++                options.model == Some("gpt-6.3-astra")
++                    && options.store == Some(false)
++                    && options.previous_response_id.is_none()
++                    && options.compaction_trigger.is_none()
++            })
++            .and_then(crate::images::capture);
++    }
+     let flag = options.parallel_tool_calls.get();
+     if flag != "true" {
+         return Ok(None);
+     }
+     let converted =
+         if options.model == Some("gpt-6.3-astra") && options.service_tier == Some("priority") {
+-            crate::astra::ordinary(&json)?
++            crate::astra::ordinary(&json, images)?
+         } else {
+             None
+         };
+@@ -1661,7 +1723,34 @@ pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>
+     Ok(Some((json, ordinary)))
+ }
+ 
+-pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
++#[derive(Clone)]
++pub struct CodexClients {
++    default: OpenAi,
++    subscription: Option<nanocode_http::Client>,
++}
++
++fn subscription_model(
++    client: nanocode_http::Client,
++    image_view: Option<codemode::ExecutionLock>,
++) -> Result<OpenAi, Error> {
++    Ok(
++        OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
++            .http_client(client)
++            .http_layer(CodexProxy { image_view })
++            .transport(nanocode::oai::transport::ResponsesTransport::Https)
++            .websocket_warmup(false)
++            .build()?,
++    )
++}
++
++fn subscription_client() -> Result<nanocode_http::Client, Error> {
++    Ok(nanocode_http::Client::builder()
++        .https_only(true)
++        .redirect(nanocode_http::redirect::Policy::none())
++        .build()?)
++}
++
++pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<CodexClients, Error> {
+     let builder = match mode {
+         CodexAuthMode::ApiKey => {
+             let key =
+@@ -1676,20 +1765,21 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Open
+             if base_url.is_some_and(|url| !url.trim().is_empty()) {
+                 return Err("CODEX_AUTH_MODE=access_token cannot use OPENAI_BASE_URL".into());
+             }
+-            let client = nanocode_http::Client::builder()
+-                .https_only(true)
+-                .redirect(nanocode_http::redirect::Policy::none())
+-                .build()?;
+-            OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
+-                .http_client(client)
+-                .http_layer(CodexProxy)
++            let client = subscription_client()?;
++            return Ok(CodexClients {
++                default: subscription_model(client.clone(), None)?,
++                subscription: Some(client),
++            });
+         }
+     };
+     // Explicit HTTPS selects full history replay for stateless Responses calls.
+-    Ok(builder
+-        .transport(nanocode::oai::transport::ResponsesTransport::Https)
+-        .websocket_warmup(false)
+-        .build()?)
++    Ok(CodexClients {
++        default: builder
++            .transport(nanocode::oai::transport::ResponsesTransport::Https)
++            .websocket_warmup(false)
++            .build()?,
++        subscription: None,
++    })
+ }
+ 
+ fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
+@@ -1930,7 +2020,9 @@ mod tests {
+     fn codex_access_token_uses_the_subscription_transport_only() {
+         use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
+ 
+-        let client = openai_client(None, CodexAuthMode::AccessToken).unwrap();
++        let client = openai_client(None, CodexAuthMode::AccessToken)
++            .unwrap()
++            .default;
+         let config = client.config();
+         assert_eq!(client.auth_mode(), OpenAiAuthMode::ChatGpt);
+         assert_eq!(config.api_base_url, "https://chatgpt.com/backend-api/codex");
+@@ -1941,8 +2033,9 @@ mod tests {
+             openai_client(Some("https://other.example/v1"), CodexAuthMode::AccessToken).is_err()
+         );
+ 
+-        let api =
+-            openai_client(Some("https://regional.example/v1/"), CodexAuthMode::ApiKey).unwrap();
++        let api = openai_client(Some("https://regional.example/v1/"), CodexAuthMode::ApiKey)
++            .unwrap()
++            .default;
+         assert_eq!(api.auth_mode(), OpenAiAuthMode::ApiKey);
+         assert_eq!(api.config().api_base_url, "https://regional.example/v1");
+     }
+@@ -1966,7 +2059,7 @@ mod tests {
+             body: Default::default(),
+         };
+         let send = async |req| {
+-            CodexProxy
++            CodexProxy::default()
+                 .send(req, http::Next::new(&Reject))
+                 .await
+                 .err()
+@@ -2038,7 +2131,8 @@ mod tests {
+                     .insert("content-length", encoded.len().to_string().parse().unwrap());
+                 request.body = encoded.clone().into();
+                 let capture = Capture(Mutex::new(None));
+-                let _ = runtime.block_on(CodexProxy.send(request, http::Next::new(&capture)));
++                let _ = runtime
++                    .block_on(CodexProxy::default().send(request, http::Next::new(&capture)));
+                 let sent = capture.0.into_inner().unwrap().unwrap();
+                 let bytes = sent.body.as_bytes().unwrap();
+                 if body == expected {
+diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
+index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d70ffaa632 100644
+--- a/crates/centaur-codemode-protocol/src/tools.rs
++++ b/crates/centaur-codemode-protocol/src/tools.rs
+@@ -137,6 +137,8 @@ pub struct Rendered {
+     pub text: String,
+     pub is_error: bool,
+     pub structured: Option<Value>,
++    /// Requested image from the executor, separate from cell-controlled JSON.
++    pub preview: Option<String>,
+ }
+ 
+ impl Rendered {
+@@ -145,6 +147,7 @@ impl Rendered {
+         Self {
+             text: text.into(),
+             is_error: true,
++            preview: None,
+             structured: None,
+         }
+     }
+@@ -210,6 +213,7 @@ pub fn render_search(body: Value) -> Rendered {
+     Rendered {
+         text,
+         is_error: false,
++        preview: None,
+         structured: (!truncated).then_some(body),
+     }
+ }
+@@ -228,6 +232,7 @@ pub fn render_load(body: &Value) -> Rendered {
+     Rendered {
+         text,
+         is_error: false,
++        preview: None,
+         structured: None,
+     }
+ }
+@@ -242,7 +247,17 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
+ 
+ /// A cell response (`{ok, result?, error?, logs}`). A failed cell is an error
+ /// result carrying its message, the failing tool, its stack and the logs.
+-pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
++pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
++    let preview = body
++        .as_object_mut()
++        .and_then(|obj| obj.remove("preview"))
++        .and_then(|v| {
++            if let Value::String(data) = v {
++                Some(data)
++            } else {
++                None
++            }
++        });
+     let response: ExecOutcome = serde_json::from_value(body)?;
+     if response.ok {
+         let mut raw = match response.result.as_ref() {
+@@ -273,6 +288,7 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
+         return Ok(Rendered {
+             text,
+             is_error: false,
++            preview,
+             structured: (!truncated).then(|| {
+                 json!({
+                     "result": response.result,
+diff --git a/crates/centaur-codemode-protocol/src/wire.rs b/crates/centaur-codemode-protocol/src/wire.rs
+index 0cf55577bdb63f8956cbc221e27534c622d2f059..ac3c0b2bfd59726bdf1392eb814cf9822eb5df66 100644
+--- a/crates/centaur-codemode-protocol/src/wire.rs
++++ b/crates/centaur-codemode-protocol/src/wire.rs
+@@ -7,6 +7,7 @@
+ //! | Route | Body | Result |
+ //! |---|---|---|
+ //! | `POST /v1/exec` | [`ExecRequest`] | the cell response: `{ok, result?, error?, logs, calls, ms}` |
++//! | `POST /v1/exec/images` | [`ImageCell`] | the cell response with an optional base64 preview |
+ //! | `POST /v1/search` | [`SearchRequest`] | `{results, catalog_revision}` |
+ //! | `POST /v1/load` | [`LoadRequest`] | `{tool, description, brief}`, or `404` |
+ //!
+@@ -17,7 +18,13 @@ use std::fmt;
+ 
+ use serde::{Deserialize, Serialize};
+ 
++/// Existing brain response budget, including any optional image preview.
++pub const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
++
+ pub const EXEC_PATH: &str = "/v1/exec";
++/// Use a separate route so an older executor refuses the entire cell before
++/// running a connector with a missing image (for example, an upload).
++pub const IMAGE_EXEC_PATH: &str = "/v1/exec/images";
+ pub const SEARCH_PATH: &str = "/v1/search";
+ pub const LOAD_PATH: &str = "/v1/load";
+ 
+@@ -41,6 +48,18 @@ impl fmt::Debug for HandTarget {
+     }
+ }
+ 
++/// Optional images cross only between the brain and one authenticated cell.
++/// Do not derive Debug: generated_png contains the original image.
++#[derive(Serialize, Deserialize)]
++pub struct ImageCell {
++    #[serde(flatten)]
++    pub cell: ExecRequest,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub generated_png: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub preview_image: Option<String>,
++}
++
+ /// Run one cell.
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct ExecRequest {
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index 9fd933e6aba3d4355b77c32c8101b0b646aba8f7..c71a567868f085beab79f77f9e34e4ede9b6991f 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -26,10 +26,12 @@ use axum::{
+     response::{IntoResponse, Response},
+     routing::{get, post},
+ };
++use base64::{Engine as _, engine::general_purpose::STANDARD};
+ use centaur_codemode_protocol::{
+     token::{TurnClaims, TurnTokenVerifier, bearer},
+     wire::{
+-        EXEC_PATH, ExecRequest as WireExec, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
++        EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
++        SEARCH_PATH, SearchRequest,
+     },
+ };
+ use serde_json::{Value, json};
+@@ -102,6 +104,12 @@ pub fn router(engine: Engine, config: Config) -> Router {
+     };
+     Router::new()
+         .route(EXEC_PATH, post(exec))
++        .route(
++            IMAGE_EXEC_PATH,
++            post(image_exec).layer(axum::extract::DefaultBodyLimit::max(
++                crate::engine::MAX_RESULT_BYTES,
++            )),
++        )
+         .route(SEARCH_PATH, post(search_tools))
+         .route(LOAD_PATH, post(load))
+         // Before any body is read: nothing runs without a valid turn token.
+@@ -211,6 +219,41 @@ async fn exec(
+     Extension(turn): Extension<Turn>,
+     headers: HeaderMap,
+     Json(request): Json<WireExec>,
++) -> Response {
++    run_cell(state, turn, headers, request, None, None).await
++}
++
++async fn image_exec(
++    State(state): State<AppState>,
++    Extension(turn): Extension<Turn>,
++    headers: HeaderMap,
++    Json(request): Json<ImageCell>,
++) -> Response {
++    if turn.claims.as_of.is_some() {
++        return (
++            StatusCode::FORBIDDEN,
++            Json(json!({"error":"Images are unavailable in cutoff sessions."})),
++        )
++            .into_response();
++    }
++    run_cell(
++        state,
++        turn,
++        headers,
++        request.cell,
++        request.generated_png,
++        request.preview_image,
++    )
++    .await
++}
++
++async fn run_cell(
++    state: AppState,
++    turn: Turn,
++    headers: HeaderMap,
++    request: WireExec,
++    generated_png: Option<String>,
++    preview_image: Option<String>,
+ ) -> Response {
+     let started = Instant::now();
+     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
+@@ -250,6 +293,22 @@ async fn exec(
+                 .into_response();
+         }
+     };
++    if let Some(png) = generated_png {
++        let Ok(data) = STANDARD.decode(png) else {
++            return (
++                StatusCode::BAD_REQUEST,
++                Json(json!({"error":"Invalid image input."})),
++            )
++                .into_response();
++        };
++        if files.write("generated.png", &data).await.is_err() {
++            return (
++                StatusCode::INTERNAL_SERVER_ERROR,
++                Json(json!({"error":"Could not stage the image. Cell did not run."})),
++            )
++                .into_response();
++        }
++    }
+     let context = state.context(&turn, &egress).await;
+     let trace = headers
+         .get("traceparent")
+@@ -270,10 +329,20 @@ async fn exec(
+             } else {
+                 request.hand
+             },
+-            files: Some(files),
++            files: Some(files.clone()),
+             as_of: turn.claims.as_of.clone(),
+         })
+         .await;
++    // Resolve only inside this call's temporary files. A missing preview must
++    // never discard a successful action receipt or ask the caller to retry it.
++    let preview = match preview_image {
++        Some(path) if response.ok => files
++            .read(&path)
++            .await
++            .ok()
++            .map(|(_, data)| STANDARD.encode(data)),
++        _ => None,
++    };
+     drop(scratch);
+     // Cell code, arguments, results and logs are never logged.
+     tracing::info!(
+@@ -287,6 +356,33 @@ async fn exec(
+         failed_calls = response.calls.iter().filter(|call| !call.ok).count(),
+         "request"
+     );
++    cell_reply(response, preview)
++}
++
++fn cell_reply(response: crate::engine::ExecResponse, preview: Option<String>) -> Response {
++    use axum::body::HttpBody;
++    use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
++    #[derive(serde::Serialize)]
++    struct Reply<'a> {
++        #[serde(flatten)]
++        response: &'a crate::engine::ExecResponse,
++        preview: String,
++    }
++    if let Some(preview) = preview {
++        let reply = Json(Reply {
++            response: &response,
++            preview,
++        })
++        .into_response();
++        if reply
++            .body()
++            .size_hint()
++            .upper()
++            .is_some_and(|bytes| bytes <= MAX_RESPONSE_BYTES as u64)
++        {
++            return reply;
++        }
++    }
+     Json(response).into_response()
+ }
+ 
+@@ -424,3 +520,33 @@ impl AppState {
+         Ok(data)
+     }
+ }
++
++#[cfg(test)]
++mod preview_tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn an_optional_preview_cannot_push_a_successful_receipt_over_the_brain_budget() {
++        use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
++
++        let result = crate::engine::ExecResponse {
++            ok: true,
++            result: Some(
++                json!({"receipt":"sent once", "body": "x".repeat(crate::engine::MAX_RESULT_BYTES - 1024)}),
++            ),
++            error: None,
++            logs: vec!["l".repeat(16 * 1024); 64],
++            calls: vec![],
++            ms: 8,
++        };
++        // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
++        let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
++        let reply = cell_reply(result, Some(preview));
++        let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
++            .await
++            .unwrap();
++        let value: Value = serde_json::from_slice(&body).unwrap();
++        assert_eq!(value["result"]["receipt"], "sent once");
++        assert!(value.get("preview").is_none());
++    }
++}
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index 9c43c87fcc6f4b717cb1a65b79f7ee792e7eb1e6..cc45495e18adc1b4471eeb144b13214def52c0cb 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -48,6 +48,12 @@ export async function save_and_read(args: { path: string; text: string }, ctx: C
+   const content = await ctx.files.readText(info.path);
+   return { path: info.path, content };
+ }
++
++/** Inspect the current call's input. */
++export async function inspect_input(args: {}, ctx: Ctx): Promise<string> {
++  if (!ctx.files) throw new Error("no files");
++  return ctx.files.readText("generated.png");
++}
+ "#;
+ 
+ const OTHER: &str = r#"
+@@ -559,3 +565,38 @@ async fn signed_connector_grants_and_executor_policy_survive_reload() {
+         }
+     }
+ }
++
++#[tokio::test]
++async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
++    use base64::{Engine as _, engine::general_purpose::STANDARD};
++    let fx = executor().await;
++    let token = fx.token("prn_a", ToolPolicy::default());
++    let path = "/v1/exec/images";
++    let input = STANDARD.encode(b"fixture image");
++    let body = json!({
++        "code":"return await tools.demo.inspect_input({});", "cell_id":"i1",
++        "preview_image":"generated.png", "generated_png":input,
++    });
++    assert_eq!(fx.post(path, None, body.clone()).await.0, 401);
++    let (status, reply) = fx.post(path, Some(&token), body.clone()).await;
++    assert_eq!(status, 200, "{reply}");
++    assert_eq!(reply["result"], "fixture image");
++    assert_eq!(reply["preview"], input);
++    assert!(reply["logs"].as_array().unwrap().is_empty());
++    for name in ["generated.png", "../generated.png", "/etc/hosts"] {
++        let body = json!({"code":"return 42", "cell_id":"i2","preview_image":name});
++        let (status, reply) = fx.post(path, Some(&token), body).await;
++        assert_eq!(status, 200);
++        assert_eq!(reply["result"], 42);
++        assert!(reply["preview"].is_null());
++        assert!(!reply.to_string().contains("codemode-cell-"));
++    }
++    let mut bad = body;
++    bad["generated_png"] = json!("not base64");
++    assert_eq!(fx.post(path, Some(&token), bad).await.0, 400);
++    let denied = fx.token("prn_b", ToolPolicy::from_allowlist(Vec::new()));
++    let body = json!({"code":"return await tools.demo.inspect_input({});", "cell_id":"i3","preview_image":"generated.png","generated_png":input});
++    let (_, reply) = fx.post(path, Some(&denied), body).await;
++    assert_eq!(reply["ok"], false);
++    assert!(reply["preview"].is_null());
++}

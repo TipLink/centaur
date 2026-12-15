@@ -74,7 +74,7 @@ pub struct Config {
     pub default_model: String,
     pub thinking: String,
     pub codex_fast_models: Vec<String>,
-    pub openai: OpenAi,
+    pub openai: CodexClients,
     pub anthropic_base_url: Option<String>,
     pub anthropic_auth_mode: AnthropicAuthMode,
     pub gemini_base_url: Option<String>,
@@ -280,7 +280,7 @@ struct Brain {
     default_model: ModelSelection,
     thinking: Thinking,
     codex_fast_models: Vec<String>,
-    openai: OpenAi,
+    openai: CodexClients,
     anthropic_base_url: Option<String>,
     anthropic_auth_mode: AnthropicAuthMode,
     gemini_base_url: Option<String>,
@@ -321,6 +321,7 @@ struct Thread {
     inbox: TurnInbox<ThreadLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
+    image_view: Option<codemode::ExecutionLock>,
     capture_transcripts: bool,
     /// Kept alive for the inbox's lifetime.
     _runtime: Nanocode,
@@ -578,7 +579,7 @@ impl Brain {
             }
         };
         if initial.service_tier == ServiceTier::Fast
-            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
+            && self.openai.default.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
         {
             return Err("resuming a Fast thread requires Codex subscription auth".into());
         }
@@ -609,20 +610,40 @@ impl Brain {
         let execution = session_model
             .as_codex()
             .is_some()
-            .then(|| Arc::new(tokio::sync::Mutex::new(())));
+            .then(|| Arc::new(tokio::sync::Mutex::new(None)));
         let hands = self
             .hands
             .as_ref()
             .filter(|_| hands_on)
             .map(|hands| hands.thread(thread_key, Arc::clone(&turns)));
-        for tool in self.code_mode.tools(
+        let images = self
+            .openai
+            .subscription
+            .as_ref()
+            .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
+        for mut tool in self.code_mode.tools(
             thread_key,
             &turns,
             hands.clone(),
             tracer.clone(),
             execution.as_ref(),
         ) {
+            if images.is_some() {
+                tool.enable_images();
+            }
             tools = tools.tool(tool);
+        }
+        let mut model_client = self.openai.default.clone();
+        let mut image_view = None;
+        if let Some(client) = images {
+            let slot = execution.clone().ok_or("Astra requires a Codex thread")?;
+            image_view = Some(slot.clone());
+            model_client = subscription_model(client.clone(), image_view.clone())?;
+            tools = tools.tool(crate::images::Generate {
+                turns,
+                execution: slot,
+                backend: crate::images::backend(client.clone()),
+            });
         }
         if let Some(hands) = &hands {
             tools = tools.tool(hands.tool(execution));
@@ -631,7 +652,7 @@ impl Brain {
         let instructions: Arc<str> =
             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
         let mut builder = Nanocode::builder()
-            .openai(CodexHarness::new(self.openai.clone()).configure({
+            .openai(CodexHarness::new(model_client).configure({
                 let instructions = Arc::clone(&instructions);
                 move |builder| {
                     Ok(builder
@@ -684,6 +705,7 @@ impl Brain {
             inbox,
             wake,
             driving: AtomicBool::new(false),
+            image_view,
             capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
             _runtime: runtime,
         }))
@@ -1030,6 +1052,9 @@ impl Thread {
                         nanocode_executor::sleep(DRIVE_POLL).await;
                     }
                 }
+            }
+            if let Some(slot) = &thread.image_view {
+                *slot.lock().await = None;
             }
             thread.driving.store(false, Ordering::Release);
             // A turn submitted between the last check and the flag reset.
@@ -1560,7 +1585,10 @@ async fn check_restart_budget(
 
 /// Only Iron Proxy may attach the brokered bearer and matching account ID.
 /// Nanocode requires a host transport layer for gateway-managed auth.
-struct CodexProxy;
+#[derive(Default)]
+struct CodexProxy {
+    image_view: Option<codemode::ExecutionLock>,
+}
 
 impl http::Layer for CodexProxy {
     fn send<'a>(
@@ -1580,7 +1608,12 @@ impl http::Layer for CodexProxy {
             .get("x-openai-internal-codex-responses-lite")
             .is_some_and(|value| value.as_bytes() == b"true")
         {
-            return next.send(request);
+            return Box::pin(async move {
+                if let Some(slot) = &self.image_view {
+                    *slot.lock().await = None;
+                }
+                next.send(request).await
+            });
         }
         Box::pin(async move {
             let mut request = request;
@@ -1594,10 +1627,18 @@ impl http::Layer for CodexProxy {
                 _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
             };
             let body = request.body.collect().await?;
-            let fixed = nanocode::platform::spawn_blocking(move || lite_body(&body, compressed))
-                .await
-                .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
-                .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
+            let capture = self.image_view.is_some();
+            let (fixed, view) = nanocode::platform::spawn_blocking(move || {
+                let mut view = None;
+                let fixed = lite_body(&body, compressed, capture.then_some(&mut view))?;
+                Ok::<_, Error>((fixed, view))
+            })
+            .await
+            .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
+            .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
+            if let Some(slot) = &self.image_view {
+                *slot.lock().await = view;
+            }
             if let Some((body, ordinary)) = fixed {
                 if ordinary {
                     request
@@ -1615,13 +1656,22 @@ impl http::Layer for CodexProxy {
 
 // The SDK renders nominal Codex models as Lite. The subscription backend
 // accepts concurrent tool declarations only on ordinary Responses.
-pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>, bool)>, Error> {
+pub(super) fn lite_body(
+    body: &[u8],
+    compressed: bool,
+    view: Option<&mut crate::images::View>,
+) -> Result<Option<(Vec<u8>, bool)>, Error> {
     #[derive(serde::Deserialize)]
     struct Options<'a> {
         model: Option<&'a str>,
         service_tier: Option<&'a str>,
         #[serde(borrow)]
         parallel_tool_calls: &'a serde_json::value::RawValue,
+        #[serde(borrow)]
+        input: Option<&'a serde_json::value::RawValue>,
+        previous_response_id: Option<serde::de::IgnoredAny>,
+        compaction_trigger: Option<serde::de::IgnoredAny>,
+        store: Option<bool>,
     }
 
     let mut json = if compressed {
@@ -1634,13 +1684,25 @@ pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>
         body.to_vec()
     };
     let options: Options<'_> = serde_json::from_slice(&json)?;
+    let images = view.is_some();
+    if let Some(view) = view {
+        *view = options
+            .input
+            .filter(|_| {
+                options.model == Some("gpt-6.3-astra")
+                    && options.store == Some(false)
+                    && options.previous_response_id.is_none()
+                    && options.compaction_trigger.is_none()
+            })
+            .and_then(crate::images::capture);
+    }
     let flag = options.parallel_tool_calls.get();
     if flag != "true" {
         return Ok(None);
     }
     let converted =
         if options.model == Some("gpt-6.3-astra") && options.service_tier == Some("priority") {
-            crate::astra::ordinary(&json)?
+            crate::astra::ordinary(&json, images)?
         } else {
             None
         };
@@ -1661,7 +1723,34 @@ pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>
     Ok(Some((json, ordinary)))
 }
 
-pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
+#[derive(Clone)]
+pub struct CodexClients {
+    default: OpenAi,
+    subscription: Option<nanocode_http::Client>,
+}
+
+fn subscription_model(
+    client: nanocode_http::Client,
+    image_view: Option<codemode::ExecutionLock>,
+) -> Result<OpenAi, Error> {
+    Ok(
+        OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
+            .http_client(client)
+            .http_layer(CodexProxy { image_view })
+            .transport(nanocode::oai::transport::ResponsesTransport::Https)
+            .websocket_warmup(false)
+            .build()?,
+    )
+}
+
+fn subscription_client() -> Result<nanocode_http::Client, Error> {
+    Ok(nanocode_http::Client::builder()
+        .https_only(true)
+        .redirect(nanocode_http::redirect::Policy::none())
+        .build()?)
+}
+
+pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<CodexClients, Error> {
     let builder = match mode {
         CodexAuthMode::ApiKey => {
             let key =
@@ -1676,20 +1765,21 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Open
             if base_url.is_some_and(|url| !url.trim().is_empty()) {
                 return Err("CODEX_AUTH_MODE=access_token cannot use OPENAI_BASE_URL".into());
             }
-            let client = nanocode_http::Client::builder()
-                .https_only(true)
-                .redirect(nanocode_http::redirect::Policy::none())
-                .build()?;
-            OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
-                .http_client(client)
-                .http_layer(CodexProxy)
+            let client = subscription_client()?;
+            return Ok(CodexClients {
+                default: subscription_model(client.clone(), None)?,
+                subscription: Some(client),
+            });
         }
     };
     // Explicit HTTPS selects full history replay for stateless Responses calls.
-    Ok(builder
-        .transport(nanocode::oai::transport::ResponsesTransport::Https)
-        .websocket_warmup(false)
-        .build()?)
+    Ok(CodexClients {
+        default: builder
+            .transport(nanocode::oai::transport::ResponsesTransport::Https)
+            .websocket_warmup(false)
+            .build()?,
+        subscription: None,
+    })
 }
 
 fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
@@ -1930,7 +2020,9 @@ mod tests {
     fn codex_access_token_uses_the_subscription_transport_only() {
         use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
 
-        let client = openai_client(None, CodexAuthMode::AccessToken).unwrap();
+        let client = openai_client(None, CodexAuthMode::AccessToken)
+            .unwrap()
+            .default;
         let config = client.config();
         assert_eq!(client.auth_mode(), OpenAiAuthMode::ChatGpt);
         assert_eq!(config.api_base_url, "https://chatgpt.com/backend-api/codex");
@@ -1941,8 +2033,9 @@ mod tests {
             openai_client(Some("https://other.example/v1"), CodexAuthMode::AccessToken).is_err()
         );
 
-        let api =
-            openai_client(Some("https://regional.example/v1/"), CodexAuthMode::ApiKey).unwrap();
+        let api = openai_client(Some("https://regional.example/v1/"), CodexAuthMode::ApiKey)
+            .unwrap()
+            .default;
         assert_eq!(api.auth_mode(), OpenAiAuthMode::ApiKey);
         assert_eq!(api.config().api_base_url, "https://regional.example/v1");
     }
@@ -1966,7 +2059,7 @@ mod tests {
             body: Default::default(),
         };
         let send = async |req| {
-            CodexProxy
+            CodexProxy::default()
                 .send(req, http::Next::new(&Reject))
                 .await
                 .err()
@@ -2038,7 +2131,8 @@ mod tests {
                     .insert("content-length", encoded.len().to_string().parse().unwrap());
                 request.body = encoded.clone().into();
                 let capture = Capture(Mutex::new(None));
-                let _ = runtime.block_on(CodexProxy.send(request, http::Next::new(&capture)));
+                let _ = runtime
+                    .block_on(CodexProxy::default().send(request, http::Next::new(&capture)));
                 let sent = capture.0.into_inner().unwrap().unwrap();
                 let bytes = sent.body.as_bytes().unwrap();
                 if body == expected {

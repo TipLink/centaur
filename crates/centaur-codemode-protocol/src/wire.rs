@@ -7,6 +7,7 @@
 //! | Route | Body | Result |
 //! |---|---|---|
 //! | `POST /v1/exec` | [`ExecRequest`] | the cell response: `{ok, result?, error?, logs, calls, ms}` |
+//! | `POST /v1/exec/images` | [`ImageCell`] | the cell response with an optional base64 preview |
 //! | `POST /v1/search` | [`SearchRequest`] | `{results, catalog_revision}` |
 //! | `POST /v1/load` | [`LoadRequest`] | `{tool, description, brief}`, or `404` |
 //!
@@ -17,7 +18,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Existing brain response budget, including any optional image preview.
+pub const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+
 pub const EXEC_PATH: &str = "/v1/exec";
+/// Use a separate route so an older executor refuses the entire cell before
+/// running a connector with a missing image (for example, an upload).
+pub const IMAGE_EXEC_PATH: &str = "/v1/exec/images";
 pub const SEARCH_PATH: &str = "/v1/search";
 pub const LOAD_PATH: &str = "/v1/load";
 
@@ -39,6 +46,18 @@ impl fmt::Debug for HandTarget {
             .field("token", &"[redacted]")
             .finish()
     }
+}
+
+/// Optional images cross only between the brain and one authenticated cell.
+/// Do not derive Debug: generated_png contains the original image.
+#[derive(Serialize, Deserialize)]
+pub struct ImageCell {
+    #[serde(flatten)]
+    pub cell: ExecRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<String>,
 }
 
 /// Run one cell.

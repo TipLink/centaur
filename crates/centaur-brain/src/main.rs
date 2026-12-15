@@ -6,6 +6,7 @@ mod blocks;
 mod codemode;
 mod hands;
 mod http;
+mod images;
 mod migrate;
 mod otel;
 mod projector;

@@ -22,7 +22,8 @@ use centaur_codemode_protocol::{
     token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{
-        EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+        EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
+        SEARCH_PATH, SearchRequest,
     },
 };
 use nanocode::{
@@ -40,7 +41,7 @@ use crate::http::{self, Reply};
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 /// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
-const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
 const SERVICE: http::Service = http::Service {
     name: "Code Mode",
     max_response_bytes: MAX_RESPONSE_BYTES,
@@ -133,11 +134,11 @@ impl Kind {
 
 /// One per Codex thread. Move the guard into the spawned task so a cancelled
 /// wait releases its slot only when the local task has actually stopped.
-pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<()>>;
+pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<crate::images::View>>;
 
 pub(super) async fn acquire(
     lock: &Option<ExecutionLock>,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<tokio::sync::OwnedMutexGuard<crate::images::View>> {
     match lock {
         Some(lock) => Some(lock.clone().lock_owned().await),
         None => None,
@@ -188,6 +189,7 @@ impl CodeMode {
                 kind,
                 execution: execution.filter(|_| kind == Kind::Execute).cloned(),
                 spec: kind.spec(),
+                images: false,
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
                 hands: hands.clone(),
@@ -203,7 +205,7 @@ impl CodeMode {
         turn: Turn,
         call_id: &str,
         args: Value,
-        slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+        slot: Option<tokio::sync::OwnedMutexGuard<crate::images::View>>,
     ) -> Rendered {
         let this = Arc::clone(self);
         let call_id = call_id.to_owned();
@@ -305,8 +307,14 @@ impl CodeMode {
                 #[derive(Deserialize)]
                 struct Args {
                     code: String,
+                    generated_image: Option<String>,
+                    preview_image: Option<String>,
                 }
-                let Args { code } = match serde_json::from_value(args) {
+                let Args {
+                    code,
+                    generated_image,
+                    preview_image,
+                } = match serde_json::from_value(args) {
                     Ok(args) => args,
                     Err(error) => return invalid(error),
                 };
@@ -315,7 +323,17 @@ impl CodeMode {
                     cell_id: call_id.to_owned(),
                     hand: turn.hand.clone(),
                 };
-                let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
+                let path = if generated_image.is_some() || preview_image.is_some() {
+                    IMAGE_EXEC_PATH
+                } else {
+                    EXEC_PATH
+                };
+                let body = ImageCell {
+                    cell: body,
+                    generated_png: generated_image,
+                    preview_image,
+                };
+                let url = format!("{}{path}", self.endpoints.executor_url);
                 match http::post_json(
                     &self.client,
                     &SERVICE,
@@ -360,7 +378,7 @@ impl Reply {
     }
 }
 
-fn now_secs() -> i64 {
+pub(super) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
@@ -389,6 +407,7 @@ pub struct CentaurTool {
     kind: Kind,
     execution: Option<ExecutionLock>,
     spec: ToolSpec,
+    images: bool,
     thread_key: String,
     log: Arc<dyn Turns>,
     hands: Option<Arc<crate::hands::ThreadHands>>,
@@ -485,6 +504,13 @@ impl Turns for crate::worker::ThreadLog {
 }
 
 impl CentaurTool {
+    pub fn enable_images(&mut self) {
+        if self.kind == Kind::Execute {
+            self.images = true;
+            crate::images::extend(&mut self.spec);
+        }
+    }
+
     #[cfg(test)]
     pub const fn kind(&self) -> Kind {
         self.kind
@@ -547,17 +573,46 @@ impl Tool for CentaurTool {
                 hand,
                 traceparent,
             };
-            let rendered = match args {
-                Ok(args) => {
-                    self.code_mode
-                        .run(self.kind, turn, &call_id, args, slot)
-                        .await
+            let mut args = match args {
+                Ok(args) => args,
+                Err(error) => {
+                    return Ok(ToolOutput::error(format!(
+                        "Invalid arguments for {}: {error}",
+                        self.kind.name()
+                    )));
                 }
-                Err(error) => Rendered::error(format!(
-                    "Invalid arguments for {}: {error}",
-                    self.kind.name()
-                )),
             };
+            let preview = args.get("preview_image").is_some();
+            if preview || args.get("generated_image").is_some() {
+                if !self.images || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()) {
+                    return Ok(ToolOutput::error(UNAVAILABLE));
+                }
+                if preview && args["preview_image"].as_str().is_none_or(str::is_empty) {
+                    return Ok(ToolOutput::error("Supply a cell-relative image path."));
+                }
+                if let Some(reference) = args.get_mut("generated_image") {
+                    let history = slot
+                        .as_deref()
+                        .and_then(Option::as_ref)
+                        .map_or_else(|| context.history(), |view| view.items().as_slice());
+                    let Some(png) = reference
+                        .as_str()
+                        .and_then(|id| crate::images::generated(history, id))
+                    else {
+                        return Ok(ToolOutput::error(
+                            "No matching generated PNG in this conversation. The cell did not run.",
+                        ));
+                    };
+                    *reference = Value::String(png.to_owned());
+                }
+            }
+            let rendered = self
+                .code_mode
+                .run(self.kind, turn, &call_id, args, slot)
+                .await;
+            if preview && !rendered.is_error {
+                return Ok(crate::images::preview(rendered.text, rendered.preview).await);
+            }
             Ok(output(rendered))
         })
     }
@@ -650,7 +705,7 @@ pub(crate) mod tests {
     }
 
     /// A thread whose running turn is fixed.
-    struct Fixed(Option<Running>);
+    pub(crate) struct Fixed(pub(crate) Option<Running>);
 
     impl Turns for Fixed {
         fn running(&self) -> RunningFuture<'_> {
@@ -669,7 +724,7 @@ pub(crate) mod tests {
             crate::hands::Hands::new("http://localhost", tokio::runtime::Handle::current())
                 .unwrap(),
         );
-        let slot = Arc::new(tokio::sync::Mutex::new(()));
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
         let active = slot.lock().await;
         let tools = code.tools("one", &turns, None, None, Some(&slot));
         let checkout = hands

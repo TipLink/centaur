@@ -26,10 +26,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use centaur_codemode_protocol::{
     token::{TurnClaims, TurnTokenVerifier, bearer},
     wire::{
-        EXEC_PATH, ExecRequest as WireExec, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+        EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
+        SEARCH_PATH, SearchRequest,
     },
 };
 use serde_json::{Value, json};
@@ -102,6 +104,12 @@ pub fn router(engine: Engine, config: Config) -> Router {
     };
     Router::new()
         .route(EXEC_PATH, post(exec))
+        .route(
+            IMAGE_EXEC_PATH,
+            post(image_exec).layer(axum::extract::DefaultBodyLimit::max(
+                crate::engine::MAX_RESULT_BYTES,
+            )),
+        )
         .route(SEARCH_PATH, post(search_tools))
         .route(LOAD_PATH, post(load))
         // Before any body is read: nothing runs without a valid turn token.
@@ -212,6 +220,41 @@ async fn exec(
     headers: HeaderMap,
     Json(request): Json<WireExec>,
 ) -> Response {
+    run_cell(state, turn, headers, request, None, None).await
+}
+
+async fn image_exec(
+    State(state): State<AppState>,
+    Extension(turn): Extension<Turn>,
+    headers: HeaderMap,
+    Json(request): Json<ImageCell>,
+) -> Response {
+    if turn.claims.as_of.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Images are unavailable in cutoff sessions."})),
+        )
+            .into_response();
+    }
+    run_cell(
+        state,
+        turn,
+        headers,
+        request.cell,
+        request.generated_png,
+        request.preview_image,
+    )
+    .await
+}
+
+async fn run_cell(
+    state: AppState,
+    turn: Turn,
+    headers: HeaderMap,
+    request: WireExec,
+    generated_png: Option<String>,
+    preview_image: Option<String>,
+) -> Response {
     let started = Instant::now();
     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
         tracing::warn!(route = EXEC_PATH, "busy");
@@ -250,6 +293,22 @@ async fn exec(
                 .into_response();
         }
     };
+    if let Some(png) = generated_png {
+        let Ok(data) = STANDARD.decode(png) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"Invalid image input."})),
+            )
+                .into_response();
+        };
+        if files.write("generated.png", &data).await.is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"Could not stage the image. Cell did not run."})),
+            )
+                .into_response();
+        }
+    }
     let context = state.context(&turn, &egress).await;
     let trace = headers
         .get("traceparent")
@@ -270,10 +329,20 @@ async fn exec(
             } else {
                 request.hand
             },
-            files: Some(files),
+            files: Some(files.clone()),
             as_of: turn.claims.as_of.clone(),
         })
         .await;
+    // Resolve only inside this call's temporary files. A missing preview must
+    // never discard a successful action receipt or ask the caller to retry it.
+    let preview = match preview_image {
+        Some(path) if response.ok => files
+            .read(&path)
+            .await
+            .ok()
+            .map(|(_, data)| STANDARD.encode(data)),
+        _ => None,
+    };
     drop(scratch);
     // Cell code, arguments, results and logs are never logged.
     tracing::info!(
@@ -287,6 +356,33 @@ async fn exec(
         failed_calls = response.calls.iter().filter(|call| !call.ok).count(),
         "request"
     );
+    cell_reply(response, preview)
+}
+
+fn cell_reply(response: crate::engine::ExecResponse, preview: Option<String>) -> Response {
+    use axum::body::HttpBody;
+    use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+    #[derive(serde::Serialize)]
+    struct Reply<'a> {
+        #[serde(flatten)]
+        response: &'a crate::engine::ExecResponse,
+        preview: String,
+    }
+    if let Some(preview) = preview {
+        let reply = Json(Reply {
+            response: &response,
+            preview,
+        })
+        .into_response();
+        if reply
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|bytes| bytes <= MAX_RESPONSE_BYTES as u64)
+        {
+            return reply;
+        }
+    }
     Json(response).into_response()
 }
 
@@ -422,5 +518,35 @@ impl AppState {
             }
         }
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_optional_preview_cannot_push_a_successful_receipt_over_the_brain_budget() {
+        use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+
+        let result = crate::engine::ExecResponse {
+            ok: true,
+            result: Some(
+                json!({"receipt":"sent once", "body": "x".repeat(crate::engine::MAX_RESULT_BYTES - 1024)}),
+            ),
+            error: None,
+            logs: vec!["l".repeat(16 * 1024); 64],
+            calls: vec![],
+            ms: 8,
+        };
+        // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
+        let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
+        let reply = cell_reply(result, Some(preview));
+        let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["result"]["receipt"], "sent once");
+        assert!(value.get("preview").is_none());
     }
 }
