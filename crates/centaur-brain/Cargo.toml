@@ -16,14 +16,14 @@ centaur-telemetry.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 harness-server = { path = "../harness-server" }
-nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04", default-features = false, features = ["antigravity", "code-mode", "codex", "subagents"] }
-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
-nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
-nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
-nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
-nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
-nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
-nanocode-zstd = { git = "https://github.com/nanocodexyz/nanocode", rev = "3bd6e6f9e1b4343e962145e738f57ea18c12ac04" }
+nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12", default-features = false, features = ["antigravity", "code-mode", "codex", "subagents"] }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
+nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
+nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
+nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
+nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
+nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
+nanocode-zstd = { git = "https://github.com/nanocodexyz/nanocode", rev = "1ea366386d30cd05b7378ad9c17469af1cd87b12" }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 reqwest.workspace = true

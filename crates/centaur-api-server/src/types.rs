@@ -31,6 +31,10 @@ pub struct CreateSessionRequest {
     /// as. It must be attached to the client; omitted, the client's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
+    /// when the session is created. Only supported for `nanocode` sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
     /// Ask for `reusable_sandbox_id` in the response. Costs a look at the
     /// session's sandbox, so only callers that act on the answer ask.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

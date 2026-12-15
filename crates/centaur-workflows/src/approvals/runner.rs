@@ -280,6 +280,7 @@ async fn run_inner(
                     input: row.payload["arguments"].clone(),
                     harness_type: input.harness_type,
                     slack_button_feedback: None,
+                    started_by: None,
                 };
                 let result = run_python_workflow_host_in_sandbox(
                     execution,

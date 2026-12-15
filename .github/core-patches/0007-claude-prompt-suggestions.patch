@@ -1,16 +1,16 @@
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 492a5fdc..04aed320 100644
+index 84ac408b86dc00b5c6318c33c0c00148bb86bc9c..8ef77c1e6cd6bbf96107cd16ce74adf0309da861 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -3,6 +3,7 @@ mod cleanup;
- mod codemode;
+@@ -4,6 +4,7 @@ mod codemode;
  #[cfg(test)]
  mod fake_brain;
+ mod model_router;
 +mod prompt_suggestions;
  mod retention;
  mod title_generator;
  mod user_input;
-@@ -1946,6 +1947,11 @@ impl SessionRuntime {
+@@ -2075,6 +2076,11 @@ impl SessionRuntime {
              }
              let requester_metadata = metadata.clone();
              let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
@@ -22,7 +22,7 @@ index 492a5fdc..04aed320 100644
              let persona_model = self.persona_model(&session);
              let input_lines = match persona_model {
                  Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -9852,6 +9858,31 @@ mod tests {
+@@ -10513,6 +10519,31 @@ mod tests {
          assert_eq!(state.execution_for_line(Some("exe-new"), delta), None);
      }
  
@@ -56,7 +56,7 @@ index 492a5fdc..04aed320 100644
          let mut state = StdoutPumpState::default();
 diff --git a/crates/centaur-session-runtime/src/prompt_suggestions.rs b/crates/centaur-session-runtime/src/prompt_suggestions.rs
 new file mode 100644
-index 00000000..3cb2b136
+index 0000000000000000000000000000000000000000..3cb2b1362e67b74405feef91f1a89abac333444d
 --- /dev/null
 +++ b/crates/centaur-session-runtime/src/prompt_suggestions.rs
 @@ -0,0 +1,97 @@
@@ -158,7 +158,7 @@ index 00000000..3cb2b136
 +    }
 +}
 diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
-index e29fa4af..bf2150ec 100644
+index e29fa4afe243ee62333f477f5dbf3d5dcce5c166..bf2150ec2df573d88ffebad3be2704fcd893f195 100644
 --- a/crates/harness-server/src/claude.rs
 +++ b/crates/harness-server/src/claude.rs
 @@ -431,6 +431,9 @@ impl HarnessServer for ClaudeCodeHarness {
@@ -267,7 +267,7 @@ index e29fa4af..bf2150ec 100644
      fn native_questions_return_all_answers_in_claudes_original_shape() {
          let original = json!({"type":"control_request","request_id":"native-1","request":{
 diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
-index 63641ceb..b6bad3bb 100644
+index 63641ceb5f2901c3be81afcbcfbdee8e2c8cb664..b6bad3bb0b9d7de788d44c68f014b58c1e171058 100644
 --- a/crates/harness-server/src/server.rs
 +++ b/crates/harness-server/src/server.rs
 @@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
@@ -478,7 +478,7 @@ index 63641ceb..b6bad3bb 100644
          assistant_stop,
          hold: harness.turn_hold(event_normalizer),
 diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
-index 38f02a54..c10d62ae 100644
+index 38f02a54d8974d60869bf05f841a98ae14f0cf78..c10d62ae1948fbe1be74f8684d5f93aca802481f 100644
 --- a/crates/harness-server/src/traits.rs
 +++ b/crates/harness-server/src/traits.rs
 @@ -1,7 +1,7 @@
@@ -530,7 +530,7 @@ index 38f02a54..c10d62ae 100644
      }
  }
 diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
-index 3a42f32f..ef36a8eb 100644
+index 3a42f32fc5a9ab057f76db9015a67b0b1a1bde2e..ef36a8eb4593f36fdd906aaf2e1b22c8c03e06d3 100644
 --- a/crates/harness-server/tests/app_server_stdio.rs
 +++ b/crates/harness-server/tests/app_server_stdio.rs
 @@ -790,6 +790,261 @@ fn fake_amp_app_server_streams_codex_v2_notifications() {
@@ -796,7 +796,7 @@ index 3a42f32f..ef36a8eb 100644
  fn fake_claude_blocks_mode_accepts_user_blocks_by_default() {
      let fake_claude = concat!(
 diff --git a/docs/pages/quickstart.mdx b/docs/pages/quickstart.mdx
-index e87bef6a..48514480 100644
+index e87bef6a8ac732ae425e0b4064c63f1abe02bcce..48514480d45a4f753429eb928bf7c6bca83e9ddd 100644
 --- a/docs/pages/quickstart.mdx
 +++ b/docs/pages/quickstart.mdx
 @@ -232,9 +232,13 @@ Streaming progress and titles continue through the existing renderer. With
@@ -817,7 +817,7 @@ index e87bef6a..48514480 100644
  See Slack's [migration guide](https://docs.slack.dev/ai/migrating-to-agent-messaging/)
  for the app-side rollout requirements.
 diff --git a/e2e/fakes/fake-slack.ts b/e2e/fakes/fake-slack.ts
-index ac27fdca..f49c6611 100644
+index ac27fdca303c153b5625cfd6e32ee6741269842d..f49c6611ee9164f6175b97484336a48ca71291bc 100644
 --- a/e2e/fakes/fake-slack.ts
 +++ b/e2e/fakes/fake-slack.ts
 @@ -44,6 +44,7 @@ const messages: Message[] = []
@@ -854,7 +854,7 @@ index ac27fdca..f49c6611 100644
        // Title calls are cosmetic for this stand-in.
        log('fake_slack_unmodeled_method', { method })
 diff --git a/e2e/fakes/model-server.ts b/e2e/fakes/model-server.ts
-index 723f79cf..30785708 100644
+index 723f79cf180ef5dca058976faf1083d511178de1..30785708e73ca560b1791971a3ca4e7e933584d7 100644
 --- a/e2e/fakes/model-server.ts
 +++ b/e2e/fakes/model-server.ts
 @@ -44,6 +44,9 @@ type Reply = {
@@ -950,7 +950,7 @@ index 723f79cf..30785708 100644
   * Tools declared in the conversation. Codex's WebSocket transport declares
   * them once, as an `additional_tools` input item grouped into namespaces.
 diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
-index 7c132aec..372871ac 100644
+index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838d138f3a8 100644
 --- a/e2e/lib/index.ts
 +++ b/e2e/lib/index.ts
 @@ -55,6 +55,8 @@ export type Script = {
@@ -1101,7 +1101,7 @@ index 7c132aec..372871ac 100644
    if (!response.ok) throw new Error(`registering the model script failed: ${response.status}`)
 diff --git a/e2e/tests/prompt-suggestions.test.ts b/e2e/tests/prompt-suggestions.test.ts
 new file mode 100644
-index 00000000..44ac80ca
+index 0000000000000000000000000000000000000000..44ac80ca43881e5a746820ac5c695d93c489be5e
 --- /dev/null
 +++ b/e2e/tests/prompt-suggestions.test.ts
 @@ -0,0 +1,98 @@
@@ -1205,7 +1205,7 @@ index 00000000..44ac80ca
 +)
 diff --git a/services/slackbotv2/README.md b/services/slackbotv2/README.md
 new file mode 100644
-index 00000000..afef8ca3
+index 0000000000000000000000000000000000000000..afef8ca3559d7a66eb6ec2c6078402a78dd0a485
 --- /dev/null
 +++ b/services/slackbotv2/README.md
 @@ -0,0 +1,26 @@
@@ -1236,10 +1236,10 @@ index 00000000..afef8ca3
 +References: [Claude prompt suggestions](https://code.claude.com/docs/en/interactive-mode#prompt-suggestions),
 +[Slack suggested prompts](https://docs.slack.dev/reference/methods/assistant.threads.setSuggestedPrompts/).
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index deb938f9..64e4649c 100644
+index 57110161b8cda93e2d316587fe9a8e3589d12dc1..19c6ebef765da931ce0df4f8d2dd379b51065eda 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
-@@ -117,6 +117,12 @@ import {
+@@ -116,6 +116,12 @@ import {
  } from './slack-events'
  import { isSlackStopCommand } from './stop-command'
  import { handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError } from './user-input'
@@ -1252,7 +1252,7 @@ index deb938f9..64e4649c 100644
  import {
    createSteeringReactionController,
    type SteeringReactionAck,
-@@ -659,6 +665,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -662,6 +668,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
        threadId: thread.id
      }
      try {
@@ -1260,7 +1260,7 @@ index deb938f9..64e4649c 100644
        await interruptThreadExecution(thread, options, trace, 'agent_session_stopped')
      } catch {
        // Slack already shows the session as stopped, so say the stop may
-@@ -849,6 +856,7 @@ async function handleSlackMessageHandoff(
+@@ -868,6 +875,7 @@ async function handleSlackMessageHandoff(
    let assistantStatus = Promise.resolve(false)
    let syncInput: SyncThreadMessageInput | undefined
    try {
@@ -1268,7 +1268,7 @@ index deb938f9..64e4649c 100644
      // Only a mention can stop a run; an accepted unmentioned "stop that"
      // steers it like any other message.
      if (!input.proactive && await handleStopCommand(thread, message, input.options, input.trigger)) {
-@@ -2485,6 +2493,10 @@ async function syncThreadMessageToSession(
+@@ -2723,6 +2731,10 @@ async function syncThreadMessageToSession(
      latestExecutedMessageIds.add(serializedMessage.id)
      const steeringReactionAck = input.steeringReactionAck
      forwardInput.executionId = execution.execution_id
@@ -1279,7 +1279,7 @@ index deb938f9..64e4649c 100644
      if (stopRequestedFor(latest, message)) {
        // The stop landed while execute was in flight. Interrupt in the
        // background; the live render shows the interrupted result.
-@@ -2874,7 +2886,8 @@ async function renderExecutionAttempt(
+@@ -3127,7 +3139,8 @@ async function renderExecutionAttempt(
        trace,
        assistantStatusVisible,
        stopBlocks,
@@ -1289,7 +1289,7 @@ index deb938f9..64e4649c 100644
      )
      rendered = true
      outcome = 'complete'
-@@ -3627,7 +3640,8 @@ async function recoverRenderObligation(
+@@ -3880,7 +3893,8 @@ async function recoverRenderObligation(
        obligation.message,
        options,
        trace,
@@ -1299,7 +1299,7 @@ index deb938f9..64e4649c 100644
      )
      rendered = true
      renderOutcome = 'complete'
-@@ -3917,8 +3931,10 @@ async function renderExecutionStream(
+@@ -4170,8 +4184,10 @@ async function renderExecutionStream(
     * caller delivers it once it knows how the render ended, so a divergence
     * reconcile or a failed stream neither duplicates nor drops the card.
     */
@@ -1311,7 +1311,7 @@ index deb938f9..64e4649c 100644
    const promptText = slackMessagePromptText(message)
    if (isPlainTextOnlyRequest(promptText)) {
      await renderPlainTextExecutionStream(
-@@ -4002,8 +4018,10 @@ async function renderRecoveredExecutionStream(
+@@ -4252,8 +4268,10 @@ async function renderRecoveredExecutionStream(
    options: SlackbotV2Options,
    trace?: SlackbotV2Trace,
    /** See renderExecutionStream: the caller delivers the captured card. */
@@ -1325,7 +1325,7 @@ index deb938f9..64e4649c 100644
      await renderPlainTextExecutionStream(thread, stream, message, options, trace)
 diff --git a/services/slackbotv2/src/prompt-suggestions.ts b/services/slackbotv2/src/prompt-suggestions.ts
 new file mode 100644
-index 00000000..53e070fe
+index 0000000000000000000000000000000000000000..53e070fe44d6bb02b6656f44607852240221c0e6
 --- /dev/null
 +++ b/services/slackbotv2/src/prompt-suggestions.ts
 @@ -0,0 +1,214 @@
@@ -1544,10 +1544,10 @@ index 00000000..53e070fe
 +  options.logger?.warn('slackbotv2_prompt_suggestions_failed', { error: errorMessage(error) })
 +}
 diff --git a/services/slackbotv2/src/server.ts b/services/slackbotv2/src/server.ts
-index 5a856305..0ec3d430 100644
+index 0a39f1baa89ec1a6ee4e757cfeafc4cd244d0d0c..2a50cf789c1dc456843ee67b1936f9dc52418bf5 100644
 --- a/services/slackbotv2/src/server.ts
 +++ b/services/slackbotv2/src/server.ts
-@@ -61,6 +61,7 @@ const options: SlackbotV2Options = {
+@@ -66,6 +66,7 @@ const options: SlackbotV2Options = {
    channelUserPolicy: parseChannelUserPolicy(process.env.SLACKBOTV2_CHANNEL_USER_POLICY),
    apiUrl,
    agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
@@ -1555,7 +1555,7 @@ index 5a856305..0ec3d430 100644
    apiKey: optionalEnv('SLACKBOT_API_KEY'),
    assistantStatus: optionalEnv('SLACKBOTV2_ASSISTANT_STATUS'),
    activitySummaryStatusEnabled: booleanEnv('SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED', false),
-@@ -154,6 +155,7 @@ console.log(
+@@ -160,6 +161,7 @@ console.log(
      event: 'slackbotv2_started',
      service: 'slackbotv2',
      agent_view_enabled: options.agentViewEnabled,
@@ -1564,7 +1564,7 @@ index 5a856305..0ec3d430 100644
      auto_join_created_channels_enabled: options.autoJoinCreatedChannels,
      message_overrides_strategy: messageOverridesStrategyMode,
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 2674891e..e91d7306 100644
+index 059b1cb057919f955195c9ed467bb4a9fafe8931..12da54004dca1961a9947702798995c826b129b7 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -1581,6 +1581,11 @@ async function executeSession(
@@ -1580,10 +1580,10 @@ index 2674891e..e91d7306 100644
          ...(metadataHarnessType ? { harness_type: metadataHarnessType } : {})
        },
 diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
-index 3883e2f5..d06b8d4c 100644
+index db369c9f961fb705f9541b268c01a6f20eee8c86..04e5f013e542bbd4672e9c4e5d96e4b8196341a9 100644
 --- a/services/slackbotv2/src/types.ts
 +++ b/services/slackbotv2/src/types.ts
-@@ -169,6 +169,8 @@ export type SlackbotV2Options = {
+@@ -171,6 +171,8 @@ export type SlackbotV2Options = {
    apiUrl: string
    /** Enable Slack's Agent messaging experience. Must match the app manifest. */
    agentViewEnabled?: boolean
@@ -1593,7 +1593,7 @@ index 3883e2f5..d06b8d4c 100644
    /**
     * When enabled, session.activity_summary events update Slack's assistant
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 93965a3e..b8a2c7d1 100644
+index 728e5d03b5859416c4f7bedc5cfb2b0ce09a64f3..4da76387986bb96f34a70c41d8bb2b196e3c6cc8 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -254,6 +254,47 @@ describe('slackbotv2', () => {
@@ -1646,7 +1646,7 @@ index 93965a3e..b8a2c7d1 100644
      const parent = await postUserMessage('Channel context.')
 diff --git a/services/slackbotv2/test/prompt-suggestions.test.ts b/services/slackbotv2/test/prompt-suggestions.test.ts
 new file mode 100644
-index 00000000..0a90870b
+index 0000000000000000000000000000000000000000..0a90870b9d413d33974d392c050849f308418ffe
 --- /dev/null
 +++ b/services/slackbotv2/test/prompt-suggestions.test.ts
 @@ -0,0 +1,231 @@
@@ -1882,7 +1882,7 @@ index 00000000..0a90870b
 +  })
 +})
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index cb8fc9ce..dc89819e 100644
+index 374d5579ebed49291dceb6321ef90b548af7d4fc..e5554ec27f0201abc41b36722c088e40f503e337 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -178,6 +178,27 @@ describe('native question deployment admission', () => {

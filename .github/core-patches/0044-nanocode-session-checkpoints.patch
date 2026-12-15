@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5bb58db..158899c 100644
+index 4eba1dc47525c64f87b5bd602726ba48046330b3..e4a993d85507a2f582a426c04d7d78ca1f66d139 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -611,8 +611,8 @@ dependencies = [
+@@ -614,8 +614,8 @@ dependencies = [
   "nanocode-executor",
   "nanocode-http",
   "nanocode-image",
@@ -12,7 +12,7 @@ index 5bb58db..158899c 100644
   "nanocode-types-core",
   "opentelemetry",
   "opentelemetry_sdk",
-@@ -1692,7 +1692,7 @@ dependencies = [
+@@ -1706,7 +1706,7 @@ dependencies = [
  [[package]]
  name = "djs-core"
  version = "0.0.0"
@@ -21,7 +21,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "djs-libm",
  ]
-@@ -1700,7 +1700,7 @@ dependencies = [
+@@ -1714,7 +1714,7 @@ dependencies = [
  [[package]]
  name = "djs-embed"
  version = "0.1.1"
@@ -30,7 +30,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "djs-core",
   "djs-prelude",
-@@ -1709,12 +1709,12 @@ dependencies = [
+@@ -1723,12 +1723,12 @@ dependencies = [
  [[package]]
  name = "djs-libm"
  version = "0.0.0"
@@ -45,7 +45,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "djs-core",
  ]
-@@ -1938,6 +1938,18 @@ dependencies = [
+@@ -1953,6 +1953,18 @@ dependencies = [
   "once_cell",
  ]
  
@@ -64,7 +64,7 @@ index 5bb58db..158899c 100644
  [[package]]
  name = "fancy-regex"
  version = "0.11.0"
-@@ -3169,10 +3181,11 @@ dependencies = [
+@@ -3177,10 +3189,11 @@ dependencies = [
  
  [[package]]
  name = "libsqlite3-sys"
@@ -78,7 +78,7 @@ index 5bb58db..158899c 100644
   "pkg-config",
   "vcpkg",
  ]
-@@ -3418,7 +3431,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+@@ -3454,7 +3467,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
  [[package]]
  name = "nanocode"
  version = "0.7.0"
@@ -87,7 +87,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-agent",
   "nanocode-agent-config",
-@@ -3427,12 +3440,17 @@ dependencies = [
+@@ -3463,12 +3476,17 @@ dependencies = [
   "nanocode-backend-antigravity",
   "nanocode-backend-claude",
   "nanocode-backend-codex",
@@ -106,7 +106,7 @@ index 5bb58db..158899c 100644
   "nanocode-subagents",
   "nanocode-tool-host",
   "nanocode-tool-runtime",
-@@ -3443,7 +3461,7 @@ dependencies = [
+@@ -3479,7 +3497,7 @@ dependencies = [
  [[package]]
  name = "nanocode-agent"
  version = "0.7.0"
@@ -115,7 +115,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-agent-config",
   "nanocode-agent-core",
-@@ -3453,13 +3471,12 @@ dependencies = [
+@@ -3489,13 +3507,12 @@ dependencies = [
   "nanocode-gatelog",
   "nanocode-gates",
   "nanocode-platform",
@@ -130,7 +130,7 @@ index 5bb58db..158899c 100644
   "serde",
   "serde_json",
  ]
-@@ -3467,20 +3484,26 @@ dependencies = [
+@@ -3503,20 +3520,26 @@ dependencies = [
  [[package]]
  name = "nanocode-agent-config"
  version = "0.7.0"
@@ -159,7 +159,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-agent-types",
   "nanocode-hedge",
-@@ -3496,17 +3519,18 @@ dependencies = [
+@@ -3532,17 +3555,18 @@ dependencies = [
  [[package]]
  name = "nanocode-agent-host"
  version = "0.7.0"
@@ -180,7 +180,7 @@ index 5bb58db..158899c 100644
   "nanocode-sync",
   "nanocode-tool-contracts",
   "nanocode-tool-host",
-@@ -3519,7 +3543,7 @@ dependencies = [
+@@ -3555,7 +3579,7 @@ dependencies = [
  [[package]]
  name = "nanocode-agent-types"
  version = "0.7.0"
@@ -189,7 +189,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-tool-contracts",
   "nanocode-types-core",
-@@ -3530,7 +3554,7 @@ dependencies = [
+@@ -3566,7 +3590,7 @@ dependencies = [
  [[package]]
  name = "nanocode-audio"
  version = "0.7.0"
@@ -198,7 +198,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-sync",
-@@ -3541,13 +3565,15 @@ dependencies = [
+@@ -3577,13 +3601,15 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-antigravity"
  version = "0.7.0"
@@ -215,7 +215,7 @@ index 5bb58db..158899c 100644
   "nanocode-home",
   "nanocode-http",
   "nanocode-platform",
-@@ -3564,7 +3590,7 @@ dependencies = [
+@@ -3600,7 +3626,7 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-antigravity-client"
  version = "0.7.0"
@@ -224,7 +224,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-bytes",
   "nanocode-digest",
-@@ -3584,7 +3610,7 @@ dependencies = [
+@@ -3620,7 +3646,7 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-antigravity-tools"
  version = "0.7.0"
@@ -233,7 +233,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-platform",
   "nanocode-process-contracts",
-@@ -3595,8 +3621,9 @@ dependencies = [
+@@ -3631,8 +3657,9 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-claude"
  version = "0.7.0"
@@ -244,7 +244,7 @@ index 5bb58db..158899c 100644
   "nanocode-agent-config",
   "nanocode-agent-core",
   "nanocode-backend-claude-client",
-@@ -3622,6 +3649,7 @@ dependencies = [
+@@ -3658,6 +3685,7 @@ dependencies = [
   "nanocode-trace",
   "nanocode-types",
   "nanocode-url",
@@ -252,7 +252,7 @@ index 5bb58db..158899c 100644
   "serde",
   "serde_json",
  ]
-@@ -3629,11 +3657,12 @@ dependencies = [
+@@ -3665,11 +3693,12 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-claude-client"
  version = "0.7.0"
@@ -266,7 +266,7 @@ index 5bb58db..158899c 100644
   "nanocode-digest",
   "nanocode-executor",
   "nanocode-home",
-@@ -3646,6 +3675,7 @@ dependencies = [
+@@ -3682,6 +3711,7 @@ dependencies = [
   "nanocode-trace",
   "nanocode-types-core",
   "nanocode-url",
@@ -274,7 +274,7 @@ index 5bb58db..158899c 100644
   "serde",
   "serde_json",
   "unicode-normalization 0.1.25",
-@@ -3654,7 +3684,7 @@ dependencies = [
+@@ -3690,7 +3720,7 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-claude-tools"
  version = "0.7.0"
@@ -283,7 +283,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-home",
   "nanocode-image",
-@@ -3670,7 +3700,7 @@ dependencies = [
+@@ -3706,7 +3736,7 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-codex"
  version = "0.7.0"
@@ -292,7 +292,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-agent-config",
   "nanocode-agent-core",
-@@ -3703,13 +3733,14 @@ dependencies = [
+@@ -3739,13 +3769,14 @@ dependencies = [
  [[package]]
  name = "nanocode-backend-codex-client"
  version = "0.7.0"
@@ -308,7 +308,7 @@ index 5bb58db..158899c 100644
   "nanocode-digest",
   "nanocode-executor",
   "nanocode-hedge",
-@@ -3733,7 +3764,7 @@ dependencies = [
+@@ -3769,7 +3800,7 @@ dependencies = [
  [[package]]
  name = "nanocode-board"
  version = "0.7.0"
@@ -317,7 +317,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-board-fold",
   "nanocode-cost-fold",
-@@ -3750,7 +3781,7 @@ dependencies = [
+@@ -3786,7 +3817,7 @@ dependencies = [
  [[package]]
  name = "nanocode-board-fold"
  version = "0.7.0"
@@ -326,7 +326,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-durability-core",
   "nanocode-machine",
-@@ -3762,17 +3793,28 @@ dependencies = [
+@@ -3798,17 +3829,28 @@ dependencies = [
  [[package]]
  name = "nanocode-bytes"
  version = "0.7.0"
@@ -357,7 +357,7 @@ index 5bb58db..158899c 100644
   "nanocode-code-mode-engine",
   "nanocode-digest",
   "nanocode-image",
-@@ -3783,6 +3825,7 @@ dependencies = [
+@@ -3819,6 +3861,7 @@ dependencies = [
   "nanocode-tools",
   "nanocode-trace",
   "nanocode-types-core",
@@ -365,7 +365,7 @@ index 5bb58db..158899c 100644
   "serde",
   "serde_json",
  ]
-@@ -3790,9 +3833,10 @@ dependencies = [
+@@ -3826,9 +3869,10 @@ dependencies = [
  [[package]]
  name = "nanocode-code-mode-engine"
  version = "0.7.0"
@@ -377,7 +377,7 @@ index 5bb58db..158899c 100644
   "nanocode-compression",
   "nanocode-digest",
   "nanocode-executor",
-@@ -3808,7 +3852,7 @@ dependencies = [
+@@ -3844,7 +3888,7 @@ dependencies = [
  [[package]]
  name = "nanocode-compression"
  version = "0.7.0"
@@ -386,7 +386,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-sys",
  ]
-@@ -3816,17 +3860,27 @@ dependencies = [
+@@ -3852,17 +3896,27 @@ dependencies = [
  [[package]]
  name = "nanocode-cost-fold"
  version = "0.7.0"
@@ -416,7 +416,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-sys",
  ]
-@@ -3834,7 +3888,7 @@ dependencies = [
+@@ -3870,7 +3924,7 @@ dependencies = [
  [[package]]
  name = "nanocode-dispatch"
  version = "0.7.0"
@@ -425,7 +425,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-board-fold",
  ]
-@@ -3842,7 +3896,7 @@ dependencies = [
+@@ -3878,7 +3932,7 @@ dependencies = [
  [[package]]
  name = "nanocode-dispatcher"
  version = "0.7.0"
@@ -434,7 +434,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-board",
   "nanocode-dispatch",
-@@ -3852,7 +3906,7 @@ dependencies = [
+@@ -3888,7 +3942,7 @@ dependencies = [
  [[package]]
  name = "nanocode-durability"
  version = "0.7.0"
@@ -443,7 +443,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-agent-core",
   "nanocode-durability-core",
-@@ -3867,7 +3921,7 @@ dependencies = [
+@@ -3903,7 +3957,7 @@ dependencies = [
  [[package]]
  name = "nanocode-durability-core"
  version = "0.7.0"
@@ -452,7 +452,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-platform",
-@@ -3880,7 +3934,7 @@ dependencies = [
+@@ -3916,7 +3970,7 @@ dependencies = [
  [[package]]
  name = "nanocode-executor"
  version = "0.7.0"
@@ -461,7 +461,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-io",
   "nanocode-sys",
-@@ -3889,7 +3943,7 @@ dependencies = [
+@@ -3925,7 +3979,7 @@ dependencies = [
  [[package]]
  name = "nanocode-gatelog"
  version = "0.7.0"
@@ -470,7 +470,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-durability-core",
-@@ -3903,26 +3957,30 @@ dependencies = [
+@@ -3939,26 +3993,30 @@ dependencies = [
  [[package]]
  name = "nanocode-gates"
  version = "0.7.0"
@@ -504,7 +504,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "graviola",
   "nanocode-digest",
-@@ -3937,7 +3995,7 @@ dependencies = [
+@@ -3973,7 +4031,7 @@ dependencies = [
  [[package]]
  name = "nanocode-hedge"
  version = "0.7.0"
@@ -513,7 +513,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-platform",
   "nanocode-sync",
-@@ -3947,10 +4005,11 @@ dependencies = [
+@@ -3983,10 +4041,11 @@ dependencies = [
  [[package]]
  name = "nanocode-home"
  version = "0.7.0"
@@ -526,7 +526,7 @@ index 5bb58db..158899c 100644
   "nanocode-sys",
   "serde",
  ]
-@@ -3958,7 +4017,7 @@ dependencies = [
+@@ -3994,7 +4053,7 @@ dependencies = [
  [[package]]
  name = "nanocode-http"
  version = "0.7.0"
@@ -535,7 +535,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-bytes",
   "nanocode-compression",
-@@ -3977,7 +4036,7 @@ dependencies = [
+@@ -4013,7 +4072,7 @@ dependencies = [
  [[package]]
  name = "nanocode-image"
  version = "0.7.0"
@@ -544,7 +544,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "memchr",
   "nanocode-compression",
-@@ -3996,7 +4055,7 @@ dependencies = [
+@@ -4032,7 +4091,7 @@ dependencies = [
  [[package]]
  name = "nanocode-io"
  version = "0.7.0"
@@ -553,7 +553,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-sys",
  ]
-@@ -4004,15 +4063,27 @@ dependencies = [
+@@ -4040,15 +4099,27 @@ dependencies = [
  [[package]]
  name = "nanocode-jpeg"
  version = "0.7.0"
@@ -583,7 +583,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-trace",
  ]
-@@ -4020,12 +4091,12 @@ dependencies = [
+@@ -4056,12 +4127,12 @@ dependencies = [
  [[package]]
  name = "nanocode-macro-support"
  version = "0.7.0"
@@ -598,7 +598,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "memchr",
   "nanocode-digest",
-@@ -4037,10 +4108,26 @@ dependencies = [
+@@ -4073,10 +4144,26 @@ dependencies = [
   "serde_json",
  ]
  
@@ -626,7 +626,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-executor",
   "nanocode-http",
-@@ -4058,7 +4145,7 @@ dependencies = [
+@@ -4094,7 +4181,7 @@ dependencies = [
  [[package]]
  name = "nanocode-mcp-tools"
  version = "0.7.0"
@@ -635,7 +635,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-executor",
-@@ -4066,6 +4153,7 @@ dependencies = [
+@@ -4102,6 +4189,7 @@ dependencies = [
   "nanocode-http",
   "nanocode-io",
   "nanocode-mcp",
@@ -643,7 +643,7 @@ index 5bb58db..158899c 100644
   "nanocode-mcp-http",
   "nanocode-platform",
   "nanocode-process",
-@@ -4074,7 +4162,6 @@ dependencies = [
+@@ -4110,7 +4198,6 @@ dependencies = [
   "nanocode-tool-provider",
   "nanocode-tools",
   "nanocode-trace",
@@ -651,7 +651,7 @@ index 5bb58db..158899c 100644
   "nanocode-types",
   "serde",
   "serde_json",
-@@ -4083,12 +4170,12 @@ dependencies = [
+@@ -4119,12 +4206,12 @@ dependencies = [
  [[package]]
  name = "nanocode-partitions"
  version = "0.7.0"
@@ -666,7 +666,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-executor",
-@@ -4100,7 +4187,7 @@ dependencies = [
+@@ -4136,7 +4223,7 @@ dependencies = [
  [[package]]
  name = "nanocode-png"
  version = "0.7.0"
@@ -675,7 +675,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-compression",
  ]
-@@ -4108,7 +4195,7 @@ dependencies = [
+@@ -4144,7 +4231,7 @@ dependencies = [
  [[package]]
  name = "nanocode-process"
  version = "0.7.0"
@@ -684,7 +684,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-executor",
   "nanocode-home",
-@@ -4124,7 +4211,7 @@ dependencies = [
+@@ -4160,7 +4247,7 @@ dependencies = [
  [[package]]
  name = "nanocode-process-contracts"
  version = "0.7.0"
@@ -693,7 +693,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-home",
   "serde",
-@@ -4134,9 +4221,10 @@ dependencies = [
+@@ -4170,9 +4257,10 @@ dependencies = [
  [[package]]
  name = "nanocode-schema"
  version = "0.7.0"
@@ -705,7 +705,7 @@ index 5bb58db..158899c 100644
   "nanocode-sys",
   "nanocode-url",
   "serde",
-@@ -4147,7 +4235,7 @@ dependencies = [
+@@ -4183,7 +4271,7 @@ dependencies = [
  [[package]]
  name = "nanocode-scope"
  version = "0.7.0"
@@ -714,7 +714,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-durability-core",
-@@ -4159,54 +4247,38 @@ dependencies = [
+@@ -4195,54 +4283,38 @@ dependencies = [
  ]
  
  [[package]]
@@ -782,7 +782,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-agent-core",
   "nanocode-board",
-@@ -4226,7 +4298,7 @@ dependencies = [
+@@ -4262,7 +4334,7 @@ dependencies = [
  [[package]]
  name = "nanocode-sync"
  version = "0.7.0"
@@ -791,7 +791,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-executor",
   "nanocode-io",
-@@ -4238,7 +4310,7 @@ dependencies = [
+@@ -4274,7 +4346,7 @@ dependencies = [
  [[package]]
  name = "nanocode-sys"
  version = "0.7.0"
@@ -800,7 +800,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "djs-libm",
  ]
-@@ -4246,12 +4318,12 @@ dependencies = [
+@@ -4282,12 +4354,12 @@ dependencies = [
  [[package]]
  name = "nanocode-tempo"
  version = "0.7.0"
@@ -815,7 +815,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "graviola",
   "nanocode-io",
-@@ -4265,7 +4337,7 @@ dependencies = [
+@@ -4301,7 +4373,7 @@ dependencies = [
  [[package]]
  name = "nanocode-tool-contracts"
  version = "0.7.0"
@@ -824,7 +824,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-types-core",
   "serde",
-@@ -4275,7 +4347,7 @@ dependencies = [
+@@ -4311,7 +4383,7 @@ dependencies = [
  [[package]]
  name = "nanocode-tool-host"
  version = "0.7.0"
@@ -833,7 +833,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-code-mode",
   "nanocode-digest",
-@@ -4289,7 +4361,6 @@ dependencies = [
+@@ -4325,7 +4397,6 @@ dependencies = [
   "nanocode-tool-provider",
   "nanocode-tools",
   "nanocode-trace",
@@ -841,7 +841,7 @@ index 5bb58db..158899c 100644
   "nanocode-types",
   "nanocode-types-core",
   "serde",
-@@ -4299,7 +4370,7 @@ dependencies = [
+@@ -4335,7 +4406,7 @@ dependencies = [
  [[package]]
  name = "nanocode-tool-provider"
  version = "0.7.0"
@@ -850,7 +850,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-home",
   "nanocode-tool-contracts",
-@@ -4309,9 +4380,10 @@ dependencies = [
+@@ -4345,9 +4416,10 @@ dependencies = [
  [[package]]
  name = "nanocode-tool-runtime"
  version = "0.7.0"
@@ -862,7 +862,7 @@ index 5bb58db..158899c 100644
   "nanocode-durability-core",
   "nanocode-executor",
   "nanocode-home",
-@@ -4336,7 +4408,7 @@ dependencies = [
+@@ -4372,7 +4444,7 @@ dependencies = [
  [[package]]
  name = "nanocode-tools"
  version = "0.7.0"
@@ -871,7 +871,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-tool-contracts",
   "nanocode-tools-macros",
-@@ -4347,7 +4419,7 @@ dependencies = [
+@@ -4383,7 +4455,7 @@ dependencies = [
  [[package]]
  name = "nanocode-tools-macros"
  version = "0.7.0"
@@ -880,7 +880,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-macro-support",
  ]
-@@ -4355,7 +4427,7 @@ dependencies = [
+@@ -4391,7 +4463,7 @@ dependencies = [
  [[package]]
  name = "nanocode-trace"
  version = "0.7.0"
@@ -889,7 +889,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-sys",
  ]
-@@ -4363,7 +4435,7 @@ dependencies = [
+@@ -4399,7 +4471,7 @@ dependencies = [
  [[package]]
  name = "nanocode-turnlog"
  version = "0.7.0"
@@ -898,7 +898,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-compression",
   "nanocode-digest",
-@@ -4372,7 +4444,7 @@ dependencies = [
+@@ -4408,7 +4480,7 @@ dependencies = [
   "nanocode-platform",
   "nanocode-sync",
   "nanocode-sys",
@@ -907,7 +907,7 @@ index 5bb58db..158899c 100644
   "serde",
   "serde_json",
  ]
-@@ -4380,7 +4452,7 @@ dependencies = [
+@@ -4416,7 +4488,7 @@ dependencies = [
  [[package]]
  name = "nanocode-types"
  version = "0.7.0"
@@ -916,7 +916,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-platform",
   "nanocode-sync",
-@@ -4393,7 +4465,7 @@ dependencies = [
+@@ -4429,7 +4501,7 @@ dependencies = [
  [[package]]
  name = "nanocode-types-core"
  version = "0.7.0"
@@ -925,7 +925,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-sys",
   "serde",
-@@ -4403,12 +4475,12 @@ dependencies = [
+@@ -4439,12 +4511,12 @@ dependencies = [
  [[package]]
  name = "nanocode-url"
  version = "0.7.0"
@@ -940,7 +940,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-sys",
  ]
-@@ -4416,7 +4488,7 @@ dependencies = [
+@@ -4452,7 +4524,7 @@ dependencies = [
  [[package]]
  name = "nanocode-websocket"
  version = "0.7.0"
@@ -949,7 +949,7 @@ index 5bb58db..158899c 100644
  dependencies = [
   "nanocode-digest",
   "nanocode-executor",
-@@ -4431,13 +4503,12 @@ dependencies = [
+@@ -4467,13 +4539,12 @@ dependencies = [
  [[package]]
  name = "nanocode-workspace-fs"
  version = "0.7.0"
@@ -964,7 +964,7 @@ index 5bb58db..158899c 100644
   "nanocode-sync",
   "nanocode-sys",
   "serde_json",
-@@ -4446,7 +4517,7 @@ dependencies = [
+@@ -4482,7 +4553,7 @@ dependencies = [
  [[package]]
  name = "nanocode-zstd"
  version = "0.7.0"
@@ -973,7 +973,7 @@ index 5bb58db..158899c 100644
  
  [[package]]
  name = "nix"
-@@ -5590,58 +5661,6 @@ dependencies = [
+@@ -5620,58 +5691,6 @@ dependencies = [
   "syn 2.0.119",
  ]
  
@@ -1032,7 +1032,7 @@ index 5bb58db..158899c 100644
  [[package]]
  name = "psm"
  version = "0.1.32"
-@@ -6173,6 +6192,31 @@ dependencies = [
+@@ -6186,6 +6205,31 @@ dependencies = [
   "zeroize",
  ]
  
@@ -1063,8 +1063,8 @@ index 5bb58db..158899c 100644
 +
  [[package]]
  name = "rustc-hash"
- version = "2.1.3"
-@@ -6752,6 +6796,18 @@ dependencies = [
+ version = "2.1.4"
+@@ -6786,6 +6830,18 @@ dependencies = [
   "thiserror 2.0.21",
  ]
  
@@ -1083,7 +1083,7 @@ index 5bb58db..158899c 100644
  [[package]]
  name = "sqlx"
  version = "0.9.1"
-@@ -7665,7 +7721,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+@@ -7723,7 +7779,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
  [[package]]
  name = "unicode-normalization"
  version = "0.1.25"
@@ -1093,7 +1093,7 @@ index 5bb58db..158899c 100644
  [[package]]
  name = "unicode-normalization"
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index 57c0ad6..d145d07 100644
+index 57c0ad68fad5c1274005a6a532887f54eb09ef10..d145d0763450e3ba2dc53bf4c864aa701cba2c04 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -16,13 +16,13 @@ centaur-telemetry.workspace = true
@@ -1118,7 +1118,7 @@ index 57c0ad6..d145d07 100644
  opentelemetry_sdk.workspace = true
  reqwest.workspace = true
 diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
-index b2653fc..8916917 100644
+index 1b3690445be91cc2fd761cf1a892cfc205878434..6333543b84bafd606848c018a97b02f139603150 100644
 --- a/crates/centaur-brain/src/codemode.rs
 +++ b/crates/centaur-brain/src/codemode.rs
 @@ -28,7 +28,6 @@ use centaur_codemode_protocol::{
@@ -1129,7 +1129,7 @@ index b2653fc..8916917 100644
  };
  use reqwest::StatusCode;
  use serde::{Deserialize, Serialize};
-@@ -132,19 +131,6 @@ impl Kind {
+@@ -132,22 +131,6 @@ impl Kind {
      }
  }
  
@@ -1144,12 +1144,15 @@ index b2653fc..8916917 100644
 -        .declare(tools::SEARCH, EffectClass::None)
 -        .declare(tools::LOAD, EffectClass::None)
 -        .declare(tools::EXECUTE, EffectClass::External)
+-        .declare("list_agents", EffectClass::None)
+-        .declare("wait_agent", EffectClass::None)
+-        .declare("list_models", EffectClass::None)
 -}
 -
  /// Calls the executor for every thread's tools.
  pub struct CodeMode {
      endpoints: Endpoints,
-@@ -386,8 +372,7 @@ pub struct CentaurTool {
+@@ -389,8 +372,7 @@ pub struct CentaurTool {
  }
  
  /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
@@ -1159,7 +1162,7 @@ index b2653fc..8916917 100644
  #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
  pub struct TurnToken {
      #[serde(default, skip_serializing_if = "Option::is_none")]
-@@ -444,7 +429,7 @@ pub trait Turns: Send + Sync {
+@@ -449,7 +431,7 @@ pub trait Turns: Send + Sync {
      fn running(&self) -> RunningFuture<'_>;
  }
  
@@ -1168,7 +1171,7 @@ index b2653fc..8916917 100644
      fn running(&self) -> RunningFuture<'_> {
          Box::pin(async move {
              #[derive(Default, Deserialize)]
-@@ -966,37 +951,6 @@ pub(crate) mod tests {
+@@ -973,37 +955,6 @@ pub(crate) mod tests {
          assert!(seen.lock().unwrap().is_empty());
      }
  
@@ -1207,7 +1210,7 @@ index b2653fc..8916917 100644
      fn code_mode_must_be_fully_configured() {
          let (_, public) = keys::pair();
 diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
-index 6a29873..b0a73a9 100644
+index 6a29873151b8891b6d8f9776b0e14ed3fec65ab3..b0a73a9f9c7b1e557d92bd5ad5dea6a53ba87921 100644
 --- a/crates/centaur-brain/src/hands.rs
 +++ b/crates/centaur-brain/src/hands.rs
 @@ -16,9 +16,8 @@ use std::{
@@ -1246,8 +1249,21 @@ index 6a29873..b0a73a9 100644
  /// The brain's hand configuration, from its environment.
  pub fn from_env() -> Result<Option<Arc<Hands>>, Error> {
      let Some(base_url) = std::env::var(URL_ENV)
+diff --git a/crates/centaur-brain/src/prompts/base.md b/crates/centaur-brain/src/prompts/base.md
+index 70c1d756d77937a6a80e17359e0b4f14a0a343f6..80cc75d9227d46d1ba1f0326923ac7337991fc6c 100644
+--- a/crates/centaur-brain/src/prompts/base.md
++++ b/crates/centaur-brain/src/prompts/base.md
+@@ -38,8 +38,3 @@
+ |Do not post replies with `slack.send_message`, `discord.post_message`, `linear.add_comment`, or similar functions unless explicitly asked. When the chat-surface note says Centaur delivers or posts your reply, it does so itself.
+ |For a mutating external action, the first successful response is authoritative. Do not repeat a mutation to get cleaner output. If a retry could duplicate state, explain the risk and ask first.
+ |When a task matches a Centaur skill, `tools.centaur_skills.read` returns its instructions and `tools.centaur_skills.search` finds skills not listed under [Console skills], if that connector is available. Skills never expand tool or credential grants.
+-
+-[Subagents]
+-|You can delegate independent, multi-step investigations or parallel workstreams to specialist subagents with `spawn_agent`, coordinate them with `send_agent_message`, `list_agents`, `wait_agent`, `interrupt_agent`, and `close_agent`.
+-|Subagents start without your conversation history, so give each one a self-contained task and clear output contract. They share this conversation's connectors and hand.
+-|For simple parallel connector lookups, prefer `Promise.all` inside one Code Mode cell rather than spawning a subagent per call.
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 7cc0344..ab0bfd6 100644
+index 0b5e4107071725e395d8de1b13348ae52758b9c0..620576a14d7287aca418cf097877ea0190b3722e 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -24,7 +24,7 @@ use crate::{
@@ -1259,7 +1275,7 @@ index 7cc0344..ab0bfd6 100644
  };
  
  /// Re-read the log at least this often, in case a wake-up was missed.
-@@ -217,11 +217,7 @@ async fn submit(
+@@ -225,11 +225,7 @@ async fn submit(
              "reasoning": submitted.reasoning,
          }))
          .into_response(),
@@ -1272,7 +1288,7 @@ index 7cc0344..ab0bfd6 100644
          None => unavailable(),
      }
  }
-@@ -289,7 +285,7 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
+@@ -298,7 +294,7 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
              "queued": status.queued,
          }))
          .into_response(),
@@ -1281,7 +1297,7 @@ index 7cc0344..ab0bfd6 100644
          None => unavailable(),
      }
  }
-@@ -305,7 +301,7 @@ async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>
+@@ -314,7 +310,7 @@ async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>
              "request_id": request_id,
          }))
          .into_response(),
@@ -1290,7 +1306,7 @@ index 7cc0344..ab0bfd6 100644
          None => unavailable(),
      }
  }
-@@ -460,6 +456,16 @@ async fn ask<T>(
+@@ -469,6 +465,16 @@ async fn ask<T>(
      answer.await.ok()
  }
  
@@ -1307,11 +1323,237 @@ index 7cc0344..ab0bfd6 100644
  fn error(status: StatusCode, message: &str) -> Response {
      (status, Json(json!({"error": message}))).into_response()
  }
+@@ -1178,7 +1184,7 @@ mod tests {
+                 tool_names.push(tool["name"].as_str().unwrap_or_default().to_owned());
+             }
+         }
+-        // Code Mode + nanocode subagent tools: no nanocode `exec`.
++        // Exactly the Code Mode tools: no nanocode `exec`, no subagents.
+         tool_names.sort();
+         assert_eq!(
+             tool_names,
+@@ -1186,13 +1192,6 @@ mod tests {
+                 "centaur_catalog_load",
+                 "centaur_catalog_search",
+                 "centaur_execute",
+-                "close_agent",
+-                "interrupt_agent",
+-                "list_agents",
+-                "send_agent_message",
+-                "spawn_agent",
+-                "submit_result",
+-                "wait_agent",
+             ],
+         );
+         assert!(
+@@ -1606,7 +1605,7 @@ mod tests {
+             })
+             .unwrap_or_default();
+         assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+-        assert!(tools.contains(&"spawn_agent"), "{tools:?}");
++        assert!(!tools.contains(&"spawn_agent"), "{tools:?}");
+         assert!(
+             !request["messages"]
+                 .to_string()
+@@ -1816,192 +1815,13 @@ mod tests {
+             centaur_codemode_protocol::tools::EXECUTE,
+             centaur_codemode_protocol::tools::LOAD,
+             centaur_codemode_protocol::tools::SEARCH,
+-            "close_agent",
+-            "interrupt_agent",
+-            "list_agents",
+-            "send_agent_message",
+-            "spawn_agent",
+-            "submit_result",
+-            "wait_agent",
+         ];
+         expected.sort();
+         let mut actual = tool_names;
+         actual.sort();
+         assert_eq!(
+             actual, expected,
+-            "Antigravity turn must expose Code Mode and subagent tools"
+-        );
+-    }
+-
+-    /// A root turn can spawn a subagent, finish its first pass while the
+-    /// subagent runs a Code Mode cell (inheriting the root turn's token) and
+-    /// calls `submit_result`, and then synthesize the final answer in a
+-    /// continuation pass—producing one `turn/completed` and one
+-    /// `session.execution_completed`.
+-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+-    async fn a_turn_can_spawn_a_subagent_that_runs_a_cell_and_completes() {
+-        use crate::codemode::tests::{Seen, serve};
+-        use axum::extract::State;
+-
+-        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+-        type StatePair = (Bodies, std::sync::Arc<tokio::sync::Semaphore>);
+-
+-        let seen = Seen::default();
+-        let executor = serve(
+-            vec![(
+-                "/v1/exec",
+-                200,
+-                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
+-            )],
+-            &seen,
+-        )
+-        .await;
+-
+-        async fn responses(
+-            State((bodies, root_paused)): State<StatePair>,
+-            Json(body): Json<Value>,
+-        ) -> ([(&'static str, &'static str); 1], String) {
+-            bodies.lock().unwrap().push(body.clone());
+-            let input_str = body["input"].to_string();
+-            let is_subagent = input_str.contains("Act as a specialist subagent.");
+-            let outputs: Vec<&Value> = body["input"]
+-                .as_array()
+-                .into_iter()
+-                .flatten()
+-                .filter(|item| item["type"] == "function_call_output")
+-                .collect();
+-
+-            let usage = json!({
+-                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+-                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
+-                "total_tokens": 15
+-            });
+-            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+-            let msg_events = |id: &str, text: &str| {
+-                let part = json!({"type": "output_text", "text": text, "annotations": []});
+-                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
+-                vec![
+-                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+-                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+-                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
+-                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+-                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
+-                ]
+-            };
+-            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
+-                let call = json!({
+-                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
+-                    "name": name, "arguments": args.to_string()
+-                });
+-                vec![
+-                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+-                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+-                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+-                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
+-                ]
+-            };
+-
+-            let events = if is_subagent {
+-                if outputs.is_empty() {
+-                    // Hold the subagent until the root finishes its first pass,
+-                    // exercising the async `subagent-completion:...` continuation.
+-                    let _ = root_paused.acquire().await;
+-                    call_events(
+-                        "fc_sub_1",
+-                        "call_sub_cell",
+-                        "centaur_execute",
+-                        json!({"code": "return 42"}),
+-                    )
+-                } else if outputs.len() == 1 {
+-                    call_events(
+-                        "fc_sub_2",
+-                        "call_sub_submit",
+-                        "submit_result",
+-                        json!({"output": {"answer": 42}}),
+-                    )
+-                } else {
+-                    msg_events("msg_sub_done", "Submitted result.")
+-                }
+-            } else if input_str.contains("Subagent 1") {
+-                msg_events("msg_root_final", "Subagent answered 42.")
+-            } else if outputs.is_empty() {
+-                call_events(
+-                    "fc_root_1",
+-                    "call_root_spawn",
+-                    "spawn_agent",
+-                    json!({
+-                        "role": "researcher",
+-                        "task": "Compute 42 using centaur_execute",
+-                        "output_contract": {
+-                            "kind": "object",
+-                            "fields": [{"name": "answer", "schema": {"kind": "integer"}, "required": true}]
+-                        }
+-                    }),
+-                )
+-            } else {
+-                let gate = std::sync::Arc::clone(&root_paused);
+-                tokio::spawn(async move {
+-                    tokio::time::sleep(Duration::from_millis(50)).await;
+-                    gate.add_permits(1);
+-                });
+-                msg_events("msg_root_wait", "Waiting for researcher.")
+-            };
+-
+-            let stream = events
+-                .into_iter()
+-                .enumerate()
+-                .map(|(sequence, mut event)| {
+-                    event["sequence_number"] = json!(sequence);
+-                    format!(
+-                        "event: {}\ndata: {event}\n\n",
+-                        event["type"].as_str().unwrap()
+-                    )
+-                })
+-                .collect::<String>();
+-            ([("content-type", "text/event-stream")], stream)
+-        }
+-
+-        let bodies = Bodies::default();
+-        let root_paused = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+-        let router = Router::new()
+-            .route("/v1/responses", post(responses))
+-            .with_state((std::sync::Arc::clone(&bodies), root_paused));
+-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+-        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+-        tokio::spawn(async move { axum::serve(listener, router).await });
+-
+-        let brain = brain_with(&model_url, &executor, None).await;
+-        let thread = "slack:T:C:subagent";
+-        let (token, _) = brain.token(thread, now());
+-        let (status, body) = brain.submit(thread, "exe_sub", Some(&token)).await;
+-        assert_eq!(status, 200, "{body}");
+-
+-        let stream = events(&brain, thread, "exe_sub").await;
+-        let lines: Vec<Value> = stream
+-            .lines()
+-            .filter_map(|line| line.strip_prefix("data: "))
+-            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+-            .collect();
+-
+-        let turn_completed_count = lines
+-            .iter()
+-            .filter(|line| line["method"] == "turn/completed")
+-            .count();
+-        assert_eq!(turn_completed_count, 1, "{stream}");
+-        assert!(
+-            lines
+-                .iter()
+-                .any(|line| line["result_text"] == "Subagent answered 42."),
+-            "{stream}"
+-        );
+-
+-        let seen = seen.lock().unwrap();
+-        assert_eq!(seen.len(), 1);
+-        assert_eq!(seen[0].0, "/v1/exec");
+-        assert_eq!(seen[0].1, format!("Bearer {token}"));
+-        assert_eq!(
+-            seen[0].2,
+-            json!({"code": "return 42", "cell_id": "call_sub_cell"})
++            "Antigravity turn must expose only Code Mode tools"
+         );
+     }
+ 
 diff --git a/crates/centaur-brain/src/translate.rs b/crates/centaur-brain/src/translate.rs
-index 62e7f7b..5d6f94a 100644
+index bc9a487c0009170a60a2976e2566ed5a5136bc51..49487f318a07e683dd349c063f2a072db07b591d 100644
 --- a/crates/centaur-brain/src/translate.rs
 +++ b/crates/centaur-brain/src/translate.rs
-@@ -150,7 +150,11 @@ impl Turn {
+@@ -141,7 +141,11 @@ impl Turn {
          // A call the turn ended during never completes on its own.
          let mut out = Vec::new();
          let mut open = self.tool_calls.drain().collect::<Vec<_>>();
@@ -1324,7 +1566,7 @@ index 62e7f7b..5d6f94a 100644
          for (id, call) in open {
              let at_ms = call.started_at_ms;
              let item = self.tool_item(
-@@ -531,6 +535,27 @@ mod tests {
+@@ -548,6 +552,27 @@ mod tests {
          assert_eq!(item["error"]["message"], "Unknown or unavailable tool x.");
      }
  
@@ -1353,12 +1595,12 @@ index 62e7f7b..5d6f94a 100644
      fn a_turn_ending_mid_call_fails_the_call_first() {
          let (mut turn, _) = Turn::start("t", "turn-1", false);
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index cc67567..b3abad5 100644
+index c4713ca0892a4c80791fc68aed0ea31e0568dd89..330bae2bf3581b70ea5a9b8d66f2d64f04a3e885 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -20,25 +20,16 @@ use nanocode::{
      backend::Prompt,
-     claude::ClaudeEnvironment,
+     claude::{ClaudeEnvironment, ClaudeTools},
      durability::{
 -        Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
 +        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlStatement, TurnStatus,
@@ -1386,17 +1628,18 @@ index cc67567..b3abad5 100644
  use opentelemetry_sdk::trace::SdkTracer;
  use serde_json::{Map, Value, json, value::to_raw_value};
  use tokio::sync::{mpsc, oneshot, watch};
-@@ -60,9 +51,6 @@ pub const PAGE_LIMIT: usize = 500;
+@@ -60,10 +51,6 @@ pub const PAGE_LIMIT: usize = 500;
  /// How many times a turn interrupted by a crash is resumed before it fails,
  /// so a turn that crashes the brain cannot crash-loop it.
  const TURN_RESTARTS: u64 = 3;
 -/// The host record that commits the log up to a published event.
 -const DURABLE_KEY: &str = "centaur.durable";
+-const AS_OF_KEY: &str = "centaur.as_of";
 -
  type Error = Box<dyn std::error::Error + Send + Sync>;
  
  #[derive(Clone, Copy, clap::ValueEnum)]
-@@ -129,11 +117,11 @@ pub enum Command {
+@@ -131,11 +118,11 @@ pub enum Command {
          metadata: Option<Value>,
          /// Optional W3C `traceparent` header from the caller.
          traceparent: Option<String>,
@@ -1410,7 +1653,7 @@ index cc67567..b3abad5 100644
      },
      Page {
          thread: ThreadRef,
-@@ -142,7 +130,7 @@ pub enum Command {
+@@ -144,7 +131,7 @@ pub enum Command {
      },
      Status {
          thread: ThreadRef,
@@ -1419,7 +1662,7 @@ index cc67567..b3abad5 100644
      },
      /// Durably append a host-generated event (activity summary or progress
      /// update) to an open thread if `request_id` is still running.
-@@ -172,12 +160,22 @@ pub struct SubmitOutcome {
+@@ -174,12 +161,22 @@ pub struct SubmitOutcome {
  }
  
  #[derive(Debug)]
@@ -1443,7 +1686,7 @@ index cc67567..b3abad5 100644
  pub struct Page {
      pub session_id: String,
      pub events: Vec<LoggedEvent>,
-@@ -208,7 +206,7 @@ pub fn spawn(
+@@ -210,7 +207,7 @@ pub fn spawn(
  
  async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
      let brain = Arc::new(Brain {
@@ -1452,7 +1695,7 @@ index cc67567..b3abad5 100644
          default_model: parse_model(&config.default_model)?,
          thinking: config.thinking.parse()?,
          codex_fast_models: config.codex_fast_models,
-@@ -234,23 +232,49 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+@@ -236,23 +233,49 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
      Ok(())
  }
  
@@ -1515,18 +1758,19 @@ index cc67567..b3abad5 100644
      default_model: ModelSelection,
      thinking: Thinking,
      codex_fast_models: Vec<String>,
-@@ -289,8 +313,8 @@ enum Open {
+@@ -292,9 +315,9 @@ enum Open {
  struct Thread {
      session_id: String,
      model: ModelSelection,
 -    thinking: Thinking,
--    inbox: TurnInbox<OneLog>,
 +    initial: InitialSettings,
+     as_of: Option<String>,
+-    inbox: TurnInbox<OneLog>,
 +    inbox: TurnInbox<ThreadLog>,
      wake: watch::Sender<u64>,
      driving: AtomicBool,
      capture_transcripts: bool,
-@@ -330,20 +354,20 @@ impl Brain {
+@@ -334,20 +357,20 @@ impl Brain {
              }
              Command::Interrupt { thread, reply } => {
                  let outcome = match self.thread(&thread, Open::Existing).await {
@@ -1551,7 +1795,7 @@ index cc67567..b3abad5 100644
                  };
                  let _ = reply.send(outcome);
              }
-@@ -398,13 +422,13 @@ impl Brain {
+@@ -402,13 +425,13 @@ impl Brain {
          hands_token: Option<codemode::HandsToken>,
          caller_metadata: Option<&Value>,
          traceparent: Option<&str>,
@@ -1569,9 +1813,9 @@ index cc67567..b3abad5 100644
                      "input_line must be a user line".into(),
                  ));
              }
-@@ -422,9 +446,9 @@ impl Brain {
-         let thread = self
-             .thread(thread_ref, Open::Create { model, thinking })
+@@ -434,9 +457,9 @@ impl Brain {
+                 },
+             )
              .await
 -            .map_err(|error| SubmitError::Internal(error.to_string()))?
 +            .map_err(ThreadError::from)?
@@ -1581,7 +1825,7 @@ index cc67567..b3abad5 100644
              })?;
          let outcome = thread
              .submit(
-@@ -450,7 +474,7 @@ impl Brain {
+@@ -462,7 +485,7 @@ impl Brain {
                  &turn.goal_text,
              ));
          }
@@ -1590,7 +1834,7 @@ index cc67567..b3abad5 100644
          Ok(outcome)
      }
  
-@@ -460,14 +484,14 @@ impl Brain {
+@@ -472,14 +495,14 @@ impl Brain {
      /// so it has none either.
      async fn thread(
          self: &Arc<Self>,
@@ -1608,7 +1852,7 @@ index cc67567..b3abad5 100644
              return Ok(None);
          };
          let _opening = self.opening.lock().await;
-@@ -475,7 +499,10 @@ impl Brain {
+@@ -487,7 +510,10 @@ impl Brain {
              return Ok(Some(open));
          }
          let custom = prompt::custom(Some(system_prompt));
@@ -1620,7 +1864,7 @@ index cc67567..b3abad5 100644
              return Ok(None);
          };
          let thread = Arc::new(thread);
-@@ -484,7 +511,7 @@ impl Brain {
+@@ -496,7 +522,7 @@ impl Brain {
              .unwrap_or_else(std::sync::PoisonError::into_inner)
              .insert(session_id, Arc::clone(&thread));
          self.opened.send_modify(|opened| *opened += 1);
@@ -1629,10 +1873,15 @@ index cc67567..b3abad5 100644
          Ok(Some(thread))
      }
  
-@@ -506,34 +533,33 @@ impl Brain {
+@@ -517,53 +543,44 @@ impl Brain {
+         open: Open,
          custom: Option<String>,
      ) -> Result<Option<Thread>, Error> {
-         let hands_on = self.hands.is_some();
+-        let initial_as_of = match &open {
+-            Open::Create { as_of, .. } => as_of.clone(),
+-            Open::Existing => None,
+-        };
+-        let hands_on = self.hands.is_some() && initial_as_of.is_none();
 -        let policy = Policy {
 -            restarts: TURN_RESTARTS,
 -            effects: if hands_on {
@@ -1668,29 +1917,48 @@ index cc67567..b3abad5 100644
 +            session_id,
 +            &self.thread_logs.migrated,
 +        ));
-+        let (session_model, initial) = match first_settings(&log).await? {
++        let (session_model, initial, as_of) = match first_settings(&log).await? {
 +            Some(settings) => settings,
 +            None => {
 +                if store.summary(session_id).await?.is_some() {
 +                    return Err("session has model history but no durable inbox".into());
 +                }
 +                match open {
-+                    Open::Create { model, thinking } => {
++                    Open::Create {
++                        model,
++                        thinking,
++                        as_of,
++                    } => {
 +                        let model = model.unwrap_or_else(|| self.default_model.clone());
 +                        let settings = InitialSettings {
 +                            thinking: thinking.unwrap_or(self.thinking),
 +                            service_tier: codex_tier(&model, &self.codex_fast_models),
 +                        };
-+                        (model, settings)
++                        (model, settings, as_of)
 +                    }
 +                    Open::Existing => return Ok(None),
 +                }
              }
 -            (Open::Existing, None) => return Ok(None),
          };
+-        let persisted = persisted_as_of(&parts.log).await;
+-        let as_of = persisted.clone().or(initial_as_of);
+-        if persisted.is_none()
+-            && let Some(as_of) = &as_of
+-        {
+-            parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
+-        }
+-        let hands_on = self.hands.is_some() && as_of.is_none();
          if initial.service_tier == ServiceTier::Fast
              && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
-@@ -547,8 +573,6 @@ impl Brain {
+         {
+             return Err("resuming a Fast thread requires Codex subscription auth".into());
+         }
++        let hands_on = self.hands.is_some() && as_of.is_none();
+         let session_thinking = initial.thinking;
+         // Direct function tools. By default nanocode offers only its own code
+         // mode (`exec`, calling the tools from JavaScript) and refuses direct
+@@ -571,8 +588,6 @@ impl Brain {
          // too.
          let mut tools = Tools::builder()
              .without_defaults()
@@ -1699,16 +1967,20 @@ index cc67567..b3abad5 100644
              .exposure(ToolExposure::DirectOnly);
          let tracer = self.tracer.clone().map(|tracer| {
              Arc::new(otel::ThreadTracer::new(
-@@ -562,14 +586,14 @@ impl Brain {
+@@ -586,14 +601,15 @@ impl Brain {
                  self.capture_tool_traces,
              ))
          });
 -        let log: Arc<dyn codemode::Turns> = parts.log.clone();
-+        let turns: Arc<dyn codemode::Turns> = log.clone();
-         let hands = self
-             .hands
-             .as_ref()
+-        let hands = hands_on
+-            .then_some(self.hands.as_ref())
+-            .flatten()
 -            .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
++        let turns: Arc<dyn codemode::Turns> = log.clone();
++        let hands = self
++            .hands
++            .as_ref()
++            .filter(|_| hands_on)
 +            .map(|hands| hands.thread(thread_key, Arc::clone(&turns)));
          for tool in self
              .code_mode
@@ -1717,35 +1989,26 @@ index cc67567..b3abad5 100644
          {
              tools = tools.tool(tool);
          }
-@@ -583,18 +607,10 @@ impl Brain {
+@@ -606,7 +622,11 @@ impl Brain {
          let mut builder = Nanocode::builder()
              .openai(CodexHarness::new(self.openai.clone()).configure({
                  let instructions = Arc::clone(&instructions);
--                let astra_63 = session_model.as_str() == "gpt-6.3-astra";
-                 move |builder| {
--                    // This SDK pin treats Astra 6.3 as custom and would truncate an
--                    // already budgeted Code Mode result again when building history.
--                    let builder = if astra_63 {
--                        builder.custom_tool_output_tokens(
--                            centaur_codemode_protocol::tools::MAX_OUTPUT_TOKENS,
--                        )
--                    } else {
--                        builder
--                    };
--                    Ok(builder.additional_instructions(Arc::clone(&instructions)))
+-                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
++                move |builder| {
 +                    Ok(builder
 +                        .service_tier(initial.service_tier)
 +                        .additional_instructions(Arc::clone(&instructions)))
-                 }
++                }
              }))
              .claude(claude(
-@@ -607,35 +623,26 @@ impl Brain {
+                 self.anthropic_base_url.as_deref(),
+@@ -619,34 +639,26 @@ impl Brain {
              .without_cua()
              .runner_management(false)
              .thinking(session_thinking)
--            .durability(parts.store.clone())
+-            .durability(parts.store.clone());
 +            .durability(store.clone())
-             .without_subagents();
++            .without_subagents();
          if session_model.backend.as_str() == antigravity::FAMILY {
              builder = builder.model_instructions(session_model.clone(), instructions);
          }
@@ -1782,22 +2045,33 @@ index cc67567..b3abad5 100644
          nanocode_executor::spawn(pump);
          info!(
              session_id,
-@@ -645,7 +652,7 @@ impl Brain {
+@@ -656,7 +668,7 @@ impl Brain {
          Ok(Some(Thread {
              session_id: session_id.to_owned(),
              model: session_model,
 -            thinking: session_thinking,
 +            initial,
+             as_of,
              inbox,
              wake,
-             driving: AtomicBool::new(false),
-@@ -670,11 +677,11 @@ impl Thread {
+@@ -682,18 +694,16 @@ impl Thread {
          requested_model: Option<&str>,
          traceparent: Option<&str>,
          goal_text: &str,
 -    ) -> Result<SubmitOutcome, SubmitError> {
--        let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
+-        if let Some(pinned) = &self.as_of
+-            && tool_token.as_ref().and_then(|t| t.as_of.as_deref()) != Some(pinned.as_str())
+-        {
+-            return Err(SubmitError::BadRequest(format!(
+-                "turn as_of does not match the session's pinned cutoff ({pinned})"
+-            )));
 +    ) -> Result<SubmitOutcome, ThreadError> {
++        if self.as_of.as_deref() != tool_token.as_ref().and_then(|t| t.as_of.as_deref()) {
++            return Err(ThreadError::BadRequest(
++                "turn as_of does not match the session's pinned cutoff".into(),
++            ));
+         }
+-        let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
 +        let internal = |error: &dyn std::fmt::Display| ThreadError::Internal(error.to_string());
          let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
              .await
@@ -1806,7 +2080,7 @@ index cc67567..b3abad5 100644
          // Check the token and capture its turn id from the same log snapshot.
          // A refusal must leave no queued submission for the driver to pick up.
          let running = if steer {
-@@ -684,9 +691,9 @@ impl Thread {
+@@ -703,9 +713,9 @@ impl Thread {
                  .running()
                  .await
                  .map_err(|error| internal(&error))?
@@ -1818,7 +2092,7 @@ index cc67567..b3abad5 100644
                      "steer requester differs from running turn".into(),
                  ));
              }
-@@ -694,10 +701,12 @@ impl Thread {
+@@ -713,10 +723,12 @@ impl Thread {
          } else {
              None
          };
@@ -1835,7 +2109,7 @@ index cc67567..b3abad5 100644
          if let Some(token) = tool_token {
              metadata["tool_token"] = json!(token);
          }
-@@ -741,16 +750,16 @@ impl Thread {
+@@ -760,16 +772,16 @@ impl Thread {
                      created: false,
                      steered: false,
                      model: self.model.as_str().to_owned(),
@@ -1855,7 +2129,7 @@ index cc67567..b3abad5 100644
                      "the turn is {bytes} bytes; the limit is {limit}"
                  )));
              }
-@@ -770,7 +779,7 @@ impl Thread {
+@@ -789,7 +801,7 @@ impl Thread {
              created: true,
              steered,
              model: self.model.as_str().to_owned(),
@@ -1864,7 +2138,7 @@ index cc67567..b3abad5 100644
          })
      }
  
-@@ -844,41 +853,34 @@ impl Thread {
+@@ -863,41 +875,34 @@ impl Thread {
              .await
              .map_err(|error| error.to_string())?;
          if let Some(seq) = appended.iter().map(|event| event.seq).max() {
@@ -1913,7 +2187,7 @@ index cc67567..b3abad5 100644
          })
      }
  
-@@ -891,11 +893,13 @@ impl Thread {
+@@ -910,11 +915,13 @@ impl Thread {
      }
  
      /// Run queued turns until the inbox is idle. One driver per thread.
@@ -1928,7 +2202,7 @@ index cc67567..b3abad5 100644
          nanocode_executor::spawn(async move {
              loop {
                  match thread.inbox.drive(None).await {
-@@ -906,8 +910,35 @@ impl Thread {
+@@ -925,8 +932,35 @@ impl Thread {
                          }
                          nanocode_executor::sleep(DRIVE_POLL).await;
                      }
@@ -1966,7 +2240,7 @@ index cc67567..b3abad5 100644
                      Err(error) => {
                          warn!(session_id = %thread.session_id, %error, "drive failed");
                          nanocode_executor::sleep(DRIVE_POLL).await;
-@@ -923,18 +954,15 @@ impl Thread {
+@@ -942,18 +976,15 @@ impl Thread {
                  .await
                  .is_ok_and(|pending| !pending.is_empty())
              {
@@ -1988,7 +2262,7 @@ index cc67567..b3abad5 100644
      /// The highest committed seq.
      wake: watch::Sender<u64>,
      /// The highest seq already forwarded to `activity_events`, tracked
-@@ -953,11 +981,7 @@ impl InboxHost for Host {
+@@ -972,11 +1003,7 @@ impl InboxHost for Host {
                  return Ok(());
              };
              if seq > *self.wake.borrow() {
@@ -2001,7 +2275,7 @@ index cc67567..b3abad5 100644
                  self.wake.send_if_modified(|latest| {
                      let newer = seq > *latest;
                      *latest = (*latest).max(seq);
-@@ -1056,7 +1080,7 @@ struct TurnTraceMetadata {
+@@ -1074,7 +1101,7 @@ struct TurnTraceMetadata {
  }
  
  async fn turn_trace_metadata(
@@ -2010,7 +2284,7 @@ index cc67567..b3abad5 100644
      request_id: &str,
      capture_transcripts: bool,
  ) -> TurnTraceMetadata {
-@@ -1291,16 +1315,95 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
+@@ -1312,16 +1339,100 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
      }
  }
  
@@ -2027,7 +2301,7 @@ index cc67567..b3abad5 100644
 +// even if the process exits before the driver starts.
 +async fn first_settings(
 +    log: &ThreadLog,
-+) -> Result<Option<(ModelSelection, InitialSettings)>, Error> {
++) -> Result<Option<(ModelSelection, InitialSettings, Option<String>)>, Error> {
 +    #[derive(serde::Deserialize)]
 +    struct Settings {
 +        model: ModelSelection,
@@ -2037,6 +2311,7 @@ index cc67567..b3abad5 100644
 +    }
 +    #[derive(serde::Deserialize)]
 +    struct Metadata {
++        tool_token: Option<codemode::TurnToken>,
 +        session: Settings,
 +    }
 +    let page = log.page(0, 1).await?;
@@ -2048,13 +2323,17 @@ index cc67567..b3abad5 100644
 +        .as_deref()
 +        .ok_or("first session event has no turn")?;
 +    let first = log.turn(id).await?.ok_or("first session turn is missing")?;
-+    let Metadata { session } = serde_json::from_str(first.metadata.get())?;
++    let Metadata {
++        session,
++        tool_token,
++    } = serde_json::from_str(first.metadata.get())?;
 +    Ok(Some((
 +        session.model,
 +        InitialSettings {
 +            thinking: session.thinking,
 +            service_tier: session.service_tier,
 +        },
++        tool_token.and_then(|token| token.as_of),
 +    )))
 +}
 +
@@ -2069,7 +2348,7 @@ index cc67567..b3abad5 100644
 +    for turn in log.pending().await? {
 +        if turn.state != TurnState::Running || turn.cancel_requested {
 +            continue;
-+        }
+         }
 +        let id = &turn.request_id;
 +        let mut starts = 0_u64;
 +        let mut cursor = turn.first_seq;
@@ -2095,7 +2374,7 @@ index cc67567..b3abad5 100644
 +        }
 +        if starts <= TURN_RESTARTS {
 +            continue;
-         }
++        }
 +        // The checkpoint can be terminal before the inbox publishes its
 +        // receipt. Let TurnInbox replay that result without running it again.
 +        if store.summary(session_id).await?.is_some()
@@ -2114,7 +2393,59 @@ index cc67567..b3abad5 100644
  }
  
  /// Only Iron Proxy may attach the brokered bearer and matching account ID.
-@@ -1450,148 +1553,88 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
+@@ -1376,32 +1487,6 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Open
+         .build()?)
+ }
+ 
+-/// Read `as_of` from the session's durable host field, falling back to any
+-/// pending turn's persisted metadata for sessions created before `AS_OF_KEY`.
+-async fn persisted_as_of(log: &OneLog) -> Option<String> {
+-    if let Some(as_of) = log
+-        .read(|fold| {
+-            fold.host(AS_OF_KEY)
+-                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+-        })
+-        .await
+-    {
+-        return Some(as_of);
+-    }
+-    #[derive(Default, serde::Deserialize)]
+-    struct Metadata {
+-        #[serde(default)]
+-        tool_token: Option<codemode::TurnToken>,
+-    }
+-    let pending = log.pending().await.ok()?;
+-    pending.into_iter().find_map(|record| {
+-        serde_json::from_str::<Metadata>(record.metadata.get())
+-            .ok()
+-            .and_then(|meta| meta.tool_token)
+-            .and_then(|token| token.as_of)
+-    })
+-}
+-
+ fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
+     let base = base_url
+         .unwrap_or("https://api.anthropic.com/v1")
+@@ -1440,7 +1525,6 @@ fn claude(
+     // drops the brain's direct-only tools and sends the model none.
+     ClaudeHarness::new(claude_client(base_url, mode))
+         .direct_tools_for(|_| true)
+-        .direct_subagents(true)
+         .configure(move |mut builder| {
+             let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
+             if let Some(date) = &as_of_date {
+@@ -1473,9 +1557,7 @@ fn claude(
+ /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
+ /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
+ fn google(base_url: Option<&str>) -> AntigravityHarness {
+-    let mut harness = AntigravityHarness::new()
+-        .direct_tools_for(|_| true)
+-        .direct_subagents(true);
++    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+     if let Some(base_url) = base_url {
+         let key = std::env::var("GEMINI_API_KEY")
+             .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+@@ -1530,148 +1612,88 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
      trimmed.parse()
  }
  
@@ -2230,25 +2561,6 @@ index cc67567..b3abad5 100644
 -
 -    fn claim(&self, _part: Partition) -> StoreFuture<'_, Result<u64, StoreError>> {
 -        Box::pin(std::future::ready(Ok(1)))
--    }
--
--    fn release(&self, _part: Partition) -> StoreFuture<'_, Result<(), StoreError>> {
--        Box::pin(std::future::ready(Ok(())))
--    }
--
--    fn renew(&self) -> StoreFuture<'_, Result<Vec<Partition>, StoreError>> {
--        Box::pin(std::future::ready(Ok(vec![Partition(0)])))
--    }
--}
--
--struct NoCheckpoints;
--
--impl Checkpoints for NoCheckpoints {
--    fn latest<'a>(
--        &'a self,
--        _scope: &'a str,
--    ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
--        Box::pin(std::future::ready(Ok(None)))
 +        checkpoint,
 +        formats,
 +        Some(inbox),
@@ -2263,11 +2575,8 @@ index cc67567..b3abad5 100644
 +        return Err("unexpected brain search path or incomplete legacy log".into());
      }
 -
--    fn parts<'a>(
--        &'a self,
--        _digests: &'a [String],
--    ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
--        Box::pin(std::future::ready(Ok(Vec::new())))
+-    fn release(&self, _part: Partition) -> StoreFuture<'_, Result<(), StoreError>> {
+-        Box::pin(std::future::ready(Ok(())))
 +    // The two SDK stores migrate independently. A restart between them is
 +    // safe. Partial or unversioned installations must not be silently reused.
 +    let mut logged = false;
@@ -2287,6 +2596,31 @@ index cc67567..b3abad5 100644
 +        }
      }
 -
+-    fn renew(&self) -> StoreFuture<'_, Result<Vec<Partition>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(vec![Partition(0)])))
++    if inbox != if logged { "4" } else { "0" } || store != if recorded { "4" } else { "0" } {
++        return Err("incomplete or unversioned brain storage".into());
+     }
++    Ok(log.is_some())
+ }
+ 
+-struct NoCheckpoints;
+-
+-impl Checkpoints for NoCheckpoints {
+-    fn latest<'a>(
+-        &'a self,
+-        _scope: &'a str,
+-    ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(None)))
+-    }
+-
+-    fn parts<'a>(
+-        &'a self,
+-        _digests: &'a [String],
+-    ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
+-        Box::pin(std::future::ready(Ok(Vec::new())))
+-    }
+-
 -    fn write<'a>(
 -        &'a self,
 -        _fence: &'a Fence,
@@ -2295,12 +2629,9 @@ index cc67567..b3abad5 100644
 -        _parts: &'a [(String, String)],
 -    ) -> StoreFuture<'a, Result<Written, StoreError>> {
 -        Box::pin(std::future::ready(Ok(Written::Landed)))
-+    if inbox != if logged { "4" } else { "0" } || store != if recorded { "4" } else { "0" } {
-+        return Err("incomplete or unversioned brain storage".into());
-     }
-+    Ok(log.is_some())
- }
- 
+-    }
+-}
+-
 -struct NoRoute;
 -
 -impl<F: Resident> Route<F> for NoRoute {
@@ -2339,7 +2670,7 @@ index cc67567..b3abad5 100644
  }
  
  #[cfg(test)]
-@@ -1873,4 +1916,223 @@ mod tests {
+@@ -1969,4 +1991,228 @@ mod tests {
          assert!(!has_model_telemetry(&delta.to_string()));
          assert_eq!(parse_model_telemetry(&delta), None);
      }
@@ -2368,7 +2699,11 @@ index cc67567..b3abad5 100644
 +        runtime.block_on(async {
 +            let logs = thread_logs(None).await.unwrap();
 +            let id = uuid::Uuid::now_v7().to_string();
-+            let first = submission("first", Thinking::Medium);
++            let mut first = submission("first", Thinking::Medium);
++            let cutoff = "2025-06-15T00:00:00Z";
++            let mut meta: Value = serde_json::from_str(first.metadata.get()).unwrap();
++            meta["tool_token"] = json!({"token":"fixture", "expires_at":1, "as_of":cutoff});
++            first.metadata = to_raw_value(&meta).unwrap();
 +            {
 +                let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
 +                assert!(first_settings(&log).await.unwrap().is_none());
@@ -2386,6 +2721,7 @@ index cc67567..b3abad5 100644
 +                assert_eq!(settings.0.as_str(), "claude-fable-5-2");
 +                assert_eq!(settings.1.thinking, Thinking::Medium);
 +                assert_eq!(settings.1.service_tier, ServiceTier::Standard);
++                assert_eq!(settings.2.as_deref(), Some(cutoff));
 +                assert!(matches!(
 +                    log.submit(&first).await.unwrap(),
 +                    Submitted::Existing(_)
@@ -2564,7 +2900,7 @@ index cc67567..b3abad5 100644
 +    }
  }
 diff --git a/crates/centaur-hand/Cargo.toml b/crates/centaur-hand/Cargo.toml
-index ba7a9e5..9b1f5a1 100644
+index ba7a9e5be2c0a25dfdf2c6d361cfc167b4e88716..9b1f5a14654f9c9cec29623607c0a45cf9233626 100644
 --- a/crates/centaur-hand/Cargo.toml
 +++ b/crates/centaur-hand/Cargo.toml
 @@ -21,9 +21,9 @@ axum.workspace = true
@@ -2581,7 +2917,7 @@ index ba7a9e5..9b1f5a1 100644
  serde_json.workspace = true
  subtle.workspace = true
 diff --git a/crates/centaur-hand/src/lib.rs b/crates/centaur-hand/src/lib.rs
-index 437012c..a98e338 100644
+index 437012c4e79f643ac1cc62907123fc9eae1a3f9b..a98e338e50cc5689ae43ff1d2fb11686c5dbab2d 100644
 --- a/crates/centaur-hand/src/lib.rs
 +++ b/crates/centaur-hand/src/lib.rs
 @@ -332,6 +332,17 @@ async fn call_tool(
@@ -2603,7 +2939,7 @@ index 437012c..a98e338 100644
      });
      let response = match AbortOnDrop(handle).await {
 diff --git a/services/brain/README.md b/services/brain/README.md
-index ec5c306..bcd4ced 100644
+index df463b1c5626cb92fddb5302dd35261f0bb1ba37..8b45cb5edc3e9da357135d3de745370c64760b30 100644
 --- a/services/brain/README.md
 +++ b/services/brain/README.md
 @@ -101,14 +101,10 @@ verifies it (signature, issuer, audience, expiry) and that its `thread_key` is

@@ -1,5 +1,5 @@
 diff --git a/connectors/centaur.d.ts b/connectors/centaur.d.ts
-index 1fb59dd7acdeb51ae101680045bca3ff282ccf09..22e76ef10c40d52a61369a1b55c07c64e12768b2 100644
+index 2525ea321cf333c56590c692ad3e7972418c9f67..2e99c8f3be940bd12a542fb27bdb116e3de9855b 100644
 --- a/connectors/centaur.d.ts
 +++ b/connectors/centaur.d.ts
 @@ -20,6 +20,12 @@ export interface FilePart {
@@ -16,7 +16,7 @@ index 1fb59dd7acdeb51ae101680045bca3ff282ccf09..22e76ef10c40d52a61369a1b55c07c64
    headers?: Record<string, string | undefined>;
    /** One part, or parts sent in order (for example a multipart body around a `{ file }`). */
 diff --git a/crates/centaur-codemode/README.md b/crates/centaur-codemode/README.md
-index 4e192b7f5aeec6e736a507ab5b60b2420b04e915..4cdd57142ad2da307f040891b8e909bb31d8b6f6 100644
+index 9251c40bc86bf5523ae9049e9583ea02b41762ec..cea1279d2c6fdef0c49542cf7357410ef15a48f0 100644
 --- a/crates/centaur-codemode/README.md
 +++ b/crates/centaur-codemode/README.md
 @@ -226,6 +226,9 @@ Cells never get file access; they pass paths between tools.
@@ -30,7 +30,7 @@ index 4e192b7f5aeec6e736a507ab5b60b2420b04e915..4cdd57142ad2da307f040891b8e909bb
    sets one request's timeout, body included, and pushes back the call's and
    the cell's deadlines to fit. `downloadTo` defaults to 5 minutes.
 diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
-index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e548cea564 100644
+index 1b897a6a268d43dc065aa94dd322b99a103e3e34..1ce5308ff9833c4cff82f0644a03eafe02835496 100644
 --- a/crates/centaur-codemode/src/engine.rs
 +++ b/crates/centaur-codemode/src/engine.rs
 @@ -35,9 +35,9 @@ use std::{
@@ -46,8 +46,8 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
  };
  use serde::{Deserialize, Serialize};
  use serde_json::Value as Json;
-@@ -127,14 +127,38 @@ pub struct ExecRequest {
-     pub files: Option<Files>,
+@@ -132,14 +132,38 @@ pub struct ExecRequest {
+     pub as_of: Option<String>,
  }
  
 -/// The HTTP clients a cell's connectors use: one for requests, one
@@ -87,7 +87,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
  impl ExecRequest {
      /// The filter the cell runs under.
      fn filter(&self) -> Option<Policy> {
-@@ -224,9 +248,7 @@ pub struct Engine {
+@@ -229,9 +253,7 @@ pub struct Engine {
      /// A hot reload swaps the inner catalog; a cell keeps the `Arc` it started
      /// with, so its calls stay consistent while it runs.
      catalog: Arc<RwLock<Arc<Catalog>>>,
@@ -98,7 +98,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
      /// Direct in-cluster client for hand tool calls; never routed through the
      /// egress iron-proxy because each hand pod has its own sidecar.
      hand_http: reqwest::Client,
-@@ -252,23 +274,14 @@ impl Engine {
+@@ -259,23 +281,14 @@ impl Engine {
          context_file: Option<PathBuf>,
          files_dir: Option<&Path>,
      ) -> Result<Self> {
@@ -128,7 +128,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
          let hand_http = reqwest::Client::builder()
              .no_proxy()
              .redirect(reqwest::redirect::Policy::none())
-@@ -277,8 +290,7 @@ impl Engine {
+@@ -284,8 +297,7 @@ impl Engine {
          Ok(Self {
              roots,
              catalog: Arc::new(RwLock::new(catalog)),
@@ -138,7 +138,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
              hand_http,
              context_file,
              console: None,
-@@ -297,22 +309,7 @@ impl Engine {
+@@ -305,22 +317,7 @@ impl Engine {
          proxy_authorization: reqwest::header::HeaderValue,
      ) -> Result<Egress> {
          let proxy = reqwest::Proxy::all(proxy)?.custom_http_auth(proxy_authorization);
@@ -162,7 +162,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
      }
  
      /// In `serve`, use Console's sandbox permissions as the calling context
-@@ -326,7 +323,7 @@ impl Engine {
+@@ -334,7 +331,7 @@ impl Engine {
          let Some(url) = console_url() else {
              return;
          };
@@ -171,7 +171,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
      }
  
      /// Start the background Console refresh: fetch immediately, then keep the
-@@ -372,15 +369,16 @@ impl Engine {
+@@ -386,16 +383,17 @@ impl Engine {
              Some(context) => context.clone(),
              None => self.calling_context().await,
          };
@@ -187,20 +187,21 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
              catalog,
              allowed,
              context,
+             as_of: request.as_of.clone(),
              http: egress.http,
 +            http_no_redirect: egress.http_no_redirect,
              ws_http: egress.ws_http,
              hand_http: self.hand_http.clone(),
              hand: request.hand.clone(),
-@@ -757,6 +755,7 @@ struct Cell {
-     /// The sandbox context file as JSON text, or `null`.
-     context: String,
+@@ -776,6 +774,7 @@ struct Cell {
+     /// connectors as `ctx.asOf`.
+     as_of: Option<String>,
      http: reqwest::Client,
 +    http_no_redirect: reqwest::Client,
      ws_http: reqwest::Client,
      hand_http: reqwest::Client,
      hand: Option<HandTarget>,
-@@ -1815,7 +1814,7 @@ fn connector_host<'js>(
+@@ -1862,7 +1861,7 @@ fn connector_host<'js>(
                        url: String,
                        method: String,
                        headers: String,
@@ -209,7 +210,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
                        body: Opt<Value<'js>>| {
                      let cell = fetch_cell.clone();
                      let timeout = cell.request_timeout(&fetch_deadline, timeout_ms);
-@@ -1828,11 +1827,20 @@ fn connector_host<'js>(
+@@ -1875,11 +1874,20 @@ fn connector_host<'js>(
                              .await
                              .map_err(|message| Exception::throw_message(&ctx, &message))?;
                          let started = Instant::now();
@@ -235,7 +236,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
                          cell.record_request(
                              call,
                              &method,
-@@ -1929,7 +1937,7 @@ fn connector_host<'js>(
+@@ -1976,7 +1984,7 @@ fn connector_host<'js>(
                        path: String,
                        method: String,
                        headers: String,
@@ -244,7 +245,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
                        body: Opt<Value<'js>>| {
                      let (cell, files) = (download_cell.clone(), download_files.clone());
                      let timeout = cell.request_timeout(&download_deadline, timeout_ms);
-@@ -1942,11 +1950,20 @@ fn connector_host<'js>(
+@@ -1989,11 +1997,20 @@ fn connector_host<'js>(
                              .await
                              .map_err(|message| Exception::throw_message(&ctx, &message))?;
                          let started = Instant::now();
@@ -270,7 +271,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
                          cell.record_request(
                              call,
                              &method,
-@@ -2218,6 +2235,41 @@ fn redact_url(url: &str) -> String {
+@@ -2265,6 +2282,41 @@ fn redact_url(url: &str) -> String {
      }
  }
  
@@ -312,7 +313,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
  /// Build and send one request; the caller reads the body.
  async fn send(
      http: &reqwest::Client,
-@@ -2400,6 +2452,17 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
+@@ -2447,6 +2499,17 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
    return { status: res.status, body: await res.text() };
  }
  
@@ -330,7 +331,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
  /** Read an environment variable. */
  export async function env(args: { name: string }, ctx: Ctx): Promise<{ value: string | null; frozen: boolean }> {
    return { value: ctx.env[args.name] ?? null, frozen: Object.isFrozen(ctx.env) };
-@@ -2622,7 +2685,10 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -2670,7 +2733,10 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
  
      fn console_engine(url: String) -> (tempfile::TempDir, Engine) {
          let (dir, mut engine) = engine_without_context_file();
@@ -342,7 +343,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
          (dir, engine)
      }
  
-@@ -2754,7 +2820,10 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -2802,7 +2868,10 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
          )
          .await;
          let (_dir, mut engine) = engine();
@@ -354,7 +355,7 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
          engine.prefetch_context();
          tokio::time::sleep(Duration::from_millis(50)).await;
  
-@@ -3098,6 +3167,219 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+@@ -3206,6 +3275,219 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
          assert_eq!(response.calls[0].requests.len(), 3);
      }
  
@@ -574,10 +575,10 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
      #[tokio::test(flavor = "multi_thread")]
      async fn requests_take_a_timeout() {
          let base = upstream().await;
-@@ -3143,8 +3425,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
-             catalog: engine.catalog(),
+@@ -3252,8 +3534,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
              allowed: Vec::new(),
              context: "null".to_owned(),
+             as_of: None,
 -            http: engine.http.clone(),
 -            ws_http: engine.ws_http.clone(),
 +            http: engine.egress.http.clone(),
@@ -587,10 +588,10 @@ index 6f96eb0356c915904074193fab91146db2ba3fed..562a44c9405438aa5ec5c8e9ec6297e5
              hand: None,
              files: None,
 diff --git a/crates/centaur-codemode/src/js/connector.js b/crates/centaur-codemode/src/js/connector.js
-index d7e2ae65cf063f49fa583c74f045836c29f5f528..ced0350fd46834602d09932b11ed122b5549764d 100644
+index e185d13098517c38b11095700d874e87b4eaccfe..4530e5c841006e7c9af1e874df2184f598de48ec 100644
 --- a/crates/centaur-codemode/src/js/connector.js
 +++ b/crates/centaur-codemode/src/js/connector.js
-@@ -41,9 +41,9 @@
+@@ -43,9 +43,9 @@
    const fetch = async (url, init = {}) => {
      const method = String(init.method ?? "GET").toUpperCase();
      const body = requestBody(init.body);
@@ -603,7 +604,7 @@ index d7e2ae65cf063f49fa583c74f045836c29f5f528..ced0350fd46834602d09932b11ed122b
      return new Response(raw.status, JSON.parse(raw.headers), raw.body);
    };
  
-@@ -68,9 +68,9 @@
+@@ -70,9 +70,9 @@
      download: async (url, path, init = {}) => {
        const method = String(init.method ?? "GET").toUpperCase();
        const body = requestBody(init.body);

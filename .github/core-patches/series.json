@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
-  "upstream_revision": "2d28906cf755b0efe301cad8bde0b814e7339bd9",
-  "result_tree": "b6da8ebdd4ad1c7804f65cdca75c47db18c805a0",
+  "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
+  "result_tree": "0de85b157d40e0afba328989402b26d7662d8375",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
-      "sha256": "42c18cdd1600341e47d004fc3e39e9c7d363acfe0cacc3c319a9369dd42284cd"
+      "sha256": "02c1dc7579cf2c32d9df6d31f0c81b64cbc78d81fa1c930c08e6839d1a26cccd"
     },
     {
       "file": "0002-workflow-approvals-2d28906c.patch",
-      "sha256": "7d7b7d22d08e65c6fd5d36208ec3b1b1e5dd95931cdeff87c2ba40b1b721d027"
+      "sha256": "dfcb559e233388cee871c11fe37b9ef9a83b32505dbfd0b3f285f6c304166cb4"
     },
     {
       "file": "0003-proxy-ack-diagnostics-2d28906c.patch",
@@ -18,19 +18,19 @@
     },
     {
       "file": "0004-skills-requester-authoring.patch",
-      "sha256": "c1131084dcd4a5826c23d6828573677635bd05b44b21edf2c6ab112fd8c777d5"
+      "sha256": "b11a4339414a63d5aebdc387e758495b558a886ba7d569e90498ae8cfc6c9bca"
     },
     {
       "file": "0005-slack-admission.patch",
-      "sha256": "166e5a602d9a4a2f7e5c5270ee27fc4d527df7717b3fac1431d2f32a2c656785"
+      "sha256": "6b75a5e05284807f80ec4a62fdd693c363efc554f95db2cae7856cddbf4c5221"
     },
     {
       "file": "0006-native-user-questions-2d28906c.patch",
-      "sha256": "aa523d9e74930e0ee14ebf9dec02123072b4e7d3783c7a5fa32e9b9fefbbdb3b"
+      "sha256": "21abc7b1d9199e4180fa5be7a90ab25dcddf9b69500723ba196bc09bdfa54062"
     },
     {
       "file": "0007-claude-prompt-suggestions.patch",
-      "sha256": "bc3afbe92e77018b938b19aaf659a33260f5781640e47de6ac8fb24840cb9e2c"
+      "sha256": "4dd0fa25d59e89305b61fbba701e777ff4d029653de15f6c442a41adcdd1d51e"
     },
     {
       "file": "0008-native-interaction-followups.patch",
@@ -38,7 +38,7 @@
     },
     {
       "file": "0009-cancel-scheduled-tasks-from-slack-2d28906c.patch",
-      "sha256": "4d57861bb5f11af1d09d4af61a0b988b35283e674ae3ba70a63ab651a8301ba2"
+      "sha256": "7ed5bed54a453c97ddb725677afbc1af4e03c3113ba3a42994b9d3f93f43a20e"
     },
     {
       "file": "0010-slack-thread-author-names.patch",
@@ -54,11 +54,11 @@
     },
     {
       "file": "0013-decouple-code-mode-connector-policy-2d28906c.patch",
-      "sha256": "1dfda0f546b1ad7e7b3d99d91b9899495cf278098140be9480a0fb180b61ce2b"
+      "sha256": "0a8216eecf008e6781a7e056bb09d18db3494e701eecc896a9dd6102cfac7103"
     },
     {
       "file": "0014-add-per-request-redirect-policy-to-code-mode-fetch.patch",
-      "sha256": "0dd0b241e7b361c97b1aa49379d64d053c2b4306cbb34837647c64a4efb83005"
+      "sha256": "785c7ab8851657a84d749b079bc97a1771289904e6b8ca8450573df8bbebfb24"
     },
     {
       "file": "0015-absurd-cancellation-sweep-index-2d28906c.patch",
@@ -86,7 +86,7 @@
     },
     {
       "file": "0021-sandbox-console-write-guards.patch",
-      "sha256": "09eb2a2290df0f2d6f0ec22accd77f65e36784b962aa482a7ed91de8c077ffcd"
+      "sha256": "efc4e594d7b20cf63938c9e0a7b956707cc233effbeff37204111f8bc20fdc67"
     },
     {
       "file": "0022-workflow-discovery-env-isolation.patch",
@@ -98,7 +98,7 @@
     },
     {
       "file": "0024-slack-thread-attachments-once-and-message-ts-2d28906c.patch",
-      "sha256": "8889b7fa71f78bc9d093a8ec04ee7a7c3c7a1ef05fc2a925ae25085b1f836fdf"
+      "sha256": "b5edf39b90a02369b6dd1204249125b4b54c05f299f57782fffee322995c5b07"
     },
     {
       "file": "0025-sandbox-pdf-nss-and-zip-packages.patch",
@@ -106,7 +106,7 @@
     },
     {
       "file": "0026-slack-stream-reconnect-and-execution-conflict-2d28906c.patch",
-      "sha256": "d52ce97e06df05a302ec49ce407a3276bbd07810baef36a71a716a064f862492"
+      "sha256": "c03a0c5d642ba5a80d4a09d37c4259cffe3758c969cb041c82db0bc06de8cf0a"
     },
     {
       "file": "0027-claude-completion-usage-and-catalog-guard.patch",
@@ -126,19 +126,19 @@
     },
     {
       "file": "0031-brain-subscription-proxy.patch",
-      "sha256": "041d07f3dbcebc29abe236c8115acc085299a4728a51a52f3eb7f117ae8f5466"
+      "sha256": "9c3c9572bbb5f60a240ff411a4736346a4bee2465a3d0037431733d75c99cd2a"
     },
     {
       "file": "0032-brain-turn-attestation.patch",
-      "sha256": "2cd5f5b01044203c36d5573c9a0ad917dd3eb2c957f8203b666b044ba20fb61d"
+      "sha256": "be014fe5ca6b968b2ce4517f59f0303bce7fc49b1160ac9726c2c85105ebbe3f"
     },
     {
       "file": "0033-brain-codex-and-summaries.patch",
-      "sha256": "324b6fc4c46309ebfce698328ee4bc50030e69de5db8f61068b314af4e23ada8"
+      "sha256": "419f19431cd5ce1be6d75b030812c78c277273ddaabb287434a0f081a9637785"
     },
     {
       "file": "0034-prepare-claude-images-before-enqueue.patch",
-      "sha256": "4bef52d7aca613a4d416f4f6b2a1761894b951f32299e796f681e72cd4f7db18"
+      "sha256": "46afbe937128b43a0020f596efaa4d347b0dae077512fd79d76026b351f84321"
     },
     {
       "file": "0035-hand-python.patch",
@@ -158,7 +158,7 @@
     },
     {
       "file": "0039-slack-nanocode-fable-effort.patch",
-      "sha256": "65bacce235b527d8b53081611d6ce453972dd6649b6d211cdc0fc10cca1aad6e"
+      "sha256": "18b3a69761d78b64ff2f30fc758bca4d3327adac6553788658a54b4e0a0b8756"
     },
     {
       "file": "0040-brain-token-totals.patch",
@@ -166,19 +166,19 @@
     },
     {
       "file": "0041-brain-codex-fast-models.patch",
-      "sha256": "a5fce480aaf0b6820079e589c4f0f8bc4b6896cef4bf62bbcf418806757e8982"
+      "sha256": "0778cdc96fbd47e02500e569ca1616fe3451da8908636d3124ec48defed04cb1"
     },
     {
       "file": "0042-multiplayer-steer-and-personal-thread-guard.patch",
-      "sha256": "78a27956ef14c4cb8b78fa3d9a5a49a95940465f649c3bb7199a2ed5c6b90193"
+      "sha256": "ff200a61ce05dac6dcfcceffd1c69350ff39a90de6051b89dd006e7974501523"
     },
     {
       "file": "0043-unified-sandbox-requester-and-live-turn-gate.patch",
-      "sha256": "fbec13695b5d0b4ed5442fb0dc4e809ef36d6e605e6d46689a3aef9b7c3de10c"
+      "sha256": "17c2881daff9909de22e13292aefe4326d9853fbf4d2946e778570c6f4ce96e0"
     },
     {
       "file": "0044-nanocode-session-checkpoints.patch",
-      "sha256": "a429a0d5949152b7b83bb6676fadbbc9190dcc10be9b9858f0779e4cc6ee3f12"
+      "sha256": "441d10c15860d31043623e4c850b81f8dd0a11f33329b1f88800ffcf73513f81"
     },
     {
       "file": "0045-codex-responses-lite.patch",
@@ -186,23 +186,23 @@
     },
     {
       "file": "0046-app-edge-ingress-and-user-turn-events.patch",
-      "sha256": "dc6b016b61a489005f97ae55b1ee0582ab4c5c2fa577b811e94d4aeafa117e67"
+      "sha256": "f782782f3a2fc358ad832ddad3434b8d779074561465ada7b1d0bd318486b38a"
     },
     {
-      "file": "0047-astra-responses-evaluation.patch",
-      "sha256": "bac05a81adf7c6a1de99f4cf253cc57a0d02c49f11b0d8eeaedced60a8f5bb08"
+      "file": "0047-retired-astra-session-guard.patch",
+      "sha256": "8770b243c6d2735de734de79bec6041b42c7e02e891779f69ed33b077c513524"
     },
     {
       "file": "0048-durable-user-input.patch",
-      "sha256": "87c250c9e15fe27ecae044ef5756aaaeea190517df0640485d94f15ef66631f7"
+      "sha256": "4f7a78960a26d1927f11df285b4d4adaa6daebeddd35ac989c02b889d2d9ffa3"
     },
     {
-      "file": "0049-nanocode-direct-tool-order.patch",
-      "sha256": "18842b8f0b4c45cd292f5e22df50cd9b4d8aed01e76717f471a0f76ded78bf97"
+      "file": "0049-nanocode-1ea36638.patch",
+      "sha256": "244771118e3a33a507ff7568b6c7b350aeea134ed56e939518fc08cd55be47a1"
     },
     {
       "file": "0050-astra-fast-ordered-cells.patch",
-      "sha256": "8ddea8f99fc7dadbb06948c35a53e8b52b2a0315ca5a8117a66d8446c4e4189c"
+      "sha256": "c03fd22b60e282b27a520a5aeee6cf58fa026669d8f16cad9379c1b1784ca337"
     },
     {
       "file": "0051-hand-git-tools.patch",
@@ -213,12 +213,12 @@
       "sha256": "25469f338a926f0822c41efe032e39734114c4d3308312651c282048c9c78154"
     },
     {
-      "file": "0053-sandbox-codex-astra-catalog.patch",
-      "sha256": "acd09def23fafe739177906b31ee196251bf119f7c7815b4fa7252928a7c2694"
-    },
-    {
       "file": "0054-hand-compute.patch",
       "sha256": "59f22fb389d25b8a437b6e6ff4089b1cfef72df510019e23959c9794c3a6179c"
+    },
+    {
+      "file": "0055-discover-available-skills.patch",
+      "sha256": "398ab031ae836d0e97607b623a82cd3c74e49a8ed55ccbb9e6e8dec317e7c783"
     }
   ]
 }

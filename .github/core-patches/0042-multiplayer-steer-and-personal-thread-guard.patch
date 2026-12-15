@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
-index db937a5..d4d49b1 100644
+index a439ced0cd68b7a627908eb273c1eaa7d86a98f9..44d24f13bea5cb31d05660f584cd8fd4b3b862ad 100644
 --- a/crates/centaur-api-server/src/error.rs
 +++ b/crates/centaur-api-server/src/error.rs
 @@ -91,6 +91,7 @@ impl IntoResponse for ApiError {
@@ -11,7 +11,7 @@ index db937a5..d4d49b1 100644
              Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
              Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index adbc32a..1b055a3 100644
+index 9e31182f98a0a4354b9c8e36b91013fbffbdecf6..d61771b355f4d079fdcc6848ae02ef657c18c0d8 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -143,6 +143,10 @@ mod tests {
@@ -103,7 +103,7 @@ index adbc32a..1b055a3 100644
              .create_execution(&key, Some("first"), json!({}))
              .await
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 339e7d3..e11b495 100644
+index 4e4bbac5d975a22241506eda3e547c84448e2067..2459e622a8c8b8bdcc21742c524c8132f0cdf53a 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -618,9 +618,14 @@ async fn create_or_get_session(
@@ -121,8 +121,8 @@ index 339e7d3..e11b495 100644
 +    }
      let harness =
          HarnessSelection::from_request(request.harness_type, request.default_harness_type);
-     let runtime = state.runtime()?;
-@@ -880,10 +885,13 @@ async fn append_messages(
+     let as_of = request
+@@ -900,10 +905,13 @@ async fn append_messages(
      State(state): State<AppState>,
      Extension(caller): Extension<AuthenticatedCaller>,
      Path(raw_thread_key): Path<String>,
@@ -137,7 +137,7 @@ index 339e7d3..e11b495 100644
      let outcome = state
          .runtime()?
          .append_messages_with_steering(&thread_key, &request.messages)
-@@ -909,7 +917,10 @@ async fn execute_session(
+@@ -929,7 +937,10 @@ async fn execute_session(
              admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
              Some(api_client_metadata(client.client_id(), request.metadata))
          }
@@ -149,7 +149,7 @@ index 339e7d3..e11b495 100644
      };
      SessionTarget::from_thread_key(&thread_key)
          .admit(&state, &caller, &thread_key, metadata.as_ref())
-@@ -1112,18 +1123,14 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+@@ -1132,18 +1143,14 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
  
  /// `requester_principal_foreign_id` is an identity assertion made by the
  /// authenticated Console service, not ordinary caller-controlled metadata.
@@ -171,16 +171,16 @@ index 339e7d3..e11b495 100644
  }
  
  async fn interrupt_session_execution(
-@@ -1398,7 +1405,7 @@ mod session_authorization_tests {
- 
+@@ -1455,7 +1462,7 @@ mod session_authorization_tests {
      use super::{
-         CallerClass, caller_may_start_workflow, principal_subject_owns_session,
--        sanitize_execute_metadata,
-+        sanitize_requester_metadata,
+         AuthenticatedCaller, CallerClass, Capability, caller_may_read_workflow_run,
+         caller_may_start_workflow, caller_may_start_workflow_with_capabilities,
+-        principal_subject_owns_session, sanitize_execute_metadata,
++        principal_subject_owns_session, sanitize_requester_metadata,
      };
      use serde_json::json;
  
-@@ -1447,19 +1454,17 @@ mod session_authorization_tests {
+@@ -1606,19 +1613,17 @@ mod session_authorization_tests {
              "requester_principal_foreign_id": "console-user-ada"
          });
  
@@ -207,10 +207,10 @@ index 339e7d3..e11b495 100644
      }
  }
 diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
-index cff457d..b2653fc 100644
+index 425d32ada46bbb25912886a85bd751d1f3245e03..1b3690445be91cc2fd761cf1a892cfc205878434 100644
 --- a/crates/centaur-brain/src/codemode.rs
 +++ b/crates/centaur-brain/src/codemode.rs
-@@ -390,6 +390,8 @@ pub struct CentaurTool {
+@@ -393,6 +393,8 @@ pub struct CentaurTool {
  /// retired with that turn and no other.
  #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
  pub struct TurnToken {
@@ -218,33 +218,33 @@ index cff457d..b2653fc 100644
 +    pub requester: Option<String>,
      pub token: String,
      pub expires_at: i64,
- }
-@@ -621,6 +623,7 @@ pub(crate) mod tests {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -626,6 +628,7 @@ pub(crate) mod tests {
              thread_key: "thread-1".into(),
              request_id: "exe_1".into(),
              token: token.map(|(token, expires_at)| TurnToken {
 +                requester: None,
                  token: token.into(),
                  expires_at,
-             }),
-@@ -900,6 +903,7 @@ pub(crate) mod tests {
+                 as_of: None,
+@@ -906,6 +909,7 @@ pub(crate) mod tests {
          let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
              request_id: "exe_1".into(),
              token: Some(TurnToken {
 +                requester: None,
                  token: "t".into(),
                  expires_at: now_secs() + 60,
-             }),
-@@ -1045,6 +1049,7 @@ pub(crate) mod tests {
+                 as_of: None,
+@@ -1052,6 +1056,7 @@ pub(crate) mod tests {
          let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
              request_id: "exe_1".into(),
              token: Some(TurnToken {
 +                requester: None,
                  token: "cm-tok".into(),
                  expires_at: now_secs() + 600,
-             }),
+                 as_of: None,
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 7bc1a74..7cc0344 100644
+index b56255b83459896be4fdf265613660a3383b04b1..0b5e4107071725e395d8de1b13348ae52758b9c0 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -138,6 +138,8 @@ struct SubmitRequest {
@@ -256,7 +256,7 @@ index 7bc1a74..7cc0344 100644
      /// The turn's Code Mode token, minted by api-rs. It is kept per thread,
      /// not in the nanocode submission: api-rs mints a fresh one on every
      /// retry of a request, which must not look like a different turn.
-@@ -197,7 +199,8 @@ async fn submit(
+@@ -205,7 +207,8 @@ async fn submit(
          request_id: request.request_id.clone(),
          input_line: request.input_line,
          steer: request.steer,
@@ -266,15 +266,15 @@ index 7bc1a74..7cc0344 100644
          hands_token,
          metadata: request.metadata,
          traceparent,
-@@ -256,6 +259,7 @@ fn verified(
+@@ -264,6 +267,7 @@ fn verified(
  fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
      let (token, claims) = verified(&state.verifier, "Code Mode", thread_key, token)?;
      Some(TurnToken {
 +        requester: claims.requester,
          token,
          expires_at: claims.exp,
-     })
-@@ -917,6 +921,61 @@ mod tests {
+         as_of: claims.as_of,
+@@ -938,6 +942,62 @@ mod tests {
          .unwrap()
      }
  
@@ -291,6 +291,7 @@ index 7bc1a74..7cc0344 100644
 +                thread_key: thread.into(),
 +                execution_id: "exe_1".into(),
 +                tools: ToolPolicy::default(),
++                as_of: None,
 +            };
 +            let (token, _) = brain.signer.sign(&grant, now()).unwrap();
 +            // An unsigned field on a fresh submit cannot replace the signed claim.
@@ -337,7 +338,7 @@ index 7bc1a74..7cc0344 100644
      /// requester's turn, with a later-expiring token, is queued behind it; the
      /// queued turn then runs with its own.
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index c0956ba..cc67567 100644
+index 793e6a50a125afa8e848fde4dcdf077b086b0f89..c4713ca0892a4c80791fc68aed0ea31e0568dd89 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -47,7 +47,7 @@ use tracing::{info, warn};
@@ -349,7 +350,7 @@ index c0956ba..cc67567 100644
      hands, otel, prompt,
  };
  
-@@ -119,8 +119,9 @@ pub enum Command {
+@@ -121,8 +121,9 @@ pub enum Command {
          request_id: String,
          input_line: Value,
          steer: bool,
@@ -360,7 +361,7 @@ index c0956ba..cc67567 100644
          /// The turn's verified hands token, kept next to the Code Mode token.
          /// It carries the immutable identity a hand is bound to.
          hands_token: Option<codemode::HandsToken>,
-@@ -305,6 +306,7 @@ impl Brain {
+@@ -309,6 +310,7 @@ impl Brain {
                  request_id,
                  input_line,
                  steer,
@@ -368,7 +369,7 @@ index c0956ba..cc67567 100644
                  tool_token,
                  hands_token,
                  metadata,
-@@ -317,7 +319,8 @@ impl Brain {
+@@ -321,7 +323,8 @@ impl Brain {
                          &request_id,
                          &input_line,
                          steer,
@@ -378,7 +379,7 @@ index c0956ba..cc67567 100644
                          hands_token,
                          metadata.as_ref(),
                          traceparent.as_deref(),
-@@ -390,6 +393,7 @@ impl Brain {
+@@ -394,6 +397,7 @@ impl Brain {
          request_id: &str,
          input_line: &Value,
          steer: bool,
@@ -386,7 +387,7 @@ index c0956ba..cc67567 100644
          tool_token: Option<codemode::TurnToken>,
          hands_token: Option<codemode::HandsToken>,
          caller_metadata: Option<&Value>,
-@@ -428,6 +432,7 @@ impl Brain {
+@@ -440,6 +444,7 @@ impl Brain {
                  turn.prompt,
                  &thread_ref.key,
                  steer,
@@ -394,7 +395,7 @@ index c0956ba..cc67567 100644
                  tool_token,
                  hands_token,
                  caller_metadata,
-@@ -658,6 +663,7 @@ impl Thread {
+@@ -670,6 +675,7 @@ impl Thread {
          prompt: Prompt,
          thread_key: &str,
          steer: bool,
@@ -402,7 +403,7 @@ index c0956ba..cc67567 100644
          tool_token: Option<codemode::TurnToken>,
          hands_token: Option<codemode::HandsToken>,
          caller_metadata: Option<&Value>,
-@@ -669,7 +675,25 @@ impl Thread {
+@@ -688,7 +694,25 @@ impl Thread {
          let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
              .await
              .map_err(|err| SubmitError::Internal(err.to_owned()))?;
@@ -429,7 +430,7 @@ index c0956ba..cc67567 100644
          // The turn's Code Mode token lives in its own record, and only there:
          // nanocode stores, resumes, and retires it with this turn. A retry of
          // the same request keeps the first submission's metadata.
-@@ -732,7 +756,7 @@ impl Thread {
+@@ -751,7 +775,7 @@ impl Thread {
              }
          };
          let mut steered = false;
@@ -439,7 +440,7 @@ index c0956ba..cc67567 100644
                  self.inbox
                      .move_queued(request_id, Some(&running))
 diff --git a/crates/centaur-iron-control/src/client.rs b/crates/centaur-iron-control/src/client.rs
-index 517b346..bc8aaad 100644
+index 517b3465f46ab849ea95cf8e7a3fa51b5ff7e615..bc8aaad10a47e13662a8a4304f26b6d248e5a661 100644
 --- a/crates/centaur-iron-control/src/client.rs
 +++ b/crates/centaur-iron-control/src/client.rs
 @@ -480,44 +480,36 @@ fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
@@ -513,7 +514,7 @@ index 517b346..bc8aaad 100644
  }
  
 diff --git a/crates/centaur-iron-control/src/models.rs b/crates/centaur-iron-control/src/models.rs
-index 01a28a0..ad21af9 100644
+index 01a28a0d4e02c3708789c453cc647a95a23dd50d..ad21af93a0ff4f531e06130eed3d10f54284c382 100644
 --- a/crates/centaur-iron-control/src/models.rs
 +++ b/crates/centaur-iron-control/src/models.rs
 @@ -475,6 +475,11 @@ pub struct PrincipalInput {
@@ -529,7 +530,7 @@ index 01a28a0..ad21af9 100644
      pub name: String,
      #[serde(default)]
 diff --git a/crates/centaur-iron-control/src/session.rs b/crates/centaur-iron-control/src/session.rs
-index 1cfa03a..34bbaee 100644
+index 1cfa03ac805243809dea76f9fbf600fd63d76413..34bbaee2621456de482cdf82de075bae1fb5987a 100644
 --- a/crates/centaur-iron-control/src/session.rs
 +++ b/crates/centaur-iron-control/src/session.rs
 @@ -477,6 +477,10 @@ mod tests {
@@ -544,7 +545,7 @@ index 1cfa03a..34bbaee 100644
              foreign_id: Some("slack-channel-t123-c123".to_owned()),
              name: "Slack Channel #general".to_owned(),
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 584432b..3fc8dc2 100644
+index 93a32d7931bc6b703a27dd1bfee86b5f4c3da79d..150a4d4cca35e162cd127b6a2512d6cc1b82b11c 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -157,6 +157,7 @@ impl BrainClient {
@@ -572,7 +573,7 @@ index 584432b..3fc8dc2 100644
      /// The turn's Code Mode token, minted by api-rs for the session's
      /// principal; absent when the turn gets no Code Mode tools.
      #[serde(skip_serializing_if = "Option::is_none")]
-@@ -630,6 +634,7 @@ mod tests {
+@@ -652,6 +656,7 @@ mod tests {
                  None,
                  None,
                  None,
@@ -580,7 +581,7 @@ index 584432b..3fc8dc2 100644
              )
              .await
              .unwrap();
-@@ -652,6 +657,7 @@ mod tests {
+@@ -674,6 +679,7 @@ mod tests {
                  "exe_abc",
                  line,
                  false,
@@ -588,7 +589,7 @@ index 584432b..3fc8dc2 100644
                  Some("token"),
                  None,
                  Some("Answer in French."),
-@@ -697,6 +703,7 @@ mod tests {
+@@ -719,6 +725,7 @@ mod tests {
                  None,
                  None,
                  None,
@@ -597,10 +598,10 @@ index 584432b..3fc8dc2 100644
              .await
              .unwrap_err();
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 513d1e7..7af5626 100644
+index 4bda3398d8742c5b67f2e2f6a6840ec7af53ab0f..8da1a7652ef30583ae90992cc3d0c29ac7d945c7 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -868,6 +868,72 @@ impl SessionRuntime {
+@@ -885,6 +885,72 @@ impl SessionRuntime {
          Ok(())
      }
  
@@ -673,7 +674,7 @@ index 513d1e7..7af5626 100644
      pub async fn ensure_unreserved_principal_reference(
          &self,
          reference: &str,
-@@ -1353,6 +1419,10 @@ impl SessionRuntime {
+@@ -1439,6 +1505,10 @@ impl SessionRuntime {
                          .await?
                  }
              };
@@ -684,7 +685,7 @@ index 513d1e7..7af5626 100644
              let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
              self.ensure_unreserved_record(&registered_principal)?;
              // A session's persona is fixed by the first successful create.
-@@ -1584,6 +1654,14 @@ impl SessionRuntime {
+@@ -1679,6 +1749,14 @@ impl SessionRuntime {
                  message_count = messages.len(),
                  "appending session messages"
              );
@@ -699,7 +700,7 @@ index 513d1e7..7af5626 100644
              let message_ids = self.store.append_messages(thread_key, messages).await?;
              if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                  warn!(
-@@ -1602,13 +1680,13 @@ impl SessionRuntime {
+@@ -1697,13 +1775,13 @@ impl SessionRuntime {
                  message_id_count = message_ids.len(),
                  "session messages appended"
              );
@@ -716,7 +717,7 @@ index 513d1e7..7af5626 100644
              Err(error) => {
                  error!(
                      component = COMPONENT_SESSION_RUNTIME,
-@@ -1621,9 +1699,13 @@ impl SessionRuntime {
+@@ -1716,9 +1794,13 @@ impl SessionRuntime {
                  return Err(error);
              }
          };
@@ -733,7 +734,7 @@ index 513d1e7..7af5626 100644
          self.spawn_session_title_generation(thread_key);
          Ok(AppendMessagesOutcome {
              message_ids,
-@@ -2006,6 +2088,7 @@ impl SessionRuntime {
+@@ -2101,6 +2183,7 @@ impl SessionRuntime {
              // `ensure_session_sandbox` so they fail durably instead of looping.
              if persisted_execution_id.is_none() {
                  self.admit_harness(&session.harness_type)?;
@@ -741,7 +742,7 @@ index 513d1e7..7af5626 100644
              }
              if let Some(principal) = session.iron_control_principal.as_deref() {
                  self.ensure_unreserved_principal_reference(principal).await?;
-@@ -2132,6 +2215,14 @@ impl SessionRuntime {
+@@ -2232,6 +2315,14 @@ impl SessionRuntime {
                      return Err(error);
                  }
              };
@@ -756,7 +757,7 @@ index 513d1e7..7af5626 100644
              // Until its input reaches a sandbox, this execution belongs to this
              // dispatch, not to a stdout pump left over from an earlier turn.
              let dispatching =
-@@ -2344,6 +2435,8 @@ impl SessionRuntime {
+@@ -2444,6 +2535,8 @@ impl SessionRuntime {
              return Err(SessionRuntimeError::ShuttingDown);
          }
          let session = self.store.get_session(thread_key).await?;
@@ -765,7 +766,7 @@ index 513d1e7..7af5626 100644
          // Fail the HTTP request before persisting an execution row: without a
          // configured brain this harness cannot run anywhere.
          self.admit_harness(&session.harness_type)?;
-@@ -2515,6 +2608,7 @@ impl SessionRuntime {
+@@ -2642,6 +2735,7 @@ impl SessionRuntime {
                  &request_id,
                  input_line,
                  false,
@@ -773,7 +774,7 @@ index 513d1e7..7af5626 100644
                  grant.as_ref().map(|(token, _)| token.as_str()),
                  hands_token.as_deref(),
                  system_prompt.as_deref(),
-@@ -2782,18 +2876,37 @@ impl SessionRuntime {
+@@ -2984,18 +3078,37 @@ impl SessionRuntime {
          })
      }
  
@@ -817,7 +818,7 @@ index 513d1e7..7af5626 100644
      ) -> SteeringOutcome {
          let status = match brain.thread_status(thread_key).await {
              Ok(status) => status,
-@@ -2826,6 +2939,12 @@ impl SessionRuntime {
+@@ -3028,6 +3141,12 @@ impl SessionRuntime {
                  execution_id: None,
              };
          };
@@ -830,7 +831,7 @@ index 513d1e7..7af5626 100644
          let input_lines = fold_brain_input_lines(input_lines);
          let input_lines = match self.persona_model(session) {
              Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -2860,6 +2979,7 @@ impl SessionRuntime {
+@@ -3062,6 +3181,7 @@ impl SessionRuntime {
                      &brain::new_request_id(),
                      input_line,
                      true,
@@ -838,7 +839,7 @@ index 513d1e7..7af5626 100644
                      None,
                      None,
                      None,
-@@ -3049,31 +3169,20 @@ impl SessionRuntime {
+@@ -3251,31 +3371,20 @@ impl SessionRuntime {
  
      async fn forward_messages_to_active_execution(
          &self,
@@ -875,7 +876,7 @@ index 513d1e7..7af5626 100644
                      .await,
              );
          }
-@@ -3107,10 +3216,14 @@ impl SessionRuntime {
+@@ -3309,10 +3418,14 @@ impl SessionRuntime {
              })
          };
  
@@ -894,7 +895,7 @@ index 513d1e7..7af5626 100644
              Some(model) => input_lines_with_persona_model(input_lines, model),
              None => input_lines,
          };
-@@ -6754,6 +6867,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
+@@ -6956,6 +7069,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
  fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
      match error {
          SessionRuntimeError::BadRequest(_) => "bad_request",
@@ -902,7 +903,7 @@ index 513d1e7..7af5626 100644
          SessionRuntimeError::UserInput(_) => "user_input",
          SessionRuntimeError::ShuttingDown => "shutting_down",
          SessionRuntimeError::Store(_) => "store",
-@@ -7496,6 +7610,34 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
+@@ -7698,6 +7812,34 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
      Some(context)
  }
  
@@ -937,7 +938,7 @@ index 513d1e7..7af5626 100644
  fn steering_input_lines(
      thread_key: &ThreadKey,
      messages: &[SessionMessageInput],
-@@ -8262,6 +8404,8 @@ pub enum SessionRuntimeError {
+@@ -8464,6 +8606,8 @@ pub enum SessionRuntimeError {
      SystemPrompt(String),
      #[error(transparent)]
      UserInput(#[from] UserInputError),
@@ -946,7 +947,7 @@ index 513d1e7..7af5626 100644
      #[error("control plane is shutting down")]
      ShuttingDown,
      #[error(transparent)]
-@@ -9177,6 +9321,7 @@ mod tests {
+@@ -9474,6 +9618,7 @@ mod tests {
                  &thread_key,
                  &session,
                  vec![nanocode_steer_line(&thread_key)],
@@ -954,7 +955,7 @@ index 513d1e7..7af5626 100644
              )
              .await;
          assert_eq!(steered.status, SteeringStatus::Delivered);
-@@ -9227,6 +9372,7 @@ mod tests {
+@@ -9524,6 +9669,7 @@ mod tests {
                      &thread_key,
                      &session,
                      vec![nanocode_steer_line(&thread_key)],
@@ -962,7 +963,7 @@ index 513d1e7..7af5626 100644
                  )
                  .await;
              assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
-@@ -9261,6 +9407,7 @@ mod tests {
+@@ -9558,6 +9704,7 @@ mod tests {
                  &thread_key,
                  &session,
                  vec![nanocode_steer_line(&thread_key)],
@@ -970,7 +971,7 @@ index 513d1e7..7af5626 100644
              )
              .await;
          assert_eq!(outcome.status, SteeringStatus::Delivered);
-@@ -9288,6 +9435,7 @@ mod tests {
+@@ -9585,6 +9732,7 @@ mod tests {
                  &thread_key,
                  &session,
                  vec![nanocode_steer_line(&thread_key)],
@@ -978,7 +979,7 @@ index 513d1e7..7af5626 100644
              )
              .await;
          assert_eq!(outcome.status, SteeringStatus::NotDelivered);
-@@ -9484,6 +9632,10 @@ mod tests {
+@@ -9781,6 +9929,10 @@ mod tests {
          labels: std::collections::BTreeMap<String, String>,
      ) -> centaur_iron_control::Principal {
          centaur_iron_control::Principal {
@@ -989,7 +990,7 @@ index 513d1e7..7af5626 100644
              id: "prn_test".to_owned(),
              foreign_id: Some("slack-channel-t-c".to_owned()),
              name: "Test".to_owned(),
-@@ -11140,6 +11292,10 @@ mod adoption_tests {
+@@ -11438,6 +11590,10 @@ mod adoption_tests {
  
      fn test_principal(id: &str) -> Principal {
          Principal {
@@ -1000,7 +1001,7 @@ index 513d1e7..7af5626 100644
              id: id.to_owned(),
              foreign_id: Some("test".to_owned()),
              name: "Test".to_owned(),
-@@ -13412,6 +13568,212 @@ mod adoption_tests {
+@@ -13710,6 +13866,212 @@ mod adoption_tests {
              .expect("execute session")
      }
  

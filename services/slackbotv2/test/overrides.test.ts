@@ -381,7 +381,7 @@ describe('normalizeHarnessOverrides', () => {
 })
 
 describe('validateStrategyOverrides', () => {
-  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
+  for (const model of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
     test(`accepts ${model} and routes it to Codex`, () => {
       expect(validateStrategyOverrides({ model, reasoning: 'max' })).toEqual({
         harnessType: 'codex',
@@ -553,7 +553,27 @@ describe('validateStrategyOverrides', () => {
         provider: undefined,
         reasoning: undefined
       })
+      expect(validateStrategyOverrides({ harness, model: 'gemini-4-hydrogen' })).toEqual({
+        harnessType: harness,
+        model: 'gemini-4-hydrogen',
+        provider: undefined,
+        reasoning: undefined
+      })
+      expect(validateStrategyOverrides({ harness, model: 'gemini-4-neon' })).toEqual({
+        harnessType: harness,
+        model: 'gemini-4-neon',
+        provider: undefined,
+        reasoning: undefined
+      })
       expect(validateStrategyOverrides({ harness, model: 'fast' })).toEqual({})
+    }
+    for (const model of ['gemini-4-hydrogen', 'gemini-4-neon']) {
+      expect(validateStrategyOverrides({ model, reasoning: 'high' })).toEqual({
+        harnessType: 'nanocode',
+        model,
+        provider: undefined,
+        reasoning: 'high'
+      })
     }
     for (const harness of ['pi', 'omp']) {
       expect(validateStrategyOverrides({ harness, reasoning: 'none' })).toEqual({

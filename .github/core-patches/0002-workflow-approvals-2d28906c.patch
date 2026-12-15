@@ -1,16 +1,16 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a53e2973..929691d8 100644
+index 5588ae0238167741a2e5e88e7454265454d8d7b7..8260bc23cac71fa92123553b7dfa890d6eb5e3b4 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1032,6 +1032,7 @@ dependencies = [
+@@ -1035,6 +1035,7 @@ dependencies = [
   "chrono-tz",
   "cron",
   "futures-util",
 + "hex",
-  "hmac 0.13.0",
+  "hmac",
   "reqwest",
   "serde",
-@@ -6795,6 +6796,7 @@ dependencies = [
+@@ -6829,6 +6830,7 @@ dependencies = [
   "tokio-stream",
   "tracing",
   "url",
@@ -18,7 +18,7 @@ index a53e2973..929691d8 100644
   "webpki-roots",
  ]
  
-@@ -6863,6 +6865,7 @@ dependencies = [
+@@ -6897,6 +6899,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -26,7 +26,7 @@ index a53e2973..929691d8 100644
  ]
  
  [[package]]
-@@ -6899,6 +6902,7 @@ dependencies = [
+@@ -6933,6 +6936,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -34,7 +34,7 @@ index a53e2973..929691d8 100644
   "whoami",
  ]
  
-@@ -6926,6 +6930,7 @@ dependencies = [
+@@ -6960,6 +6964,7 @@ dependencies = [
   "time",
   "tracing",
   "url",
@@ -43,7 +43,7 @@ index a53e2973..929691d8 100644
  
  [[package]]
 diff --git a/crates/absurd-sdk/src/lib.rs b/crates/absurd-sdk/src/lib.rs
-index f3d06157..33fe613d 100644
+index f3d0615730d1b92065e08564b6d00bee6cc397cf..33fe613d5877f2201cddc67ad0059d377af57762 100644
 --- a/crates/absurd-sdk/src/lib.rs
 +++ b/crates/absurd-sdk/src/lib.rs
 @@ -627,6 +627,21 @@ impl Client {
@@ -109,7 +109,7 @@ index f3d06157..33fe613d 100644
          Ok(())
      }
 diff --git a/crates/centaur-api-server/Cargo.toml b/crates/centaur-api-server/Cargo.toml
-index 9522ecf6..700f170f 100644
+index 9522ecf6a075808b21a389eb1f7d7dafd9bad87d..700f170fed1ea316046ab9c1f41563ab1e3c8392 100644
 --- a/crates/centaur-api-server/Cargo.toml
 +++ b/crates/centaur-api-server/Cargo.toml
 @@ -48,7 +48,7 @@ serde_yaml.workspace = true
@@ -122,7 +122,7 @@ index 9522ecf6..700f170f 100644
  thiserror.workspace = true
  time.workspace = true
 diff --git a/crates/centaur-api-server/src/console/README.md b/crates/centaur-api-server/src/console/README.md
-index 0497fd48..8c7fd789 100644
+index 0497fd48621f2de6291c515f8a7de5ac0c9078a3..8c7fd78952965451e0593ebd7e15d1cbaaf6a701 100644
 --- a/crates/centaur-api-server/src/console/README.md
 +++ b/crates/centaur-api-server/src/console/README.md
 @@ -108,7 +108,7 @@ when no `Authorization` header is present) the Console session cookie.
@@ -135,7 +135,7 @@ index 0497fd48..8c7fd789 100644
  
  `console.admin` implies `console.user`, `console.user` implies
 diff --git a/crates/centaur-api-server/src/console/areas/mod.rs b/crates/centaur-api-server/src/console/areas/mod.rs
-index 9d7323b6..1ea89ea9 100644
+index 9d7323b6c4a76206a25b78343d64c823cd7f8140..1ea89ea930882940fabc0b6f1376964a3b9e48bf 100644
 --- a/crates/centaur-api-server/src/console/areas/mod.rs
 +++ b/crates/centaur-api-server/src/console/areas/mod.rs
 @@ -8,6 +8,7 @@ pub(crate) mod bots;
@@ -156,7 +156,7 @@ index 9d7323b6..1ea89ea9 100644
  
 diff --git a/crates/centaur-api-server/src/console/areas/tool_approvals.rs b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
 new file mode 100644
-index 00000000..1571f0be
+index 0000000000000000000000000000000000000000..1571f0bea14df7aaf21cfffec5482659587be063
 --- /dev/null
 +++ b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
 @@ -0,0 +1,371 @@
@@ -531,8 +531,153 @@ index 00000000..1571f0be
 +        }
 +    }
 +}
+diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
+index acf9c78acce9db02199b36ffeceba756fd79861a..249fbf7e7e5147ac7b4cfb5e71c601039694199e 100644
+--- a/crates/centaur-api-server/src/console/guard.rs
++++ b/crates/centaur-api-server/src/console/guard.rs
+@@ -103,45 +103,20 @@ impl FromRequestParts<AppState> for BearerApiKey {
+     }
+ }
+ 
+-/// What a route method requires before entering its handler.
+-#[derive(Clone, Copy)]
+-pub(crate) enum RouteRequirement {
+-    /// Require this capability in the guard layer.
+-    Capability(Capability),
+-    /// Authenticate any caller on `Surface::ApiRs` and let the handler enforce
+-    /// capability or resource-scoped authorization.
+-    AuthenticatedApiRs,
+-}
+-
+-impl From<Capability> for RouteRequirement {
+-    fn from(capability: Capability) -> Self {
+-        Self::Capability(capability)
+-    }
+-}
+-
+-impl RouteRequirement {
+-    const fn surface(self) -> Surface {
+-        match self {
+-            Self::Capability(capability) => capability.surface(),
+-            Self::AuthenticatedApiRs => Surface::ApiRs,
+-        }
+-    }
+-}
+-
+ /// What a route requires. Console routes use one capability for every method; a
+ /// path whose methods differ (api-rs's session and workflow routes) declares
+ /// them method by method.
+ #[derive(Clone)]
+ enum RoutePolicy {
+-    Any(RouteRequirement),
+-    Methods(Arc<BTreeMap<Method, RouteRequirement>>),
++    Any(Capability),
++    Methods(Arc<BTreeMap<Method, Capability>>),
+ }
+ 
+ impl RoutePolicy {
+-    fn requirement(&self, method: &Method) -> Option<RouteRequirement> {
++    fn capability(&self, method: &Method) -> Option<Capability> {
+         match self {
+-            Self::Any(requirement) => Some(*requirement),
+-            Self::Methods(requirements) => requirements.get(method).copied(),
++            Self::Any(capability) => Some(*capability),
++            Self::Methods(capabilities) => capabilities.get(method).copied(),
+         }
+     }
+ }
+@@ -174,24 +149,19 @@ impl GuardedRoutes {
+         route: MethodRouter<AppState>,
+         capability: Capability,
+     ) -> Self {
+-        self.with_policy(path, route, RoutePolicy::Any(capability.into()))
++        self.with_policy(path, route, RoutePolicy::Any(capability))
+     }
+ 
+-    /// Adds a route whose methods require different capabilities or policies.
+-    /// Every method in the method router must appear in `requirements`; an
+-    /// undeclared method is denied.
+-    pub(crate) fn methods<R: Into<RouteRequirement>>(
++    /// Adds a route whose methods require different capabilities. Every method
++    /// in the method router must appear in `capabilities`; an undeclared method
++    /// is denied.
++    pub(crate) fn methods(
+         self,
+         path: &str,
+         route: MethodRouter<AppState>,
+-        requirements: impl IntoIterator<Item = (Method, R)>,
++        capabilities: impl IntoIterator<Item = (Method, Capability)>,
+     ) -> Self {
+-        let policy = RoutePolicy::Methods(Arc::new(
+-            requirements
+-                .into_iter()
+-                .map(|(method, requirement)| (method, requirement.into()))
+-                .collect(),
+-        ));
++        let policy = RoutePolicy::Methods(Arc::new(capabilities.into_iter().collect()));
+         self.with_policy(path, route, policy)
+     }
+ 
+@@ -232,7 +202,7 @@ impl GuardedRoutes {
+     pub(crate) fn merge_guarded(mut self, other: Router<AppState>, capability: Capability) -> Self {
+         let guard = RouteGuard {
+             state: self.state.clone(),
+-            policy: RoutePolicy::Any(capability.into()),
++            policy: RoutePolicy::Any(capability),
+         };
+         self.router = self
+             .router
+@@ -261,7 +231,7 @@ impl GuardedRoutes {
+ }
+ 
+ async fn authorize(State(guard): State<RouteGuard>, request: Request, next: Next) -> Response {
+-    let Some(required) = guard.policy.requirement(request.method()) else {
++    let Some(required) = guard.policy.capability(request.method()) else {
+         tracing::warn!(
+             http_method = request.method().as_str(),
+             http_route = matched_route(&request).as_str(),
+@@ -277,13 +247,11 @@ async fn authorize(State(guard): State<RouteGuard>, request: Request, next: Next
+         return authorize_bearer(guard, request, next, required, surface).await;
+     }
+ 
+-    if let RouteRequirement::Capability(required_cap) = required
+-        && surface == Surface::Console
++    if surface == Surface::Console
+         && let Some(config) = guard.state.console_session().cloned()
+         && let Some(session) = config.session_from_headers(request.headers())
+     {
+-        return authorize_console_cookie(guard, request, next, required_cap, &config, session)
+-            .await;
++        return authorize_console_cookie(guard, request, next, required, &config, session).await;
+     }
+ 
+     record_outcome("unknown", "unauthorized");
+@@ -297,7 +265,7 @@ async fn authorize_bearer(
+     guard: RouteGuard,
+     mut request: Request,
+     next: Next,
+-    required: RouteRequirement,
++    required: Capability,
+     surface: Surface,
+ ) -> Response {
+     let sandbox_config = guard
+@@ -470,12 +438,10 @@ pub(crate) fn console_capabilities(user: &ConsoleUser) -> Vec<Capability> {
+ async fn finish(
+     mut request: Request,
+     next: Next,
+-    required: RouteRequirement,
++    required: Capability,
+     caller: AuthenticatedCaller,
+ ) -> Response {
+-    if let RouteRequirement::Capability(required) = required
+-        && !caller.has_capability(required)
+-    {
++    if !caller.has_capability(required) {
+         record_outcome(caller.class().as_str(), "forbidden");
+         return capability_failure(&caller, required);
+     }
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index ba93dc25..aba23381 100644
+index 627bb4b9b1673618b106e1217ea26f5467a7b68a..f84d389fb533131dc3fa8535b03615732be30de9 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
 @@ -1167,6 +1167,121 @@ async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
@@ -657,7 +802,7 @@ index ba93dc25..aba23381 100644
  #[tokio::test]
  async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_principal() {
      let Some(fixture) = Fixture::new().await else {
-@@ -1755,6 +1870,32 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
+@@ -1921,6 +2036,32 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
          .await
          .expect("install absurd schema in the test database");
      }
@@ -691,10 +836,10 @@ index ba93dc25..aba23381 100644
      struct TestBackend;
      #[async_trait]
 diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
-index 9aa5d0f7..78bc38b9 100644
+index a7c69ea33d3c71775106498e47c0c3c246592af4..f46025ada63c487bb259f2ecc8b9ffbcfa6f3ccd 100644
 --- a/crates/centaur-api-server/src/error.rs
 +++ b/crates/centaur-api-server/src/error.rs
-@@ -102,6 +102,9 @@ impl IntoResponse for ApiError {
+@@ -103,6 +103,9 @@ impl IntoResponse for ApiError {
              )) => StatusCode::FORBIDDEN,
              Self::Workflow(WorkflowRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
              Self::Workflow(WorkflowRuntimeError::Disabled(_)) => StatusCode::FORBIDDEN,
@@ -704,7 +849,7 @@ index 9aa5d0f7..78bc38b9 100644
              Self::Workflow(WorkflowRuntimeError::NotFound(_)) => StatusCode::NOT_FOUND,
              Self::Workflow(WorkflowRuntimeError::Upstream(_)) => StatusCode::BAD_GATEWAY,
              Self::Internal(_)
-@@ -126,6 +129,10 @@ impl IntoResponse for ApiError {
+@@ -127,6 +130,10 @@ impl IntoResponse for ApiError {
              "ok": false,
              "error": message,
          });
@@ -715,7 +860,7 @@ index 9aa5d0f7..78bc38b9 100644
          // Structured conflict details let clients (e.g. the slackbot) recover by
          // retrying with the session's existing harness instead of parsing the
          // human-readable message.
-@@ -196,6 +203,27 @@ mod tests {
+@@ -207,6 +214,27 @@ mod tests {
      use axum::body::to_bytes;
      use centaur_iron_control::{IronControlError, PrincipalDerivationError};
  
@@ -744,10 +889,10 @@ index 9aa5d0f7..78bc38b9 100644
      fn principal_derivation_errors_are_bad_requests() {
          let response = ApiError::Runtime(SessionRuntimeError::IronControl(
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 0f3754f6..b880d82d 100644
+index ebf85034134ad19e526f24ea3663891689997513..dbd43591a21c2dd39c138ef78f53db89a8c0ca33 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
-@@ -568,6 +568,36 @@ mod tests {
+@@ -605,6 +605,36 @@ mod tests {
          }
      }
  
@@ -785,10 +930,40 @@ index 0f3754f6..b880d82d 100644
      async fn removed_principal_api_jwt_is_rejected() {
          // The old `centaur-api` principal JWT was replaced by the single
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 157a8445..3e7f840a 100644
+index 11100083fac20cf34800943c00a20289027191b1..2cf6a6794500c3c97bd0de60939567578a68aab4 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
-@@ -1382,15 +1382,25 @@ mod session_authorization_tests {
+@@ -296,7 +296,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+     // Every protected route declares the capability it requires. The builder
+     // attaches the unified authorization layer together with the declaration,
+     // so a route cannot be added without one.
+-    use crate::console::guard::{GuardedRoutes, RouteRequirement};
++    use crate::console::guard::GuardedRoutes;
+     let protected = GuardedRoutes::new(state.clone())
+         .methods(
+             "/api/session/{thread_key}",
+@@ -368,17 +368,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+             "/api/workflows/runs",
+             post(create_workflow_run).get(list_workflow_runs),
+             [
+-                (
+-                    Method::GET,
+-                    RouteRequirement::Capability(Capability::WorkflowsRead),
+-                ),
+-                (Method::POST, RouteRequirement::AuthenticatedApiRs),
++                (Method::GET, Capability::WorkflowsRead),
++                (Method::POST, Capability::WorkflowsWrite),
+             ],
+         )
+         .methods(
+             "/api/workflows/runs/{run_id}",
+             get(get_workflow_run),
+-            [(Method::GET, RouteRequirement::AuthenticatedApiRs)],
++            [(Method::GET, Capability::WorkflowsRead)],
+         )
+         .methods(
+             "/api/workflows/runs/{run_id}/cancel",
+@@ -1544,15 +1541,25 @@ mod session_authorization_tests {
  
  async fn invoke_workflow_button(
      State(state): State<AppState>,
@@ -819,7 +994,7 @@ index 157a8445..3e7f840a 100644
  }
  
 diff --git a/crates/centaur-session-runtime/src/codemode.rs b/crates/centaur-session-runtime/src/codemode.rs
-index a00c185f..1d7c1ce6 100644
+index a00c185f631b9561e10ba4dcc19492111511d43e..1d7c1ce65f472cc5647d0713961acf7d95bf1923 100644
 --- a/crates/centaur-session-runtime/src/codemode.rs
 +++ b/crates/centaur-session-runtime/src/codemode.rs
 @@ -254,6 +254,8 @@ impl SessionRuntime {
@@ -832,10 +1007,10 @@ index a00c185f..1d7c1ce6 100644
          let harness = self.default_harness();
          let base =
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 3b6e74fb..32af2b83 100644
+index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4afc83759f6 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -169,6 +169,7 @@ impl SessionPrincipalAdmission {
+@@ -182,6 +182,7 @@ impl SessionPrincipalAdmission {
  
  #[derive(Clone)]
  pub struct SessionRuntime {
@@ -843,7 +1018,7 @@ index 3b6e74fb..32af2b83 100644
      store: PgSessionStore,
      sandbox_runtime: SandboxRuntime,
      sandbox_pipes: SessionPipeMap,
-@@ -758,6 +759,7 @@ impl SessionRuntime {
+@@ -773,6 +774,7 @@ impl SessionRuntime {
          Self {
              store,
              sandbox_runtime,
@@ -851,7 +1026,7 @@ index 3b6e74fb..32af2b83 100644
              sandbox_pipes: Arc::new(DashMap::new()),
              sandbox_pipe_open_locks: Arc::new(DashMap::new()),
              dispatching_executions: Arc::new(DashSet::new()),
-@@ -833,6 +835,41 @@ impl SessionRuntime {
+@@ -850,6 +852,41 @@ impl SessionRuntime {
          matches!(session.harness_type, HarnessType::Nanocode).then(|| brain.clone())
      }
  
@@ -893,7 +1068,7 @@ index 3b6e74fb..32af2b83 100644
      pub fn with_session_title_generator<F, Fut>(mut self, generator: F) -> Self
      where
          F: Fn(String) -> Fut + Send + Sync + 'static,
-@@ -1286,6 +1323,7 @@ impl SessionRuntime {
+@@ -1372,6 +1409,7 @@ impl SessionRuntime {
                  }
              };
              let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
@@ -901,7 +1076,7 @@ index 3b6e74fb..32af2b83 100644
              // A session's persona is fixed by the first successful create.
              // Use the stored persona before the requested one so later persona
              // flags cannot change or invalidate an existing thread. Its
-@@ -1907,6 +1945,9 @@ impl SessionRuntime {
+@@ -2002,6 +2040,9 @@ impl SessionRuntime {
              if persisted_execution_id.is_none() {
                  self.admit_harness(&session.harness_type)?;
              }
@@ -911,7 +1086,7 @@ index 3b6e74fb..32af2b83 100644
              let harness_label = session.harness_type.to_string();
              validate_input_lines(&input_lines)?;
              let (idle_timeout, max_duration) = duration_options(idle_timeout_ms, max_duration_ms)?;
-@@ -3716,6 +3757,7 @@ impl SessionRuntime {
+@@ -3914,6 +3955,7 @@ impl SessionRuntime {
              return Ok(SessionSandboxCapabilities::default_enabled());
          };
          let principal = self.iron_control.get_principal(principal_id).await?;
@@ -919,7 +1094,7 @@ index 3b6e74fb..32af2b83 100644
          Ok(sandbox_capabilities_from_principal(&principal))
      }
  
-@@ -4622,7 +4664,19 @@ impl SandboxRuntime {
+@@ -4820,7 +4862,19 @@ impl SandboxRuntime {
          spec: SandboxSpec,
      ) -> Result<(SandboxId, centaur_sandbox_core::SandboxIoParts), SessionRuntimeError> {
          let handle = self.manager.create_running(spec).await?;
@@ -940,7 +1115,7 @@ index 3b6e74fb..32af2b83 100644
          Ok((handle.id, io))
      }
  
-@@ -11216,6 +11270,10 @@ mod adoption_tests {
+@@ -11510,6 +11564,10 @@ mod adoption_tests {
              ))
          }
  
@@ -951,7 +1126,7 @@ index 3b6e74fb..32af2b83 100644
          async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
              self.open_count.fetch_add(1, Ordering::SeqCst);
              self.ios
-@@ -11529,6 +11587,73 @@ mod adoption_tests {
+@@ -11823,6 +11881,73 @@ mod adoption_tests {
          )
      }
  
@@ -1027,7 +1202,7 @@ index 3b6e74fb..32af2b83 100644
              id: persona_id.to_owned(),
 diff --git a/crates/centaur-session-sqlx/migrations/0056_tool_approvals.sql b/crates/centaur-session-sqlx/migrations/0056_tool_approvals.sql
 new file mode 100644
-index 00000000..5776d76c
+index 0000000000000000000000000000000000000000..5776d76cd10657fcacba41d9d3264c03012473f4
 --- /dev/null
 +++ b/crates/centaur-session-sqlx/migrations/0056_tool_approvals.sql
 @@ -0,0 +1,41 @@
@@ -1074,7 +1249,7 @@ index 00000000..5776d76c
 +    where delivered_revision < revision;
 diff --git a/crates/centaur-session-sqlx/migrations/0057_workflow_native_approvals.sql b/crates/centaur-session-sqlx/migrations/0057_workflow_native_approvals.sql
 new file mode 100644
-index 00000000..1857c468
+index 0000000000000000000000000000000000000000..1857c46822bb45a76f8c7e1caf8f82c0e60af4bb
 --- /dev/null
 +++ b/crates/centaur-session-sqlx/migrations/0057_workflow_native_approvals.sql
 @@ -0,0 +1,12 @@
@@ -1091,7 +1266,7 @@ index 00000000..1857c468
 +drop index tool_approvals_one_executing_per_executor;
 +create unique index tool_approvals_workflow_task on tool_approvals(workflow_task_id);
 diff --git a/crates/centaur-workflows/Cargo.toml b/crates/centaur-workflows/Cargo.toml
-index 965ffd21..bee87440 100644
+index 965ffd214e3a2ea64b8cead7cb3f6eaaaad7259b..bee874403a7212e65afba9daed4116192c344731 100644
 --- a/crates/centaur-workflows/Cargo.toml
 +++ b/crates/centaur-workflows/Cargo.toml
 @@ -20,16 +20,21 @@ chrono-tz.workspace = true
@@ -1119,7 +1294,7 @@ index 965ffd21..bee87440 100644
  workspace = true
 diff --git a/crates/centaur-workflows/src/access.rs b/crates/centaur-workflows/src/access.rs
 new file mode 100644
-index 00000000..7fbe665c
+index 0000000000000000000000000000000000000000..7fbe665c6579a5a443d15acfd287b3722b499dff
 --- /dev/null
 +++ b/crates/centaur-workflows/src/access.rs
 @@ -0,0 +1,62 @@
@@ -1187,7 +1362,7 @@ index 00000000..7fbe665c
 +}
 diff --git a/crates/centaur-workflows/src/approvals.rs b/crates/centaur-workflows/src/approvals.rs
 new file mode 100644
-index 00000000..23dd97e5
+index 0000000000000000000000000000000000000000..23dd97e5ea87eda5657a6e9261249fc636c83e9b
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals.rs
 @@ -0,0 +1,347 @@
@@ -1540,7 +1715,7 @@ index 00000000..23dd97e5
 +mod tests;
 diff --git a/crates/centaur-workflows/src/approvals/execution.rs b/crates/centaur-workflows/src/approvals/execution.rs
 new file mode 100644
-index 00000000..443e0630
+index 0000000000000000000000000000000000000000..443e06301ce3be44ae1212c5af740beef6326588
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/execution.rs
 @@ -0,0 +1,147 @@
@@ -1693,10 +1868,10 @@ index 00000000..443e0630
 +}
 diff --git a/crates/centaur-workflows/src/approvals/repository.rs b/crates/centaur-workflows/src/approvals/repository.rs
 new file mode 100644
-index 00000000..72376ef3
+index 0000000000000000000000000000000000000000..263aeef68c8085f231662b41bb2b3a2a1fb61b1d
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/repository.rs
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,386 @@
 +use super::*;
 +use sqlx::Row;
 +
@@ -1800,6 +1975,7 @@ index 00000000..72376ef3
 +                    input: json!({"approval_id":id}),
 +                    harness_type: HarnessType::Codex,
 +                    slack_button_feedback: None,
++                    started_by: None,
 +                },
 +                SpawnOptions {
 +                    queue: Some(WORKFLOW_QUEUE.into()),
@@ -2084,10 +2260,10 @@ index 00000000..72376ef3
 +}
 diff --git a/crates/centaur-workflows/src/approvals/runner.rs b/crates/centaur-workflows/src/approvals/runner.rs
 new file mode 100644
-index 00000000..7ac99a44
+index 0000000000000000000000000000000000000000..7fa9583655f78baa884c97766d2e231f37fa8afc
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/runner.rs
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,335 @@
 +use super::repository::Record;
 +use super::*;
 +
@@ -2370,6 +2546,7 @@ index 00000000..7ac99a44
 +                    input: row.payload["arguments"].clone(),
 +                    harness_type: input.harness_type,
 +                    slack_button_feedback: None,
++                    started_by: None,
 +                };
 +                let result = run_python_workflow_host_in_sandbox(
 +                    execution,
@@ -2424,10 +2601,10 @@ index 00000000..7ac99a44
 +}
 diff --git a/crates/centaur-workflows/src/approvals/tests.rs b/crates/centaur-workflows/src/approvals/tests.rs
 new file mode 100644
-index 00000000..758284e1
+index 0000000000000000000000000000000000000000..a31bb2008dce38d6ec04b4dc5758c1e627127a85
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/tests.rs
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,376 @@
 +use super::*;
 +mod execution;
 +mod postgres;
@@ -2491,6 +2668,7 @@ index 00000000..758284e1
 +        input: json!({}),
 +        harness_type: HarnessType::Codex,
 +        slack_button_feedback: None,
++        started_by: None,
 +    };
 +    assert_eq!(
 +        access::classify("ordinary", &policies, None),
@@ -2805,7 +2983,7 @@ index 00000000..758284e1
 +}
 diff --git a/crates/centaur-workflows/src/approvals/tests/execution.rs b/crates/centaur-workflows/src/approvals/tests/execution.rs
 new file mode 100644
-index 00000000..618dafe7
+index 0000000000000000000000000000000000000000..618dafe72269e2dde7994178049144c485c2644c
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/tests/execution.rs
 @@ -0,0 +1,152 @@
@@ -2963,7 +3141,7 @@ index 00000000..618dafe7
 +}
 diff --git a/crates/centaur-workflows/src/approvals/tests/postgres.rs b/crates/centaur-workflows/src/approvals/tests/postgres.rs
 new file mode 100644
-index 00000000..02b8845f
+index 0000000000000000000000000000000000000000..02b8845f648373f21cf95b305b8c916b7ffbd200
 --- /dev/null
 +++ b/crates/centaur-workflows/src/approvals/tests/postgres.rs
 @@ -0,0 +1,609 @@
@@ -3577,7 +3755,7 @@ index 00000000..02b8845f
 +    admin.close().await;
 +}
 diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
-index ff98ddf1..dc3459e7 100644
+index f22b7bfde20a5b76abb3766d634c3b7b6105fec9..883455e900c75a286a5385f701d76ad5024da5e8 100644
 --- a/crates/centaur-workflows/src/lib.rs
 +++ b/crates/centaur-workflows/src/lib.rs
 @@ -36,6 +36,8 @@ use tokio::{
@@ -3662,7 +3840,7 @@ index ff98ddf1..dc3459e7 100644
  }
  
  /// Client for the workflow discovery service (`workflow-host serve`).
-@@ -660,6 +685,15 @@ impl WorkflowRuntime {
+@@ -664,6 +689,15 @@ impl WorkflowRuntime {
              .create_queue(Some(WORKFLOW_SCHEDULE_QUEUE), CreateQueueOptions::default())
              .await?;
          let workflow_client = client.clone();
@@ -3678,7 +3856,7 @@ index ff98ddf1..dc3459e7 100644
  
          let discovery = discover_python_workflow_metadata_at_startup(&workflow_discovery).await;
          let enablement = WorkflowEnablement::from_env()?;
-@@ -669,7 +703,8 @@ impl WorkflowRuntime {
+@@ -673,7 +707,8 @@ impl WorkflowRuntime {
              &discovery,
              &enablement,
          )
@@ -3688,7 +3866,7 @@ index ff98ddf1..dc3459e7 100644
          let schedule_registry = Arc::new(RwLock::new(build_schedule_registry(
              &discovery,
              &enablement,
-@@ -705,12 +740,14 @@ impl WorkflowRuntime {
+@@ -709,12 +744,14 @@ impl WorkflowRuntime {
          let schedule_default_harness = default_harness.clone();
          let schedule_tick_client = schedule_client.clone();
          let workflow_client_for_schedule = workflow_client.clone();
@@ -3703,7 +3881,7 @@ index ff98ddf1..dc3459e7 100644
                  let schedules = schedule_registry_for_task.clone();
                  let default_harness = schedule_default_harness.clone();
                  async move {
-@@ -719,6 +756,7 @@ impl WorkflowRuntime {
+@@ -723,6 +760,7 @@ impl WorkflowRuntime {
                          ctx,
                          schedule_client,
                          workflow_client,
@@ -3711,7 +3889,7 @@ index ff98ddf1..dc3459e7 100644
                          schedules,
                          default_harness,
                      )
-@@ -783,6 +821,7 @@ impl WorkflowRuntime {
+@@ -787,6 +825,7 @@ impl WorkflowRuntime {
  
          Ok(Self {
              inner: Arc::new(WorkflowRuntimeInner {
@@ -3719,15 +3897,15 @@ index ff98ddf1..dc3459e7 100644
                  client,
                  _worker: worker,
                  _schedule_worker: schedule_worker,
-@@ -812,6 +851,7 @@ impl WorkflowRuntime {
+@@ -833,6 +872,7 @@ impl WorkflowRuntime {
                  "workflow_name must not be empty".to_owned(),
              ));
          }
 +        self.ensure_public_workflow(workflow_name)?;
          WorkflowEnablement::from_env()?.ensure_enabled(workflow_name)?;
-         let spawn = self
-             .inner
-@@ -973,7 +1013,19 @@ impl WorkflowRuntime {
+         let idempotency_key = match (started_by.as_deref(), request.idempotency_key) {
+             (Some(principal), Some(key)) => Some(scope_principal_idempotency_key(
+@@ -1003,7 +1043,19 @@ impl WorkflowRuntime {
  
      pub async fn cancel_run(&self, run_id: &str) -> Result<(), WorkflowRuntimeError> {
          let run = self.get_run(run_id).await?;
@@ -3747,7 +3925,7 @@ index ff98ddf1..dc3459e7 100644
          Ok(())
      }
  
-@@ -982,6 +1034,9 @@ impl WorkflowRuntime {
+@@ -1012,6 +1064,9 @@ impl WorkflowRuntime {
          event_name: &str,
          payload: Value,
      ) -> Result<(), WorkflowRuntimeError> {
@@ -3757,7 +3935,7 @@ index ff98ddf1..dc3459e7 100644
          self.inner
              .client
              .emit_event(event_name, payload, Some(WORKFLOW_QUEUE))
-@@ -1607,6 +1662,8 @@ struct PythonWorkflowDiscovery {
+@@ -1637,6 +1692,8 @@ struct PythonWorkflowDiscovery {
      principal: Option<PythonWorkflowPrincipal>,
      #[serde(default)]
      starters: Option<BTreeSet<String>>,
@@ -3766,7 +3944,7 @@ index ff98ddf1..dc3459e7 100644
  }
  
  #[derive(Debug, Deserialize)]
-@@ -1623,6 +1680,7 @@ struct PythonWorkflowDiscoveryPayload {
+@@ -1653,6 +1710,7 @@ struct PythonWorkflowDiscoveryPayload {
  
  #[derive(Debug, Default)]
  struct PythonWorkflowMetadata {
@@ -3774,7 +3952,7 @@ index ff98ddf1..dc3459e7 100644
      webhooks: Vec<RegisteredWorkflowWebhook>,
      schedules: Vec<Value>,
      workflow_names: BTreeSet<String>,
-@@ -1635,6 +1693,11 @@ fn metadata_from_discovery_payload(
+@@ -1665,6 +1723,11 @@ fn metadata_from_discovery_payload(
  ) -> PythonWorkflowMetadata {
      let mut metadata = PythonWorkflowMetadata::default();
      for workflow in payload.workflows {
@@ -3786,7 +3964,7 @@ index ff98ddf1..dc3459e7 100644
          metadata
              .workflow_names
              .insert(workflow.workflow_name.clone());
-@@ -1679,12 +1742,34 @@ async fn reconcile_workflow_principals(
+@@ -1709,12 +1772,34 @@ async fn reconcile_workflow_principals(
      registrar: &WorkflowPrincipalRegistrar,
      discovery: &PythonWorkflowMetadata,
      enablement: &WorkflowEnablement,
@@ -3823,7 +4001,7 @@ index ff98ddf1..dc3459e7 100644
  }
  
  /// Waits for the first successful discovery. Until it succeeds api-rs is not
-@@ -1766,6 +1851,13 @@ fn spawn_workflow_metadata_reconciler(
+@@ -1796,6 +1881,13 @@ fn spawn_workflow_metadata_reconciler(
          ticker.tick().await;
          loop {
              ticker.tick().await;
@@ -3837,7 +4015,7 @@ index ff98ddf1..dc3459e7 100644
              match reconcile_workflow_metadata_once(
                  &schedule_client,
                  &webhook_registry,
-@@ -1825,7 +1917,7 @@ async fn reconcile_workflow_metadata_once(
+@@ -1855,7 +1947,7 @@ async fn reconcile_workflow_metadata_once(
          &discovery,
          &enablement,
      )
@@ -3846,7 +4024,7 @@ index ff98ddf1..dc3459e7 100644
      {
          let mut webhooks = webhook_registry
              .write()
-@@ -2055,6 +2147,7 @@ impl RemovedWorkflowReaper {
+@@ -2085,6 +2177,7 @@ impl RemovedWorkflowReaper {
          }
          let run_keyed = active_runs
              .iter()
@@ -3854,7 +4032,7 @@ index ff98ddf1..dc3459e7 100644
              .map(|(queue, task_id, name)| (format!("{queue}:{task_id}"), name.clone()))
              .collect::<Vec<_>>();
          let stale_runs = select_stale_cancellations(
-@@ -2183,6 +2276,7 @@ async fn run_schedule_tick(
+@@ -2213,6 +2306,7 @@ async fn run_schedule_tick(
      ctx: TaskContext,
      schedule_client: Client,
      workflow_client: Client,
@@ -3862,7 +4040,7 @@ index ff98ddf1..dc3459e7 100644
      schedules: Arc<RwLock<BTreeMap<String, RegisteredWorkflowSchedule>>>,
      default_harness: HarnessType,
  ) -> Result<Value, absurd::Error> {
-@@ -2219,6 +2313,9 @@ async fn run_schedule_tick(
+@@ -2249,6 +2343,9 @@ async fn run_schedule_tick(
              }));
          }
      };
@@ -3872,7 +4050,7 @@ index ff98ddf1..dc3459e7 100644
      let fire_key = format!(
          "schedule:{}:{}",
          schedule.schedule_id,
-@@ -2520,6 +2617,20 @@ async fn run_centaur_workflow_inner(
+@@ -2551,6 +2648,20 @@ async fn run_centaur_workflow_inner(
      let _heartbeat_guard = start_workflow_task_heartbeat(ctx.clone())
          .await
          .map_err(absurd_error)?;
@@ -3893,7 +4071,7 @@ index ff98ddf1..dc3459e7 100644
      WorkflowEnablement::from_env()
          .and_then(|enablement| enablement.ensure_enabled(&input.workflow_name))
          .map_err(absurd_error)?;
-@@ -2697,6 +2808,7 @@ async fn run_python_workflow_host(
+@@ -2728,6 +2839,7 @@ async fn run_python_workflow_host(
          workflow_host_sandbox,
          workflow_client,
          slack_bot_token_resolver,
@@ -3901,7 +4079,7 @@ index ff98ddf1..dc3459e7 100644
      )
      .await
  }
-@@ -2723,43 +2835,102 @@ async fn run_python_workflow_host_in_sandbox(
+@@ -2754,43 +2866,102 @@ async fn run_python_workflow_host_in_sandbox(
      sandbox: WorkflowHostSandboxRuntime,
      workflow_client: Client,
      slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
@@ -4038,7 +4216,7 @@ index ff98ddf1..dc3459e7 100644
  }
  
  #[allow(clippy::too_many_arguments)]
-@@ -2767,6 +2938,7 @@ async fn run_python_workflow_host_protocol<W, R>(
+@@ -2798,6 +2969,7 @@ async fn run_python_workflow_host_protocol<W, R>(
      input: WorkflowTaskInput,
      ctx: TaskContext,
      session_runtime: SessionRuntime,
@@ -4046,7 +4224,7 @@ index ff98ddf1..dc3459e7 100644
      workflow_client: Client,
      slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
      stdin: &mut W,
-@@ -2829,6 +3001,7 @@ where
+@@ -2860,6 +3032,7 @@ where
                      &ctx,
                      &session_runtime,
                      &input,
@@ -4054,7 +4232,7 @@ index ff98ddf1..dc3459e7 100644
                      &workflow_client,
                      slack_bot_token_resolver.as_deref(),
                  )
-@@ -3004,6 +3177,7 @@ async fn handle_python_context_request(
+@@ -3035,6 +3208,7 @@ async fn handle_python_context_request(
      ctx: &TaskContext,
      session_runtime: &SessionRuntime,
      input: &WorkflowTaskInput,
@@ -4062,7 +4240,7 @@ index ff98ddf1..dc3459e7 100644
      workflow_client: &Client,
      slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
  ) -> Result<Value, WorkflowRuntimeError> {
-@@ -3128,11 +3302,24 @@ async fn handle_python_context_request(
+@@ -3159,11 +3333,24 @@ async fn handle_python_context_request(
              }
          }
          Some("ctx.workflow.start") => {
@@ -4088,7 +4266,7 @@ index ff98ddf1..dc3459e7 100644
          Some("ctx.call_tool") => match call_python_workflow_tool(message).await {
              Ok(value) => Ok(value),
              Err(error) => Err(error.to_string()),
-@@ -3175,6 +3362,7 @@ async fn handle_python_context_request(
+@@ -3206,6 +3393,7 @@ async fn handle_python_context_request(
  async fn start_python_child_workflow(
      message: &Value,
      parent: &WorkflowTaskInput,
@@ -4096,7 +4274,7 @@ index ff98ddf1..dc3459e7 100644
      workflow_client: &Client,
  ) -> Result<Value, WorkflowRuntimeError> {
      let workflow_name = message
-@@ -3187,6 +3375,7 @@ async fn start_python_child_workflow(
+@@ -3218,6 +3406,7 @@ async fn start_python_child_workflow(
                  "ctx.workflow.start requires a non-empty workflow_name".to_owned(),
              )
          })?;
@@ -4104,7 +4282,7 @@ index ff98ddf1..dc3459e7 100644
      WorkflowEnablement::from_env()?.ensure_enabled(workflow_name)?;
      let child_input = message.get("input").cloned().unwrap_or_else(|| json!({}));
      if !child_input.is_object() {
-@@ -4319,6 +4508,10 @@ pub enum WorkflowRuntimeError {
+@@ -4371,6 +4560,10 @@ pub enum WorkflowRuntimeError {
      /// HTTP 403.
      #[error("{0}")]
      Disabled(String),
@@ -4115,7 +4293,7 @@ index ff98ddf1..dc3459e7 100644
      #[error("workflow run not found: {0}")]
      NotFound(String),
      /// Server-side failure (workflow host spawn/protocol, internal dispatch).
-@@ -5245,6 +5438,7 @@ mod tests {
+@@ -5338,6 +5531,7 @@ mod tests {
      #[test]
      fn required_workflow_principal_fails_closed_when_unregistered() {
          let assignments = WorkflowPrincipalAssignments {
@@ -4124,7 +4302,7 @@ index ff98ddf1..dc3459e7 100644
              registered: BTreeMap::new(),
          };
 diff --git a/crates/centaur-workflows/src/slack_buttons.rs b/crates/centaur-workflows/src/slack_buttons.rs
-index 335a7cd3..c55736cd 100644
+index 335a7cd34a779219f0f94553887c18b28a0c7b8a..c55736cd45e96c1625fa9388ebcd06288d729d8a 100644
 --- a/crates/centaur-workflows/src/slack_buttons.rs
 +++ b/crates/centaur-workflows/src/slack_buttons.rs
 @@ -27,9 +27,18 @@ struct Claims {
@@ -4155,7 +4333,7 @@ index 335a7cd3..c55736cd 100644
  }
  
 diff --git a/e2e/tests/workflows.test.ts b/e2e/tests/workflows.test.ts
-index 8bcf123c..a26ea3a4 100644
+index 8bcf123c0b91b4d7374343cf6f37058fcfd81081..a26ea3a4e6c0c00e235bc1543728f18b7db108cb 100644
 --- a/e2e/tests/workflows.test.ts
 +++ b/e2e/tests/workflows.test.ts
 @@ -287,7 +287,7 @@ test('a workflow button click starts its target once, for the person who clicked
@@ -4169,7 +4347,7 @@ index 8bcf123c..a26ea3a4 100644
    )
 diff --git a/services/api-rs/rfcs/0006-tool-approvals.md b/services/api-rs/rfcs/0006-tool-approvals.md
 new file mode 100644
-index 00000000..d5b17a66
+index 0000000000000000000000000000000000000000..d5b17a66fd487e561b3ed1b9df7cf9f085f88fd8
 --- /dev/null
 +++ b/services/api-rs/rfcs/0006-tool-approvals.md
 @@ -0,0 +1,264 @@
@@ -4438,7 +4616,7 @@ index 00000000..d5b17a66
 +provider. Include unauthorized clicks, direct-call bypass, duplicates, expiry
 +and restart. No production enablement is implied by source or unit-test success.
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index 8549e1dd..9ec01f56 100644
+index f7d91a2b53d6b12ed5bf3005884e140fde75da0b..c7b7367b0ff843f31f4fa2f9c7732f4a8b0d9cbb 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -73,6 +73,7 @@ import {
@@ -4449,7 +4627,7 @@ index 8549e1dd..9ec01f56 100644
    withSlackApiTimeout
  } from './session-api'
  import {
-@@ -437,17 +438,17 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -443,17 +444,17 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
      }
      try {
        const result = await dispatchSlackBlockAction(options, payload)
@@ -4473,7 +4651,7 @@ index 8549e1dd..9ec01f56 100644
                apiUrl: options.slackApiUrl,
                fetch: options.fetch as typeof globalThis.fetch | undefined,
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index a625eed0..802c1969 100644
+index 02a554c6553446bed5908ea7ff9a6fdd6819a65b..6dd25538e898c3ee28990e16c1479d9f34a912f8 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -623,6 +623,41 @@ export const SESSION_STEERING_DELIVERED_EVENT = 'session.steering_delivered'
@@ -4535,7 +4713,7 @@ index a625eed0..802c1969 100644
    await ensureApiOk(response, action)
    if (workflowAction) {
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 6e443c5f..b5e4caa6 100644
+index 3fe84b0bbaa8d482b125df60783614f3e0682a1b..d9f3e796233fba1e5389a1afd879b037d5c09ad5 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -578,6 +578,8 @@ describe('slackbotv2', () => {
@@ -4618,7 +4796,7 @@ index 6e443c5f..b5e4caa6 100644
      const interaction = signedSlackInteraction({
        type: 'block_actions',
 diff --git a/services/workflow-python/tests/test_workflow_host.py b/services/workflow-python/tests/test_workflow_host.py
-index 46e093c4..41835d07 100644
+index 46e093c4b6a9056e210c63ccdcc540258f91fbab..41835d0724b36fd73cd0bfbb520e3afabc10c6f0 100644
 --- a/services/workflow-python/tests/test_workflow_host.py
 +++ b/services/workflow-python/tests/test_workflow_host.py
 @@ -689,6 +689,26 @@ class WorkflowHostTests(unittest.TestCase):
@@ -4649,7 +4827,7 @@ index 46e093c4..41835d07 100644
          host = load_workflow_host()
          with tempfile.TemporaryDirectory() as tmp:
 diff --git a/services/workflow-python/workflow_host.py b/services/workflow-python/workflow_host.py
-index 066dee96..b04f56fb 100644
+index 066dee96303c0883771e6508cf67d9f327d89f07..b04f56fb1e16bb67115afed08ccb3f27384ed042 100644
 --- a/services/workflow-python/workflow_host.py
 +++ b/services/workflow-python/workflow_host.py
 @@ -101,6 +101,7 @@ class RegisteredWorkflow:

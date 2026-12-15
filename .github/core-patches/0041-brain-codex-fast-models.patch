@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
-index 21b5d29..ffe7101 100644
+index 21b5d293e16b12f0fd4dd71bdba2cb8f739190c6..ffe7101bd077275a0f9ad7eac645b3919a9daa0f 100644
 --- a/crates/centaur-brain/src/main.rs
 +++ b/crates/centaur-brain/src/main.rs
 @@ -60,6 +60,12 @@ struct ServeArgs {
@@ -68,10 +68,10 @@ index 21b5d29..ffe7101 100644
 +    }
 +}
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 0a1815a..7bc1a74 100644
+index 271dc971fbb437075ad43924b13472b6c8ada3a4..b56255b83459896be4fdf265613660a3383b04b1 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -515,6 +515,7 @@ mod tests {
+@@ -524,6 +524,7 @@ mod tests {
                  database_url: None,
                  default_model: "luna".into(),
                  thinking: "low".into(),
@@ -79,7 +79,7 @@ index 0a1815a..7bc1a74 100644
                  openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
                      .unwrap(),
                  anthropic_base_url: Some(model_url.into()),
-@@ -952,6 +953,49 @@ mod tests {
+@@ -973,6 +974,49 @@ mod tests {
          );
      }
  
@@ -130,10 +130,10 @@ index 0a1815a..7bc1a74 100644
      /// its result reaches the model, and the stream shows it as an MCP call.
      #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index eda60ab..c0956ba 100644
+index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b086b0f89 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -84,6 +84,7 @@ pub struct Config {
+@@ -85,6 +85,7 @@ pub struct Config {
      pub database_url: Option<String>,
      pub default_model: String,
      pub thinking: String,
@@ -141,7 +141,7 @@ index eda60ab..c0956ba 100644
      pub openai: OpenAi,
      pub anthropic_base_url: Option<String>,
      pub anthropic_auth_mode: AnthropicAuthMode,
-@@ -209,6 +210,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+@@ -211,6 +212,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
          thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
          default_model: parse_model(&config.default_model)?,
          thinking: config.thinking.parse()?,
@@ -149,7 +149,7 @@ index eda60ab..c0956ba 100644
          openai: config.openai,
          anthropic_base_url: config.anthropic_base_url,
          anthropic_auth_mode: config.anthropic_auth_mode,
-@@ -250,6 +252,7 @@ struct Brain {
+@@ -252,6 +254,7 @@ struct Brain {
      thread_logs: Arc<ThreadLogs>,
      default_model: ModelSelection,
      thinking: Thinking,
@@ -157,7 +157,7 @@ index eda60ab..c0956ba 100644
      openai: OpenAi,
      anthropic_base_url: Option<String>,
      anthropic_auth_mode: AnthropicAuthMode,
-@@ -509,20 +512,30 @@ impl Brain {
+@@ -525,23 +528,22 @@ impl Brain {
          };
          let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
          let existing = parts.store.summary(session_id).await?;
@@ -169,7 +169,12 @@ index eda60ab..c0956ba 100644
 -                    .map_or(self.thinking, |initial| initial.thinking);
 -                (summary.record.model, thinking)
 -            }
--            (Open::Create { model, thinking }, None) => (
+-            (
+-                Open::Create {
+-                    model, thinking, ..
+-                },
+-                None,
+-            ) => (
 -                model.unwrap_or_else(|| self.default_model.clone()),
 -                thinking.unwrap_or(self.thinking),
 +        let (session_model, initial) = match (open, existing) {
@@ -190,6 +195,11 @@ index eda60ab..c0956ba 100644
 +            }
              (Open::Existing, None) => return Ok(None),
          };
+         let persisted = persisted_as_of(&parts.log).await;
+@@ -552,6 +554,12 @@ impl Brain {
+             parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
+         }
+         let hands_on = self.hands.is_some() && as_of.is_none();
 +        if initial.service_tier == ServiceTier::Fast
 +            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
 +        {
@@ -199,28 +209,7 @@ index eda60ab..c0956ba 100644
          // Direct function tools. By default nanocode offers only its own code
          // mode (`exec`, calling the tools from JavaScript) and refuses direct
          // calls; with direct tools, the subagent tools are direct functions
-@@ -565,7 +578,19 @@ impl Brain {
-         let mut builder = Nanocode::builder()
-             .openai(CodexHarness::new(self.openai.clone()).configure({
-                 let instructions = Arc::clone(&instructions);
--                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
-+                let astra_63 = session_model.as_str() == "gpt-6.3-astra";
-+                move |builder| {
-+                    // This SDK pin treats Astra 6.3 as custom and would truncate an
-+                    // already budgeted Code Mode result again when building history.
-+                    let builder = if astra_63 {
-+                        builder.custom_tool_output_tokens(
-+                            centaur_codemode_protocol::tools::MAX_OUTPUT_TOKENS,
-+                        )
-+                    } else {
-+                        builder
-+                    };
-+                    Ok(builder.additional_instructions(Arc::clone(&instructions)))
-+                }
-             }))
-             .claude(claude(
-                 self.anthropic_base_url.as_deref(),
-@@ -596,10 +621,7 @@ impl Brain {
+@@ -624,10 +632,7 @@ impl Brain {
              tracer: tracer.clone(),
          });
          let mut record = SessionRecord::root(session_id, session_model.clone(), None);
@@ -232,7 +221,7 @@ index eda60ab..c0956ba 100644
          let (inbox, pump) = TurnInbox::open(
              (*runtime).clone(),
              &parts.store,
-@@ -1369,6 +1391,12 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
+@@ -1462,6 +1467,12 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
      harness
  }
  
@@ -244,8 +233,8 @@ index eda60ab..c0956ba 100644
 +
  /// Parse a model name into a nanocode [`ModelSelection`].
  ///
- /// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
-@@ -1546,6 +1574,27 @@ impl<F: Resident> Route<F> for NoRoute {
+ /// Routes `neon` (alias for `gemini-4-neon`), `hydrogen` (alias for
+@@ -1643,6 +1654,27 @@ impl<F: Resident> Route<F> for NoRoute {
  mod tests {
      use super::*;
  
@@ -274,10 +263,10 @@ index eda60ab..c0956ba 100644
      fn codex_access_token_uses_the_subscription_transport_only() {
          use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
 diff --git a/services/brain/README.md b/services/brain/README.md
-index 14e54fd..ec5c306 100644
+index 7cb5e33574afc33c7b3b762996ffb98584ea6183..df463b1c5626cb92fddb5302dd35261f0bb1ba37 100644
 --- a/services/brain/README.md
 +++ b/services/brain/README.md
-@@ -201,6 +201,12 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+@@ -202,6 +202,12 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
    rejects proxy bypasses on startup and rejects requests with local credentials,
    redirects or a different destination. Authentication failures end the turn.
    Claude uses its own `BRAIN_ANTHROPIC_AUTH_MODE` independently.
@@ -290,41 +279,3 @@ index 14e54fd..ec5c306 100644
  - `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
    for enabled activity summaries. Set it via a single Secret key reference.
    It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,
-diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
-index 88d705a..84303d4 100644
---- a/services/slackbotv2/src/response-context.ts
-+++ b/services/slackbotv2/src/response-context.ts
-@@ -237,6 +237,10 @@ export function reasoningForModel(
-   }
-   if (!selectedModel || !effort) return undefined
-   if (harness !== 'codex' && harness !== 'nanocode') return undefined
-+  if (harness === 'nanocode' && model?.trim() === 'gpt-6.3-astra') {
-+    // The pinned Nanocode version treats this as a custom model and lacks ultra.
-+    return CODEX_MODEL_REASONING_EFFORTS.has(effort) || effort === 'max' ? effort : undefined
-+  }
-   if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
-     return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
-   }
-diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
-index 26bf53a..4fa94a5 100644
---- a/services/slackbotv2/test/response-context.test.ts
-+++ b/services/slackbotv2/test/response-context.test.ts
-@@ -88,6 +88,18 @@ describe('reasoningForModel', () => {
-     }
-   })
- 
-+  test('keeps explicit Astra 6.3 effort on Nanocode without selecting a speed or changing Codex', () => {
-+    const model = 'gpt-6.3-astra'
-+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
-+      expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
-+    }
-+    for (const effort of ['none', 'minimal', 'ultra', 'fast']) {
-+      expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
-+    }
-+    expect(reasoningForModel('nanocode', 'gpt-6.3-astra-fast', 'high')).toBeUndefined()
-+    expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
-+  })
-+
-   test('forwards only supported Nanocode Fable efforts without widening Codex', () => {
-     for (const model of ['claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5-5']) {
-       for (const effort of ['medium', 'high', 'low', 'xhigh', 'max']) {

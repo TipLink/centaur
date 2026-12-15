@@ -31,7 +31,7 @@ const INSTRUCTIONS = [
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
 // while ignoring longer words such as "solve" or "terraform".
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|gemini|hydrogen|neon|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
 
 type Choice = { description?: string; value: string }
 
@@ -82,6 +82,14 @@ const MODEL_CHOICES: Choice[] = [
     value: 'fast',
     description: 'Amp fast model. Only when the user asks for "the fast model" or "fast mode"; naming Amp alone does not select it.'
   },
+  {
+    value: 'gemini-4-hydrogen',
+    description: 'Hydrogen: plain "hydrogen", "gemini hydrogen", or "gemini 4 hydrogen".'
+  },
+  {
+    value: 'gemini-4-neon',
+    description: 'Neon: plain "neon", "gemini neon", or "gemini 4 neon".'
+  },
   { value: 'gpt-5.4', description: 'Only when the user says "5.4", "gpt 5.4", or "codex 5.4" with no suffix.' },
   { value: 'gpt-5.4-mini', description: 'Only when the user says "5.4 mini".' },
   { value: 'gpt-5.4-nano', description: 'Only when the user says "5.4 nano".' },
@@ -91,12 +99,13 @@ const MODEL_CHOICES: Choice[] = [
   { value: 'gpt-5.6-luna', description: 'Only when the user says "5.6 luna".' },
   { value: 'gpt-5.6-sol', description: 'Only when the user says "5.6 sol".' },
   { value: 'gpt-5.6-terra', description: 'Only when the user says "5.6 terra".' },
-  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2).' },
+  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2 or 6.3).' },
   { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1 or 6.2).' },
   { value: 'gpt-6.1-sol', description: 'Only when the user says "6.1 sol".' },
   { value: 'gpt-6.1-terra', description: 'Terra: plain "terra" or "6.1 terra".' },
-  { value: 'gpt-6.2-astra', description: 'Astra: plain "astra" or "6.2 astra".' },
+  { value: 'gpt-6.2-astra', description: 'Only when the user says "6.2 astra".' },
   { value: 'gpt-6.2-sol', description: 'Sol: plain "sol", "the sol model", or "6.2 sol".' },
+  { value: 'gpt-6.3-astra', description: 'Astra: plain "astra" or "6.3 astra".' },
   { value: 'gpt-6-luna', description: 'Luna: plain "luna" or "6 luna".' }
 ]
 

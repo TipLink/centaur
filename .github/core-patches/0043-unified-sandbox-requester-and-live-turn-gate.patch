@@ -1,63 +1,133 @@
 diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index f90d429..9eb4509 100644
+index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f602658a3ceba 100644
 --- a/crates/centaur-api-server/src/console/areas/automation.rs
 +++ b/crates/centaur-api-server/src/console/areas/automation.rs
-@@ -816,14 +816,7 @@ async fn channel_requester(
-     pool: &sqlx::PgPool,
-     context: &SandboxContext,
- ) -> Result<Option<Principal>, ApiError> {
--    // A Code Mode tool-host token has no proxy, so it has no requester.
--    let Some(proxy) = &context.proxy else {
--        return Ok(None);
--    };
--    let Some(requester) = db::proxy_requester(pool, proxy.id)
--        .await
--        .map_err(internal)?
--    else {
-+    let Some(requester) = context.requester(pool).await? else {
+@@ -2212,6 +2212,8 @@ async fn sandbox_skill_author(
+             .await?
+             .map(|user| (user, true)));
+     }
++    // A linked conversation must never stand in for a different requester.
++    let principal = context.requester(pool).await?.unwrap_or(principal);
+     let Some(user_id) = principal.console_user_id else {
          return Ok(None);
      };
-     if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
-@@ -2211,14 +2204,7 @@ async fn sandbox_authoring_user(
+@@ -2231,6 +2233,20 @@ fn sandbox_authoring_forbidden() -> Response {
+     .into_response()
+ }
+ 
++async fn sandbox_author_denied(
++    pool: &sqlx::PgPool,
++    context: &SandboxContext,
++) -> Result<Response, ApiError> {
++    if context.requester(pool).await?.is_none() {
++        return Ok(sandbox_authoring_forbidden());
++    }
++    Ok(ConsoleError::new(
++        StatusCode::FORBIDDEN,
++        "requesting user is not linked to an active Console user",
++    )
++    .into_response())
++}
++
+ /// The authoring user and the skill they may write, or the
+ /// response that refuses the request.
+ async fn sandbox_authored_skill(
+@@ -2240,7 +2256,7 @@ async fn sandbox_authored_skill(
+     editors: bool,
+ ) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
+     let Some((user, is_channel)) = sandbox_skill_author(pool, context).await? else {
+-        return Ok(Err(sandbox_authoring_forbidden()));
++        return Ok(Err(sandbox_author_denied(pool, context).await?));
+     };
+     let skill = if editors {
+         db::editable_skill(pool, user.id, id).await
+@@ -2256,6 +2272,21 @@ async fn sandbox_authored_skill(
+     })
+ }
+ 
++/// Sharing and access management require the conversation's own user.
++async fn sandbox_access_skill(
++    pool: &sqlx::PgPool,
++    context: &SandboxContext,
++    id: &str,
++) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
++    let Some(user) = sandbox_linked_user(pool, context).await? else {
++        return Ok(Err(sandbox_authoring_forbidden()));
++    };
++    let skill = db::owned_skill(pool, user.id, id).await.map_err(internal)?;
++    Ok(skill
++        .map(|skill| (user, skill))
++        .ok_or_else(|| record_not_found(SkillModel::not_found())))
++}
++
+ /// [`set_shared`] rendered as the sandbox's author payload.
+ async fn sandbox_shared(
      pool: &sqlx::PgPool,
-     context: &SandboxContext,
- ) -> Result<Result<ConsoleUser, Response>, ApiError> {
--    // A Code Mode tool-host token has no proxy, so it has no requester.
--    let requester = match &context.proxy {
--        Some(proxy) => db::proxy_requester(pool, proxy.id)
--            .await
--            .map_err(internal)?,
--        None => None,
--    };
--    let Some(requester) = requester else {
-+    let Some(requester) = context.requester(pool).await? else {
-         return Ok(sandbox_linked_user(pool, context)
-             .await?
-             .ok_or_else(sandbox_authoring_forbidden));
-@@ -3062,19 +3048,11 @@ async fn sandbox_permissions_show(
-     let turn = if let (Some(thread_key), Some(execution_id)) =
-         (&claims.thread_key, &claims.execution_id)
-     {
--        let active = match state.session_runtime() {
--            Some(runtime) => {
--                runtime
--                    .brain_turn_active(thread_key, execution_id, &claims.sub)
--                    .await
--            }
--            None => false,
--        };
-         Some(TurnAttestation {
-             thread_key,
-             execution_id,
--            active,
--            requester: context.requester,
-+            active: context.turn_active(&state).await,
-+            requester: context.attested_requester(),
-         })
-     } else {
-         None
+@@ -2483,7 +2514,7 @@ async fn sandbox_skills_create(
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+     let Some((user, _)) = sandbox_skill_author(&pool, &context).await? else {
+-        return Ok(sandbox_authoring_forbidden());
++        return sandbox_author_denied(&pool, &context).await;
+     };
+     let draft = skill_draft(&data, false, true);
+     // The sandbox never manages access on create; a new skill starts with no
+@@ -2541,7 +2572,7 @@ async fn sandbox_skills_share(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
++    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+@@ -2554,7 +2585,7 @@ async fn sandbox_skills_unshare(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
++    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+@@ -2615,7 +2646,7 @@ async fn sandbox_skills_add_editor(
+     ConsoleData(data): ConsoleData<SkillEditorData>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
++    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+@@ -2646,7 +2677,7 @@ async fn sandbox_skills_remove_editor(
+     ConsoleData(data): ConsoleData<SkillEditorData>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
++    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+@@ -2684,7 +2715,7 @@ async fn sandbox_skills_readers(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
++    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
+@@ -2723,7 +2754,7 @@ async fn sandbox_change_reader(
+     adding: bool,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(state)?;
+-    let (_, skill) = match sandbox_authored_skill(&pool, context, id, false).await? {
++    let (_, skill) = match sandbox_access_skill(&pool, context, id).await? {
+         Ok(found) => found,
+         Err(response) => return Ok(response),
+     };
 diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
-index 6dfe56d..d0a29c9 100644
+index 6dfe56d65ce955f497d5dfe895060bcf8062a31c..d0a29c97f703c1a2e69ef17fc0f6ab624f24b12b 100644
 --- a/crates/centaur-api-server/src/console/guard.rs
 +++ b/crates/centaur-api-server/src/console/guard.rs
 @@ -272,6 +272,21 @@ async fn authorize_bearer(
@@ -82,86 +152,8 @@ index 6dfe56d..d0a29c9 100644
              if surface == Surface::Console
                  && caller.sandbox().is_some()
                  && guard
-diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
-index a42d15d..c7a6f4d 100644
---- a/crates/centaur-api-server/src/console/sandbox.rs
-+++ b/crates/centaur-api-server/src/console/sandbox.rs
-@@ -188,10 +188,46 @@ pub(crate) struct SandboxBinding {
-     /// token.
-     pub(crate) proxy: Option<ConsoleProxy>,
-     pub(crate) claims: SandboxClaims,
--    pub(crate) requester: Option<TurnRequester>,
-+    /// The verified Code Mode requester, resolved once during authentication.
-+    pub(super) requester: Option<Principal>,
- }
- 
- impl SandboxBinding {
-+    /// Code Mode's signed requester was resolved against Console when this
-+    /// request authenticated. Proxy assignments are read live from the proxy.
-+    pub(crate) async fn requester(
-+        &self,
-+        pool: &sqlx::PgPool,
-+    ) -> Result<Option<Principal>, ApiError> {
-+        match &self.proxy {
-+            Some(proxy) => centaur_console_db::areas::automation::proxy_requester(pool, proxy.id)
-+                .await
-+                .map_err(|error| ApiError::Internal(error.to_string())),
-+            None => Ok(self.requester.clone()),
-+        }
-+    }
-+
-+    pub(crate) fn attested_requester(&self) -> Option<TurnRequester> {
-+        self.requester.as_ref().map(|principal| TurnRequester {
-+            principal_id: oid("prn", principal.id),
-+            slack_user_id: principal.slack_user_id.clone(),
-+            slack_team_id: principal.slack_team_id.clone(),
-+        })
-+    }
-+
-+    pub(crate) async fn turn_active(&self, state: &crate::AppState) -> bool {
-+        let (Some(runtime), Some(thread), Some(execution)) = (
-+            state.session_runtime(),
-+            &self.claims.thread_key,
-+            &self.claims.execution_id,
-+        ) else {
-+            return false;
-+        };
-+        runtime
-+            .brain_turn_active(thread, execution, &self.claims.sub)
-+            .await
-+    }
-+
-     /// The Console principal this credential acts for.
-     pub(crate) fn principal_id(&self) -> Option<i64> {
-         match &self.proxy {
-@@ -271,20 +307,11 @@ pub(crate) async fn authenticate_sandbox(
-         let principal_id = subject.id;
-         let requester = match claims.requester.as_deref() {
-             None => None,
--            Some(requester_oid) => {
--                let principal = if requester_oid == claims.sub {
--                    subject
--                } else if let Some(principal) = live_principal(requester_oid).await? {
--                    principal
--                } else {
--                    return Ok(SandboxAuthentication::Invalid);
--                };
--                Some(TurnRequester {
--                    principal_id: requester_oid.to_owned(),
--                    slack_user_id: principal.slack_user_id,
--                    slack_team_id: principal.slack_team_id,
--                })
--            }
-+            Some(oid) if oid == claims.sub => Some(subject),
-+            Some(oid) => match live_principal(oid).await? {
-+                Some(principal) => Some(principal),
-+                None => return Ok(SandboxAuthentication::Invalid),
-+            },
-         };
-         (None, Some(principal_id), requester)
-     } else {
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index e50fa1b..4721b3c 100644
+index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4c040213d 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
 @@ -1558,15 +1558,23 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
@@ -211,7 +203,7 @@ index e50fa1b..4721b3c 100644
      let mut other = claims.clone();
      other["sub"] = json!(requester);
      assert!(!active(&other).await);
-@@ -1658,6 +1668,87 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+@@ -1658,6 +1668,143 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
      assert!(!active(&claims).await); // brain unreachable
  }
  
@@ -224,6 +216,43 @@ index e50fa1b..4721b3c 100644
 +    use {Method as M, StatusCode as S};
 +    let auth = |c: &Value| format!("Bearer {}", sandbox_token(JWT_SECRET, c));
 +    let token = auth(claims);
++    let mut unprivileged = claims.clone();
++    unprivileged["capabilities"] = json!(["sandbox.permissions"]);
++    let unprivileged = auth(&unprivileged);
++    // The public Console host hides API routes before authorization.
++    let item = "/api/workflows/runs/shared";
++    assert_eq!(
++        call(app, M::GET, item, &unprivileged, None).await.0,
++        S::NOT_FOUND
++    );
++    // Exercise the actual internal route and require the capability guard's
++    // denial, before any run lookup or workflow validation.
++    let run = json!({"workflow_name":"echo","input":{}});
++    for (method, path, body) in [
++        (M::GET, item, Body::empty()),
++        (M::POST, "/api/workflows/runs", Body::from(run.to_string())),
++    ] {
++        let response = send(
++            app,
++            request(
++                method,
++                path,
++                &[
++                    ("host", "centaur-api.centaur.svc.cluster.local"),
++                    ("authorization", &unprivileged),
++                    ("content-type", "application/json"),
++                ],
++                body,
++            ),
++        )
++        .await;
++        assert_eq!(response.status(), S::FORBIDDEN, "{path}");
++        assert_eq!(
++            json_body(response).await,
++            json!({"ok": false, "error": "caller is not authorized for this route"}),
++            "{path}"
++        );
++    }
 +    let tasks = "/api/v1/sandbox/scheduled_tasks";
 +    let skills = "/api/v1/sandbox/skills";
 +    let skill = || skill_data(&f.name("turn"), "Written from a channel");
@@ -247,6 +276,25 @@ index e50fa1b..4721b3c 100644
 +    let skill_id = created["data"]["id"].as_str().unwrap();
 +    assert_eq!(f.skill_owner(skill_id).await, f.admin);
 +    let skill_path = format!("{skills}/{skill_id}");
++    let edit = Some(json!({"data":{"instructions":"Updated from the active turn"}}));
++    assert_eq!(
++        call(app, M::PATCH, &skill_path, &token, edit).await.0,
++        S::OK
++    );
++    for suffix in ["share", "unshare"] {
++        assert_eq!(
++            call(
++                app,
++                M::POST,
++                &format!("{skill_path}/{suffix}"),
++                &token,
++                None
++            )
++            .await
++            .0,
++            S::FORBIDDEN,
++        );
++    }
 +    let (status, created) = call(app, M::POST, tasks, &token, Some(task())).await;
 +    assert_eq!(status, S::CREATED, "{created}");
 +    let task_path = format!("{tasks}/{}", created["data"]["id"].as_str().unwrap());
@@ -297,10 +345,191 @@ index e50fa1b..4721b3c 100644
 +}
 +
  #[tokio::test]
- async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation() {
+ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_scheduled_tasks() {
      let Some(fixture) = Fixture::new().await else {
+@@ -1695,16 +1842,6 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+     .execute(&fixture.pool)
+     .await
+     .unwrap();
+-    sqlx::query(
+-        "INSERT INTO user_identities \
+-            (user_id, provider, subject, team_id, created_at, updated_at) \
+-         VALUES ($1, 'slack', 'U12345678', 'T01CRONHOME', now(), now())",
+-    )
+-    .bind(fixture.admin)
+-    .execute(&fixture.pool)
+-    .await
+-    .unwrap();
+-
+     let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+         .with_console_db(fixture.pool.clone())
+         .with_console_write_db(fixture.pool.clone())
+@@ -1730,6 +1867,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+     let token_for = |requester: Option<String>| {
+         let mut claims = sandbox_claims("", "codemode", &channel_oid, now);
+         claims["binding"] = json!("codemode");
++        claims["thread_key"] = json!("slack:T01CRONHOME:C12345678:1");
++        claims["execution_id"] = json!("inactive");
+         claims["exp"] = json!(now + 900);
+         claims["console_delegate"] = json!(false);
+         if let Some(requester) = requester {
+@@ -1738,7 +1877,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+         format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
+     };
+ 
+-    // Home-workspace requester can list and create channel scheduled tasks.
++    // An inactive home-workspace requester can list schedules. Only a live
++    // turn can create one, as exercised by check_brain_automation.
+     let home_auth = token_for(Some(oid("prn", home_requester)));
+     let list_response = send(
+         &app,
+@@ -1773,10 +1913,9 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+         ),
+     )
+     .await;
+-    assert_eq!(create_response.status(), StatusCode::CREATED);
++    assert_eq!(create_response.status(), StatusCode::FORBIDDEN);
+ 
+-    // Home-workspace requester can also create a personal (`owner: "me"`) task
+-    // from the channel.
++    // Personal tasks require the same active turn.
+     let personal_body = json!({
+         "data": {
+             "name": "Personal reminder",
+@@ -1798,15 +1937,20 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+         ),
+     )
+     .await;
+-    assert_eq!(personal_response.status(), StatusCode::CREATED);
++    assert_eq!(personal_response.status(), StatusCode::FORBIDDEN);
+ 
+-    // Missing requester, Slack Connect guest, and unknown requester are all 403.
+-    for (case, requester) in [
+-        ("missing requester", None),
+-        ("guest requester", Some(oid("prn", guest_requester))),
++    // An unknown signed subject fails authentication before authorization.
++    for (case, requester, expected) in [
++        ("missing requester", None, StatusCode::FORBIDDEN),
++        (
++            "guest requester",
++            Some(oid("prn", guest_requester)),
++            StatusCode::FORBIDDEN,
++        ),
+         (
+             "unknown requester",
+             Some(oid("prn", home_requester + 1_000_000)),
++            StatusCode::UNAUTHORIZED,
+         ),
+     ] {
+         let auth = token_for(requester);
+@@ -1820,7 +1964,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+             ),
+         )
+         .await;
+-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
++        assert_eq!(response.status(), expected, "{case}");
+     }
+ }
+ 
+@@ -3195,13 +3339,15 @@ impl Fixture {
+             "INSERT INTO principals \
+                 (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
+                  created_by_id, created_at, updated_at) \
+-             VALUES ($1, 'Example', $2, '{}', 'U12345678', 'T0123456789', $3, $4, now(), now()) \
++             VALUES ($1, 'Example', $2, '{}', $5, $6, $3, $4, now(), now()) \
+              RETURNING id",
+         )
+         .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
+         .bind(kind)
+         .bind(console_user)
+         .bind(self.admin)
++        .bind(format!("U{:09}", console_user.unwrap_or_default()))
++        .bind(format!("T{}", self.unique[..10].to_ascii_uppercase()))
+         .fetch_one(&self.pool)
+         .await
+         .unwrap()
+@@ -3269,6 +3415,18 @@ async fn console_session_db_shared_channel_turn_authors_skills_as_its_linked_req
+     let channel = fixture.channel_sandbox().await;
+     let c = &*channel.sandbox;
+     let name = fixture.name("channel-authored");
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
++         VALUES ($1, $2, 'general', 'U-bot', now(), now())",
++    )
++    .bind(format!("T{}", fixture.unique[..10].to_ascii_uppercase()))
++    .bind(fixture.name("bot-channel"))
++    .execute(&fixture.pool)
++    .await
++    .unwrap();
++    for id in [member.id, other.id] {
++        fixture.linked_principal("console_user", Some(id)).await;
++    }
+ 
+     // Without a requester the unowned channel principal cannot author.
+     let (status, body) = call(
+@@ -3676,7 +3834,7 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+         }})),
+     )
+     .await;
+-    assert_eq!(status, StatusCode::FORBIDDEN);
++    assert_eq!(status, StatusCode::UNAUTHORIZED);
+ 
+     // Assigning a Slack Connect guest as requester is still forbidden.
+     sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+@@ -3772,11 +3930,13 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+         StatusCode::NOT_FOUND
+     );
+ 
+-    // Code Mode tool-host token: works with home-workspace `requester`,
+-    // rejects missing or guest `requester`, and still hides private skills.
++    // A signed but inactive Code Mode credential cannot author. The active
++    // mutation cases use the live brain fixture in check_brain_automation.
+     let codemode_auth = |requester: Option<i64>| {
+         let mut claims = sandbox_claims("", "codemode", &oid("prn", channel_principal), now);
+         claims["binding"] = json!("codemode");
++        claims["thread_key"] = json!("slack:T12345678:C12345678:1");
++        claims["execution_id"] = json!("inactive");
+         claims["exp"] = json!(now + 900);
+         if let Some(requester) = requester {
+             claims["requester"] = json!(oid("prn", requester));
+@@ -3830,24 +3990,10 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+         }})),
+     )
+     .await;
+-    assert_eq!(status, StatusCode::CREATED);
+-    let cm_skill_id = cm_created["data"]["id"].as_str().unwrap().to_owned();
+-    let cm_skill_path = format!("/api/v1/sandbox/skills/{cm_skill_id}");
+-
+-    let (status, _) = call(
+-        &app,
+-        Method::PATCH,
+-        &cm_skill_path,
+-        &cm_auth,
+-        Some(json!({ "data": { "instructions": "Updated from codemode" } })),
+-    )
+-    .await;
+-    assert_eq!(status, StatusCode::OK);
++    assert_eq!(status, StatusCode::FORBIDDEN);
+     assert_eq!(
+-        call(&app, Method::DELETE, &cm_skill_path, &cm_auth, None)
+-            .await
+-            .0,
+-        StatusCode::NO_CONTENT
++        cm_created["error"]["message"],
++        "Code Mode turn is not active"
+     );
+     assert_eq!(
+         call(&app, Method::GET, &private_path, &cm_auth, None)
+@@ -3865,6 +4011,6 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+         )
+         .await
+         .0,
+-        StatusCode::NOT_FOUND
++        StatusCode::FORBIDDEN
+     );
+ }
 diff --git a/crates/centaur-codemode/README.md b/crates/centaur-codemode/README.md
-index cea1279..397acfa 100644
+index cea1279d2c6fdef0c49542cf7357410ef15a48f0..397acfa08f1a44b44a34a852f7f3e0561a6ace1e 100644
 --- a/crates/centaur-codemode/README.md
 +++ b/crates/centaur-codemode/README.md
 @@ -94,7 +94,10 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
@@ -316,7 +545,7 @@ index cea1279..397acfa 100644
    tenancy iron-proxy (`--egress-proxy`, `CENTAUR_CODEMODE_EGRESS_PROXY`) with
    the turn token as the tunnel's `Proxy-Authorization`, over clients built
 diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
-index ac333a4..19dd407 100644
+index 1ce5308ff9833c4cff82f0644a03eafe02835496..74bcd30ee8b9ebd5e109b665787953e68106b220 100644
 --- a/crates/centaur-codemode/src/engine.rs
 +++ b/crates/centaur-codemode/src/engine.rs
 @@ -32,7 +32,7 @@ use std::{
@@ -328,7 +557,7 @@ index ac333a4..19dd407 100644
  use eyre::{Result, WrapErr};
  use rquickjs::{
      ArrayBuffer, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, FromJs,
-@@ -613,11 +613,16 @@ impl ConsoleContext {
+@@ -619,11 +619,16 @@ impl ConsoleContext {
      }
  }
  
@@ -350,10 +579,10 @@ index ac333a4..19dd407 100644
  }
  
 diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
-index 11c8f0d..10b2598 100644
+index 5943d513b9c43e87663537480cdb521b43121afb..9fd933e6aba3d4355b77c32c8101b0b646aba8f7 100644
 --- a/crates/centaur-codemode/src/executor.rs
 +++ b/crates/centaur-codemode/src/executor.rs
-@@ -340,10 +340,8 @@ impl AppState {
+@@ -350,10 +350,8 @@ impl AppState {
          Ok(egress)
      }
  
@@ -366,7 +595,7 @@ index 11c8f0d..10b2598 100644
      async fn context(&self, turn: &Turn, egress: &Egress) -> Value {
          let principal = &turn.claims.sub;
          let cached = self
-@@ -367,7 +365,7 @@ impl AppState {
+@@ -377,7 +375,7 @@ impl AppState {
                  sandbox
              }
          };
@@ -375,7 +604,7 @@ index 11c8f0d..10b2598 100644
      }
  
      async fn fetch_permissions(&self, egress: &Egress) -> Result<Value, String> {
-@@ -401,9 +399,17 @@ impl AppState {
+@@ -411,9 +409,17 @@ impl AppState {
              .await
              .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
          let mut data = permissions_data(&body)?;
@@ -396,7 +625,7 @@ index 11c8f0d..10b2598 100644
          Ok(data)
      }
 diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
-index fc81cfc..aea83ec 100644
+index a59f465b195e21f1ad4211b29cf30b3d7b4e544a..9c43c87fcc6f4b717cb1a65b79f7ee792e7eb1e6 100644
 --- a/crates/centaur-codemode/src/executor_tests.rs
 +++ b/crates/centaur-codemode/src/executor_tests.rs
 @@ -88,7 +88,15 @@ async fn fake_proxy() -> (String, Seen) {
@@ -444,7 +673,7 @@ index fc81cfc..aea83ec 100644
                      thread_key: format!("slack:T1:C1:{principal}"),
                      execution_id: execution.to_owned(),
                      tools,
-@@ -240,6 +254,42 @@ async fn nothing_runs_without_a_valid_turn_token() {
+@@ -242,6 +256,42 @@ async fn nothing_runs_without_a_valid_turn_token() {
      assert!(fx.seen().is_empty(), "nothing reached the proxy");
  }
  
@@ -487,7 +716,7 @@ index fc81cfc..aea83ec 100644
  #[tokio::test]
  async fn connector_requests_go_through_the_proxy_with_the_turn_token() {
      let fx = executor().await;
-@@ -306,7 +356,7 @@ async fn the_turn_token_decides_policy_and_context() {
+@@ -308,7 +358,7 @@ async fn the_turn_token_decides_policy_and_context() {
          body["result"]["context"],
          json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode", "hasTurn": false })
      );
@@ -497,7 +726,7 @@ index fc81cfc..aea83ec 100644
          .exec(&second, "return await tools.demo.context({})")
          .await;
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index e70bc52..01784b1 100644
+index 2f33ac50d5053041519fccd744e7cffa3b3b7bde..35e2475946d15bd546dfaee938b287b2972df2a2 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -1228,6 +1228,8 @@ All four keys are required when `turn` is present. The signed thread key and exe
@@ -509,3 +738,12 @@ index e70bc52..01784b1 100644
  ### Sandbox-delegated console access
  
  An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
+@@ -1620,7 +1622,7 @@ Console stores and validates `name`, `description`, and Markdown `instructions`
+ 
+ ### Sandbox Operations
+ 
+-These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals (including `slack_channel` principals) can see public skills only. Mutations require an active Console user linked to the sandbox principal, or—for `slack_channel` principals—the turn's attested home-workspace Slack requester linked to an active Console user (via `proxies.requester_principal_id` or the `requester` claim on a Code Mode tool-host token). Channel turns can only read and mutate `shared` skills so private skills cannot be exposed in a shared channel. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
++These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals (including `slack_channel` principals) can see public skills only. Creating, editing and archiving skills use the attested requester when present. In a Slack channel this requires a home-workspace requester whose Slack identity matches their active Console account. Sharing and access management still require the conversation principal’s own linked user. Channel turns can only read and mutate `shared` skills so private skills cannot be exposed in a shared channel. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
+ 
+ | Method | Path | Notes |
+ | ------ | ---- | ----- |

@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index fc22cd16..339e7d38 100644
+index 7db271eb8021c03a50e6656c636886f417fdb1f8..4e4bbac5d975a22241506eda3e547c84448e2067 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
-@@ -764,11 +764,17 @@ async fn create_or_get_session(
+@@ -784,11 +784,17 @@ async fn create_or_get_session(
      };
      let persona_model =
          bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
@@ -20,7 +20,7 @@ index fc22cd16..339e7d38 100644
      }))
  }
  
-@@ -908,8 +914,8 @@ async fn execute_session(
+@@ -928,8 +934,8 @@ async fn execute_session(
      SessionTarget::from_thread_key(&thread_key)
          .admit(&state, &caller, &thread_key, metadata.as_ref())
          .await?;
@@ -31,7 +31,7 @@ index fc22cd16..339e7d38 100644
              &thread_key,
              ExecuteSessionInput {
                  idempotency_key: request.idempotency_key,
-@@ -920,6 +926,7 @@ async fn execute_session(
+@@ -940,6 +946,7 @@ async fn execute_session(
              },
          )
          .await?;
@@ -39,7 +39,7 @@ index fc22cd16..339e7d38 100644
      let model = execution
          .metadata
          .get("model")
-@@ -941,6 +948,7 @@ async fn execute_session(
+@@ -961,6 +968,7 @@ async fn execute_session(
          status: execution.status.to_string(),
          model,
          reasoning,
@@ -48,13 +48,13 @@ index fc22cd16..339e7d38 100644
  }
  
 diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
-index 53deca5f..b33872ca 100644
+index 3ee7b924f2a2d95c18478f1062c7806b952fd893..398a1a0d58e7a15fb4063b01a0693ffd905c6272 100644
 --- a/crates/centaur-api-server/src/types.rs
 +++ b/crates/centaur-api-server/src/types.rs
-@@ -31,6 +31,10 @@ pub struct CreateSessionRequest {
-     /// as. It must be attached to the client; omitted, the client's default.
+@@ -35,6 +35,10 @@ pub struct CreateSessionRequest {
+     /// when the session is created. Only supported for `nanocode` sessions.
      #[serde(default, skip_serializing_if = "Option::is_none")]
-     pub principal: Option<String>,
+     pub as_of: Option<String>,
 +    /// Ask for `reusable_sandbox_id` in the response. Costs a look at the
 +    /// session's sandbox, so only callers that act on the answer ask.
 +    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -62,7 +62,7 @@ index 53deca5f..b33872ca 100644
  }
  
  #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
-@@ -54,6 +58,14 @@ pub struct CreateSessionResponse {
+@@ -58,6 +62,14 @@ pub struct CreateSessionResponse {
      /// runs on it; requested models and providers are ignored.
      #[serde(skip_serializing_if = "Option::is_none")]
      pub persona_model: Option<String>,
@@ -77,7 +77,7 @@ index 53deca5f..b33872ca 100644
  }
  
  #[derive(Clone, Debug, Serialize)]
-@@ -146,6 +158,11 @@ pub struct ExecuteSessionResponse {
+@@ -150,6 +162,11 @@ pub struct ExecuteSessionResponse {
      /// execution, when known.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub reasoning: Option<String>,
@@ -90,22 +90,22 @@ index 53deca5f..b33872ca 100644
  
  #[derive(Clone, Debug, Deserialize, Serialize)]
 diff --git a/crates/centaur-session-cli/src/main.rs b/crates/centaur-session-cli/src/main.rs
-index 3763c339..10026a94 100644
+index 124f017c029c9cd1a3e9631a2a96ca34a4242492..3e547b2f0bc5444b7833880e23d1647888996563 100644
 --- a/crates/centaur-session-cli/src/main.rs
 +++ b/crates/centaur-session-cli/src/main.rs
-@@ -117,6 +117,7 @@ async fn main() -> Result<()> {
-                 })),
+@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
                  on_harness_conflict: None,
                  principal: None,
+                 as_of: None,
 +                check_sandbox: false,
              },
          )
          .await
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 6c7d6712..a1b89bf7 100644
+index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d5226284c17f 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -543,6 +543,16 @@ pub struct WorkflowSandboxCleanupReport {
+@@ -558,6 +558,16 @@ pub struct WorkflowSandboxCleanupReport {
      pub failed: Vec<DrainFailure>,
  }
  
@@ -122,7 +122,7 @@ index 6c7d6712..a1b89bf7 100644
  #[derive(Clone, Debug, Deserialize, Serialize)]
  pub struct ExecuteSessionInput {
      pub idempotency_key: Option<String>,
-@@ -1659,6 +1669,37 @@ impl SessionRuntime {
+@@ -1754,6 +1764,37 @@ impl SessionRuntime {
          .await
      }
  
@@ -160,7 +160,7 @@ index 6c7d6712..a1b89bf7 100644
      /// Stop and delete a session's sandbox for a caller that will not use it
      /// again; a later turn provisions a fresh one. Refuses while a turn is
      /// queued or running. Returns the released sandbox id, or `None` if the
-@@ -1968,7 +2009,8 @@ impl SessionRuntime {
+@@ -2063,7 +2104,8 @@ impl SessionRuntime {
                              max_duration_ms,
                          },
                      )
@@ -168,9 +168,9 @@ index 6c7d6712..a1b89bf7 100644
 +                    .await
 +                    .map(|enqueued| enqueued.execution);
              }
-             let requester_metadata = metadata.clone();
-             let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
-@@ -2262,6 +2304,20 @@ impl SessionRuntime {
+             if session.as_of.is_some() {
+                 return Err(SessionRuntimeError::BadRequest(
+@@ -2362,6 +2404,20 @@ impl SessionRuntime {
          thread_key: &ThreadKey,
          input: ExecuteSessionInput,
      ) -> Result<SessionExecution, SessionRuntimeError> {
@@ -191,7 +191,7 @@ index 6c7d6712..a1b89bf7 100644
          if self.shutting_down.load(Ordering::SeqCst) {
              return Err(SessionRuntimeError::ShuttingDown);
          }
-@@ -2326,7 +2382,10 @@ impl SessionRuntime {
+@@ -2431,7 +2487,10 @@ impl SessionRuntime {
              created = execution.created,
              "persisted session execution request"
          );
@@ -203,7 +203,7 @@ index 6c7d6712..a1b89bf7 100644
      }
  
      /// Submit one `nanocode` turn to the brain and return the execution-shaped
-@@ -2339,7 +2398,7 @@ impl SessionRuntime {
+@@ -2444,7 +2503,7 @@ impl SessionRuntime {
          thread_key: &ThreadKey,
          session: &Session,
          input: ExecuteSessionInput,
@@ -212,7 +212,7 @@ index 6c7d6712..a1b89bf7 100644
          let folded = fold_brain_input_lines(input.input_lines);
          if folded.len() != 1 {
              return Err(SessionRuntimeError::BadRequest(format!(
-@@ -2450,13 +2509,16 @@ impl SessionRuntime {
+@@ -2581,13 +2640,16 @@ impl SessionRuntime {
              created = submitted.created,
              "submitted nanocode turn to the brain"
          );
@@ -235,8 +235,8 @@ index 6c7d6712..a1b89bf7 100644
 +        })
      }
  
-     /// Returns `(config, pinned)`, where `pinned = true` for a named Slack
-@@ -8293,7 +8355,7 @@ mod tests {
+     /// Classifies a new `nanocode` thread's first message against System
+@@ -8496,7 +8558,7 @@ mod tests {
          let session = nanocode_test_session(&thread_key);
          let expected_request_id = brain::request_id(&thread_key, Some("1773364194.179929"));
  
@@ -245,7 +245,7 @@ index 6c7d6712..a1b89bf7 100644
              .submit_brain_turn(
                  &brain,
                  &thread_key,
-@@ -8302,6 +8364,8 @@ mod tests {
+@@ -8505,6 +8567,8 @@ mod tests {
              )
              .await
              .expect("submit brain turn");
@@ -254,7 +254,7 @@ index 6c7d6712..a1b89bf7 100644
          assert_eq!(execution.execution_id, expected_request_id);
          assert_eq!(execution.thread_key, thread_key);
          assert_eq!(execution.status, ExecutionStatus::Queued);
-@@ -8320,7 +8384,8 @@ mod tests {
+@@ -8523,7 +8587,8 @@ mod tests {
              )
              .await
              .expect("resubmit brain turn");
@@ -264,7 +264,7 @@ index 6c7d6712..a1b89bf7 100644
  
          let turns = fake_brain.recorded_turns();
          assert_eq!(turns.len(), 2);
-@@ -8349,11 +8414,13 @@ mod tests {
+@@ -8552,11 +8617,13 @@ mod tests {
          let first = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
@@ -280,7 +280,7 @@ index 6c7d6712..a1b89bf7 100644
          assert_ne!(first.execution_id, second.execution_id);
          assert!(first.execution_id.starts_with("exe_"));
      }
-@@ -8390,7 +8457,8 @@ mod tests {
+@@ -8593,7 +8660,8 @@ mod tests {
          let execution = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
@@ -290,7 +290,7 @@ index 6c7d6712..a1b89bf7 100644
          let turns = fake_brain.recorded_turns();
          let token = turns[1].body["tool_token"]
              .as_str()
-@@ -8450,7 +8518,8 @@ mod tests {
+@@ -8653,7 +8721,8 @@ mod tests {
              .with_hands_tokens(true)
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
@@ -300,7 +300,7 @@ index 6c7d6712..a1b89bf7 100644
          let turns = fake_brain.recorded_turns();
          let token = turns[1].body["hands_token"]
              .as_str()
-@@ -8868,8 +8937,14 @@ mod tests {
+@@ -9165,8 +9234,14 @@ mod tests {
              json!("claude-sonnet-5-5")
          );
          assert_eq!(turns[0].body["input_line"]["reasoning"], json!("medium"));
@@ -317,7 +317,7 @@ index 6c7d6712..a1b89bf7 100644
  
          assert_eq!(
              turns[1].body.get("system_prompt"),
-@@ -8877,8 +8952,8 @@ mod tests {
+@@ -9174,8 +9249,8 @@ mod tests {
          );
          assert_eq!(turns[1].body["input_line"]["model"], json!("gpt-5.4"));
          assert_eq!(turns[1].body["input_line"]["reasoning"], json!("low"));
@@ -328,7 +328,7 @@ index 6c7d6712..a1b89bf7 100644
      }
  
      #[tokio::test]
-@@ -12762,6 +12837,143 @@ mod adoption_tests {
+@@ -13060,6 +13135,143 @@ mod adoption_tests {
          }
      }
  
@@ -473,7 +473,7 @@ index 6c7d6712..a1b89bf7 100644
      async fn capability_mismatch_replaces_existing_sandbox() {
          let Some(store) = test_store().await else {
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index 64f551c9..25e68702 100644
+index d23b45dd78b9efe21902fa776ae7e4530e248d2b..9fe75469d3c2774f52d10ccf78eab9b9a6cbb4c1 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -55,6 +55,7 @@ import {
@@ -502,7 +502,7 @@ index 64f551c9..25e68702 100644
  } from './session-api'
  import {
    buildProactiveMuteBlock,
-@@ -2078,6 +2081,9 @@ async function syncThreadMessageToSession(
+@@ -2309,6 +2312,9 @@ async function syncThreadMessageToSession(
    const state = (await thread.state) ?? {}
    const messageIds = new Set(state.forwardedMessageIds ?? [])
    const executedMessageIds = new Set(state.executedMessageIds ?? [])
@@ -512,7 +512,7 @@ index 64f551c9..25e68702 100644
    const shouldStartExecution =
      input.mode === 'execute' && state.activeExecution !== true && !executedMessageIds.has(message.id)
    const shouldRefreshThreadContext = shouldStartExecution && isSlackThreadReply(message)
-@@ -2350,7 +2356,12 @@ async function syncThreadMessageToSession(
+@@ -2594,7 +2600,12 @@ async function syncThreadMessageToSession(
      try {
        context = shouldRefreshThreadContext
          ? await withSlackApiTimeout(input.options, 'collect Slack thread context', () =>
@@ -526,7 +526,7 @@ index 64f551c9..25e68702 100644
            )
          : await withSlackApiTimeout(input.options, 'collect initial thread context', () =>
              collectInitialContext(thread, message, input.options)
-@@ -2438,6 +2449,71 @@ async function syncThreadMessageToSession(
+@@ -2682,6 +2693,71 @@ async function syncThreadMessageToSession(
      trace
    }
  
@@ -598,7 +598,7 @@ index 64f551c9..25e68702 100644
    // The previous harness's conversation state dies with its sandbox on a
    // restart, so re-feed the Slack thread transcript with this turn.
    const handleSessionRestarted = async (): Promise<void> => {
-@@ -2462,8 +2538,14 @@ async function syncThreadMessageToSession(
+@@ -2706,8 +2782,14 @@ async function syncThreadMessageToSession(
      }
      forwardInput.contextPreamble = harnessRestartPreamble(history, serializedMessage.id)
      // The restart preamble replays Slack messages only, so rule contexts the
@@ -615,7 +615,7 @@ index 64f551c9..25e68702 100644
      if (pendingGenerativeUiNote) {
        generativeUiNote = pendingGenerativeUiNote
        forwardInput.generativeUiNote = generativeUiNote
-@@ -2518,11 +2600,16 @@ async function syncThreadMessageToSession(
+@@ -2762,11 +2844,16 @@ async function syncThreadMessageToSession(
    }
  
    const commitExecutionStarted = async (
@@ -633,7 +633,7 @@ index 64f551c9..25e68702 100644
      const steeringReactionAck = input.steeringReactionAck
      forwardInput.executionId = execution.execution_id
      await bindPromptSuggestionExecution(
-@@ -2647,7 +2734,7 @@ async function syncThreadMessageToSession(
+@@ -2891,7 +2978,7 @@ async function syncThreadMessageToSession(
            || (input.proactive === true && proactiveMuted(latest))
          return !stoppedBeforeExecute
        },
@@ -642,7 +642,7 @@ index 64f551c9..25e68702 100644
          // Prefer the effective model/reasoning reported by the API/brain over
          // pre-execution estimates (e.g. principal default bots or brain defaults).
          if (responseContextParams && (execution.model || execution.reasoning)) {
-@@ -2663,10 +2750,16 @@ async function syncThreadMessageToSession(
+@@ -2907,10 +2994,16 @@ async function syncThreadMessageToSession(
                  : responseContextParams.provider
            }
          }
@@ -660,7 +660,7 @@ index 64f551c9..25e68702 100644
          const fallbackNotice = personaFallbackNotice(
            outcome.unavailableRequestedPersonaId,
            outcome.personaId
-@@ -4987,10 +5080,17 @@ function isSlackThreadReply(message: ChatMessage): boolean {
+@@ -5231,10 +5324,17 @@ function isSlackThreadReply(message: ChatMessage): boolean {
    return Boolean(threadTs && ts && threadTs !== ts)
  }
  
@@ -679,7 +679,7 @@ index 64f551c9..25e68702 100644
  ): Promise<SlackbotV2ApiMessage[]> {
    const raw = slackRawRecord(currentMessage)
    const channel = stringField(raw.channel)
-@@ -5017,7 +5117,15 @@ async function collectSlackThreadContext(
+@@ -5261,7 +5361,15 @@ async function collectSlackThreadContext(
        const messageTs = stringField(message.ts)
        if (!messageTs || compareSlackTs(messageTs, currentTs) > 0) continue
        if (isSelfSlackBotMessage(options, message)) continue
@@ -696,7 +696,7 @@ index 64f551c9..25e68702 100644
      }
      cursor = response.nextCursor
    } while (cursor)
-@@ -5036,7 +5144,8 @@ async function slackApiMessageFromSlack(
+@@ -5280,7 +5388,8 @@ async function slackApiMessageFromSlack(
    adapter: Adapter,
    options: SlackbotV2Options,
    message: Record<string, unknown>,
@@ -706,7 +706,7 @@ index 64f551c9..25e68702 100644
  ): Promise<SlackbotV2ApiMessage> {
    const rawCurrent = slackRawRecord(currentMessage)
    const id = stringField(message.ts) || randomUUID()
-@@ -5046,7 +5155,12 @@ async function slackApiMessageFromSlack(
+@@ -5290,7 +5399,12 @@ async function slackApiMessageFromSlack(
    const text = normalizeSlackText(stringField(message.text))
    const displayText = renderSlackDisplayText({ raw: message, text })
    return {
@@ -720,7 +720,7 @@ index 64f551c9..25e68702 100644
      author: {
        fullName: user?.fullName || user?.userName || actorId,
        isBot,
-@@ -5076,7 +5190,8 @@ async function slackApiMessageFromSlack(
+@@ -5320,7 +5434,8 @@ async function slackApiMessageFromSlack(
  async function slackApiAttachmentsFromFiles(
    options: SlackbotV2Options,
    message: Record<string, unknown>,
@@ -730,7 +730,7 @@ index 64f551c9..25e68702 100644
  ): Promise<SlackbotV2ApiAttachment[]> {
    const files = slackFiles(message)
    if (files.length === 0) return []
-@@ -5087,7 +5202,12 @@ async function slackApiAttachmentsFromFiles(
+@@ -5331,7 +5446,12 @@ async function slackApiAttachmentsFromFiles(
      || stringField(rawCurrent.team_id)
    const attachments: SlackbotV2ApiAttachment[] = []
    for (const file of files.slice(0, MAX_SLACK_MESSAGE_ATTACHMENTS)) {
@@ -745,7 +745,7 @@ index 64f551c9..25e68702 100644
    if (files.length > MAX_SLACK_MESSAGE_ATTACHMENTS) {
      attachments.push({
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 1dd50611..a9e8a5f5 100644
+index fe4ea2bb227548b761a0884f602cbb42696fd9e3..67d87e3cc2213f4df2effba8eb4e673c92ef5fbf 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -185,7 +185,18 @@ export async function withSlackApiTimeout<T>(
@@ -1009,7 +1009,7 @@ index 1dd50611..a9e8a5f5 100644
        ...(harnessType ? { harnessType } : {}),
        ...(personaId !== undefined ? { personaId } : {}),
        ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
-@@ -1720,7 +1861,8 @@ async function streamSessionNotifications(
+@@ -1726,7 +1867,8 @@ async function streamSessionNotifications(
    threadId: string,
    afterEventId: number,
    executionId: string | undefined,
@@ -1019,7 +1019,7 @@ index 1dd50611..a9e8a5f5 100644
  ): Promise<AsyncIterable<SlackbotV2RendererSource>> {
    const fetchFn = options.fetch ?? fetch
    const url = new URL(apiSessionUrl(options, threadId, 'events'))
-@@ -1738,7 +1880,7 @@ async function streamSessionNotifications(
+@@ -1744,7 +1886,7 @@ async function streamSessionNotifications(
    )
    await ensureApiOk(response, 'stream events')
    if (!response.body) return toAsyncIterable([])
@@ -1028,7 +1028,7 @@ index 1dd50611..a9e8a5f5 100644
  }
  
  export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
-@@ -1935,13 +2077,7 @@ function executableAttachments(
+@@ -1941,13 +2083,7 @@ function executableAttachments(
    message: SlackbotV2ApiMessage,
    contextMessages?: SlackbotV2ApiMessage[]
  ): SlackbotV2ApiAttachment[] {
@@ -1043,7 +1043,7 @@ index 1dd50611..a9e8a5f5 100644
  }
  
  function toCodexInputLineWithStaged(
-@@ -2085,7 +2221,7 @@ function codexInputContent(
+@@ -2091,7 +2227,7 @@ function codexInputContent(
    generativeUiNote?: string
  ): JsonValue[] {
    const content: JsonValue[] = []
@@ -1052,7 +1052,7 @@ index 1dd50611..a9e8a5f5 100644
    if (slackSessionContext) {
      content.push({ type: 'text', text: slackSessionContext })
    }
-@@ -2144,7 +2280,9 @@ function slackUploadCodeModeTool(): string {
+@@ -2150,7 +2286,9 @@ function slackUploadCodeModeTool(): string {
      : DEFAULT_SLACK_UPLOAD_CODE_MODE_TOOL
  }
  
@@ -1063,7 +1063,7 @@ index 1dd50611..a9e8a5f5 100644
    const destination = slackThreadDestination(threadId)
    if (!destination) return undefined
  
-@@ -2155,6 +2293,11 @@ function slackUploadSessionContext(threadId: string): string | undefined {
+@@ -2161,6 +2299,11 @@ function slackUploadSessionContext(threadId: string): string | undefined {
      ...(destination.teamId ? [`- session_context.slack.team_id: ${destination.teamId}`] : []),
      `- session_context.slack.channel_id: ${destination.channelId}`,
      `- session_context.slack.thread_ts: ${destination.threadTs}`,
@@ -1075,7 +1075,7 @@ index 1dd50611..a9e8a5f5 100644
      `- thread_key: ${threadId}`,
      '',
      'Use these exact IDs for Slack file uploads in this thread.',
-@@ -2209,6 +2352,8 @@ function slackThreadContextAttachments(
+@@ -2215,6 +2358,8 @@ function slackThreadContextAttachments(
    for (const message of contextMessages ?? []) {
      if (message.id === currentMessage.id) continue
      for (const attachment of message.attachments) {
@@ -1084,7 +1084,7 @@ index 1dd50611..a9e8a5f5 100644
        attachments.push({ attachment, message })
      }
    }
-@@ -2292,18 +2437,32 @@ type ParsedSessionEvent = {
+@@ -2298,18 +2443,32 @@ type ParsedSessionEvent = {
  
  async function* parseSessionEventStream(
    stream: ReadableStream<Uint8Array>,
@@ -1119,7 +1119,7 @@ index 1dd50611..a9e8a5f5 100644
        continue
      }
      // Steering outcomes let the live renderer restore the assistant status
-@@ -2342,6 +2501,7 @@ async function* parseSessionEventStream(
+@@ -2348,6 +2507,7 @@ async function* parseSessionEventStream(
        return
      }
      if (event.event === 'session.execution_completed') {
@@ -1127,7 +1127,7 @@ index 1dd50611..a9e8a5f5 100644
        yield {
          data: sessionEventData(event),
          event: event.event,
-@@ -2478,6 +2638,35 @@ function isTerminalCodexOutputLine(line: string): boolean {
+@@ -2484,6 +2644,35 @@ function isTerminalCodexOutputLine(line: string): boolean {
    )
  }
  
@@ -1164,7 +1164,7 @@ index 1dd50611..a9e8a5f5 100644
    try {
      return JSON.parse(event.data)
 diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
-index 07b0f92f..173bbf76 100644
+index 04e5f013e542bbd4672e9c4e5d96e4b8196341a9..53077325a1a3e60987c168051aa324c5a8b97e7e 100644
 --- a/services/slackbotv2/src/types.ts
 +++ b/services/slackbotv2/src/types.ts
 @@ -97,6 +97,8 @@ export type SlackbotV2CreateSessionRequest = {
@@ -1189,7 +1189,7 @@ index 07b0f92f..173bbf76 100644
    execution_id: string
    model?: string
    ok: boolean
-@@ -363,6 +371,13 @@ export type SlackbotV2ThreadState = {
+@@ -371,6 +379,13 @@ export type SlackbotV2ThreadState = {
     * leaves a newer turn's state alone. Null clears persisted state.
     */
    activeTurnMessageId?: string | null
@@ -1203,7 +1203,7 @@ index 07b0f92f..173bbf76 100644
    executedMessageIds?: string[]
    forwardedMessageIds?: string[]
    /** Last thread-level harness selected by Slack flags. Null clears persisted state. */
-@@ -476,6 +491,14 @@ export type ForwardSessionInput = {
+@@ -484,6 +499,14 @@ export type ForwardSessionInput = {
    /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
    reasoning?: string
    onEventId(eventId: number): void
@@ -1219,7 +1219,7 @@ index 07b0f92f..173bbf76 100644
    threadId: string
    trace?: SlackbotV2Trace
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 9fc5d6d0..42bf5215 100644
+index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7ed8e0725 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -26,7 +26,11 @@ import {
@@ -1570,7 +1570,7 @@ index 9fc5d6d0..42bf5215 100644
    it('does not fetch a thread attachment hosted outside Slack', async () => {
      let elsewhereRequests = 0
      const elsewhere = createServer((_req, res) => {
-@@ -7367,7 +7699,21 @@ type MockSessionApi = {
+@@ -7495,7 +7827,21 @@ type MockSessionApi = {
    nextAppendSteering: Record<string, unknown> | null
    queueCreateResponse(body: Record<string, unknown>, status?: number): void
    queueExecuteResponse(body: Record<string, unknown>): void
@@ -1592,7 +1592,7 @@ index 9fc5d6d0..42bf5215 100644
    streamCount: number
    url: string
    workflowEvents: MockWorkflowEventRequest[]
-@@ -7393,6 +7739,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7521,6 +7867,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
    let failNextExecuteAfterAccept = false
    let externalTeamIds: string[] | null = []
    let nextAppendSteering: Record<string, unknown> | null = null
@@ -1602,7 +1602,7 @@ index 9fc5d6d0..42bf5215 100644
    const port = await availablePort(4063)
    const closeStreams = () => {
      for (const stream of streams) stream.end()
-@@ -7426,6 +7775,18 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7554,6 +7903,18 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
          return failNextEvents
        },
        idempotentExecutions,
@@ -1621,7 +1621,7 @@ index 9fc5d6d0..42bf5215 100644
        takeAppendSteering() {
          const steering = nextAppendSteering
          nextAppendSteering = null
-@@ -7479,6 +7840,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7607,6 +7968,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
        failNextExecuteAfterAccept = false
        externalTeamIds = []
        nextAppendSteering = null
@@ -1631,7 +1631,7 @@ index 9fc5d6d0..42bf5215 100644
        workflowEvents.length = 0
      },
      queueCreateResponse(body: Record<string, unknown>, status = 200) {
-@@ -7487,6 +7851,16 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7615,6 +7979,16 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
      queueExecuteResponse(body: Record<string, unknown>) {
        executeResponses.push(body)
      },
@@ -1648,7 +1648,7 @@ index 9fc5d6d0..42bf5215 100644
      url: `http://127.0.0.1:${port}`,
      workflowEvents,
      closeStreams,
-@@ -7592,6 +7966,9 @@ async function handleMockCodexRequest(
+@@ -7720,6 +8094,9 @@ async function handleMockCodexRequest(
      failNextEvents: boolean
      failNextExecute: boolean
      idempotentExecutions: Map<string, string>
@@ -1658,7 +1658,7 @@ index 9fc5d6d0..42bf5215 100644
      takeAppendSteering(): Record<string, unknown> | null
      nextEventId(): number
      port: number
-@@ -7639,7 +8016,10 @@ async function handleMockCodexRequest(
+@@ -7767,7 +8144,10 @@ async function handleMockCodexRequest(
        res,
        Response.json({
          thread_key: threadKey,
@@ -1670,7 +1670,7 @@ index 9fc5d6d0..42bf5215 100644
          harness_type: body.harness_type,
          harness_thread_id: null,
          harness_switched: false,
-@@ -7715,6 +8095,18 @@ async function handleMockCodexRequest(
+@@ -7843,6 +8223,18 @@ async function handleMockCodexRequest(
    if (idempotencyMapKey && !existingExecutionId) {
      input.idempotentExecutions.set(idempotencyMapKey, executionId)
    }
@@ -1689,7 +1689,7 @@ index 9fc5d6d0..42bf5215 100644
    if (!existingExecutionId && input.autoRespond) {
      for (const line of sampleCodexOutputLines(`Executed request ${input.idempotentExecutions.size}.`)) {
        emitMockSessionEvent({
-@@ -7744,6 +8136,7 @@ async function handleMockCodexRequest(
+@@ -7872,6 +8264,7 @@ async function handleMockCodexRequest(
        execution_id: executionId,
        thread_key: threadKey,
        status: 'completed',
@@ -1697,7 +1697,7 @@ index 9fc5d6d0..42bf5215 100644
        ...(queuedExecute ?? {})
      })
    )
-@@ -7790,6 +8183,9 @@ type PatchedSlackApi = {
+@@ -7918,6 +8311,9 @@ type PatchedSlackApi = {
    failNextStreamStop(): void
    /** Rejects the next chat.postMessage/chat.update that carries Block Kit blocks. */
    failNextBlocksMessage(): void
@@ -1707,7 +1707,7 @@ index 9fc5d6d0..42bf5215 100644
    fileInfoRequestCount(fileId: string): number
    holdAssistantStatus(): () => void
    reset(): void
-@@ -7857,6 +8253,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -7985,6 +8381,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
    const userProfileRequests = new Map<string, number>()
    const threadNotFoundReplies = new Set<string>()
    const repliesRequests = { count: 0 }
@@ -1715,7 +1715,7 @@ index 9fc5d6d0..42bf5215 100644
    let assistantStatusGate: Promise<void> | null = null
    let releaseAssistantStatusGate: (() => void) | null = null
    let maxStreamStopChars: number | null = null
-@@ -7894,6 +8291,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8022,6 +8419,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
        streams,
        threadNotFoundReplies,
        repliesRequests,
@@ -1723,7 +1723,7 @@ index 9fc5d6d0..42bf5215 100644
        threadMessageFiles,
        userProfiles,
        userProfileRequests,
-@@ -7933,6 +8331,12 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8061,6 +8459,12 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
      failStreamStopsLongerThan(maxChars: number) {
        maxStreamStopChars = maxChars
      },
@@ -1736,7 +1736,7 @@ index 9fc5d6d0..42bf5215 100644
      fileInfoRequestCount(fileId: string) {
        return fileInfoRequests.get(fileId) ?? 0
      },
-@@ -7957,6 +8361,8 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8085,6 +8489,8 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
        reactionResponses.length = 0
        threadNotFoundReplies.clear()
        repliesRequests.count = 0
@@ -1745,7 +1745,7 @@ index 9fc5d6d0..42bf5215 100644
        threadMessageFiles.clear()
        fileInfo.clear()
        fileInfoRequests.clear()
-@@ -8009,6 +8415,7 @@ async function handlePatchedSlackRequest(
+@@ -8137,6 +8543,7 @@ async function handlePatchedSlackRequest(
      streams: Map<string, StreamRecord>
      threadNotFoundReplies: Set<string>
      repliesRequests: { count: number }
@@ -1753,7 +1753,7 @@ index 9fc5d6d0..42bf5215 100644
      threadMessageFiles: Map<string, Record<string, unknown>[]>
      userProfiles: Map<string, Record<string, unknown>>
      userProfileRequests: Map<string, number>
-@@ -8019,6 +8426,12 @@ async function handlePatchedSlackRequest(
+@@ -8147,6 +8554,12 @@ async function handlePatchedSlackRequest(
    const request = await nodeRequestToWebRequest(req, url)
  
    if (url.pathname.endsWith('/files/captured.png') || url.pathname.endsWith('/captured.png')) {
@@ -1767,7 +1767,7 @@ index 9fc5d6d0..42bf5215 100644
        res,
        new Response('captured-image', {
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index 0e34f7b4..9ea6de45 100644
+index 5241b237495fadccd0b4938961686075b771a29d..9e593146b2669e5349ec20c18b26d7bf76e41d9c 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -1,5 +1,8 @@

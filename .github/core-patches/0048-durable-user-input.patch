@@ -1,24 +1,24 @@
 diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
-index 45b0dc3..081deeb 100644
+index d5d048dfa93e69dbaff1d29318b26ee8d9ed13ea..168317d4b20cf0d1c097c642a52cea4439a52d5d 100644
 --- a/crates/centaur-brain/src/projector.rs
 +++ b/crates/centaur-brain/src/projector.rs
-@@ -37,6 +37,7 @@ pub struct Projector {
-     thread_key: String,
-     thread_announced: bool,
+@@ -39,6 +39,7 @@ pub struct Projector {
      turns: HashMap<String, Running>,
+     active_turn: Option<String>,
+     subagent_turns: HashMap<u64, String>,
 +    pending_steers: HashMap<String, Value>,
  }
  
  struct Running {
-@@ -52,6 +53,7 @@ impl Projector {
-             thread_key: thread_key.to_owned(),
-             thread_announced: false,
+@@ -56,6 +57,7 @@ impl Projector {
              turns: HashMap::new(),
+             active_turn: None,
+             subagent_turns: HashMap::new(),
 +            pending_steers: HashMap::new(),
          }
      }
  
-@@ -64,16 +66,35 @@ impl Projector {
+@@ -71,16 +73,35 @@ impl Projector {
              return Vec::new();
          };
          let mut out = Out::new(entry.seq, request_id);
@@ -60,7 +60,7 @@ index 45b0dc3..081deeb 100644
                  }
              }
              Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
-@@ -247,6 +268,37 @@ mod tests {
+@@ -298,6 +319,37 @@ mod tests {
          }
      }
  
@@ -99,10 +99,10 @@ index 45b0dc3..081deeb 100644
          json!({"source": "agent", "event": {"seq": 1, "type": kind, "payload": payload}})
      }
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 0d100da..2bafa57 100644
+index 1da94811c5e5498283a6ef8b69454cac0d2bbdd3..f9bfa6d003728add8745b37329da8b710f3a4331 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -952,8 +952,17 @@ mod tests {
+@@ -972,8 +972,17 @@ mod tests {
              brain.submit_body(thread, turn.clone()).await.1["created"],
              true
          );
@@ -121,7 +121,7 @@ index 0d100da..2bafa57 100644
          let (first, rest) = stream.split_once("\n\n").unwrap();
          assert!(first.contains("event: session.user_message"));
          assert!(
-@@ -991,6 +1000,7 @@ mod tests {
+@@ -1011,6 +1020,7 @@ mod tests {
                  .collect::<Vec<_>>()
          };
          let ids = event_ids(&stream);
@@ -129,7 +129,7 @@ index 0d100da..2bafa57 100644
          assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
          let replay = events_after(&brain, thread, "exe_1", ids[0]).await;
          assert_eq!(event_ids(&replay), ids[1..]);
-@@ -1055,9 +1065,14 @@ mod tests {
+@@ -1076,9 +1086,14 @@ mod tests {
                  .send()
                  .await
                  .unwrap();
@@ -146,12 +146,12 @@ index 0d100da..2bafa57 100644
                      let chunk = response.chunk().await.unwrap().unwrap();
                      stream.push_str(std::str::from_utf8(&chunk).unwrap());
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index cff6791..1b08aa7 100644
+index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc2ca2042a 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -20,7 +20,8 @@ use nanocode::{
      backend::Prompt,
-     claude::ClaudeEnvironment,
+     claude::{ClaudeEnvironment, ClaudeTools},
      durability::{
 -        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlStatement, TurnStatus,
 +        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlAccess, SqlStatement,
@@ -159,7 +159,7 @@ index cff6791..1b08aa7 100644
      },
      http,
      session_host::{
-@@ -748,6 +749,34 @@ impl Thread {
+@@ -751,6 +752,34 @@ impl Thread {
          if self.capture_transcripts && !goal_text.trim().is_empty() {
              metadata["trace_input"] = json!(otel::bounded_span_value(goal_text.trim()));
          }
@@ -194,7 +194,7 @@ index cff6791..1b08aa7 100644
          let submission = Submission {
              request_id: request_id.to_owned(),
              prompt,
-@@ -795,34 +824,17 @@ impl Thread {
+@@ -798,34 +827,17 @@ impl Thread {
                  MovedQueued::Moved
              );
          }
@@ -238,7 +238,7 @@ index cff6791..1b08aa7 100644
          Ok(SubmitOutcome {
              status: record.state.as_str(),
              created: true,
-@@ -928,12 +940,15 @@ impl Thread {
+@@ -931,12 +943,15 @@ impl Thread {
              .page(after, PAGE_LIMIT)
              .await
              .map_err(|error| error.to_string())?;
@@ -255,7 +255,7 @@ index cff6791..1b08aa7 100644
          Ok(Page {
              session_id: self.session_id.clone(),
              next_cursor: page.next_cursor,
-@@ -1374,6 +1389,62 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
+@@ -1379,6 +1394,62 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
      }
  }
  
@@ -315,10 +315,10 @@ index cff6791..1b08aa7 100644
 +    Ok(())
 +}
 +
- fn session_metadata(
-     key: &str,
-     model: &ModelSelection,
-@@ -2180,6 +2251,53 @@ mod tests {
+ // The SDK lists a session only after its first checkpoint. SessionLog
+ // already holds the accepted prompt and its effective settings before that,
+ // even if the process exits before the driver starts.
+@@ -2185,6 +2256,53 @@ mod tests {
          }
      }
  
@@ -370,5 +370,5 @@ index cff6791..1b08aa7 100644
 +    }
 +
      #[test]
-     fn the_first_accepted_turn_pins_settings_even_before_a_driver_starts() {
+     fn retired_restricted_threads_cannot_resume_as_ordinary_sessions() {
          let runtime = nanocode_executor::Builder::new_multi_thread()

@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/auth.rs b/crates/centaur-api-server/src/auth.rs
-index 93ce6ab1..6ea051df 100644
+index 93ce6ab180698fb0c7ad5159a093250523cbe8d3..6ea051df9c15feb302d1867b41af1111820653dd 100644
 --- a/crates/centaur-api-server/src/auth.rs
 +++ b/crates/centaur-api-server/src/auth.rs
 @@ -403,22 +403,7 @@ impl ApiAuthConfig {
@@ -128,7 +128,7 @@ index 93ce6ab1..6ea051df 100644
      fn every_ingress_scopes_itself_to_at_least_one_prefix() {
          for spec in INGRESS_SPECS {
 diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
-index d0a29c97..5a27ad70 100644
+index d0a29c97f703c1a2e69ef17fc0f6ab624f24b12b..5a27ad709391ddc15ceb4131b5dc6910aff01ceb 100644
 --- a/crates/centaur-api-server/src/console/guard.rs
 +++ b/crates/centaur-api-server/src/console/guard.rs
 @@ -474,6 +474,12 @@ async fn finish(
@@ -145,7 +145,7 @@ index d0a29c97..5a27ad70 100644
          && route.starts_with("/api/session/")
          && let Some(thread_key) = thread_key.clone()
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 1b055a33..b4cdaacf 100644
+index d61771b355f4d079fdcc6848ae02ef657c18c0d8..cb19cb71a381edc946c7853d502f4966fbe1c95d 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -194,6 +194,209 @@ mod tests {
@@ -359,10 +359,19 @@ index 1b055a33..b4cdaacf 100644
      async fn append_messages_strips_forged_requester_before_persistence() {
          let Some((store, key)) = test_session("append").await else {
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index e11b4950..797a0582 100644
+index 2459e622a8c8b8bdcc21742c524c8132f0cdf53a..b064eb21f5a9f591994ce59d2d14f487e6a066dc 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
-@@ -621,10 +621,8 @@ async fn create_or_get_session(
+@@ -384,6 +384,8 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+             get(list_workflow_schedules),
+             [(Method::GET, Capability::WorkflowsRead)],
+         )
++        // A channel principal can represent several speakers. Keep the
++        // capability checks before the handler's run ownership checks.
+         .methods(
+             "/api/workflows/runs",
+             post(create_workflow_run).get(list_workflow_runs),
+@@ -621,10 +623,8 @@ async fn create_or_get_session(
      Json(mut request): Json<CreateSessionRequest>,
  ) -> Result<Json<CreateSessionResponse>, ApiError> {
      let thread_key = ThreadKey::try_from(raw_thread_key)?;
@@ -375,7 +384,7 @@ index e11b4950..797a0582 100644
      }
      let harness =
          HarnessSelection::from_request(request.harness_type, request.default_harness_type);
-@@ -666,6 +664,22 @@ async fn create_or_get_session(
+@@ -685,6 +685,23 @@ async fn create_or_get_session(
                  "principal is accepted only from API clients".to_owned(),
              ));
          }
@@ -385,20 +394,88 @@ index e11b4950..797a0582 100644
 +                    .ok_or_else(|| ApiError::BadRequest("app sessions require a requester".into()))?
 +                    .to_owned();
 +            runtime
-+                .create_or_get_session_with_principal(
++                .create_or_get_session_with_principal_and_as_of(
 +                    &thread_key,
 +                    harness,
 +                    request.persona_id.as_deref(),
 +                    request.metadata,
 +                    on_harness_conflict,
 +                    Some(&foreign_id),
++                    as_of.as_deref(),
 +                )
 +                .await?
 +        }
          None => match target
              .admit(&state, &caller, &thread_key, request.metadata.as_ref())
              .await?
-@@ -890,7 +904,7 @@ async fn append_messages(
+@@ -708,7 +725,7 @@ async fn create_or_get_session(
+                     };
+                     if let Some(bound) = existing_principal.as_deref() {
+                         runtime
+-                            .create_or_get_session_with_principal(
++                            .create_or_get_session_with_principal_and_as_of(
+                                 &thread_key,
+                                 HarnessSelection::Explicit(
+                                     centaur_session_core::HarnessType::Nanocode,
+@@ -717,6 +734,7 @@ async fn create_or_get_session(
+                                 request.metadata,
+                                 on_harness_conflict,
+                                 Some(bound),
++                                as_of.as_deref(),
+                             )
+                             .await?
+                     } else {
+@@ -728,7 +746,7 @@ async fn create_or_get_session(
+                         // unapproved DM principal or when DM identity metadata
+                         // is unavailable (e.g. Slack Connect / unverified team).
+                         match runtime
+-                            .create_or_get_admitted_session(
++                            .create_or_get_admitted_session_with_as_of(
+                                 &thread_key,
+                                 HarnessSelection::Explicit(
+                                     centaur_session_core::HarnessType::Nanocode,
+@@ -736,6 +754,7 @@ async fn create_or_get_session(
+                                 None,
+                                 request.metadata.clone(),
+                                 on_harness_conflict,
++                                as_of.as_deref(),
+                             )
+                             .await
+                         {
+@@ -745,7 +764,7 @@ async fn create_or_get_session(
+                                 | centaur_iron_control::IronControlError::PrincipalDerivation(_),
+                             )) => {
+                                 runtime
+-                                    .create_or_get_session_with_principal(
++                                    .create_or_get_session_with_principal_and_as_of(
+                                         &thread_key,
+                                         HarnessSelection::Explicit(
+                                             centaur_session_core::HarnessType::Nanocode,
+@@ -754,6 +773,7 @@ async fn create_or_get_session(
+                                         request.metadata,
+                                         on_harness_conflict,
+                                         Some(admitted.principal_foreign_id()),
++                                        as_of.as_deref(),
+                                     )
+                                     .await?
+                             }
+@@ -762,13 +782,14 @@ async fn create_or_get_session(
+                     }
+                 } else {
+                     runtime
+-                        .create_or_get_session_with_principal(
++                        .create_or_get_session_with_principal_and_as_of(
+                             &thread_key,
+                             HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
+                             None,
+                             request.metadata,
+                             on_harness_conflict,
+                             Some(admitted.principal_foreign_id()),
++                            as_of.as_deref(),
+                         )
+                         .await?
+                 }
+@@ -910,7 +931,7 @@ async fn append_messages(
      let thread_key = ThreadKey::try_from(raw_thread_key)?;
      SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
      for message in &mut request.messages {
@@ -407,7 +484,7 @@ index e11b4950..797a0582 100644
      }
      let outcome = state
          .runtime()?
-@@ -912,16 +926,14 @@ async fn execute_session(
+@@ -932,16 +953,14 @@ async fn execute_session(
  ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
      let thread_key = ThreadKey::try_from(raw_thread_key)?;
      let runtime = state.runtime()?;
@@ -432,7 +509,7 @@ index e11b4950..797a0582 100644
      SessionTarget::from_thread_key(&thread_key)
          .admit(&state, &caller, &thread_key, metadata.as_ref())
          .await?;
-@@ -997,6 +1009,33 @@ async fn get_active_slack_bots(
+@@ -1017,6 +1036,33 @@ async fn get_active_slack_bots(
      Ok(Json(serde_json::json!({ "bots": bots })))
  }
  
@@ -466,7 +543,7 @@ index e11b4950..797a0582 100644
  enum SessionTarget<'a> {
      Default,
      SlackBot { slug: &'a str },
-@@ -1121,12 +1160,10 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+@@ -1141,12 +1187,10 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
          .filter(|v| !v.is_empty())
  }
  
@@ -483,7 +560,7 @@ index e11b4950..797a0582 100644
          && let Value::Object(fields) = metadata
      {
          fields.remove("requester_principal_foreign_id");
-@@ -1448,23 +1485,40 @@ mod session_authorization_tests {
+@@ -1607,23 +1651,40 @@ mod session_authorization_tests {
      }
  
      #[test]
@@ -536,7 +613,7 @@ index e11b4950..797a0582 100644
      }
  }
 diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
-index a362d2b2..91032c00 100644
+index a362d2b2e08197b9f32dd26bbc8d529713184486..91032c00b6c4ace3387f54589fb167926837107a 100644
 --- a/crates/centaur-brain/src/blocks.rs
 +++ b/crates/centaur-brain/src/blocks.rs
 @@ -104,6 +104,7 @@ pub struct UserTurn {
@@ -556,10 +633,10 @@ index a362d2b2..91032c00 100644
          }
          "interrupt" => Ok(Input::Interrupt),
 diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
-index aad44b70..45b0dc34 100644
+index 7e3548d042c6e420583d2d61f47cc6dec51620dc..d5d048dfa93e69dbaff1d29318b26ee8d9ed13ea 100644
 --- a/crates/centaur-brain/src/projector.rs
 +++ b/crates/centaur-brain/src/projector.rs
-@@ -65,6 +65,17 @@ impl Projector {
+@@ -72,6 +72,17 @@ impl Projector {
          };
          let mut out = Out::new(entry.seq, request_id);
          match entry.body["type"].as_str() {
@@ -578,10 +655,10 @@ index aad44b70..45b0dc34 100644
              Some("result") => self.finish(&mut out, request_id, entry.body),
              Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index ab0bfd6b..e7393f28 100644
+index 620576a14d7287aca418cf097877ea0190b3722e..1da94811c5e5498283a6ef8b69454cac0d2bbdd3 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -908,12 +908,16 @@ mod tests {
+@@ -929,12 +929,16 @@ mod tests {
      }
  
      async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
@@ -599,7 +676,7 @@ index ab0bfd6b..e7393f28 100644
                      brain.url
                  ))
                  .header(AUTHORIZATION, brain.auth_header(thread))
-@@ -927,6 +931,71 @@ mod tests {
+@@ -948,6 +952,71 @@ mod tests {
          .unwrap()
      }
  
@@ -671,7 +748,7 @@ index ab0bfd6b..e7393f28 100644
      #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
      async fn steer_requires_the_running_requester_before_inbox_submission() {
          for requester in [Some("prn_ada"), None] {
-@@ -977,8 +1046,35 @@ mod tests {
+@@ -999,8 +1068,35 @@ mod tests {
              assert_eq!(status, 200, "{body}");
              assert_eq!(body["created"], true);
              assert_eq!(body["steered"], true);
@@ -709,10 +786,10 @@ index ab0bfd6b..e7393f28 100644
      }
  
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index ce5ea2cc..c4e5c4e5 100644
+index 6c17bee3ce764e82ba23fc52f602a472d7f71d28..9a063506d461caf3f6fa49246f90f4e3db8fb565 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -463,6 +463,7 @@ impl Brain {
+@@ -474,6 +474,7 @@ impl Brain {
                  turn.model.as_deref(),
                  traceparent,
                  &turn.goal_text,
@@ -720,15 +797,15 @@ index ce5ea2cc..c4e5c4e5 100644
              )
              .await?;
          if outcome.created
-@@ -677,6 +678,7 @@ impl Thread {
+@@ -694,6 +695,7 @@ impl Thread {
          requested_model: Option<&str>,
          traceparent: Option<&str>,
          goal_text: &str,
 +        client_user_message_id: Option<&str>,
      ) -> Result<SubmitOutcome, ThreadError> {
-         let internal = |error: &dyn std::fmt::Display| ThreadError::Internal(error.to_string());
-         let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
-@@ -774,6 +776,34 @@ impl Thread {
+         if self.as_of.as_deref() != tool_token.as_ref().and_then(|t| t.as_of.as_deref()) {
+             return Err(ThreadError::BadRequest(
+@@ -796,6 +798,34 @@ impl Thread {
                  MovedQueued::Moved
              );
          }
@@ -763,7 +840,7 @@ index ce5ea2cc..c4e5c4e5 100644
          Ok(SubmitOutcome {
              status: record.state.as_str(),
              created: true,
-@@ -837,6 +867,16 @@ impl Thread {
+@@ -859,6 +889,16 @@ impl Thread {
          if self.running().await?.as_deref() != Some(request_id) {
              return Ok(false);
          }
@@ -780,7 +857,7 @@ index ce5ea2cc..c4e5c4e5 100644
          let body = json!({
              "type": event_type,
              "request_id": request_id,
-@@ -855,7 +895,7 @@ impl Thread {
+@@ -877,7 +917,7 @@ impl Thread {
          if let Some(seq) = appended.iter().map(|event| event.seq).max() {
              self.wake(seq);
          }
@@ -790,7 +867,7 @@ index ce5ea2cc..c4e5c4e5 100644
  
      async fn page(&self, after: u64) -> Result<Page, String> {
 diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
-index 57c5d71a..0282e474 100644
+index c39b1c59ffc6e343b662fa16460ec50198ca10a3..c93a916a2e21541f3291e37d784337d699ba94df 100644
 --- a/crates/centaur-session-core/src/lib.rs
 +++ b/crates/centaur-session-core/src/lib.rs
 @@ -361,6 +361,18 @@ impl ThreadKey {
@@ -813,10 +890,10 @@ index 57c5d71a..0282e474 100644
      /// namespace.
      pub fn slack_bot_slug(&self) -> Option<&str> {
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 3fc8dc2a..3dac92a9 100644
+index 150a4d4cca35e162cd127b6a2512d6cc1b82b11c..6d7397bf2bb71a139c7baa64c0cdcb1d5e773ea7 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
-@@ -742,6 +742,13 @@ mod tests {
+@@ -764,6 +764,13 @@ mod tests {
          let base: i64 = 1_048_704;
          let brain = FakeBrain::start().await;
          brain.set_event_frames(vec![
@@ -830,7 +907,7 @@ index 3fc8dc2a..3dac92a9 100644
              frame(
                  base,
                  "session.execution_started",
-@@ -775,8 +782,12 @@ mod tests {
+@@ -797,8 +804,12 @@ mod tests {
              .unwrap()
              .collect::<Vec<_>>()
              .await;
@@ -844,7 +921,7 @@ index 3fc8dc2a..3dac92a9 100644
          assert_eq!(
              events
                  .iter()
-@@ -806,7 +817,7 @@ mod tests {
+@@ -828,7 +839,7 @@ mod tests {
              .unwrap()
              .collect::<Vec<_>>()
              .await;
@@ -854,10 +931,10 @@ index 3fc8dc2a..3dac92a9 100644
          let requests = brain.recorded_event_requests();
          assert_eq!(requests[0].thread_key, thread_key().as_str());
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 7af56262..57bb0373 100644
+index 8da1a7652ef30583ae90992cc3d0c29ac7d945c7..34dcfcb4502efb7b37d5f3a71a92b305605c5917 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -902,16 +902,19 @@ impl SessionRuntime {
+@@ -919,16 +919,19 @@ impl SessionRuntime {
          if !matches!(owner.kind.as_str(), "slack_dm" | "console_user" | "user") {
              return Ok(());
          }
@@ -881,7 +958,7 @@ index 7af56262..57bb0373 100644
                  return Ok(());
              }
          }
-@@ -1407,9 +1410,29 @@ impl SessionRuntime {
+@@ -1493,9 +1496,29 @@ impl SessionRuntime {
              let mut harness_switched = false;
              let mut session_metadata = default_metadata(metadata);
              let proxy_labels = proxy_labels_from_session_metadata(thread_key, &session_metadata);
@@ -914,11 +991,11 @@ index 7af56262..57bb0373 100644
                      self.iron_control
                          .register_session(
                              thread_key.as_str(),
-@@ -1430,7 +1453,21 @@ impl SessionRuntime {
+@@ -1516,7 +1539,21 @@ impl SessionRuntime {
              // flags cannot change or invalidate an existing thread. Its
              // context is resolved once from the post-create session below.
              let existing = match self.store.get_session(thread_key).await {
--                Ok(session) => Some((session.persona_id, session.harness_type)),
+-                Ok(session) => Some((session.persona_id, session.harness_type, session.as_of)),
 +                Ok(session) => {
 +                    // Reject a conflicting app binding before a harness restart can mutate it.
 +                    if let (Some(requested), Some(existing)) =
@@ -932,12 +1009,12 @@ index 7af56262..57bb0373 100644
 +                        }
 +                        .into());
 +                    }
-+                    Some((session.persona_id, session.harness_type))
++                    Some((session.persona_id, session.harness_type, session.as_of))
 +                }
                  Err(SessionStoreError::NotFound { .. }) => None,
                  Err(error) => return Err(error.into()),
              };
-@@ -13761,6 +13798,41 @@ mod adoption_tests {
+@@ -14059,6 +14096,41 @@ mod adoption_tests {
                       VALUES ('console_user', $1, $2, $2, now(), now())")
              .bind(&console_id).bind(user).execute(&console).await.unwrap();
          let mut owner = registrar.get_principal(&console_id).await.unwrap();
@@ -980,7 +1057,7 @@ index 7af56262..57bb0373 100644
          let stranger = json!({"requester_principal_foreign_id": "console-user-absent"});
          for kind in ["console_user", "user", "slack_dm"] {
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index 2df1377d..9aaaf6c0 100644
+index 44b4525aabce1f0e95132b8a41acb77105ceff54..8a88477c8d1914f86edfe8be537ae421767b647e 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -556,7 +556,11 @@ describe('session event streaming', () => {

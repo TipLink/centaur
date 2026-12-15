@@ -3,6 +3,7 @@ mod cleanup;
 mod codemode;
 #[cfg(test)]
 mod fake_brain;
+mod model_router;
 mod prompt_suggestions;
 mod retention;
 mod title_generator;
@@ -60,11 +61,14 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
-    BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill,
-    SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
+    BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, ModelRoute,
+    ModelRoutingConfig, PromptSkill, SystemPromptSource, ThreadStatus, TurnInterrupt,
+    TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
+pub use model_router::{ModelRoutingDecision, ModelRoutingError};
+use model_router::{OpenAiDecisionsModelRouter, extract_routing_input};
 pub use retention::SessionEventRetentionConfig;
 pub use title_generator::SessionTitleGenerationError;
 use title_generator::{
@@ -112,6 +116,15 @@ type SessionTitleThreadSet = Arc<DashSet<ThreadKey>>;
 type SessionTitleGenerator = Arc<
     dyn Fn(String) -> BoxFuture<'static, Result<String, SessionTitleGenerationError>> + Send + Sync,
 >;
+type ModelRouter = Arc<
+    dyn Fn(
+            ModelRoutingConfig,
+            String,
+        ) -> BoxFuture<'static, Result<ModelRoutingDecision, ModelRoutingError>>
+        + Send
+        + Sync,
+>;
+const MAX_ROUTED_BRAIN_THREADS: usize = 10_000;
 
 #[async_trait::async_trait]
 pub trait SessionPrincipalRegistrar: Send + Sync {
@@ -199,6 +212,8 @@ pub struct SessionRuntime {
     session_title_generator: Option<SessionTitleGenerator>,
     session_title_in_flight: SessionTitleThreadSet,
     session_title_rerun_requested: SessionTitleThreadSet,
+    model_router: Option<ModelRouter>,
+    routed_brain_threads: Arc<DashSet<ThreadKey>>,
     capacity: Option<Arc<SandboxCapacityController>>,
     stdout_owner_id: String,
     /// Set once a shutdown handoff begins; fences new stdout-owner claims
@@ -784,6 +799,8 @@ impl SessionRuntime {
             session_title_generator: None,
             session_title_in_flight: Arc::new(DashSet::new()),
             session_title_rerun_requested: Arc::new(DashSet::new()),
+            model_router: None,
+            routed_brain_threads: Arc::new(DashSet::new()),
             capacity: None,
             stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -964,6 +981,28 @@ impl SessionRuntime {
         self.session_title_generator = Some(Arc::new(move |source| {
             let generator = generator.clone();
             async move { generator.generate(source).await }.boxed()
+        }));
+        self
+    }
+
+    pub fn with_model_router<F, Fut>(mut self, router: F) -> Self
+    where
+        F: Fn(ModelRoutingConfig, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ModelRoutingDecision, ModelRoutingError>> + Send + 'static,
+    {
+        self.model_router = Some(Arc::new(move |config, prompt| {
+            router(config, prompt).boxed()
+        }));
+        self
+    }
+
+    pub fn with_openai_model_router_from_env(mut self) -> Self {
+        let Some(router) = OpenAiDecisionsModelRouter::from_env() else {
+            return self;
+        };
+        self.model_router = Some(Arc::new(move |config, prompt| {
+            let router = router.clone();
+            async move { router.classify(&config, &prompt).await }.boxed()
         }));
         self
     }
@@ -1315,6 +1354,7 @@ impl SessionRuntime {
             on_harness_conflict,
             None,
             SessionPrincipalAdmission::Automatic,
+            None,
         )
         .await
     }
@@ -1330,6 +1370,26 @@ impl SessionRuntime {
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
+        self.create_or_get_admitted_session_with_as_of(
+            thread_key,
+            harness,
+            persona_id,
+            metadata,
+            on_harness_conflict,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_or_get_admitted_session_with_as_of(
+        &self,
+        thread_key: &ThreadKey,
+        harness: impl Into<HarnessSelection>,
+        persona_id: Option<&str>,
+        metadata: Option<Value>,
+        on_harness_conflict: HarnessConflictPolicy,
+        as_of: Option<&str>,
+    ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
             harness.into(),
@@ -1338,6 +1398,7 @@ impl SessionRuntime {
             on_harness_conflict,
             None,
             self.session_principal_admission,
+            as_of,
         )
         .await
     }
@@ -1354,6 +1415,29 @@ impl SessionRuntime {
         on_harness_conflict: HarnessConflictPolicy,
         principal_foreign_id: Option<&str>,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
+        self.create_or_get_session_with_principal_and_as_of(
+            thread_key,
+            harness,
+            persona_id,
+            metadata,
+            on_harness_conflict,
+            principal_foreign_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_or_get_session_with_principal_and_as_of(
+        &self,
+        thread_key: &ThreadKey,
+        harness: impl Into<HarnessSelection>,
+        persona_id: Option<&str>,
+        metadata: Option<Value>,
+        on_harness_conflict: HarnessConflictPolicy,
+        principal_foreign_id: Option<&str>,
+        as_of: Option<&str>,
+    ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
             harness.into(),
@@ -1362,6 +1446,7 @@ impl SessionRuntime {
             on_harness_conflict,
             principal_foreign_id,
             SessionPrincipalAdmission::Automatic,
+            as_of,
         )
         .await
     }
@@ -1376,6 +1461,7 @@ impl SessionRuntime {
         on_harness_conflict: HarnessConflictPolicy,
         principal_foreign_id: Option<&str>,
         admission: SessionPrincipalAdmission,
+        as_of: Option<&str>,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         let principal_foreign_id = match principal_foreign_id {
             Some(foreign_id) if foreign_id.trim().is_empty() => {
@@ -1466,13 +1552,14 @@ impl SessionRuntime {
                         }
                         .into());
                     }
-                    Some((session.persona_id, session.harness_type))
+                    Some((session.persona_id, session.harness_type, session.as_of))
                 }
                 Err(SessionStoreError::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
             };
-            let existing_harness = existing.as_ref().map(|(_, harness)| harness.clone());
-            let persona_resolution = match existing.map(|(persona_id, _)| persona_id) {
+            let existing_harness = existing.as_ref().map(|(_, harness, _)| harness.clone());
+            let existing_as_of = existing.as_ref().and_then(|(_, _, as_of)| as_of.clone());
+            let persona_resolution = match existing.map(|(persona_id, _, _)| persona_id) {
                 Some(persona_id) => PersonaResolution {
                     context: None,
                     persona_id,
@@ -1501,6 +1588,13 @@ impl SessionRuntime {
             );
             // A persona default or fallback harness can also select nanocode.
             self.admit_harness(harness_type)?;
+            if (as_of.is_some() || existing_as_of.is_some())
+                && *harness_type != HarnessType::Nanocode
+            {
+                return Err(SessionRuntimeError::BadRequest(
+                    "as_of is only supported for nanocode sessions".to_owned(),
+                ));
+            }
             if existing_harness.is_none()
                 && pinned_harness == Some(harness_type)
                 && harness_type != requested_harness
@@ -1516,12 +1610,13 @@ impl SessionRuntime {
             }
             match self
                 .store
-                .create_or_get_session(
+                .create_or_get_session_with_as_of(
                     thread_key,
                     harness_type,
                     persona_resolution.persona_id.as_deref(),
                     session_metadata.clone(),
                     proxy_labels.clone(),
+                    as_of,
                 )
                 .await
             {
@@ -2154,6 +2249,11 @@ impl SessionRuntime {
                     .await
                     .map(|enqueued| enqueued.execution);
             }
+            if session.as_of.is_some() {
+                return Err(SessionRuntimeError::BadRequest(
+                    "as_of is only supported for nanocode sessions".to_owned(),
+                ));
+            }
             let requester_metadata = metadata.clone();
             let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
             let input_lines = prompt_suggestions::input_lines_with_prompt_suggestions_support(
@@ -2487,6 +2587,11 @@ impl SessionRuntime {
                 .submit_brain_turn(&brain, thread_key, &session, input)
                 .await;
         }
+        if session.as_of.is_some() {
+            return Err(SessionRuntimeError::BadRequest(
+                "as_of is only supported for nanocode sessions".to_owned(),
+            ));
+        }
         let _admission = self.execution_admission.read().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
@@ -2590,7 +2695,18 @@ impl SessionRuntime {
             &SessionTraceContext::for_execution(None, None, Some(&request_id)),
             &line,
         );
-        let input_line = brain_input_line(&line)?;
+        let mut input_line = brain_input_line(&line)?;
+        if let Some(decision) = self.route_brain_first_turn(thread_key, &input_line).await {
+            let routed = input_line_with_pins(
+                serde_json::to_string(&input_line).unwrap_or_else(|_| line.clone()),
+                Some(&decision.model),
+                decision.thinking_level.as_deref(),
+                false,
+            );
+            if let Ok(parsed) = brain_input_line(&routed) {
+                input_line = parsed;
+            }
+        }
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
         // the user's `slack_dm` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
@@ -2614,9 +2730,20 @@ impl SessionRuntime {
                 &request_id,
                 input.metadata.as_ref(),
                 fallback_principal,
+                session.as_of.as_deref(),
             )
             .await;
-        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+        // A missing grant would silently open a session without its cutoff.
+        if session.as_of.is_some() && grant.is_none() {
+            return Err(BrainError::Auth("missing signed as_of grant".to_owned()).into());
+        }
+        // Time-bounded sessions do not lease hands: a hand has shell and
+        // network access outside the Code Mode cutoff boundary.
+        let hands_token = if session.as_of.is_some() {
+            None
+        } else {
+            self.brain_hands_token(thread_key, session, &request_id)
+        };
         let system_prompt = self
             .brain_system_prompt(
                 thread_key,
@@ -2653,6 +2780,10 @@ impl SessionRuntime {
                 traceparent.as_deref(),
             )
             .await?;
+        if self.routed_brain_threads.len() >= MAX_ROUTED_BRAIN_THREADS {
+            self.routed_brain_threads.clear();
+        }
+        self.routed_brain_threads.insert(thread_key.clone());
         info!(
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_brain_turn_submitted",
@@ -2672,6 +2803,74 @@ impl SessionRuntime {
             ),
             created: submitted.created,
         })
+    }
+
+    /// Classifies a new `nanocode` thread's first message against System
+    /// Settings model routing rules. Returns `None` (fail-open to brain
+    /// default) when routing is disabled, unconfigured, already pinned/chosen,
+    /// on follow-up turns, or if the classifier fails or times out.
+    async fn route_brain_first_turn(
+        &self,
+        thread_key: &ThreadKey,
+        input_line: &Value,
+    ) -> Option<ModelRoutingDecision> {
+        let router = self.model_router.as_ref()?;
+        let source = self.system_prompts.as_ref()?;
+        if self.routed_brain_threads.contains(thread_key) {
+            return None;
+        }
+        let has_model = input_line
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty());
+        if has_model {
+            return None;
+        }
+        let config = match source.model_routing().await {
+            Ok(Some(config)) if config.enabled && !config.routes.is_empty() => config,
+            Ok(_) => return None,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_model_routing_config_failed",
+                    thread_key = %thread_key,
+                    error = %error,
+                    "failed to load model routing config; using default model"
+                );
+                return None;
+            }
+        };
+        let prompt_text = extract_routing_input(input_line)?;
+        let started = Instant::now();
+        match router(config, prompt_text).await {
+            Ok(decision) => {
+                info!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_model_routed",
+                    thread_key = %thread_key,
+                    route = %decision.route_name,
+                    routed_model = %decision.model,
+                    routed_thinking_level = decision.thinking_level.as_deref().unwrap_or(""),
+                    classifier_model = %decision.classifier_model,
+                    confidence = decision.confidence,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "routed new nanocode thread"
+                );
+                Some(decision)
+            }
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_model_routing_failed",
+                    thread_key = %thread_key,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %error,
+                    "model routing classifier failed; falling back to default model"
+                );
+                None
+            }
+        }
     }
 
     /// Returns `(config, pinned)`, where `pinned = true` for a named Slack
@@ -2802,6 +3001,7 @@ impl SessionRuntime {
         execution_id: &str,
         metadata: Option<&Value>,
         fallback_principal: Option<&str>,
+        as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2837,6 +3037,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: policy.tool_filter().clone(),
+            as_of: as_of.map(ToOwned::to_owned),
         };
         match signer.sign(&grant, unix_now_secs()) {
             Ok((token, _)) => Some((token, grant)),
@@ -2883,6 +3084,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for(&grant, unix_now_secs(), HANDS_AUDIENCE) {
             Ok((token, _)) => Some(token),
@@ -8511,6 +8713,7 @@ mod tests {
             status: SessionStatus::Active,
             iron_control_principal: Some("prn_test".to_owned()),
             proxy_labels: BTreeMap::new(),
+            as_of: None,
             sandbox_last_active_at: None,
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
@@ -8756,6 +8959,100 @@ mod tests {
                 .get("hands_token")
                 .is_none(),
             "a session with no principal gets no hands token"
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_first_turn_uses_model_routing_and_skips_follow_ups_and_overrides() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RoutingSource(ModelRoutingConfig);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for RoutingSource {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn model_routing(&self) -> Result<Option<ModelRoutingConfig>, String> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let config = ModelRoutingConfig {
+            enabled: true,
+            classifier_model: None,
+            routes: vec![ModelRoute {
+                name: "fast".to_owned(),
+                description: "Quick questions".to_owned(),
+                model: "claude-haiku-5-5".to_owned(),
+                thinking_level: Some("low".to_owned()),
+            }],
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_router = Arc::clone(&calls);
+        let runtime = nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(RoutingSource(config))))
+            .with_model_router(move |_cfg, _prompt| {
+                let calls = Arc::clone(&calls_for_router);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ModelRoutingDecision {
+                        route_name: "fast".to_owned(),
+                        model: "claude-haiku-5-5".to_owned(),
+                        thinking_level: Some("low".to_owned()),
+                        confidence: Some(0.92),
+                        classifier_model: "gpt-6-luna".to_owned(),
+                    })
+                }
+            });
+
+        // First turn on a new thread is routed.
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("first turn");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake_brain.recorded_turns()[0].body["input_line"]["model"],
+            "claude-haiku-5-5"
+        );
+        assert_eq!(
+            fake_brain.recorded_turns()[0].body["input_line"]["reasoning"],
+            "low"
+        );
+
+        // Follow-up turn on the same thread skips the classifier.
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("follow-up turn");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Explicit caller model on a brand-new thread skips the classifier.
+        let override_key = ThreadKey::try_from("slack:C123:9999999.000001".to_owned()).unwrap();
+        let override_session = nanocode_test_session(&override_key);
+        let mut override_input = nanocode_turn_input(None);
+        override_input.input_lines = vec![
+            json!({
+                "type": "user",
+                "model": "claude-opus-5-5",
+                "message": { "content": [{ "type": "text", "text": "hello" }] }
+            })
+            .to_string(),
+        ];
+        runtime
+            .submit_brain_turn(&brain, &override_key, &override_session, override_input)
+            .await
+            .expect("override turn");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake_brain.recorded_turns()[2].body["input_line"]["model"],
+            "claude-opus-5-5"
         );
     }
 
@@ -11159,6 +11456,7 @@ mod tests {
             status: SessionStatus::Idle,
             iron_control_principal: None,
             proxy_labels: BTreeMap::new(),
+            as_of: None,
             sandbox_last_active_at: Some(now),
             created_at: now,
             updated_at: now,

@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index 99453ac5..b4b69bdd 100644
+index cd477175706735213cbdccde6615fae7f81a94d1..3d4761193a17a42c8d867d36719d06a8560bed79 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -2360,6 +2360,128 @@ async fn console_can_delete_oauth_token_secret() {
+@@ -2526,6 +2526,128 @@ async fn console_can_delete_oauth_token_secret() {
      assert_eq!(response.status(), StatusCode::NOT_FOUND);
  }
  
@@ -132,10 +132,10 @@ index 99453ac5..b4b69bdd 100644
  // Skill read grants
  // ---------------------------------------------------------------------------
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 91c0fec9..383e808b 100644
+index 5f67adef284cef441da55bac1c5385ecc58a81c7..dbbc2d5a669e12025e41694fac92a020f7d0912e 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
-@@ -658,6 +658,32 @@ mod tests {
+@@ -695,6 +695,32 @@ mod tests {
          }
      }
  
@@ -169,7 +169,7 @@ index 91c0fec9..383e808b 100644
      async fn removed_principal_api_jwt_is_rejected() {
          // The old `centaur-api` principal JWT was replaced by the single
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index b57dae27..fc22cd16 100644
+index 234ba8dc300f994d2377d57277fe0e6d97383510..7db271eb8021c03a50e6656c636886f417fdb1f8 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -371,6 +371,13 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -187,7 +187,7 @@ index b57dae27..fc22cd16 100644
          .methods(
              "/api/workflows/schedules",
 diff --git a/crates/centaur-api-server/src/scheduled_tasks.rs b/crates/centaur-api-server/src/scheduled_tasks.rs
-index 60834e1a..7f9646ec 100644
+index 60834e1a7ea5ac3c2f5b8393349e9d79d5a7f7e9..7f9646ec42e932cf545e1a9558c4148845947383 100644
 --- a/crates/centaur-api-server/src/scheduled_tasks.rs
 +++ b/crates/centaur-api-server/src/scheduled_tasks.rs
 @@ -4,17 +4,33 @@
@@ -366,7 +366,7 @@ index 60834e1a..7f9646ec 100644
 +    }
 +}
 diff --git a/crates/centaur-console-db/src/areas/automation.rs b/crates/centaur-console-db/src/areas/automation.rs
-index 5080bf84..27eb8eff 100644
+index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12fe81f3dad 100644
 --- a/crates/centaur-console-db/src/areas/automation.rs
 +++ b/crates/centaur-console-db/src/areas/automation.rs
 @@ -865,6 +865,42 @@ pub(crate) async fn slack_policy(
@@ -569,7 +569,7 @@ index 5080bf84..27eb8eff 100644
  
  /// The Slack id format shared by user ids, team ids, and delivery
 diff --git a/crates/centaur-console-db/tests/scheduled_tasks.rs b/crates/centaur-console-db/tests/scheduled_tasks.rs
-index 9b0e9015..59fa2b26 100644
+index 9b0e90159963f47824e2693a660d92d4bac098fe..59fa2b269eb3c607804f782909e53d2d5dc4f81b 100644
 --- a/crates/centaur-console-db/tests/scheduled_tasks.rs
 +++ b/crates/centaur-console-db/tests/scheduled_tasks.rs
 @@ -14,6 +14,7 @@ use std::{
@@ -950,10 +950,10 @@ index 9b0e9015..59fa2b26 100644
 +    assert!(fixture.stopped(task).await);
 +}
 diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
-index dc3459e7..c619d23f 100644
+index 883455e900c75a286a5385f701d76ad5024da5e8..06729c49c2471a2598e0f9f017b0c783e252cc22 100644
 --- a/crates/centaur-workflows/src/lib.rs
 +++ b/crates/centaur-workflows/src/lib.rs
-@@ -3334,8 +3334,14 @@ async fn handle_python_context_request(
+@@ -3365,8 +3365,14 @@ async fn handle_python_context_request(
              .await
          }
          Some("ctx.post_to_slack") => {
@@ -970,7 +970,7 @@ index dc3459e7..c619d23f 100644
              {
                  Ok(value) => Ok(value),
                  Err(error) => Err(error.to_string()),
-@@ -4111,6 +4117,7 @@ async fn update_python_slack_message(
+@@ -4143,6 +4149,7 @@ async fn update_python_slack_message(
  async fn post_python_slack_message(
      message: &Value,
      ctx: &TaskContext,
@@ -978,7 +978,7 @@ index dc3459e7..c619d23f 100644
      request_id: &str,
      slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
  ) -> Result<Value, WorkflowRuntimeError> {
-@@ -4136,6 +4143,7 @@ async fn post_python_slack_message(
+@@ -4168,6 +4175,7 @@ async fn post_python_slack_message(
          .unwrap_or_else(|| format!("{}:slack:{request_id}", ctx.task_id()));
  
      let mut payload = python_slack_message_payload(channel, text, &client_msg_id, &args);
@@ -986,7 +986,7 @@ index dc3459e7..c619d23f 100644
      let secret = env::var("CENTAUR_JWT_SIGNING_SECRET").unwrap_or_default();
      slack_buttons::sign_message_for_bot(&mut payload, secret.trim().as_bytes(), bot_id.as_deref())?;
      let response = send_slack_request(
-@@ -4149,6 +4157,47 @@ async fn post_python_slack_message(
+@@ -4181,6 +4189,47 @@ async fn post_python_slack_message(
          .map_err(WorkflowRuntimeError::from)
  }
  
@@ -1034,7 +1034,7 @@ index dc3459e7..c619d23f 100644
  fn python_slack_message_payload(
      channel: &str,
      text: &str,
-@@ -5268,6 +5317,93 @@ mod tests {
+@@ -5320,6 +5369,94 @@ mod tests {
          assert!(payload.get("icon_emoji").is_none());
      }
  
@@ -1045,6 +1045,7 @@ index dc3459e7..c619d23f 100644
 +                input: json!({"scheduled_task_id": "tsk_A123"}),
 +                harness_type: HarnessType::ClaudeCode,
 +                slack_button_feedback: None,
++                started_by: None,
 +            },
 +            python_slack_message_payload(
 +                "C123",
@@ -1129,7 +1130,7 @@ index dc3459e7..c619d23f 100644
      fn parses_python_workflow_metric_notification() {
          let metric = parse_python_workflow_metric(&json!({
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index 1bf0e280..b0022c52 100644
+index c6cf970ec0a26d5bb2c28c758c3aff6c7cb23077..52680eca650311f09fd1bed7a75a15a453b9d072 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -1577,6 +1577,16 @@ To create a task for the requester instead, a Slack channel session sends `data.
@@ -1150,7 +1151,7 @@ index 1bf0e280..b0022c52 100644
  
  ## Skills
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index 7eca9a7e..0ad133b0 100644
+index 19c6ebef765da931ce0df4f8d2dd379b51065eda..19eb69eaa7a2a825856a54b497de92bb7e52d1cd 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -75,6 +75,7 @@ import {
@@ -1161,7 +1162,7 @@ index 7eca9a7e..0ad133b0 100644
    WORKFLOW_ACTION_PREFIX,
    workflowActionFeedback,
    withSlackApiTimeout
-@@ -429,9 +430,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -435,9 +436,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
        return
      }
      const workflowAction = payload.action_id.startsWith(WORKFLOW_ACTION_PREFIX)
@@ -1174,7 +1175,7 @@ index 7eca9a7e..0ad133b0 100644
      const leaseToken = randomUUID()
      if (
        dedupeKey
-@@ -448,9 +450,25 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -454,9 +456,25 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
      }
      try {
        const result = await dispatchSlackBlockAction(options, payload)
@@ -1201,7 +1202,7 @@ index 7eca9a7e..0ad133b0 100644
        if (feedback && payload.channel_id) {
          backgroundWaitUntil(
            withSlackApiTimeout(options, 'post workflow action feedback', () =>
-@@ -473,7 +491,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -479,7 +497,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
        }
      } catch (error) {
        const context = requestContext.getStore()
@@ -1210,7 +1211,7 @@ index 7eca9a7e..0ad133b0 100644
        try {
          if (dedupeKey && (await state.get(dedupeKey)) === leaseToken) {
            await state.delete(dedupeKey)
-@@ -512,7 +530,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -518,7 +536,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
        message_ts: payload.message_ts,
        team_id: payload.team_id,
        thread_ts: payload.thread_ts,
@@ -1219,7 +1220,7 @@ index 7eca9a7e..0ad133b0 100644
      })
    })
  
-@@ -735,12 +753,12 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+@@ -755,12 +773,12 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
        }
        const userInputResponse = await handleSessionUserInputInteraction(interaction, options, stateConnected, keepAlive)
        if (userInputResponse) return userInputResponse
@@ -1234,8 +1235,8 @@ index 7eca9a7e..0ad133b0 100644
 +      const awaitHandoff = awaitAction || shouldAwaitSlackHandoff(rawBody)
        const handoffTasks: Promise<unknown>[] = []
        const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
-       const response = await requestContext.run(context, () => {
-@@ -787,9 +805,9 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+       const verifiedRequest = new globalThis.Request(c.req.raw.url, {
+@@ -812,9 +830,9 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
              phase_ms: elapsedMs(waitStartedAtMs)
            })
          }
@@ -1247,7 +1248,7 @@ index 7eca9a7e..0ad133b0 100644
          }
        }
        const lateFileTask = response.ok ? lateSlackFiles.repairFromWebhook(rawBody) : null
-@@ -1466,7 +1484,7 @@ function slackBlockActionPayload(event: ActionEvent): SlackbotV2BlockActionPaylo
+@@ -1697,7 +1715,7 @@ function slackBlockActionPayload(event: ActionEvent): SlackbotV2BlockActionPaylo
    const messageTs = stringValue(message.ts) ?? stringValue(container.message_ts)
    const messageId = event.messageId.startsWith('ephemeral:') ? (messageTs ?? '') : event.messageId
    return removeUndefinedValues({
@@ -1256,7 +1257,7 @@ index 7eca9a7e..0ad133b0 100644
        ? { workflow_message: { text: stringValue(message.text) ?? '', blocks: message.blocks } }
        : {}),
      action_id: event.actionId,
-@@ -1475,7 +1493,9 @@ function slackBlockActionPayload(event: ActionEvent): SlackbotV2BlockActionPaylo
+@@ -1706,7 +1724,9 @@ function slackBlockActionPayload(event: ActionEvent): SlackbotV2BlockActionPaylo
      channel_id: stringValue(channel.id) ?? stringValue(container.channel_id),
      message_id: messageId,
      message_ts: messageTs,
@@ -1267,7 +1268,7 @@ index 7eca9a7e..0ad133b0 100644
      thread_id: event.threadId,
      thread_ts: stringValue(message.thread_ts) ?? stringValue(container.thread_ts) ?? messageTs,
      type: 'block_actions',
-@@ -1485,6 +1505,24 @@ function slackBlockActionPayload(event: ActionEvent): SlackbotV2BlockActionPaylo
+@@ -1716,6 +1736,24 @@ function slackBlockActionPayload(event: ActionEvent): SlackbotV2BlockActionPaylo
    }) as SlackbotV2BlockActionPayload
  }
  
@@ -1293,7 +1294,7 @@ index 7eca9a7e..0ad133b0 100644
    if (!payload.action_ts) return undefined
    return [
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 00998a3e..2a3f3b43 100644
+index 12da54004dca1961a9947702798995c826b129b7..45a6e85cf1661fbe8f38f957245952c947f1b4e2 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -619,6 +619,7 @@ export async function forwardToSessionApi(
@@ -1353,7 +1354,7 @@ index 00998a3e..2a3f3b43 100644
    options: SlackbotV2Options,
    input: Pick<ForwardSessionInput, 'afterEventId' | 'executionId' | 'onEventId' | 'threadId' | 'trace'>
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index cac82556..64edaa1a 100644
+index 4da76387986bb96f34a70c41d8bb2b196e3c6cc8..1bf0ebb7193b15455dea7d3e14ecdcda477b60c4 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -728,6 +728,131 @@ describe('slackbotv2', () => {
@@ -1489,7 +1490,7 @@ index cac82556..64edaa1a 100644
      { name: 'untrusted button', status: 403, body: { error: 'invalid or untrusted workflow button' }, expected: 'could not be verified' },
      ...[
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index dc89819e..f87f8ad8 100644
+index e5554ec27f0201abc41b36722c088e40f503e337..1f67649bed5dd5c98000ce0a901d086a3b4cdd65 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -3,6 +3,7 @@ import {

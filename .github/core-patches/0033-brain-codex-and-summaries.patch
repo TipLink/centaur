@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 3f2c1eb8..e8f554d2 100644
+index c614090c367a9e3aa4cfeb64948e61b4e75aaf26..5c8454d9652c32ef5a8ee946faf482299c69a2fe 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -609,6 +609,7 @@ dependencies = [
+@@ -612,6 +612,7 @@ dependencies = [
   "harness-server",
   "nanocode",
   "nanocode-executor",
@@ -11,7 +11,7 @@ index 3f2c1eb8..e8f554d2 100644
   "nanocode-store-sql",
   "nanocode-types-core",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index c704dc29..3ada41ab 100644
+index c704dc29fc8b05800332717ec1cfc1518fcc859e..3ada41ab136a0d4138a591634ae67d580bb5376b 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -18,6 +18,7 @@ futures-util.workspace = true
@@ -23,7 +23,7 @@ index c704dc29..3ada41ab 100644
  nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
  nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 diff --git a/crates/centaur-brain/src/activity_summary.rs b/crates/centaur-brain/src/activity_summary.rs
-index 85c65081..2eb1df1e 100644
+index 85c65081a85f73c8a65c29743087798294a190ed..2eb1df1e9fbb4673dd1ffcc6677555d95158a932 100644
 --- a/crates/centaur-brain/src/activity_summary.rs
 +++ b/crates/centaur-brain/src/activity_summary.rs
 @@ -63,12 +63,30 @@ fn from_lookup(
@@ -119,7 +119,7 @@ index 85c65081..2eb1df1e 100644
      fn caps_tool_names_and_reasoning_buffer() {
          let input = agent_logged(
 diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
-index d3565905..21b5d293 100644
+index d3565905360bd9ed90461bc76d1c6b1220de2188..21b5d293e16b12f0fd4dd71bdba2cb8f739190c6 100644
 --- a/crates/centaur-brain/src/main.rs
 +++ b/crates/centaur-brain/src/main.rs
 @@ -58,6 +58,8 @@ struct ServeArgs {
@@ -161,10 +161,10 @@ index d3565905..21b5d293 100644
              anthropic_auth_mode: args.anthropic_auth_mode,
              gemini_base_url: args.gemini_base_url,
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index accb592b..0a1815ac 100644
+index 6915c924d02e1945c882ac66244d7ccddbbf1fb1..271dc971fbb437075ad43924b13472b6c8ada3a4 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -515,7 +515,8 @@ mod tests {
+@@ -524,7 +524,8 @@ mod tests {
                  database_url: None,
                  default_model: "luna".into(),
                  thinking: "low".into(),
@@ -175,7 +175,7 @@ index accb592b..0a1815ac 100644
                  anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
                  gemini_base_url: Some(model_url.into()),
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 900f066c..615f42a3 100644
+index 1910fe5fcdb91fef83e0f7494bbee2f19afaeb07..d30a921a1913e1c31e4f7fb45764052ffac79654 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -22,6 +22,7 @@ use nanocode::{
@@ -186,7 +186,7 @@ index 900f066c..615f42a3 100644
      scope::{
          self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
          ScopeError, Wiring, Written,
-@@ -71,12 +72,19 @@ pub enum AnthropicAuthMode {
+@@ -72,12 +73,19 @@ pub enum AnthropicAuthMode {
      SubscriptionProxy,
  }
  
@@ -207,7 +207,7 @@ index 900f066c..615f42a3 100644
      pub anthropic_base_url: Option<String>,
      pub anthropic_auth_mode: AnthropicAuthMode,
      pub gemini_base_url: Option<String>,
-@@ -201,7 +209,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+@@ -203,7 +211,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
          thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
          default_model: parse_model(&config.default_model)?,
          thinking: config.thinking.parse()?,
@@ -216,7 +216,7 @@ index 900f066c..615f42a3 100644
          anthropic_base_url: config.anthropic_base_url,
          anthropic_auth_mode: config.anthropic_auth_mode,
          gemini_base_url: config.gemini_base_url,
-@@ -242,7 +250,7 @@ struct Brain {
+@@ -244,7 +252,7 @@ struct Brain {
      thread_logs: Arc<ThreadLogs>,
      default_model: ModelSelection,
      thinking: Thinking,
@@ -225,9 +225,9 @@ index 900f066c..615f42a3 100644
      anthropic_base_url: Option<String>,
      anthropic_auth_mode: AnthropicAuthMode,
      gemini_base_url: Option<String>,
-@@ -555,10 +563,10 @@ impl Brain {
-         // With direct tools the model would also see nanocode's subagent
-         // tools; a brain turn gets exactly the Code Mode and hand tools.
+@@ -583,10 +591,10 @@ impl Brain {
+         let instructions: Arc<str> =
+             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
          let mut builder = Nanocode::builder()
 -            .openai(openai(
 -                self.openai_base_url.as_deref(),
@@ -240,7 +240,7 @@ index 900f066c..615f42a3 100644
              .claude(claude(
                  self.anthropic_base_url.as_deref(),
                  self.anthropic_auth_mode,
-@@ -1246,19 +1254,56 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
+@@ -1284,20 +1292,56 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
      }
  }
  
@@ -274,6 +274,7 @@ index 900f066c..615f42a3 100644
 +        next.send(request)
      }
 -    Ok(CodexHarness::new(builder.build()?)
+-        .direct_subagents(true)
 -        .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 +}
 +
@@ -308,8 +309,8 @@ index 900f066c..615f42a3 100644
 +        .build()?)
  }
  
- fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
-@@ -1498,6 +1543,67 @@ impl<F: Resident> Route<F> for NoRoute {
+ /// Read `as_of` from the session's durable host field, falling back to any
+@@ -1596,6 +1640,67 @@ impl<F: Resident> Route<F> for NoRoute {
  mod tests {
      use super::*;
  
@@ -378,12 +379,12 @@ index 900f066c..615f42a3 100644
      async fn subscription_proxy_messages_request() {
          use axum::{Router, extract::Request, http::StatusCode, routing::post};
 diff --git a/services/brain/README.md b/services/brain/README.md
-index b69c0c40..14e54fd2 100644
+index d04c385b8e7512d789c1d23cf29eca2263bceda7..7cb5e33574afc33c7b3b762996ffb98584ea6183 100644
 --- a/services/brain/README.md
 +++ b/services/brain/README.md
-@@ -194,7 +194,19 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
-   `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
-   (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
+@@ -195,7 +195,19 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+   (such as `neon` / `gemini-4-neon`, `hydrogen` / `gemini-4-hydrogen`), supplied
+   through `brain.extraEnv`.
    `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
 -- `OPENAI_BASE_URL` — optional API base override, from `brain.openaiBaseUrl`.
 +- `CODEX_AUTH_MODE` defaults to `api_key`. In `access_token` mode, configure
@@ -402,7 +403,7 @@ index b69c0c40..14e54fd2 100644
    Empty uses the provider default, `https://api.openai.com/v1`, and nanocode
    calls its Responses API over HTTPS with SSE (`{base}/responses`,
    `Accept: text/event-stream`).
-@@ -209,9 +221,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+@@ -210,9 +222,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
    built by an init container would also work, but this needs no writable volume,
    no extra container, and no file assembly.
  

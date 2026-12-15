@@ -1,122 +1,8 @@
-diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index 03b7b23b..8edc8ba6 100644
---- a/crates/centaur-api-server/src/console/areas/automation.rs
-+++ b/crates/centaur-api-server/src/console/areas/automation.rs
-@@ -2156,6 +2156,49 @@ fn sandbox_authoring_forbidden() -> Response {
-     .into_response()
- }
- 
-+/// The Console user who authors a skill in this turn, or the response that
-+/// refuses the request.
-+///
-+/// Creating, updating and archiving a skill run as the requesting user when
-+/// the turn has one, so a skill saved from a shared channel belongs to the
-+/// person who asked, not to the unowned channel principal. A requester without
-+/// an active Console user is refused rather than falling back to the
-+/// conversation principal. Reads and access management keep using the
-+/// conversation principal ([`sandbox_linked_user`]), so a bound requester never
-+/// exposes their private skills to the channel.
-+async fn sandbox_authoring_user(
-+    pool: &sqlx::PgPool,
-+    context: &SandboxContext,
-+) -> Result<Result<ConsoleUser, Response>, ApiError> {
-+    // A Code Mode tool-host token has no proxy, so it has no requester.
-+    let requester = match &context.proxy {
-+        Some(proxy) => db::proxy_requester(pool, proxy.id)
-+            .await
-+            .map_err(internal)?,
-+        None => None,
-+    };
-+    let Some(requester) = requester else {
-+        return Ok(sandbox_linked_user(pool, context)
-+            .await?
-+            .ok_or_else(sandbox_authoring_forbidden));
-+    };
-+    let user = match requester.console_user_id {
-+        Some(user_id) => centaur_console_db::find_console_user(pool, user_id)
-+            .await
-+            .map_err(internal)?,
-+        None => None,
-+    };
-+    Ok(user
-+        .filter(|user| user.status == ConsoleUserStatus::Active)
-+        .ok_or_else(|| {
-+            ConsoleError::new(
-+                StatusCode::FORBIDDEN,
-+                "requesting user is not linked to an active Console user",
-+            )
-+            .into_response()
-+        }))
-+}
-+
- /// The authoring user and the skill they may write, or the
- /// response that refuses the request.
- async fn sandbox_authored_skill(
-@@ -2167,6 +2210,29 @@ async fn sandbox_authored_skill(
-     let Some(user) = sandbox_linked_user(pool, context).await? else {
-         return Ok(Err(sandbox_authoring_forbidden()));
-     };
-+    sandbox_user_skill(pool, user, id, editors).await
-+}
-+
-+/// [`sandbox_authored_skill`] for the writes that act as the turn's requester
-+/// ([`sandbox_authoring_user`]).
-+async fn sandbox_requester_authored_skill(
-+    pool: &sqlx::PgPool,
-+    context: &SandboxContext,
-+    id: &str,
-+    editors: bool,
-+) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
-+    match sandbox_authoring_user(pool, context).await? {
-+        Ok(user) => sandbox_user_skill(pool, user, id, editors).await,
-+        Err(response) => Ok(Err(response)),
-+    }
-+}
-+
-+async fn sandbox_user_skill(
-+    pool: &sqlx::PgPool,
-+    user: ConsoleUser,
-+    id: &str,
-+    editors: bool,
-+) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
-     let skill = if editors {
-         db::editable_skill(pool, user.id, id).await
-     } else {
-@@ -2405,8 +2471,9 @@ async fn sandbox_skills_create(
-     ConsoleData(data): ConsoleData<SkillData>,
- ) -> Result<Response, ApiError> {
-     let pool = pool(&state)?;
--    let Some(user) = sandbox_linked_user(&pool, &context).await? else {
--        return Ok(sandbox_authoring_forbidden());
-+    let user = match sandbox_authoring_user(&pool, &context).await? {
-+        Ok(user) => user,
-+        Err(response) => return Ok(response),
-     };
-     let draft = skill_draft(&data, false, true);
-     // The sandbox never manages access on create; a new skill starts with no
-@@ -2430,7 +2497,7 @@ async fn sandbox_skills_update(
-     ConsoleData(data): ConsoleData<SkillData>,
- ) -> Result<Response, ApiError> {
-     let pool = pool(&state)?;
--    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, true).await? {
-+    let (_, skill) = match sandbox_requester_authored_skill(&pool, &context, &id, true).await? {
-         Ok(found) => found,
-         Err(response) => return Ok(response),
-     };
-@@ -2450,7 +2517,7 @@ async fn sandbox_skills_destroy(
-     Path(id): Path<String>,
- ) -> Result<Response, ApiError> {
-     let pool = pool(&state)?;
--    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
-+    let (_, skill) = match sandbox_requester_authored_skill(&pool, &context, &id, false).await? {
-         Ok(found) => found,
-         Err(response) => return Ok(response),
-     };
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index aba23381..99453ac5 100644
+index f84d389fb533131dc3fa8535b03615732be30de9..cd477175706735213cbdccde6615fae7f81a94d1 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -2559,6 +2559,307 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
+@@ -2725,6 +2725,307 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
      );
  }
  
@@ -425,16 +311,17 @@ index aba23381..99453ac5 100644
  async fn console_session_db_console_skill_readers_round_trip_through_the_form() {
      let Some(fixture) = Fixture::new().await else {
 diff --git a/docs/pages/extend/skills.mdx b/docs/pages/extend/skills.mdx
-index 63711380..8c40aecb 100644
+index 63711380c709b55130a3c250f82ea332ec476466..7c2b44c447ae0dbc16363e04c2f3174bd361db44 100644
 --- a/docs/pages/extend/skills.mdx
 +++ b/docs/pages/extend/skills.mdx
-@@ -121,6 +121,14 @@ changed the skill first. Edits to shared skills are visible to agents immediatel
+@@ -121,6 +121,15 @@ changed the skill first. Edits to shared skills are visible to agents immediatel
  `delete` archives an owned skill by OID, removing it from the active catalog
  without deleting its stored record.
  
 +A turn started from a shared channel, such as a Slack thread, runs `create`,
 +`edit` and `delete` as the person whose message started the turn, provided that
-+person's principal is linked to an active Console user. The channel principal
++person’s home-workspace Slack identity matches their active Console account.
++Only shared skills can be edited or archived in a channel. The channel principal
 +stays unowned, so a requester can only change skills they own or edit. Reads,
 +sharing and access management still use the channel's own principal, which
 +means a requester's private skills are never listed or read there. A requester

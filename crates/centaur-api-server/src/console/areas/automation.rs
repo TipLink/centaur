@@ -836,13 +836,13 @@ async fn channel_requester(
     Ok(home.then_some(requester))
 }
 
-/// The owner of a personal task comes only from the attested identity of the
-/// current turn: the requester's linked Console user, whose own Slack DM must
-/// be that requester. A request parameter can never name someone else.
-async fn personal_channel_author(
+/// The active Console user attested by the current channel turn's requester,
+/// whose own Slack DM identity must match that requester. A request parameter
+/// can never name someone else.
+async fn personal_channel_author_user(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
-) -> Result<Option<i64>, ApiError> {
+) -> Result<Option<ConsoleUser>, ApiError> {
     let Some(requester) = channel_requester(pool, context).await? else {
         return Ok(None);
     };
@@ -864,7 +864,19 @@ async fn personal_channel_author(
     let matches = policy.slack_user_id.as_deref().is_some_and(|identity| {
         !identity.is_empty() && requester.slack_user_id.as_deref() == Some(identity)
     });
-    Ok(matches.then_some(user.id))
+    Ok(matches.then_some(user))
+}
+
+/// The owner of a personal task comes only from the attested identity of the
+/// current turn: the requester's linked Console user, whose own Slack DM must
+/// be that requester. A request parameter can never name someone else.
+async fn personal_channel_author(
+    pool: &sqlx::PgPool,
+    context: &SandboxContext,
+) -> Result<Option<i64>, ApiError> {
+    Ok(personal_channel_author_user(pool, context)
+        .await?
+        .map(|user| user.id))
 }
 
 /// The one 403 every refused sandbox actor gets.
@@ -2182,6 +2194,37 @@ async fn sandbox_linked_user(
     Ok(user.filter(|user| user.status == ConsoleUserStatus::Active))
 }
 
+/// The Console user who may author skills on this sandbox request, and whether
+/// the request is running in a `slack_channel`.
+///
+/// Channel turns resolve the turn's attested Slack requester so users can
+/// author shared skills from a channel without exposing private skills on
+/// channel reads or mutations.
+async fn sandbox_skill_author(
+    pool: &sqlx::PgPool,
+    context: &SandboxContext,
+) -> Result<Option<(ConsoleUser, bool)>, ApiError> {
+    let Some(principal) = sandbox_principal(pool, context).await? else {
+        return Ok(None);
+    };
+    if principal.kind == "slack_channel" {
+        return Ok(personal_channel_author_user(pool, context)
+            .await?
+            .map(|user| (user, true)));
+    }
+    // A linked conversation must never stand in for a different requester.
+    let principal = context.requester(pool).await?.unwrap_or(principal);
+    let Some(user_id) = principal.console_user_id else {
+        return Ok(None);
+    };
+    let user = centaur_console_db::find_console_user(pool, user_id)
+        .await
+        .map_err(internal)?;
+    Ok(user
+        .filter(|user| user.status == ConsoleUserStatus::Active)
+        .map(|user| (user, false)))
+}
+
 fn sandbox_authoring_forbidden() -> Response {
     ConsoleError::new(
         StatusCode::FORBIDDEN,
@@ -2190,40 +2233,18 @@ fn sandbox_authoring_forbidden() -> Response {
     .into_response()
 }
 
-/// The Console user who authors a skill in this turn, or the response that
-/// refuses the request.
-///
-/// Creating, updating and archiving a skill run as the requesting user when
-/// the turn has one, so a skill saved from a shared channel belongs to the
-/// person who asked, not to the unowned channel principal. A requester without
-/// an active Console user is refused rather than falling back to the
-/// conversation principal. Reads and access management keep using the
-/// conversation principal ([`sandbox_linked_user`]), so a bound requester never
-/// exposes their private skills to the channel.
-async fn sandbox_authoring_user(
+async fn sandbox_author_denied(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
-) -> Result<Result<ConsoleUser, Response>, ApiError> {
-    let Some(requester) = context.requester(pool).await? else {
-        return Ok(sandbox_linked_user(pool, context)
-            .await?
-            .ok_or_else(sandbox_authoring_forbidden));
-    };
-    let user = match requester.console_user_id {
-        Some(user_id) => centaur_console_db::find_console_user(pool, user_id)
-            .await
-            .map_err(internal)?,
-        None => None,
-    };
-    Ok(user
-        .filter(|user| user.status == ConsoleUserStatus::Active)
-        .ok_or_else(|| {
-            ConsoleError::new(
-                StatusCode::FORBIDDEN,
-                "requesting user is not linked to an active Console user",
-            )
-            .into_response()
-        }))
+) -> Result<Response, ApiError> {
+    if context.requester(pool).await?.is_none() {
+        return Ok(sandbox_authoring_forbidden());
+    }
+    Ok(ConsoleError::new(
+        StatusCode::FORBIDDEN,
+        "requesting user is not linked to an active Console user",
+    )
+    .into_response())
 }
 
 /// The authoring user and the skill they may write, or the
@@ -2234,32 +2255,9 @@ async fn sandbox_authored_skill(
     id: &str,
     editors: bool,
 ) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
-    let Some(user) = sandbox_linked_user(pool, context).await? else {
-        return Ok(Err(sandbox_authoring_forbidden()));
+    let Some((user, is_channel)) = sandbox_skill_author(pool, context).await? else {
+        return Ok(Err(sandbox_author_denied(pool, context).await?));
     };
-    sandbox_user_skill(pool, user, id, editors).await
-}
-
-/// [`sandbox_authored_skill`] for the writes that act as the turn's requester
-/// ([`sandbox_authoring_user`]).
-async fn sandbox_requester_authored_skill(
-    pool: &sqlx::PgPool,
-    context: &SandboxContext,
-    id: &str,
-    editors: bool,
-) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
-    match sandbox_authoring_user(pool, context).await? {
-        Ok(user) => sandbox_user_skill(pool, user, id, editors).await,
-        Err(response) => Ok(Err(response)),
-    }
-}
-
-async fn sandbox_user_skill(
-    pool: &sqlx::PgPool,
-    user: ConsoleUser,
-    id: &str,
-    editors: bool,
-) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
     let skill = if editors {
         db::editable_skill(pool, user.id, id).await
     } else {
@@ -2267,9 +2265,26 @@ async fn sandbox_user_skill(
     }
     .map_err(internal)?;
     Ok(match skill {
-        Some(skill) => Ok((user, skill)),
-        None => Err(record_not_found(SkillModel::not_found())),
+        // Channel turns can only read and mutate shared skills so private
+        // skill contents cannot be leaked into a shared channel.
+        Some(skill) if !is_channel || skill.shared() => Ok((user, skill)),
+        _ => Err(record_not_found(SkillModel::not_found())),
     })
+}
+
+/// Sharing and access management require the conversation's own user.
+async fn sandbox_access_skill(
+    pool: &sqlx::PgPool,
+    context: &SandboxContext,
+    id: &str,
+) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
+    let Some(user) = sandbox_linked_user(pool, context).await? else {
+        return Ok(Err(sandbox_authoring_forbidden()));
+    };
+    let skill = db::owned_skill(pool, user.id, id).await.map_err(internal)?;
+    Ok(skill
+        .map(|skill| (user, skill))
+        .ok_or_else(|| record_not_found(SkillModel::not_found())))
 }
 
 /// [`set_shared`] rendered as the sandbox's author payload.
@@ -2498,9 +2513,8 @@ async fn sandbox_skills_create(
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let user = match sandbox_authoring_user(&pool, &context).await? {
-        Ok(user) => user,
-        Err(response) => return Ok(response),
+    let Some((user, _)) = sandbox_skill_author(&pool, &context).await? else {
+        return sandbox_author_denied(&pool, &context).await;
     };
     let draft = skill_draft(&data, false, true);
     // The sandbox never manages access on create; a new skill starts with no
@@ -2524,7 +2538,7 @@ async fn sandbox_skills_update(
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_requester_authored_skill(&pool, &context, &id, true).await? {
+    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, true).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2544,7 +2558,7 @@ async fn sandbox_skills_destroy(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_requester_authored_skill(&pool, &context, &id, false).await? {
+    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2558,7 +2572,7 @@ async fn sandbox_skills_share(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2571,7 +2585,7 @@ async fn sandbox_skills_unshare(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2632,7 +2646,7 @@ async fn sandbox_skills_add_editor(
     ConsoleData(data): ConsoleData<SkillEditorData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2663,7 +2677,7 @@ async fn sandbox_skills_remove_editor(
     ConsoleData(data): ConsoleData<SkillEditorData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2701,7 +2715,7 @@ async fn sandbox_skills_readers(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (_, skill) = match sandbox_authored_skill(&pool, &context, &id, false).await? {
+    let (_, skill) = match sandbox_access_skill(&pool, &context, &id).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
@@ -2740,7 +2754,7 @@ async fn sandbox_change_reader(
     adding: bool,
 ) -> Result<Response, ApiError> {
     let pool = pool(state)?;
-    let (_, skill) = match sandbox_authored_skill(&pool, context, id, false).await? {
+    let (_, skill) = match sandbox_access_skill(&pool, context, id).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
