@@ -334,10 +334,9 @@ hands:
       limits:
         cpu: "1"
         memory: 512Mi
-  # Environment for the hand container; the daemon's and proxy's own variables
-  # are refused. Placeholders only, never secrets: for GitHub, set
-  #   GITHUB_TOKEN: "GITHUB_TOKEN"
-  # and the sidecar swaps it for the principal's credential on the wire.
+  # Hand container only. Use non-secret values. Hand proxies inherit no
+  # room credentials. Enabling hands requires an unprivileged runner in
+  # sandbox.serviceAccountName distinct from the default and proxy accounts.
   extraEnv: {}
   # How long a thread's hand lives without use.
   leaseSeconds: 259200
@@ -398,9 +397,9 @@ sandbox:
   #   effect: NoSchedule
   # RuntimeClass for sandbox + iron-proxy pods, e.g. gVisor.
   runtimeClassName: ""
-  # ServiceAccount for sandbox pods (session, warm, and workflow-host), e.g.
-  # for cloud workload identity (EKS IRSA). Must already exist in the release
-  # namespace; iron-proxy pods are unaffected, and the Kubernetes API token
+  # ServiceAccount for sandbox pods (session, warm, and workflow-host) and
+  # hand pods. Must already exist in the release namespace. The separate
+  # sandbox iron-proxy pods are unaffected and the Kubernetes API token
   # stays unmounted (automountServiceAccountToken remains false). Changing
   # this value drains retained sandbox pods before api-rs enables reuse.
   serviceAccountName: ""

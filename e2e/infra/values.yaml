@@ -18,6 +18,7 @@ toolServer:
 # e2e/tests/ssh.test.ts, and demo, for e2e/tests/tools.test.ts, which also
 # expects every other baked-in tool to stay unmounted.
 sandbox:
+  serviceAccountName: centaur-e2e-runner
   extraEnv:
     TOOLS_PATH: /opt/centaur/tools
     TOOL_ALLOWLIST: ssh,demo
@@ -66,9 +67,7 @@ brain:
 
 # Hands: nanocode turns can check out a single-use Linux box from a warm pool.
 # e2e/stack.sh builds and loads centaur-hand and sets the image tag; the pool is
-# one default-size hand, and kind's default pod and service ranges stay denied
-# to hand egress. e2e/infra/model-server.yaml adds an e2e-only policy admitting
-# the in-cluster model server so a hand's proxy can reach the fake provider hosts.
+# one default-size hand. The hand receives no provider grants or env bundles.
 hands:
   enabled: true
   image:

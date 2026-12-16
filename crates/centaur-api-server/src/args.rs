@@ -216,8 +216,10 @@ impl Args {
                     self.hands.resources_proxy_json.as_deref(),
                     "CENTAUR_HANDS_RESOURCES_PROXY",
                 )?,
-                iron_proxy_env_from_secret_names: proxy.env_from_secret_names.clone(),
-                iron_proxy_extra_env: proxy.extra_env.clone(),
+                service_account_name: hand_service_account(
+                    self.sandbox.service_account_name.as_deref(),
+                    self.sandbox.proxy_service_account_name.as_deref(),
+                )?,
                 iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
                 ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
                 ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
@@ -1166,6 +1168,16 @@ impl HandsArgs {
         }
         Ok(map)
     }
+}
+
+// A pod has one identity. Never run a hand under the proxy account.
+fn hand_service_account(runner: Option<&str>, proxy: Option<&str>) -> Result<String, ServerError> {
+    non_empty(runner)
+        .filter(|&name| name != "default" && Some(name) != non_empty(proxy))
+        .map(str::to_owned)
+        .ok_or_else(|| ServerError::UnsupportedConfig(
+            "hands require an unprivileged SESSION_SANDBOX_SERVICE_ACCOUNT_NAME distinct from the default and proxy accounts".to_owned(),
+        ))
 }
 
 fn is_reserved_hand_env(name: &str) -> bool {
@@ -5501,6 +5513,17 @@ mod tests {
                 ("FOO".to_owned(), "bar".to_owned()),
                 ("GITHUB_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()),
             ])
+        );
+    }
+
+    #[test]
+    fn hands_always_use_the_runner_account() {
+        for invalid in [None, Some(""), Some(" default "), Some("proxy")] {
+            assert!(hand_service_account(invalid, Some(" proxy ")).is_err());
+        }
+        assert_eq!(
+            hand_service_account(Some(" runner "), None).unwrap(),
+            "runner"
         );
     }
 

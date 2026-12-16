@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
-  "result_tree": "1aeb7d7711afeaf3b6b304eff19005058343a255",
+  "result_tree": "5cfe3a1bf0231fadba598328c8d9956f4d39fcf6",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -227,6 +227,10 @@
     {
       "file": "0057-slack-default-harness.patch",
       "sha256": "6cd1d4a0272aa7587669dfa2838e70b7bf9ab71b37b7b2aef081b99edf6a8374"
+    },
+    {
+      "file": "0058-hand-credential-boundary.patch",
+      "sha256": "d591e9d09b0a8cbddeca7492f791a13c7af227ccdc575ee53ee8167565006e56"
     }
   ]
 }

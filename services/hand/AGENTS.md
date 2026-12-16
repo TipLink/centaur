@@ -7,7 +7,6 @@
 - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
 - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
 - For edits, `git-branch owner/repo short-slug` prints a writable checkout under the workspace. Verify its branch and status before reusing it.
-- For authorized publication, `git-commit-verified -m "message"` publishes staged changes to GitHub. Check its receipt before retrying.
-- Git uses HTTPS. Access depends on the hand's proxy grants. Never put tokens in commands or files.
+- The hand inherits no conversation credentials. Use authorized Code Mode connectors for authenticated work. Never put tokens in commands or files.
 
 Images built `FROM centaur-hand` add a section below describing what they install.

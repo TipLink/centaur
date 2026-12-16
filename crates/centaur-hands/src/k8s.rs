@@ -9,11 +9,10 @@ use centaur_sandbox_core::ResourceRequirements;
 use k8s_openapi::{
     ByteString,
     api::core::v1::{
-        Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource, EnvVar,
-        EnvVarSource, HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext,
-        PodSpec, Probe, ProjectedVolumeSource, SeccompProfile, Secret, SecretEnvSource,
-        SecretKeySelector, SecretProjection, SecurityContext, Toleration, Volume, VolumeMount,
-        VolumeProjection,
+        Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource,
+        HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe,
+        ProjectedVolumeSource, SeccompProfile, Secret, SecretKeySelector, SecretProjection,
+        SecurityContext, Toleration, Volume, VolumeMount, VolumeProjection,
     },
     apimachinery::pkg::{
         api::resource::Quantity, apis::meta::v1::ObjectMeta, util::intstr::IntOrString,
@@ -50,12 +49,10 @@ const HAND_HEALTH_PORT: u16 = 7071;
 const PROXY_TUNNEL_PORT: u16 = 8080;
 const PROXY_HEALTH_PORT: u16 = 9090;
 /// Loopback only: the hand container shares the pod's network namespace and is
-/// the tunnel's only client, so nothing outside the pod can send requests
-/// through this hand's credentials, with or without NetworkPolicy.
+/// the tunnel's only client. No other pod needs to reach these listeners.
 const PROXY_TUNNEL_LISTEN: &str = "127.0.0.1:8080";
-/// iron-proxy's plain HTTP and HTTPS listeners default to `:80` and `:443`
-/// and apply the same credentials. The hand only uses the tunnel, so keep
-/// both off the network, as the tenancy proxy does.
+/// iron-proxy's plain HTTP and HTTPS listeners default to `:80` and `:443`.
+/// The hand only uses the tunnel, so keep both off the network.
 const PROXY_HTTP_LISTEN: &str = "127.0.0.1:18080";
 const PROXY_HTTPS_LISTEN: &str = "127.0.0.1:18443";
 const PROXY_TLS_MODE: &str = "mitm";
@@ -112,8 +109,8 @@ pub struct HandK8sConfig {
     pub iron_proxy_image: String,
     pub iron_proxy_image_pull_policy: Option<String>,
     pub iron_proxy_resources: Option<ResourceRequirements>,
-    pub iron_proxy_env_from_secret_names: Vec<String>,
-    pub iron_proxy_extra_env: BTreeMap<String, String>,
+    /// The unprivileged runner account shared by both containers.
+    pub service_account_name: String,
     pub iron_proxy_upstream_deny_cidrs: Vec<String>,
     pub ca_cert_secret_name: String,
     pub ca_cert_secret_key: String,
@@ -457,6 +454,7 @@ impl KubernetesHandInfra {
             },
             spec: Some(PodSpec {
                 automount_service_account_token: Some(false),
+                service_account_name: Some(self.config.service_account_name.clone()),
                 share_process_namespace: Some(false),
                 restart_policy: Some("Never".to_owned()),
                 image_pull_secrets: (!self.config.image_pull_secrets.is_empty()).then(|| {
@@ -642,27 +640,13 @@ impl KubernetesHandInfra {
                 ),
             );
         }
-        for (name, value) in &self.config.iron_proxy_extra_env {
-            env_vars.insert(name.clone(), env(name, value));
-        }
+        // The hand's proxy only needs its own control credentials and CA.
+        // Never import the sandbox proxy's Secret bundles or provider settings.
         Container {
             name: "iron-proxy".to_owned(),
             image: Some(self.config.iron_proxy_image.clone()),
             image_pull_policy: self.config.iron_proxy_image_pull_policy.clone(),
             env: Some(env_vars.into_values().collect()),
-            env_from: (!self.config.iron_proxy_env_from_secret_names.is_empty()).then(|| {
-                self.config
-                    .iron_proxy_env_from_secret_names
-                    .iter()
-                    .map(|name| EnvFromSource {
-                        secret_ref: Some(SecretEnvSource {
-                            name: name.clone(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })
-                    .collect()
-            }),
             resources: self
                 .config
                 .iron_proxy_resources

@@ -340,11 +340,23 @@ export const cluster = {
     await kubectl({}, 'delete', 'pod', sandboxId, '--grace-period=0', '--force')
   },
   /** A pod as the cluster holds it now, or undefined once it is gone. */
-  async pod(name: string): Promise<{ name: string; phase: string; labels: Record<string, string> } | undefined> {
+  async pod(name: string): Promise<{
+    name: string
+    phase: string
+    labels: Record<string, string>
+    serviceAccountName: string
+    importsEnv: boolean
+  } | undefined> {
     const out = await kubectl({}, 'get', 'pod', name, '--ignore-not-found', '-o', 'json')
     if (!out) return undefined
     const pod = JSON.parse(out)
-    return { name: pod.metadata?.name ?? name, phase: pod.status?.phase ?? 'Unknown', labels: pod.metadata?.labels ?? {} }
+    return {
+      name: pod.metadata?.name ?? name,
+      phase: pod.status?.phase ?? 'Unknown',
+      labels: pod.metadata?.labels ?? {},
+      serviceAccountName: pod.spec.serviceAccountName,
+      importsEnv: pod.spec.containers.some((c: { envFrom?: unknown[] }) => c.envFrom?.length)
+    }
   },
   /** Restarts a release component and waits for the new pods to be ready. */
   async restart(component: string): Promise<void> {
@@ -363,6 +375,9 @@ export const cluster = {
       '-o', 'jsonpath={.items[0].metadata.name}'
     )
     if (!pod) throw new Error(`sandbox ${sandboxId} has no iron-proxy pod`)
+    return cluster.proxyPodStatus(pod)
+  },
+  async proxyPodStatus(pod: string): Promise<{ config_hash: string; principal_id: string; last_sync_at: string }> {
     const status = await kubectl(
       {},
       'exec', pod, '-c', 'iron-proxy', '--', 'sh', '-c',
@@ -578,6 +593,14 @@ export const ironControl = {
     )
     if (!principal) throw new Error(`proxy for sandbox ${sandboxId} has no principal`)
     return { principal, requester: requester ?? null }
+  },
+  /** The UTC timestamp proxy-sync includes in the applied configuration hash. */
+  async handAssignedAt(id: string): Promise<string> {
+    const [row] = await ironControlDb`
+      select to_char(principal_assigned_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') as assigned
+      from proxies where name = ${id} and requester_principal_id is null`
+    if (!row?.assigned) throw new Error(`missing hand assignment for ${id}`)
+    return row.assigned
   },
   /** The Console id (`prn_…`) of a Slack channel's principal. */
   async slackChannelPrincipalId(channelId: string): Promise<string> {

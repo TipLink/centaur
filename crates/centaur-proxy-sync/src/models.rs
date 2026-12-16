@@ -54,6 +54,17 @@ pub(crate) struct ProxyRecord {
 }
 
 impl ProxyRecord {
+    /// Registration and binding both mark hands. Treat any surviving hand
+    /// marker or the reserved name as sufficient, even on older records.
+    pub(crate) fn is_hand(&self) -> bool {
+        self.name.starts_with("hnd_")
+            || self.labels["centaur.ai/workload"] == "hand"
+            || self
+                .labels
+                .as_object()
+                .is_some_and(|labels| labels.keys().any(|key| key.starts_with("centaur.ai/hand-")))
+    }
+
     pub(crate) fn principal_field(&self, field: &str) -> &Value {
         self.principal
             .as_ref()

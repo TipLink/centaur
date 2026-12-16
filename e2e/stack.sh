@@ -143,6 +143,8 @@ up() {
     --from-literal=SSL_CERT_FILE=/etc/iron-proxy-ca/ca-cert.pem \
     --dry-run=client -o yaml | apply_stdin
 
+  kubectl -n "$NAMESPACE" create serviceaccount centaur-e2e-runner \
+    --dry-run=client -o yaml | apply_stdin
   create_codemode_secret
   load_release_ca
   deploy_model_server
