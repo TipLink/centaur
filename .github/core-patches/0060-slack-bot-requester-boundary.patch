@@ -1,0 +1,256 @@
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index 93b9612a9c5a72564d50668e646967d110a09a3f..92b45529cbda0f4cb1430d3d102fa8387d993632 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -26,7 +26,7 @@ import type {
+   SlackbotV2SessionMessage
+ } from './types'
+ import { observeSeconds, slackbotMetrics } from './metrics'
+-import { rawSlackUserId } from './slack-user'
++import { isBotAuthoredSlackEvent, rawSlackUserId } from './slack-user'
+ import {
+   elapsedMs,
+   errorMessage,
+@@ -1546,10 +1546,14 @@ async function postCreateSession(
+   // iron-control; resolve it here so it rides the create-session metadata that
+   // api-rs reads when it registers the principal.
+   const conversationName = message ? await resolveConversationName(options, message) : undefined
+-  const requesterIdentity =
+-    message && slackConversationKind(slackConversationId(message)) === 'dm'
+-      ? await resolveRequesterIdentity(options, message)
+-      : undefined
++  let requesterIdentity: RequesterIdentity | undefined
++  if (message && slackConversationKind(slackConversationId(message)) === 'dm') {
++    requesterIdentity = await resolveRequesterIdentity(options, message)
++  } else if (message && options.botSlug?.trim()) {
++    // Named bots also check caller roles at creation. Only forward the IDs.
++    const { slackUserId, slackTeamId } = await resolveRequesterIdentity(options, message)
++    requesterIdentity = { slackUserId, slackTeamId }
++  }
+   const body: SlackbotV2CreateSessionRequest = {
+     ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
+     metadata: {
+@@ -1629,12 +1633,12 @@ function sessionRequesterMetadata(
+   message?: SlackbotV2ApiMessage,
+   identity?: RequesterIdentity
+ ): JsonObject {
+-  const slackUserId = identity?.slackUserId ?? messageRequesterUserId(message)
+-  // A resolved identity's team is authoritative even when absent: it may have
+-  // been deliberately dropped as unverified (see homeGatedTeamId), so it must
+-  // not be resurrected from the raw message.
+-  const slackTeamId = identity ? identity.slackTeamId : messageSlackTeamId(message)
++  // A channel append can steer an active turn, even before execute. Keep raw
++  // authors in user_id and supply a requester only from a resolved identity.
+   const slackChannelId = message ? slackConversationId(message) : undefined
++  const rawDm = !identity && slackConversationKind(slackChannelId) === 'dm'
++  const slackUserId = rawDm ? messageRequesterUserId(message) : identity?.slackUserId
++  const slackTeamId = rawDm ? messageSlackTeamId(message) : identity?.slackTeamId
+   const slackUserName = identity?.slackUserName ?? message?.author.userName
+   const slackDisplayName = identity?.slackDisplayName ?? message?.author.fullName
+   const slackEmail = identity?.slackEmail
+@@ -1694,11 +1698,23 @@ async function resolveRequesterIdentity(
+   }
+   if (!identity.slackUserId) return identity
+ 
++  // An allowed bot can have a Slack member ID. Keep its message attribution
++  // and stream recipient, without allowing a cached profile to act as a human.
++  const channelBot = !isDm && (message.author.isBot === true || isBotAuthoredSlackEvent(message.raw))
++  const named = !!options.botSlug?.trim()
++  if (channelBot && !named) return {}
++
+   const cacheKey = requesterIdentityCacheKey(message, identity.slackUserId)
+-  const cached = cacheKey ? cachedRequesterIdentity(cacheKey) : undefined
++  const cached = !channelBot && cacheKey ? cachedRequesterIdentity(cacheKey) : undefined
+   if (cached) return mergeRequesterIdentity(identity, cached)
+ 
+   const profile = await fetchSlackUserProfile(options, identity.slackUserId)
++  if (!isDm && (channelBot || profile?.is_bot === true)) {
++    // Named bots check channel roles on both create and execute. Only a
++    // profile-verified home team can qualify, never the event's delivery team.
++    const team = stringValue(profile?.team_id)
++    return named && team && team === options.slackHomeTeamId ? { slackTeamId: team } : {}
++  }
+   if (!profile) {
+     identity.githubUnavailableReason = 'Slack profile could not be fetched'
+     cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: undefined })
+@@ -1730,7 +1746,7 @@ async function resolveRequesterIdentity(
+   } else {
+     identity.githubUnavailableReason = github.reason
+   }
+-  cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: verifiedTeamId })
++  if (profile.is_bot !== true) cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: verifiedTeamId })
+   return identity
+ }
+ 
+@@ -1801,6 +1817,7 @@ async function fetchSlackUserProfile(
+       ...(user ?? {}),
+       ...(userProfile ?? {}),
+       ...(profile ?? {}),
++      ...(user?.is_bot === true ? { is_bot: true } : {}),
+       ...(profile?.fields ? { fields: profile.fields } : {}),
+       ...(profile?.custom_fields ? { custom_fields: profile.custom_fields } : {})
+     }
+@@ -2086,7 +2103,7 @@ async function executeSession(
+       message,
+       {
+         action: 'execute',
+-        supports_user_input: supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl),
++        supports_user_input: !!requesterIdentity.slackUserId && supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl),
+         ...(options.promptSuggestionsEnabled === true
+           && options.agentViewEnabled === true
+           && metadataHarnessType === 'claudecode'
+@@ -2434,7 +2451,7 @@ function toCodexInputLineWithStaged(
+       action: 'execute',
+       // `threadId` is the session key, which a named bot prefixes with its
+       // slug. The channel policy is keyed by the Slack thread itself.
+-      supports_user_input: supportsNativeUserInput(message.threadId, options.channelUserPolicy, options.threadAdmissionUrl)
++      supports_user_input: !!requesterIdentity?.slackUserId && supportsNativeUserInput(message.threadId, options.channelUserPolicy, options.threadAdmissionUrl)
+     }, requesterIdentity),
+     ...(model ? { model } : {}),
+     ...(provider ? { provider } : {}),
+diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
+index a975b8ecc0de3fdab7e1ff60164a677a7e1c5d9c..f3aa8f8c6242044dad971b4a8e3148781888fb6a 100644
+--- a/services/slackbotv2/src/slack-events.ts
++++ b/services/slackbotv2/src/slack-events.ts
+@@ -1,4 +1,5 @@
+ import type { Logger, Message } from 'chat'
++import { isBotAuthoredSlackEvent } from './slack-user'
+ import { fetchSlackExternalTeamIds, withSlackApiTimeout } from './session-api'
+ import type { JsonValue, SlackbotV2Options } from './types'
+ import { errorMessage, isJsonObject, nowMs, stringValue } from './utils'
+@@ -264,10 +265,6 @@ function externalSlackTeamIdForHome(
+   return undefined
+ }
+ 
+-function isBotAuthoredSlackEvent(event: RawSlackEvent): boolean {
+-  return Boolean(event.bot_id || event.bot_profile || event.subtype === 'bot_message')
+-}
+-
+ function isRawSlackInteraction(value: unknown): value is RawSlackInteraction {
+   return isJsonObject(value)
+ }
+diff --git a/services/slackbotv2/src/slack-user.ts b/services/slackbotv2/src/slack-user.ts
+index 1504a00e092fc16e75345647f296c3de9f98a72e..d4f36c4c871fa04cb27da243066f9c24487f8f84 100644
+--- a/services/slackbotv2/src/slack-user.ts
++++ b/services/slackbotv2/src/slack-user.ts
+@@ -21,6 +21,10 @@ export function slackUserIdForMessage(message: MessageWithSlackUser): string | u
+   return stringValue(message.author?.userId) ?? rawSlackUserId(message.raw)
+ }
+ 
++export function isBotAuthoredSlackEvent(raw: unknown): boolean {
++  return isJsonObject(raw) && Boolean(raw.bot_id || raw.bot_profile || raw.subtype === 'bot_message')
++}
++
+ export function rawSlackUserId(raw: unknown): string | undefined {
+   if (!isJsonObject(raw)) return undefined
+   const directUser = stringValue(raw.user)
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 1ca61262ccef5a195227f288126d1ce995bbd458..efffabad42fc42d7cc4dcf9e560acd6e5dea616d 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -1720,11 +1720,82 @@ describe('session principal display name', () => {
+     expect(channelExecute?.metadata?.slack_team_id).toBeUndefined()
+   })
+ 
++  test('channel bots keep their author but cannot act as a human requester', async () => {
++    for (const source of ['sdk', 'bot_id', 'bot_profile', 'subtype', 'profile'] as const) {
++      const { fetchFn, requests } = fakeApi()
++      const message = apiMessage('check the alert')
++      message.author.isBot = source === 'sdk' ? true : 'unknown'
++      if (source === 'bot_id') message.raw = { bot_id: 'B1' }
++      if (source === 'bot_profile') message.raw = { bot_profile: { user_id: 'U1' } }
++      if (source === 'subtype') message.raw = { subtype: 'bot_message' }
++      await withSlackStub(
++        url => Response.json(url.includes('users.info')
++          ? { ok: true, user: { id: 'U1', team_id: 'T1', is_bot: source === 'profile' } }
++          : { ok: true, profile: { is_bot: false } }),
++        async () => {
++          const config = { ...slackOptions(fetchFn), slackHomeTeamId: 'T1' }
++          // Exercise a cached member and a bot profile first seen in a DM.
++          if (source === 'bot_id' || source === 'profile') {
++            const threadId = source === 'profile' ? 'slack:D1:1700000000.000100' : message.threadId
++            await forwardToSessionApi(config, forwardInput(apiMessage('prior', { threadId })))
++            requests.length = 0
++          }
++          await forwardToSessionApi(config, forwardInput(message))
++          await forwardToSessionApi(config, forwardInput(message, { executeMessage: undefined }))
++        }
++      )
++      const line = executeLine(requests)
++      const appends = requests.filter(r => r.url.endsWith('/messages')).map(r =>
++        (r.body as { messages: [{ metadata: JsonObject }] }).messages[0].metadata
++      )
++      expect(appends).toHaveLength(2)
++      const executed = [executeBody(requests).metadata, line.trace_metadata] as JsonObject[]
++      for (const metadata of executed) expect(metadata.supports_user_input).toBe(false)
++      for (const metadata of [...appends, ...executed]) expect(metadata.user_id).toBe('U1')
++      for (const metadata of [createBody(requests).metadata, ...appends, ...executed]) {
++        expect(metadata?.slack_channel_id).toBe('C1')
++        expect(metadata?.slack_team_id).toBeUndefined()
++        expect(metadata?.slack_user_id).toBeUndefined()
++      }
++      expect(JSON.stringify(line.message)).not.toContain('# Requester Context')
++    }
++  })
++
++  test('named channel bots keep room admission separate from member roles', async () => {
++    for (const sender of ['bot', 'foreign', 'unknown', 'human'] as const) {
++      const { fetchFn, requests } = fakeApi()
++      const message = apiMessage('check this notice')
++      const human = sender === 'human'
++      message.author.isBot = !human
++      const team = sender === 'foreign' ? 'T2' : 'T1'
++      await withSlackStub(
++        url => Response.json(url.includes('users.info') && sender !== 'unknown'
++          ? { ok: true, user: { id: 'U1', team_id: team, is_bot: !human, profile: { email: 'user@example.test' } } }
++          : { ok: false }),
++        async () => {
++          await forwardToSessionApi(
++            { ...slackOptions(fetchFn), slackHomeTeamId: 'T1', botSlug: 'demo' },
++            forwardInput(message)
++          )
++        }
++      )
++      const created = createBody(requests).metadata
++      const executed = executeBody(requests).metadata as JsonObject
++      expect(created?.slack_user_email).toBeUndefined()
++      for (const metadata of [created, executed, executeLine(requests).trace_metadata] as JsonObject[]) {
++        expect(metadata.slack_channel_id).toBe('C1')
++        expect(metadata.slack_user_id).toBe(human ? 'U1' : undefined)
++        expect(metadata.slack_team_id).toBe(human || sender === 'bot' ? 'T1' : undefined)
++      }
++      expect(executed.supports_user_input).toBe(human)
++    }
++  })
++
+   test('channel execute metadata uses authoritative users.info team_id when lookup succeeds', async () => {
+     const { fetchFn, requests } = fakeApi()
+     const channelMessage = apiMessage('hi in channel')
+     channelMessage.threadId = 'slack:C1:1700000000.000100'
+-    channelMessage.raw = { channel: 'C1', team: 'THOST' }
++    channelMessage.raw = { channel: 'C1', team: 'THOST', app_id: 'ASOURCE' }
+     channelMessage.teamId = 'THOST'
+     await withSlackStub(
+       url => {
+@@ -1732,7 +1803,9 @@ describe('session principal display name', () => {
+           return Response.json({
+             ok: true,
+             user: {
+-              profile: { display_name: 'Ada Lovelace' },
++              is_bot: false,
++              is_app_user: true,
++              profile: { display_name: 'Ada Lovelace', api_app_id: 'AOTHER' },
+               team_id: 'THOST'
+             }
+           })
+@@ -1751,7 +1824,9 @@ describe('session principal display name', () => {
+         request.url.includes('C1')
+         && request.url.endsWith('/execute')
+     )?.body as { metadata?: { slack_team_id?: string } } | undefined
+-    expect(channelExecute?.metadata?.slack_team_id).toBe('THOST')
++    expect(channelExecute?.metadata).toMatchObject({
++      slack_team_id: 'THOST', slack_user_id: 'U1', supports_user_input: true
++    })
+   })
+ 
+   test('falls back to no name when the channel lookup fails', async () => {

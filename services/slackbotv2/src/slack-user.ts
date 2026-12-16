@@ -21,6 +21,10 @@ export function slackUserIdForMessage(message: MessageWithSlackUser): string | u
   return stringValue(message.author?.userId) ?? rawSlackUserId(message.raw)
 }
 
+export function isBotAuthoredSlackEvent(raw: unknown): boolean {
+  return isJsonObject(raw) && Boolean(raw.bot_id || raw.bot_profile || raw.subtype === 'bot_message')
+}
+
 export function rawSlackUserId(raw: unknown): string | undefined {
   if (!isJsonObject(raw)) return undefined
   const directUser = stringValue(raw.user)
