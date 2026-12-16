@@ -170,9 +170,23 @@ def plan(previous, current, services=SERVICES):
     return {"build": {"include": build}, "reuse": reuse}
 
 
+def jobs(planned):
+    """Give the Dockerfile.rust services one shared bake per platform, and every other image its own job."""
+    build = planned["build"]["include"]
+    rust = list(dict.fromkeys(row["service"] for row in build if row["dockerfile"] == "Dockerfile.rust"))
+    other = [row for row in build if row["dockerfile"] != "Dockerfile.rust"]
+    return {
+        **planned,
+        "rust": rust,
+        "other": {"include": other},
+        "has_build": bool(build),
+        "has_other": bool(other),
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous", default="")
     parser.add_argument("--current", required=True)
     args = parser.parse_args()
-    print(json.dumps(plan(args.previous, args.current), separators=(",", ":")))
+    print(json.dumps(jobs(plan(args.previous, args.current)), separators=(",", ":")))

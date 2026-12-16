@@ -18,7 +18,9 @@ test on release/aws-core PRs. It builds Code Mode and agent fixture images for b
 runs the mixed release and deliberately changes shared inputs. Re-run that job
 to repeat the test without publishing packages.
 
-A reviewed publication uses the existing signed-head tag or dispatch workflow.
+A reviewed publication uses the existing signed-head tag or dispatch workflow
+(either on the PR branch or on `release/aws-core`/`main` with an already-merged
+or ancestor `reviewed_commit`).
 Use the full_rebuild dispatch option to refresh unversioned network downloads
 within RUN commands. After publication, lock the images in infra using the
 successful run URL and exact signed publisher head.
@@ -36,7 +38,9 @@ and linux/arm64. Validation builds linux/amd64 on PRs, and adds linux/arm64 for
 Code Mode and agent on pushes to main and release/aws-core. An arm64-only failure
 therefore first appears after merge, and still blocks publication. Validation
 builds the selected linux/amd64 Rust services together using
-`.github/docker-bake.rust.hcl`, so their shared workspace compiles once. PRs read
+`.github/docker-bake.rust.hcl`, and publication builds the selected Rust
+services together per platform using `.github/docker-bake.publish-rust.hcl`,
+so their shared workspace compiles once per architecture. PRs read
 the layer cache and only pushes write it. Changes to `Dockerfile.rust`
 invalidate all seven named stages. BuildKit also tracks each target's source
 inputs, including `connectors/` for Code Mode and agent.

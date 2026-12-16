@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       reviewed_commit:
-        description: Exact signed, ready-for-review PR head to publish
+        description: Exact signed, ready-for-review or merged PR head to publish
         required: true
         type: string
 
@@ -38,6 +38,8 @@ jobs:
   release-gate:
     name: Bind publication to the reviewed signed PR head
     runs-on: ubuntu-latest
+    outputs:
+      reviewed_commit: ${{ steps.verify.outputs.reviewed_commit }}
     env:
       DISPATCH_REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
       GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -50,12 +52,14 @@ jobs:
       TRIGGER_REPOSITORY: ${{ github.repository }}
       TRIGGER_SHA: ${{ github.sha }}
     steps:
-      - name: Checkout the exact publication commit
+      - name: Checkout the publication trigger commit
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Require signed PR head and exact-head non-CodeQL checks
+        id: verify
         run: bash .github/scripts/verify-reviewed-image-release.sh
 
   tag-absence-gate:
@@ -63,15 +67,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: release-gate
     outputs:
-      build: ${{ steps.plan.outputs.build }}
       has_build: ${{ steps.plan.outputs.has_build }}
+      has_other: ${{ steps.plan.outputs.has_other }}
+      other: ${{ steps.plan.outputs.other }}
       reuse: ${{ steps.plan.outputs.reuse }}
+      rust: ${{ steps.plan.outputs.rust }}
     env:
       GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REVIEWED_TAG: reviewed-${{ github.sha }}
+      REVIEWED_COMMIT: ${{ needs.release-gate.outputs.reviewed_commit }}
+      REVIEWED_TAG: reviewed-${{ needs.release-gate.outputs.reviewed_commit }}
     steps:
       - name: Fetch the publication history for comparing original build inputs
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -85,14 +92,36 @@ jobs:
           set -euo pipefail
           previous=""
           if [[ "$FULL_REBUILD" != true ]]; then
-            if ! previous="$(gh run list --workflow publish-images.yml --status success --limit 1 --json headSha --jq '.[0].headSha // empty')"; then
+            if prev_run="$(gh run list --workflow publish-images.yml --status success --limit 1 --json databaseId,headSha --jq '.[0] // empty')" && [[ -n "$prev_run" ]]; then
+              prev_id="$(jq -r '.databaseId // empty' <<<"$prev_run")"
+              prev_head="$(jq -r '.headSha // empty' <<<"$prev_run")"
+              if [[ -n "$prev_id" ]]; then
+                prev_artifact="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${prev_id}/artifacts" \
+                  --jq '[.artifacts[] | select(.name | test("^centaur-linux-arm64-release-[0-9a-f]{40}$"))][0].name // empty' 2>/dev/null || true)"
+                if [[ -n "$prev_artifact" ]]; then
+                  previous="${prev_artifact#centaur-linux-arm64-release-}"
+                fi
+              fi
+              if [[ -z "$previous" ]]; then
+                previous="$prev_head"
+              fi
+            else
               echo "Previous publication unavailable. Rebuilding all images."
               previous=""
             fi
           fi
-          python3 .github/scripts/plan-reviewed-images.py --previous "$previous" --current "$GITHUB_SHA" > "$RUNNER_TEMP/plan.json"
-          jq -r '"build=" + (.build|tojson), "has_build=" + (.build.include|length > 0|tostring), "reuse=" + (.reuse|tojson)' \
-            "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+          git cat-file -e "${REVIEWED_COMMIT}^{commit}" 2>/dev/null || git fetch --no-tags origin "$REVIEWED_COMMIT"
+          if [[ -n "$previous" && "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+            git cat-file -e "${previous}^{commit}" 2>/dev/null || git fetch --no-tags origin "$previous" || true
+          fi
+          python3 .github/scripts/plan-reviewed-images.py --previous "$previous" --current "$REVIEWED_COMMIT" > "$RUNNER_TEMP/plan.json"
+          jq -r '
+            "other=" + (.other|tojson),
+            "has_other=" + (.has_other|tostring),
+            "has_build=" + (.has_build|tostring),
+            "rust=" + (.rust|tojson),
+            "reuse=" + (.reuse|tojson)
+          ' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
 
       - name: Reject existing or unprovably absent tags
         run: |
@@ -117,26 +146,176 @@ jobs:
               "${IMAGE_NAMESPACE}/${image}" "$REVIEWED_TAG"
           done
 
-  # Build each image natively per platform (amd64 on x64 runners, arm64 on
-  # arm runners), push by digest, and retain two distinct identities: the
-  # attested per-platform root used for the final merge and its runnable child
-  # manifest. Pull requests are validated by the separate read-only workflow;
-  # only the signed, exact checked PR head reaches this package-write lane.
-  build:
-    needs: tag-absence-gate
-    if: needs.tag-absence-gate.outputs.has_build == 'true'
+  # Build all selected Dockerfile.rust services once per platform using a shared
+  # BuildKit daemon so the Rust workspace compiles twice (amd64 + arm64) instead
+  # of fourteen times, while each service retains its own image, labels,
+  # provenance, SBOM, and buildcache.
+  build-rust:
+    name: build (Dockerfile.rust, ${{ matrix.platform }})
+    needs: [release-gate, tag-absence-gate]
+    if: needs.tag-absence-gate.outputs.rust != '[]'
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.tag-absence-gate.outputs.build) }}
+      matrix:
+        platform: [linux/amd64, linux/arm64]
 
     steps:
-      - name: Checkout
+      - name: Checkout trigger commit
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Stage publisher helpers and checkout reviewed commit
+        env:
+          REVIEWED_COMMIT: ${{ needs.release-gate.outputs.reviewed_commit }}
+        run: |
+          set -euo pipefail
+          cp .github/docker-bake.publish-rust.hcl "${RUNNER_TEMP}/docker-bake.publish-rust.hcl"
+          cp .github/scripts/resolve-runnable-image-digest.sh "${RUNNER_TEMP}/resolve-runnable-image-digest.sh"
+          if [[ "$REVIEWED_COMMIT" != "$(git rev-parse HEAD)" ]]; then
+            git cat-file -e "${REVIEWED_COMMIT}^{commit}" 2>/dev/null || git fetch --no-tags origin "$REVIEWED_COMMIT"
+            git checkout --detach "$REVIEWED_COMMIT"
+          fi
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+
+      - name: Prepare official upstream with reviewed patches
+        id: core
+        uses: ./.github/actions/prepare-patched-core
+
+      - name: Reclaim runner disk for Rust workspace builds
+        if: matrix.platform == 'linux/amd64'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          docker system prune --all --force || true
+          df -h /
+
+      - name: Derive platform slug
+        run: |
+          set -euo pipefail
+          platform="${{ matrix.platform }}"
+          echo "PLATFORM_SLUG=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.38.2
+          driver-opts: image=mirror.gcr.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push selected Rust images (${{ matrix.platform }})
+        id: build
+        uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6.10.0
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAMESPACE: ${{ env.IMAGE_NAMESPACE }}
+          IMAGE_SOURCE: ${{ env.IMAGE_SOURCE }}
+          RUST_BUILD_PROFILE: ${{ env.RUST_BUILD_PROFILE }}
+          PLATFORM: ${{ matrix.platform }}
+          PLATFORM_SLUG: ${{ env.PLATFORM_SLUG }}
+          CORE_REVISION: ${{ steps.core.outputs.revision }}
+          PATCH_SHA256: ${{ steps.core.outputs.patch_sha256 }}
+          SOURCE_TREE: ${{ steps.core.outputs.source_tree }}
+          PUBLICATION_REVISION: ${{ needs.release-gate.outputs.reviewed_commit }}
+        with:
+          source: .
+          files: ${{ runner.temp }}/docker-bake.publish-rust.hcl
+          targets: ${{ join(fromJSON(needs.tag-absence-gate.outputs.rust), ',') }}
+          no-cache: ${{ inputs.full_rebuild || false }}
+
+      - name: Export attested root and runnable platform child digests
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          SERVICES: ${{ needs.tag-absence-gate.outputs.rust }}
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          IFS=$'\n\t'
+          platform_os=${BUILD_PLATFORM%%/*}
+          platform_architecture=${BUILD_PLATFORM##*/}
+          mapfile -t services < <(jq -r '.[]' <<<"$SERVICES")
+          for service in "${services[@]}"; do
+            image="centaur-${service}"
+            root_digest="$(jq -er --arg service "$service" '.[$service]["containerimage.digest"]' <<<"$METADATA")"
+            if [[ ! "$root_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "invalid attested build root digest for $image: $root_digest" >&2
+              exit 1
+            fi
+            mkdir -p "${RUNNER_TEMP}/merge-root-digests/${image}/${PLATFORM_SLUG}"
+            touch "${RUNNER_TEMP}/merge-root-digests/${image}/${PLATFORM_SLUG}/${root_digest#sha256:}"
+
+            runnable_digest="$(bash "${RUNNER_TEMP}/resolve-runnable-image-digest.sh" \
+              "${REGISTRY}/${IMAGE_NAMESPACE}/${image}@${root_digest}" \
+              "$platform_os" "$platform_architecture")"
+            if [[ ! "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "invalid runnable child digest for $image ($BUILD_PLATFORM): $runnable_digest" >&2
+              exit 1
+            fi
+            mkdir -p "${RUNNER_TEMP}/runnable-child-digests/${image}/${PLATFORM_SLUG}"
+            touch "${RUNNER_TEMP}/runnable-child-digests/${image}/${PLATFORM_SLUG}/${runnable_digest#sha256:}"
+          done
+
+      - name: Upload attested platform root digests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: merge-root-digests-rust-${{ env.PLATFORM_SLUG }}
+          path: ${{ runner.temp }}/merge-root-digests
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload runnable platform child digests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: runnable-child-digests-rust-${{ env.PLATFORM_SLUG }}
+          path: ${{ runner.temp }}/runnable-child-digests
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build each remaining image natively per platform (amd64 on x64 runners,
+  # arm64 on arm runners), push by digest, and retain two distinct identities:
+  # the attested per-platform root used for the final merge and its runnable
+  # child manifest. Pull requests are validated by the separate read-only
+  # workflow; only the signed, exact checked PR head reaches this package-write
+  # lane.
+  build:
+    needs: [release-gate, tag-absence-gate]
+    if: needs.tag-absence-gate.outputs.has_other == 'true'
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.tag-absence-gate.outputs.other) }}
+
+    steps:
+      - name: Checkout trigger commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Stage publisher helper and checkout reviewed commit
+        env:
+          REVIEWED_COMMIT: ${{ needs.release-gate.outputs.reviewed_commit }}
+        run: |
+          set -euo pipefail
+          cp .github/scripts/resolve-runnable-image-digest.sh "${RUNNER_TEMP}/resolve-runnable-image-digest.sh"
+          if [[ "$REVIEWED_COMMIT" != "$(git rev-parse HEAD)" ]]; then
+            git cat-file -e "${REVIEWED_COMMIT}^{commit}" 2>/dev/null || git fetch --no-tags origin "$REVIEWED_COMMIT"
+            git checkout --detach "$REVIEWED_COMMIT"
+          fi
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
 
       - name: Prepare official upstream with reviewed patches
         id: core
@@ -160,7 +339,10 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           version: v0.38.2
-          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          driver-opts: image=mirror.gcr.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -180,7 +362,7 @@ jobs:
             org.opencontainers.image.revision=${{ steps.core.outputs.revision }}
             io.centaur.patch-series.sha256=${{ steps.core.outputs.patch_sha256 }}
             io.centaur.source-tree=${{ steps.core.outputs.source_tree }}
-            io.centaur.publication-revision=${{ github.sha }}
+            io.centaur.publication-revision=${{ needs.release-gate.outputs.reviewed_commit }}
         env:
           DOCKER_METADATA_PR_HEAD_SHA: true
 
@@ -225,26 +407,26 @@ jobs:
             echo "invalid attested build root digest for $BUILD_IMAGE: $BUILD_ROOT_DIGEST" >&2
             exit 1
           fi
-          mkdir -p "${{ runner.temp }}/merge-root-digests"
-          touch "${{ runner.temp }}/merge-root-digests/${BUILD_ROOT_DIGEST#sha256:}"
+          mkdir -p "${RUNNER_TEMP}/merge-root-digests/${BUILD_IMAGE}/${PLATFORM_SLUG}"
+          touch "${RUNNER_TEMP}/merge-root-digests/${BUILD_IMAGE}/${PLATFORM_SLUG}/${BUILD_ROOT_DIGEST#sha256:}"
 
           platform_os=${BUILD_PLATFORM%%/*}
           platform_architecture=${BUILD_PLATFORM##*/}
-          runnable_digest="$(bash .github/scripts/resolve-runnable-image-digest.sh \
+          runnable_digest="$(bash "${RUNNER_TEMP}/resolve-runnable-image-digest.sh" \
             "${REGISTRY}/${IMAGE_NAMESPACE}/${BUILD_IMAGE}@${BUILD_ROOT_DIGEST}" \
             "$platform_os" "$platform_architecture")"
           if [[ ! "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "invalid runnable child digest for $BUILD_IMAGE ($BUILD_PLATFORM): $runnable_digest" >&2
             exit 1
           fi
-          mkdir -p "${{ runner.temp }}/runnable-child-digests"
-          touch "${{ runner.temp }}/runnable-child-digests/${runnable_digest#sha256:}"
+          mkdir -p "${RUNNER_TEMP}/runnable-child-digests/${BUILD_IMAGE}/${PLATFORM_SLUG}"
+          touch "${RUNNER_TEMP}/runnable-child-digests/${BUILD_IMAGE}/${PLATFORM_SLUG}/${runnable_digest#sha256:}"
 
       - name: Upload attested platform root digest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: merge-root-digests-${{ matrix.image }}-${{ env.PLATFORM_SLUG }}
-          path: ${{ runner.temp }}/merge-root-digests/*
+          path: ${{ runner.temp }}/merge-root-digests
           if-no-files-found: error
           retention-days: 1
 
@@ -252,33 +434,19 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: runnable-child-digests-${{ matrix.image }}-${{ env.PLATFORM_SLUG }}
-          path: ${{ runner.temp }}/runnable-child-digests/*
+          path: ${{ runner.temp }}/runnable-child-digests
           if-no-files-found: error
           retention-days: 1
 
   merge:
+    name: Merge multi-arch reviewed manifests
     runs-on: ubuntu-latest
-    needs: [tag-absence-gate, build]
-    if: ${{ !cancelled() && needs.tag-absence-gate.result == 'success' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.tag-absence-gate.outputs.has_build == 'false')) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: centaur-api-rs
-          - image: centaur-company-context
-          - image: centaur-proxy-sync
-          - image: centaur-codemode
-          - image: centaur-brain
-          - image: centaur-hand
-          - image: centaur-token-broker
-          - image: centaur-slackbotv2
-          - image: centaur-linearbot
-          - image: centaur-agent
-          - image: centaur-iron-proxy
-          - image: centaur-discordbot
-          - image: centaur-githubbot
-          - image: centaur-teamsbot
-
+    needs: [release-gate, tag-absence-gate, build-rust, build]
+    if: >-
+      ${{ !cancelled()
+      && needs.tag-absence-gate.result == 'success'
+      && (needs.build-rust.result == 'success' || (needs.build-rust.result == 'skipped' && needs.tag-absence-gate.outputs.rust == '[]'))
+      && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.tag-absence-gate.outputs.has_other == 'false')) }}
     steps:
       - name: Checkout immutable-tag verifier
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -286,15 +454,12 @@ jobs:
           persist-credentials: false
 
       - name: Download attested platform root digests
-        if: ${{ !fromJSON(needs.tag-absence-gate.outputs.reuse)[matrix.image].digest }}
+        if: needs.tag-absence-gate.outputs.has_build == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: merge-root-digests-${{ matrix.image }}-*
+          pattern: merge-root-digests-*
           path: ${{ runner.temp }}/merge-root-digests
           merge-multiple: true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -303,77 +468,89 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish the reviewed alias of an unchanged index
-        if: ${{ fromJSON(needs.tag-absence-gate.outputs.reuse)[matrix.image].digest }}
+      - name: Recheck absence and publish immutable reviewed manifests
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE: ${{ matrix.image }}
-          DIGEST: ${{ fromJSON(needs.tag-absence-gate.outputs.reuse)[matrix.image].digest }}
-        run: |
-          set -euo pipefail
-          repository="$IMAGE_NAMESPACE/$IMAGE"
-          tag="reviewed-$GITHUB_SHA"
-          bash .github/scripts/verify-registry-tag-absent.sh "$repository" "$tag"
-          docker buildx imagetools create -t "$REGISTRY/$repository:$tag" "$REGISTRY/$repository@$DIGEST"
-          actual="$(docker buildx imagetools inspect --raw "$REGISTRY/$repository:$tag" | sha256sum | cut -d' ' -f1)"
-          test "sha256:$actual" = "$DIGEST"
-
-      - name: Recheck absence and create immutable reviewed manifest
-        if: ${{ !fromJSON(needs.tag-absence-gate.outputs.reuse)[matrix.image].digest }}
-        working-directory: ${{ runner.temp }}/merge-root-digests
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REVIEWED_TAG: reviewed-${{ github.sha }}
+          REVIEWED_COMMIT: ${{ needs.release-gate.outputs.reviewed_commit }}
+          REUSED: ${{ needs.tag-absence-gate.outputs.reuse }}
+          MERGE_ROOT_DIGESTS_DIR: ${{ runner.temp }}/merge-root-digests
         run: |
           set -euo pipefail
           IFS=$'\n\t'
-          repository="${IMAGE_NAMESPACE}/${{ matrix.image }}"
-          mapfile -t root_digest_files < <(find . -maxdepth 1 -type f -print)
-          if [[ "${#root_digest_files[@]}" -ne 2 ]]; then
-            echo "expected exactly two attested platform roots for ${{ matrix.image }}; found ${#root_digest_files[@]}" >&2
+          if [[ ! "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid reviewed commit: $REVIEWED_COMMIT" >&2
             exit 1
           fi
-          image_refs=()
-          for digest_file in "${root_digest_files[@]}"; do
-            digest="sha256:$(basename "$digest_file")"
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "invalid attested platform root for ${{ matrix.image }}: $digest" >&2
-              exit 1
+          tag="reviewed-${REVIEWED_COMMIT}"
+          for image in \
+            centaur-api-rs \
+            centaur-company-context \
+            centaur-proxy-sync \
+            centaur-codemode \
+            centaur-brain \
+            centaur-hand \
+            centaur-token-broker \
+            centaur-slackbotv2 \
+            centaur-linearbot \
+            centaur-discordbot \
+            centaur-githubbot \
+            centaur-teamsbot \
+            centaur-agent \
+            centaur-iron-proxy; do
+            repository="${IMAGE_NAMESPACE}/${image}"
+            if jq -e --arg image "$image" 'has($image)' <<<"$REUSED" >/dev/null; then
+              digest="$(jq -er --arg image "$image" '.[$image].digest' <<<"$REUSED")"
+              if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "invalid reused index digest for $image: $digest" >&2
+                exit 1
+              fi
+              bash .github/scripts/verify-registry-tag-absent.sh "$repository" "$tag"
+              docker buildx imagetools create -t "${REGISTRY}/${repository}:${tag}" "${REGISTRY}/${repository}@${digest}"
+              actual="$(docker buildx imagetools inspect --raw "${REGISTRY}/${repository}:${tag}" | sha256sum | cut -d' ' -f1)"
+              test "sha256:${actual}" = "$digest"
+            else
+              image_refs=()
+              for platform_slug in linux-amd64 linux-arm64; do
+                platform_dir="${MERGE_ROOT_DIGESTS_DIR}/${image}/${platform_slug}"
+                if [[ ! -d "$platform_dir" ]]; then
+                  echo "missing attested platform root directory for ${image} (${platform_slug})" >&2
+                  exit 1
+                fi
+                mapfile -t root_digest_files < <(find "$platform_dir" -maxdepth 1 -type f -print)
+                if [[ "${#root_digest_files[@]}" -ne 1 ]]; then
+                  echo "expected exactly one attested platform root for ${image} (${platform_slug}); found ${#root_digest_files[@]}" >&2
+                  exit 1
+                fi
+                digest="sha256:$(basename "${root_digest_files[0]}")"
+                if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  echo "invalid attested platform root for ${image} (${platform_slug}): $digest" >&2
+                  exit 1
+                fi
+                image_refs+=("${REGISTRY}/${repository}@${digest}")
+              done
+              # Keep this single-assignment proof immediately adjacent to the only
+              # command that can create the final reviewed tag.
+              bash .github/scripts/verify-registry-tag-absent.sh "$repository" "$tag"
+              docker buildx imagetools create \
+                -t "${REGISTRY}/${repository}:${tag}" \
+                "${image_refs[@]}"
             fi
-            image_refs+=("${REGISTRY}/${repository}@${digest}")
+            docker buildx imagetools inspect "${REGISTRY}/${repository}:${tag}"
           done
-
-          # Keep this single-assignment proof immediately adjacent to the only
-          # command that can create the final reviewed tag.
-          bash "$GITHUB_WORKSPACE/.github/scripts/verify-registry-tag-absent.sh" \
-            "$repository" "$REVIEWED_TAG"
-          docker buildx imagetools create \
-            -t "${REGISTRY}/${repository}:${REVIEWED_TAG}" \
-            "${image_refs[@]}"
-
-      - name: Inspect immutable reviewed manifest
-        run: |
-          set -euo pipefail
-          docker buildx imagetools inspect \
-            "${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:reviewed-${GITHUB_SHA}"
 
   release-descriptor:
     name: Publish reviewed linux/arm64 release descriptor
     runs-on: ubuntu-latest
-    needs: [tag-absence-gate, merge]
+    needs: [release-gate, tag-absence-gate, merge]
     if: ${{ !cancelled() && needs.merge.result == 'success' }}
     steps:
       - name: Download this run's runnable platform child digests
         if: needs.tag-absence-gate.outputs.has_build == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          # A single match is extracted flat. Every rebuilt image has both platform
-          # artifacts, so this keeps the per-image directories even for one rebuild.
-          pattern: runnable-child-digests-*-linux-*
-          path: ${{ runner.temp }}/arm64-runnable-child-digests
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+          pattern: runnable-child-digests-*
+          path: ${{ runner.temp }}/runnable-child-digests
+          merge-multiple: true
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -384,9 +561,9 @@ jobs:
 
       - name: Write release descriptor
         env:
-          RELEASE_REVISION: ${{ github.sha }}
+          RELEASE_REVISION: ${{ needs.release-gate.outputs.reviewed_commit }}
           REUSED: ${{ needs.tag-absence-gate.outputs.reuse }}
-          ARM64_RUNNABLE_DIGEST_ROOT: ${{ runner.temp }}/arm64-runnable-child-digests
+          RUNNABLE_DIGEST_ROOT: ${{ runner.temp }}/runnable-child-digests
         run: |
           set -euo pipefail
           IFS=$'\n\t'
@@ -415,7 +592,11 @@ jobs:
             if jq -e --arg image "$image" 'has($image)' <<< "$REUSED" >/dev/null; then
               run_child_digest="$(jq -er --arg image "$image" '.[$image].arm64' <<< "$REUSED")"
             else
-              artifact_dir="${ARM64_RUNNABLE_DIGEST_ROOT}/runnable-child-digests-${image}-linux-arm64"
+              artifact_dir="${RUNNABLE_DIGEST_ROOT}/${image}/linux-arm64"
+              if [[ ! -d "$artifact_dir" ]]; then
+                echo "missing runnable arm64 child artifact directory for $image" >&2
+                exit 1
+              fi
               mapfile -t run_child_digest_files < <(find "$artifact_dir" -maxdepth 1 -type f -print)
               if [[ "${#run_child_digest_files[@]}" -ne 1 ]]; then
                 echo "expected one runnable arm64 child artifact for $image; found ${#run_child_digest_files[@]}" >&2
@@ -454,7 +635,7 @@ jobs:
       - name: Upload release descriptor
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: centaur-linux-arm64-release-${{ github.sha }}
+          name: centaur-linux-arm64-release-${{ needs.release-gate.outputs.reviewed_commit }}
           path: centaur-release.tsv
           if-no-files-found: error
           retention-days: 90
