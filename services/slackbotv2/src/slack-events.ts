@@ -1,4 +1,5 @@
 import type { Logger, Message } from 'chat'
+import { isBotAuthoredSlackEvent } from './slack-user'
 import { fetchSlackExternalTeamIds, withSlackApiTimeout } from './session-api'
 import type { JsonValue, SlackbotV2Options } from './types'
 import { errorMessage, isJsonObject, nowMs, stringValue } from './utils'
@@ -262,10 +263,6 @@ function externalSlackTeamIdForHome(
     if (teamId && teamId !== homeTeamId) return teamId
   }
   return undefined
-}
-
-function isBotAuthoredSlackEvent(event: RawSlackEvent): boolean {
-  return Boolean(event.bot_id || event.bot_profile || event.subtype === 'bot_message')
 }
 
 function isRawSlackInteraction(value: unknown): value is RawSlackInteraction {

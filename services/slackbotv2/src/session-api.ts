@@ -26,7 +26,7 @@ import type {
   SlackbotV2SessionMessage
 } from './types'
 import { observeSeconds, slackbotMetrics } from './metrics'
-import { rawSlackUserId } from './slack-user'
+import { isBotAuthoredSlackEvent, rawSlackUserId } from './slack-user'
 import {
   elapsedMs,
   errorMessage,
@@ -1546,10 +1546,14 @@ async function postCreateSession(
   // iron-control; resolve it here so it rides the create-session metadata that
   // api-rs reads when it registers the principal.
   const conversationName = message ? await resolveConversationName(options, message) : undefined
-  const requesterIdentity =
-    message && slackConversationKind(slackConversationId(message)) === 'dm'
-      ? await resolveRequesterIdentity(options, message)
-      : undefined
+  let requesterIdentity: RequesterIdentity | undefined
+  if (message && slackConversationKind(slackConversationId(message)) === 'dm') {
+    requesterIdentity = await resolveRequesterIdentity(options, message)
+  } else if (message && options.botSlug?.trim()) {
+    // Named bots also check caller roles at creation. Only forward the IDs.
+    const { slackUserId, slackTeamId } = await resolveRequesterIdentity(options, message)
+    requesterIdentity = { slackUserId, slackTeamId }
+  }
   const body: SlackbotV2CreateSessionRequest = {
     ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
     metadata: {
@@ -1629,12 +1633,12 @@ function sessionRequesterMetadata(
   message?: SlackbotV2ApiMessage,
   identity?: RequesterIdentity
 ): JsonObject {
-  const slackUserId = identity?.slackUserId ?? messageRequesterUserId(message)
-  // A resolved identity's team is authoritative even when absent: it may have
-  // been deliberately dropped as unverified (see homeGatedTeamId), so it must
-  // not be resurrected from the raw message.
-  const slackTeamId = identity ? identity.slackTeamId : messageSlackTeamId(message)
+  // A channel append can steer an active turn, even before execute. Keep raw
+  // authors in user_id and supply a requester only from a resolved identity.
   const slackChannelId = message ? slackConversationId(message) : undefined
+  const rawDm = !identity && slackConversationKind(slackChannelId) === 'dm'
+  const slackUserId = rawDm ? messageRequesterUserId(message) : identity?.slackUserId
+  const slackTeamId = rawDm ? messageSlackTeamId(message) : identity?.slackTeamId
   const slackUserName = identity?.slackUserName ?? message?.author.userName
   const slackDisplayName = identity?.slackDisplayName ?? message?.author.fullName
   const slackEmail = identity?.slackEmail
@@ -1694,11 +1698,23 @@ async function resolveRequesterIdentity(
   }
   if (!identity.slackUserId) return identity
 
+  // An allowed bot can have a Slack member ID. Keep its message attribution
+  // and stream recipient, without allowing a cached profile to act as a human.
+  const channelBot = !isDm && (message.author.isBot === true || isBotAuthoredSlackEvent(message.raw))
+  const named = !!options.botSlug?.trim()
+  if (channelBot && !named) return {}
+
   const cacheKey = requesterIdentityCacheKey(message, identity.slackUserId)
-  const cached = cacheKey ? cachedRequesterIdentity(cacheKey) : undefined
+  const cached = !channelBot && cacheKey ? cachedRequesterIdentity(cacheKey) : undefined
   if (cached) return mergeRequesterIdentity(identity, cached)
 
   const profile = await fetchSlackUserProfile(options, identity.slackUserId)
+  if (!isDm && (channelBot || profile?.is_bot === true)) {
+    // Named bots check channel roles on both create and execute. Only a
+    // profile-verified home team can qualify, never the event's delivery team.
+    const team = stringValue(profile?.team_id)
+    return named && team && team === options.slackHomeTeamId ? { slackTeamId: team } : {}
+  }
   if (!profile) {
     identity.githubUnavailableReason = 'Slack profile could not be fetched'
     cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: undefined })
@@ -1730,7 +1746,7 @@ async function resolveRequesterIdentity(
   } else {
     identity.githubUnavailableReason = github.reason
   }
-  cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: verifiedTeamId })
+  if (profile.is_bot !== true) cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: verifiedTeamId })
   return identity
 }
 
@@ -1801,6 +1817,7 @@ async function fetchSlackUserProfile(
       ...(user ?? {}),
       ...(userProfile ?? {}),
       ...(profile ?? {}),
+      ...(user?.is_bot === true ? { is_bot: true } : {}),
       ...(profile?.fields ? { fields: profile.fields } : {}),
       ...(profile?.custom_fields ? { custom_fields: profile.custom_fields } : {})
     }
@@ -2086,7 +2103,7 @@ async function executeSession(
       message,
       {
         action: 'execute',
-        supports_user_input: supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl),
+        supports_user_input: !!requesterIdentity.slackUserId && supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl),
         ...(options.promptSuggestionsEnabled === true
           && options.agentViewEnabled === true
           && metadataHarnessType === 'claudecode'
@@ -2434,7 +2451,7 @@ function toCodexInputLineWithStaged(
       action: 'execute',
       // `threadId` is the session key, which a named bot prefixes with its
       // slug. The channel policy is keyed by the Slack thread itself.
-      supports_user_input: supportsNativeUserInput(message.threadId, options.channelUserPolicy, options.threadAdmissionUrl)
+      supports_user_input: !!requesterIdentity?.slackUserId && supportsNativeUserInput(message.threadId, options.channelUserPolicy, options.threadAdmissionUrl)
     }, requesterIdentity),
     ...(model ? { model } : {}),
     ...(provider ? { provider } : {}),

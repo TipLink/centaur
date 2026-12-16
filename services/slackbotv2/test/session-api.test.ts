@@ -1720,11 +1720,82 @@ describe('session principal display name', () => {
     expect(channelExecute?.metadata?.slack_team_id).toBeUndefined()
   })
 
+  test('channel bots keep their author but cannot act as a human requester', async () => {
+    for (const source of ['sdk', 'bot_id', 'bot_profile', 'subtype', 'profile'] as const) {
+      const { fetchFn, requests } = fakeApi()
+      const message = apiMessage('check the alert')
+      message.author.isBot = source === 'sdk' ? true : 'unknown'
+      if (source === 'bot_id') message.raw = { bot_id: 'B1' }
+      if (source === 'bot_profile') message.raw = { bot_profile: { user_id: 'U1' } }
+      if (source === 'subtype') message.raw = { subtype: 'bot_message' }
+      await withSlackStub(
+        url => Response.json(url.includes('users.info')
+          ? { ok: true, user: { id: 'U1', team_id: 'T1', is_bot: source === 'profile' } }
+          : { ok: true, profile: { is_bot: false } }),
+        async () => {
+          const config = { ...slackOptions(fetchFn), slackHomeTeamId: 'T1' }
+          // Exercise a cached member and a bot profile first seen in a DM.
+          if (source === 'bot_id' || source === 'profile') {
+            const threadId = source === 'profile' ? 'slack:D1:1700000000.000100' : message.threadId
+            await forwardToSessionApi(config, forwardInput(apiMessage('prior', { threadId })))
+            requests.length = 0
+          }
+          await forwardToSessionApi(config, forwardInput(message))
+          await forwardToSessionApi(config, forwardInput(message, { executeMessage: undefined }))
+        }
+      )
+      const line = executeLine(requests)
+      const appends = requests.filter(r => r.url.endsWith('/messages')).map(r =>
+        (r.body as { messages: [{ metadata: JsonObject }] }).messages[0].metadata
+      )
+      expect(appends).toHaveLength(2)
+      const executed = [executeBody(requests).metadata, line.trace_metadata] as JsonObject[]
+      for (const metadata of executed) expect(metadata.supports_user_input).toBe(false)
+      for (const metadata of [...appends, ...executed]) expect(metadata.user_id).toBe('U1')
+      for (const metadata of [createBody(requests).metadata, ...appends, ...executed]) {
+        expect(metadata?.slack_channel_id).toBe('C1')
+        expect(metadata?.slack_team_id).toBeUndefined()
+        expect(metadata?.slack_user_id).toBeUndefined()
+      }
+      expect(JSON.stringify(line.message)).not.toContain('# Requester Context')
+    }
+  })
+
+  test('named channel bots keep room admission separate from member roles', async () => {
+    for (const sender of ['bot', 'foreign', 'unknown', 'human'] as const) {
+      const { fetchFn, requests } = fakeApi()
+      const message = apiMessage('check this notice')
+      const human = sender === 'human'
+      message.author.isBot = !human
+      const team = sender === 'foreign' ? 'T2' : 'T1'
+      await withSlackStub(
+        url => Response.json(url.includes('users.info') && sender !== 'unknown'
+          ? { ok: true, user: { id: 'U1', team_id: team, is_bot: !human, profile: { email: 'user@example.test' } } }
+          : { ok: false }),
+        async () => {
+          await forwardToSessionApi(
+            { ...slackOptions(fetchFn), slackHomeTeamId: 'T1', botSlug: 'demo' },
+            forwardInput(message)
+          )
+        }
+      )
+      const created = createBody(requests).metadata
+      const executed = executeBody(requests).metadata as JsonObject
+      expect(created?.slack_user_email).toBeUndefined()
+      for (const metadata of [created, executed, executeLine(requests).trace_metadata] as JsonObject[]) {
+        expect(metadata.slack_channel_id).toBe('C1')
+        expect(metadata.slack_user_id).toBe(human ? 'U1' : undefined)
+        expect(metadata.slack_team_id).toBe(human || sender === 'bot' ? 'T1' : undefined)
+      }
+      expect(executed.supports_user_input).toBe(human)
+    }
+  })
+
   test('channel execute metadata uses authoritative users.info team_id when lookup succeeds', async () => {
     const { fetchFn, requests } = fakeApi()
     const channelMessage = apiMessage('hi in channel')
     channelMessage.threadId = 'slack:C1:1700000000.000100'
-    channelMessage.raw = { channel: 'C1', team: 'THOST' }
+    channelMessage.raw = { channel: 'C1', team: 'THOST', app_id: 'ASOURCE' }
     channelMessage.teamId = 'THOST'
     await withSlackStub(
       url => {
@@ -1732,7 +1803,9 @@ describe('session principal display name', () => {
           return Response.json({
             ok: true,
             user: {
-              profile: { display_name: 'Ada Lovelace' },
+              is_bot: false,
+              is_app_user: true,
+              profile: { display_name: 'Ada Lovelace', api_app_id: 'AOTHER' },
               team_id: 'THOST'
             }
           })
@@ -1751,7 +1824,9 @@ describe('session principal display name', () => {
         request.url.includes('C1')
         && request.url.endsWith('/execute')
     )?.body as { metadata?: { slack_team_id?: string } } | undefined
-    expect(channelExecute?.metadata?.slack_team_id).toBe('THOST')
+    expect(channelExecute?.metadata).toMatchObject({
+      slack_team_id: 'THOST', slack_user_id: 'U1', supports_user_input: true
+    })
   })
 
   test('falls back to no name when the channel lookup fails', async () => {

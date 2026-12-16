@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
-  "result_tree": "190493e897524935c37944d2b930fa1ad2eac0bf",
+  "result_tree": "6e5bbad27bdf25466eff4ffbc2f01ab1aa2b2450",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -235,6 +235,10 @@
     {
       "file": "0059-slack-brain-image-receipts.patch",
       "sha256": "249bd79de19bd00e5def52718f88658b0771c5b27291bea2bffc779e81b0ef06"
+    },
+    {
+      "file": "0060-slack-bot-requester-boundary.patch",
+      "sha256": "c029bfc3501cde05ddd1acac9349290e166a37710bdaf0074d3ad6c91dfbe081"
     }
   ]
 }
