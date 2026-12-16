@@ -3,6 +3,8 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -31,11 +33,11 @@ class ValidationTests(unittest.TestCase):
             filename = f"{service}-{platform.split('/')[1]}.json"
             (self.directory / filename).write_text(json.dumps({"inputs": sources, "materials": [["base", "digest"]]}))
 
-    def select(self, paths, digest="digest", baseline="base"):
+    def select(self, paths, digest="digest", baseline="base", **options):
         with patch.object(planner.images, "SERVICES", self.services), \
              patch.object(planner.images, "changed_paths", return_value=set(paths)), \
              patch.object(planner.images, "manifest", return_value=(digest, {})):
-            return {(row["service"], row["platform"]) for row in planner.matrix(self.directory, baseline, "HEAD")}
+            return {(row["service"], row["platform"]) for row in planner.matrix(self.directory, baseline, "HEAD", **options)}
 
     def test_isolated_shared_and_probe_changes(self):
         self.assertEqual(self.select(["services/slackbotv2/src/user-input.ts"]), {("slackbotv2", "linux/amd64")})
@@ -70,22 +72,69 @@ class ValidationTests(unittest.TestCase):
         ]
         self.assertCountEqual(planner.matrix(self.directory, None, "HEAD"), expected)
 
-    def test_only_successful_base_push_runs_can_seed_other_prs(self):
+    def test_prs_check_amd64_only(self):
+        amd64 = {p for p in self.all if p[1] == "linux/amd64"}
+        self.assertEqual(self.select([], baseline=None, arm64=False), amd64)
+        self.assertEqual(self.select(["connectors/example/index.ts"], arm64=False),
+                         {("codemode", "linux/amd64"), ("agent", "linux/amd64")})
+
+    def test_amd64_rust_services_share_one_job(self):
+        selected = planner.matrix(self.directory, None, "HEAD")
+        jobs = planner.jobs(selected)
+        self.assertCountEqual(jobs["rust"], planner.images.RUST_TARGETS)
+        separate = jobs["matrix"]["include"]
+        self.assertEqual([(row["service"], row["platform"]) for row in separate
+                          if row["dockerfile"] == "Dockerfile.rust"], [("codemode", "linux/arm64")])
+        self.assertEqual(len(separate) + len(jobs["rust"]), len(selected))
+        self.assertTrue(jobs["has_build"])
+        self.assertEqual(planner.jobs([]), {"matrix": {"include": []}, "has_build": False, "rust": []})
+        bake = Path(__file__).parents[1].joinpath("docker-bake.rust.hcl").read_text()
+        targets = json.loads(re.search(r"matrix += \{ service = (\[.*\]) \}", bake)[1])
+        self.assertCountEqual(targets, planner.images.RUST_TARGETS)
+
+    def snapshot(self, base, runs, ancestors):
+        """Run the lookup against passing push runs per branch, newest first."""
         calls = []
         def result(*args):
             calls.append(args)
             if args[:3] == ("gh", "run", "list"):
-                return b'[{"databaseId": 1, "headSha": "landed", "url": "example"}]'
+                shas = runs.get(args[args.index("--branch") + 1], [])
+                return json.dumps([dict(databaseId=sha, headSha=sha, url="example") for sha in shas]).encode()
             if args[:3] == ("gh", "run", "download"):
-                (self.directory / "revision").write_text("landed")
+                (self.directory / "revision").write_text(args[3])
+            if args[:2] == ("git", "merge-base"):
+                self.assertEqual((args[2], args[4]), ("--is-ancestor", "base"))
+                if args[3] not in ancestors:
+                    raise subprocess.CalledProcessError(1, args)
             return b""
-        with patch.dict(os.environ, GITHUB_REPOSITORY="example/project", BASE_BRANCH="main", BASE_SHA="base"), \
+        with patch.dict(os.environ, GITHUB_REPOSITORY="example/project", BASE_BRANCH=base, BASE_SHA="base"), \
              patch.object(planner.images, "run", side_effect=result):
-            self.assertEqual(planner.base_snapshot(self.directory), "landed")
-        lookup = calls[0]
-        for option, value in (("--event", "push"), ("--status", "success"), ("--branch", "main")):
-            self.assertEqual(lookup[lookup.index(option) + 1], value)
-        self.assertEqual(calls[1], ("git", "merge-base", "--is-ancestor", "landed", "base"))
+            try:
+                baseline = planner.base_snapshot(self.directory)
+            except ValueError:
+                baseline = None
+        lookups = [args for args in calls if args[:3] == ("gh", "run", "list")]
+        for lookup in lookups:
+            for option, value in (("--event", "push"), ("--status", "success")):
+                self.assertEqual(lookup[lookup.index(option) + 1], value)
+        return baseline, [lookup[lookup.index("--branch") + 1] for lookup in lookups]
+
+    def test_only_successful_base_push_runs_can_seed_other_prs(self):
+        for base in ("main", "release/aws-core"):
+            self.assertEqual(self.snapshot(base, {base: ["landed"]}, {"landed"}), ("landed", [base]))
+
+    def test_stacked_prs_compare_with_a_protected_branch(self):
+        # A run on the parent PR's own branch is never consulted, even if it exists.
+        runs = {"feat/parent": ["unreviewed"], "release/aws-core": ["newer", "landed", "older"], "main": ["other"]}
+        self.assertEqual(self.snapshot("feat/parent", runs, {"unreviewed", "landed", "older"}),
+                         ("landed", ["release/aws-core"]))
+        self.assertEqual(self.snapshot("feat/parent", runs, {"other"}), ("other", ["release/aws-core", "main"]))
+
+    def test_baseline_must_be_an_ancestor(self):
+        self.assertEqual(self.snapshot("feat/parent", {"release/aws-core": ["newer"], "main": ["other"]}, set()),
+                         (None, ["release/aws-core", "main"]))
+        self.assertEqual(self.snapshot("release/aws-core", {"main": ["other"]}, {"other"}),
+                         (None, ["release/aws-core"]))
 
 
 if __name__ == "__main__":

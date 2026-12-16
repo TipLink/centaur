@@ -1,4 +1,4 @@
-"""Select PR image checks from native BuildKit inputs of a passing run on the target branch."""
+"""Select PR image checks from native BuildKit inputs of a passing run on a protected branch."""
 import argparse
 import importlib
 import json
@@ -10,24 +10,33 @@ import tempfile
 
 images = importlib.import_module("plan-reviewed-images")
 SNAPSHOT = "pr-image-validation-v2"
+BASELINE_BRANCHES = ("release/aws-core", "main")
 UNKNOWN = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError)
 
 
 def base_snapshot(directory):
-    repo = os.environ["GITHUB_REPOSITORY"]
-    # Push runs execute the target branch's own workflow. A PR cannot write a
+    repo, base = os.environ["GITHUB_REPOSITORY"], os.environ["BASE_BRANCH"]
+    # Push runs execute the protected branch's own workflow. A PR cannot write a
     # baseline for other PRs, even if it changes the workflow or its artifacts.
-    runs = json.loads(images.run("gh", "run", "list", "-R", repo, "--workflow", "validate-images.yml",
-                                 "--branch", os.environ["BASE_BRANCH"], "--event", "push", "--status", "success",
-                                 "--limit", "1", "--json", "databaseId,headSha,url"))
-    images.require(runs, "no passing validation on the base branch")
-    baseline = runs[0]["headSha"]
-    images.run("git", "merge-base", "--is-ancestor", baseline, os.environ["BASE_SHA"])
-    images.run("gh", "run", "download", str(runs[0]["databaseId"]), "-R", repo,
-               "-n", SNAPSHOT, "-D", str(directory))
-    images.require((directory / "revision").read_text().strip() == baseline, "wrong validation revision")
-    print(f"Comparing with {runs[0]['url']} at {baseline}", file=sys.stderr)
-    return baseline
+    # A stacked PR targets another PR's branch, so it compares with a protected
+    # branch instead. The diff then also covers every commit below it in the stack.
+    branches = [base] if base == BASELINE_BRANCHES[0] else sorted(BASELINE_BRANCHES, key=lambda b: b != base)
+    for branch in branches:
+        runs = json.loads(images.run("gh", "run", "list", "-R", repo, "--workflow", "validate-images.yml",
+                                     "--branch", branch, "--event", "push", "--status", "success",
+                                     "--limit", "20", "--json", "databaseId,headSha,url"))
+        for run in runs:
+            baseline = run["headSha"]
+            try:
+                images.run("git", "merge-base", "--is-ancestor", baseline, os.environ["BASE_SHA"])
+            except subprocess.CalledProcessError:
+                continue  # landed after this base forked
+            images.run("gh", "run", "download", str(run["databaseId"]), "-R", repo,
+                       "-n", SNAPSHOT, "-D", str(directory))
+            images.require((directory / "revision").read_text().strip() == baseline, "wrong validation revision")
+            print(f"Comparing with {run['url']} at {baseline}", file=sys.stderr)
+            return baseline
+    raise ValueError(f"no passing validation below {base} on {' or '.join(branches)}")
 
 
 def record(destination, service, platform, build_ref):
@@ -48,7 +57,7 @@ def record(destination, service, platform, build_ref):
     filename.write_text(json.dumps(result))
 
 
-def matrix(directory, baseline, current):
+def matrix(directory, baseline, current, arm64=True):
     selected = []
     try:
         paths = images.changed_paths(baseline, current) if baseline else None
@@ -57,7 +66,7 @@ def matrix(directory, baseline, current):
         paths = None
     for service in images.SERVICES:
         recipe, target = images.recipe(service)
-        platforms = images.PLATFORMS if service in ("agent", "codemode") else ("linux/amd64",)
+        platforms = images.PLATFORMS if arm64 and service in ("agent", "codemode") else ("linux/amd64",)
         for platform in platforms:
             try:
                 images.require(paths is not None, "full validation")
@@ -72,6 +81,14 @@ def matrix(directory, baseline, current):
                 selected.append(dict(service=service, platform=platform, image="centaur-" + service,
                                      dockerfile=recipe, target=target))
     return selected
+
+
+def jobs(selected):
+    """Give the amd64 Dockerfile.rust services one shared build, and every other image its own job."""
+    rust = [row["service"] for row in selected
+            if row["dockerfile"] == "Dockerfile.rust" and row["platform"] == "linux/amd64"]
+    separate = [row for row in selected if row["service"] not in rust or row["platform"] != "linux/amd64"]
+    return {"matrix": {"include": separate}, "has_build": bool(separate), "rust": rust}
 
 
 if __name__ == "__main__":
@@ -90,7 +107,8 @@ if __name__ == "__main__":
             except UNKNOWN as error:
                 print(f"Full validation: {error}", file=sys.stderr)
                 baseline = None
-            selected = matrix(directory, baseline, "HEAD")
+            # Pushes record both platforms for the AWS images. PRs check amd64 only.
+            selected = matrix(directory, baseline, "HEAD", arm64=os.environ["GITHUB_EVENT_NAME"] == "push")
             if args.carry:
                 args.carry.mkdir(parents=True, exist_ok=True)
                 rebuilt = {f"{row['service']}-{row['platform'].split('/')[1]}.json" for row in selected}
@@ -99,4 +117,4 @@ if __name__ == "__main__":
                         proof.rename(args.carry / proof.name)
                 # Keep the inherited artifact present even on a full build.
                 (args.carry / "revision").write_text(images.run("git", "rev-parse", "HEAD").decode())
-        print(json.dumps({"matrix": {"include": selected}, "has_build": bool(selected)}))
+        print(json.dumps(jobs(selected)))

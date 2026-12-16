@@ -31,8 +31,13 @@ change requires a full build of all 14 images.
 The first seven components use their named stages in the root `Dockerfile.rust`.
 The api-rs stage serves the Console web bundle. The agent uses the `sandbox`
 stage of `services/sandbox/Dockerfile`. Each remaining image uses the final
-stage of its service Dockerfile. Both publication and PR validation build Code
-Mode and agent for linux/amd64 and linux/arm64. Changes to `Dockerfile.rust`
+stage of its service Dockerfile. Publication builds every image for linux/amd64
+and linux/arm64. Validation builds linux/amd64 on PRs, and adds linux/arm64 for
+Code Mode and agent on pushes to main and release/aws-core. An arm64-only failure
+therefore first appears after merge, and still blocks publication. Validation
+builds the selected linux/amd64 Rust services together using
+`.github/docker-bake.rust.hcl`, so their shared workspace compiles once. PRs read
+the layer cache and only pushes write it. Changes to `Dockerfile.rust`
 invalidate all seven named stages. BuildKit also tracks each target's source
 inputs, including `connectors/` for Code Mode and agent.
 
