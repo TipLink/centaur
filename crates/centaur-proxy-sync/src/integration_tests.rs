@@ -2419,3 +2419,119 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
         .bind(f.admin).bind(format!("W{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
 }
+
+#[tokio::test]
+async fn hands_acknowledge_identity_without_sandbox_grants() {
+    let Some(mut f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    f.allow_ssh_targets();
+    let room = f.principal("room").await;
+    let role = Grantee::Role(f.role("shared", room).await);
+    let secret = f.static_secret("static", "X-Example", "api.example").await;
+    let oauth = f.oauth_token("oauth", None, "docs.example").await;
+    let pg = f.pg_dsn("pg", "example", json!([])).await;
+    let key = f.ssh_key("ssh", None).await;
+    for (column, id) in [
+        ("static_secret_id", secret),
+        ("oauth_token_secret_id", oauth),
+        ("pg_dsn_secret_id", pg),
+        ("ssh_key_secret_id", key),
+    ] {
+        f.grant(role, column, id, ROLE).await;
+    }
+
+    // Prove the same principal really has all four kinds of access and a JWT.
+    let sandbox = f.proxy(Some(room), None, json!({})).await;
+    let full = f.sync(&sandbox).await;
+    let mut hosts = secret_hosts(&full);
+    hosts.sort();
+    assert_eq!(hosts, ["api.example", "api.internal"]);
+    assert_eq!(transform_names(&full), ["oauth_token"]);
+    assert_eq!(full["postgres"].as_array().unwrap().len(), 1);
+    assert_eq!(f.ssh_status(&sandbox).await, StatusCode::OK);
+
+    let empty = |body: &Value, principal| {
+        assert_eq!(body["status"], "assigned");
+        assert_eq!(
+            body["principal_id"],
+            centaur_console_db::oid("prn", principal)
+        );
+        for field in ["secrets", "transforms", "postgres"] {
+            assert!(body[field] == json!([]), "expected empty {field}");
+        }
+    };
+    let bootstrap = f.principal("bootstrap").await;
+    let id = format!("hnd_{}", &f.unique[20..]);
+    let labels = json!({
+        "centaur.ai/workload": "hand",
+        "centaur.ai/hand-id": id,
+        "centaur.ai/managed-by": "api-rs"
+    });
+    let token = f.proxy(Some(bootstrap), None, labels).await;
+    let proxy = crate::load_proxy(&f.pool, &token).await.unwrap().unwrap();
+    sqlx::query("UPDATE proxies SET name=$1 WHERE id=$2")
+        .bind(&id)
+        .bind(proxy.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let warm = f.sync(&token).await;
+    empty(&warm, bootstrap);
+    sqlx::query("UPDATE proxies SET principal_id=$1, principal_assigned_at=now() WHERE id=$2")
+        .bind(room)
+        .bind(proxy.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let bound = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&token),
+            json!({"config_hash":warm["config_hash"]}),
+        )
+        .await
+        .1;
+    empty(&bound, room);
+    assert_ne!(warm["config_hash"], bound["config_hash"]);
+    let current = json!({"config_hash":bound["config_hash"]});
+    assert_eq!(
+        f.post("/api/v1/proxy/sync", Some(&token), current.clone())
+            .await
+            .1,
+        current
+    );
+
+    // Even without labels, ignore a matching cache entry from before the change.
+    f.update("UPDATE proxies SET labels='{}' WHERE id=$1", proxy.id)
+        .await;
+    let legacy = crate::load_proxy(&f.pool, &token).await.unwrap().unwrap();
+    let windows = crate::token_windows(&f.state, &legacy, now());
+    let stale = full["config_hash"].as_str().unwrap();
+    f.state.sync_cache.store(&legacy, windows, stale.to_owned());
+    assert!(
+        f.state
+            .sync_cache
+            .matching_hash(&legacy, windows, stale)
+            .is_some()
+    );
+    let refresh = f
+        .post(
+            "/api/v1/proxy/sync",
+            Some(&token),
+            json!({"config_hash":stale}),
+        )
+        .await
+        .1;
+    empty(&refresh, room);
+    assert_eq!(f.ssh_status(&token).await, StatusCode::UNAUTHORIZED);
+    for labels in [
+        json!({"centaur.ai/workload":"hand"}),
+        json!({"centaur.ai/hand-id":id}),
+        json!({"centaur.ai/hand-legacy":null}),
+    ] {
+        let partial = f.proxy(Some(room), None, labels).await;
+        empty(&f.sync(&partial).await, room);
+        assert_eq!(f.ssh_status(&partial).await, StatusCode::UNAUTHORIZED);
+    }
+}

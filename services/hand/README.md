@@ -40,26 +40,24 @@ escapes. Git has no identity: set `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 `GIT_COMMITTER_NAME`, and `GIT_COMMITTER_EMAIL` in `hands.extraEnv` or a
 derived image so the hand's commits are attributed the way you want.
 
-Git rewrites GitHub SSH URLs to HTTPS and uses `gh auth git-credential`. For
-private clones, pushes, and `gh`, set `GITHUB_TOKEN` in `hands.extraEnv` to the
-principal's iron-proxy replace placeholder (by convention the literal
-`GITHUB_TOKEN`, never a real token); the hand's sidecar swaps it on the wire.
+## Access
+
+A hand keeps the thread's principal for lease checks. Its proxy acknowledges
+that identity with empty secrets, transforms and database routes. The proxy
+receives no sandbox API token or SSH grants. Use authorized Code Mode
+connectors for authenticated work. Keep credentials out of `hands.extraEnv`,
+commands and files.
+
+When enabling hands, set `sandbox.serviceAccountName` to an unprivileged
+runner account distinct from the namespace default and the proxy account.
+Check that the runner has no cloud grants. Both containers share it.
 
 For edits, `git-branch owner/repo short-slug` prints the checkout path under
 `$CENTAUR_HAND_WORKSPACE/branches`. A fresh GitHub clone starts from the
 advertised default branch and fetches historical file contents on demand.
 Calling it again updates remote refs and keeps the local branch and edits.
 
-For authorized publication, `git-commit-verified -m "message"` publishes
-the staged tree to the current branch, including both parents of a resolved
-merge. It checks GitHub’s verification, tree and parents before asking GitHub
-to advance the expected branch head without force. Read the JSON receipt.
-If `published` is true but `local_synced` is false, reconcile the checkout
-without publishing again. Check the remote head after an uncertain result.
-
-The helper uses `gh api` and needs a proxy grant that supports GitHub signing
-and branch updates. Installing it grants no access. A hand is shared across
-turns, so a proxy grant applies to other commands in the hand as well.
+Installed tools grant no access to private repositories or publication.
 
 ## Extending the image
 

@@ -33,6 +33,9 @@ pub(crate) async fn authorize(
     let proxy = load_proxy(&state.pool, token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
+    if proxy.is_hand() {
+        return Err(ApiError::unauthorized());
+    }
     let principal_id = proxy.principal_id.ok_or_else(ApiError::unauthorized)?;
     let assigned_at = proxy
         .principal_assigned_at

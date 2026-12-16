@@ -1,11 +1,10 @@
 // A nanocode conversation can check out a hand, a Linux box from api-rs's warm
 // pool bound to the thread's channel principal, and drive it from Code Mode
-// cells (`tools.hand.*`) across turns. A credential granted to the channel
-// principal is injected by the hand's own iron-proxy sidecar; a later turn in
-// the same thread reaches the same hand with no new checkout and sees its
-// files; and a hand nobody uses expires, is deleted, and the pool refills.
+// cells (`tools.hand.*`) across turns. The sidecar applies an empty config
+// despite a channel grant. A later turn sees the same files, and a
+// hand nobody uses expires, is deleted, and the pool refills.
 import { afterAll, expect, test } from 'bun:test'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   CHANNEL,
   cluster,
@@ -22,7 +21,6 @@ import {
 releaseSandboxesAfterAll()
 
 const consoleApi = ironControl.api
-// The fake model server serves the echo path on the provider hosts.
 const ECHO_HOST = 'api.openai.com'
 // Marks the secrets this file creates, so they can be found and removed.
 const LABELS = { e2e: 'hands' }
@@ -44,11 +42,9 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   expect((await thread.nextBrainTurn()).reply).toBe('Hello.')
 
   const marker = `e2e-${randomUUID().slice(0, 8)}`
-  const echo = randomUUID().slice(0, 8)
   const credential = `e2e-hand-credential-${randomUUID().slice(0, 8)}`
 
-  // A static secret granted to the channel principal: the hand's proxy is bound
-  // to that principal when it is leased, and substitutes this value on the wire.
+  // A static secret granted to the channel must stay out of the hand.
   const foreignId = `e2e-hand-${randomUUID().slice(0, 8)}`
   const { data: secret } = await consoleApi.ok('PUT', `/api/v1/static_secrets/${foreignId}`, {
     data: {
@@ -63,10 +59,8 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
     data: { principal_id: principalId, static_secret_id: secret.id }
   })
 
-  // Turn one: check out, then run a centaur_execute cell that calls
-  // tools.hand.exec_command to write a file and make one credentialed request
-  // through the hand's sidecar.
-  const turnOneCmd = `printf '%s' '${marker}' > kept.txt && curl -fsS https://${ECHO_HOST}/_e2e/echo/${echo}`
+  // Exercise the non-root runner and persistent workspace.
+  const turnOneCmd = `printf '%s' '${marker}' > kept.txt && id -u`
   const first = model.sequence(
     [
       { tool: 'centaur_hand_checkout' },
@@ -93,13 +87,30 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   const firstOutputs = await model.toolOutputs(first)
   expect(firstOutputs.some(output => output.includes(`Hand \`${lease!.id}\` is ready`))).toBe(true)
 
-  // The one request went out through the hand's sidecar proxy, which
-  // substituted the channel principal's credential.
-  const echoes = await eventually(`the hand's one proxied request`, turnTimeoutMs, async () => {
-    const seen = await model.echoes(echo)
-    return seen.length === 1 ? seen : undefined
+  expect(leasedPod?.serviceAccountName).toBe('centaur-e2e-runner')
+  expect(leasedPod?.importsEnv).toBe(false)
+  expect(firstOutputs.at(-1)).toContain('1001')
+
+  // The hand acknowledges the channel identity without inheriting its grants.
+  const pod = hands.podName(lease!.id)
+  const applied = await cluster.proxyPodStatus(pod)
+  expect(applied.principal_id).toBe(principalId)
+  // Match config::config_hash's sorted JSON for an empty policy. A successful
+  // sync alone would also pass if the proxy still held a sandbox API token.
+  const empty = JSON.stringify({
+    postgres: [],
+    principal: principalId,
+    principal_assigned_at: await ironControl.handAssignedAt(lease!.id),
+    proxy_labels: {
+      'centaur.ai/hand-id': lease!.id,
+      'centaur.ai/managed-by': 'api-rs',
+      'centaur.ai/workload': 'hand'
+    },
+    secrets: [],
+    transforms: []
   })
-  expect(echoes).toEqual([credential])
+  expect(applied.config_hash).toBe(`sha256:${createHash('sha256').update(empty).digest('hex')}`)
+  await consoleApi.ok('DELETE', `/api/v1/grants/${grant.id}`)
 
   // Turn two: NO checkout — a centaur_execute cell reaches the same hand and
   // reads back the file written in turn one.
@@ -116,8 +127,6 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   const stillLeased = await hands.lease(thread)
   expect(stillLeased?.id).toBe(lease!.id)
   expect(stillLeased?.lease_id).toBe(lease!.lease_id)
-
-  await consoleApi.ok('DELETE', `/api/v1/grants/${grant.id}`)
 
   // Nobody uses the hand any more: its lease expires, the sweeper deletes the
   // pod and the row, and the pool refills with a fresh hand.

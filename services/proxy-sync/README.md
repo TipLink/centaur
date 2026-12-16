@@ -4,6 +4,12 @@
 builds effective proxy configuration directly from Console's PostgreSQL schema.
 Console remains responsible for credential administration and token refresh.
 
+Hand proxies keep their principal for lease acknowledgement. Sync skips
+the sandbox cache and builds an empty configuration for warm and leased
+hands. SSH authorization also denies them. Upgrade all sync replicas before
+relying on this restriction. Existing sidecars need a successful sync to drop
+old grants and replacement to drop previously imported environment values.
+
 It also serves `POST /api/v1/proxy/tenant_config` for the tenancy
 `iron-proxy`. The proxy authenticates to that route with its control-plane
 token and forwards the turn token it verified as `X-Iron-Tenant-Token`; proxy

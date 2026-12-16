@@ -253,10 +253,14 @@ async fn sync(
         .ok_or_else(ApiError::unauthorized)?;
     let now = Utc::now().timestamp();
     let token_windows = token_windows(&state, &proxy, now);
-    if let Some(client_hash) = request
-        .config_hash
-        .as_deref()
-        .filter(|value| !value.is_empty())
+    // Always recompute a hand's empty config, even for a previously cached
+    // sandbox hash. The normal hash still tracks the lease principal.
+    let hand = proxy.is_hand();
+    if !hand
+        && let Some(client_hash) = request
+            .config_hash
+            .as_deref()
+            .filter(|value| !value.is_empty())
     {
         if let Some(config_hash) =
             state
@@ -269,16 +273,22 @@ async fn sync(
         record_cache_lookup("miss");
     }
 
-    let config = build_config(&state, &proxy, now).await?;
+    let config = if hand {
+        Default::default()
+    } else {
+        build_config(&state, &proxy, now).await?
+    };
     let config_value = json!({
         "secrets": config.secrets,
         "transforms": config.transforms,
         "postgres": config.postgres,
     });
     let config_hash = config_hash(&proxy, &config_value)?;
-    state
-        .sync_cache
-        .store(&proxy, token_windows, config_hash.clone());
+    if !hand {
+        state
+            .sync_cache
+            .store(&proxy, token_windows, config_hash.clone());
+    }
     if request
         .config_hash
         .as_deref()

@@ -4,8 +4,8 @@
 //! `iron-proxy` sidecar. The pool keeps a few unbound hands ready and leases
 //! one to a thread, binding its proxy once to the thread's principal. The
 //! thread keeps the hand across turns while it is used; an unused lease
-//! expires and the hand is deleted, never reused. Credentials stay in the
-//! proxy; the hand container gets its environment only from its pod spec.
+//! expires and the hand is deleted, never reused. The proxy acknowledges
+//! the principal without inheriting its credentials.
 
 mod k8s;
 mod model;
