@@ -157,6 +157,8 @@ interface CallOptions {
   accept?: string;
   /** Return the body as text instead of parsing JSON. */
   text?: boolean;
+  /** Return `null` on 404 instead of throwing. */
+  nullable?: boolean;
 }
 
 /**
@@ -186,6 +188,7 @@ async function gh(ctx: Ctx, method: string, path: string, options: CallOptions =
     res = await ctx.fetch(url, init);
   }
   const text = await res.text();
+  if (res.status === 404 && options.nullable) return null;
   if (res.status >= 400) throw new Error(`GitHub API error (${res.status}): ${errorMessage(text)}`);
   if (options.text) return text;
   if (res.status === 204 || !text) return {};
@@ -687,6 +690,290 @@ export async function compare_commits(
   );
 }
 
+// ---- verified commits ----
+
+/** One file to write or remove in `create_verified_commit`. */
+export interface CommitChange {
+  /** Path from the repository root, such as `src/main.ts`. */
+  path: string;
+  /** `text` writes `content`, `binary` writes `content_base64`, `remove` deletes a file or a whole directory. */
+  kind: "text" | "binary" | "remove";
+  /** Regular file, executable or symlink. By default an existing file keeps its mode and a new one gets `100644`. */
+  mode?: "100644" | "100755" | "120000";
+  /** The complete new UTF-8 text (for a symlink, its target). */
+  content?: string;
+  /** The complete new bytes, base64-encoded. */
+  content_base64?: string;
+}
+
+/** What `create_verified_commit` published. */
+export interface VerifiedCommitReceipt {
+  commit_sha: string;
+  tree_sha: string;
+  /** GitHub reports the commit's signature as verified. */
+  verified: true;
+  /**
+   * The branch as read back after the update: `confirmed` (its head is `commit_sha`), `different`
+   * (another commit), `absent` (no such branch) or `unknown` (the read failed).
+   */
+  ref_status: "confirmed" | "different" | "absent" | "unknown";
+  /** The head that was read back, `null` when the branch does not exist; missing when `unknown`. */
+  branch_head?: string | null;
+  /** Why the branch update is not confirmed, when GitHub said so. */
+  ref_error?: string;
+}
+
+/** Changes arranged as the directory tree they touch. */
+interface TreeEdit {
+  change?: CommitChange;
+  children: Map<string, TreeEdit>;
+}
+
+const ZERO_OID = "0".repeat(40);
+// GitHub accepts Git's canonical empty tree in a commit but refuses to create it.
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const FILE_MODES: unknown[] = ["100644", "100755", "120000"];
+const UPDATE_REFS = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
+
+function objectId(value: unknown, label: string): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{40}$/.test(value)) {
+    throw new Error(`${label} must be a full 40-character lowercase SHA, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** A short branch name that follows git's ref naming rules. */
+function branchName(branch: string): string {
+  const name = required(branch, "branch");
+  if (
+    /^refs\/|^-|^@$|^HEAD$|\.\.|@\{|\.$|[\p{Cc}\p{Cs} ~^:?*[\\]/u.test(name) ||
+    name.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
+  ) {
+    throw new Error(`branch must be a valid short branch name, got ${JSON.stringify(branch)}`);
+  }
+  return name;
+}
+
+/** Validate every change before any request, and arrange them by directory. */
+function planChanges(changes: CommitChange[], ctx: Ctx): TreeEdit {
+  if (!Array.isArray(changes) || changes.length === 0) throw new Error("changes must list at least one file");
+  const root: TreeEdit = { children: new Map() };
+  for (const change of changes) {
+    const path: unknown = change?.path;
+    const label = JSON.stringify(path);
+    const parts = typeof path === "string" ? path.split("/") : [""];
+    if (
+      /[\\\p{Cc}\p{Cs}]/u.test(String(path)) ||
+      parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
+    ) {
+      throw new Error(`change path must be a plain path inside the repository, got ${label}`);
+    }
+    let node = root;
+    for (const part of parts) {
+      let next = node.children.get(part);
+      if (!next) {
+        next = { children: new Map() };
+        node.children.set(part, next);
+      }
+      node = next;
+    }
+    if (node.change) throw new Error(`${label} is listed more than once in changes`);
+
+    const { kind, mode, content, content_base64: encoded } = change;
+    if (mode !== undefined && !FILE_MODES.includes(mode)) {
+      throw new Error(`mode of ${label} must be "100644", "100755" or "120000"`);
+    }
+    if (kind === "text") {
+      if (typeof content !== "string" || encoded !== undefined) throw new Error(`text change ${label} takes content only`);
+      if (/\p{Cs}/u.test(content)) throw new Error(`content of ${label} is not valid Unicode; send it as binary`);
+      node.change = change;
+    } else if (kind === "binary") {
+      if (typeof encoded !== "string" || content !== undefined) {
+        throw new Error(`binary change ${label} takes content_base64 only`);
+      }
+      // Rejects invalid base64 here, and normalizes the alphabet and padding.
+      node.change = { ...change, content_base64: ctx.base64.encode(ctx.base64.decode(encoded)) };
+    } else if (kind === "remove") {
+      if (content !== undefined || encoded !== undefined || mode !== undefined) {
+        throw new Error(`remove change ${label} takes only a path`);
+      }
+      node.change = change;
+    } else {
+      throw new Error(`kind of ${label} must be "text", "binary" or "remove"`);
+    }
+  }
+  return root;
+}
+
+/**
+ * Apply `edit` to the tree `base` (`null` for a new directory), creating only the trees on the way
+ * to a change. Returns the new tree's SHA, or `null` when nothing is left in it.
+ */
+async function writeTree(
+  ctx: Ctx,
+  repo: string,
+  base: string | null,
+  edit: TreeEdit,
+  prefix: string,
+): Promise<string | null> {
+  const entries = new Map<string, { path: string; mode: string; type: string; sha?: string; content?: string }>();
+  if (base !== null) {
+    const tree = await gh(ctx, "GET", `${repo}/git/trees/${base}`);
+    // A partial listing would silently delete the entries it leaves out.
+    if (tree.sha !== base || tree.truncated !== false || !Array.isArray(tree.tree)) {
+      throw new Error(`GitHub did not return the complete tree of ${JSON.stringify(prefix || "/")}`);
+    }
+    for (const { path, mode, type, sha } of tree.tree) entries.set(path, { path, mode, type, sha });
+  }
+  for (const [name, { change, children }] of edit.children) {
+    const path = prefix + name;
+    if (change?.kind === "remove" && !entries.delete(name)) {
+      throw new Error(`cannot remove ${JSON.stringify(path)}: it does not exist in parent_sha`);
+    }
+    if (children.size > 0) {
+      const prior = entries.get(name);
+      if (prior && prior.type !== "tree") {
+        throw new Error(`${JSON.stringify(path)} is not a directory; also remove it to put files under that path`);
+      }
+      const sha = await writeTree(ctx, repo, prior?.sha ?? null, { children }, `${path}/`);
+      if (sha === null) entries.delete(name);
+      else entries.set(name, { path: name, mode: "040000", type: "tree", sha });
+    }
+    if (!change || change.kind === "remove") continue;
+    const prior = entries.get(name);
+    if (prior && prior.type !== "blob") {
+      throw new Error(`${JSON.stringify(path)} is a ${prior.type === "tree" ? "directory" : "submodule"}, not a file`);
+    }
+    if (!change.mode && prior?.mode === "120000") {
+      throw new Error(`${JSON.stringify(path)} is a symlink; pass mode to retarget ("120000") or replace it`);
+    }
+    const file = { path: name, mode: change.mode ?? (prior?.mode === "100755" ? "100755" : "100644"), type: "blob" };
+    if (change.kind === "text") {
+      entries.set(name, { ...file, content: change.content });
+    } else {
+      const blob = await gh(ctx, "POST", `${repo}/git/blobs`, {
+        body: { content: change.content_base64, encoding: "base64" },
+      });
+      entries.set(name, { ...file, sha: objectId(blob.sha, "GitHub's blob SHA") });
+    }
+  }
+  if (entries.size === 0) return null;
+  // Git orders a directory as if its name ended in a slash.
+  const key = (entry: { path: string; type: string }): string => entry.path + (entry.type === "tree" ? "/" : "");
+  const tree = [...entries.values()].sort((a, b) => (key(a) < key(b) ? -1 : 1));
+  const created = await gh(ctx, "POST", `${repo}/git/trees`, { body: { tree } });
+  return objectId(created.sha, "GitHub's tree SHA");
+}
+
+/** The commit a branch points to, or `null` when the branch does not exist. */
+async function branchHead(ctx: Ctx, repo: string, branch: string): Promise<string | null> {
+  const ref = await gh(ctx, "GET", `${repo}/git/ref/heads/${filePath(branch)}`, { nullable: true });
+  if (ref === null) return null;
+  if (ref.ref !== `refs/heads/${branch}`) throw new Error(`GitHub returned another ref for ${JSON.stringify(branch)}`);
+  return objectId(ref.object?.sha, "GitHub's branch head");
+}
+
+/**
+ * Commit file changes to a branch without a checkout. GitHub signs the commit, so the token must
+ * belong to a GitHub App installation; commits made with a personal token are not signed and are
+ * refused. The commit has one parent, `parent_sha`, and only `changes` differ from it: each is
+ * `{ path, kind: "text", content }`, `{ path, kind: "binary", content_base64 }` (both take the
+ * complete new file and an optional `mode`) or `{ path, kind: "remove" }`. To turn a file into a
+ * directory, or the reverse, also list the removal of what was there.
+ *
+ * `repo` is `"owner/name"` and `branch` a short name such as `fix/typo`. Pass the branch's current
+ * head as `expected_branch_head` to update it (normally the same as `parent_sha`), or `null` to
+ * create it. The branch moves only if it is still in that state and only forward: a deleted branch
+ * is not recreated, an existing one is not overwritten, and there is no force option.
+ *
+ * Returns `{ commit_sha, tree_sha, verified, ref_status, branch_head, ref_error }`. The commit is
+ * published only when `ref_status` is `confirmed`; otherwise look at the branch's history before
+ * trying again. An error means the branch was not updated, except when the call timed out: then
+ * check the branch too. Open the pull request with `create_pr`.
+ */
+export async function create_verified_commit(
+  args: {
+    repo: string;
+    branch: string;
+    message: string;
+    parent_sha: string;
+    expected_branch_head: string | null;
+    changes: CommitChange[];
+  },
+  ctx: Ctx,
+): Promise<VerifiedCommitReceipt> {
+  const repo = repoPath(args.repo);
+  const branch = branchName(args.branch);
+  const message = required(args.message, "message");
+  if (/\p{Cs}/u.test(message)) throw new Error("message is not valid Unicode");
+  const parent = objectId(args.parent_sha, "parent_sha");
+  const expected =
+    args.expected_branch_head === null ? null : objectId(args.expected_branch_head, "expected_branch_head (or null)");
+  const plan = planChanges(args.changes, ctx);
+
+  const { node_id: repositoryId } = await gh(ctx, "GET", repo);
+  if (typeof repositoryId !== "string" || !repositoryId) throw new Error("GitHub returned no repository node_id");
+  const current = await branchHead(ctx, repo, branch);
+  if (current !== expected) {
+    throw new Error(`branch ${branch} is at ${current ?? "no commit (absent)"}, expected ${expected ?? "it to be absent"}`);
+  }
+  const base = await gh(ctx, "GET", `${repo}/git/commits/${parent}`);
+  const baseTree = objectId(base.tree?.sha, "GitHub's parent tree SHA");
+  const tree = (await writeTree(ctx, repo, baseTree, plan, "")) ?? EMPTY_TREE;
+  if (tree === baseTree) throw new Error("nothing to commit: the changes match parent_sha");
+
+  // GitHub signs only when it chooses the author and committer itself, so send neither.
+  const created = await gh(ctx, "POST", `${repo}/git/commits`, { body: { message, tree, parents: [parent] } });
+  const sha = objectId(created.sha, "GitHub's commit SHA");
+  const commit = await gh(ctx, "GET", `${repo}/git/commits/${sha}`);
+  if (commit.verification?.verified !== true) {
+    const reason = commit.verification?.reason ?? "unknown";
+    throw new Error(`GitHub did not verify commit ${sha} (${reason}); branch ${branch} was not updated`);
+  }
+  if (
+    commit.sha !== sha ||
+    commit.tree?.sha !== tree ||
+    commit.parents?.length !== 1 ||
+    commit.parents[0].sha !== parent ||
+    commit.message !== message
+  ) {
+    throw new Error(`commit ${sha} differs from the one requested; branch ${branch} was not updated`);
+  }
+
+  // From here the branch may have moved whatever the response says, so report what it points to
+  // instead of throwing.
+  let refError: string | undefined;
+  try {
+    const result = await gh(ctx, "POST", "/graphql", {
+      body: {
+        query: UPDATE_REFS,
+        variables: {
+          input: {
+            repositoryId,
+            refUpdates: [
+              { name: `refs/heads/${branch}`, beforeOid: expected ?? ZERO_OID, afterOid: sha, force: false },
+            ],
+          },
+        },
+      },
+    });
+    if (result.errors?.length || !result.data?.updateRefs) {
+      const details = (result.errors ?? []).map((error: any) => error?.message).filter(Boolean).join("; ");
+      refError = `GitHub rejected the branch update: ${details || "no result"}`;
+    }
+  } catch (error) {
+    refError = String((error as Error)?.message ?? error);
+  }
+  const receipt = { commit_sha: sha, tree_sha: tree, verified: true as const };
+  try {
+    const head = await branchHead(ctx, repo, branch);
+    if (head === sha) return { ...receipt, ref_status: "confirmed", branch_head: head };
+    return { ...receipt, ref_status: head === null ? "absent" : "different", branch_head: head, ref_error: refError };
+  } catch (error) {
+    return { ...receipt, ref_status: "unknown", ref_error: refError ?? String((error as Error)?.message ?? error) };
+  }
+}
+
 // ---- pulls ----
 
 // Pull requests: listing, inspecting, creating, updating, merging, diffs, files, checks and
@@ -913,7 +1200,8 @@ export async function get_pr(
 /**
  * Open a pull request as `{ pull_request }`. `head` is the branch with the commits: `"branch"` for
  * a branch in this repository, `"owner:branch"` for a fork. The head branch must already be
- * pushed; this does not create, commit or upload anything, and a missing branch fails with 422.
+ * pushed (`create_verified_commit` can do that); this does not create, commit or upload anything,
+ * and a missing branch fails with 422.
  * `base` is the branch to merge into (such as `main`). `draft: true` opens it as a draft.
  * `maintainer_can_modify` (default true) lets maintainers of the base repository push to a fork's
  * head branch. `body` is Markdown; you may pass `Closes #123` to link issues.
