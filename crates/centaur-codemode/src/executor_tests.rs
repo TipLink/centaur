@@ -48,6 +48,12 @@ export async function save_and_read(args: { path: string; text: string }, ctx: C
   const content = await ctx.files.readText(info.path);
   return { path: info.path, content };
 }
+
+/** Inspect the current call's input. */
+export async function inspect_input(args: {}, ctx: Ctx): Promise<string> {
+  if (!ctx.files) throw new Error("no files");
+  return ctx.files.readText("generated.png");
+}
 "#;
 
 const OTHER: &str = r#"
@@ -558,4 +564,39 @@ async fn signed_connector_grants_and_executor_policy_survive_reload() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let fx = executor().await;
+    let token = fx.token("prn_a", ToolPolicy::default());
+    let path = "/v1/exec/images";
+    let input = STANDARD.encode(b"fixture image");
+    let body = json!({
+        "code":"return await tools.demo.inspect_input({});", "cell_id":"i1",
+        "preview_image":"generated.png", "generated_png":input,
+    });
+    assert_eq!(fx.post(path, None, body.clone()).await.0, 401);
+    let (status, reply) = fx.post(path, Some(&token), body.clone()).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["result"], "fixture image");
+    assert_eq!(reply["preview"], input);
+    assert!(reply["logs"].as_array().unwrap().is_empty());
+    for name in ["generated.png", "../generated.png", "/etc/hosts"] {
+        let body = json!({"code":"return 42", "cell_id":"i2","preview_image":name});
+        let (status, reply) = fx.post(path, Some(&token), body).await;
+        assert_eq!(status, 200);
+        assert_eq!(reply["result"], 42);
+        assert!(reply["preview"].is_null());
+        assert!(!reply.to_string().contains("codemode-cell-"));
+    }
+    let mut bad = body;
+    bad["generated_png"] = json!("not base64");
+    assert_eq!(fx.post(path, Some(&token), bad).await.0, 400);
+    let denied = fx.token("prn_b", ToolPolicy::from_allowlist(Vec::new()));
+    let body = json!({"code":"return await tools.demo.inspect_input({});", "cell_id":"i3","preview_image":"generated.png","generated_png":input});
+    let (_, reply) = fx.post(path, Some(&denied), body).await;
+    assert_eq!(reply["ok"], false);
+    assert!(reply["preview"].is_null());
 }

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
-  "result_tree": "0de85b157d40e0afba328989402b26d7662d8375",
+  "result_tree": "90848b665e30ed24478be23ed6cb1aa2af099c09",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -219,6 +219,10 @@
     {
       "file": "0055-discover-available-skills.patch",
       "sha256": "398ab031ae836d0e97607b623a82cd3c74e49a8ed55ccbb9e6e8dec317e7c783"
+    },
+    {
+      "file": "0056-astra-images.patch",
+      "sha256": "1208614aa5b9cf3abc8cf51f9b664d922039d64033fe1c60a83f176e3bae5248"
     }
   ]
 }
