@@ -953,6 +953,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn user_message_acknowledges_only_admitted_slack_images() {
+        let (brain, _, bodies) = brain_with_cells(None).await;
+        let thread = "slack:T:C:images";
+        let (token, _) = brain.token(thread, now());
+        let png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
+        let turn = json!({
+            "request_id":"exe_pic", "tool_token":token,
+            "input_line":{"type":"user", "thread_key":thread, "message":{"content":[
+                {"type":"attachment","fileId":"F1","mimeType":"image/png","dataBase64":png},
+                {"type":"attachment","fileId":"F2","mimeType":"image/png","fetchError":"missing"},
+                {"type":"attachment","fileId":"F3","mimeType":"application/pdf","dataBase64":"AQ=="},
+                {"type":"text","text":"Describe these."}
+            ]}},
+            "metadata":{"image_file_ids":["F4"]}
+        });
+        assert_eq!(brain.submit_body(thread, turn).await.1["created"], true);
+        let stream = events(&brain, thread, "exe_pic").await;
+        let first = stream.split_once("\n\n").unwrap().0;
+        assert!(first.contains("event: session.user_message"));
+        assert!(first.contains(r#""image_file_ids":["F1"]"#));
+        assert!(!first.contains(png));
+        assert!(stream.contains("event: session.execution_completed"));
+        assert!(
+            bodies.lock().unwrap()[0]
+                .to_string()
+                .contains("input_image")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn user_message_replays_once_with_only_public_fields() {
         let (brain, _, _) = brain_with_cells(None).await;
         let thread = "app:user:prn_ada:one";

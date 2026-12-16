@@ -2317,9 +2317,7 @@ async function syncThreadMessageToSession(
   const state = (await thread.state) ?? {}
   const messageIds = new Set(state.forwardedMessageIds ?? [])
   const executedMessageIds = new Set(state.executedMessageIds ?? [])
-  // Thread attachments a completed turn gave the sandbox the session was in.
   const attachmentsProvided = state.attachmentsProvided ?? undefined
-  const attachmentsProvidedMessageIds = new Set(attachmentsProvided?.messageIds ?? [])
   const shouldStartExecution =
     input.mode === 'execute' && state.activeExecution !== true && !executedMessageIds.has(message.id)
   const shouldRefreshThreadContext = shouldStartExecution && isSlackThreadReply(message)
@@ -2609,7 +2607,8 @@ async function syncThreadMessageToSession(
               thread.adapter,
               input.options,
               message,
-              attachmentsProvidedMessageIds
+              serializedMessage,
+              attachmentsProvided
             )
           )
         : await withSlackApiTimeout(input.options, 'collect initial thread context', () =>
@@ -2699,10 +2698,7 @@ async function syncThreadMessageToSession(
     trace
   }
 
-  // The thread context names the attachments in `attachmentsProvided` as held
-  // by that sandbox instead of sending them. When the session is not in that
-  // sandbox any more its files are gone, so fetch every thread attachment and
-  // send it with this turn.
+  // After a harness switch or sandbox loss, the new destination needs the bytes.
   const sendAllThreadAttachments = async (): Promise<void> => {
     const named = forwardInput.executeContextMessages
     if (!named || !namesProvidedAttachments(named)) return
@@ -2711,14 +2707,14 @@ async function syncThreadMessageToSession(
       const refreshed = await withSlackApiTimeout(
         input.options,
         'collect thread attachments for a new sandbox',
-        () => collectSlackThreadContext(thread.adapter, input.options, message)
+        () => collectSlackThreadContext(thread.adapter, input.options, message, serializedMessage)
       )
       for (const item of refreshed) {
         if (item.id === serializedMessage.id) copyMessageTextFields(item, serializedMessage)
       }
       forwardInput.executeContextMessages = refreshed
     } catch (error) {
-      // Not sent, then, but not described as files this sandbox has either.
+      // Do not claim the new harness received a file we could not fetch.
       forwardInput.executeContextMessages = withoutProvidedAttachments(named)
       traceWarn(input.options, 'slackbotv2_forward_sandbox_attachments_degraded', trace, {
         error: errorMessage(error),
@@ -2727,34 +2723,36 @@ async function syncThreadMessageToSession(
     }
   }
 
-  // The messages whose attachments this turn's execution was given in full.
-  // They are recorded as provided only when the turn's events show the
-  // harness completed a turn on them (`commitAttachmentsDelivered`): until
-  // then the request is only queued, and the sandbox, the dispatch or the
-  // turn can still fail.
-  let attachmentMessageIdsSent: string[] = []
+  // Only a successful turn can confirm the keys of this execution's own input.
+  let attachmentKeysSent: string[] = []
 
-  // The harness in `sandboxId` completed a turn on this execution's input, so
-  // that sandbox holds the attachments it carried. Whatever was
-  // recorded for another sandbox is dropped: the session is not in it now.
-  const commitAttachmentsDelivered = async (sandboxId: string): Promise<void> => {
+  const commitAttachmentsDelivered: NonNullable<ForwardSessionInput['onInputDelivered']> = async delivery => {
     try {
       const latest = (await thread.state) ?? {}
       const turn = { executionId: forwardInput.executionId, messageId: serializedMessage.id }
       if (!ownsThreadExecution(latest, turn)) return
       const recorded = latest.attachmentsProvided ?? undefined
-      const held = recorded?.sandboxId === sandboxId ? recorded.messageIds : []
-      const added = attachmentMessageIdsSent.filter(id => !held.includes(id))
-      if (added.length === 0 && (!recorded || recorded.sandboxId === sandboxId)) return
-      const messageIds = [...held, ...added].slice(-1000)
-      await thread.setState({
-        attachmentsProvided: messageIds.length > 0 ? { messageIds, sandboxId } : null
-      })
-      traceLog(input.options, 'slackbotv2_forward_attachments_delivered', trace, {
-        added_message_count: added.length,
-        provided_message_count: messageIds.length,
-        sandbox_replaced: recorded !== undefined && recorded.sandboxId !== sandboxId
-      })
+      const brain = 'imageFileIds' in delivery
+      if (brain !== (forwardInput.metadataHarnessType === 'nanocode')) return
+      const same = brain ? !!recorded?.imageFileIds : recorded?.sandboxId === delivery.sandboxId
+      const held = same ? recorded?.imageFileIds ?? recorded?.messageIds ?? [] : []
+      const added = attachmentKeysSent.filter(key =>
+        !held.includes(key) && (!brain || delivery.imageFileIds.includes(key))
+      )
+      if (added.length === 0 && (!recorded || same)) return
+      const keys = [...new Set([...held, ...added])].slice(-1000)
+      const provided = brain
+        ? { imageFileIds: keys }
+        : { messageIds: keys, sandboxId: delivery.sandboxId }
+      await thread.setState({ attachmentsProvided: keys.length > 0 ? provided : null })
+      traceLog(input.options, 'slackbotv2_forward_attachments_delivered', trace, brain
+        ? { added_image_count: added.length, provided_image_count: keys.length }
+        : {
+            added_message_count: added.length,
+            provided_message_count: keys.length,
+            sandbox_replaced: recorded !== undefined && !same
+          }
+      )
     } catch (error) {
       // Unrecorded attachments are only sent again with the next turn.
       traceWarn(input.options, 'slackbotv2_forward_attachments_delivered_failed', trace, {
@@ -2893,7 +2891,7 @@ async function syncThreadMessageToSession(
 
   const commitExecutionStarted = async (
     execution: SlackbotV2ExecuteSessionResponse,
-    attachmentMessageIds: string[]
+    attachmentKeys: string[]
   ): Promise<void> => {
     const latest = (await thread.state) ?? {}
     const latestExecutedMessageIds = new Set(latest.executedMessageIds ?? [])
@@ -2901,7 +2899,7 @@ async function syncThreadMessageToSession(
     // Empty unless api-rs runs this very request. It runs the first one it
     // persisted for a message, so a retry, a recovered pending turn or a
     // redelivery can find an earlier request there with other attachments.
-    attachmentMessageIdsSent = attachmentMessageIds
+    attachmentKeysSent = attachmentKeys
     const steeringReactionAck = input.steeringReactionAck
     forwardInput.executionId = execution.execution_id
     await bindPromptSuggestionExecution(
@@ -3030,7 +3028,7 @@ async function syncThreadMessageToSession(
           || (input.proactive === true && proactiveMuted(latest))
         return !stoppedBeforeExecute
       },
-      onExecutionStarted: async (execution, attachmentMessageIds) => {
+      onExecutionStarted: async (execution, attachmentKeys) => {
         // Prefer the effective model/reasoning reported by the API/brain over
         // pre-execution estimates (e.g. principal default bots or brain defaults).
         if (responseContextParams && (execution.model || execution.reasoning)) {
@@ -3046,14 +3044,15 @@ async function syncThreadMessageToSession(
                 : responseContextParams.provider
           }
         }
-        await commitExecutionStarted(execution, attachmentMessageIds)
+        await commitExecutionStarted(execution, attachmentKeys)
       },
       onMessagesAppended: commitMessagesAppended,
       onSessionCreated: async outcome => {
-        // A sandbox keeps its id while it lives, paused or not. Unless api-rs
-        // found that same sandbox still there, this turn runs in one that was
-        // never given the files.
-        if (outcome.harnessSwitched || outcome.sandboxId !== attachmentsProvided?.sandboxId) {
+        // Trust only the harness returned by the API, never the channel default.
+        const sameDestination = attachmentsProvided?.imageFileIds
+          ? outcome.harnessType === 'nanocode'
+          : outcome.sandboxId === attachmentsProvided?.sandboxId
+        if (outcome.harnessSwitched || !sameDestination) {
           await sendAllThreadAttachments()
         }
         const fallbackNotice = personaFallbackNotice(
@@ -5420,22 +5419,23 @@ function isSlackThreadReply(message: ChatMessage): boolean {
 }
 
 /**
- * The thread up to the current message. Attachments of the messages in
- * `attachmentsProvidedMessageIds` are named but not fetched: an earlier turn
- * gave them to the session's sandbox, and a thread is otherwise downloaded
- * and sent again in full on every reply.
+ * Always carry fresh uploads. For earlier messages the sandbox owns all
+ * attachments of a delivered message, the brain only the images it confirmed.
  */
 async function collectSlackThreadContext(
   adapter: Adapter,
   options: SlackbotV2Options,
   currentMessage: ChatMessage,
-  attachmentsProvidedMessageIds: ReadonlySet<string> = new Set()
+  serializedMessage: SlackbotV2ApiMessage,
+  provided?: SlackbotV2ThreadState['attachmentsProvided']
 ): Promise<SlackbotV2ApiMessage[]> {
+  const messagesOnDisk = new Set(provided?.messageIds)
+  const imagesInHistory = provided?.imageFileIds ? new Set(provided.imageFileIds) : undefined
   const raw = slackRawRecord(currentMessage)
   const channel = stringField(raw.channel)
   const threadTs = stringField(raw.thread_ts)
   const currentTs = stringField(raw.ts) || currentMessage.id
-  if (!channel || !threadTs) return [await serializeMessage(currentMessage, options)]
+  if (!channel || !threadTs) return [serializedMessage]
 
   const messages: SlackbotV2ApiMessage[] = []
   let cursor: string | undefined
@@ -5454,7 +5454,7 @@ async function collectSlackThreadContext(
     for (const rawMessage of slackMessages) {
       const message = rawMessage as Record<string, unknown>
       const messageTs = stringField(message.ts)
-      if (!messageTs || compareSlackTs(messageTs, currentTs) > 0) continue
+      if (!messageTs || compareSlackTs(messageTs, currentTs) >= 0) continue
       if (isSelfSlackBotMessage(options, message)) continue
       messages.push(
         await slackApiMessageFromSlack(
@@ -5462,20 +5462,20 @@ async function collectSlackThreadContext(
           options,
           message,
           currentMessage,
-          messageTs !== currentTs && attachmentsProvidedMessageIds.has(messageTs)
+          messagesOnDisk.has(messageTs) ? 'sandbox' : imagesInHistory
         )
       )
     }
     cursor = response.nextCursor
   } while (cursor)
 
-  const currentIndex = messages.findIndex(message => message.id === currentMessage.id)
-  const serializedCurrent = await serializeMessage(currentMessage, options)
-  if (currentIndex >= 0) {
-    messages[currentIndex] = serializedCurrent
-  } else {
-    messages.push(serializedCurrent)
-  }
+  // The execute input already includes this reply. Keep the independent
+  // transcript fetch on failure, but never re-download a successful upload.
+  messages.push(
+    serializedMessage.attachments.some(file => file.fetchError)
+      ? await serializeMessage(currentMessage, options)
+      : serializedMessage
+  )
   return messages
 }
 
@@ -5484,7 +5484,7 @@ async function slackApiMessageFromSlack(
   options: SlackbotV2Options,
   message: Record<string, unknown>,
   currentMessage: ChatMessage,
-  attachmentsAlreadyProvided = false
+  attachmentsAlreadyProvided?: 'sandbox' | ReadonlySet<string>
 ): Promise<SlackbotV2ApiMessage> {
   const rawCurrent = slackRawRecord(currentMessage)
   const id = stringField(message.ts) || randomUUID()
@@ -5532,7 +5532,7 @@ async function slackApiAttachmentsFromFiles(
   message: Record<string, unknown>,
   rawCurrent: Record<string, unknown>,
   threadId: string,
-  alreadyProvided = false
+  alreadyProvided?: 'sandbox' | ReadonlySet<string>
 ): Promise<SlackbotV2ApiAttachment[]> {
   const channelContext = slackAttachmentChannelContext(message, rawCurrent, threadId)
   const files = slackFiles(message).filter(
@@ -5547,11 +5547,15 @@ async function slackApiAttachmentsFromFiles(
   const attachments: SlackbotV2ApiAttachment[] = []
   for (const file of files.slice(0, MAX_SLACK_MESSAGE_ATTACHMENTS)) {
     const attachment = slackFileAttachment(options, file, teamId)
-    attachments.push(
-      alreadyProvided
-        ? attachmentAlreadyProvided(attachment)
-        : await serializeAttachment(attachment, options)
-    )
+    if (alreadyProvided === 'sandbox') {
+      attachments.push(attachmentAlreadyProvided(attachment))
+    } else if (
+      attachment.type === 'image' && !file.is_external && alreadyProvided?.has(stringField(file.id))
+    ) {
+      attachments.push(attachmentAlreadyProvided(attachment, 'brain'))
+    } else {
+      attachments.push(await serializeAttachment(attachment, options))
+    }
   }
   if (files.length > MAX_SLACK_MESSAGE_ATTACHMENTS) {
     attachments.push({

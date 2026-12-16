@@ -380,12 +380,13 @@ export type SlackbotV2ThreadState = {
    */
   activeTurnMessageId?: string | null
   /**
-   * The sandbox a turn that succeeded gave thread attachments to, and the
-   * thread messages whose attachments it holds in full. A later turn in the same
-   * sandbox names those attachments without fetching them again. Null clears
-   * persisted state.
+   * A successful sandbox turn holds whole messages on disk. A brain turn
+   * acknowledges individual images in this thread's model history.
    */
-  attachmentsProvided?: { messageIds: string[]; sandboxId: string } | null
+  attachmentsProvided?:
+    | { messageIds: string[]; sandboxId: string; imageFileIds?: never }
+    | { imageFileIds: string[]; sandboxId?: never; messageIds?: never }
+    | null
   executedMessageIds?: string[]
   forwardedMessageIds?: string[]
   /** Last thread-level harness selected by Slack flags. Null clears persisted state. */
@@ -501,13 +502,10 @@ export type ForwardSessionInput = {
   onEventId(eventId: number): void
   ownsRender?(): Promise<boolean>
   /**
-   * Called, and awaited, when the execution's events show that the harness in
-   * sandbox `sandboxId` took the execute input and completed a turn on it
-   * successfully. An accepted execute request does not show that: api-rs
-   * readies the sandbox and sends the input afterwards, and either can fail.
-   * A turn that failed or was interrupted does not either.
+   * Report the destination only after successful completion. Acceptance
+   * alone does not prove delivery.
    */
-  onInputDelivered?(sandboxId: string): Promise<void>
+  onInputDelivered?(delivery: { sandboxId: string } | { imageFileIds: string[] }): Promise<void>
   openStream: boolean
   threadId: string
   trace?: SlackbotV2Trace

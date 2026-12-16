@@ -2182,6 +2182,96 @@ describe('slackbotv2', () => {
       return sent
     }
 
+    it('reuses only acknowledged images on successful brain turns', async () => {
+      bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
+      const parent = await threadWithScreenshot()
+      const key = threadKey(parent.ts)
+      codexApi.autoRespond = false
+      const unconfirmed = ['failed', 'cancelled', 'other', 'omitted', 'steer', 'duplicate'] as const
+      const turn = async (reason?: typeof unconfirmed[number]) => {
+        const index = codexApi.executes.length
+        const downloads = slackApi.fileDownloadRequestCount()
+        codexApi.queueCreateResponse({ harness_type: 'nanocode' })
+        if (reason === 'duplicate') codexApi.queueExecuteResponse({ created: false })
+        const mention = await sendMessage(`<@${BOT_USER_ID}> review ${index}`, { threadTs: parent.ts })
+        await waitFor(() => codexApi.eventRequests.length === index + 1, 3000)
+        const executionId = codexApi.eventRequests[index]!.executionId!
+        codexApi.emitSessionEvent(key, 'session.user_message', {
+          execution_id: reason === 'other' ? 'another-turn' : executionId,
+          steered: reason === 'steer',
+          image_file_ids: reason === 'omitted' ? [] : ['F-thread-context-once']
+        }, executionId)
+        if (reason === 'failed') {
+          codexApi.emitSessionEvent(key, 'session.execution_failed', { error: 'failed' }, executionId)
+        } else if (reason === 'cancelled') {
+          codexApi.emitSessionEvent(key, 'session.execution_cancelled', { execution_id: executionId }, executionId)
+        } else {
+          codexApi.emitOutputLines(key, sampleCodexOutputLines('Finished.'), executionId)
+        }
+        await mention.finished()
+        const line = executeInput(index)
+        expect(line).toContain('file_id=F-thread-context-once')
+        expect(line).not.toContain(ATTACHMENT_ALREADY_PROVIDED)
+        const sent = line.includes(`"dataBase64":"${imageBase64}"`)
+        expect(slackApi.fileDownloadRequestCount() > downloads).toBe(sent)
+        return sent
+      }
+      for (const reason of unconfirmed) {
+        expect(await turn(reason)).toBe(true)
+        expect(await attachmentsProvided(parent)).toBeUndefined()
+      }
+      expect(await turn()).toBe(true)
+      expect(await turn()).toBe(false)
+      expect(await turn()).toBe(false)
+      expect(codexApi.creates.every(create => !create.body.check_sandbox)).toBe(true)
+
+      // A switch to a sandbox needs the actual bytes even in the same Slack thread.
+      codexApi.autoRespond = true
+      codexApi.sandboxId = 'sbx-new'
+      codexApi.queueCreateResponse({ harness_switched: true, harness_type: 'codex' })
+      expect(await turnSendsScreenshot(parent, 'in the new harness')).toBe(true)
+    })
+
+    it('carries new files from a partially delivered message and always carries a fresh upload', async () => {
+      bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
+      codexApi.autoRespond = false
+      const parent = await postUserMessage('Inspect these two images.')
+      const file = {
+        id: 'F1', mimetype: 'image/png', name: 'shot.png', size: 16,
+        url_private: 'https://files.slack.com/files/captured.png'
+      }
+      slackApi.addFileToMessage(CHANNEL_ID, parent.ts, file)
+      slackApi.addFileToMessage(CHANNEL_ID, parent.ts, { ...file, id: 'F2', url_private: '' })
+      const key = threadKey(parent.ts)
+      codexApi.queueCreateResponse({ harness_type: 'nanocode' })
+      const first = await sendMessage(`<@${BOT_USER_ID}> inspect`, { threadTs: parent.ts })
+      await waitFor(() => codexApi.eventRequests.length === 1, 3000)
+      const executionId = codexApi.eventRequests[0]!.executionId!
+      codexApi.emitSessionEvent(key, 'session.user_message', {
+        execution_id: executionId, image_file_ids: ['F1', 'F3']
+      }, executionId)
+      codexApi.emitSessionEvent(key, 'session.execution_completed', { result_text: 'Done.' }, executionId)
+      await first.finished()
+      expect(await attachmentsProvided(parent)).toEqual({ imageFileIds: ['F1'] })
+
+      // The same message gains another image. A receipt without bytes never counts.
+      slackApi.addFileToMessage(CHANNEL_ID, parent.ts, { ...file, id: 'F3' })
+      codexApi.autoRespond = true
+      codexApi.queueCreateResponse({ harness_type: 'nanocode' })
+      const text = `<@${BOT_USER_ID}> inspect again`
+      const reply = await postUserMessage(text, parent.ts)
+      slackApi.addFileToMessage(CHANNEL_ID, reply.ts, file)
+      const downloads = slackApi.fileDownloadRequestCount()
+      const second = await deliverEvent({
+        type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
+        ts: reply.ts, thread_ts: parent.ts, text, files: [file]
+      })
+      await second.finished()
+      const parts = JSON.parse(executeInput(1)).message.content as Array<{ fileId?: string }>
+      expect(parts.flatMap(part => part.fileId ?? [])).toEqual(['F3', 'F1'])
+      expect(slackApi.fileDownloadRequestCount() - downloads).toBe(2)
+    })
+
     it('sends an earlier thread attachment to the sandbox once, not with every reply', async () => {
       codexApi.sandboxId = 'sbx-1'
       const parent = await threadWithScreenshot()
