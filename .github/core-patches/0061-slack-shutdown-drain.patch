@@ -1,0 +1,178 @@
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 696ad4ca768ee54d05c2260e149322842ef538f4..c89db6d25ececb105addf5ce292bf1e03d721d30 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -868,7 +868,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+   app.post('/api/slack/commands', handleSlackWebhook)
+ 
+   if (options.recoverRenderObligationsOnStart !== false) {
+-    scheduleRenderObligationRecovery(chat, state, options, stateConnected, steeringReactions)
++    // Startup recovery can render and advance a queue without a webhook.
++    requestContext.run({ waitUntil: background.track }, () =>
++      scheduleRenderObligationRecovery(chat, state, options, stateConnected, steeringReactions)
++    )
+   }
+ 
+   return { app, chat, drain: background.drain }
+@@ -4997,8 +5000,8 @@ async function* streamError(error: unknown): AsyncIterable<SlackbotV2RendererSou
+ }
+ 
+ /**
+- * Work started by Slack webhooks: handoffs and the live renders and retries
+- * they schedule (via requestContext). Drained on shutdown.
++ * Webhook handoffs, startup recovery and the renders and retries they
++ * schedule via requestContext. Drained on shutdown.
+  */
+ function createBackgroundWork() {
+   const pending = new Set<Promise<unknown>>()
+diff --git a/services/slackbotv2/src/server.ts b/services/slackbotv2/src/server.ts
+index 2a50cf789c1dc456843ee67b1936f9dc52418bf5..f35ef899440b925f0572e7054799b6a07dd2acaa 100644
+--- a/services/slackbotv2/src/server.ts
++++ b/services/slackbotv2/src/server.ts
+@@ -6,6 +6,7 @@ import {
+   type SlackbotV2Options
+ } from './index'
+ import { createBotRegistry } from './bot-registry'
++import { drainForShutdown } from './shutdown'
+ import { parseChannelDefaults } from './channel-defaults'
+ import { parseChannelUserPolicy } from './channel-user-policy'
+ import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
+@@ -191,9 +192,8 @@ console.log(
+ // Kubernetes removes a terminating pod from its Service while SIGTERM is
+ // delivered, so keep accepting requests for a moment before draining.
+ const SHUTDOWN_LINGER_MS = 5_000
+-// How long SIGTERM then waits for in-flight replies; linger plus drain stays
+-// under the pod's termination grace period (30s by default). A reply still
+-// running then is recovered by the next process from its render obligation.
++// Budget after linger for HTTP handoffs and replies. An unfinished reply
++// needs a recovery scan after its render obligation is recorded.
+ const shutdownDrainMs = numberEnv('SLACKBOTV2_SHUTDOWN_DRAIN_MS', 20_000)
+ let shuttingDown = false
+ const shutdown = async (signal: string): Promise<void> => {
+@@ -201,13 +201,7 @@ const shutdown = async (signal: string): Promise<void> => {
+   shuttingDown = true
+   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
+   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
+-  const [defaultUnfinished, botsUnfinished] = await Promise.all([
+-    drain(shutdownDrainMs),
+-    botRegistry.drain(shutdownDrainMs)
+-  ])
+-  const unfinished = defaultUnfinished + botsUnfinished
+-  // Lets requests still in progress send their responses.
+-  await server.stop()
++  const unfinished = await drainForShutdown(server, drain, botRegistry, shutdownDrainMs)
+   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })
+   process.exit(0)
+ }
+diff --git a/services/slackbotv2/src/shutdown.ts b/services/slackbotv2/src/shutdown.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e9ac9ff4603f2389691a5b5e8788dcb1410f6dc
+--- /dev/null
++++ b/services/slackbotv2/src/shutdown.ts
+@@ -0,0 +1,18 @@
++import type { BotRegistry } from './bot-registry'
++import type { SlackbotV2 } from './types'
++
++export async function drainForShutdown(
++  server: { stop(): Promise<void> },
++  drain: SlackbotV2['drain'],
++  registry: Pick<BotRegistry, 'stop' | 'drain'>,
++  timeoutMs: number
++): Promise<number> {
++  // An accepted webhook can still schedule a reply until its handler returns.
++  // Stop polling and finish those handoffs before checking either work queue.
++  const deadline = Date.now() + timeoutMs
++  registry.stop()
++  await server.stop()
++  const remaining = Math.max(0, deadline - Date.now())
++  const [primary, managed] = await Promise.all([drain(remaining), registry.drain(remaining)])
++  return primary + managed
++}
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 3c35f38f8ef22261f8d5b7548c6ae1dad494e48b..0e98e69446cce64f7392a38dfe48b0d4ff284d5d 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -32,6 +32,7 @@ import {
+   NON_SLACK_FILE_URL_ERROR
+ } from '../src/session-api'
+ import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
++import { drainForShutdown } from '../src/shutdown'
+ import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
+ import type { ProactivityRules } from '../src/proactivity-rules'
+ import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
+@@ -5364,29 +5365,45 @@ describe('slackbotv2', () => {
+     }
+   })
+ 
+-  it('drain waits for an in-flight reply to finish', async () => {
++  it('drains a reply started by an accepted webhook while the HTTP server is stopping', async () => {
+     codexApi.autoRespond = false
+     const parent = await postUserMessage('Context before a shutdown.')
+-    const mention = await sendMessage(`<@${BOT_USER_ID}> answer before exiting`, {
+-      threadTs: parent.ts
+-    })
+-    expect(mention.response.status).toBe(200)
+     const key = threadKey(parent.ts)
+-    await waitFor(() => codexApi.eventRequests.some(request => request.threadKey === key), 2000)
+-
++    const server = {
++      async stop() {
++        const mention = await sendMessage(`<@${BOT_USER_ID}> answer before exiting`, {
++          threadTs: parent.ts
++        })
++        expect(mention.response.status).toBe(200)
++      }
++    }
++    const registry = { stop() {}, drain: async () => 0 }
+     let unfinished: number | undefined
+-    const drained = bot.drain(5000).then(count => {
++    const drained = drainForShutdown(server, bot.drain, registry, 5000).then(count => {
+       unfinished = count
+     })
++    await waitFor(() => codexApi.eventRequests.some(request => request.threadKey === key), 2000)
+     await sleep(200)
+-    expect(unfinished).toBeUndefined()
+-
+-    codexApi.emitOutputLines(key, sampleCodexOutputLines('Answered before exiting.'))
++    try {
++      expect(unfinished).toBeUndefined()
++    } finally {
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Answered before exiting.'))
++    }
+     await drained
+     expect(unfinished).toBe(0)
+     expect(await threadText(parent.ts)).toContain('Answered before exiting.')
+   })
+ 
++  it('counts both drains without starting a second timeout after HTTP shutdown', async () => {
++    const server = { stop: async () => sleep(10) }
++    const drain = async (remaining: number) => {
++      expect(remaining).toBe(0)
++      return 1
++    }
++    const registry = { stop() {}, drain }
++    expect(await drainForShutdown(server, drain, registry, 1)).toBe(2)
++  })
++
+   it('abandons an obligation after repeated non-retryable recovery failures', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+@@ -6086,9 +6103,17 @@ describe('slackbotv2', () => {
+     })
+     await sharedState.appendToList('slackbotv2:render:index', key)
+ 
++    codexApi.autoRespond = false
+     bot = createTestBot({ state: sharedState })
+ 
+-    await waitFor(() => codexApi.executes.length === 1, 3000)
++    await waitFor(() => codexApi.eventRequests.some(request => request.threadKey === key), 3000)
++    try {
++      expect(await bot.drain(0)).toBeGreaterThan(0)
++    } finally {
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Executed request 1.'))
++    }
++    expect(await bot.drain(3000)).toBe(0)
++    expect(codexApi.executes).toHaveLength(1)
+     expect(JSON.stringify(codexApi.executes[0]?.body.input_lines)).toContain(
+       'answer me after the restart'
+     )
