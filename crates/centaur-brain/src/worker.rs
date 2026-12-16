@@ -467,6 +467,7 @@ impl Brain {
             .submit(
                 request_id,
                 turn.prompt,
+                turn.images,
                 &thread_ref.key,
                 steer,
                 requester,
@@ -718,6 +719,7 @@ impl Thread {
         &self,
         request_id: &str,
         prompt: Prompt,
+        images: blocks::ImageBudget,
         thread_key: &str,
         steer: bool,
         requester: Option<String>,
@@ -789,6 +791,12 @@ impl Thread {
             "execution_id": request_id, "thread_key": thread_key,
             "text": goal_text, "steered": false,
         });
+        if thread_key.starts_with("slack:") {
+            let files = images.confirmed_files(&prompt);
+            if !files.is_empty() {
+                payload["image_file_ids"] = json!(files);
+            }
+        }
         if let Some(id) = client_user_message_id {
             payload["client_user_message_id"] = json!(id);
         }

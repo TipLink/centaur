@@ -227,16 +227,16 @@ type ForwardSessionApiCallbacks = {
   /** Runs after append; returning false skips execute. */
   shouldExecute?(): Promise<boolean>
   /**
-   * `attachmentMessageIds` are the messages whose attachments the execution
-   * was given in full (`messageIdsWithAttachmentsInExecuteInput`). Empty
-   * unless api-rs says the execution runs this very request (`created`): it
+   * Sandbox keys identify fully supplied messages. Brain keys identify
+   * individual images to match against its receipt. Empty unless api-rs
+   * says the execution runs this very request (`created`): it
    * answers a repeated idempotency key with the execution of the first
    * request it persisted, which then runs that request's input, not this
    * one's.
    */
   onExecutionStarted?(
     execution: SlackbotV2ExecuteSessionResponse,
-    attachmentMessageIds: string[]
+    attachmentKeys: string[]
   ): Promise<void>
   onMessagesAppended?(result: { steering?: SlackbotV2AppendSteering }): Promise<void>
   onSessionCreated?(outcome: CreateSessionOutcome): Promise<void>
@@ -833,7 +833,9 @@ export async function forwardToSessionApi(
       sessionRequesterMessage(input),
       // Only a turn that leaves attachments out for the sandbox to already
       // hold needs to know that the sandbox is still there.
-      namesProvidedAttachments(input.executeContextMessages ?? [])
+      input.executeContextMessages?.some(item =>
+        item.attachments.some(file => file.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED)
+      )
     ),
     sessionApiTimeoutMs(options),
     'create session'
@@ -900,12 +902,15 @@ export async function forwardToSessionApi(
     execution_id: execution.execution_id,
     phase_ms: elapsedMs(executeStartedAtMs)
   })
-  await callbacks.onExecutionStarted?.(
-    execution,
-    execution.created === true
-      ? messageIdsWithAttachmentsInExecuteInput(executeMessage, input.executeContextMessages)
-      : []
-  )
+  let attachmentKeys: string[] = []
+  if (execution.created === true) {
+    attachmentKeys = input.metadataHarnessType === 'nanocode'
+      ? executableAttachments(executeMessage, input.executeContextMessages).flatMap(file =>
+          file.type === 'image' && file.fileId && file.dataBase64 && !file.fetchError ? [file.fileId] : []
+        )
+      : messageIdsWithAttachmentsInExecuteInput(executeMessage, input.executeContextMessages)
+  }
+  await callbacks.onExecutionStarted?.(execution, attachmentKeys)
   if (!input.openStream) return null
 
   return openSessionEventStream(options, input)
@@ -1156,7 +1161,7 @@ export async function openSessionEventStream(
       if (closed || (input.ownsRender && !(await input.ownsRender()))) return
     }
   }
-  const parsed = parseSessionEventStream(events(), input.onEventId, input.onInputDelivered)
+  const parsed = parseSessionEventStream(events(), input)
   return {
     [Symbol.asyncIterator]: () => ({
       next: () => parsed.next(),
@@ -1244,12 +1249,18 @@ export const ATTACHMENT_ALREADY_PROVIDED =
 
 /** Stands in for the bytes of an attachment a new sandbox was not given. */
 export const ATTACHMENT_NOT_FETCHED_FOR_SANDBOX =
-  'not sent: it could not be fetched again for this session\'s new sandbox'
+  'not sent: it could not be fetched again after the session changed'
 
-/** An attachment's description without its bytes, which the session's sandbox was given. */
-export function attachmentAlreadyProvided(attachment: Attachment): SlackbotV2ApiAttachment {
+const IMAGE_ALREADY_PROVIDED =
+  'image sent in an earlier turn of this conversation; use the file ID if needed'
+
+/** Leave the file reference in Slack context without fetching its bytes again. */
+export function attachmentAlreadyProvided(
+  attachment: Attachment,
+  destination: 'sandbox' | 'brain' = 'sandbox'
+): SlackbotV2ApiAttachment {
   return {
-    dataBase64Omitted: ATTACHMENT_ALREADY_PROVIDED,
+    dataBase64Omitted: destination === 'brain' ? IMAGE_ALREADY_PROVIDED : ATTACHMENT_ALREADY_PROVIDED,
     fetchMetadata: attachment.fetchMetadata,
     fileId: attachment.fetchMetadata?.fileId,
     height: attachment.height,
@@ -1263,7 +1274,10 @@ export function attachmentAlreadyProvided(attachment: Attachment): SlackbotV2Api
 }
 
 function isAttachmentAlreadyProvided(attachment: SlackbotV2ApiAttachment): boolean {
-  return !attachment.dataBase64 && attachment.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED
+  return !attachment.dataBase64 && (
+    attachment.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED ||
+    attachment.dataBase64Omitted === IMAGE_ALREADY_PROVIDED
+  )
 }
 
 /** Whether any attachment of `messages` is named as already provided. */
@@ -2756,18 +2770,30 @@ type ParsedSessionEvent = {
 
 async function* parseSessionEventStream(
   events: AsyncIterable<ParsedSessionEvent>,
-  onEventId: (eventId: number) => void,
-  onInputDelivered?: (sandboxId: string) => Promise<void>
+  { executionId, onEventId, onInputDelivered }: Pick<
+    ForwardSessionInput, 'executionId' | 'onEventId' | 'onInputDelivered'
+  >
 ): AsyncGenerator<SlackbotV2RendererSource, void> {
-  // The sandbox api-rs readied for this execution, which then gets its input.
   let sandboxId: string | undefined
+  let imageFileIds: string[] = []
   // Reported before the event that shows it is yielded, so the caller has
   // recorded the delivery by the time it sees the turn end.
   const inputDelivered = async (): Promise<void> => {
-    if (sandboxId) await onInputDelivered?.(sandboxId)
+    if (sandboxId) await onInputDelivered?.({ sandboxId })
+    else if (imageFileIds.length) await onInputDelivered?.({ imageFileIds })
   }
   for await (const event of events) {
     if (typeof event.id === 'number') onEventId(event.id)
+    if (event.event === 'session.user_message') {
+      const data = sessionEventData(event)
+      if (
+        executionId && isJsonObject(data) && data.execution_id === executionId &&
+        data.steered !== true && Array.isArray(data.image_file_ids)
+      ) {
+        imageFileIds = data.image_file_ids.filter((id): id is string => typeof id === 'string')
+      }
+      continue
+    }
     if (event.event === SESSION_SANDBOX_READY_EVENT) {
       sandboxId = rawSlackString(sessionEventData(event), 'sandbox_id')
       continue

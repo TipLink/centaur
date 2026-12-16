@@ -103,27 +103,45 @@ pub struct UserTurn {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub prompt: Prompt,
+    pub images: ImageBudget,
     pub goal_text: String,
     pub client_user_message_id: Option<String>,
 }
 
-#[derive(Default)]
-struct ImageBudget {
-    count: usize,
+#[derive(Debug, Default)]
+pub struct ImageBudget {
+    // Include unnamed images so the count covers every admitted input.
+    files: Vec<Option<String>>,
     base64_bytes: usize,
 }
 
 impl ImageBudget {
-    fn reserve(&mut self, base64_bytes: usize) -> Result<(), &'static str> {
-        if self.count >= MAX_IMAGES_PER_TURN {
+    fn reserve(&mut self, base64_bytes: usize, id: Option<&str>) -> Result<(), &'static str> {
+        if self.files.len() >= MAX_IMAGES_PER_TURN {
             return Err("per-turn image limit reached");
         }
         if self.base64_bytes.saturating_add(base64_bytes) > MAX_IMAGE_BASE64_BYTES_PER_TURN {
             return Err("per-turn image payload limit exceeded");
         }
-        self.count += 1;
+        self.files.push(id.map(sanitize_label));
         self.base64_bytes += base64_bytes;
         Ok(())
+    }
+
+    /// Preparation can replace an invalid image with text. In that case an
+    /// unconfirmed file should be sent again, never silently marked delivered.
+    pub fn confirmed_files(self, prepared: &Prompt) -> Vec<String> {
+        if !self.files.is_empty()
+            && let PromptInput::Content(items) = &prepared.instruction
+            && items
+                .iter()
+                .filter(|item| matches!(item, UserInput::Image { .. }))
+                .count()
+                == self.files.len()
+        {
+            return self.files.into_iter().flatten().collect();
+        }
+        Vec::new()
     }
 }
 
@@ -137,11 +155,12 @@ pub fn parse(line: &str) -> Result<Input, String> {
     let thread_key = string(&value, "thread_key");
     match kind {
         "user" => {
-            let (prompt, goal_text) = prompt(&value, thread_key.as_deref());
+            let (prompt, goal_text, images) = prompt(&value, thread_key.as_deref());
             Ok(Input::User(UserTurn {
                 model: string(&value, "model"),
                 reasoning: string(&value, "reasoning"),
                 prompt,
+                images,
                 goal_text,
                 client_user_message_id: string(&value, "client_user_message_id"),
             }))
@@ -192,7 +211,7 @@ fn slack_channel(thread_key: Option<&str>) -> Option<&str> {
     parts.find(|segment| matches!(segment.as_bytes().first(), Some(b'C' | b'G' | b'D')))
 }
 
-fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
+fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String, ImageBudget) {
     let parts = value
         .pointer("/message/content")
         .and_then(Value::as_array)
@@ -215,21 +234,23 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
                 }
             }
             Some("image") => match str_field(part, &["url", "image_url"]) {
-                Some(url) if url.starts_with("data:image/") => match budget.reserve(url.len()) {
-                    Ok(()) => {
-                        has_non_text = true;
-                        items.push(UserInput::Image {
-                            image_url: url.to_owned(),
-                            detail: None,
-                        });
-                        goal_parts.push("[image]".to_owned());
+                Some(url) if url.starts_with("data:image/") => {
+                    match budget.reserve(url.len(), None) {
+                        Ok(()) => {
+                            has_non_text = true;
+                            items.push(UserInput::Image {
+                                image_url: url.to_owned(),
+                                detail: None,
+                            });
+                            goal_parts.push("[image]".to_owned());
+                        }
+                        Err(reason) => {
+                            let note = format!("[image omitted: {reason}]");
+                            items.push(UserInput::Text { text: note.clone() });
+                            goal_parts.push(note);
+                        }
                     }
-                    Err(reason) => {
-                        let note = format!("[image omitted: {reason}]");
-                        items.push(UserInput::Text { text: note.clone() });
-                        goal_parts.push(note);
-                    }
-                },
+                }
                 Some(_) => {
                     let note = "[image omitted: remote image URLs are not supported]".to_owned();
                     items.push(UserInput::Text { text: note.clone() });
@@ -269,9 +290,9 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
             UserInput::Text { text } => Some(text),
             _ => None,
         });
-        return (Prompt::new(join_or_continue(texts)), goal_text);
+        return (Prompt::new(join_or_continue(texts)), goal_text, budget);
     }
-    (Prompt::content(items), goal_text)
+    (Prompt::content(items), goal_text, budget)
 }
 
 fn join_or_continue(parts: impl IntoIterator<Item = String>) -> String {
@@ -307,7 +328,7 @@ fn push_attachment(
     if let (Some(mime), Some(data)) = (image_mime(mime_type, name), data_base64) {
         let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
         if !cleaned.is_empty() {
-            match budget.reserve(cleaned.len()) {
+            match budget.reserve(cleaned.len(), file_id) {
                 Ok(()) => {
                     *has_non_text = true;
                     items.push(UserInput::Text {
@@ -705,12 +726,15 @@ mod tests {
     #[test]
     fn caps_images_per_turn() {
         let parts: Vec<_> = (0..=MAX_IMAGES_PER_TURN)
-            .map(|i| serde_json::json!({"type":"attachment","attachment_type":"image","name":format!("{i}.png"),"mimeType":"image/png","dataBase64":"AQID"}))
+            .map(|i| serde_json::json!({"type":"attachment","attachment_type":"image","name":format!("{i}.png"),"fileId":format!("F{i}"),"mimeType":"image/png","dataBase64":"AQID"}))
             .collect();
         let line = serde_json::json!({"type":"user","message":{"content":parts}}).to_string();
         let Input::User(turn) = parse(&line).unwrap() else {
             panic!("not a user turn")
         };
+        let confirmed = turn.images.confirmed_files(&turn.prompt);
+        assert_eq!(confirmed.len(), MAX_IMAGES_PER_TURN);
+        assert!(!confirmed.contains(&format!("F{MAX_IMAGES_PER_TURN}")));
         let PromptInput::Content(items) = turn.prompt.instruction else {
             panic!("expected content")
         };

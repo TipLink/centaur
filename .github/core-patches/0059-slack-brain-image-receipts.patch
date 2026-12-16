@@ -1,0 +1,801 @@
+diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
+index 91032c00b6c4ace3387f54589fb167926837107a..e69542646082dced269a7225f8e731bdebbbb1c7 100644
+--- a/crates/centaur-brain/src/blocks.rs
++++ b/crates/centaur-brain/src/blocks.rs
+@@ -103,28 +103,46 @@ pub struct UserTurn {
+     pub model: Option<String>,
+     pub reasoning: Option<String>,
+     pub prompt: Prompt,
++    pub images: ImageBudget,
+     pub goal_text: String,
+     pub client_user_message_id: Option<String>,
+ }
+ 
+-#[derive(Default)]
+-struct ImageBudget {
+-    count: usize,
++#[derive(Debug, Default)]
++pub struct ImageBudget {
++    // Include unnamed images so the count covers every admitted input.
++    files: Vec<Option<String>>,
+     base64_bytes: usize,
+ }
+ 
+ impl ImageBudget {
+-    fn reserve(&mut self, base64_bytes: usize) -> Result<(), &'static str> {
+-        if self.count >= MAX_IMAGES_PER_TURN {
++    fn reserve(&mut self, base64_bytes: usize, id: Option<&str>) -> Result<(), &'static str> {
++        if self.files.len() >= MAX_IMAGES_PER_TURN {
+             return Err("per-turn image limit reached");
+         }
+         if self.base64_bytes.saturating_add(base64_bytes) > MAX_IMAGE_BASE64_BYTES_PER_TURN {
+             return Err("per-turn image payload limit exceeded");
+         }
+-        self.count += 1;
++        self.files.push(id.map(sanitize_label));
+         self.base64_bytes += base64_bytes;
+         Ok(())
+     }
++
++    /// Preparation can replace an invalid image with text. In that case an
++    /// unconfirmed file should be sent again, never silently marked delivered.
++    pub fn confirmed_files(self, prepared: &Prompt) -> Vec<String> {
++        if !self.files.is_empty()
++            && let PromptInput::Content(items) = &prepared.instruction
++            && items
++                .iter()
++                .filter(|item| matches!(item, UserInput::Image { .. }))
++                .count()
++                == self.files.len()
++        {
++            return self.files.into_iter().flatten().collect();
++        }
++        Vec::new()
++    }
+ }
+ 
+ pub fn parse(line: &str) -> Result<Input, String> {
+@@ -137,11 +155,12 @@ pub fn parse(line: &str) -> Result<Input, String> {
+     let thread_key = string(&value, "thread_key");
+     match kind {
+         "user" => {
+-            let (prompt, goal_text) = prompt(&value, thread_key.as_deref());
++            let (prompt, goal_text, images) = prompt(&value, thread_key.as_deref());
+             Ok(Input::User(UserTurn {
+                 model: string(&value, "model"),
+                 reasoning: string(&value, "reasoning"),
+                 prompt,
++                images,
+                 goal_text,
+                 client_user_message_id: string(&value, "client_user_message_id"),
+             }))
+@@ -192,7 +211,7 @@ fn slack_channel(thread_key: Option<&str>) -> Option<&str> {
+     parts.find(|segment| matches!(segment.as_bytes().first(), Some(b'C' | b'G' | b'D')))
+ }
+ 
+-fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
++fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String, ImageBudget) {
+     let parts = value
+         .pointer("/message/content")
+         .and_then(Value::as_array)
+@@ -215,21 +234,23 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
+                 }
+             }
+             Some("image") => match str_field(part, &["url", "image_url"]) {
+-                Some(url) if url.starts_with("data:image/") => match budget.reserve(url.len()) {
+-                    Ok(()) => {
+-                        has_non_text = true;
+-                        items.push(UserInput::Image {
+-                            image_url: url.to_owned(),
+-                            detail: None,
+-                        });
+-                        goal_parts.push("[image]".to_owned());
+-                    }
+-                    Err(reason) => {
+-                        let note = format!("[image omitted: {reason}]");
+-                        items.push(UserInput::Text { text: note.clone() });
+-                        goal_parts.push(note);
++                Some(url) if url.starts_with("data:image/") => {
++                    match budget.reserve(url.len(), None) {
++                        Ok(()) => {
++                            has_non_text = true;
++                            items.push(UserInput::Image {
++                                image_url: url.to_owned(),
++                                detail: None,
++                            });
++                            goal_parts.push("[image]".to_owned());
++                        }
++                        Err(reason) => {
++                            let note = format!("[image omitted: {reason}]");
++                            items.push(UserInput::Text { text: note.clone() });
++                            goal_parts.push(note);
++                        }
+                     }
+-                },
++                }
+                 Some(_) => {
+                     let note = "[image omitted: remote image URLs are not supported]".to_owned();
+                     items.push(UserInput::Text { text: note.clone() });
+@@ -269,9 +290,9 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
+             UserInput::Text { text } => Some(text),
+             _ => None,
+         });
+-        return (Prompt::new(join_or_continue(texts)), goal_text);
++        return (Prompt::new(join_or_continue(texts)), goal_text, budget);
+     }
+-    (Prompt::content(items), goal_text)
++    (Prompt::content(items), goal_text, budget)
+ }
+ 
+ fn join_or_continue(parts: impl IntoIterator<Item = String>) -> String {
+@@ -307,7 +328,7 @@ fn push_attachment(
+     if let (Some(mime), Some(data)) = (image_mime(mime_type, name), data_base64) {
+         let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
+         if !cleaned.is_empty() {
+-            match budget.reserve(cleaned.len()) {
++            match budget.reserve(cleaned.len(), file_id) {
+                 Ok(()) => {
+                     *has_non_text = true;
+                     items.push(UserInput::Text {
+@@ -705,12 +726,15 @@ mod tests {
+     #[test]
+     fn caps_images_per_turn() {
+         let parts: Vec<_> = (0..=MAX_IMAGES_PER_TURN)
+-            .map(|i| serde_json::json!({"type":"attachment","attachment_type":"image","name":format!("{i}.png"),"mimeType":"image/png","dataBase64":"AQID"}))
++            .map(|i| serde_json::json!({"type":"attachment","attachment_type":"image","name":format!("{i}.png"),"fileId":format!("F{i}"),"mimeType":"image/png","dataBase64":"AQID"}))
+             .collect();
+         let line = serde_json::json!({"type":"user","message":{"content":parts}}).to_string();
+         let Input::User(turn) = parse(&line).unwrap() else {
+             panic!("not a user turn")
+         };
++        let confirmed = turn.images.confirmed_files(&turn.prompt);
++        assert_eq!(confirmed.len(), MAX_IMAGES_PER_TURN);
++        assert!(!confirmed.contains(&format!("F{MAX_IMAGES_PER_TURN}")));
+         let PromptInput::Content(items) = turn.prompt.instruction else {
+             panic!("expected content")
+         };
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index f9bfa6d003728add8745b37329da8b710f3a4331..0ee4251463caa8a7269425b895425c2da0e44795 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -952,6 +952,36 @@ mod tests {
+         .unwrap()
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn user_message_acknowledges_only_admitted_slack_images() {
++        let (brain, _, bodies) = brain_with_cells(None).await;
++        let thread = "slack:T:C:images";
++        let (token, _) = brain.token(thread, now());
++        let png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFUlEQVR4nGNgYPhPIhrVMKph2GoAAJLb/wFh5Z4RAAAAAElFTkSuQmCC";
++        let turn = json!({
++            "request_id":"exe_pic", "tool_token":token,
++            "input_line":{"type":"user", "thread_key":thread, "message":{"content":[
++                {"type":"attachment","fileId":"F1","mimeType":"image/png","dataBase64":png},
++                {"type":"attachment","fileId":"F2","mimeType":"image/png","fetchError":"missing"},
++                {"type":"attachment","fileId":"F3","mimeType":"application/pdf","dataBase64":"AQ=="},
++                {"type":"text","text":"Describe these."}
++            ]}},
++            "metadata":{"image_file_ids":["F4"]}
++        });
++        assert_eq!(brain.submit_body(thread, turn).await.1["created"], true);
++        let stream = events(&brain, thread, "exe_pic").await;
++        let first = stream.split_once("\n\n").unwrap().0;
++        assert!(first.contains("event: session.user_message"));
++        assert!(first.contains(r#""image_file_ids":["F1"]"#));
++        assert!(!first.contains(png));
++        assert!(stream.contains("event: session.execution_completed"));
++        assert!(
++            bodies.lock().unwrap()[0]
++                .to_string()
++                .contains("input_image")
++        );
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn user_message_replays_once_with_only_public_fields() {
+         let (brain, _, _) = brain_with_cells(None).await;
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 535abfffa1a64f08aaca0d045ac634c51f5504eb..7b7c923149b1e4f33be27dea0884275eb6125d3e 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -467,6 +467,7 @@ impl Brain {
+             .submit(
+                 request_id,
+                 turn.prompt,
++                turn.images,
+                 &thread_ref.key,
+                 steer,
+                 requester,
+@@ -718,6 +719,7 @@ impl Thread {
+         &self,
+         request_id: &str,
+         prompt: Prompt,
++        images: blocks::ImageBudget,
+         thread_key: &str,
+         steer: bool,
+         requester: Option<String>,
+@@ -789,6 +791,12 @@ impl Thread {
+             "execution_id": request_id, "thread_key": thread_key,
+             "text": goal_text, "steered": false,
+         });
++        if thread_key.starts_with("slack:") {
++            let files = images.confirmed_files(&prompt);
++            if !files.is_empty() {
++                payload["image_file_ids"] = json!(files);
++            }
++        }
+         if let Some(id) = client_user_message_id {
+             payload["client_user_message_id"] = json!(id);
+         }
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index ed1afcb8632eaa771a8590be92a17773d985b92c..696ad4ca768ee54d05c2260e149322842ef538f4 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -2317,9 +2317,7 @@ async function syncThreadMessageToSession(
+   const state = (await thread.state) ?? {}
+   const messageIds = new Set(state.forwardedMessageIds ?? [])
+   const executedMessageIds = new Set(state.executedMessageIds ?? [])
+-  // Thread attachments a completed turn gave the sandbox the session was in.
+   const attachmentsProvided = state.attachmentsProvided ?? undefined
+-  const attachmentsProvidedMessageIds = new Set(attachmentsProvided?.messageIds ?? [])
+   const shouldStartExecution =
+     input.mode === 'execute' && state.activeExecution !== true && !executedMessageIds.has(message.id)
+   const shouldRefreshThreadContext = shouldStartExecution && isSlackThreadReply(message)
+@@ -2609,7 +2607,8 @@ async function syncThreadMessageToSession(
+               thread.adapter,
+               input.options,
+               message,
+-              attachmentsProvidedMessageIds
++              serializedMessage,
++              attachmentsProvided
+             )
+           )
+         : await withSlackApiTimeout(input.options, 'collect initial thread context', () =>
+@@ -2699,10 +2698,7 @@ async function syncThreadMessageToSession(
+     trace
+   }
+ 
+-  // The thread context names the attachments in `attachmentsProvided` as held
+-  // by that sandbox instead of sending them. When the session is not in that
+-  // sandbox any more its files are gone, so fetch every thread attachment and
+-  // send it with this turn.
++  // After a harness switch or sandbox loss, the new destination needs the bytes.
+   const sendAllThreadAttachments = async (): Promise<void> => {
+     const named = forwardInput.executeContextMessages
+     if (!named || !namesProvidedAttachments(named)) return
+@@ -2711,14 +2707,14 @@ async function syncThreadMessageToSession(
+       const refreshed = await withSlackApiTimeout(
+         input.options,
+         'collect thread attachments for a new sandbox',
+-        () => collectSlackThreadContext(thread.adapter, input.options, message)
++        () => collectSlackThreadContext(thread.adapter, input.options, message, serializedMessage)
+       )
+       for (const item of refreshed) {
+         if (item.id === serializedMessage.id) copyMessageTextFields(item, serializedMessage)
+       }
+       forwardInput.executeContextMessages = refreshed
+     } catch (error) {
+-      // Not sent, then, but not described as files this sandbox has either.
++      // Do not claim the new harness received a file we could not fetch.
+       forwardInput.executeContextMessages = withoutProvidedAttachments(named)
+       traceWarn(input.options, 'slackbotv2_forward_sandbox_attachments_degraded', trace, {
+         error: errorMessage(error),
+@@ -2727,34 +2723,36 @@ async function syncThreadMessageToSession(
+     }
+   }
+ 
+-  // The messages whose attachments this turn's execution was given in full.
+-  // They are recorded as provided only when the turn's events show the
+-  // harness completed a turn on them (`commitAttachmentsDelivered`): until
+-  // then the request is only queued, and the sandbox, the dispatch or the
+-  // turn can still fail.
+-  let attachmentMessageIdsSent: string[] = []
++  // Only a successful turn can confirm the keys of this execution's own input.
++  let attachmentKeysSent: string[] = []
+ 
+-  // The harness in `sandboxId` completed a turn on this execution's input, so
+-  // that sandbox holds the attachments it carried. Whatever was
+-  // recorded for another sandbox is dropped: the session is not in it now.
+-  const commitAttachmentsDelivered = async (sandboxId: string): Promise<void> => {
++  const commitAttachmentsDelivered: NonNullable<ForwardSessionInput['onInputDelivered']> = async delivery => {
+     try {
+       const latest = (await thread.state) ?? {}
+       const turn = { executionId: forwardInput.executionId, messageId: serializedMessage.id }
+       if (!ownsThreadExecution(latest, turn)) return
+       const recorded = latest.attachmentsProvided ?? undefined
+-      const held = recorded?.sandboxId === sandboxId ? recorded.messageIds : []
+-      const added = attachmentMessageIdsSent.filter(id => !held.includes(id))
+-      if (added.length === 0 && (!recorded || recorded.sandboxId === sandboxId)) return
+-      const messageIds = [...held, ...added].slice(-1000)
+-      await thread.setState({
+-        attachmentsProvided: messageIds.length > 0 ? { messageIds, sandboxId } : null
+-      })
+-      traceLog(input.options, 'slackbotv2_forward_attachments_delivered', trace, {
+-        added_message_count: added.length,
+-        provided_message_count: messageIds.length,
+-        sandbox_replaced: recorded !== undefined && recorded.sandboxId !== sandboxId
+-      })
++      const brain = 'imageFileIds' in delivery
++      if (brain !== (forwardInput.metadataHarnessType === 'nanocode')) return
++      const same = brain ? !!recorded?.imageFileIds : recorded?.sandboxId === delivery.sandboxId
++      const held = same ? recorded?.imageFileIds ?? recorded?.messageIds ?? [] : []
++      const added = attachmentKeysSent.filter(key =>
++        !held.includes(key) && (!brain || delivery.imageFileIds.includes(key))
++      )
++      if (added.length === 0 && (!recorded || same)) return
++      const keys = [...new Set([...held, ...added])].slice(-1000)
++      const provided = brain
++        ? { imageFileIds: keys }
++        : { messageIds: keys, sandboxId: delivery.sandboxId }
++      await thread.setState({ attachmentsProvided: keys.length > 0 ? provided : null })
++      traceLog(input.options, 'slackbotv2_forward_attachments_delivered', trace, brain
++        ? { added_image_count: added.length, provided_image_count: keys.length }
++        : {
++            added_message_count: added.length,
++            provided_message_count: keys.length,
++            sandbox_replaced: recorded !== undefined && !same
++          }
++      )
+     } catch (error) {
+       // Unrecorded attachments are only sent again with the next turn.
+       traceWarn(input.options, 'slackbotv2_forward_attachments_delivered_failed', trace, {
+@@ -2893,7 +2891,7 @@ async function syncThreadMessageToSession(
+ 
+   const commitExecutionStarted = async (
+     execution: SlackbotV2ExecuteSessionResponse,
+-    attachmentMessageIds: string[]
++    attachmentKeys: string[]
+   ): Promise<void> => {
+     const latest = (await thread.state) ?? {}
+     const latestExecutedMessageIds = new Set(latest.executedMessageIds ?? [])
+@@ -2901,7 +2899,7 @@ async function syncThreadMessageToSession(
+     // Empty unless api-rs runs this very request. It runs the first one it
+     // persisted for a message, so a retry, a recovered pending turn or a
+     // redelivery can find an earlier request there with other attachments.
+-    attachmentMessageIdsSent = attachmentMessageIds
++    attachmentKeysSent = attachmentKeys
+     const steeringReactionAck = input.steeringReactionAck
+     forwardInput.executionId = execution.execution_id
+     await bindPromptSuggestionExecution(
+@@ -3030,7 +3028,7 @@ async function syncThreadMessageToSession(
+           || (input.proactive === true && proactiveMuted(latest))
+         return !stoppedBeforeExecute
+       },
+-      onExecutionStarted: async (execution, attachmentMessageIds) => {
++      onExecutionStarted: async (execution, attachmentKeys) => {
+         // Prefer the effective model/reasoning reported by the API/brain over
+         // pre-execution estimates (e.g. principal default bots or brain defaults).
+         if (responseContextParams && (execution.model || execution.reasoning)) {
+@@ -3046,14 +3044,15 @@ async function syncThreadMessageToSession(
+                 : responseContextParams.provider
+           }
+         }
+-        await commitExecutionStarted(execution, attachmentMessageIds)
++        await commitExecutionStarted(execution, attachmentKeys)
+       },
+       onMessagesAppended: commitMessagesAppended,
+       onSessionCreated: async outcome => {
+-        // A sandbox keeps its id while it lives, paused or not. Unless api-rs
+-        // found that same sandbox still there, this turn runs in one that was
+-        // never given the files.
+-        if (outcome.harnessSwitched || outcome.sandboxId !== attachmentsProvided?.sandboxId) {
++        // Trust only the harness returned by the API, never the channel default.
++        const sameDestination = attachmentsProvided?.imageFileIds
++          ? outcome.harnessType === 'nanocode'
++          : outcome.sandboxId === attachmentsProvided?.sandboxId
++        if (outcome.harnessSwitched || !sameDestination) {
+           await sendAllThreadAttachments()
+         }
+         const fallbackNotice = personaFallbackNotice(
+@@ -5420,22 +5419,23 @@ function isSlackThreadReply(message: ChatMessage): boolean {
+ }
+ 
+ /**
+- * The thread up to the current message. Attachments of the messages in
+- * `attachmentsProvidedMessageIds` are named but not fetched: an earlier turn
+- * gave them to the session's sandbox, and a thread is otherwise downloaded
+- * and sent again in full on every reply.
++ * Always carry fresh uploads. For earlier messages the sandbox owns all
++ * attachments of a delivered message, the brain only the images it confirmed.
+  */
+ async function collectSlackThreadContext(
+   adapter: Adapter,
+   options: SlackbotV2Options,
+   currentMessage: ChatMessage,
+-  attachmentsProvidedMessageIds: ReadonlySet<string> = new Set()
++  serializedMessage: SlackbotV2ApiMessage,
++  provided?: SlackbotV2ThreadState['attachmentsProvided']
+ ): Promise<SlackbotV2ApiMessage[]> {
++  const messagesOnDisk = new Set(provided?.messageIds)
++  const imagesInHistory = provided?.imageFileIds ? new Set(provided.imageFileIds) : undefined
+   const raw = slackRawRecord(currentMessage)
+   const channel = stringField(raw.channel)
+   const threadTs = stringField(raw.thread_ts)
+   const currentTs = stringField(raw.ts) || currentMessage.id
+-  if (!channel || !threadTs) return [await serializeMessage(currentMessage, options)]
++  if (!channel || !threadTs) return [serializedMessage]
+ 
+   const messages: SlackbotV2ApiMessage[] = []
+   let cursor: string | undefined
+@@ -5454,7 +5454,7 @@ async function collectSlackThreadContext(
+     for (const rawMessage of slackMessages) {
+       const message = rawMessage as Record<string, unknown>
+       const messageTs = stringField(message.ts)
+-      if (!messageTs || compareSlackTs(messageTs, currentTs) > 0) continue
++      if (!messageTs || compareSlackTs(messageTs, currentTs) >= 0) continue
+       if (isSelfSlackBotMessage(options, message)) continue
+       messages.push(
+         await slackApiMessageFromSlack(
+@@ -5462,20 +5462,20 @@ async function collectSlackThreadContext(
+           options,
+           message,
+           currentMessage,
+-          messageTs !== currentTs && attachmentsProvidedMessageIds.has(messageTs)
++          messagesOnDisk.has(messageTs) ? 'sandbox' : imagesInHistory
+         )
+       )
+     }
+     cursor = response.nextCursor
+   } while (cursor)
+ 
+-  const currentIndex = messages.findIndex(message => message.id === currentMessage.id)
+-  const serializedCurrent = await serializeMessage(currentMessage, options)
+-  if (currentIndex >= 0) {
+-    messages[currentIndex] = serializedCurrent
+-  } else {
+-    messages.push(serializedCurrent)
+-  }
++  // The execute input already includes this reply. Keep the independent
++  // transcript fetch on failure, but never re-download a successful upload.
++  messages.push(
++    serializedMessage.attachments.some(file => file.fetchError)
++      ? await serializeMessage(currentMessage, options)
++      : serializedMessage
++  )
+   return messages
+ }
+ 
+@@ -5484,7 +5484,7 @@ async function slackApiMessageFromSlack(
+   options: SlackbotV2Options,
+   message: Record<string, unknown>,
+   currentMessage: ChatMessage,
+-  attachmentsAlreadyProvided = false
++  attachmentsAlreadyProvided?: 'sandbox' | ReadonlySet<string>
+ ): Promise<SlackbotV2ApiMessage> {
+   const rawCurrent = slackRawRecord(currentMessage)
+   const id = stringField(message.ts) || randomUUID()
+@@ -5532,7 +5532,7 @@ async function slackApiAttachmentsFromFiles(
+   message: Record<string, unknown>,
+   rawCurrent: Record<string, unknown>,
+   threadId: string,
+-  alreadyProvided = false
++  alreadyProvided?: 'sandbox' | ReadonlySet<string>
+ ): Promise<SlackbotV2ApiAttachment[]> {
+   const channelContext = slackAttachmentChannelContext(message, rawCurrent, threadId)
+   const files = slackFiles(message).filter(
+@@ -5547,11 +5547,15 @@ async function slackApiAttachmentsFromFiles(
+   const attachments: SlackbotV2ApiAttachment[] = []
+   for (const file of files.slice(0, MAX_SLACK_MESSAGE_ATTACHMENTS)) {
+     const attachment = slackFileAttachment(options, file, teamId)
+-    attachments.push(
+-      alreadyProvided
+-        ? attachmentAlreadyProvided(attachment)
+-        : await serializeAttachment(attachment, options)
+-    )
++    if (alreadyProvided === 'sandbox') {
++      attachments.push(attachmentAlreadyProvided(attachment))
++    } else if (
++      attachment.type === 'image' && !file.is_external && alreadyProvided?.has(stringField(file.id))
++    ) {
++      attachments.push(attachmentAlreadyProvided(attachment, 'brain'))
++    } else {
++      attachments.push(await serializeAttachment(attachment, options))
++    }
+   }
+   if (files.length > MAX_SLACK_MESSAGE_ATTACHMENTS) {
+     attachments.push({
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index 6cfc7b7952f8d31cf2d518024ba443b4dd42bd3e..93b9612a9c5a72564d50668e646967d110a09a3f 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -227,16 +227,16 @@ type ForwardSessionApiCallbacks = {
+   /** Runs after append; returning false skips execute. */
+   shouldExecute?(): Promise<boolean>
+   /**
+-   * `attachmentMessageIds` are the messages whose attachments the execution
+-   * was given in full (`messageIdsWithAttachmentsInExecuteInput`). Empty
+-   * unless api-rs says the execution runs this very request (`created`): it
++   * Sandbox keys identify fully supplied messages. Brain keys identify
++   * individual images to match against its receipt. Empty unless api-rs
++   * says the execution runs this very request (`created`): it
+    * answers a repeated idempotency key with the execution of the first
+    * request it persisted, which then runs that request's input, not this
+    * one's.
+    */
+   onExecutionStarted?(
+     execution: SlackbotV2ExecuteSessionResponse,
+-    attachmentMessageIds: string[]
++    attachmentKeys: string[]
+   ): Promise<void>
+   onMessagesAppended?(result: { steering?: SlackbotV2AppendSteering }): Promise<void>
+   onSessionCreated?(outcome: CreateSessionOutcome): Promise<void>
+@@ -833,7 +833,9 @@ export async function forwardToSessionApi(
+       sessionRequesterMessage(input),
+       // Only a turn that leaves attachments out for the sandbox to already
+       // hold needs to know that the sandbox is still there.
+-      namesProvidedAttachments(input.executeContextMessages ?? [])
++      input.executeContextMessages?.some(item =>
++        item.attachments.some(file => file.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED)
++      )
+     ),
+     sessionApiTimeoutMs(options),
+     'create session'
+@@ -900,12 +902,15 @@ export async function forwardToSessionApi(
+     execution_id: execution.execution_id,
+     phase_ms: elapsedMs(executeStartedAtMs)
+   })
+-  await callbacks.onExecutionStarted?.(
+-    execution,
+-    execution.created === true
+-      ? messageIdsWithAttachmentsInExecuteInput(executeMessage, input.executeContextMessages)
+-      : []
+-  )
++  let attachmentKeys: string[] = []
++  if (execution.created === true) {
++    attachmentKeys = input.metadataHarnessType === 'nanocode'
++      ? executableAttachments(executeMessage, input.executeContextMessages).flatMap(file =>
++          file.type === 'image' && file.fileId && file.dataBase64 && !file.fetchError ? [file.fileId] : []
++        )
++      : messageIdsWithAttachmentsInExecuteInput(executeMessage, input.executeContextMessages)
++  }
++  await callbacks.onExecutionStarted?.(execution, attachmentKeys)
+   if (!input.openStream) return null
+ 
+   return openSessionEventStream(options, input)
+@@ -1156,7 +1161,7 @@ export async function openSessionEventStream(
+       if (closed || (input.ownsRender && !(await input.ownsRender()))) return
+     }
+   }
+-  const parsed = parseSessionEventStream(events(), input.onEventId, input.onInputDelivered)
++  const parsed = parseSessionEventStream(events(), input)
+   return {
+     [Symbol.asyncIterator]: () => ({
+       next: () => parsed.next(),
+@@ -1244,12 +1249,18 @@ export const ATTACHMENT_ALREADY_PROVIDED =
+ 
+ /** Stands in for the bytes of an attachment a new sandbox was not given. */
+ export const ATTACHMENT_NOT_FETCHED_FOR_SANDBOX =
+-  'not sent: it could not be fetched again for this session\'s new sandbox'
++  'not sent: it could not be fetched again after the session changed'
++
++const IMAGE_ALREADY_PROVIDED =
++  'image sent in an earlier turn of this conversation; use the file ID if needed'
+ 
+-/** An attachment's description without its bytes, which the session's sandbox was given. */
+-export function attachmentAlreadyProvided(attachment: Attachment): SlackbotV2ApiAttachment {
++/** Leave the file reference in Slack context without fetching its bytes again. */
++export function attachmentAlreadyProvided(
++  attachment: Attachment,
++  destination: 'sandbox' | 'brain' = 'sandbox'
++): SlackbotV2ApiAttachment {
+   return {
+-    dataBase64Omitted: ATTACHMENT_ALREADY_PROVIDED,
++    dataBase64Omitted: destination === 'brain' ? IMAGE_ALREADY_PROVIDED : ATTACHMENT_ALREADY_PROVIDED,
+     fetchMetadata: attachment.fetchMetadata,
+     fileId: attachment.fetchMetadata?.fileId,
+     height: attachment.height,
+@@ -1263,7 +1274,10 @@ export function attachmentAlreadyProvided(attachment: Attachment): SlackbotV2Api
+ }
+ 
+ function isAttachmentAlreadyProvided(attachment: SlackbotV2ApiAttachment): boolean {
+-  return !attachment.dataBase64 && attachment.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED
++  return !attachment.dataBase64 && (
++    attachment.dataBase64Omitted === ATTACHMENT_ALREADY_PROVIDED ||
++    attachment.dataBase64Omitted === IMAGE_ALREADY_PROVIDED
++  )
+ }
+ 
+ /** Whether any attachment of `messages` is named as already provided. */
+@@ -2756,18 +2770,30 @@ type ParsedSessionEvent = {
+ 
+ async function* parseSessionEventStream(
+   events: AsyncIterable<ParsedSessionEvent>,
+-  onEventId: (eventId: number) => void,
+-  onInputDelivered?: (sandboxId: string) => Promise<void>
++  { executionId, onEventId, onInputDelivered }: Pick<
++    ForwardSessionInput, 'executionId' | 'onEventId' | 'onInputDelivered'
++  >
+ ): AsyncGenerator<SlackbotV2RendererSource, void> {
+-  // The sandbox api-rs readied for this execution, which then gets its input.
+   let sandboxId: string | undefined
++  let imageFileIds: string[] = []
+   // Reported before the event that shows it is yielded, so the caller has
+   // recorded the delivery by the time it sees the turn end.
+   const inputDelivered = async (): Promise<void> => {
+-    if (sandboxId) await onInputDelivered?.(sandboxId)
++    if (sandboxId) await onInputDelivered?.({ sandboxId })
++    else if (imageFileIds.length) await onInputDelivered?.({ imageFileIds })
+   }
+   for await (const event of events) {
+     if (typeof event.id === 'number') onEventId(event.id)
++    if (event.event === 'session.user_message') {
++      const data = sessionEventData(event)
++      if (
++        executionId && isJsonObject(data) && data.execution_id === executionId &&
++        data.steered !== true && Array.isArray(data.image_file_ids)
++      ) {
++        imageFileIds = data.image_file_ids.filter((id): id is string => typeof id === 'string')
++      }
++      continue
++    }
+     if (event.event === SESSION_SANDBOX_READY_EVENT) {
+       sandboxId = rawSlackString(sessionEventData(event), 'sandbox_id')
+       continue
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index de8bd715680dfa2149fb7831d07790dfa81a689a..fc5e030e4a7f08084cacc145bbb6e2a993b5a76f 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -380,12 +380,13 @@ export type SlackbotV2ThreadState = {
+    */
+   activeTurnMessageId?: string | null
+   /**
+-   * The sandbox a turn that succeeded gave thread attachments to, and the
+-   * thread messages whose attachments it holds in full. A later turn in the same
+-   * sandbox names those attachments without fetching them again. Null clears
+-   * persisted state.
++   * A successful sandbox turn holds whole messages on disk. A brain turn
++   * acknowledges individual images in this thread's model history.
+    */
+-  attachmentsProvided?: { messageIds: string[]; sandboxId: string } | null
++  attachmentsProvided?:
++    | { messageIds: string[]; sandboxId: string; imageFileIds?: never }
++    | { imageFileIds: string[]; sandboxId?: never; messageIds?: never }
++    | null
+   executedMessageIds?: string[]
+   forwardedMessageIds?: string[]
+   /** Last thread-level harness selected by Slack flags. Null clears persisted state. */
+@@ -501,13 +502,10 @@ export type ForwardSessionInput = {
+   onEventId(eventId: number): void
+   ownsRender?(): Promise<boolean>
+   /**
+-   * Called, and awaited, when the execution's events show that the harness in
+-   * sandbox `sandboxId` took the execute input and completed a turn on it
+-   * successfully. An accepted execute request does not show that: api-rs
+-   * readies the sandbox and sends the input afterwards, and either can fail.
+-   * A turn that failed or was interrupted does not either.
++   * Report the destination only after successful completion. Acceptance
++   * alone does not prove delivery.
+    */
+-  onInputDelivered?(sandboxId: string): Promise<void>
++  onInputDelivered?(delivery: { sandboxId: string } | { imageFileIds: string[] }): Promise<void>
+   openStream: boolean
+   threadId: string
+   trace?: SlackbotV2Trace
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 31edcf0e16a4ba9ff7906e2bc12acdf2cf44081a..3c35f38f8ef22261f8d5b7548c6ae1dad494e48b 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -2182,6 +2182,96 @@ describe('slackbotv2', () => {
+       return sent
+     }
+ 
++    it('reuses only acknowledged images on successful brain turns', async () => {
++      bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
++      const parent = await threadWithScreenshot()
++      const key = threadKey(parent.ts)
++      codexApi.autoRespond = false
++      const unconfirmed = ['failed', 'cancelled', 'other', 'omitted', 'steer', 'duplicate'] as const
++      const turn = async (reason?: typeof unconfirmed[number]) => {
++        const index = codexApi.executes.length
++        const downloads = slackApi.fileDownloadRequestCount()
++        codexApi.queueCreateResponse({ harness_type: 'nanocode' })
++        if (reason === 'duplicate') codexApi.queueExecuteResponse({ created: false })
++        const mention = await sendMessage(`<@${BOT_USER_ID}> review ${index}`, { threadTs: parent.ts })
++        await waitFor(() => codexApi.eventRequests.length === index + 1, 3000)
++        const executionId = codexApi.eventRequests[index]!.executionId!
++        codexApi.emitSessionEvent(key, 'session.user_message', {
++          execution_id: reason === 'other' ? 'another-turn' : executionId,
++          steered: reason === 'steer',
++          image_file_ids: reason === 'omitted' ? [] : ['F-thread-context-once']
++        }, executionId)
++        if (reason === 'failed') {
++          codexApi.emitSessionEvent(key, 'session.execution_failed', { error: 'failed' }, executionId)
++        } else if (reason === 'cancelled') {
++          codexApi.emitSessionEvent(key, 'session.execution_cancelled', { execution_id: executionId }, executionId)
++        } else {
++          codexApi.emitOutputLines(key, sampleCodexOutputLines('Finished.'), executionId)
++        }
++        await mention.finished()
++        const line = executeInput(index)
++        expect(line).toContain('file_id=F-thread-context-once')
++        expect(line).not.toContain(ATTACHMENT_ALREADY_PROVIDED)
++        const sent = line.includes(`"dataBase64":"${imageBase64}"`)
++        expect(slackApi.fileDownloadRequestCount() > downloads).toBe(sent)
++        return sent
++      }
++      for (const reason of unconfirmed) {
++        expect(await turn(reason)).toBe(true)
++        expect(await attachmentsProvided(parent)).toBeUndefined()
++      }
++      expect(await turn()).toBe(true)
++      expect(await turn()).toBe(false)
++      expect(await turn()).toBe(false)
++      expect(codexApi.creates.every(create => !create.body.check_sandbox)).toBe(true)
++
++      // A switch to a sandbox needs the actual bytes even in the same Slack thread.
++      codexApi.autoRespond = true
++      codexApi.sandboxId = 'sbx-new'
++      codexApi.queueCreateResponse({ harness_switched: true, harness_type: 'codex' })
++      expect(await turnSendsScreenshot(parent, 'in the new harness')).toBe(true)
++    })
++
++    it('carries new files from a partially delivered message and always carries a fresh upload', async () => {
++      bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
++      codexApi.autoRespond = false
++      const parent = await postUserMessage('Inspect these two images.')
++      const file = {
++        id: 'F1', mimetype: 'image/png', name: 'shot.png', size: 16,
++        url_private: 'https://files.slack.com/files/captured.png'
++      }
++      slackApi.addFileToMessage(CHANNEL_ID, parent.ts, file)
++      slackApi.addFileToMessage(CHANNEL_ID, parent.ts, { ...file, id: 'F2', url_private: '' })
++      const key = threadKey(parent.ts)
++      codexApi.queueCreateResponse({ harness_type: 'nanocode' })
++      const first = await sendMessage(`<@${BOT_USER_ID}> inspect`, { threadTs: parent.ts })
++      await waitFor(() => codexApi.eventRequests.length === 1, 3000)
++      const executionId = codexApi.eventRequests[0]!.executionId!
++      codexApi.emitSessionEvent(key, 'session.user_message', {
++        execution_id: executionId, image_file_ids: ['F1', 'F3']
++      }, executionId)
++      codexApi.emitSessionEvent(key, 'session.execution_completed', { result_text: 'Done.' }, executionId)
++      await first.finished()
++      expect(await attachmentsProvided(parent)).toEqual({ imageFileIds: ['F1'] })
++
++      // The same message gains another image. A receipt without bytes never counts.
++      slackApi.addFileToMessage(CHANNEL_ID, parent.ts, { ...file, id: 'F3' })
++      codexApi.autoRespond = true
++      codexApi.queueCreateResponse({ harness_type: 'nanocode' })
++      const text = `<@${BOT_USER_ID}> inspect again`
++      const reply = await postUserMessage(text, parent.ts)
++      slackApi.addFileToMessage(CHANNEL_ID, reply.ts, file)
++      const downloads = slackApi.fileDownloadRequestCount()
++      const second = await deliverEvent({
++        type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
++        ts: reply.ts, thread_ts: parent.ts, text, files: [file]
++      })
++      await second.finished()
++      const parts = JSON.parse(executeInput(1)).message.content as Array<{ fileId?: string }>
++      expect(parts.flatMap(part => part.fileId ?? [])).toEqual(['F3', 'F1'])
++      expect(slackApi.fileDownloadRequestCount() - downloads).toBe(2)
++    })
++
+     it('sends an earlier thread attachment to the sandbox once, not with every reply', async () => {
+       codexApi.sandboxId = 'sbx-1'
+       const parent = await threadWithScreenshot()
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 8a88477c8d1914f86edfe8be537ae421767b647e..1ca61262ccef5a195227f288126d1ce995bbd458 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -401,7 +401,9 @@ describe('session event streaming', () => {
+     }), {
+       afterEventId: 3, executionId: 'exe-1', threadId: 'slack:C1:100.1',
+       onEventId: id => ids.push(id),
+-      onInputDelivered: async id => { delivered.push(id) }
++      onInputDelivered: async receipt => {
++        if ('sandboxId' in receipt) delivered.push(receipt.sandboxId)
++      }
+     })
+     const events = []
+     for await (const event of stream) events.push(event)
+@@ -533,8 +535,8 @@ describe('session event streaming', () => {
+         afterEventId: 0,
+         executionId: 'exec-1',
+         onEventId: () => undefined,
+-        onInputDelivered: async sandboxId => {
+-          seen.push(`delivered to ${sandboxId}`)
++        onInputDelivered: async receipt => {
++          if ('sandboxId' in receipt) seen.push(`delivered to ${receipt.sandboxId}`)
+         },
+         threadId: 'slack:C1:1700000000.000100'
+       })

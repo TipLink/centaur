@@ -401,7 +401,9 @@ describe('session event streaming', () => {
     }), {
       afterEventId: 3, executionId: 'exe-1', threadId: 'slack:C1:100.1',
       onEventId: id => ids.push(id),
-      onInputDelivered: async id => { delivered.push(id) }
+      onInputDelivered: async receipt => {
+        if ('sandboxId' in receipt) delivered.push(receipt.sandboxId)
+      }
     })
     const events = []
     for await (const event of stream) events.push(event)
@@ -533,8 +535,8 @@ describe('session event streaming', () => {
         afterEventId: 0,
         executionId: 'exec-1',
         onEventId: () => undefined,
-        onInputDelivered: async sandboxId => {
-          seen.push(`delivered to ${sandboxId}`)
+        onInputDelivered: async receipt => {
+          if ('sandboxId' in receipt) seen.push(`delivered to ${receipt.sandboxId}`)
         },
         threadId: 'slack:C1:1700000000.000100'
       })
