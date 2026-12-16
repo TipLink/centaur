@@ -1699,6 +1699,46 @@ describe('slackbotv2', () => {
     ).toEqual(expect.objectContaining({ model: 'gpt-5.4' }))
   })
 
+  for (const [harness, model, nextHarness, nextModel] of [
+    ['claudecode', 'claude-fable-5-2', 'nanocode', 'gpt-6.3-astra'],
+    ['nanocode', 'gpt-6.3-astra', 'claudecode', 'claude-fable-5-2']
+  ] as const) {
+    it(`keeps channel defaults for ${nextHarness} off a preserved ${harness} thread`, async () => {
+      const channelDefaults = { [CHANNEL_ID]: { harnessType: harness, model, reasoning: 'medium' } }
+      const harnessDefaultModels = { claudecode: 'claude-opus-5-5', nanocode: 'gpt-5.4' }
+      bot = createTestBot({ channelDefaults, harnessDefaultModels, responseMetadataMode: 'always' })
+      const parent = await postUserMessage('Channel defaults thread context.')
+      const runMention = async (threadTs: string, resolvedHarness: string, text: string) => {
+        codexApi.queueCreateResponse({ harness_type: resolvedHarness, harness_switched: false })
+        const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs })
+        await mention.finished()
+        const body = codexApi.executes.at(-1)!.body
+        expect(body.idempotency_key).toBe(mention.ts)
+        expect(body.metadata.harness_type).toBe(resolvedHarness)
+        return JSON.parse(body.input_lines.at(-1)!) as Record<string, unknown>
+      }
+
+      expect((await runMention(parent.ts, harness, 'start')).model).toBe(model)
+      channelDefaults[CHANNEL_ID] = { harnessType: nextHarness, model: nextModel, reasoning: 'medium' }
+      slackApi.reset()
+      codexApi.queueExecuteResponse({ model, reasoning: 'low' })
+      const followUp = await runMention(parent.ts, harness, 'continue')
+      expect(codexApi.creates.at(-1)!.body.default_harness_type).toBe(nextHarness)
+      expect(codexApi.creates.at(-1)!.body.on_harness_conflict).toBeUndefined()
+      expect(followUp.model).toBeUndefined()
+      expect(followUp.reasoning).toBeUndefined()
+      expect(codexApi.executes.at(-1)!.body.metadata.model).toBe(harnessDefaultModels[harness])
+      expect(stopStreamBlocksText(slackApi.calls)).toContain(modelDisplayName(model))
+
+      const explicit = await runMention(parent.ts, harness, `--model ${model} -rsn high continue`)
+      expect(explicit).toMatchObject({ model, reasoning: 'high' })
+      const fresh = await postUserMessage('New thread context.')
+      expect(await runMention(fresh.ts, nextHarness, 'start')).toMatchObject({
+        model: nextModel, reasoning: 'medium'
+      })
+    })
+  }
+
   it('drops a per-channel reasoning default incompatible with its selected model', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
@@ -1770,6 +1810,8 @@ describe('slackbotv2', () => {
       expect(inputLine.provider).toBeUndefined()
       expect(execute.body.metadata.harness_type).toBe('nanocode')
     }
+    const followUp = JSON.parse(codexApi.executes[1]!.body.input_lines.at(-1)!)
+    expect(followUp.reasoning).toBeUndefined()
   })
 
   it('keeps nanocode active when paired with a Claude model even if claudecode is disabled', async () => {

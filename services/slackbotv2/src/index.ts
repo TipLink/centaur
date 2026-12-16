@@ -3080,17 +3080,27 @@ async function syncThreadMessageToSession(
         forwardInput.metadataHarnessType = harnessType
         // A persona- or bot-pinned model overrides any model or provider selection.
         const personaModel = outcome.personaModel
+        // Without a new harness selection, a sticky flag or the API can keep
+        // the thread on a different harness from the channel's defaults.
+        const skipChannelDefaults = !stickyOverridesUpdate?.harnessType &&
+          channelDefault?.harnessType && channelDefault.harnessType !== harnessType
+        if (skipChannelDefaults) {
+          forwardInput.model = effectiveOverrides.model
+          forwardInput.provider = effectiveOverrides.provider
+        }
+        const provider = personaModel ? undefined : forwardInput.provider
         let model = effectiveModel
         let reasoning = effectiveReasoning
-        if (harnessType !== effectiveHarnessType || personaModel) {
+        if (harnessType !== effectiveHarnessType || personaModel || skipChannelDefaults) {
           model =
             personaModel ??
-            resolvedModel ??
+            forwardInput.model ??
             defaultModelForHarness(harnessType, input.options.harnessDefaultModels)
           // Validate the raw request: resolvedReasoning was filtered against
           // the model expected before the session resolved.
-          const provider = personaModel ? undefined : resolvedProvider
-          const modelReasoning = reasoningForModel(harnessType, model, requestedReasoning, provider)
+          const modelReasoning = reasoningForModel(
+            harnessType, model, skipChannelDefaults ? overrides.reasoning : requestedReasoning, provider
+          )
           reasoning = harnessType === 'codex' && findConfiguredModel(model, provider)
             ? modelReasoning
             : effectiveReasoningForHarness(
@@ -3113,12 +3123,12 @@ async function syncThreadMessageToSession(
         responseContextParams = {
           harnessType,
           metadataEnabled: includeResponseMetadata,
-          provider: personaModel ? undefined : resolvedProvider,
+          provider,
           model,
           notice: fallbackNotice,
           reasoning,
           serviceTier:
-            input.options.responseServiceTierEnabled === true && (personaModel || !resolvedProvider || resolvedProvider === 'openai')
+            input.options.responseServiceTierEnabled === true && (!provider || provider === 'openai')
               ? defaultServiceTierForHarness(harnessType)
               : undefined
         }
