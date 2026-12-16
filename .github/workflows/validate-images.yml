@@ -47,6 +47,7 @@ jobs:
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
       has_build: ${{ steps.select.outputs.has_build }}
+      rust: ${{ steps.select.outputs.rust }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -63,12 +64,63 @@ jobs:
         run: |
           set -euo pipefail
           python3 .github/scripts/plan-pr-images.py --carry "$RUNNER_TEMP/inherited" > "$RUNNER_TEMP/plan.json"
-          jq -r '"matrix=" + (.matrix|tojson), "has_build=" + (.has_build|tostring)' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+          jq -r '"matrix=" + (.matrix|tojson), "has_build=" + (.has_build|tostring), "rust=" + (.rust|tojson)' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
       - if: github.event_name == 'push'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: pr-inputs-inherited
           path: ${{ runner.temp }}/inherited/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  rust:
+    name: build (Dockerfile.rust, linux/amd64)
+    needs: plan
+    if: needs.plan.outputs.rust != '[]'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare official upstream with reviewed patches
+        uses: ./.github/actions/prepare-patched-core
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.38.2
+
+      - name: Build the selected services without registry credentials
+        id: build
+        uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6.10.0
+        env:
+          EXPORT_CACHE: ${{ github.event_name == 'push' }}
+        with:
+          source: .
+          files: .github/docker-bake.rust.hcl
+          targets: ${{ join(fromJSON(needs.plan.outputs.rust), ',') }}
+
+      - name: Record validated BuildKit inputs of each service
+        if: github.event_name == 'push'
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          SERVICES: ${{ needs.plan.outputs.rust }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/proof"
+          for service in $(jq -r '.[]' <<< "$SERVICES"); do
+            build_ref="$(jq -r --arg service "$service" '.[$service]["buildx.build.ref"] // ""' <<< "$METADATA")"
+            python3 .github/scripts/plan-pr-images.py --record "$RUNNER_TEMP/proof" "$service" linux/amd64 "$build_ref"
+          done
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pr-inputs-rust-linux-amd64
+          path: ${{ runner.temp }}/proof/
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -97,7 +149,6 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          docker system prune --all --force || true
           df -h /
 
       - name: Set up Docker Buildx
@@ -124,12 +175,13 @@ jobs:
           tags: ${{ matrix.service == 'agent' && format('{0}:validate-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
           build-args: |
             RUST_BUILD_PROFILE=${{ env.RUST_BUILD_PROFILE }}
-          # Reuse the public cache written by reviewed releases. PRs import it
-          # anonymously and only export to their existing GitHub Actions cache.
+          # Reuse the public cache written by reviewed releases. Only pushes export
+          # to the GitHub Actions cache: a PR's copy is invisible to other PRs, takes
+          # minutes to upload, and evicts the shared one from the 10 GB quota.
           cache-from: |
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:buildcache-${{ env.PLATFORM_SLUG }}
             type=gha,scope=validate-${{ matrix.image }}-${{ env.PLATFORM_SLUG }}
-          cache-to: type=gha,mode=max,scope=validate-${{ matrix.image }}-${{ env.PLATFORM_SLUG }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=min,scope=validate-{0}-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
 
       - name: Probe packaged agent harness
         if: matrix.service == 'agent'
@@ -160,18 +212,21 @@ jobs:
     name: Image validation success
     runs-on: ubuntu-latest
     if: always()
-    needs: [plan, build, release-policy]
+    needs: [plan, rust, build, release-policy]
     steps:
       - name: Require every image validation build to succeed
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
           HAS_BUILD: ${{ needs.plan.outputs.has_build }}
           BUILD_RESULT: ${{ needs.build.result }}
+          RUST: ${{ needs.plan.outputs.rust }}
+          RUST_RESULT: ${{ needs.rust.result }}
           POLICY_RESULT: ${{ needs.release-policy.result }}
         run: |
           set -euo pipefail
           [[ "$PLAN_RESULT" == success && "$POLICY_RESULT" == success ]]
           [[ "$HAS_BUILD/$BUILD_RESULT" == true/success || "$HAS_BUILD/$BUILD_RESULT" == false/skipped ]]
+          [[ "$RUST_RESULT" == success || "$RUST/$RUST_RESULT" == "[]/skipped" ]]
       - if: github.event_name == 'push'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
