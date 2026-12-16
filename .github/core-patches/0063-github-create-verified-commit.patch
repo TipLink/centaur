@@ -1,0 +1,989 @@
+diff --git a/connectors/github/connector.toml b/connectors/github/connector.toml
+index e2c5ff36957f28b4ebcbb58540b81da6ddad60b0..812f0d0cd5c91f8de16d25bfa7564d220e8a2336 100644
+--- a/connectors/github/connector.toml
++++ b/connectors/github/connector.toml
+@@ -1,4 +1,4 @@
+-description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; plus any other GitHub REST API endpoint, without cloning"
++description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; plus any other GitHub REST API endpoint, without cloning"
+ 
+ # No declared secrets. As for git and gh in the sandbox, the credential is the
+ # platform GITHUB_TOKEN grant: the connector sends the GITHUB_TOKEN placeholder
+diff --git a/connectors/github/index.ts b/connectors/github/index.ts
+index 3da069e49a979de5102a753f7ce4b6be95fbdaca..3f4499f9fb7a08146cd0d6370cec177673ea3f5b 100644
+--- a/connectors/github/index.ts
++++ b/connectors/github/index.ts
+@@ -157,6 +157,8 @@ interface CallOptions {
+   accept?: string;
+   /** Return the body as text instead of parsing JSON. */
+   text?: boolean;
++  /** Return `null` on 404 instead of throwing. */
++  nullable?: boolean;
+ }
+ 
+ /**
+@@ -186,6 +188,7 @@ async function gh(ctx: Ctx, method: string, path: string, options: CallOptions =
+     res = await ctx.fetch(url, init);
+   }
+   const text = await res.text();
++  if (res.status === 404 && options.nullable) return null;
+   if (res.status >= 400) throw new Error(`GitHub API error (${res.status}): ${errorMessage(text)}`);
+   if (options.text) return text;
+   if (res.status === 204 || !text) return {};
+@@ -687,6 +690,290 @@ export async function compare_commits(
+   );
+ }
+ 
++// ---- verified commits ----
++
++/** One file to write or remove in `create_verified_commit`. */
++export interface CommitChange {
++  /** Path from the repository root, such as `src/main.ts`. */
++  path: string;
++  /** `text` writes `content`, `binary` writes `content_base64`, `remove` deletes a file or a whole directory. */
++  kind: "text" | "binary" | "remove";
++  /** Regular file, executable or symlink. By default an existing file keeps its mode and a new one gets `100644`. */
++  mode?: "100644" | "100755" | "120000";
++  /** The complete new UTF-8 text (for a symlink, its target). */
++  content?: string;
++  /** The complete new bytes, base64-encoded. */
++  content_base64?: string;
++}
++
++/** What `create_verified_commit` published. */
++export interface VerifiedCommitReceipt {
++  commit_sha: string;
++  tree_sha: string;
++  /** GitHub reports the commit's signature as verified. */
++  verified: true;
++  /**
++   * The branch as read back after the update: `confirmed` (its head is `commit_sha`), `different`
++   * (another commit), `absent` (no such branch) or `unknown` (the read failed).
++   */
++  ref_status: "confirmed" | "different" | "absent" | "unknown";
++  /** The head that was read back, `null` when the branch does not exist; missing when `unknown`. */
++  branch_head?: string | null;
++  /** Why the branch update is not confirmed, when GitHub said so. */
++  ref_error?: string;
++}
++
++/** Changes arranged as the directory tree they touch. */
++interface TreeEdit {
++  change?: CommitChange;
++  children: Map<string, TreeEdit>;
++}
++
++const ZERO_OID = "0".repeat(40);
++// GitHub accepts Git's canonical empty tree in a commit but refuses to create it.
++const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
++const FILE_MODES: unknown[] = ["100644", "100755", "120000"];
++const UPDATE_REFS = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }";
++
++function objectId(value: unknown, label: string): string {
++  if (typeof value !== "string" || !/^[0-9a-f]{40}$/.test(value)) {
++    throw new Error(`${label} must be a full 40-character lowercase SHA, got ${JSON.stringify(value)}`);
++  }
++  return value;
++}
++
++/** A short branch name that follows git's ref naming rules. */
++function branchName(branch: string): string {
++  const name = required(branch, "branch");
++  if (
++    /^refs\/|^-|^@$|^HEAD$|\.\.|@\{|\.$|[\p{Cc}\p{Cs} ~^:?*[\\]/u.test(name) ||
++    name.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
++  ) {
++    throw new Error(`branch must be a valid short branch name, got ${JSON.stringify(branch)}`);
++  }
++  return name;
++}
++
++/** Validate every change before any request, and arrange them by directory. */
++function planChanges(changes: CommitChange[], ctx: Ctx): TreeEdit {
++  if (!Array.isArray(changes) || changes.length === 0) throw new Error("changes must list at least one file");
++  const root: TreeEdit = { children: new Map() };
++  for (const change of changes) {
++    const path: unknown = change?.path;
++    const label = JSON.stringify(path);
++    const parts = typeof path === "string" ? path.split("/") : [""];
++    if (
++      /[\\\p{Cc}\p{Cs}]/u.test(String(path)) ||
++      parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
++    ) {
++      throw new Error(`change path must be a plain path inside the repository, got ${label}`);
++    }
++    let node = root;
++    for (const part of parts) {
++      let next = node.children.get(part);
++      if (!next) {
++        next = { children: new Map() };
++        node.children.set(part, next);
++      }
++      node = next;
++    }
++    if (node.change) throw new Error(`${label} is listed more than once in changes`);
++
++    const { kind, mode, content, content_base64: encoded } = change;
++    if (mode !== undefined && !FILE_MODES.includes(mode)) {
++      throw new Error(`mode of ${label} must be "100644", "100755" or "120000"`);
++    }
++    if (kind === "text") {
++      if (typeof content !== "string" || encoded !== undefined) throw new Error(`text change ${label} takes content only`);
++      if (/\p{Cs}/u.test(content)) throw new Error(`content of ${label} is not valid Unicode; send it as binary`);
++      node.change = change;
++    } else if (kind === "binary") {
++      if (typeof encoded !== "string" || content !== undefined) {
++        throw new Error(`binary change ${label} takes content_base64 only`);
++      }
++      // Rejects invalid base64 here, and normalizes the alphabet and padding.
++      node.change = { ...change, content_base64: ctx.base64.encode(ctx.base64.decode(encoded)) };
++    } else if (kind === "remove") {
++      if (content !== undefined || encoded !== undefined || mode !== undefined) {
++        throw new Error(`remove change ${label} takes only a path`);
++      }
++      node.change = change;
++    } else {
++      throw new Error(`kind of ${label} must be "text", "binary" or "remove"`);
++    }
++  }
++  return root;
++}
++
++/**
++ * Apply `edit` to the tree `base` (`null` for a new directory), creating only the trees on the way
++ * to a change. Returns the new tree's SHA, or `null` when nothing is left in it.
++ */
++async function writeTree(
++  ctx: Ctx,
++  repo: string,
++  base: string | null,
++  edit: TreeEdit,
++  prefix: string,
++): Promise<string | null> {
++  const entries = new Map<string, { path: string; mode: string; type: string; sha?: string; content?: string }>();
++  if (base !== null) {
++    const tree = await gh(ctx, "GET", `${repo}/git/trees/${base}`);
++    // A partial listing would silently delete the entries it leaves out.
++    if (tree.sha !== base || tree.truncated !== false || !Array.isArray(tree.tree)) {
++      throw new Error(`GitHub did not return the complete tree of ${JSON.stringify(prefix || "/")}`);
++    }
++    for (const { path, mode, type, sha } of tree.tree) entries.set(path, { path, mode, type, sha });
++  }
++  for (const [name, { change, children }] of edit.children) {
++    const path = prefix + name;
++    if (change?.kind === "remove" && !entries.delete(name)) {
++      throw new Error(`cannot remove ${JSON.stringify(path)}: it does not exist in parent_sha`);
++    }
++    if (children.size > 0) {
++      const prior = entries.get(name);
++      if (prior && prior.type !== "tree") {
++        throw new Error(`${JSON.stringify(path)} is not a directory; also remove it to put files under that path`);
++      }
++      const sha = await writeTree(ctx, repo, prior?.sha ?? null, { children }, `${path}/`);
++      if (sha === null) entries.delete(name);
++      else entries.set(name, { path: name, mode: "040000", type: "tree", sha });
++    }
++    if (!change || change.kind === "remove") continue;
++    const prior = entries.get(name);
++    if (prior && prior.type !== "blob") {
++      throw new Error(`${JSON.stringify(path)} is a ${prior.type === "tree" ? "directory" : "submodule"}, not a file`);
++    }
++    if (!change.mode && prior?.mode === "120000") {
++      throw new Error(`${JSON.stringify(path)} is a symlink; pass mode to retarget ("120000") or replace it`);
++    }
++    const file = { path: name, mode: change.mode ?? (prior?.mode === "100755" ? "100755" : "100644"), type: "blob" };
++    if (change.kind === "text") {
++      entries.set(name, { ...file, content: change.content });
++    } else {
++      const blob = await gh(ctx, "POST", `${repo}/git/blobs`, {
++        body: { content: change.content_base64, encoding: "base64" },
++      });
++      entries.set(name, { ...file, sha: objectId(blob.sha, "GitHub's blob SHA") });
++    }
++  }
++  if (entries.size === 0) return null;
++  // Git orders a directory as if its name ended in a slash.
++  const key = (entry: { path: string; type: string }): string => entry.path + (entry.type === "tree" ? "/" : "");
++  const tree = [...entries.values()].sort((a, b) => (key(a) < key(b) ? -1 : 1));
++  const created = await gh(ctx, "POST", `${repo}/git/trees`, { body: { tree } });
++  return objectId(created.sha, "GitHub's tree SHA");
++}
++
++/** The commit a branch points to, or `null` when the branch does not exist. */
++async function branchHead(ctx: Ctx, repo: string, branch: string): Promise<string | null> {
++  const ref = await gh(ctx, "GET", `${repo}/git/ref/heads/${filePath(branch)}`, { nullable: true });
++  if (ref === null) return null;
++  if (ref.ref !== `refs/heads/${branch}`) throw new Error(`GitHub returned another ref for ${JSON.stringify(branch)}`);
++  return objectId(ref.object?.sha, "GitHub's branch head");
++}
++
++/**
++ * Commit file changes to a branch without a checkout. GitHub signs the commit, so the token must
++ * belong to a GitHub App installation; commits made with a personal token are not signed and are
++ * refused. The commit has one parent, `parent_sha`, and only `changes` differ from it: each is
++ * `{ path, kind: "text", content }`, `{ path, kind: "binary", content_base64 }` (both take the
++ * complete new file and an optional `mode`) or `{ path, kind: "remove" }`. To turn a file into a
++ * directory, or the reverse, also list the removal of what was there.
++ *
++ * `repo` is `"owner/name"` and `branch` a short name such as `fix/typo`. Pass the branch's current
++ * head as `expected_branch_head` to update it (normally the same as `parent_sha`), or `null` to
++ * create it. The branch moves only if it is still in that state and only forward: a deleted branch
++ * is not recreated, an existing one is not overwritten, and there is no force option.
++ *
++ * Returns `{ commit_sha, tree_sha, verified, ref_status, branch_head, ref_error }`. The commit is
++ * published only when `ref_status` is `confirmed`; otherwise look at the branch's history before
++ * trying again. An error means the branch was not updated, except when the call timed out: then
++ * check the branch too. Open the pull request with `create_pr`.
++ */
++export async function create_verified_commit(
++  args: {
++    repo: string;
++    branch: string;
++    message: string;
++    parent_sha: string;
++    expected_branch_head: string | null;
++    changes: CommitChange[];
++  },
++  ctx: Ctx,
++): Promise<VerifiedCommitReceipt> {
++  const repo = repoPath(args.repo);
++  const branch = branchName(args.branch);
++  const message = required(args.message, "message");
++  if (/\p{Cs}/u.test(message)) throw new Error("message is not valid Unicode");
++  const parent = objectId(args.parent_sha, "parent_sha");
++  const expected =
++    args.expected_branch_head === null ? null : objectId(args.expected_branch_head, "expected_branch_head (or null)");
++  const plan = planChanges(args.changes, ctx);
++
++  const { node_id: repositoryId } = await gh(ctx, "GET", repo);
++  if (typeof repositoryId !== "string" || !repositoryId) throw new Error("GitHub returned no repository node_id");
++  const current = await branchHead(ctx, repo, branch);
++  if (current !== expected) {
++    throw new Error(`branch ${branch} is at ${current ?? "no commit (absent)"}, expected ${expected ?? "it to be absent"}`);
++  }
++  const base = await gh(ctx, "GET", `${repo}/git/commits/${parent}`);
++  const baseTree = objectId(base.tree?.sha, "GitHub's parent tree SHA");
++  const tree = (await writeTree(ctx, repo, baseTree, plan, "")) ?? EMPTY_TREE;
++  if (tree === baseTree) throw new Error("nothing to commit: the changes match parent_sha");
++
++  // GitHub signs only when it chooses the author and committer itself, so send neither.
++  const created = await gh(ctx, "POST", `${repo}/git/commits`, { body: { message, tree, parents: [parent] } });
++  const sha = objectId(created.sha, "GitHub's commit SHA");
++  const commit = await gh(ctx, "GET", `${repo}/git/commits/${sha}`);
++  if (commit.verification?.verified !== true) {
++    const reason = commit.verification?.reason ?? "unknown";
++    throw new Error(`GitHub did not verify commit ${sha} (${reason}); branch ${branch} was not updated`);
++  }
++  if (
++    commit.sha !== sha ||
++    commit.tree?.sha !== tree ||
++    commit.parents?.length !== 1 ||
++    commit.parents[0].sha !== parent ||
++    commit.message !== message
++  ) {
++    throw new Error(`commit ${sha} differs from the one requested; branch ${branch} was not updated`);
++  }
++
++  // From here the branch may have moved whatever the response says, so report what it points to
++  // instead of throwing.
++  let refError: string | undefined;
++  try {
++    const result = await gh(ctx, "POST", "/graphql", {
++      body: {
++        query: UPDATE_REFS,
++        variables: {
++          input: {
++            repositoryId,
++            refUpdates: [
++              { name: `refs/heads/${branch}`, beforeOid: expected ?? ZERO_OID, afterOid: sha, force: false },
++            ],
++          },
++        },
++      },
++    });
++    if (result.errors?.length || !result.data?.updateRefs) {
++      const details = (result.errors ?? []).map((error: any) => error?.message).filter(Boolean).join("; ");
++      refError = `GitHub rejected the branch update: ${details || "no result"}`;
++    }
++  } catch (error) {
++    refError = String((error as Error)?.message ?? error);
++  }
++  const receipt = { commit_sha: sha, tree_sha: tree, verified: true as const };
++  try {
++    const head = await branchHead(ctx, repo, branch);
++    if (head === sha) return { ...receipt, ref_status: "confirmed", branch_head: head };
++    return { ...receipt, ref_status: head === null ? "absent" : "different", branch_head: head, ref_error: refError };
++  } catch (error) {
++    return { ...receipt, ref_status: "unknown", ref_error: refError ?? String((error as Error)?.message ?? error) };
++  }
++}
++
+ // ---- pulls ----
+ 
+ // Pull requests: listing, inspecting, creating, updating, merging, diffs, files, checks and
+@@ -913,7 +1200,8 @@ export async function get_pr(
+ /**
+  * Open a pull request as `{ pull_request }`. `head` is the branch with the commits: `"branch"` for
+  * a branch in this repository, `"owner:branch"` for a fork. The head branch must already be
+- * pushed; this does not create, commit or upload anything, and a missing branch fails with 422.
++ * pushed (`create_verified_commit` can do that); this does not create, commit or upload anything,
++ * and a missing branch fails with 422.
+  * `base` is the branch to merge into (such as `main`). `draft: true` opens it as a draft.
+  * `maintainer_can_modify` (default true) lets maintainers of the base repository push to a fork's
+  * head branch. `body` is Markdown; you may pass `Closes #123` to link issues.
+diff --git a/crates/centaur-codemode/tests/github_verified_commit.rs b/crates/centaur-codemode/tests/github_verified_commit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..294661f5edd2212eb19e0e63d5e403034a73c248
+--- /dev/null
++++ b/crates/centaur-codemode/tests/github_verified_commit.rs
+@@ -0,0 +1,651 @@
++//! `github.create_verified_commit` through the CLI, against an in-memory GitHub.
++
++use std::{
++    collections::{BTreeMap, HashMap},
++    fs,
++    path::Path,
++    sync::{Arc, Mutex},
++};
++
++use axum::{Json, Router, body::to_bytes, extract::Request, http::StatusCode};
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++
++const REPO: &str = "/repos/acme/widget";
++const ZERO_OID: &str = "0000000000000000000000000000000000000000";
++const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
++
++/// A content-derived object ID, so equal objects get equal IDs as in Git.
++fn oid(data: impl AsRef<[u8]>) -> String {
++    hex::encode(Sha256::digest(data))[..40].to_owned()
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++enum Fault {
++    #[default]
++    None,
++    TruncatedTree,
++    CommitFails,
++    Unsigned,
++    OtherTree,
++    OtherParent,
++    ExtraParent,
++    OtherMessage,
++    /// The ref moves, but the response is an error.
++    RefResponseLost,
++    /// The ref does not move.
++    RefRejected,
++    /// The ref moves, then another push lands.
++    RefOvertaken,
++    /// The ref moves, then the branch is deleted.
++    RefDeleted,
++    /// The ref moves, then reads fail.
++    RefUnreadable,
++}
++
++#[derive(Default)]
++struct GitHub {
++    fault: Fault,
++    blobs: HashMap<String, Vec<u8>>,
++    trees: HashMap<String, Vec<Value>>,
++    commits: HashMap<String, Value>,
++    head: Option<String>,
++    ref_updated: bool,
++    /// Method, path and JSON body of every request.
++    seen: Vec<(String, String, Value)>,
++}
++
++impl GitHub {
++    fn blob(&mut self, bytes: Vec<u8>) -> String {
++        let sha = oid(&bytes);
++        self.blobs.insert(sha.clone(), bytes);
++        sha
++    }
++
++    fn tree(&mut self, entries: Vec<Value>) -> String {
++        let entries: Vec<Value> = entries
++            .into_iter()
++            .map(|mut entry| {
++                if let Some(content) = entry.as_object_mut().unwrap().remove("content") {
++                    assert!(entry.get("sha").is_none());
++                    entry["sha"] = self.blob(content.as_str().unwrap().into()).into();
++                }
++                entry
++            })
++            .collect();
++        let sha = oid(serde_json::to_vec(&entries).unwrap());
++        self.trees.insert(sha.clone(), entries);
++        sha
++    }
++
++    fn commit(&mut self, body: &Value) -> String {
++        let sha = oid(body.to_string());
++        let parents = body["parents"].as_array().unwrap();
++        let parents: Vec<Value> = parents.iter().map(|sha| json!({ "sha": sha })).collect();
++        self.commits.insert(
++            sha.clone(),
++            json!({
++                "sha": sha,
++                "message": body["message"],
++                "tree": { "sha": body["tree"] },
++                "parents": parents,
++                "verification": { "verified": true, "reason": "valid" },
++            }),
++        );
++        sha
++    }
++
++    /// Every file below `tree` as path -> (mode, content).
++    fn files(&self, tree: &str, prefix: &str, out: &mut BTreeMap<String, (String, Vec<u8>)>) {
++        for entry in &self.trees[tree] {
++            let path = format!("{prefix}{}", entry["path"].as_str().unwrap());
++            let mode = entry["mode"].as_str().unwrap().to_owned();
++            let sha = entry["sha"].as_str().unwrap();
++            match entry["type"].as_str().unwrap() {
++                "tree" => self.files(sha, &format!("{path}/"), out),
++                "blob" => drop(out.insert(path, (mode, self.blobs[sha].clone()))),
++                _ => drop(out.insert(path, (mode, sha.into()))),
++            }
++        }
++    }
++
++    fn handle(&mut self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
++        self.seen
++            .push((method.to_owned(), path.to_owned(), body.clone()));
++        let missing = (StatusCode::NOT_FOUND, json!({ "message": "Not Found" }));
++        let down = (StatusCode::BAD_GATEWAY, json!({ "message": "Bad gateway" }));
++        let rest = path.strip_prefix(REPO).unwrap_or(path);
++        if method == "GET" {
++            if rest.is_empty() {
++                return (StatusCode::OK, json!({ "node_id": "R_widget" }));
++            }
++            if rest == "/git/ref/heads/fix/widget" {
++                if self.ref_updated && self.fault == Fault::RefUnreadable {
++                    return down;
++                }
++                return match &self.head {
++                    Some(sha) => (
++                        StatusCode::OK,
++                        json!({ "ref": "refs/heads/fix/widget", "object": { "type": "commit", "sha": sha } }),
++                    ),
++                    None => missing,
++                };
++            }
++            if let Some(sha) = rest.strip_prefix("/git/trees/") {
++                let truncated = self.fault == Fault::TruncatedTree;
++                return (
++                    StatusCode::OK,
++                    json!({ "sha": sha, "tree": self.trees[sha], "truncated": truncated }),
++                );
++            }
++            if let Some(sha) = rest.strip_prefix("/git/commits/") {
++                let Some(mut commit) = self.commits.get(sha).cloned() else {
++                    return missing;
++                };
++                if self
++                    .seen
++                    .iter()
++                    .any(|(m, p, _)| m == "POST" && p.ends_with("/git/commits"))
++                {
++                    match self.fault {
++                        Fault::Unsigned => {
++                            commit["verification"] =
++                                json!({ "verified": false, "reason": "unsigned" });
++                        }
++                        Fault::OtherTree => commit["tree"]["sha"] = oid("other").into(),
++                        Fault::OtherParent => commit["parents"][0]["sha"] = oid("other").into(),
++                        Fault::ExtraParent => {
++                            commit["parents"]
++                                .as_array_mut()
++                                .unwrap()
++                                .push(json!({ "sha": oid("other") }));
++                        }
++                        Fault::OtherMessage => commit["message"] = "other".into(),
++                        _ => {}
++                    }
++                }
++                return (StatusCode::OK, commit);
++            }
++        }
++        assert_eq!(method, "POST", "unexpected request {method} {path}");
++        match rest {
++            "/git/blobs" => {
++                assert_eq!(body["encoding"], "base64");
++                let bytes = STANDARD.decode(body["content"].as_str().unwrap()).unwrap();
++                (StatusCode::CREATED, json!({ "sha": self.blob(bytes) }))
++            }
++            "/git/trees" => {
++                assert!(body.get("base_tree").is_none());
++                let entries = body["tree"].as_array().unwrap().clone();
++                assert!(!entries.is_empty(), "GitHub refuses an empty tree");
++                (StatusCode::CREATED, json!({ "sha": self.tree(entries) }))
++            }
++            "/git/commits" if self.fault == Fault::CommitFails => down,
++            "/git/commits" => (StatusCode::CREATED, json!({ "sha": self.commit(&body) })),
++            "/graphql" => {
++                let update = &body["variables"]["input"]["refUpdates"][0];
++                let before = self.head.as_deref().unwrap_or(ZERO_OID);
++                if self.fault == Fault::RefRejected || update["beforeOid"] != before {
++                    return (
++                        StatusCode::OK,
++                        json!({ "data": { "updateRefs": null }, "errors": [{ "message": "ref is protected" }] }),
++                    );
++                }
++                self.ref_updated = true;
++                self.head = match self.fault {
++                    Fault::RefOvertaken => Some(oid("later push")),
++                    Fault::RefDeleted => None,
++                    _ => Some(update["afterOid"].as_str().unwrap().to_owned()),
++                };
++                if self.fault == Fault::RefResponseLost {
++                    return down;
++                }
++                (
++                    StatusCode::OK,
++                    json!({ "data": { "updateRefs": { "clientMutationId": null } } }),
++                )
++            }
++            _ => panic!("unexpected request {method} {path}"),
++        }
++    }
++}
++
++struct Fixture {
++    root: tempfile::TempDir,
++    url: String,
++    github: Arc<Mutex<GitHub>>,
++    parent: String,
++    parent_tree: String,
++    /// The tree of `docs/`, which no test touches.
++    docs: String,
++}
++
++/// A repository whose branch `fix/widget` is at `parent`:
++/// docs/guide.md, link -> README.md, README.md, run.sh (executable),
++/// src/{a,b}.txt, src/deep/old.txt, vendor (submodule).
++async fn fixture(fault: Fault) -> Fixture {
++    let mut github = GitHub {
++        fault,
++        ..GitHub::default()
++    };
++    let file = |path: &str, mode: &str, content: &str| json!({ "path": path, "mode": mode, "type": "blob", "content": content });
++    let dir = |path: &str, sha: &str| json!({ "path": path, "mode": "040000", "type": "tree", "sha": sha });
++    let docs = github.tree(vec![file("guide.md", "100644", "guide")]);
++    let deep = github.tree(vec![file("old.txt", "100644", "old")]);
++    let src = github.tree(vec![
++        file("a.txt", "100644", "a"),
++        file("b.txt", "100644", "b"),
++        dir("deep", &deep),
++    ]);
++    let parent_tree = github.tree(vec![
++        file("README.md", "100644", "readme"),
++        dir("docs", &docs),
++        file("link", "120000", "README.md"),
++        file("run.sh", "100755", "run"),
++        dir("src", &src),
++        json!({ "path": "vendor", "mode": "160000", "type": "commit", "sha": oid("vendor") }),
++    ]);
++    let parent = github.commit(&json!({ "message": "parent", "tree": parent_tree, "parents": [] }));
++    github.head = Some(parent.clone());
++    let github = Arc::new(Mutex::new(github));
++
++    let state = github.clone();
++    let app = Router::new().fallback(move |request: Request| {
++        let state = state.clone();
++        async move {
++            assert_eq!(request.headers()["authorization"], "Bearer GITHUB_TOKEN");
++            let method = request.method().to_string();
++            let path = request.uri().path().to_owned();
++            let body = to_bytes(request.into_body(), usize::MAX).await.unwrap();
++            let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
++            let (status, reply) = state.lock().unwrap().handle(&method, &path, body);
++            (status, Json(reply))
++        }
++    });
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let url = format!("http://{}", listener.local_addr().unwrap());
++    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++
++    // Only the connector under test, so every run compiles two files.
++    let root = tempfile::tempdir().unwrap();
++    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
++    for path in ["github/connector.toml", "github/index.ts", "_lib/http.ts"] {
++        let target = root.path().join(path);
++        fs::create_dir_all(target.parent().unwrap()).unwrap();
++        fs::copy(source.join(path), target).unwrap();
++    }
++    Fixture {
++        root,
++        url,
++        github,
++        parent,
++        parent_tree,
++        docs,
++    }
++}
++
++impl Fixture {
++    fn args(&self, changes: Value) -> Value {
++        json!({
++            "repo": "acme/widget",
++            "branch": "fix/widget",
++            "message": "fix: widget\n\nDetails.",
++            "parent_sha": self.parent,
++            "expected_branch_head": self.parent,
++            "changes": changes,
++        })
++    }
++
++    /// The receipt, or the error message.
++    async fn commit(&self, args: &Value) -> Result<Value, String> {
++        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_centaur-codemode"))
++            .env_clear()
++            .env("GITHUB_API_URL", &self.url)
++            .arg("--connectors")
++            .arg(self.root.path())
++            .args(["exec", "-e"])
++            .arg(format!(
++                "return await tools.github.create_verified_commit({args})"
++            ))
++            .output()
++            .await
++            .unwrap();
++        let body: Value = serde_json::from_slice(&output.stdout)
++            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
++        if body["ok"] == true {
++            Ok(body["result"].clone())
++        } else {
++            Err(body["error"]["message"].as_str().unwrap().to_owned())
++        }
++    }
++
++    /// Bodies of the POST requests to `path`.
++    fn posts(&self, path: &str) -> Vec<Value> {
++        let github = self.github.lock().unwrap();
++        let matching = github
++            .seen
++            .iter()
++            .filter(|(m, p, _)| m == "POST" && p == path);
++        matching.map(|(_, _, body)| body.clone()).collect()
++    }
++
++    fn requests(&self) -> Vec<String> {
++        let github = self.github.lock().unwrap();
++        github
++            .seen
++            .iter()
++            .map(|(m, p, _)| format!("{m} {p}"))
++            .collect()
++    }
++
++    fn head(&self) -> Option<String> {
++        self.github.lock().unwrap().head.clone()
++    }
++
++    fn files(&self, tree: &Value) -> BTreeMap<String, (String, Vec<u8>)> {
++        let mut files = BTreeMap::new();
++        let github = self.github.lock().unwrap();
++        github.files(tree.as_str().unwrap(), "", &mut files);
++        files
++    }
++}
++
++fn edit() -> Value {
++    json!([{ "path": "README.md", "kind": "text", "content": "new" }])
++}
++
++#[tokio::test]
++async fn updates_a_branch_with_one_signed_commit() {
++    let fx = fixture(Fault::None).await;
++    let args = fx.args(json!([
++        { "path": "README.md", "kind": "text", "content": "héllo 🌍\n" },
++        { "path": "run.sh", "kind": "text", "content": "run v2" },
++        { "path": "link", "kind": "text", "mode": "120000", "content": "docs/guide.md" },
++        { "path": "src/a.txt", "kind": "remove" },
++        { "path": "src/b.txt", "kind": "text", "mode": "100755", "content": "" },
++        // URL-safe, unpadded base64 is normalized for GitHub.
++        { "path": "src/new/logo.bin", "kind": "binary", "content_base64": "-_8A_w" },
++        // A directory becomes a file, and its only file goes away.
++        { "path": "src/deep/old.txt", "kind": "remove" },
++        { "path": "src/deep", "kind": "text", "content": "now a file" },
++    ]));
++    let receipt = fx.commit(&args).await.unwrap();
++
++    let sha = receipt["commit_sha"].clone();
++    let tree = receipt["tree_sha"].clone();
++    assert_eq!(
++        receipt,
++        json!({ "commit_sha": sha, "tree_sha": tree, "verified": true, "ref_status": "confirmed", "branch_head": sha })
++    );
++    assert_eq!(fx.head().unwrap(), sha);
++    let file = |mode: &str, content: &[u8]| (mode.to_owned(), content.to_vec());
++    let expected = [
++        ("README.md", file("100644", "héllo 🌍\n".as_bytes())),
++        ("docs/guide.md", file("100644", b"guide")),
++        ("link", file("120000", b"docs/guide.md")),
++        ("run.sh", file("100755", b"run v2")),
++        ("src/b.txt", file("100755", b"")),
++        ("src/deep", file("100644", b"now a file")),
++        (
++            "src/new/logo.bin",
++            file("100644", &[0xfb, 0xff, 0x00, 0xff]),
++        ),
++        ("vendor", file("160000", oid("vendor").as_bytes())),
++    ];
++    let expected: BTreeMap<_, _> = expected.map(|(path, file)| (path.to_owned(), file)).into();
++    assert_eq!(fx.files(&tree), expected);
++
++    // Only the binary file needs a blob; the untouched directory is reused unread.
++    assert_eq!(fx.posts(&format!("{REPO}/git/blobs")).len(), 1);
++    let requests = fx.requests();
++    assert!(!requests.contains(&format!("GET {REPO}/git/trees/{}", fx.docs)));
++    // An author or committer would keep GitHub from signing.
++    assert_eq!(
++        fx.posts(&format!("{REPO}/git/commits")),
++        [json!({ "message": "fix: widget\n\nDetails.", "tree": tree, "parents": [fx.parent] })]
++    );
++    let updates = fx.posts("/graphql");
++    assert_eq!(updates.len(), 1);
++    assert_eq!(
++        updates[0]["variables"]["input"],
++        json!({ "repositoryId": "R_widget", "refUpdates": [{
++            "name": "refs/heads/fix/widget", "beforeOid": fx.parent, "afterOid": sha, "force": false,
++        }] })
++    );
++    // The signature is checked before the branch moves, and the branch is read back after.
++    assert_eq!(
++        requests[requests.len() - 4..],
++        [
++            format!("POST {REPO}/git/commits"),
++            format!("GET {REPO}/git/commits/{}", sha.as_str().unwrap()),
++            "POST /graphql".to_owned(),
++            format!("GET {REPO}/git/ref/heads/fix/widget"),
++        ]
++    );
++}
++
++#[tokio::test]
++async fn creates_a_branch_only_when_asked_to() {
++    let fx = fixture(Fault::None).await;
++    fx.github.lock().unwrap().head = None;
++    let mut args = fx.args(edit());
++    let error = fx.commit(&args).await.unwrap_err();
++    assert!(error.contains("no commit (absent)"), "{error}");
++    assert!(!fx.requests().iter().any(|r| r.starts_with("POST")));
++
++    args["expected_branch_head"] = Value::Null;
++    let receipt = fx.commit(&args).await.unwrap();
++    assert_eq!(receipt["ref_status"], "confirmed");
++    let update = &fx.posts("/graphql")[0]["variables"]["input"]["refUpdates"][0];
++    assert_eq!(update["beforeOid"], ZERO_OID);
++    assert_eq!(update["force"], false);
++
++    // It exists now, so neither creating it nor using the old head works.
++    for expected in [Value::Null, json!(fx.parent)] {
++        args["expected_branch_head"] = expected;
++        let error = fx.commit(&args).await.unwrap_err();
++        assert!(error.contains("expected"), "{error}");
++    }
++    assert_eq!(fx.posts("/graphql").len(), 1);
++}
++
++#[tokio::test]
++async fn replaces_a_file_with_a_directory_and_removes_directories() {
++    let fx = fixture(Fault::None).await;
++    let args = fx.args(json!([
++        { "path": "README.md", "kind": "remove" },
++        { "path": "README.md/index.md", "kind": "text", "content": "index" },
++        { "path": "src", "kind": "remove" },
++        { "path": "docs/guide.md", "kind": "remove" },
++    ]));
++    let receipt = fx.commit(&args).await.unwrap();
++    let files = fx.files(&receipt["tree_sha"]);
++    let paths: Vec<&str> = files.keys().map(String::as_str).collect();
++    assert_eq!(paths, ["README.md/index.md", "link", "run.sh", "vendor"]);
++
++    let fx = fixture(Fault::None).await;
++    let everything = ["README.md", "docs", "link", "run.sh", "src", "vendor"];
++    let changes = everything.map(|path| json!({ "path": path, "kind": "remove" }));
++    let receipt = fx.commit(&fx.args(json!(changes))).await.unwrap();
++    assert_eq!(receipt["tree_sha"], EMPTY_TREE);
++    assert!(fx.posts(&format!("{REPO}/git/trees")).is_empty());
++}
++
++#[tokio::test]
++async fn invalid_arguments_are_refused_before_any_request() {
++    let fx = fixture(Fault::None).await;
++    let mut cases = Vec::new();
++    for (field, values) in [
++        (
++            "repo",
++            json!(["", "..", "widget", "acme/", "/widget", "acme/widget/x"]),
++        ),
++        (
++            "branch",
++            json!([
++                "",
++                "refs/heads/x",
++                "HEAD",
++                "@",
++                "-x",
++                "a..b",
++                "a//b",
++                "/a",
++                "a/",
++                "a/.b",
++                "a.lock/b",
++                "a.",
++                "a b",
++                "a~1",
++                "a^",
++                "a:b",
++                "a?",
++                "a*",
++                "a[",
++                "a\\b",
++                "a@{b",
++                "a\nb"
++            ]),
++        ),
++        ("message", json!(["", " \n"])),
++        (
++            "parent_sha",
++            json!([null, "main", "abc123", "A".repeat(40)]),
++        ),
++        ("expected_branch_head", json!(["", "main", "abc123"])),
++        ("changes", json!([null, []])),
++    ] {
++        for value in values.as_array().unwrap() {
++            let mut args = fx.args(edit());
++            args[field] = value.clone();
++            cases.push(args);
++        }
++    }
++    // Nothing has a default; a missing head is not a request for a new branch.
++    for field in ["expected_branch_head", "repo", "parent_sha"] {
++        let mut args = fx.args(edit());
++        args.as_object_mut().unwrap().remove(field);
++        cases.push(args);
++    }
++    for path in [
++        "",
++        "/a",
++        "a/",
++        "a//b",
++        ".",
++        "..",
++        "../a",
++        "a/../b",
++        "a/./b",
++        ".git/config",
++        "a/.GIT/hooks",
++        "a\\b",
++        "a\u{0}b",
++    ] {
++        cases.push(fx.args(json!([{ "path": path, "kind": "text", "content": "x" }])));
++    }
++    for change in [
++        json!({ "path": "a", "kind": "symlink", "content": "x" }),
++        json!({ "path": "a", "kind": "text" }),
++        json!({ "path": "a", "kind": "text", "content_base64": "eA==" }),
++        json!({ "path": "a", "kind": "binary", "content": "x" }),
++        json!({ "path": "a", "kind": "binary", "content_base64": "not base64!" }),
++        json!({ "path": "a", "kind": "remove", "content": "x" }),
++        json!({ "path": "a", "kind": "text", "content": "x", "mode": "160000" }),
++        json!({ "path": "a", "kind": "text", "content": "x", "mode": "040000" }),
++    ] {
++        cases.push(fx.args(json!([change])));
++    }
++    cases.push(fx.args(json!([
++        { "path": "a", "kind": "text", "content": "x" },
++        { "path": "a", "kind": "remove" },
++    ])));
++    for args in cases {
++        let result = fx.commit(&args).await;
++        assert!(result.is_err(), "accepted {args}");
++        assert_eq!(fx.requests(), Vec::<String>::new(), "{args}");
++    }
++}
++
++#[tokio::test]
++async fn changes_that_do_not_fit_the_parent_create_no_commit() {
++    let text =
++        |path: &str, content: &str| json!({ "path": path, "kind": "text", "content": content });
++    let remove = |path: &str| json!({ "path": path, "kind": "remove" });
++    for (changes, message) in [
++        (json!([text("README.md", "readme")]), "nothing to commit"),
++        (json!([remove("missing")]), "does not exist"),
++        (json!([remove("missing/a.txt")]), "does not exist"),
++        (json!([text("README.md/a", "x")]), "is not a directory"),
++        (json!([text("link/a", "x")]), "is not a directory"),
++        (json!([text("vendor/a", "x")]), "is not a directory"),
++        (json!([text("src", "x")]), "is a directory"),
++        (
++            json!([text("new", "x"), text("new/a", "x")]),
++            "is a directory",
++        ),
++        (json!([text("vendor", "x")]), "is a submodule"),
++        (json!([text("link", "x")]), "is a symlink"),
++    ] {
++        let fx = fixture(Fault::None).await;
++        let error = fx.commit(&fx.args(changes.clone())).await.unwrap_err();
++        assert!(error.contains(message), "{changes}: {error}");
++        assert!(fx.posts(&format!("{REPO}/git/commits")).is_empty());
++        assert_eq!(fx.head().unwrap(), fx.parent);
++    }
++    let fx = fixture(Fault::TruncatedTree).await;
++    let error = fx.commit(&fx.args(edit())).await.unwrap_err();
++    assert!(error.contains("complete tree"), "{error}");
++    assert!(!fx.requests().iter().any(|r| r.starts_with("POST")));
++}
++
++#[tokio::test]
++async fn an_unconfirmed_commit_never_moves_the_branch() {
++    for (fault, message) in [
++        (Fault::CommitFails, "502"),
++        (Fault::Unsigned, "did not verify"),
++        (Fault::OtherTree, "differs"),
++        (Fault::OtherParent, "differs"),
++        (Fault::ExtraParent, "differs"),
++        (Fault::OtherMessage, "differs"),
++    ] {
++        let fx = fixture(fault).await;
++        let error = fx.commit(&fx.args(edit())).await.unwrap_err();
++        assert!(error.contains(message), "{fault:?}: {error}");
++        assert_eq!(
++            fx.posts(&format!("{REPO}/git/commits")).len(),
++            1,
++            "{fault:?}"
++        );
++        assert!(fx.posts("/graphql").is_empty(), "{fault:?}");
++        assert_eq!(fx.head().unwrap(), fx.parent);
++    }
++}
++
++#[tokio::test]
++async fn the_receipt_reports_the_branch_as_read_back() {
++    for (fault, status, error) in [
++        (Fault::RefResponseLost, "confirmed", None),
++        (Fault::RefRejected, "different", Some("ref is protected")),
++        (Fault::RefOvertaken, "different", None),
++        (Fault::RefDeleted, "absent", None),
++        (Fault::RefUnreadable, "unknown", Some("502")),
++    ] {
++        let fx = fixture(fault).await;
++        let receipt = fx.commit(&fx.args(edit())).await.unwrap();
++        assert_eq!(receipt["ref_status"], status, "{fault:?}");
++        assert_eq!(receipt["verified"], true);
++        if fault == Fault::RefUnreadable {
++            assert!(receipt.get("branch_head").is_none());
++        } else {
++            assert_eq!(receipt["branch_head"], json!(fx.head()), "{fault:?}");
++        }
++        match error {
++            Some(text) => assert!(receipt["ref_error"].as_str().unwrap().contains(text)),
++            None => assert!(receipt.get("ref_error").is_none(), "{receipt}"),
++        }
++        assert_eq!(fx.posts("/graphql").len(), 1, "{fault:?} is not retried");
++        assert_ne!(receipt["tree_sha"], fx.parent_tree);
++    }
++}
