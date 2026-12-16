@@ -868,7 +868,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
   app.post('/api/slack/commands', handleSlackWebhook)
 
   if (options.recoverRenderObligationsOnStart !== false) {
-    scheduleRenderObligationRecovery(chat, state, options, stateConnected, steeringReactions)
+    // Startup recovery can render and advance a queue without a webhook.
+    requestContext.run({ waitUntil: background.track }, () =>
+      scheduleRenderObligationRecovery(chat, state, options, stateConnected, steeringReactions)
+    )
   }
 
   return { app, chat, drain: background.drain }
@@ -4997,8 +5000,8 @@ async function* streamError(error: unknown): AsyncIterable<SlackbotV2RendererSou
 }
 
 /**
- * Work started by Slack webhooks: handoffs and the live renders and retries
- * they schedule (via requestContext). Drained on shutdown.
+ * Webhook handoffs, startup recovery and the renders and retries they
+ * schedule via requestContext. Drained on shutdown.
  */
 function createBackgroundWork() {
   const pending = new Set<Promise<unknown>>()
