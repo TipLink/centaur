@@ -115,14 +115,32 @@ async fn require_auth(
         return error(StatusCode::UNAUTHORIZED, "invalid or expired bearer token");
     }
     if let Some(channels) = &state.allowed_slack_channels
-        && !in_slack_channel(&thread_key, channels)
+        && !in_allowed_scope(&thread_key, channels)
     {
         return error(
             StatusCode::FORBIDDEN,
-            "thread outside the allowed Slack channels",
+            "thread outside the allowed Slack channels or API clients",
         );
     }
     next.run(request).await
+}
+
+fn in_allowed_scope(thread_key: &str, entries: &str) -> bool {
+    in_slack_channel(thread_key, entries)
+        || entries
+            .split(',')
+            .any(|entry| in_api_client_namespace(thread_key, entry.trim()))
+}
+
+/// Whether `entry` is one whole `api:<client_id>:` prefix that owns `thread_key`.
+fn in_api_client_namespace(thread_key: &str, entry: &str) -> bool {
+    entry
+        .strip_prefix("api:")
+        .and_then(|rest| rest.strip_suffix(':'))
+        .is_some_and(|client_id| !client_id.is_empty() && !client_id.contains(':'))
+        && thread_key
+            .strip_prefix(entry)
+            .is_some_and(|slug| !slug.is_empty())
 }
 
 fn in_slack_channel(thread_key: &str, channels: &str) -> bool {
@@ -709,6 +727,35 @@ mod tests {
         ] {
             assert!(!in_slack_channel(key, "C123"));
         }
+    }
+
+    #[test]
+    fn api_client_entries_admit_only_that_clients_threads() {
+        assert!(in_allowed_scope("api:acl_abc:eval-1", "api:acl_abc:"));
+        assert!(in_allowed_scope(
+            "api:acl_abc:eval-1",
+            "C123, api:acl_abc: "
+        ));
+        assert!(in_allowed_scope("slack:T1:C123:10.5", "C123,api:acl_abc:"));
+        for key in [
+            "api:acl_other:eval-1",
+            "api:acl_abcd:eval-1",
+            "api:acl_abc:",
+            "api:acl_abc",
+            "api:eval-1",
+            "slack:T1:C999:10.5",
+            "slack:api:acl_abc:10.5",
+        ] {
+            assert!(!in_allowed_scope(key, "C123,api:acl_abc:"), "{key}");
+        }
+        // An entry must name one whole client.
+        for entries in ["", ",", "api:", "api::", "api:acl_abc", "acl_abc", "C123"] {
+            assert!(
+                !in_allowed_scope("api:acl_abc:eval-1", entries),
+                "{entries}"
+            );
+        }
+        assert!(!in_allowed_scope("api::eval-1", "api:,api::"));
     }
 
     /// A token that does not verify is dropped: the turn still runs, and its

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
-  "result_tree": "3f0794da625e691100f8868d12fd27daf0a26f60",
+  "result_tree": "e08390ddbac1663d8e92a8a3cf00ff0303e1b3a4",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -243,6 +243,10 @@
     {
       "file": "0061-slack-shutdown-drain.patch",
       "sha256": "f23c92b06ed7c14abd2b973ebdc98fa3cb3cfd39976ce440b3e520cd7ca5214e"
+    },
+    {
+      "file": "0062-brain-api-client-scope.patch",
+      "sha256": "6cb7a397dec070487d410990a848c138adca6e89959a531b326c2d8dacc4779c"
     }
   ]
 }

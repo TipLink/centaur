@@ -77,7 +77,8 @@ struct ServeArgs {
         default_value = "api_key"
     )]
     anthropic_auth_mode: worker::AnthropicAuthMode,
-    /// Comma-separated Slack channel IDs allowed on signed thread requests, when set.
+    /// Comma-separated Slack channel IDs and `api:<client_id>:` thread key
+    /// prefixes allowed on signed thread requests, when set.
     #[arg(long, env = "BRAIN_ALLOWED_SLACK_CHANNELS")]
     allowed_slack_channels: Option<String>,
     #[arg(long, env = "GEMINI_BASE_URL")]
