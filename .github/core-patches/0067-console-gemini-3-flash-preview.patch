@@ -1,0 +1,69 @@
+diff --git a/services/console/web/src/features/bots/api.ts b/services/console/web/src/features/bots/api.ts
+index 1e306989aa2ebf673b3b46a11182d686f9d618f4..ef31ba9747a9862265ba1ac03a4d092e8c106d5d 100644
+--- a/services/console/web/src/features/bots/api.ts
++++ b/services/console/web/src/features/bots/api.ts
+@@ -27,6 +27,7 @@ export const BOT_MODELS = [
+   { value: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
+   { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+   { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
++  { value: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview" },
+ ] as const;
+ 
+ export interface BotRoleRef {
+diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
+index 781defee87471e1de07ed9bd9ca1ff4d333c24f2..8592594a5de3890ca3f8154910fc3c1c8822d89d 100644
+--- a/services/slackbotv2/src/response-context.ts
++++ b/services/slackbotv2/src/response-context.ts
+@@ -54,6 +54,7 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
+   'ultra'
+ ])
+ const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
++const GEMINI_3_FLASH_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
+ // Claude Code `effortLevel` values; applied per turn by the harness server.
+ const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+ // Match the exact Claude model IDs accepted by the Nanocode backend.
+@@ -252,6 +253,9 @@ export function reasoningForModel(
+     ) {
+       return GEMINI_4_REASONING_EFFORTS.has(effort) ? effort : undefined
+     }
++    if (bareModel === 'gemini-3-flash-preview') {
++      return GEMINI_3_FLASH_REASONING_EFFORTS.has(effort) ? effort : undefined
++    }
+   }
+   if (selectedModel === 'gpt-5.6') {
+     return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
+diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
+index 815c12d0dd92e9f4cce41a98bd15bdad7209de32..8ca7203dfd026f9d3641fe8385819a41c85e0391 100644
+--- a/services/slackbotv2/test/response-context.test.ts
++++ b/services/slackbotv2/test/response-context.test.ts
+@@ -125,6 +125,22 @@ describe('reasoningForModel', () => {
+     }
+   })
+ 
++  test('validates Gemini 3 Flash Preview efforts on Nanocode', () => {
++    for (const model of [
++      'gemini-3-flash-preview',
++      'google/gemini-3-flash-preview',
++      'antigravity/gemini-3-flash-preview'
++    ]) {
++      for (const effort of ['low', 'medium', 'high']) {
++        expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
++      }
++      for (const effort of ['none', 'minimal', 'xhigh', 'max', 'ultra']) {
++        expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
++      }
++      expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
++    }
++  })
++
+   test('forwards Claude Code effort levels and rejects Codex-only efforts', () => {
+     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+       for (const model of ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+@@ -264,6 +280,7 @@ describe('modelDisplayName', () => {
+     expect(modelDisplayName('neon')).toBe('Gemini 4 Neon')
+     expect(modelDisplayName('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen')
+     expect(modelDisplayName('hydrogen')).toBe('Gemini 4 Hydrogen')
++    expect(modelDisplayName('gemini-3-flash-preview')).toBe('Gemini 3 Flash Preview')
+     expect(modelDisplayName('gemini-2.5-pro')).toBe('Gemini 2.5 Pro')
+   })
+ 

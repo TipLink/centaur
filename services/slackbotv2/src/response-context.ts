@@ -54,6 +54,7 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
   'ultra'
 ])
 const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
+const GEMINI_3_FLASH_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
 // Claude Code `effortLevel` values; applied per turn by the harness server.
 const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 // Match the exact Claude model IDs accepted by the Nanocode backend.
@@ -251,6 +252,9 @@ export function reasoningForModel(
       bareModel === 'gemini-4-hydrogen'
     ) {
       return GEMINI_4_REASONING_EFFORTS.has(effort) ? effort : undefined
+    }
+    if (bareModel === 'gemini-3-flash-preview') {
+      return GEMINI_3_FLASH_REASONING_EFFORTS.has(effort) ? effort : undefined
     }
   }
   if (selectedModel === 'gpt-5.6') {
