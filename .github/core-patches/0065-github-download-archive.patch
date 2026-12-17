@@ -1,0 +1,1091 @@
+diff --git a/connectors/centaur.d.ts b/connectors/centaur.d.ts
+index 2e99c8f3be940bd12a542fb27bdb116e3de9855b..eafce25622d3364bb5eacbf3fab3f505e9884145 100644
+--- a/connectors/centaur.d.ts
++++ b/connectors/centaur.d.ts
+@@ -21,11 +21,14 @@ export type BodyPart = string | Uint8Array | ArrayBuffer | FilePart;
+ 
+ export interface RequestInit {
+   /**
+-   * Redirect handling: `"follow"` (default, up to 10 redirects) or `"error"`
++   * Redirect handling: `"follow"` (default, up to 10 redirects), `"error"`
+    * (refuse any 3xx status, including 300/304, before issuing a second request;
+-   * use the default for conditional requests).
++   * use the default for conditional requests), or `"manual"` (do not follow
++   * redirects and return the 3xx response with its headers so the connector can
++   * inspect and validate `location` itself; `files.download` writes no file on
++   * 3xx).
+    */
+-  redirect?: "follow" | "error";
++  redirect?: "follow" | "error" | "manual";
+   method?: string;
+   headers?: Record<string, string | undefined>;
+   /** One part, or parts sent in order (for example a multipart body around a `{ file }`). */
+diff --git a/connectors/github/connector.toml b/connectors/github/connector.toml
+index 812f0d0cd5c91f8de16d25bfa7564d220e8a2336..3bcdcc75064df24482b2e20767273c358bf4a49d 100644
+--- a/connectors/github/connector.toml
++++ b/connectors/github/connector.toml
+@@ -1,4 +1,4 @@
+-description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; plus any other GitHub REST API endpoint, without cloning"
++description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; download repository archives; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; plus any other GitHub REST API endpoint, without cloning"
+ 
+ # No declared secrets. As for git and gh in the sandbox, the credential is the
+ # platform GITHUB_TOKEN grant: the connector sends the GITHUB_TOKEN placeholder
+diff --git a/connectors/github/index.ts b/connectors/github/index.ts
+index 3f4499f9fb7a08146cd0d6370cec177673ea3f5b..c441945baed7b6d755cab2ac0f98ab89f5914ddd 100644
+--- a/connectors/github/index.ts
++++ b/connectors/github/index.ts
+@@ -1,5 +1,6 @@
+ import type { Ctx } from "../centaur";
+ import type { Params } from "../_lib/http";
++import { DOWNLOAD_TIMEOUT_MS, requireFiles } from "../_lib/files";
+ import { query } from "../_lib/http";
+ 
+ // GitHub REST API (api.github.com). Covers the gh CLI's remote commands (search,
+@@ -46,13 +47,22 @@ function headers(ctx: Ctx, accept: string | undefined): Record<string, string> {
+   };
+ }
+ 
+-/** `owner/name`, validated and URL-encoded per segment. */
+-function repoPath(repo: string): string {
+-  const parts = (repo || "").trim().replace(/^\/+|\/+$/g, "").split("/");
+-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
++/** `owner/name`, validated as `[owner, name]`. */
++function parseRepo(repo: string): [string, string] {
++  const parts = (typeof repo === "string" ? repo : "").trim().replace(/^\/+|\/+$/g, "").split("/");
++  if (
++    parts.length !== 2 ||
++    parts.some((part) => !part || part === "." || part === ".." || /[\p{Cc}\p{Cs}\s\\]/u.test(part))
++  ) {
+     throw new Error(`repo must be "owner/name", got ${JSON.stringify(repo)}`);
+   }
+-  return `/repos/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
++  return [parts[0], parts[1]];
++}
++
++/** `owner/name`, validated and URL-encoded per segment. */
++function repoPath(repo: string): string {
++  const [owner, name] = parseRepo(repo);
++  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+ }
+ 
+ /** A repository file path, URL-encoded per segment with the slashes kept. */
+@@ -690,6 +700,150 @@ export async function compare_commits(
+   );
+ }
+ 
++// ---- archives ----
++
++const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
++
++/** Validate and encode a git ref (branch, tag, or SHA) for `/tarball/{ref}`, preserving `/` separators. */
++function encodeArchiveRef(ref: string): string {
++  if (
++    typeof ref !== "string" ||
++    !ref ||
++    ref.startsWith("/") ||
++    ref.endsWith("/") ||
++    ref.includes("..") ||
++    /[?#\\\p{Cc}\p{Cs}\s]/u.test(ref)
++  ) {
++    throw new Error(`ref must be a valid git branch, tag, or commit SHA, got ${JSON.stringify(ref)}`);
++  }
++  const segments = ref.split("/");
++  if (segments.some((segment) => !segment || segment === ".")) {
++    throw new Error(`ref must be a valid git branch, tag, or commit SHA, got ${JSON.stringify(ref)}`);
++  }
++  return segments.map(encodeURIComponent).join("/");
++}
++
++/** Validate a relative output path inside `ctx.files`. */
++function archivePath(path: string): string {
++  if (typeof path !== "string") throw new Error("path is required");
++  const value = path.trim();
++  if (!value) throw new Error("path is required");
++  if (value.startsWith("/") || value.includes("\\") || /[\p{Cc}\p{Cs}]/u.test(value)) {
++    throw new Error(`path must be a relative path inside the files directory, got ${JSON.stringify(path)}`);
++  }
++  const segments = value.split("/");
++  if (segments.some((segment) => !segment || segment === "." || segment === "..")) {
++    throw new Error(`path must be a relative path inside the files directory, got ${JSON.stringify(path)}`);
++  }
++  return value;
++}
++
++/** True for trusted GitHub archive download hosts. */
++function isAllowedArchiveHost(host: string): boolean {
++  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return false;
++  return (
++    host === "codeload.github.com" ||
++    host === "objects.githubusercontent.com" ||
++    host === "github.com" ||
++    host.endsWith(".github.com")
++  );
++}
++
++/**
++ * Validate a redirect `Location` from GitHub's tarball endpoint. Requires `https://`
++ * to a trusted GitHub host with no userinfo, custom port, backslashes, or whitespace.
++ * Never echoes the raw URL (which carries a signed temporary download token).
++ */
++function archiveRedirectUrl(raw: string | undefined): string {
++  if (typeof raw !== "string" || !raw) {
++    throw new Error("GitHub archive redirect is missing a Location header");
++  }
++  if (/[\p{Cc}\p{Cs}\s\\]/u.test(raw)) {
++    throw new Error("GitHub archive redirect Location is malformed");
++  }
++  const match = /^https:\/\/([^/?#]+)(\/[^#]*)$/i.exec(raw);
++  if (!match) {
++    throw new Error("GitHub archive redirect must use an https:// URL");
++  }
++  const authority = match[1];
++  if (authority.includes("@") || authority.includes(":") || authority.endsWith(".")) {
++    throw new Error("GitHub archive redirect host is not allowed");
++  }
++  const host = authority.toLowerCase();
++  if (!isAllowedArchiveHost(host)) {
++    throw new Error(`GitHub archive redirect host ${JSON.stringify(host)} is not allowed`);
++  }
++  return raw;
++}
++
++function sanitizeArchiveError(text: string): string {
++  return errorMessage(text)
++    .replace(/([?&](?:token|sig|signature|access_token)=)[^&\s"'<>]+/gi, "$1<redacted>")
++    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>");
++}
++
++/**
++ * Download a repository tarball for a branch, tag, or commit SHA into `ctx.files`
++ * (e.g. to push into a Hand with `tools.hand.push_file` and extract with `tar -xzf`).
++ * @requires files
++ */
++export async function download_archive(
++  args: { repo: string; ref?: string; path: string },
++  ctx: Ctx,
++): Promise<{ path: string; bytes: number; repo: string; ref: string }> {
++  const files = requireFiles(ctx, "github.download_archive");
++  const [owner, name] = parseRepo(args.repo);
++  const normalizedRepo = `${owner}/${name}`;
++  const encodedRef = args.ref === undefined ? undefined : encodeArchiveRef(args.ref);
++  const resolvedRef = args.ref === undefined ? "HEAD" : args.ref;
++  const destPath = archivePath(args.path);
++
++  const apiPath = encodedRef === undefined
++    ? `${repoPath(normalizedRepo)}/tarball`
++    : `${repoPath(normalizedRepo)}/tarball/${encodedRef}`;
++  const url = `${base(ctx)}${apiPath}`;
++  const init = {
++    method: "GET",
++    headers: headers(ctx, undefined),
++    redirect: "manual" as const,
++    timeout_ms: DOWNLOAD_TIMEOUT_MS,
++  };
++
++  let res = await files.download(url, destPath, init);
++  for (
++    let attempt = 0;
++    attempt < 2 &&
++    (res.status === 429 || (res.status === 403 && res.headers["x-ratelimit-remaining"] === "0"));
++    attempt += 1
++  ) {
++    const retry = Number(res.headers["retry-after"] || "2");
++    await ctx.sleep(Math.min(Number.isFinite(retry) ? retry : 2, 10) * 1000);
++    res = await files.download(url, destPath, init);
++  }
++
++  if (res.ok && res.path) {
++    return { path: res.path, bytes: res.bytes ?? 0, repo: normalizedRepo, ref: resolvedRef };
++  }
++
++  if (REDIRECT_STATUSES.has(res.status)) {
++    const targetUrl = archiveRedirectUrl(res.headers.location);
++    const archive = await files.download(targetUrl, destPath, {
++      method: "GET",
++      headers: { "user-agent": "centaur-codemode" },
++      redirect: "error",
++      timeout_ms: DOWNLOAD_TIMEOUT_MS,
++    });
++    if (!archive.ok || !archive.path) {
++      throw new Error(
++        `GitHub archive download failed (${archive.status}): ${sanitizeArchiveError(archive.body ?? "")}`,
++      );
++    }
++    return { path: archive.path, bytes: archive.bytes ?? 0, repo: normalizedRepo, ref: resolvedRef };
++  }
++
++  throw new Error(`GitHub API error (${res.status}): ${sanitizeArchiveError(res.body ?? "")}`);
++}
++
+ // ---- verified commits ----
+ 
+ /** One file to write or remove in `create_verified_commit`. */
+diff --git a/crates/centaur-codemode/README.md b/crates/centaur-codemode/README.md
+index 397acfa08f1a44b44a34a852f7f3e0561a6ace1e..ed81b7e4abdd2079ebaf3a327c85debecfe49799 100644
+--- a/crates/centaur-codemode/README.md
++++ b/crates/centaur-codemode/README.md
+@@ -231,7 +231,9 @@ Cells never get file access; they pass paths between tools.
+   response saves nothing and returns the start of its body.
+ - Both `ctx.fetch` and `ctx.files.download` follow redirects by default. Set
+   `redirect: "error"` to reject any 3xx response before contacting its target
+-  or reading its body. A refused download writes no file.
++  or reading its body, or `redirect: "manual"` to return the 3xx response
++  (with headers such as `location`) without following it. Neither writes a
++  file on 3xx.
+ - Transfers can take a while: `RequestInit.timeout_ms` (up to 10 minutes)
+   sets one request's timeout, body included, and pushes back the call's and
+   the cell's deadlines to fit. `downloadTo` defaults to 5 minutes.
+diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
+index 74bcd30ee8b9ebd5e109b665787953e68106b220..1c80c6c32c60156e9c7d3959f0f3bf932c6fc68a 100644
+--- a/crates/centaur-codemode/src/engine.rs
++++ b/crates/centaur-codemode/src/engine.rs
+@@ -2291,6 +2291,7 @@ fn redact_url(url: &str) -> String {
+ enum RedirectPolicy {
+     Follow,
+     Error,
++    Manual,
+ }
+ 
+ impl<'js> FromJs<'js> for RedirectPolicy {
+@@ -2301,9 +2302,10 @@ impl<'js> FromJs<'js> for RedirectPolicy {
+         match String::from_js(ctx, value).as_deref() {
+             Ok("follow") => Ok(Self::Follow),
+             Ok("error") => Ok(Self::Error),
++            Ok("manual") => Ok(Self::Manual),
+             _ => Err(Exception::throw_type(
+                 ctx,
+-                "redirect must be 'follow' or 'error'",
++                "redirect must be 'follow', 'error' or 'manual'",
+             )),
+         }
+     }
+@@ -2313,7 +2315,7 @@ impl RedirectPolicy {
+     fn client(self, cell: &Cell) -> &reqwest::Client {
+         match self {
+             Self::Follow => &cell.http,
+-            Self::Error => &cell.http_no_redirect,
++            Self::Error | Self::Manual => &cell.http_no_redirect,
+         }
+     }
+ 
+@@ -2505,10 +2507,11 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
+ }
+ 
+ /** Exercise redirect handling and report the exception seen by the connector. */
+-export async function redirect(args: { url: string; init?: any; download?: boolean }, ctx: Ctx): Promise<unknown> {
++export async function redirect(args: { url: string; init?: any; download?: boolean; raw?: boolean }, ctx: Ctx): Promise<unknown> {
+   try {
+     if (args.download) return await ctx.files!.download(args.url, "download.txt", args.init);
+     const res = await ctx.fetch(args.url, args.init);
++    if (args.raw) return { status: res.status, ok: res.ok, headers: res.headers, body: await res.text() };
+     return await res.text();
+   } catch (e) {
+     return { message: e.message, typeError: e instanceof TypeError };
+@@ -3454,7 +3457,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+         let (base, hits) = redirect_upstream().await;
+         for download in [false, true] {
+             for policy in [
+-                serde_json::json!("manual"),
++                serde_json::json!("bogus"),
+                 serde_json::json!(42),
+                 Json::Null,
+             ] {
+@@ -3469,6 +3472,42 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+         assert_eq!(hits.target.load(Ordering::SeqCst), 0);
+     }
+ 
++    #[tokio::test(flavor = "multi_thread")]
++    async fn redirect_manual_returns_3xx_without_following_or_writing_file() {
++        let (dir, engine) = engine_with_files(true);
++        let (base, hits) = redirect_upstream().await;
++        let url = format!("{base}/redirect/302");
++
++        let fetched = redirect_call(
++            &engine,
++            serde_json::json!({"url": url, "raw": true, "init": {"redirect": "manual"}}),
++        )
++        .await;
++        let fetched_res = fetched.result.unwrap();
++        assert_eq!(fetched_res["status"], 302);
++        assert_eq!(fetched_res["ok"], false);
++        assert_eq!(fetched_res["headers"]["location"], "/target?token=private");
++        assert_eq!(fetched.calls[0].requests[0].status, Some(302));
++
++        let downloaded = redirect_call(
++            &engine,
++            serde_json::json!({"url": url, "download": true, "init": {"redirect": "manual"}}),
++        )
++        .await;
++        let downloaded_res = downloaded.result.unwrap();
++        assert_eq!(downloaded_res["status"], 302);
++        assert_eq!(downloaded_res["ok"], false);
++        assert_eq!(
++            downloaded_res["headers"]["location"],
++            "/target?token=private"
++        );
++        assert!(downloaded_res.get("path").is_none());
++        assert!(downloaded.calls[0].files.is_empty());
++        assert!(!dir.path().join("files/download.txt").exists());
++        assert_eq!(hits.initial.load(Ordering::SeqCst), 2);
++        assert_eq!(hits.target.load(Ordering::SeqCst), 0);
++    }
++
+     #[tokio::test(flavor = "multi_thread")]
+     async fn download_refuses_redirects_before_contacting_target_or_writing_file() {
+         let (dir, engine) = engine_with_files(true);
+diff --git a/crates/centaur-codemode/tests/github_download_archive.rs b/crates/centaur-codemode/tests/github_download_archive.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3366ca26ec2cfec2108444edb687801cf2ef041
+--- /dev/null
++++ b/crates/centaur-codemode/tests/github_download_archive.rs
+@@ -0,0 +1,722 @@
++//! `github.download_archive` through the CLI, against an in-memory HTTPS mock proxy
++//! serving `api.github.com` and `codeload.github.com` (with TLS via `--ca-file`).
++
++use std::{
++    collections::BTreeMap,
++    fs,
++    io::{BufRead, BufReader, Read, Write},
++    net::{TcpListener, TcpStream},
++    path::{Path, PathBuf},
++    process::Command,
++    sync::{Arc, Mutex},
++    thread,
++};
++
++use rustls::{
++    ServerConfig, ServerConnection,
++    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
++};
++use serde_json::{Value, json};
++
++#[derive(Clone, Debug)]
++struct RecordedRequest {
++    scheme: String,
++    host: String,
++    method: String,
++    target: String,
++    headers: BTreeMap<String, String>,
++}
++
++#[derive(Clone, Debug)]
++struct MockResponse {
++    status: u16,
++    reason: &'static str,
++    headers: Vec<(String, String)>,
++    body: Vec<u8>,
++}
++
++impl MockResponse {
++    fn ok_bytes(body: Vec<u8>) -> Self {
++        Self {
++            status: 200,
++            reason: "OK",
++            headers: vec![("Content-Type".into(), "application/x-gzip".into())],
++            body,
++        }
++    }
++
++    fn redirect(status: u16, location: Option<&str>) -> Self {
++        let mut headers = Vec::new();
++        if let Some(loc) = location {
++            headers.push(("Location".into(), loc.to_owned()));
++        }
++        Self {
++            status,
++            reason: "Found",
++            headers,
++            body: b"redirecting".to_vec(),
++        }
++    }
++
++    fn error(status: u16, reason: &'static str, body: impl Into<Vec<u8>>) -> Self {
++        Self {
++            status,
++            reason,
++            headers: vec![("Content-Type".into(), "application/json".into())],
++            body: body.into(),
++        }
++    }
++}
++
++type Handler = Arc<dyn Fn(&RecordedRequest) -> MockResponse + Send + Sync>;
++
++struct Fixture {
++    root: tempfile::TempDir,
++    connectors: PathBuf,
++    files: PathBuf,
++    ca_file: PathBuf,
++    proxy_url: String,
++    seen: Arc<Mutex<Vec<RecordedRequest>>>,
++}
++
++fn generate_test_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
++    let ca_key = dir.join("ca.key");
++    let ca_cert = dir.join("ca.pem");
++    let leaf_key = dir.join("leaf.key");
++    let leaf_csr = dir.join("leaf.csr");
++    let leaf_cert = dir.join("leaf.pem");
++    let ext_file = dir.join("leaf.ext");
++
++    let run = |args: &[&str]| {
++        let out = Command::new("openssl")
++            .args(args)
++            .output()
++            .expect("openssl must be available for TLS tests");
++        assert!(
++            out.status.success(),
++            "openssl {args:?} failed: {}",
++            String::from_utf8_lossy(&out.stderr)
++        );
++    };
++
++    run(&[
++        "req",
++        "-x509",
++        "-newkey",
++        "ec",
++        "-pkeyopt",
++        "ec_paramgen_curve:prime256v1",
++        "-nodes",
++        "-keyout",
++        ca_key.to_str().unwrap(),
++        "-out",
++        ca_cert.to_str().unwrap(),
++        "-days",
++        "1",
++        "-subj",
++        "/CN=Centaur Test CA",
++        "-addext",
++        "basicConstraints=critical,CA:TRUE",
++        "-addext",
++        "keyUsage=critical,keyCertSign,cRLSign",
++    ]);
++
++    run(&[
++        "req",
++        "-newkey",
++        "ec",
++        "-pkeyopt",
++        "ec_paramgen_curve:prime256v1",
++        "-nodes",
++        "-keyout",
++        leaf_key.to_str().unwrap(),
++        "-out",
++        leaf_csr.to_str().unwrap(),
++        "-subj",
++        "/CN=api.github.com",
++    ]);
++
++    fs::write(
++        &ext_file,
++        "basicConstraints=CA:FALSE\n\
++         keyUsage=digitalSignature,keyEncipherment\n\
++         extendedKeyUsage=serverAuth\n\
++         subjectAltName=DNS:api.github.com,DNS:codeload.github.com,DNS:objects.githubusercontent.com,DNS:evil.example.com\n",
++    )
++    .unwrap();
++
++    run(&[
++        "x509",
++        "-req",
++        "-in",
++        leaf_csr.to_str().unwrap(),
++        "-CA",
++        ca_cert.to_str().unwrap(),
++        "-CAkey",
++        ca_key.to_str().unwrap(),
++        "-CAcreateserial",
++        "-out",
++        leaf_cert.to_str().unwrap(),
++        "-days",
++        "1",
++        "-extfile",
++        ext_file.to_str().unwrap(),
++    ]);
++
++    (ca_cert, leaf_cert, leaf_key)
++}
++
++fn read_http_head(reader: &mut impl BufRead) -> Option<(String, BTreeMap<String, String>)> {
++    let mut request_line = String::new();
++    if reader.read_line(&mut request_line).ok()? == 0 {
++        return None;
++    }
++    let request_line = request_line.trim_end_matches(['\r', '\n']).to_owned();
++    let mut headers = BTreeMap::new();
++    loop {
++        let mut line = String::new();
++        if reader.read_line(&mut line).ok()? == 0 {
++            break;
++        }
++        let line = line.trim_end_matches(['\r', '\n']);
++        if line.is_empty() {
++            break;
++        }
++        if let Some((name, value)) = line.split_once(':') {
++            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
++        }
++    }
++    Some((request_line, headers))
++}
++
++fn write_http_response(stream: &mut impl Write, response: &MockResponse) {
++    let mut head = format!(
++        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
++        response.status,
++        response.reason,
++        response.body.len()
++    );
++    for (name, value) in &response.headers {
++        head.push_str(&format!("{name}: {value}\r\n"));
++    }
++    head.push_str("\r\n");
++    let _ = stream.write_all(head.as_bytes());
++    let _ = stream.write_all(&response.body);
++    let _ = stream.flush();
++}
++
++fn handle_proxy_connection(
++    stream: TcpStream,
++    tls_config: Arc<ServerConfig>,
++    seen: Arc<Mutex<Vec<RecordedRequest>>>,
++    handler: Handler,
++) {
++    let mut reader = BufReader::new(stream);
++    let Some((request_line, proxy_headers)) = read_http_head(&mut reader) else {
++        return;
++    };
++    let mut parts = request_line.split_whitespace();
++    let method = parts.next().unwrap_or("").to_owned();
++    let target = parts.next().unwrap_or("").to_owned();
++
++    if method == "CONNECT" {
++        let host = target.split(':').next().unwrap_or("").to_ascii_lowercase();
++        let mut raw_stream = reader.into_inner();
++        if raw_stream
++            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
++            .is_err()
++        {
++            return;
++        }
++        let _ = raw_stream.flush();
++
++        let mut conn = ServerConnection::new(tls_config).unwrap();
++        let mut tls_stream = rustls::Stream::new(&mut conn, &mut raw_stream);
++        // Read the inner HTTP/1.1 request over TLS.
++        let mut buf = Vec::new();
++        let mut chunk = [0u8; 4096];
++        loop {
++            match tls_stream.read(&mut chunk) {
++                Ok(0) => return,
++                Ok(n) => {
++                    buf.extend_from_slice(&chunk[..n]);
++                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
++                        break;
++                    }
++                }
++                Err(_) => return,
++            }
++        }
++        let mut inner_reader = BufReader::new(buf.as_slice());
++        let Some((inner_line, inner_headers)) = read_http_head(&mut inner_reader) else {
++            return;
++        };
++        let mut inner_parts = inner_line.split_whitespace();
++        let inner_method = inner_parts.next().unwrap_or("").to_owned();
++        let inner_target = inner_parts.next().unwrap_or("").to_owned();
++        let recorded = RecordedRequest {
++            scheme: "https".to_owned(),
++            host,
++            method: inner_method,
++            target: inner_target,
++            headers: inner_headers,
++        };
++        let reply = handler(&recorded);
++        seen.lock().unwrap().push(recorded);
++        write_http_response(&mut tls_stream, &reply);
++        return;
++    }
++
++    // Plain HTTP proxy request (e.g. if an http:// URL were ever attempted).
++    let host = proxy_headers.get("host").cloned().unwrap_or_default();
++    let recorded = RecordedRequest {
++        scheme: "http".to_owned(),
++        host,
++        method,
++        target,
++        headers: proxy_headers,
++    };
++    let reply = handler(&recorded);
++    seen.lock().unwrap().push(recorded);
++    let mut raw_stream = reader.into_inner();
++    write_http_response(&mut raw_stream, &reply);
++}
++
++fn fixture(handler: impl Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static) -> Fixture {
++    let root = tempfile::tempdir().unwrap();
++    let connectors = root.path().join("connectors");
++    let files = root.path().join("files");
++    let certs_dir = root.path().join("certs");
++    fs::create_dir_all(&files).unwrap();
++    fs::create_dir_all(&certs_dir).unwrap();
++
++    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
++    for path in [
++        "github/connector.toml",
++        "github/index.ts",
++        "_lib/http.ts",
++        "_lib/files.ts",
++    ] {
++        let target = connectors.join(path);
++        fs::create_dir_all(target.parent().unwrap()).unwrap();
++        fs::copy(source.join(path), target).unwrap();
++    }
++
++    let (ca_file, leaf_cert, leaf_key) = generate_test_certs(&certs_dir);
++    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&leaf_cert)
++        .unwrap()
++        .map(Result::unwrap)
++        .collect();
++    let key = PrivateKeyDer::from_pem_file(&leaf_key).unwrap();
++    let mut server_config = ServerConfig::builder_with_provider(Arc::new(
++        rustls::crypto::aws_lc_rs::default_provider(),
++    ))
++    .with_safe_default_protocol_versions()
++    .unwrap()
++    .with_no_client_auth()
++    .with_single_cert(certs, key)
++    .unwrap();
++    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
++    let tls_config = Arc::new(server_config);
++
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
++    let seen = Arc::new(Mutex::new(Vec::new()));
++    let seen_bg = seen.clone();
++    let handler: Handler = Arc::new(handler);
++
++    thread::spawn(move || {
++        for stream in listener.incoming().flatten() {
++            let tls_config = tls_config.clone();
++            let seen_bg = seen_bg.clone();
++            let handler = handler.clone();
++            thread::spawn(move || handle_proxy_connection(stream, tls_config, seen_bg, handler));
++        }
++    });
++
++    Fixture {
++        root,
++        connectors,
++        files,
++        ca_file,
++        proxy_url,
++        seen,
++    }
++}
++
++impl Fixture {
++    async fn call_raw(&self, args: &Value, with_files: bool) -> Value {
++        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_centaur-codemode"));
++        cmd.env_clear()
++            .env("HTTPS_PROXY", &self.proxy_url)
++            .env("HTTP_PROXY", &self.proxy_url)
++            .arg("--connectors")
++            .arg(&self.connectors)
++            .arg("--ca-file")
++            .arg(&self.ca_file);
++        if with_files {
++            cmd.arg("--files-dir").arg(&self.files);
++        }
++        let output = cmd
++            .args(["exec", "-e"])
++            .arg(format!(
++                "return await tools.github.download_archive({args})"
++            ))
++            .output()
++            .await
++            .unwrap();
++        serde_json::from_slice(&output.stdout)
++            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
++    }
++
++    async fn download(&self, args: &Value) -> Result<Value, String> {
++        let body = self.call_raw(args, true).await;
++        if body["ok"] == true {
++            Ok(body["result"].clone())
++        } else {
++            Err(body["error"]["message"].as_str().unwrap().to_owned())
++        }
++    }
++
++    fn seen(&self) -> Vec<RecordedRequest> {
++        self.seen.lock().unwrap().clone()
++    }
++}
++
++#[tokio::test]
++async fn downloads_direct_200_tarball_for_default_branch() {
++    let tarball = b"\x1f\x8b\x08\x00direct-tarball-payload".to_vec();
++    let payload = tarball.clone();
++    let fx = fixture(move |req| {
++        assert_eq!(req.host, "api.github.com");
++        assert_eq!(req.method, "GET");
++        assert_eq!(req.target, "/repos/acme/widget/tarball");
++        assert_eq!(
++            req.headers.get("authorization").map(String::as_str),
++            Some("Bearer GITHUB_TOKEN")
++        );
++        MockResponse::ok_bytes(payload.clone())
++    });
++
++    let result = fx
++        .download(&json!({ "repo": "acme/widget", "path": "archives/default.tar.gz" }))
++        .await
++        .unwrap();
++
++    let expected_path = fx
++        .files
++        .join("archives/default.tar.gz")
++        .canonicalize()
++        .unwrap();
++    assert_eq!(
++        result,
++        json!({
++            "path": expected_path.display().to_string(),
++            "bytes": tarball.len(),
++            "repo": "acme/widget",
++            "ref": "HEAD",
++        })
++    );
++    assert_eq!(fs::read(&expected_path).unwrap(), tarball);
++    assert_eq!(fx.seen().len(), 1);
++    let _ = &fx.root;
++}
++
++#[tokio::test]
++async fn follows_codeload_302_without_authorization_and_preserves_branch_slashes() {
++    let tarball = b"\x1f\x8b\x08\x00redirected-branch-tarball-bytes".to_vec();
++    let payload = tarball.clone();
++    let fx = fixture(move |req| match req.host.as_str() {
++        "api.github.com" => {
++            assert_eq!(req.method, "GET");
++            assert_eq!(
++                req.headers.get("authorization").map(String::as_str),
++                Some("Bearer GITHUB_TOKEN")
++            );
++            MockResponse::redirect(
++                302,
++                Some(
++                    "https://codeload.github.com/acme/widget/legacy.tar.gz/refs/heads/feat/my-branch?token=SECRET_ARCHIVE_TOKEN",
++                ),
++            )
++        }
++        "codeload.github.com" => {
++            assert_eq!(req.method, "GET");
++            assert_eq!(
++                req.target,
++                "/acme/widget/legacy.tar.gz/refs/heads/feat/my-branch?token=SECRET_ARCHIVE_TOKEN"
++            );
++            assert!(
++                !req.headers.contains_key("authorization"),
++                "Authorization header leaked to codeload.github.com: {:?}",
++                req.headers
++            );
++            MockResponse::ok_bytes(payload.clone())
++        }
++        other => panic!("unexpected host {other}"),
++    });
++
++    let body = fx
++        .call_raw(
++            &json!({
++                "repo": "acme/widget",
++                "ref": "feat/my-branch",
++                "path": "branch.tar.gz",
++            }),
++            true,
++        )
++        .await;
++    assert_eq!(body["ok"], true, "{body}");
++
++    let expected_path = fx.files.join("branch.tar.gz").canonicalize().unwrap();
++    assert_eq!(
++        body["result"],
++        json!({
++            "path": expected_path.display().to_string(),
++            "bytes": tarball.len(),
++            "repo": "acme/widget",
++            "ref": "feat/my-branch",
++        })
++    );
++    assert_eq!(fs::read(&expected_path).unwrap(), tarball);
++
++    let seen = fx.seen();
++    assert_eq!(seen.len(), 2);
++    assert_eq!(seen[0].scheme, "https");
++    assert_eq!(seen[0].host, "api.github.com");
++    assert_eq!(seen[0].target, "/repos/acme/widget/tarball/feat/my-branch");
++    assert_eq!(
++        seen[0].headers.get("authorization").map(String::as_str),
++        Some("Bearer GITHUB_TOKEN")
++    );
++    assert_eq!(seen[1].scheme, "https");
++    assert_eq!(seen[1].host, "codeload.github.com");
++    assert!(!seen[1].headers.contains_key("authorization"));
++
++    // Recorded audit URLs must never include the signed query token.
++    let serialized = serde_json::to_string(&body).unwrap();
++    assert!(
++        !serialized.contains("SECRET_ARCHIVE_TOKEN"),
++        "signed token leaked into response/audit log: {serialized}"
++    );
++}
++
++#[tokio::test]
++async fn url_encodes_ref_segments_while_preserving_slashes() {
++    let tarball = b"encoded-tag-tarball".to_vec();
++    let payload = tarball.clone();
++    let fx = fixture(move |_req| MockResponse::ok_bytes(payload.clone()));
++
++    let res = fx
++        .download(&json!({
++            "repo": "acme/widget",
++            "ref": "release/v1.0+rc1",
++            "path": "tag.tar.gz",
++        }))
++        .await
++        .unwrap();
++    assert_eq!(res["ref"], "release/v1.0+rc1");
++    assert_eq!(
++        fx.seen()[0].target,
++        "/repos/acme/widget/tarball/release/v1.0%2Brc1"
++    );
++}
++
++#[tokio::test]
++async fn refuses_invalid_arguments_before_any_request() {
++    let fx = fixture(|req| panic!("unexpected request: {req:?}"));
++
++    for repo in [
++        "",
++        "..",
++        "widget",
++        "acme/",
++        "/widget",
++        "acme/widget/x",
++        "acme/..",
++        "../widget",
++        "acme/wid get",
++    ] {
++        let err = fx
++            .download(&json!({ "repo": repo, "path": "out.tar.gz" }))
++            .await
++            .unwrap_err();
++        assert!(err.contains("repo"), "repo={repo:?}: {err}");
++    }
++
++    for bad_ref in [
++        "",
++        "   ",
++        "../foo",
++        "foo/../bar",
++        "./foo",
++        "foo/./bar",
++        "?x=1",
++        "main?x=1",
++        "main#frag",
++        "/main",
++        "main/",
++        "a//b",
++        "a b",
++        "a\nb",
++        "a\\b",
++    ] {
++        let err = fx
++            .download(&json!({ "repo": "acme/widget", "ref": bad_ref, "path": "out.tar.gz" }))
++            .await
++            .unwrap_err();
++        assert!(err.contains("ref"), "ref={bad_ref:?}: {err}");
++    }
++
++    for bad_path in [
++        "",
++        "   ",
++        "/etc/passwd",
++        "../escape.tar.gz",
++        "a/../b.tar.gz",
++        "./a.tar.gz",
++        "a//b.tar.gz",
++        "a\\b.tar.gz",
++    ] {
++        let err = fx
++            .download(&json!({ "repo": "acme/widget", "ref": "main", "path": bad_path }))
++            .await
++            .unwrap_err();
++        assert!(err.contains("path"), "path={bad_path:?}: {err}");
++    }
++
++    assert!(fx.seen().is_empty());
++}
++
++#[tokio::test]
++async fn refuses_non_https_and_non_github_redirect_targets() {
++    let bad_locations: &[Option<&str>] = &[
++        None,
++        Some("http://codeload.github.com/acme/widget/tar.gz/main?token=SECRET_LOC_TOKEN"),
++        Some("https://evil.example.com/acme/widget/tar.gz/main?token=SECRET_LOC_TOKEN"),
++        Some("https://codeload.github.com.evil.example.com/tar.gz?token=SECRET_LOC_TOKEN"),
++        Some("https://evilgithub.com/tar.gz?token=SECRET_LOC_TOKEN"),
++        Some("https://codeload.github.com@evil.example.com/tar.gz?token=SECRET_LOC_TOKEN"),
++        Some("https://codeload.github.com:8443/tar.gz?token=SECRET_LOC_TOKEN"),
++        Some("/relative/tarball?token=SECRET_LOC_TOKEN"),
++        Some("//codeload.github.com/tar.gz?token=SECRET_LOC_TOKEN"),
++        Some("https://codeload.github.com/bad path?token=SECRET_LOC_TOKEN"),
++    ];
++
++    for (idx, location) in bad_locations.iter().enumerate() {
++        let loc = location.map(str::to_owned);
++        let fx = fixture(move |req| {
++            assert_eq!(
++                req.host, "api.github.com",
++                "must not contact disallowed redirect target {req:?}"
++            );
++            MockResponse::redirect(302, loc.as_deref())
++        });
++
++        let err = fx
++            .download(&json!({
++                "repo": "acme/widget",
++                "ref": "main",
++                "path": format!("bad-{idx}.tar.gz"),
++            }))
++            .await
++            .unwrap_err();
++        assert!(
++            !err.contains("SECRET_LOC_TOKEN"),
++            "redirect token leaked in error for {location:?}: {err}"
++        );
++        assert_eq!(fx.seen().len(), 1, "location={location:?}");
++        assert!(!fx.files.join(format!("bad-{idx}.tar.gz")).exists());
++    }
++}
++
++#[tokio::test]
++async fn refuses_second_hop_redirect_from_codeload() {
++    let fx = fixture(|req| match req.host.as_str() {
++        "api.github.com" => MockResponse::redirect(
++            302,
++            Some("https://codeload.github.com/acme/widget/legacy.tar.gz/main?token=STEP1_SECRET"),
++        ),
++        "codeload.github.com" => {
++            MockResponse::redirect(302, Some("https://evil.example.com/hijack.tar.gz"))
++        }
++        other => panic!("must not follow second redirect to {other}"),
++    });
++
++    let err = fx
++        .download(&json!({ "repo": "acme/widget", "ref": "main", "path": "hop2.tar.gz" }))
++        .await
++        .unwrap_err();
++    assert!(err.contains("redirect refused"), "{err}");
++    assert!(!err.contains("STEP1_SECRET"), "{err}");
++    assert_eq!(fx.seen().len(), 2);
++    assert!(!fx.files.join("hop2.tar.gz").exists());
++}
++
++#[tokio::test]
++async fn handles_http_errors_cleanly_without_leaking_tokens() {
++    let fx = fixture(|req| match req.host.as_str() {
++        "api.github.com" if req.target.ends_with("/missing") => {
++            MockResponse::error(404, "Not Found", r#"{"message":"Not Found"}"#)
++        }
++        "api.github.com" if req.target.ends_with("/forbidden") => {
++            MockResponse::error(403, "Forbidden", r#"{"message":"Resource not accessible"}"#)
++        }
++        "api.github.com" if req.target.ends_with("/codeload-fail") => MockResponse::redirect(
++            302,
++            Some(
++                "https://codeload.github.com/acme/widget/legacy.tar.gz/main?token=SECRET_CDL_TOKEN",
++            ),
++        ),
++        "codeload.github.com" => MockResponse::error(
++            502,
++            "Bad Gateway",
++            "upstream failed for ?token=SECRET_CDL_TOKEN with Bearer SUPERSECRET",
++        ),
++        other => panic!("unexpected {other} {}", req.target),
++    });
++
++    let err404 = fx
++        .download(&json!({ "repo": "acme/widget", "ref": "missing", "path": "e404.tar.gz" }))
++        .await
++        .unwrap_err();
++    assert!(
++        err404.contains("404") && err404.contains("Not Found"),
++        "{err404}"
++    );
++    assert!(!fx.files.join("e404.tar.gz").exists());
++
++    let err403 = fx
++        .download(&json!({ "repo": "acme/widget", "ref": "forbidden", "path": "e403.tar.gz" }))
++        .await
++        .unwrap_err();
++    assert!(
++        err403.contains("403") && err403.contains("Resource not accessible"),
++        "{err403}"
++    );
++    assert!(!fx.files.join("e403.tar.gz").exists());
++
++    let err502 = fx
++        .download(&json!({ "repo": "acme/widget", "ref": "codeload-fail", "path": "e502.tar.gz" }))
++        .await
++        .unwrap_err();
++    assert!(err502.contains("502"), "{err502}");
++    assert!(!err502.contains("SECRET_CDL_TOKEN"), "{err502}");
++    assert!(!err502.contains("SUPERSECRET"), "{err502}");
++    assert!(!fx.files.join("e502.tar.gz").exists());
++}
++
++#[tokio::test]
++async fn requires_files_capability() {
++    let fx = fixture(|req| panic!("unexpected request without files capability: {req:?}"));
++    let body = fx
++        .call_raw(
++            &json!({ "repo": "acme/widget", "ref": "main", "path": "out.tar.gz" }),
++            false,
++        )
++        .await;
++    assert_eq!(body["ok"], false, "{body}");
++    let msg = body["error"]["message"].as_str().unwrap();
++    assert!(msg.contains("files capability"), "{msg}");
++    assert!(fx.seen().is_empty());
++}
+diff --git a/crates/centaur-codemode/tests/github_verified_commit.rs b/crates/centaur-codemode/tests/github_verified_commit.rs
+index 294661f5edd2212eb19e0e63d5e403034a73c248..6a28bb3db83931742036ba5ea221814cabfd8c21 100644
+--- a/crates/centaur-codemode/tests/github_verified_commit.rs
++++ b/crates/centaur-codemode/tests/github_verified_commit.rs
+@@ -270,7 +270,12 @@ async fn fixture(fault: Fault) -> Fixture {
+     // Only the connector under test, so every run compiles two files.
+     let root = tempfile::tempdir().unwrap();
+     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
+-    for path in ["github/connector.toml", "github/index.ts", "_lib/http.ts"] {
++    for path in [
++        "github/connector.toml",
++        "github/index.ts",
++        "_lib/http.ts",
++        "_lib/files.ts",
++    ] {
+         let target = root.path().join(path);
+         fs::create_dir_all(target.parent().unwrap()).unwrap();
+         fs::copy(source.join(path), target).unwrap();
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index f9e145eb14cbec89e7c9f65d8822b579b1d3eca5..b0e593a245f55839ed16d05bd45c43de24f785d3 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -7,4 +7,5 @@
+ - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
+ - When a read-only local repo cache is mounted at `~/github`, use `git-branch owner/repo short-slug` to create a writable local checkout under `~/workspace` offline. Verify its branch and status before reusing it.
++- For non-default branches, PRs, or tags not present in `~/github`, fetch a tarball via `tools.github.download_archive`, send it to the hand with `tools.hand.push_file`, and extract it under `~/workspace`.
+ - The hand has no GitHub or conversation credentials: never run `gh` or `git push` from the hand, and never put tokens in commands or files. Publish commits and pull requests through authorized Code Mode connectors (such as `tools.github.create_verified_commit` and `tools.github.create_pr`).

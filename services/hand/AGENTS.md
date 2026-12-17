@@ -7,4 +7,5 @@
 - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
 - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
 - When a read-only local repo cache is mounted at `~/github`, use `git-branch owner/repo short-slug` to create a writable local checkout under `~/workspace` offline. Verify its branch and status before reusing it.
+- For non-default branches, PRs, or tags not present in `~/github`, fetch a tarball via `tools.github.download_archive`, send it to the hand with `tools.hand.push_file`, and extract it under `~/workspace`.
 - The hand has no GitHub or conversation credentials: never run `gh` or `git push` from the hand, and never put tokens in commands or files. Publish commits and pull requests through authorized Code Mode connectors (such as `tools.github.create_verified_commit` and `tools.github.create_pr`).

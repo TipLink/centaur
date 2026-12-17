@@ -231,7 +231,9 @@ Cells never get file access; they pass paths between tools.
   response saves nothing and returns the start of its body.
 - Both `ctx.fetch` and `ctx.files.download` follow redirects by default. Set
   `redirect: "error"` to reject any 3xx response before contacting its target
-  or reading its body. A refused download writes no file.
+  or reading its body, or `redirect: "manual"` to return the 3xx response
+  (with headers such as `location`) without following it. Neither writes a
+  file on 3xx.
 - Transfers can take a while: `RequestInit.timeout_ms` (up to 10 minutes)
   sets one request's timeout, body included, and pushes back the call's and
   the cell's deadlines to fit. `downloadTo` defaults to 5 minutes.

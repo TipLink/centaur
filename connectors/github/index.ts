@@ -1,5 +1,6 @@
 import type { Ctx } from "../centaur";
 import type { Params } from "../_lib/http";
+import { DOWNLOAD_TIMEOUT_MS, requireFiles } from "../_lib/files";
 import { query } from "../_lib/http";
 
 // GitHub REST API (api.github.com). Covers the gh CLI's remote commands (search,
@@ -46,13 +47,22 @@ function headers(ctx: Ctx, accept: string | undefined): Record<string, string> {
   };
 }
 
-/** `owner/name`, validated and URL-encoded per segment. */
-function repoPath(repo: string): string {
-  const parts = (repo || "").trim().replace(/^\/+|\/+$/g, "").split("/");
-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+/** `owner/name`, validated as `[owner, name]`. */
+function parseRepo(repo: string): [string, string] {
+  const parts = (typeof repo === "string" ? repo : "").trim().replace(/^\/+|\/+$/g, "").split("/");
+  if (
+    parts.length !== 2 ||
+    parts.some((part) => !part || part === "." || part === ".." || /[\p{Cc}\p{Cs}\s\\]/u.test(part))
+  ) {
     throw new Error(`repo must be "owner/name", got ${JSON.stringify(repo)}`);
   }
-  return `/repos/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`;
+  return [parts[0], parts[1]];
+}
+
+/** `owner/name`, validated and URL-encoded per segment. */
+function repoPath(repo: string): string {
+  const [owner, name] = parseRepo(repo);
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 }
 
 /** A repository file path, URL-encoded per segment with the slashes kept. */
@@ -688,6 +698,150 @@ export async function compare_commits(
     `${repoPath(args.repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`,
     { params: { per_page: args.per_page, page: args.page } },
   );
+}
+
+// ---- archives ----
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/** Validate and encode a git ref (branch, tag, or SHA) for `/tarball/{ref}`, preserving `/` separators. */
+function encodeArchiveRef(ref: string): string {
+  if (
+    typeof ref !== "string" ||
+    !ref ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.includes("..") ||
+    /[?#\\\p{Cc}\p{Cs}\s]/u.test(ref)
+  ) {
+    throw new Error(`ref must be a valid git branch, tag, or commit SHA, got ${JSON.stringify(ref)}`);
+  }
+  const segments = ref.split("/");
+  if (segments.some((segment) => !segment || segment === ".")) {
+    throw new Error(`ref must be a valid git branch, tag, or commit SHA, got ${JSON.stringify(ref)}`);
+  }
+  return segments.map(encodeURIComponent).join("/");
+}
+
+/** Validate a relative output path inside `ctx.files`. */
+function archivePath(path: string): string {
+  if (typeof path !== "string") throw new Error("path is required");
+  const value = path.trim();
+  if (!value) throw new Error("path is required");
+  if (value.startsWith("/") || value.includes("\\") || /[\p{Cc}\p{Cs}]/u.test(value)) {
+    throw new Error(`path must be a relative path inside the files directory, got ${JSON.stringify(path)}`);
+  }
+  const segments = value.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) {
+    throw new Error(`path must be a relative path inside the files directory, got ${JSON.stringify(path)}`);
+  }
+  return value;
+}
+
+/** True for trusted GitHub archive download hosts. */
+function isAllowedArchiveHost(host: string): boolean {
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return false;
+  return (
+    host === "codeload.github.com" ||
+    host === "objects.githubusercontent.com" ||
+    host === "github.com" ||
+    host.endsWith(".github.com")
+  );
+}
+
+/**
+ * Validate a redirect `Location` from GitHub's tarball endpoint. Requires `https://`
+ * to a trusted GitHub host with no userinfo, custom port, backslashes, or whitespace.
+ * Never echoes the raw URL (which carries a signed temporary download token).
+ */
+function archiveRedirectUrl(raw: string | undefined): string {
+  if (typeof raw !== "string" || !raw) {
+    throw new Error("GitHub archive redirect is missing a Location header");
+  }
+  if (/[\p{Cc}\p{Cs}\s\\]/u.test(raw)) {
+    throw new Error("GitHub archive redirect Location is malformed");
+  }
+  const match = /^https:\/\/([^/?#]+)(\/[^#]*)$/i.exec(raw);
+  if (!match) {
+    throw new Error("GitHub archive redirect must use an https:// URL");
+  }
+  const authority = match[1];
+  if (authority.includes("@") || authority.includes(":") || authority.endsWith(".")) {
+    throw new Error("GitHub archive redirect host is not allowed");
+  }
+  const host = authority.toLowerCase();
+  if (!isAllowedArchiveHost(host)) {
+    throw new Error(`GitHub archive redirect host ${JSON.stringify(host)} is not allowed`);
+  }
+  return raw;
+}
+
+function sanitizeArchiveError(text: string): string {
+  return errorMessage(text)
+    .replace(/([?&](?:token|sig|signature|access_token)=)[^&\s"'<>]+/gi, "$1<redacted>")
+    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>");
+}
+
+/**
+ * Download a repository tarball for a branch, tag, or commit SHA into `ctx.files`
+ * (e.g. to push into a Hand with `tools.hand.push_file` and extract with `tar -xzf`).
+ * @requires files
+ */
+export async function download_archive(
+  args: { repo: string; ref?: string; path: string },
+  ctx: Ctx,
+): Promise<{ path: string; bytes: number; repo: string; ref: string }> {
+  const files = requireFiles(ctx, "github.download_archive");
+  const [owner, name] = parseRepo(args.repo);
+  const normalizedRepo = `${owner}/${name}`;
+  const encodedRef = args.ref === undefined ? undefined : encodeArchiveRef(args.ref);
+  const resolvedRef = args.ref === undefined ? "HEAD" : args.ref;
+  const destPath = archivePath(args.path);
+
+  const apiPath = encodedRef === undefined
+    ? `${repoPath(normalizedRepo)}/tarball`
+    : `${repoPath(normalizedRepo)}/tarball/${encodedRef}`;
+  const url = `${base(ctx)}${apiPath}`;
+  const init = {
+    method: "GET",
+    headers: headers(ctx, undefined),
+    redirect: "manual" as const,
+    timeout_ms: DOWNLOAD_TIMEOUT_MS,
+  };
+
+  let res = await files.download(url, destPath, init);
+  for (
+    let attempt = 0;
+    attempt < 2 &&
+    (res.status === 429 || (res.status === 403 && res.headers["x-ratelimit-remaining"] === "0"));
+    attempt += 1
+  ) {
+    const retry = Number(res.headers["retry-after"] || "2");
+    await ctx.sleep(Math.min(Number.isFinite(retry) ? retry : 2, 10) * 1000);
+    res = await files.download(url, destPath, init);
+  }
+
+  if (res.ok && res.path) {
+    return { path: res.path, bytes: res.bytes ?? 0, repo: normalizedRepo, ref: resolvedRef };
+  }
+
+  if (REDIRECT_STATUSES.has(res.status)) {
+    const targetUrl = archiveRedirectUrl(res.headers.location);
+    const archive = await files.download(targetUrl, destPath, {
+      method: "GET",
+      headers: { "user-agent": "centaur-codemode" },
+      redirect: "error",
+      timeout_ms: DOWNLOAD_TIMEOUT_MS,
+    });
+    if (!archive.ok || !archive.path) {
+      throw new Error(
+        `GitHub archive download failed (${archive.status}): ${sanitizeArchiveError(archive.body ?? "")}`,
+      );
+    }
+    return { path: archive.path, bytes: archive.bytes ?? 0, repo: normalizedRepo, ref: resolvedRef };
+  }
+
+  throw new Error(`GitHub API error (${res.status}): ${sanitizeArchiveError(res.body ?? "")}`);
 }
 
 // ---- verified commits ----

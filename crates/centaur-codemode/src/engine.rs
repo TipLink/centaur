@@ -2291,6 +2291,7 @@ fn redact_url(url: &str) -> String {
 enum RedirectPolicy {
     Follow,
     Error,
+    Manual,
 }
 
 impl<'js> FromJs<'js> for RedirectPolicy {
@@ -2301,9 +2302,10 @@ impl<'js> FromJs<'js> for RedirectPolicy {
         match String::from_js(ctx, value).as_deref() {
             Ok("follow") => Ok(Self::Follow),
             Ok("error") => Ok(Self::Error),
+            Ok("manual") => Ok(Self::Manual),
             _ => Err(Exception::throw_type(
                 ctx,
-                "redirect must be 'follow' or 'error'",
+                "redirect must be 'follow', 'error' or 'manual'",
             )),
         }
     }
@@ -2313,7 +2315,7 @@ impl RedirectPolicy {
     fn client(self, cell: &Cell) -> &reqwest::Client {
         match self {
             Self::Follow => &cell.http,
-            Self::Error => &cell.http_no_redirect,
+            Self::Error | Self::Manual => &cell.http_no_redirect,
         }
     }
 
@@ -2505,10 +2507,11 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
 }
 
 /** Exercise redirect handling and report the exception seen by the connector. */
-export async function redirect(args: { url: string; init?: any; download?: boolean }, ctx: Ctx): Promise<unknown> {
+export async function redirect(args: { url: string; init?: any; download?: boolean; raw?: boolean }, ctx: Ctx): Promise<unknown> {
   try {
     if (args.download) return await ctx.files!.download(args.url, "download.txt", args.init);
     const res = await ctx.fetch(args.url, args.init);
+    if (args.raw) return { status: res.status, ok: res.ok, headers: res.headers, body: await res.text() };
     return await res.text();
   } catch (e) {
     return { message: e.message, typeError: e instanceof TypeError };
@@ -3454,7 +3457,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         let (base, hits) = redirect_upstream().await;
         for download in [false, true] {
             for policy in [
-                serde_json::json!("manual"),
+                serde_json::json!("bogus"),
                 serde_json::json!(42),
                 Json::Null,
             ] {
@@ -3466,6 +3469,42 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             }
         }
         assert_eq!(hits.initial.load(Ordering::SeqCst), 0);
+        assert_eq!(hits.target.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn redirect_manual_returns_3xx_without_following_or_writing_file() {
+        let (dir, engine) = engine_with_files(true);
+        let (base, hits) = redirect_upstream().await;
+        let url = format!("{base}/redirect/302");
+
+        let fetched = redirect_call(
+            &engine,
+            serde_json::json!({"url": url, "raw": true, "init": {"redirect": "manual"}}),
+        )
+        .await;
+        let fetched_res = fetched.result.unwrap();
+        assert_eq!(fetched_res["status"], 302);
+        assert_eq!(fetched_res["ok"], false);
+        assert_eq!(fetched_res["headers"]["location"], "/target?token=private");
+        assert_eq!(fetched.calls[0].requests[0].status, Some(302));
+
+        let downloaded = redirect_call(
+            &engine,
+            serde_json::json!({"url": url, "download": true, "init": {"redirect": "manual"}}),
+        )
+        .await;
+        let downloaded_res = downloaded.result.unwrap();
+        assert_eq!(downloaded_res["status"], 302);
+        assert_eq!(downloaded_res["ok"], false);
+        assert_eq!(
+            downloaded_res["headers"]["location"],
+            "/target?token=private"
+        );
+        assert!(downloaded_res.get("path").is_none());
+        assert!(downloaded.calls[0].files.is_empty());
+        assert!(!dir.path().join("files/download.txt").exists());
+        assert_eq!(hits.initial.load(Ordering::SeqCst), 2);
         assert_eq!(hits.target.load(Ordering::SeqCst), 0);
     }
 
