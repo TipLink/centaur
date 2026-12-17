@@ -14,8 +14,8 @@ use std::{
 };
 
 use nanocode::{
-    ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, ModelSelection, Nanocode, OpenAi,
-    ServiceTier, Thinking, Tools,
+    ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, Lineage, ModelSelection, ModelTransport,
+    Nanocode, OpenAi, Origin, ServiceTier, Thinking, Tools,
     antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::Prompt,
     claude::{ClaudeEnvironment, ClaudeTools},
@@ -298,6 +298,13 @@ struct Brain {
     opened: watch::Sender<u64>,
 }
 
+/// Next action for [`Thread::drive`] after inspecting pending turns.
+enum NextTurn {
+    Idle,
+    Resume,
+    Run(String),
+}
+
 /// How [`Brain::thread`] may open a thread that is not open yet.
 enum Open {
     /// Only a thread whose nanocode session exists: reads never create one.
@@ -312,19 +319,95 @@ enum Open {
     },
 }
 
-/// One Centaur thread: a nanocode session and its durable inbox.
-struct Thread {
+/// The active nanocode runtime/session attached to a Centaur thread.
+///
+/// A thread's [`ThreadLog`] stays keyed on `Thread::session_id` for life, while
+/// `ActiveSession` can switch in-place (for thinking changes) or swap to a child
+/// nanocode session carrying the inherited transcript (when switching models).
+struct ActiveSession {
     session_id: String,
     model: ModelSelection,
-    initial: InitialSettings,
-    as_of: Option<String>,
+    initial: Mutex<InitialSettings>,
     inbox: TurnInbox<ThreadLog>,
-    wake: watch::Sender<u64>,
-    driving: AtomicBool,
     image_view: Option<codemode::ExecutionLock>,
-    capture_transcripts: bool,
+    tracer: Option<Arc<otel::ThreadTracer>>,
     /// Kept alive for the inbox's lifetime.
     _runtime: Nanocode,
+}
+
+impl ActiveSession {
+    fn initial_settings(&self) -> InitialSettings {
+        *self
+            .initial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_thinking(&self, thinking: Thinking) {
+        self.initial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .thinking = thinking;
+        if let Some(tracer) = &self.tracer {
+            tracer.set_thinking(thinking.as_str());
+        }
+    }
+
+    fn set_service_tier(&self, service_tier: ServiceTier) {
+        self.initial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .service_tier = service_tier;
+    }
+}
+
+/// One Centaur thread: a durable [`ThreadLog`] and its active nanocode session.
+struct Thread {
+    session_id: String,
+    thread_key: String,
+    custom_system_prompt: Option<String>,
+    as_of: Option<String>,
+    log: Arc<ThreadLog>,
+    wake: watch::Sender<u64>,
+    last_forwarded_seq: Arc<AtomicU64>,
+    driving: AtomicBool,
+    capture_transcripts: bool,
+    active: Mutex<Arc<ActiveSession>>,
+    /// Settings of the most recently accepted non-steer turn (used as fail-open
+    /// defaults when a subsequent turn omits `model` / `reasoning`).
+    latest_settings: Mutex<(ModelSelection, InitialSettings)>,
+}
+
+impl Thread {
+    fn active_session(&self) -> Arc<ActiveSession> {
+        Arc::clone(
+            &self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn set_active_session(&self, session: Arc<ActiveSession>) {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+    }
+
+    fn latest_settings(&self) -> (ModelSelection, InitialSettings) {
+        self.latest_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_latest_settings(&self, model: ModelSelection, initial: InitialSettings) {
+        *self
+            .latest_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (model, initial);
+    }
 }
 
 impl Brain {
@@ -453,7 +536,7 @@ impl Brain {
             .thread(
                 thread_ref,
                 Open::Create {
-                    model,
+                    model: model.clone(),
                     thinking,
                     as_of,
                 },
@@ -475,6 +558,10 @@ impl Brain {
                 hands_token,
                 caller_metadata,
                 turn.model.as_deref(),
+                model,
+                thinking,
+                self.thinking,
+                &self.codex_fast_models,
                 traceparent,
                 &turn.goal_text,
                 turn.client_user_message_id.as_deref(),
@@ -556,34 +643,104 @@ impl Brain {
             session_id,
             &self.thread_logs.migrated,
         ));
-        let (session_model, initial, as_of) = match first_settings(&log).await? {
-            Some(settings) => settings,
-            None => {
-                if store.summary(session_id).await?.is_some() {
-                    return Err("session has model history but no durable inbox".into());
-                }
-                match open {
-                    Open::Create {
-                        model,
-                        thinking,
-                        as_of,
-                    } => {
-                        let model = model.unwrap_or_else(|| self.default_model.clone());
-                        let settings = InitialSettings {
-                            thinking: thinking.unwrap_or(self.thinking),
-                            service_tier: codex_tier(&model, &self.codex_fast_models),
-                        };
-                        (model, settings, as_of)
+        let (active_session_id, session_model, initial, latest_model, latest_initial, as_of) =
+            match active_session_for_thread(&log, store, session_id).await? {
+                Some(recovered) => (
+                    recovered.active_session_id,
+                    recovered.active_model,
+                    recovered.active_initial,
+                    recovered.latest_model,
+                    recovered.latest_initial,
+                    recovered.as_of,
+                ),
+                None => {
+                    if store.summary(session_id).await?.is_some() {
+                        return Err("session has model history but no durable inbox".into());
                     }
-                    Open::Existing => return Ok(None),
+                    match open {
+                        Open::Create {
+                            model,
+                            thinking,
+                            as_of,
+                        } => {
+                            let model = model.unwrap_or_else(|| self.default_model.clone());
+                            let settings = InitialSettings {
+                                thinking: resolve_thinking(&model, thinking, self.thinking),
+                                service_tier: codex_tier(&model, &self.codex_fast_models),
+                            };
+                            (
+                                session_id.to_owned(),
+                                model.clone(),
+                                settings,
+                                model,
+                                settings,
+                                as_of,
+                            )
+                        }
+                        Open::Existing => return Ok(None),
+                    }
                 }
-            }
-        };
+            };
+        check_restart_budget(&log, store, &active_session_id).await?;
+        let (wake, _) = watch::channel(0);
+        let last_forwarded_seq = Arc::new(AtomicU64::new(0));
+        let active = self
+            .build_session(
+                session_id,
+                &active_session_id,
+                thread_key,
+                session_model,
+                initial,
+                as_of.as_deref(),
+                custom.as_deref(),
+                Arc::clone(&log),
+                wake.clone(),
+                Arc::clone(&last_forwarded_seq),
+                None,
+            )
+            .await?;
+        info!(
+            session_id,
+            active_session_id = %active.session_id,
+            custom_system_prompt = custom.is_some(),
+            "opened session"
+        );
+        Ok(Some(Thread {
+            session_id: session_id.to_owned(),
+            thread_key: thread_key.to_owned(),
+            custom_system_prompt: custom,
+            as_of,
+            log,
+            wake,
+            last_forwarded_seq,
+            driving: AtomicBool::new(false),
+            capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
+            active: Mutex::new(Arc::new(active)),
+            latest_settings: Mutex::new((latest_model, latest_initial)),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_session(
+        &self,
+        thread_session_id: &str,
+        nanocode_session_id: &str,
+        thread_key: &str,
+        session_model: ModelSelection,
+        initial: InitialSettings,
+        as_of: Option<&str>,
+        custom: Option<&str>,
+        log: Arc<ThreadLog>,
+        wake: watch::Sender<u64>,
+        last_forwarded_seq: Arc<AtomicU64>,
+        override_record: Option<SessionRecord>,
+    ) -> Result<ActiveSession, Error> {
         if initial.service_tier == ServiceTier::Fast
             && self.openai.default.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
         {
             return Err("resuming a Fast thread requires Codex subscription auth".into());
         }
+        let store = &self.thread_logs.store;
         let hands_on = self.hands.is_some() && as_of.is_none();
         let session_thinking = initial.thinking;
         // Direct function tools. By default nanocode offers only its own code
@@ -597,7 +754,7 @@ impl Brain {
             Arc::new(otel::ThreadTracer::new(
                 tracer,
                 thread_key,
-                session_id,
+                thread_session_id,
                 session_model.as_str(),
                 session_model.backend.as_str(),
                 session_thinking.as_str(),
@@ -650,8 +807,7 @@ impl Brain {
             tools = tools.tool(hands.tool(execution));
         }
         let tools = tools.build()?;
-        let instructions: Arc<str> =
-            prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
+        let instructions: Arc<str> = prompt::compose(custom, hands_on, as_of).into();
         let mut builder = Nanocode::builder()
             .openai(CodexHarness::new(model_client).configure({
                 let instructions = Arc::clone(&instructions);
@@ -665,7 +821,7 @@ impl Brain {
                 self.anthropic_base_url.as_deref(),
                 self.anthropic_auth_mode,
                 Arc::clone(&instructions),
-                as_of.as_deref(),
+                as_of,
             ))
             .google(google(self.gemini_base_url.as_deref()))
             .tools(tools)
@@ -678,38 +834,193 @@ impl Brain {
             builder = builder.model_instructions(session_model.clone(), instructions);
         }
         let runtime = builder.build_async().await?;
-        check_restart_budget(&log, store, session_id).await?;
-        let (wake, _) = watch::channel(0);
         let host = Arc::new(Host {
             log: Arc::clone(&log),
-            wake: wake.clone(),
-            last_forwarded_seq: AtomicU64::new(0),
-            session_id: session_id.to_owned(),
+            wake,
+            last_forwarded_seq,
+            session_id: thread_session_id.to_owned(),
             activity_events: self.activity_events.clone(),
             tracer: tracer.clone(),
         });
-        let mut record = SessionRecord::root(session_id, session_model.clone(), None);
-        record.initial = Some(initial);
+        let record = override_record.unwrap_or_else(|| {
+            let mut record = SessionRecord::root(nanocode_session_id, session_model.clone(), None);
+            record.initial = Some(initial);
+            record
+        });
         let (inbox, pump) =
             TurnInbox::open((*runtime).clone(), store, record, log, host, LOG_WINDOW).await?;
         nanocode_executor::spawn(pump);
-        info!(
-            session_id,
-            custom_system_prompt = custom.is_some(),
-            "opened session"
-        );
-        Ok(Some(Thread {
-            session_id: session_id.to_owned(),
+        Ok(ActiveSession {
+            session_id: nanocode_session_id.to_owned(),
             model: session_model,
-            initial,
-            as_of,
+            initial: Mutex::new(initial),
             inbox,
-            wake,
-            driving: AtomicBool::new(false),
             image_view,
-            capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
+            tracer,
             _runtime: runtime,
-        }))
+        })
+    }
+
+    /// Before running the next queued turn, apply any per-turn thinking or
+    /// model switch requested by that turn. Returns the exact action the driver
+    /// should take so `TurnInbox::drive` never picks up an unprepared turn.
+    /// Fails open to the active session if applying the change fails.
+    async fn prepare_next_turn(&self, thread: &Thread) -> NextTurn {
+        let Ok(pending) = thread.log.pending().await else {
+            return NextTurn::Resume;
+        };
+        if pending.is_empty() {
+            let active_id = thread.active_session().session_id.clone();
+            if self
+                .thread_logs
+                .store
+                .pending_turns(&active_id)
+                .await
+                .is_ok_and(|turns| !turns.is_empty())
+            {
+                return NextTurn::Resume;
+            }
+            return NextTurn::Idle;
+        }
+        if pending
+            .iter()
+            .any(|record| record.state == TurnState::Running)
+        {
+            return NextTurn::Resume;
+        }
+        let next = &pending[0];
+        let next_id = next.request_id.clone();
+        let Some((target_model, target_initial)) = turn_session_settings(next.metadata.get())
+        else {
+            return NextTurn::Run(next_id);
+        };
+        let active = thread.active_session();
+        let active_initial = active.initial_settings();
+        if target_model == active.model {
+            if target_initial.thinking != active_initial.thinking {
+                match active
+                    .inbox
+                    .agent()
+                    .set_thinking(target_initial.thinking)
+                    .await
+                {
+                    Ok(()) => {
+                        active.set_thinking(target_initial.thinking);
+                        info!(
+                            session_id = %thread.session_id,
+                            model = %active.model,
+                            from_thinking = ?active_initial.thinking,
+                            to_thinking = ?target_initial.thinking,
+                            "updated nanocode session thinking"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(
+                            session_id = %thread.session_id,
+                            model = %active.model,
+                            thinking = ?target_initial.thinking,
+                            %error,
+                            "failed to update nanocode session thinking; keeping prior setting"
+                        );
+                    }
+                }
+            }
+            if target_initial.service_tier != active_initial.service_tier {
+                match active
+                    .inbox
+                    .agent()
+                    .set_service_tier(target_initial.service_tier)
+                    .await
+                {
+                    Ok(()) => active.set_service_tier(target_initial.service_tier),
+                    Err(error) => {
+                        warn!(
+                            session_id = %thread.session_id,
+                            model = %active.model,
+                            service_tier = ?target_initial.service_tier,
+                            %error,
+                            "failed to update nanocode service tier; keeping prior setting"
+                        );
+                    }
+                }
+            }
+            return NextTurn::Run(next_id);
+        }
+        if let Err(error) = self
+            .switch_session(thread, &active, &next_id, &target_model, target_initial)
+            .await
+        {
+            warn!(
+                session_id = %thread.session_id,
+                from_model = %active.model,
+                to_model = %target_model,
+                %error,
+                "failed to switch nanocode session model; keeping prior session"
+            );
+        }
+        NextTurn::Run(next_id)
+    }
+
+    async fn switch_session(
+        &self,
+        thread: &Thread,
+        active: &ActiveSession,
+        request_id: &str,
+        target_model: &ModelSelection,
+        target_initial: InitialSettings,
+    ) -> Result<(), Error> {
+        let store = &self.thread_logs.store;
+        let next_session_id = switched_session_id(&thread.session_id, request_id);
+        let override_record = if store.summary(&next_session_id).await?.is_some() {
+            None
+        } else {
+            let _ = active.inbox.agent().flush().await;
+            let transcript = active.inbox.agent().transcript().await?;
+            let parent_lineage = match store.record(&active.session_id).await? {
+                Some(parent) => parent.lineage,
+                None => Lineage::root(&active.session_id),
+            };
+            let mut record =
+                SessionRecord::root(next_session_id.clone(), target_model.clone(), None)
+                    .with_lineage(Lineage::child_of(
+                        &parent_lineage,
+                        &active.session_id,
+                        Origin::Fork,
+                    ))
+                    .with_inherited_transcript(transcript);
+            record.initial = Some(target_initial);
+            Some(record)
+        };
+        let next_active = self
+            .build_session(
+                &thread.session_id,
+                &next_session_id,
+                &thread.thread_key,
+                target_model.clone(),
+                target_initial,
+                thread.as_of.as_deref(),
+                thread.custom_system_prompt.as_deref(),
+                Arc::clone(&thread.log),
+                thread.wake.clone(),
+                Arc::clone(&thread.last_forwarded_seq),
+                override_record,
+            )
+            .await?;
+        thread.set_active_session(Arc::new(next_active));
+        if let Some(slot) = &active.image_view {
+            *slot.lock().await = None;
+        }
+        let _ = active.inbox.shutdown().await;
+        info!(
+            session_id = %thread.session_id,
+            from_session_id = %active.session_id,
+            to_session_id = %next_session_id,
+            from_model = %active.model,
+            to_model = %target_model,
+            thinking = ?target_initial.thinking,
+            "switched nanocode session model"
+        );
+        Ok(())
     }
 }
 
@@ -726,7 +1037,11 @@ impl Thread {
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         caller_metadata: Option<&Value>,
-        requested_model: Option<&str>,
+        requested_model_raw: Option<&str>,
+        requested_model: Option<ModelSelection>,
+        requested_thinking: Option<Thinking>,
+        default_thinking: Thinking,
+        codex_fast_models: &[String],
         traceparent: Option<&str>,
         goal_text: &str,
         client_user_message_id: Option<&str>,
@@ -737,15 +1052,44 @@ impl Thread {
             ));
         }
         let internal = |error: &dyn std::fmt::Display| ThreadError::Internal(error.to_string());
-        let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
+        let active = self.active_session();
+        let (turn_model, turn_initial) = if steer {
+            (active.model.clone(), active.initial_settings())
+        } else {
+            let (prior_model, prior_initial) = self.latest_settings();
+            match requested_model {
+                Some(model) => {
+                    let initial = InitialSettings {
+                        thinking: resolve_thinking(&model, requested_thinking, default_thinking),
+                        service_tier: codex_tier(&model, codex_fast_models),
+                    };
+                    (model, initial)
+                }
+                None => {
+                    let thinking = match requested_thinking {
+                        Some(thinking) => {
+                            resolve_thinking(&prior_model, Some(thinking), prior_initial.thinking)
+                        }
+                        None => prior_initial.thinking,
+                    };
+                    (
+                        prior_model,
+                        InitialSettings {
+                            thinking,
+                            service_tier: prior_initial.service_tier,
+                        },
+                    )
+                }
+            }
+        };
+        let prompt = blocks::prepare_prompt(prompt, turn_model.backend.as_str())
             .await
             .map_err(|err| ThreadError::Internal(err.to_owned()))?;
         // Check the token and capture its turn id from the same log snapshot.
         // A refusal must leave no queued submission for the driver to pick up.
         let running = if steer {
             let running = self
-                .inbox
-                .log()
+                .log
                 .running()
                 .await
                 .map_err(|error| internal(&error))?
@@ -763,7 +1107,7 @@ impl Thread {
         // idempotent retries, but only the running turn can use a token.
         let mut metadata = json!({
             "thread_key": thread_key,
-            "session": { "model": self.model, "thinking": self.initial.thinking, "service_tier": self.initial.service_tier },
+            "session": { "model": turn_model, "thinking": turn_initial.thinking, "service_tier": turn_initial.service_tier },
         });
         if let Some(token) = tool_token {
             metadata["tool_token"] = json!(token);
@@ -774,7 +1118,7 @@ impl Thread {
         if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
             metadata["turn_metadata"] = Value::Object(turn_metadata);
         }
-        if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(model) = requested_model_raw.map(str::trim).filter(|s| !s.is_empty()) {
             metadata["model"] = json!(model);
         }
         if let Some(tp) =
@@ -826,23 +1170,28 @@ impl Thread {
             metadata: to_raw_value(&metadata).map_err(|error| internal(&error))?,
         };
         let submitted = self
-            .inbox
-            .log()
+            .log
             .submit(&submission)
             .await
             .map_err(|error| internal(&error))?;
         let record = match submitted {
             Submitted::Accepted { record, event } => {
+                if !steer {
+                    self.set_latest_settings(turn_model.clone(), turn_initial);
+                }
                 self.wake(event.seq);
                 record
             }
             Submitted::Existing(record) => {
+                let (existing_model, existing_initial) =
+                    turn_session_settings(record.metadata.get())
+                        .unwrap_or_else(|| (turn_model.clone(), turn_initial));
                 return Ok(SubmitOutcome {
                     status: record.state.as_str(),
                     created: false,
                     steered: false,
-                    model: self.model.as_str().to_owned(),
-                    reasoning: self.initial.thinking.as_str().to_owned(),
+                    model: existing_model.as_str().to_owned(),
+                    reasoning: existing_initial.thinking.as_str().to_owned(),
                 });
             }
             Submitted::Conflict(_) => {
@@ -859,7 +1208,8 @@ impl Thread {
         let mut steered = false;
         if let Some(running) = running {
             steered = matches!(
-                self.inbox
+                self.active_session()
+                    .inbox
                     .move_queued(request_id, Some(&running))
                     .await
                     .map_err(|error| internal(&error))?,
@@ -881,15 +1231,14 @@ impl Thread {
             status: record.state.as_str(),
             created: true,
             steered,
-            model: self.model.as_str().to_owned(),
-            reasoning: self.initial.thinking.as_str().to_owned(),
+            model: turn_model.as_str().to_owned(),
+            reasoning: turn_initial.thinking.as_str().to_owned(),
         })
     }
 
     async fn running(&self) -> Result<Option<String>, String> {
         let pending = self
-            .inbox
-            .log()
+            .log
             .pending()
             .await
             .map_err(|error| error.to_string())?;
@@ -901,8 +1250,7 @@ impl Thread {
 
     async fn status(&self) -> Result<ThreadStatus, String> {
         let pending = self
-            .inbox
-            .log()
+            .log
             .pending()
             .await
             .map_err(|error| error.to_string())?;
@@ -924,7 +1272,8 @@ impl Thread {
         let Some(running) = self.running().await? else {
             return Ok(None);
         };
-        self.inbox
+        self.active_session()
+            .inbox
             .cancel(&running, &Map::new())
             .await
             .map_err(|error| error.to_string())?;
@@ -960,8 +1309,7 @@ impl Thread {
             event: to_raw_value(&body).map_err(|error| error.to_string())?,
         };
         let appended = self
-            .inbox
-            .log()
+            .log
             .append(&[entry])
             .await
             .map_err(|error| error.to_string())?;
@@ -977,8 +1325,7 @@ impl Thread {
         // committed rows from the database, including after a restart.
         let wake = self.wake.subscribe();
         let page = self
-            .inbox
-            .log()
+            .log
             .page(after, PAGE_LIMIT)
             .await
             .map_err(|error| error.to_string())?;
@@ -988,7 +1335,7 @@ impl Thread {
             .map(|event| event.expanded(&self.session_id))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
-        project_inputs(self.inbox.log(), &mut events)
+        project_inputs(&self.log, &mut events)
             .await
             .map_err(|error| error.to_string())?;
         Ok(Page {
@@ -1018,9 +1365,15 @@ impl Thread {
         let thread_ref = thread_ref.clone();
         nanocode_executor::spawn(async move {
             loop {
-                match thread.inbox.drive(None).await {
+                let target = match brain.prepare_next_turn(&thread).await {
+                    NextTurn::Idle => break,
+                    NextTurn::Resume => None,
+                    NextTurn::Run(id) => Some(id),
+                };
+                let active = thread.active_session();
+                match active.inbox.drive(target.as_deref()).await {
                     Ok(Driven::Idle) => {
-                        let pending = thread.inbox.log().pending().await;
+                        let pending = thread.log.pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
                             break;
                         }
@@ -1034,7 +1387,7 @@ impl Thread {
                         // Reopen through the normal restart budget even if no
                         // client is currently tailing the queued turns.
                         warn!(session_id = %thread.session_id, "retiring interrupted nanocode session");
-                        let _ = thread.inbox.shutdown().await;
+                        let _ = active.inbox.shutdown().await;
                         {
                             let mut threads = brain
                                 .threads
@@ -1061,14 +1414,13 @@ impl Thread {
                     }
                 }
             }
-            if let Some(slot) = &thread.image_view {
+            if let Some(slot) = &thread.active_session().image_view {
                 *slot.lock().await = None;
             }
             thread.driving.store(false, Ordering::Release);
             // A turn submitted between the last check and the flag reset.
             if thread
-                .inbox
-                .log()
+                .log
                 .pending()
                 .await
                 .is_ok_and(|pending| !pending.is_empty())
@@ -1087,7 +1439,7 @@ struct Host {
     /// The highest seq already forwarded to `activity_events`, tracked
     /// independently of `wake` so host-appended summary events advancing `wake`
     /// never cause published turn events to be skipped.
-    last_forwarded_seq: AtomicU64,
+    last_forwarded_seq: Arc<AtomicU64>,
     session_id: String,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
     tracer: Option<Arc<otel::ThreadTracer>>,
@@ -1492,6 +1844,153 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct TurnSessionSettings {
+    model: ModelSelection,
+    thinking: Thinking,
+    #[serde(default)]
+    service_tier: ServiceTier,
+}
+
+fn turn_session_settings(raw_metadata: &str) -> Option<(ModelSelection, InitialSettings)> {
+    #[derive(serde::Deserialize)]
+    struct Wrapper {
+        session: Option<TurnSessionSettings>,
+    }
+    let wrapper: Wrapper = serde_json::from_str(raw_metadata).ok()?;
+    let session = wrapper.session?;
+    Some((
+        session.model,
+        InitialSettings {
+            thinking: session.thinking,
+            service_tier: session.service_tier,
+        },
+    ))
+}
+
+fn resolve_thinking(
+    model: &ModelSelection,
+    requested: Option<Thinking>,
+    fallback: Thinking,
+) -> Thinking {
+    let caps = model.capabilities(ModelTransport::Native);
+    if let Some(thinking) = requested
+        && caps.supports_thinking(thinking)
+    {
+        return thinking;
+    }
+    if caps.supports_thinking(fallback) {
+        return fallback;
+    }
+    model.default_thinking()
+}
+
+/// Deterministic RFC 9562 UUIDv7 for a child nanocode session created when a
+/// turn switches models, so Codex's UUIDv7 check and crash recovery both work
+/// without extra tables.
+fn switched_session_id(thread_session_id: &str, request_id: &str) -> String {
+    let name = format!("centaur:switch:{thread_session_id}:{request_id}");
+    let mut bytes = *uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).as_bytes();
+    if let Ok(root) = uuid::Uuid::parse_str(thread_session_id) {
+        bytes[..6].copy_from_slice(&root.as_bytes()[..6]);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+struct RecoveredThread {
+    active_session_id: String,
+    active_model: ModelSelection,
+    active_initial: InitialSettings,
+    latest_model: ModelSelection,
+    latest_initial: InitialSettings,
+    as_of: Option<String>,
+}
+
+async fn active_session_for_thread(
+    log: &ThreadLog,
+    store: &SessionStore,
+    thread_session_id: &str,
+) -> Result<Option<RecoveredThread>, Error> {
+    let Some((first_model, first_initial, as_of)) = first_settings(log).await? else {
+        return Ok(None);
+    };
+    let select = SqlStatement {
+        sql: log.host().dialect().pick(&[
+            "SELECT request_id, metadata, result FROM log_turns WHERE scope = ?1 ORDER BY first_seq DESC",
+            "SELECT request_id, metadata, result FROM log_turns WHERE scope = $1::text ORDER BY first_seq DESC",
+        ]),
+        params: vec![log.scope()],
+    };
+    let rows = log
+        .host()
+        .run(SqlAccess::Read, "read thread session settings", &[select])
+        .await?;
+    let mut latest = None;
+    let mut active = None;
+    for row in &rows[0] {
+        let [Some(request_id), Some(metadata), result] = row.as_slice() else {
+            continue;
+        };
+        let parsed = turn_session_settings(metadata);
+        if latest.is_none() {
+            latest = parsed.clone();
+        }
+        if active.is_some() {
+            continue;
+        }
+        if let Some(sid) = result
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| {
+                value
+                    .pointer("/ok/session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        {
+            let record = store.record(&sid).await?;
+            let model = record
+                .as_ref()
+                .map(|r| r.model.clone())
+                .or_else(|| parsed.as_ref().map(|(m, _)| m.clone()))
+                .unwrap_or_else(|| first_model.clone());
+            let initial = parsed
+                .map(|(_, i)| i)
+                .or_else(|| record.and_then(|r| r.initial))
+                .unwrap_or(first_initial);
+            active = Some((sid, model, initial));
+            continue;
+        }
+        let candidate = switched_session_id(thread_session_id, request_id);
+        if let Some(record) = store.record(&candidate).await? {
+            let initial = record
+                .initial
+                .or_else(|| parsed.map(|(_, i)| i))
+                .unwrap_or(first_initial);
+            active = Some((candidate, record.model, initial));
+        }
+    }
+    let (active_session_id, active_model, active_initial) = active.unwrap_or_else(|| {
+        (
+            thread_session_id.to_owned(),
+            first_model.clone(),
+            first_initial,
+        )
+    });
+    let (latest_model, latest_initial) = latest.unwrap_or((first_model, first_initial));
+    Ok(Some(RecoveredThread {
+        active_session_id,
+        active_model,
+        active_initial,
+        latest_model,
+        latest_initial,
+        as_of,
+    }))
+}
+
 // The SDK lists a session only after its first checkpoint. SessionLog
 // already holds the accepted prompt and its effective settings before that,
 // even if the process exits before the driver starts.
@@ -1499,16 +1998,9 @@ async fn first_settings(
     log: &ThreadLog,
 ) -> Result<Option<(ModelSelection, InitialSettings, Option<String>)>, Error> {
     #[derive(serde::Deserialize)]
-    struct Settings {
-        model: ModelSelection,
-        thinking: Thinking,
-        #[serde(default)]
-        service_tier: ServiceTier,
-    }
-    #[derive(serde::Deserialize)]
     struct Metadata {
         tool_token: Option<codemode::TurnToken>,
-        session: Option<Settings>,
+        session: Option<TurnSessionSettings>,
         responses_eval_session: Option<serde::de::IgnoredAny>,
     }
     let page = log.page(0, 1).await?;
@@ -2664,6 +3156,92 @@ mod tests {
             let first = log.turn("first").await.unwrap().unwrap();
             assert!(first.cancel_requested);
             assert_ne!(first.state, TurnState::Failed);
+        });
+    }
+
+    #[test]
+    fn active_session_for_thread_recovers_switched_session_across_reopen() {
+        let runtime = nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let logs = thread_logs(None).await.unwrap();
+            let id = uuid::Uuid::now_v7().to_string();
+            let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
+            let make_sub = |req: &str, model: &str, thinking: Thinking| Submission {
+                request_id: req.into(),
+                prompt: Prompt::new(format!("prompt {req}")),
+                hand: None,
+                metadata: to_raw_value(&json!({
+                    "session": {
+                        "model": parse_model(model).unwrap(),
+                        "thinking": thinking,
+                    }
+                }))
+                .unwrap(),
+            };
+
+            // Turn 1 completed on root session; Turn 2 queued (not switched yet).
+            log.submit(&make_sub("t1", "claude-sonnet-5-5", Thinking::Low))
+                .await
+                .unwrap();
+            let mut ok = Map::new();
+            ok.insert(
+                "ok".into(),
+                json!({"session_id": id, "model": "claude-sonnet-5-5", "message": "hi"}),
+            );
+            log.finish("t1", TurnState::Completed, &ok).await.unwrap();
+            log.submit(&make_sub("t2", "gpt-6.3-astra", Thinking::High))
+                .await
+                .unwrap();
+
+            let before_switch = active_session_for_thread(&log, &logs.store, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(before_switch.active_session_id, id);
+            assert_eq!(before_switch.active_model.as_str(), "claude-sonnet-5-5");
+            assert_eq!(before_switch.latest_model.as_str(), "gpt-6.3-astra");
+            assert_eq!(before_switch.latest_initial.thinking, Thinking::High);
+
+            // Turn 2 created its switched session in SessionStore before crashing.
+            let sid2 = switched_session_id(&id, "t2");
+            let mut switched_record =
+                SessionRecord::root(sid2.clone(), parse_model("gpt-6.3-astra").unwrap(), None)
+                    .with_lineage(Lineage::child_of(&Lineage::root(&id), &id, Origin::Fork));
+            switched_record.initial = Some(InitialSettings {
+                thinking: Thinking::High,
+                service_tier: ServiceTier::Standard,
+            });
+            logs.store.session(switched_record).await.unwrap();
+
+            let during_switch = active_session_for_thread(&log, &logs.store, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(during_switch.active_session_id, sid2);
+            assert_eq!(during_switch.active_model.as_str(), "gpt-6.3-astra");
+            assert_eq!(during_switch.active_initial.thinking, Thinking::High);
+
+            // Turn 2 finishes on sid2 and Turn 3 is queued without switching models.
+            let mut ok2 = Map::new();
+            ok2.insert(
+                "ok".into(),
+                json!({"session_id": sid2, "model": "gpt-6.3-astra", "message": "done"}),
+            );
+            log.finish("t2", TurnState::Completed, &ok2).await.unwrap();
+            log.submit(&make_sub("t3", "gpt-6.3-astra", Thinking::High))
+                .await
+                .unwrap();
+
+            let after_complete = active_session_for_thread(&log, &logs.store, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_complete.active_session_id, sid2);
+            assert_eq!(after_complete.active_model.as_str(), "gpt-6.3-astra");
+            assert_eq!(after_complete.active_initial.thinking, Thinking::High);
         });
     }
 }

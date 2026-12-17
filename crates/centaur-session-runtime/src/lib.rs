@@ -124,7 +124,6 @@ type ModelRouter = Arc<
         + Send
         + Sync,
 >;
-const MAX_ROUTED_BRAIN_THREADS: usize = 10_000;
 
 #[async_trait::async_trait]
 pub trait SessionPrincipalRegistrar: Send + Sync {
@@ -213,7 +212,6 @@ pub struct SessionRuntime {
     session_title_in_flight: SessionTitleThreadSet,
     session_title_rerun_requested: SessionTitleThreadSet,
     model_router: Option<ModelRouter>,
-    routed_brain_threads: Arc<DashSet<ThreadKey>>,
     capacity: Option<Arc<SandboxCapacityController>>,
     stdout_owner_id: String,
     /// Set once a shutdown handoff begins; fences new stdout-owner claims
@@ -800,7 +798,6 @@ impl SessionRuntime {
             session_title_in_flight: Arc::new(DashSet::new()),
             session_title_rerun_requested: Arc::new(DashSet::new()),
             model_router: None,
-            routed_brain_threads: Arc::new(DashSet::new()),
             capacity: None,
             stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -2696,17 +2693,6 @@ impl SessionRuntime {
             &line,
         );
         let mut input_line = brain_input_line(&line)?;
-        if let Some(decision) = self.route_brain_first_turn(thread_key, &input_line).await {
-            let routed = input_line_with_pins(
-                serde_json::to_string(&input_line).unwrap_or_else(|_| line.clone()),
-                Some(&decision.model),
-                decision.thinking_level.as_deref(),
-                false,
-            );
-            if let Ok(parsed) = brain_input_line(&routed) {
-                input_line = parsed;
-            }
-        }
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
         // the user's `slack_dm` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
@@ -2723,19 +2709,46 @@ impl SessionRuntime {
         } else {
             None
         };
-        let grant = self
-            .brain_tool_token(
-                thread_key,
-                session,
-                &request_id,
-                input.metadata.as_ref(),
-                fallback_principal,
-                session.as_of.as_deref(),
-            )
-            .await;
-        // A missing grant would silently open a session without its cutoff.
-        if session.as_of.is_some() && grant.is_none() {
-            return Err(BrainError::Auth("missing signed as_of grant".to_owned()).into());
+        let (decision, grant_and_prompt) =
+            tokio::join!(self.route_brain_turn(thread_key, &input_line), async {
+                let grant = self
+                    .brain_tool_token(
+                        thread_key,
+                        session,
+                        &request_id,
+                        input.metadata.as_ref(),
+                        fallback_principal,
+                        session.as_of.as_deref(),
+                    )
+                    .await;
+                // A missing grant would silently open a session without its cutoff.
+                if session.as_of.is_some() && grant.is_none() {
+                    return Err(SessionRuntimeError::from(BrainError::Auth(
+                        "missing signed as_of grant".to_owned(),
+                    )));
+                }
+                let system_prompt = self
+                    .brain_system_prompt(
+                        thread_key,
+                        grant.as_ref().map(|(_, grant)| grant),
+                        resolved_bot
+                            .as_ref()
+                            .and_then(|(b, _)| b.system_prompt.as_deref()),
+                    )
+                    .await?;
+                Ok((grant, system_prompt))
+            });
+        let (grant, system_prompt) = grant_and_prompt?;
+        if let Some(decision) = decision {
+            let routed = input_line_with_pins(
+                serde_json::to_string(&input_line).unwrap_or_else(|_| line.clone()),
+                Some(&decision.model),
+                decision.thinking_level.as_deref(),
+                false,
+            );
+            if let Ok(parsed) = brain_input_line(&routed) {
+                input_line = parsed;
+            }
         }
         // Time-bounded sessions do not lease hands: a hand has shell and
         // network access outside the Code Mode cutoff boundary.
@@ -2744,15 +2757,6 @@ impl SessionRuntime {
         } else {
             self.brain_hands_token(thread_key, session, &request_id)
         };
-        let system_prompt = self
-            .brain_system_prompt(
-                thread_key,
-                grant.as_ref().map(|(_, grant)| grant),
-                resolved_bot
-                    .as_ref()
-                    .and_then(|(b, _)| b.system_prompt.as_deref()),
-            )
-            .await?;
         let fallback_model = input_line
             .get("model")
             .and_then(Value::as_str)
@@ -2780,10 +2784,6 @@ impl SessionRuntime {
                 traceparent.as_deref(),
             )
             .await?;
-        if self.routed_brain_threads.len() >= MAX_ROUTED_BRAIN_THREADS {
-            self.routed_brain_threads.clear();
-        }
-        self.routed_brain_threads.insert(thread_key.clone());
         info!(
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_brain_turn_submitted",
@@ -2805,20 +2805,17 @@ impl SessionRuntime {
         })
     }
 
-    /// Classifies a new `nanocode` thread's first message against System
-    /// Settings model routing rules. Returns `None` (fail-open to brain
-    /// default) when routing is disabled, unconfigured, already pinned/chosen,
-    /// on follow-up turns, or if the classifier fails or times out.
-    async fn route_brain_first_turn(
+    /// Classifies a `nanocode` turn's message against System Settings model
+    /// routing rules. Returns `None` (fail-open to the thread's default or
+    /// prior model) when routing is disabled, unconfigured, already pinned or
+    /// explicitly chosen, or if the classifier fails or times out.
+    async fn route_brain_turn(
         &self,
         thread_key: &ThreadKey,
         input_line: &Value,
     ) -> Option<ModelRoutingDecision> {
         let router = self.model_router.as_ref()?;
         let source = self.system_prompts.as_ref()?;
-        if self.routed_brain_threads.contains(thread_key) {
-            return None;
-        }
         let has_model = input_line
             .get("model")
             .and_then(Value::as_str)
@@ -2855,7 +2852,7 @@ impl SessionRuntime {
                     classifier_model = %decision.classifier_model,
                     confidence = decision.confidence,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    "routed new nanocode thread"
+                    "routed nanocode turn"
                 );
                 Some(decision)
             }
@@ -8963,7 +8960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nanocode_first_turn_uses_model_routing_and_skips_follow_ups_and_overrides() {
+    async fn nanocode_per_turn_model_routing_escalates_follow_ups_and_respects_overrides() {
         use std::sync::atomic::AtomicUsize;
 
         struct RoutingSource(ModelRoutingConfig);
@@ -8984,12 +8981,20 @@ mod tests {
         let config = ModelRoutingConfig {
             enabled: true,
             classifier_model: None,
-            routes: vec![ModelRoute {
-                name: "fast".to_owned(),
-                description: "Quick questions".to_owned(),
-                model: "claude-haiku-5-5".to_owned(),
-                thinking_level: Some("low".to_owned()),
-            }],
+            routes: vec![
+                ModelRoute {
+                    name: "fast".to_owned(),
+                    description: "Quick questions".to_owned(),
+                    model: "claude-haiku-5-5".to_owned(),
+                    thinking_level: Some("low".to_owned()),
+                },
+                ModelRoute {
+                    name: "deep".to_owned(),
+                    description: "Complex engineering".to_owned(),
+                    model: "gpt-6.3-astra".to_owned(),
+                    thinking_level: Some("high".to_owned()),
+                },
+            ],
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_router = Arc::clone(&calls);
@@ -8998,24 +9003,33 @@ mod tests {
             .with_model_router(move |_cfg, _prompt| {
                 let calls = Arc::clone(&calls_for_router);
                 async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(ModelRoutingDecision {
-                        route_name: "fast".to_owned(),
-                        model: "claude-haiku-5-5".to_owned(),
-                        thinking_level: Some("low".to_owned()),
-                        confidence: Some(0.92),
-                        classifier_model: "gpt-6-luna".to_owned(),
-                    })
+                    match calls.fetch_add(1, Ordering::SeqCst) {
+                        0 => Ok(ModelRoutingDecision {
+                            route_name: "fast".to_owned(),
+                            model: "claude-haiku-5-5".to_owned(),
+                            thinking_level: Some("low".to_owned()),
+                            confidence: Some(0.92),
+                            classifier_model: "gpt-6-luna".to_owned(),
+                        }),
+                        1 => Ok(ModelRoutingDecision {
+                            route_name: "deep".to_owned(),
+                            model: "gpt-6.3-astra".to_owned(),
+                            thinking_level: Some("high".to_owned()),
+                            confidence: Some(0.96),
+                            classifier_model: "gpt-6-luna".to_owned(),
+                        }),
+                        _ => Err(ModelRoutingError::MissingChoice),
+                    }
                 }
             });
 
-        // First turn on a new thread is routed.
+        // Turn 1 routes to the fast model.
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
         runtime
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("first turn");
+            .expect("turn 1");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             fake_brain.recorded_turns()[0].body["input_line"]["model"],
@@ -9026,16 +9040,39 @@ mod tests {
             "low"
         );
 
-        // Follow-up turn on the same thread skips the classifier.
+        // Turn 2 on the same thread re-runs the classifier and escalates.
         runtime
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("follow-up turn");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+            .expect("turn 2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fake_brain.recorded_turns()[1].body["input_line"]["model"],
+            "gpt-6.3-astra"
+        );
+        assert_eq!(
+            fake_brain.recorded_turns()[1].body["input_line"]["reasoning"],
+            "high"
+        );
 
-        // Explicit caller model on a brand-new thread skips the classifier.
-        let override_key = ThreadKey::try_from("slack:C123:9999999.000001".to_owned()).unwrap();
-        let override_session = nanocode_test_session(&override_key);
+        // Turn 3 fails open (omits model/reasoning) when the classifier errors.
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("turn 3");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            fake_brain.recorded_turns()[2].body["input_line"]
+                .get("model")
+                .is_none()
+        );
+        assert!(
+            fake_brain.recorded_turns()[2].body["input_line"]
+                .get("reasoning")
+                .is_none()
+        );
+
+        // Explicit caller model on any turn skips the classifier.
         let mut override_input = nanocode_turn_input(None);
         override_input.input_lines = vec![
             json!({
@@ -9046,12 +9083,12 @@ mod tests {
             .to_string(),
         ];
         runtime
-            .submit_brain_turn(&brain, &override_key, &override_session, override_input)
+            .submit_brain_turn(&brain, &thread_key, &session, override_input)
             .await
             .expect("override turn");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(
-            fake_brain.recorded_turns()[2].body["input_line"]["model"],
+            fake_brain.recorded_turns()[3].body["input_line"]["model"],
             "claude-opus-5-5"
         );
     }
