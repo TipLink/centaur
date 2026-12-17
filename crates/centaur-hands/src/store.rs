@@ -36,7 +36,7 @@ pub trait HandStore: Send + Sync {
     /// The thread's `binding` or `leased` row; at most one by construction.
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     /// Insert the authoritative row before any proxy, Secret, or pod exists.
-    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox>;
+    async fn insert_creating(&self, id: &str, repo_cache: bool) -> HandsResult<HandBox>;
     /// `creating -> warming` once the proxy and pod exist, recording the proxy.
     async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
     /// `warming -> ready` with the pod's IP.
@@ -115,11 +115,12 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
+    async fn insert_creating(&self, id: &str, repo_cache: bool) -> HandsResult<HandBox> {
         Ok(sqlx::query_as::<_, HandBox>(
-            "insert into hand_boxes (id, state) values ($1, 'creating') returning *",
+            "insert into hand_boxes (id, state, repo_cache) values ($1, 'creating', $2) returning *",
         )
         .bind(id)
+        .bind(repo_cache)
         .fetch_one(&self.pool)
         .await?)
     }
@@ -166,6 +167,7 @@ impl HandStore for PgHandStore {
             where id = (
                 select id from hand_boxes
                 where state = 'ready'
+                  and repo_cache = $4
                 order by created_at
                 for update skip locked
                 limit 1
@@ -176,6 +178,7 @@ impl HandStore for PgHandStore {
         .bind(&claim.lease_id)
         .bind(&claim.thread_key)
         .bind(&claim.principal)
+        .bind(claim.repo_cache)
         .fetch_optional(&self.pool)
         .await
         .map_err(|error| {
@@ -330,15 +333,31 @@ mod tests {
     }
 
     fn claim(thread: &str) -> LeaseClaim {
+        claim_with_repo_cache(thread, false)
+    }
+
+    fn claim_with_repo_cache(thread: &str, repo_cache: bool) -> LeaseClaim {
         LeaseClaim {
             lease_id: new_lease_id(),
             thread_key: thread.to_owned(),
             principal: "prn_hand_test".to_owned(),
+            repo_cache,
         }
     }
 
     async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
-        store.insert_creating(id).await.expect("insert creating");
+        ready_hand_with_repo_cache(store, id, false).await
+    }
+
+    async fn ready_hand_with_repo_cache(
+        store: &PgHandStore,
+        id: &str,
+        repo_cache: bool,
+    ) -> HandBox {
+        store
+            .insert_creating(id, repo_cache)
+            .await
+            .expect("insert creating");
         store
             .mark_warming(id, &format!("prx_{id}"))
             .await
@@ -374,7 +393,10 @@ mod tests {
             return;
         };
         let claim = claim("test:hands:lifecycle");
-        store.insert_creating("hnd_life").await.expect("insert");
+        store
+            .insert_creating("hnd_life", false)
+            .await
+            .expect("insert");
         assert!(
             store
                 .mark_ready("hnd_life", "10.0.0.1")
@@ -566,5 +588,29 @@ mod tests {
             .expect("expired row");
         assert_eq!(expired.state, "deleting");
         store.delete_deleting("hnd_expiry").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_ready_isolates_repo_cache_hands() {
+        let Some((store, _exclusive)) = test_store().await else {
+            eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
+            return;
+        };
+        ready_hand_with_repo_cache(&store, "hnd_cached", true).await;
+        assert!(
+            store
+                .claim_ready(&claim_with_repo_cache("test:hands:public", false))
+                .await
+                .unwrap()
+                .is_none(),
+            "a cache-less claim must never claim a repo-cache hand"
+        );
+        let claimed = store
+            .claim_ready(&claim_with_repo_cache("test:hands:all", true))
+            .await
+            .unwrap()
+            .expect("repo-cache claim claims repo-cache hand");
+        assert_eq!(claimed.id, "hnd_cached");
+        assert!(claimed.repo_cache);
     }
 }

@@ -21,11 +21,14 @@ export type BodyPart = string | Uint8Array | ArrayBuffer | FilePart;
 
 export interface RequestInit {
   /**
-   * Redirect handling: `"follow"` (default, up to 10 redirects) or `"error"`
+   * Redirect handling: `"follow"` (default, up to 10 redirects), `"error"`
    * (refuse any 3xx status, including 300/304, before issuing a second request;
-   * use the default for conditional requests).
+   * use the default for conditional requests), or `"manual"` (do not follow
+   * redirects and return the 3xx response with its headers so the connector can
+   * inspect and validate `location` itself; `files.download` writes no file on
+   * 3xx).
    */
-  redirect?: "follow" | "error";
+  redirect?: "follow" | "error" | "manual";
   method?: string;
   headers?: Record<string, string | undefined>;
   /** One part, or parts sent in order (for example a multipart body around a `{ file }`). */

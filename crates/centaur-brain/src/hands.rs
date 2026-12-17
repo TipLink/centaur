@@ -53,7 +53,7 @@ const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.
 
 /// The `[Hands]` section of a thread's instructions when hands are on.
 pub const INSTRUCTIONS: &str = r#"[Hands]
-|For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, `gh`, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
+|For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
 |Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
 |- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.

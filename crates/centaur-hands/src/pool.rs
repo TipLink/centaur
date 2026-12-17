@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use centaur_sandbox_core::RepoCacheAccess;
 use time::OffsetDateTime;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 use tracing::{info, warn};
@@ -39,6 +40,11 @@ pub struct HandPoolConfig {
     /// concurrent checkouts can briefly overshoot it. Kubernetes remains the
     /// hard boundary.
     pub max_hands: usize,
+    /// Whether the deployment provides a read-only repo cache for
+    /// `repo_cache: all` hands. When true, the warm pool pre-warms cache-mounted
+    /// hands for `All` principals while `Public`/`None` principals receive
+    /// cache-less hands.
+    pub repo_cache_enabled: bool,
 }
 
 impl HandPoolConfig {
@@ -54,7 +60,14 @@ impl HandPoolConfig {
             warming_timeout: Duration::from_secs(300),
             orphan_grace: Duration::from_secs(120),
             max_hands,
+            repo_cache_enabled: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_repo_cache(mut self, enabled: bool) -> Self {
+        self.repo_cache_enabled = enabled;
+        self
     }
 }
 
@@ -118,17 +131,19 @@ impl HandPool {
     /// Lease a hand to the thread named by the request. A lease belongs to one
     /// `(thread_key, principal)` for the hand's whole life: a checkout from any
     /// turn of the thread returns the thread's live hand and extends it, while
-    /// a hand bound to another principal is retired and replaced. A hand is
-    /// never rebound.
+    /// a hand bound to another principal or mismatched repo-cache access is
+    /// retired and replaced. A hand is never rebound.
     pub async fn lease(&self, request: LeaseRequest<'_>) -> HandsResult<HandLease> {
+        let repo_cache = self.desired_repo_cache(request.principal).await?;
         for _ in 0..MAX_ACQUIRE_ATTEMPTS {
-            if let Some(lease) = self.wait_for_thread(&request).await? {
+            if let Some(lease) = self.wait_for_thread(&request, repo_cache).await? {
                 return Ok(lease);
             }
             let claim = LeaseClaim {
                 lease_id: new_lease_id(),
                 thread_key: request.thread_key.to_owned(),
                 principal: request.principal.to_owned(),
+                repo_cache,
             };
             match self.store.claim_ready(&claim).await {
                 Ok(Some(binding)) => return self.bind_claimed(binding, &claim).await,
@@ -142,7 +157,7 @@ impl HandPool {
             if !self.has_capacity().await? {
                 return Err(HandsError::Capacity);
             }
-            let warming = self.create_warming().await?;
+            let warming = self.create_warming(repo_cache).await?;
             self.wait_until_ready(&warming).await?;
         }
         Err(HandsError::NotReady(
@@ -152,18 +167,31 @@ impl HandPool {
 
     /// Extend a live lease that is in use. Only the owning thread and
     /// principal may touch it; an expired or unknown lease is `NotFound`, and
-    /// is never revived.
+    /// is never revived. If the principal lost `repo_cache: all` access while
+    /// holding a repo-cache-mounted hand, retire the hand and return `NotFound`
+    /// so the caller forgets the lease immediately.
     pub async fn touch(
         &self,
         lease_id: &str,
         thread_key: &str,
         principal: &str,
     ) -> HandsResult<LeaseExpiry> {
+        let desired_repo_cache = self.desired_repo_cache(principal).await?;
         let extended = self
             .store
             .extend_lease(lease_id, thread_key, principal, self.config.lease_duration)
             .await?
             .ok_or(HandsError::NotFound)?;
+        if extended.repo_cache && !desired_repo_cache {
+            warn!(
+                hand_id = %extended.id,
+                lease_id,
+                principal,
+                "retiring hand lease after repo-cache access was revoked"
+            );
+            self.retire(&extended, "leased").await?;
+            return Err(HandsError::NotFound);
+        }
         let expires_at = extended.lease_expires_at.ok_or(HandsError::NotFound)?;
         Ok(LeaseExpiry { expires_at })
     }
@@ -178,13 +206,17 @@ impl HandPool {
             0 => usize::MAX,
             cap => cap.saturating_sub(total),
         };
+        let warm_repo_cache = self.config.repo_cache_enabled;
         // Hands still being created count: a slow create is never doubled.
         let pooled = rows
             .iter()
-            .filter(|hand| matches!(hand.state.as_str(), "creating" | "warming" | "ready"))
+            .filter(|hand| {
+                hand.repo_cache == warm_repo_cache
+                    && matches!(hand.state.as_str(), "creating" | "warming" | "ready")
+            })
             .count();
         for _ in 0..self.config.pool_size.saturating_sub(pooled).min(room) {
-            if let Err(error) = self.create_warming().await {
+            if let Err(error) = self.create_warming(warm_repo_cache).await {
                 warn!(%error, "failed to add a warming hand");
                 break;
             }
@@ -207,7 +239,15 @@ impl HandPool {
                     self.retire(hand, "creating").await?;
                 }
                 "ready" => {
-                    if self.infra.observe_hand(&hand.id).await == HandObservation::Gone {
+                    if hand.repo_cache != self.config.repo_cache_enabled
+                        && hand.updated_at < now - self.config.bind_timeout
+                    {
+                        warn!(
+                            hand_id = %hand.id,
+                            "deleting an idle ready hand with mismatched repo cache"
+                        );
+                        self.retire(hand, "ready").await?;
+                    } else if self.infra.observe_hand(&hand.id).await == HandObservation::Gone {
                         warn!(hand_id = %hand.id, "ready hand pod disappeared");
                         self.retire(hand, "ready").await?;
                     }
@@ -282,10 +322,21 @@ impl HandPool {
         Ok(())
     }
 
+    async fn desired_repo_cache(&self, principal: &str) -> HandsResult<bool> {
+        if !self.config.repo_cache_enabled {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.infra.principal_repo_cache(principal).await?,
+            RepoCacheAccess::All
+        ))
+    }
+
     async fn reconcile_thread_hand(
         &self,
         hand: HandBox,
         request: &LeaseRequest<'_>,
+        desired_repo_cache: bool,
     ) -> HandsResult<ThreadHand> {
         if hand.state == "binding" {
             let stale = hand.updated_at < OffsetDateTime::now_utc() - self.config.bind_timeout;
@@ -296,9 +347,12 @@ impl HandPool {
             }
             return Ok(ThreadHand::Wait);
         }
-        // A hand bound to another principal (the thread's principal changed)
-        // is never rebound: retire it and acquire a fresh one.
-        if !hand.belongs_to(request.thread_key, request.principal) {
+        // A hand bound to another principal or a different repo-cache mount
+        // (the thread's principal or its repo-cache policy changed) is never
+        // rebound: retire it and acquire a fresh one.
+        if !hand.belongs_to(request.thread_key, request.principal)
+            || hand.repo_cache != desired_repo_cache
+        {
             self.retire(&hand, "leased").await?;
             return Ok(ThreadHand::Free);
         }
@@ -348,13 +402,20 @@ impl HandPool {
     /// The thread's live hand, waiting (bounded) while another checkout binds
     /// it. `None` means the thread has no usable hand and the caller should
     /// acquire one.
-    async fn wait_for_thread(&self, request: &LeaseRequest<'_>) -> HandsResult<Option<HandLease>> {
+    async fn wait_for_thread(
+        &self,
+        request: &LeaseRequest<'_>,
+        desired_repo_cache: bool,
+    ) -> HandsResult<Option<HandLease>> {
         let deadline = Instant::now() + self.config.cold_create_timeout;
         loop {
             let Some(hand) = self.store.find_thread_live(request.thread_key).await? else {
                 return Ok(None);
             };
-            match self.reconcile_thread_hand(hand, request).await? {
+            match self
+                .reconcile_thread_hand(hand, request, desired_repo_cache)
+                .await?
+            {
                 ThreadHand::Lease(lease) => return Ok(Some(*lease)),
                 ThreadHand::Free => return Ok(None),
                 ThreadHand::Wait => {}
@@ -368,13 +429,13 @@ impl HandPool {
         }
     }
 
-    async fn create_warming(&self) -> HandsResult<HandBox> {
+    async fn create_warming(&self, repo_cache: bool) -> HandsResult<HandBox> {
         let id = new_hand_id();
         // The row exists before the proxy, Secret, or pod. Everything without a
         // row is therefore an orphan, and a row that never learned its proxy
         // id finds the proxy by the hand's label when it is deleted.
-        let creating = self.store.insert_creating(&id).await?;
-        let proxy_id = match self.infra.create_hand(&id).await {
+        let creating = self.store.insert_creating(&id, repo_cache).await?;
+        let proxy_id = match self.infra.create_hand(&id, repo_cache).await {
             Ok(proxy_id) => proxy_id,
             Err(error) => {
                 self.retire(&creating, "creating").await?;
@@ -533,13 +594,19 @@ mod tests {
 
     impl FakeStore {
         fn with_ready(count: usize) -> Self {
+            Self::with_ready_repo_cache(count, false)
+        }
+
+        fn with_ready_repo_cache(count: usize, repo_cache: bool) -> Self {
             let mut hands = Vec::new();
             for index in 0..count {
-                hands.push(hand(
+                let mut row = hand(
                     &format!("hnd_ready{index}"),
                     "ready",
                     Some(&format!("10.0.0.{}", index + 2)),
-                ));
+                );
+                row.repo_cache = repo_cache;
+                hands.push(row);
             }
             Self {
                 hands: Mutex::new(hands),
@@ -588,6 +655,7 @@ mod tests {
         HandBox {
             id: id.to_owned(),
             state: state.to_owned(),
+            repo_cache: false,
             pod_ip: pod_ip.map(ToOwned::to_owned),
             iron_proxy_id: Some(format!("prx_{id}")),
             lease_id: matches!(state, "binding" | "leased").then(|| format!("hls_{id}")),
@@ -616,8 +684,9 @@ mod tests {
                 .cloned())
         }
 
-        async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
+        async fn insert_creating(&self, id: &str, repo_cache: bool) -> HandsResult<HandBox> {
             let mut hand = hand(id, "creating", None);
+            hand.repo_cache = repo_cache;
             hand.iron_proxy_id = None;
             self.hands().push(hand.clone());
             Ok(hand)
@@ -652,7 +721,10 @@ mod tests {
             }) {
                 return Err(HandsError::ThreadBusy);
             }
-            let Some(hand) = hands.iter_mut().find(|hand| hand.state == "ready") else {
+            let Some(hand) = hands
+                .iter_mut()
+                .find(|hand| hand.state == "ready" && hand.repo_cache == claim.repo_cache)
+            else {
                 return Ok(None);
             };
             hand.state = "binding".to_owned();
@@ -741,7 +813,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeInfraState {
-        proxies: Vec<String>,
+        proxies: Vec<(String, bool)>,
         delete_attempts: Vec<String>,
         deleted: Vec<String>,
         delete_failures: BTreeMap<String, usize>,
@@ -749,11 +821,18 @@ mod tests {
         fail_bind: BTreeSet<String>,
         observation: BTreeMap<String, HandObservation>,
         missing_tokens: BTreeSet<String>,
+        principal_repo_cache: BTreeMap<String, RepoCacheAccess>,
     }
 
     impl FakeInfra {
         fn state(&self) -> std::sync::MutexGuard<'_, FakeInfraState> {
             self.state.lock().expect("fake infra lock")
+        }
+
+        fn set_principal_repo_cache(&self, principal: &str, access: RepoCacheAccess) {
+            self.state()
+                .principal_repo_cache
+                .insert(principal.to_owned(), access);
         }
 
         fn observe(&self, id: &str, observation: HandObservation) {
@@ -775,9 +854,18 @@ mod tests {
 
     #[async_trait]
     impl HandInfra for FakeInfra {
-        async fn create_hand(&self, id: &str) -> HandsResult<String> {
-            self.state().proxies.push(id.to_owned());
+        async fn create_hand(&self, id: &str, repo_cache: bool) -> HandsResult<String> {
+            self.state().proxies.push((id.to_owned(), repo_cache));
             Ok(format!("prx_{id}"))
+        }
+
+        async fn principal_repo_cache(&self, principal: &str) -> HandsResult<RepoCacheAccess> {
+            Ok(self
+                .state()
+                .principal_repo_cache
+                .get(principal)
+                .cloned()
+                .unwrap_or(RepoCacheAccess::None))
         }
 
         async fn observe_hand(&self, id: &str) -> HandObservation {
@@ -847,7 +935,7 @@ mod tests {
         fn store_hands(&self) -> std::sync::MutexGuard<'_, Vec<HandBox>> {
             self.store.hands()
         }
-        fn infra_created(&self) -> Vec<String> {
+        fn infra_created(&self) -> Vec<(String, bool)> {
             self.infra.state().proxies.clone()
         }
         fn infra_deleted(&self) -> Vec<String> {
@@ -859,6 +947,15 @@ mod tests {
     }
 
     fn pool(store: FakeStore, infra: FakeInfra, max_hands: usize) -> TestPool {
+        pool_with_repo_cache(store, infra, max_hands, false)
+    }
+
+    fn pool_with_repo_cache(
+        store: FakeStore,
+        infra: FakeInfra,
+        max_hands: usize,
+        repo_cache_enabled: bool,
+    ) -> TestPool {
         let store = Arc::new(store);
         let infra = Arc::new(infra);
         TestPool {
@@ -875,6 +972,7 @@ mod tests {
                     warming_timeout: Duration::from_secs(300),
                     orphan_grace: Duration::from_secs(60),
                     max_hands,
+                    repo_cache_enabled,
                 },
             )),
             store,
@@ -1138,7 +1236,11 @@ mod tests {
             pool.lease(request("thread:a", "prn_channel")).await,
             Err(HandsError::NotReady(_))
         ));
-        let warming = pool.pool.create_warming().await.expect("create warming");
+        let warming = pool
+            .pool
+            .create_warming(false)
+            .await
+            .expect("create warming");
         pool.infra.observe(&warming.id, unknown());
         assert!(matches!(
             pool.pool.wait_until_ready(&warming).await,
@@ -1159,5 +1261,137 @@ mod tests {
         assert_eq!(pool.infra_created().len(), 1, "one more, not two");
         let pooled = ["creating", "warming", "ready"];
         assert_eq!(pool.store.count(&pooled), 2);
+    }
+
+    #[tokio::test]
+    async fn all_principal_claims_warm_repo_cache_hand_while_public_and_none_stay_isolated() {
+        let store = FakeStore::with_ready_repo_cache(2, true);
+        let infra = FakeInfra::default();
+        infra.set_principal_repo_cache("prn_all", RepoCacheAccess::All);
+        infra.set_principal_repo_cache("prn_public", RepoCacheAccess::Public);
+        infra.set_principal_repo_cache("prn_none", RepoCacheAccess::None);
+        let pool = pool_with_repo_cache(store, infra, 10, true);
+
+        // Public and None principals must NEVER claim a warm repo-cache hand;
+        // each cold-creates a cache-less hand instead.
+        let public_lease = pool
+            .lease(request("thread:public", "prn_public"))
+            .await
+            .expect("public lease");
+        let none_lease = pool
+            .lease(request("thread:none", "prn_none"))
+            .await
+            .expect("none lease");
+        assert!(
+            !public_lease.hand_id.starts_with("hnd_ready"),
+            "public principal claimed a warm repo-cache hand"
+        );
+        assert!(
+            !none_lease.hand_id.starts_with("hnd_ready"),
+            "none principal claimed a warm repo-cache hand"
+        );
+        assert_eq!(
+            pool.infra_created(),
+            vec![
+                (public_lease.hand_id.clone(), false),
+                (none_lease.hand_id.clone(), false),
+            ]
+        );
+        for lease in [&public_lease, &none_lease] {
+            let row = pool
+                .store_hands()
+                .iter()
+                .find(|h| h.id == lease.hand_id)
+                .cloned()
+                .expect("leased row");
+            assert!(!row.repo_cache);
+        }
+
+        // An All principal claims one of the untouched warm repo-cache hands.
+        let all_lease = pool
+            .lease(request("thread:all", "prn_all"))
+            .await
+            .expect("all lease");
+        assert_eq!(all_lease.hand_id, "hnd_ready0");
+        let all_row = pool
+            .store_hands()
+            .iter()
+            .find(|h| h.id == all_lease.hand_id)
+            .cloned()
+            .expect("all row");
+        assert!(all_row.repo_cache);
+    }
+
+    #[tokio::test]
+    async fn revoking_repo_cache_access_retires_live_hand_on_lease_and_touch() {
+        let store = FakeStore::with_ready_repo_cache(2, true);
+        let infra = FakeInfra::default();
+        infra.set_principal_repo_cache("prn_a", RepoCacheAccess::All);
+        infra.set_principal_repo_cache("prn_b", RepoCacheAccess::All);
+        let pool = pool_with_repo_cache(store, infra, 10, true);
+
+        let lease_a = pool
+            .lease(request("thread:a", "prn_a"))
+            .await
+            .expect("lease a");
+        let lease_b = pool
+            .lease(request("thread:b", "prn_b"))
+            .await
+            .expect("lease b");
+
+        // Downgrade prn_a to Public: next checkout retires the cache-mounted
+        // hand and replaces it with a cache-less hand.
+        pool.infra
+            .set_principal_repo_cache("prn_a", RepoCacheAccess::Public);
+        let replaced_a = pool
+            .lease(request("thread:a", "prn_a"))
+            .await
+            .expect("replaced lease a");
+        assert_ne!(replaced_a.hand_id, lease_a.hand_id);
+        assert!(pool.infra_deleted().contains(&lease_a.hand_id));
+        let row_a = pool
+            .store_hands()
+            .iter()
+            .find(|h| h.id == replaced_a.hand_id)
+            .cloned()
+            .expect("replaced row a");
+        assert!(!row_a.repo_cache);
+
+        // Downgrade prn_b to None: touch retires the cache-mounted hand and
+        // returns NotFound so callers drop the cached lease.
+        pool.infra
+            .set_principal_repo_cache("prn_b", RepoCacheAccess::None);
+        assert!(matches!(
+            pool.touch(&lease_b.lease_id, "thread:b", "prn_b").await,
+            Err(HandsError::NotFound)
+        ));
+        assert!(pool.infra_deleted().contains(&lease_b.hand_id));
+    }
+
+    #[tokio::test]
+    async fn replenisher_warms_repo_cache_hands_and_sweep_retires_mismatched_idle_ready_hands() {
+        let store = FakeStore::default();
+        let mut stale_uncached = hand("hnd_old_uncached", "ready", Some("10.0.0.9"));
+        stale_uncached.repo_cache = false;
+        stale_uncached.updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(600);
+        store.insert_raw(stale_uncached);
+
+        let pool = pool_with_repo_cache(store, FakeInfra::default(), 10, true);
+        pool.replenish_once().await.expect("replenish");
+        assert_eq!(pool.infra_created().len(), 2);
+        assert!(
+            pool.infra_created()
+                .iter()
+                .all(|(_, repo_cache)| *repo_cache),
+            "replenisher must warm repo-cache hands when enabled"
+        );
+
+        pool.sweep_once().await.expect("sweep");
+        assert!(
+            pool.infra_deleted()
+                .iter()
+                .any(|id| id == "hnd_old_uncached"),
+            "sweep must retire stale ready hands with mismatched repo cache"
+        );
     }
 }

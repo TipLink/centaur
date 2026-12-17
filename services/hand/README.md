@@ -52,12 +52,20 @@ When enabling hands, set `sandbox.serviceAccountName` to an unprivileged
 runner account distinct from the namespace default and the proxy account.
 Check that the runner has no cloud grants. Both containers share it.
 
-For edits, `git-branch owner/repo short-slug` prints the checkout path under
-`$CENTAUR_HAND_WORKSPACE/branches`. A fresh GitHub clone starts from the
-advertised default branch and fetches historical file contents on demand.
-Calling it again updates remote refs and keeps the local branch and edits.
+When the deployment configures a local repo cache (`repoCache.enabled` or
+`sandbox.reposPath`), api-rs mounts it read-only at `/home/agent/github` only
+on hands leased to principals with `repo_cache: all`. Principals with `public`
+or `none` receive cache-less hands and never claim cache-mounted warm hands.
 
-Installed tools grant no access to private repositories or publication.
+For edits, `git-branch owner/repo short-slug` prints the checkout path under
+`$CENTAUR_HAND_WORKSPACE/branches`. When the repository is present in the
+read-only repo cache, `git-branch` creates and refreshes the checkout offline
+without GitHub credentials. Calling it again refreshes remote refs and keeps
+the local branch and edits.
+
+Installed tools grant no access to private repositories or publication. Use
+authorized Code Mode connectors (such as `tools.github.create_verified_commit`
+and `tools.github.create_pr`) to publish commits and pull requests.
 
 ## Extending the image
 

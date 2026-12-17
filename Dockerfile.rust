@@ -259,8 +259,10 @@ RUN --mount=type=cache,target=/root/.npm \
     && npm install --global --ignore-scripts --no-fund --no-audit pnpm@10.34.10
 
 # Git is forced to HTTPS so a clone never tries an SSH key the hand does not
-# have, and gh delegates GitHub credentials to the sidecar proxy.
+# have, and safe.directory allows uid 1001 to read root-owned cache checkouts.
 RUN printf '%s\n' \
+    '[safe]' \
+    '    directory = *' \
     '[url "https://github.com/"]' \
     '    insteadOf = git@github.com:' \
     '    insteadOf = ssh://git@github.com/' \

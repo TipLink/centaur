@@ -12,7 +12,10 @@ mod model;
 mod pool;
 mod store;
 
-pub use k8s::{HandInfra, HandK8sConfig, KubernetesHandInfra};
+pub use k8s::{
+    HandInfra, HandK8sConfig, HandRepoCacheSource, KubernetesHandInfra,
+    sandbox_repo_cache_access_from_principal,
+};
 pub use model::{HandLease, LeaseExpiry, LeaseRequest};
 pub use pool::{HandPool, HandPoolConfig};
 pub use store::{HandsError, PgHandStore};

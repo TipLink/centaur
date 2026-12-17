@@ -4,13 +4,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use centaur_iron_control::IronControlClient;
-use centaur_sandbox_core::ResourceRequirements;
+use centaur_iron_control::{IronControlClient, Principal};
+use centaur_sandbox_core::{RepoCacheAccess, ResourceRequirements};
 use k8s_openapi::{
     ByteString,
     api::core::v1::{
         Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource,
-        HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe,
+        HTTPGetAction, HostPathVolumeSource, KeyToPath, LocalObjectReference,
+        PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, Probe,
         ProjectedVolumeSource, SeccompProfile, Secret, SecretKeySelector, SecretProjection,
         SecurityContext, Toleration, Volume, VolumeMount, VolumeProjection,
     },
@@ -62,6 +63,9 @@ const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
 const PROXY_LOG_LEVEL: &str = "info";
 const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
+const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
+const HAND_REPO_CACHE_VOLUME_NAME: &str = "repo-cache";
+const HAND_REPO_CACHE_MOUNT_PATH: &str = "/home/agent/github";
 /// The sidecar's management API, as for sandbox iron-proxies; the chart's
 /// NetworkPolicies open the same port.
 const PROXY_MANAGEMENT_PORT: u16 = 9092;
@@ -86,7 +90,11 @@ pub trait HandInfra: Send + Sync {
     /// Register the hand's proxy and create its Secret and pod; returns the
     /// proxy id. The durable row already exists in `creating`, and a failed
     /// create leaves resources [`Self::delete_hand`] finds by the hand's label.
-    async fn create_hand(&self, id: &str) -> HandsResult<String>;
+    /// `repo_cache` controls whether the deployment's read-only repo cache is
+    /// mounted into the hand container.
+    async fn create_hand(&self, id: &str, repo_cache: bool) -> HandsResult<String>;
+    /// Resolve the principal's sandbox repo-cache access level from Console.
+    async fn principal_repo_cache(&self, principal: &str) -> HandsResult<RepoCacheAccess>;
     async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
@@ -97,6 +105,28 @@ pub trait HandInfra: Send + Sync {
     /// Delete hand pods, Secrets, and proxies that no row owns, once they are
     /// older than `grace`.
     async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<()>;
+}
+
+/// Read-only backing volume for the deployment's local repo cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HandRepoCacheSource {
+    HostPath(String),
+    PersistentVolumeClaim(String),
+}
+
+/// Resolve a principal's repo-cache access level using the same label boundary
+/// regular sandboxes enforce. Unknown or absent labels fail closed to `None`.
+#[must_use]
+pub fn sandbox_repo_cache_access_from_principal(principal: &Principal) -> RepoCacheAccess {
+    match principal
+        .labels
+        .get(SANDBOX_REPO_CACHE_LABEL)
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        Some(value) if value == "all" => RepoCacheAccess::All,
+        Some(value) if value == "public" => RepoCacheAccess::Public,
+        Some(_) | None => RepoCacheAccess::None,
+    }
 }
 
 /// Configuration for the Kubernetes hand driver.
@@ -128,6 +158,9 @@ pub struct HandK8sConfig {
     pub runtime_class_name: Option<String>,
     pub priority_class_name: Option<String>,
     pub pod_annotations: BTreeMap<String, String>,
+    /// Optional read-only repo-cache volume mounted only on `repo_cache: all`
+    /// hands.
+    pub repo_cache: Option<HandRepoCacheSource>,
 }
 
 /// Kubernetes-backed hand lifecycle and iron-control proxy binding.
@@ -189,7 +222,12 @@ impl KubernetesHandInfra {
 
 #[async_trait]
 impl HandInfra for KubernetesHandInfra {
-    async fn create_hand(&self, id: &str) -> HandsResult<String> {
+    async fn create_hand(&self, id: &str, repo_cache: bool) -> HandsResult<String> {
+        if repo_cache && self.config.repo_cache.is_none() {
+            return Err(HandsError::Backend(
+                "hand repo cache requested but not configured".to_owned(),
+            ));
+        }
         let labels = Self::labels(id);
         let proxy = self
             .iron_control
@@ -233,7 +271,7 @@ impl HandInfra for KubernetesHandInfra {
             return Err(backend("create hand Secret", error));
         }
 
-        let pod = self.build_pod(&pod_name, &secret_name, &labels);
+        let pod = build_hand_pod(&self.config, &pod_name, &secret_name, &labels, repo_cache);
         if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
             let _ = self
                 .secrets()
@@ -244,6 +282,23 @@ impl HandInfra for KubernetesHandInfra {
         // The Secret is deleted with the hand, and the orphan sweep removes
         // one whose row is gone, so it needs no owner reference.
         Ok(proxy.id)
+    }
+
+    async fn principal_repo_cache(&self, principal: &str) -> HandsResult<RepoCacheAccess> {
+        if principal == self.config.bootstrap_principal {
+            return Ok(RepoCacheAccess::None);
+        }
+        let record = self
+            .iron_control
+            .get_principal(principal)
+            .await
+            .map_err(|error| HandsError::Backend(format!("lookup hand principal: {error}")))?;
+        if record.id == self.config.bootstrap_principal
+            || record.foreign_id.as_deref() == Some(self.config.bootstrap_principal.as_str())
+        {
+            return Ok(RepoCacheAccess::None);
+        }
+        Ok(sandbox_repo_cache_access_from_principal(&record))
     }
 
     async fn observe_hand(&self, id: &str) -> HandObservation {
@@ -437,248 +492,283 @@ impl HandInfra for KubernetesHandInfra {
     }
 }
 
-impl KubernetesHandInfra {
-    fn build_pod(
-        &self,
-        pod_name: &str,
-        secret_name: &str,
-        labels: &BTreeMap<String, String>,
-    ) -> Pod {
-        let annotations = warm_pod_annotations(&self.config.pod_annotations);
-        Pod {
-            metadata: ObjectMeta {
-                name: Some(pod_name.to_owned()),
-                labels: Some(labels.clone()),
-                annotations: Some(annotations),
+fn build_hand_pod(
+    config: &HandK8sConfig,
+    pod_name: &str,
+    secret_name: &str,
+    labels: &BTreeMap<String, String>,
+    repo_cache: bool,
+) -> Pod {
+    let annotations = warm_pod_annotations(&config.pod_annotations);
+    let repo_cache_source = repo_cache.then_some(config.repo_cache.as_ref()).flatten();
+    let mut volumes = vec![
+        secret_volume(
+            "hand-token",
+            secret_name,
+            &[KeyToPath {
+                key: "token".to_owned(),
+                path: "token".to_owned(),
                 ..Default::default()
-            },
-            spec: Some(PodSpec {
-                automount_service_account_token: Some(false),
-                service_account_name: Some(self.config.service_account_name.clone()),
-                share_process_namespace: Some(false),
-                restart_policy: Some("Never".to_owned()),
-                image_pull_secrets: (!self.config.image_pull_secrets.is_empty()).then(|| {
-                    self.config
-                        .image_pull_secrets
-                        .iter()
-                        .map(|name| LocalObjectReference { name: name.clone() })
-                        .collect()
-                }),
-                node_selector: (!self.config.node_selector.is_empty())
-                    .then(|| self.config.node_selector.clone()),
-                tolerations: (!self.config.tolerations.is_empty())
-                    .then(|| self.config.tolerations.clone()),
-                runtime_class_name: clean(self.config.runtime_class_name.as_deref()),
-                priority_class_name: clean(self.config.priority_class_name.as_deref()),
-                security_context: Some(PodSecurityContext {
-                    fs_group: Some(1001),
-                    fs_group_change_policy: Some("OnRootMismatch".to_owned()),
-                    ..Default::default()
-                }),
-                containers: vec![self.hand_container(), self.proxy_container(secret_name)],
-                volumes: Some(vec![
-                    secret_volume(
-                        "hand-token",
-                        secret_name,
-                        &[KeyToPath {
-                            key: "token".to_owned(),
-                            path: "token".to_owned(),
-                            ..Default::default()
-                        }],
+            }],
+        ),
+        // The CA comes straight from the deployment's CA Secrets:
+        // the hand container sees only the certificate, and the
+        // key never leaves the proxy container or gets copied.
+        secret_volume(
+            "hand-ca",
+            &config.ca_cert_secret_name,
+            &[KeyToPath {
+                key: config.ca_cert_secret_key.clone(),
+                path: "ca.crt".to_owned(),
+                ..Default::default()
+            }],
+        ),
+        empty_dir_volume("iron-proxy-config"),
+        empty_dir_volume("iron-proxy-certs"),
+        Volume {
+            name: "iron-proxy-ca".to_owned(),
+            projected: Some(ProjectedVolumeSource {
+                sources: Some(vec![
+                    secret_projection(
+                        &config.ca_cert_secret_name,
+                        &config.ca_cert_secret_key,
+                        "ca-cert.pem",
                     ),
-                    // The CA comes straight from the deployment's CA Secrets:
-                    // the hand container sees only the certificate, and the
-                    // key never leaves the proxy container or gets copied.
-                    secret_volume(
-                        "hand-ca",
-                        &self.config.ca_cert_secret_name,
-                        &[KeyToPath {
-                            key: self.config.ca_cert_secret_key.clone(),
-                            path: "ca.crt".to_owned(),
-                            ..Default::default()
-                        }],
+                    secret_projection(
+                        &config.ca_key_secret_name,
+                        &config.ca_key_secret_key,
+                        "ca-key.pem",
                     ),
-                    empty_dir_volume("iron-proxy-config"),
-                    empty_dir_volume("iron-proxy-certs"),
-                    Volume {
-                        name: "iron-proxy-ca".to_owned(),
-                        projected: Some(ProjectedVolumeSource {
-                            sources: Some(vec![
-                                secret_projection(
-                                    &self.config.ca_cert_secret_name,
-                                    &self.config.ca_cert_secret_key,
-                                    "ca-cert.pem",
-                                ),
-                                secret_projection(
-                                    &self.config.ca_key_secret_name,
-                                    &self.config.ca_key_secret_key,
-                                    "ca-key.pem",
-                                ),
-                            ]),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
                 ]),
                 ..Default::default()
             }),
             ..Default::default()
-        }
+        },
+    ];
+    if let Some(source) = repo_cache_source {
+        volumes.push(repo_cache_volume(source));
     }
-
-    fn hand_container(&self) -> Container {
-        let proxy_url = format!("http://127.0.0.1:{PROXY_TUNNEL_PORT}");
-        let mut env_vars = BTreeMap::new();
-        for (name, value) in [
-            ("CENTAUR_HAND_LISTEN", format!("0.0.0.0:{HAND_PORT}")),
-            (
-                "CENTAUR_HAND_HEALTH_LISTEN",
-                format!("0.0.0.0:{HAND_HEALTH_PORT}"),
-            ),
-            ("CENTAUR_HAND_TOKEN_FILE", HAND_TOKEN_FILE.to_owned()),
-            ("CENTAUR_HAND_WORKSPACE", "/home/agent/workspace".to_owned()),
-            ("HTTP_PROXY", proxy_url.clone()),
-            ("HTTPS_PROXY", proxy_url.clone()),
-            ("http_proxy", proxy_url.clone()),
-            ("https_proxy", proxy_url),
-            ("NO_PROXY", "localhost,127.0.0.1".to_owned()),
-            ("no_proxy", "localhost,127.0.0.1".to_owned()),
-        ] {
-            env_vars.insert(name.to_owned(), env(name, &value));
-        }
-        for (name, value) in &self.config.extra_env {
-            env_vars.insert(name.clone(), env(name, value));
-        }
-        Container {
-            name: "hand".to_owned(),
-            image: Some(self.config.image.clone()),
-            image_pull_policy: self.config.image_pull_policy.clone(),
-            env: Some(env_vars.into_values().collect()),
-            ports: Some(vec![
-                container_port("hand", HAND_PORT),
-                container_port("health", HAND_HEALTH_PORT),
-            ]),
-            readiness_probe: Some(Probe {
-                http_get: Some(HTTPGetAction {
-                    path: Some("/healthz".to_owned()),
-                    port: IntOrString::Int(i32::from(HAND_HEALTH_PORT)),
-                    ..Default::default()
-                }),
-                period_seconds: Some(2),
-                failure_threshold: Some(30),
-                ..Default::default()
-            }),
-            security_context: Some(SecurityContext {
-                allow_privilege_escalation: Some(false),
-                capabilities: Some(Capabilities {
-                    drop: Some(vec!["ALL".to_owned()]),
-                    ..Default::default()
-                }),
-                run_as_group: Some(1001),
-                run_as_non_root: Some(true),
-                run_as_user: Some(1001),
-                seccomp_profile: Some(SeccompProfile {
-                    type_: "RuntimeDefault".to_owned(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            volume_mounts: Some(vec![
-                volume_mount("hand-token", "/var/run/centaur-hand", true),
-                volume_mount("hand-ca", "/etc/centaur-hand", true),
-            ]),
-            resources: self.config.resources.as_ref().and_then(container_resources),
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(pod_name.to_owned()),
+            labels: Some(labels.clone()),
+            annotations: Some(annotations),
             ..Default::default()
-        }
+        },
+        spec: Some(PodSpec {
+            automount_service_account_token: Some(false),
+            service_account_name: Some(config.service_account_name.clone()),
+            share_process_namespace: Some(false),
+            restart_policy: Some("Never".to_owned()),
+            image_pull_secrets: (!config.image_pull_secrets.is_empty()).then(|| {
+                config
+                    .image_pull_secrets
+                    .iter()
+                    .map(|name| LocalObjectReference { name: name.clone() })
+                    .collect()
+            }),
+            node_selector: (!config.node_selector.is_empty()).then(|| config.node_selector.clone()),
+            tolerations: (!config.tolerations.is_empty()).then(|| config.tolerations.clone()),
+            runtime_class_name: clean(config.runtime_class_name.as_deref()),
+            priority_class_name: clean(config.priority_class_name.as_deref()),
+            security_context: Some(PodSecurityContext {
+                fs_group: Some(1001),
+                fs_group_change_policy: Some("OnRootMismatch".to_owned()),
+                ..Default::default()
+            }),
+            containers: vec![
+                hand_container(config, repo_cache_source.is_some()),
+                proxy_container(config, secret_name),
+            ],
+            volumes: Some(volumes),
+            ..Default::default()
+        }),
+        ..Default::default()
     }
+}
 
-    fn proxy_container(&self, secret_name: &str) -> Container {
-        let mut env_vars = BTreeMap::new();
+fn hand_container(config: &HandK8sConfig, mount_repo_cache: bool) -> Container {
+    let proxy_url = format!("http://127.0.0.1:{PROXY_TUNNEL_PORT}");
+    let mut env_vars = BTreeMap::new();
+    for (name, value) in [
+        ("CENTAUR_HAND_LISTEN", format!("0.0.0.0:{HAND_PORT}")),
+        (
+            "CENTAUR_HAND_HEALTH_LISTEN",
+            format!("0.0.0.0:{HAND_HEALTH_PORT}"),
+        ),
+        ("CENTAUR_HAND_TOKEN_FILE", HAND_TOKEN_FILE.to_owned()),
+        ("CENTAUR_HAND_WORKSPACE", "/home/agent/workspace".to_owned()),
+        ("HTTP_PROXY", proxy_url.clone()),
+        ("HTTPS_PROXY", proxy_url.clone()),
+        ("http_proxy", proxy_url.clone()),
+        ("https_proxy", proxy_url),
+        ("NO_PROXY", "localhost,127.0.0.1".to_owned()),
+        ("no_proxy", "localhost,127.0.0.1".to_owned()),
+    ] {
+        env_vars.insert(name.to_owned(), env(name, &value));
+    }
+    for (name, value) in &config.extra_env {
+        env_vars.insert(name.clone(), env(name, value));
+    }
+    let mut volume_mounts = vec![
+        volume_mount("hand-token", "/var/run/centaur-hand", true),
+        volume_mount("hand-ca", "/etc/centaur-hand", true),
+    ];
+    if mount_repo_cache {
+        volume_mounts.push(volume_mount(
+            HAND_REPO_CACHE_VOLUME_NAME,
+            HAND_REPO_CACHE_MOUNT_PATH,
+            true,
+        ));
+    }
+    Container {
+        name: "hand".to_owned(),
+        image: Some(config.image.clone()),
+        image_pull_policy: config.image_pull_policy.clone(),
+        env: Some(env_vars.into_values().collect()),
+        ports: Some(vec![
+            container_port("hand", HAND_PORT),
+            container_port("health", HAND_HEALTH_PORT),
+        ]),
+        readiness_probe: Some(Probe {
+            http_get: Some(HTTPGetAction {
+                path: Some("/healthz".to_owned()),
+                port: IntOrString::Int(i32::from(HAND_HEALTH_PORT)),
+                ..Default::default()
+            }),
+            period_seconds: Some(2),
+            failure_threshold: Some(30),
+            ..Default::default()
+        }),
+        security_context: Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            capabilities: Some(Capabilities {
+                drop: Some(vec!["ALL".to_owned()]),
+                ..Default::default()
+            }),
+            run_as_group: Some(1001),
+            run_as_non_root: Some(true),
+            run_as_user: Some(1001),
+            seccomp_profile: Some(SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        volume_mounts: Some(volume_mounts),
+        resources: config.resources.as_ref().and_then(container_resources),
+        ..Default::default()
+    }
+}
+
+fn proxy_container(config: &HandK8sConfig, secret_name: &str) -> Container {
+    let mut env_vars = BTreeMap::new();
+    env_vars.insert(
+        "IRON_MANAGEMENT_API_KEY".to_owned(),
+        secret_env(secret_name, "management-api-key", "IRON_MANAGEMENT_API_KEY"),
+    );
+    env_vars.insert(
+        "IRON_MANAGEMENT_LISTEN".to_owned(),
+        env(
+            "IRON_MANAGEMENT_LISTEN",
+            &format!(":{}", PROXY_MANAGEMENT_PORT),
+        ),
+    );
+    env_vars.insert(
+        "IRON_CONTROL_PLANE_URL".to_owned(),
+        env("IRON_CONTROL_PLANE_URL", &config.control_url),
+    );
+    env_vars.insert(
+        "IRON_PROXY_TOKEN".to_owned(),
+        secret_env(secret_name, "proxy-token", "IRON_PROXY_TOKEN"),
+    );
+    for (name, value) in [
+        ("IRON_PROXY_TUNNEL_LISTEN", PROXY_TUNNEL_LISTEN.to_owned()),
+        ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
+        ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
+        (
+            "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
+            PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
+        ),
+        // The hand resolves names through cluster DNS and reaches the
+        // proxy through HTTP(S)_PROXY; the sidecar serves no DNS.
+        ("IRON_DNS_ENABLED", "false".to_owned()),
+        ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
+        ("IRON_TLS_CA_CERT", PROXY_TLS_CA_CERT_PATH.to_owned()),
+        ("IRON_TLS_CA_KEY", PROXY_TLS_CA_KEY_PATH.to_owned()),
+        ("IRON_LOG_LEVEL", PROXY_LOG_LEVEL.to_owned()),
+    ] {
+        env_vars.insert(name.to_owned(), env(name, &value));
+    }
+    if !config.iron_proxy_upstream_deny_cidrs.is_empty() {
         env_vars.insert(
-            "IRON_MANAGEMENT_API_KEY".to_owned(),
-            secret_env(secret_name, "management-api-key", "IRON_MANAGEMENT_API_KEY"),
-        );
-        env_vars.insert(
-            "IRON_MANAGEMENT_LISTEN".to_owned(),
+            PROXY_UPSTREAM_DENY_CIDRS_ENV.to_owned(),
             env(
-                "IRON_MANAGEMENT_LISTEN",
-                &format!(":{}", PROXY_MANAGEMENT_PORT),
+                PROXY_UPSTREAM_DENY_CIDRS_ENV,
+                &config.iron_proxy_upstream_deny_cidrs.join(","),
             ),
         );
-        env_vars.insert(
-            "IRON_CONTROL_PLANE_URL".to_owned(),
-            env("IRON_CONTROL_PLANE_URL", &self.config.control_url),
-        );
-        env_vars.insert(
-            "IRON_PROXY_TOKEN".to_owned(),
-            secret_env(secret_name, "proxy-token", "IRON_PROXY_TOKEN"),
-        );
-        for (name, value) in [
-            ("IRON_PROXY_TUNNEL_LISTEN", PROXY_TUNNEL_LISTEN.to_owned()),
-            ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
-            ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
-            (
-                "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
-                PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
-            ),
-            // The hand resolves names through cluster DNS and reaches the
-            // proxy through HTTP(S)_PROXY; the sidecar serves no DNS.
-            ("IRON_DNS_ENABLED", "false".to_owned()),
-            ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
-            ("IRON_TLS_CA_CERT", PROXY_TLS_CA_CERT_PATH.to_owned()),
-            ("IRON_TLS_CA_KEY", PROXY_TLS_CA_KEY_PATH.to_owned()),
-            ("IRON_LOG_LEVEL", PROXY_LOG_LEVEL.to_owned()),
-        ] {
-            env_vars.insert(name.to_owned(), env(name, &value));
-        }
-        if !self.config.iron_proxy_upstream_deny_cidrs.is_empty() {
-            env_vars.insert(
-                PROXY_UPSTREAM_DENY_CIDRS_ENV.to_owned(),
-                env(
-                    PROXY_UPSTREAM_DENY_CIDRS_ENV,
-                    &self.config.iron_proxy_upstream_deny_cidrs.join(","),
-                ),
-            );
-        }
-        // The hand's proxy only needs its own control credentials and CA.
-        // Never import the sandbox proxy's Secret bundles or provider settings.
-        Container {
-            name: "iron-proxy".to_owned(),
-            image: Some(self.config.iron_proxy_image.clone()),
-            image_pull_policy: self.config.iron_proxy_image_pull_policy.clone(),
-            env: Some(env_vars.into_values().collect()),
-            resources: self
-                .config
-                .iron_proxy_resources
-                .as_ref()
-                .and_then(container_resources),
-            ports: Some(vec![
-                container_port("management", PROXY_MANAGEMENT_PORT),
-                container_port("health", PROXY_HEALTH_PORT),
-            ]),
-            readiness_probe: Some(proxy_health_probe(Some(1), Some(150))),
-            liveness_probe: Some(proxy_health_probe(None, None)),
-            security_context: Some(SecurityContext {
-                allow_privilege_escalation: Some(false),
-                capabilities: Some(Capabilities {
-                    drop: Some(vec!["ALL".to_owned()]),
-                    ..Default::default()
-                }),
-                seccomp_profile: Some(SeccompProfile {
-                    type_: "RuntimeDefault".to_owned(),
-                    ..Default::default()
-                }),
+    }
+    // The hand's proxy only needs its own control credentials and CA.
+    // Never import the sandbox proxy's Secret bundles or provider settings.
+    Container {
+        name: "iron-proxy".to_owned(),
+        image: Some(config.iron_proxy_image.clone()),
+        image_pull_policy: config.iron_proxy_image_pull_policy.clone(),
+        env: Some(env_vars.into_values().collect()),
+        resources: config
+            .iron_proxy_resources
+            .as_ref()
+            .and_then(container_resources),
+        ports: Some(vec![
+            container_port("management", PROXY_MANAGEMENT_PORT),
+            container_port("health", PROXY_HEALTH_PORT),
+        ]),
+        readiness_probe: Some(proxy_health_probe(Some(1), Some(150))),
+        liveness_probe: Some(proxy_health_probe(None, None)),
+        security_context: Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            capabilities: Some(Capabilities {
+                drop: Some(vec!["ALL".to_owned()]),
                 ..Default::default()
             }),
-            volume_mounts: Some(vec![
-                volume_mount("iron-proxy-config", "/etc/iron-proxy", false),
-                volume_mount("iron-proxy-certs", "/certs", false),
-                volume_mount("iron-proxy-ca", "/etc/iron-proxy-ca", true),
-            ]),
+            seccomp_profile: Some(SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                ..Default::default()
+            }),
             ..Default::default()
-        }
+        }),
+        volume_mounts: Some(vec![
+            volume_mount("iron-proxy-config", "/etc/iron-proxy", false),
+            volume_mount("iron-proxy-certs", "/certs", false),
+            volume_mount("iron-proxy-ca", "/etc/iron-proxy-ca", true),
+        ]),
+        ..Default::default()
     }
+}
 
+fn repo_cache_volume(source: &HandRepoCacheSource) -> Volume {
+    match source {
+        HandRepoCacheSource::HostPath(path) => Volume {
+            name: HAND_REPO_CACHE_VOLUME_NAME.to_owned(),
+            host_path: Some(HostPathVolumeSource {
+                path: path.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        HandRepoCacheSource::PersistentVolumeClaim(claim_name) => Volume {
+            name: HAND_REPO_CACHE_VOLUME_NAME.to_owned(),
+            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                claim_name: claim_name.clone(),
+                read_only: Some(true),
+            }),
+            ..Default::default()
+        },
+    }
+}
+
+impl KubernetesHandInfra {
     /// Wait until the hand's sidecar reports the lease principal as its
     /// applied configuration. A hand is bound exactly once, away from the
     /// bootstrap principal, so the proxy reporting `principal` is proof it
@@ -1053,5 +1143,184 @@ mod tests {
                 }
             })
         );
+    }
+
+    fn test_config(repo_cache: Option<HandRepoCacheSource>) -> HandK8sConfig {
+        HandK8sConfig {
+            namespace: "centaur".to_owned(),
+            image: "centaur-hand:test".to_owned(),
+            image_pull_policy: Some("IfNotPresent".to_owned()),
+            image_pull_secrets: Vec::new(),
+            iron_proxy_image: "iron-proxy:test".to_owned(),
+            iron_proxy_image_pull_policy: Some("IfNotPresent".to_owned()),
+            iron_proxy_resources: None,
+            service_account_name: "centaur-runner".to_owned(),
+            iron_proxy_upstream_deny_cidrs: Vec::new(),
+            ca_cert_secret_name: "ca-cert".to_owned(),
+            ca_cert_secret_key: "ca.crt".to_owned(),
+            ca_key_secret_name: "ca-key".to_owned(),
+            ca_key_secret_key: "ca.key".to_owned(),
+            control_url: "http://proxy-sync:8080".to_owned(),
+            bootstrap_principal: "prn_bootstrap".to_owned(),
+            resources: None,
+            extra_env: BTreeMap::new(),
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            runtime_class_name: None,
+            priority_class_name: None,
+            pod_annotations: BTreeMap::new(),
+            repo_cache,
+        }
+    }
+
+    fn test_principal(repo_cache_label: Option<&str>) -> Principal {
+        let mut labels = BTreeMap::new();
+        if let Some(value) = repo_cache_label {
+            labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), value.to_owned());
+        }
+        Principal {
+            id: "prn_test".to_owned(),
+            kind: "slack_channel".to_owned(),
+            slack_user_id: None,
+            slack_team_id: None,
+            console_user_id: None,
+            foreign_id: Some("slack:channel:C1".to_owned()),
+            name: "test".to_owned(),
+            labels,
+            sandbox_observability_enabled: true,
+        }
+    }
+
+    #[test]
+    fn principal_repo_cache_access_fails_closed() {
+        assert_eq!(
+            sandbox_repo_cache_access_from_principal(&test_principal(Some("all"))),
+            RepoCacheAccess::All
+        );
+        assert_eq!(
+            sandbox_repo_cache_access_from_principal(&test_principal(Some(" ALL "))),
+            RepoCacheAccess::All
+        );
+        assert_eq!(
+            sandbox_repo_cache_access_from_principal(&test_principal(Some("public"))),
+            RepoCacheAccess::Public
+        );
+        assert_eq!(
+            sandbox_repo_cache_access_from_principal(&test_principal(Some("none"))),
+            RepoCacheAccess::None
+        );
+        assert_eq!(
+            sandbox_repo_cache_access_from_principal(&test_principal(Some("bogus"))),
+            RepoCacheAccess::None
+        );
+        assert_eq!(
+            sandbox_repo_cache_access_from_principal(&test_principal(None)),
+            RepoCacheAccess::None
+        );
+    }
+
+    #[test]
+    fn hand_pod_mounts_readonly_hostpath_repo_cache_only_when_requested() {
+        let config = test_config(Some(HandRepoCacheSource::HostPath(
+            "/var/lib/centaur/repos".to_owned(),
+        )));
+        let labels = KubernetesHandInfra::labels("hnd_cached");
+
+        let cached_pod = build_hand_pod(&config, "hand-hnd-cached", "hand-secret", &labels, true);
+        let spec = cached_pod.spec.expect("pod spec");
+        assert_eq!(spec.service_account_name.as_deref(), Some("centaur-runner"));
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        let hand = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "hand")
+            .expect("hand container");
+        let proxy = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "iron-proxy")
+            .expect("proxy container");
+        assert!(proxy.env_from.is_none(), "hand proxy inherits zero envFrom");
+        assert!(
+            !proxy
+                .volume_mounts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.name == HAND_REPO_CACHE_VOLUME_NAME),
+            "hand proxy must never mount repo-cache"
+        );
+        let mount = hand
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|m| m.name == HAND_REPO_CACHE_VOLUME_NAME)
+            .expect("hand mounts repo-cache");
+        assert_eq!(mount.mount_path, HAND_REPO_CACHE_MOUNT_PATH);
+        assert_eq!(mount.read_only, Some(true));
+        let volume = spec
+            .volumes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|v| v.name == HAND_REPO_CACHE_VOLUME_NAME)
+            .expect("pod defines repo-cache volume");
+        assert_eq!(
+            volume.host_path.as_ref().map(|h| h.path.as_str()),
+            Some("/var/lib/centaur/repos")
+        );
+
+        let uncached_pod =
+            build_hand_pod(&config, "hand-hnd-uncached", "hand-secret", &labels, false);
+        let uncached_spec = uncached_pod.spec.expect("uncached pod spec");
+        let uncached_hand = uncached_spec
+            .containers
+            .iter()
+            .find(|c| c.name == "hand")
+            .expect("hand container");
+        assert!(
+            !uncached_hand
+                .volume_mounts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.name == HAND_REPO_CACHE_VOLUME_NAME
+                    || m.mount_path == HAND_REPO_CACHE_MOUNT_PATH),
+            "cache-less hand must never mount repo-cache"
+        );
+        assert!(
+            !uncached_spec
+                .volumes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|v| v.name == HAND_REPO_CACHE_VOLUME_NAME),
+            "cache-less hand pod must never define repo-cache volume"
+        );
+    }
+
+    #[test]
+    fn hand_pod_mounts_readonly_pvc_repo_cache_when_configured() {
+        let config = test_config(Some(HandRepoCacheSource::PersistentVolumeClaim(
+            "centaur-repo-cache".to_owned(),
+        )));
+        let labels = KubernetesHandInfra::labels("hnd_pvc");
+
+        let pod = build_hand_pod(&config, "hand-hnd-pvc", "hand-secret", &labels, true);
+        let spec = pod.spec.expect("pod spec");
+        let volume = spec
+            .volumes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|v| v.name == HAND_REPO_CACHE_VOLUME_NAME)
+            .expect("pod defines repo-cache PVC volume");
+        let pvc = volume
+            .persistent_volume_claim
+            .as_ref()
+            .expect("PVC volume source");
+        assert_eq!(pvc.claim_name, "centaur-repo-cache");
+        assert_eq!(pvc.read_only, Some(true));
     }
 }

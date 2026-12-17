@@ -18,7 +18,8 @@ use centaur_api_server::{
 };
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
 use centaur_hands::{
-    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, KubernetesHandInfra, PgHandStore,
+    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, HandRepoCacheSource, KubernetesHandInfra,
+    PgHandStore,
 };
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
@@ -190,6 +191,7 @@ impl Args {
         let proxy = self.sandbox.iron_proxy.to_config()?;
         let control_url = self.sandbox.iron_control.settings()?.control_url;
         let kube = self.sandbox.kube_client().await?;
+        let repo_cache = self.sandbox.hand_repo_cache();
         let infra = KubernetesHandInfra::new(
             kube,
             iron_control_client,
@@ -241,17 +243,20 @@ impl Args {
                     self.sandbox.priority_class_name.as_deref(),
                 ),
                 pod_annotations: self.sandbox.pod_annotations()?,
+                repo_cache: repo_cache.clone(),
             },
         );
         let config = HandPoolConfig::new(
             self.hands.pool_size,
             Duration::from_secs(self.hands.lease_seconds),
             self.hands.max_hands,
-        );
+        )
+        .with_repo_cache(repo_cache.is_some());
         info!(
             pool_size = self.hands.pool_size,
             max_hands = self.hands.max_hands,
             lease_seconds = self.hands.lease_seconds,
+            repo_cache = repo_cache.is_some(),
             "hand pool and lease API enabled"
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
@@ -1753,6 +1758,15 @@ impl SandboxArgs {
         }
         MountKind::Bind {
             source_path: repos_path,
+        }
+    }
+
+    fn hand_repo_cache(&self) -> Option<HandRepoCacheSource> {
+        let repos_path = clean_optional_value(self.repos_path.as_deref())?;
+        if let Some(claim_name) = clean_optional_value(self.repos_pvc.as_deref()) {
+            Some(HandRepoCacheSource::PersistentVolumeClaim(claim_name))
+        } else {
+            Some(HandRepoCacheSource::HostPath(repos_path))
         }
     }
 
@@ -5562,5 +5576,48 @@ mod tests {
                 "unexpected error for {reserved}: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn hand_repo_cache_follows_sandbox_repos_path_and_pvc() {
+        let unconfigured = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+        assert_eq!(unconfigured.sandbox.hand_repo_cache(), None);
+
+        let host_path = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--repos-path",
+            "/var/lib/centaur/repos",
+        ])
+        .unwrap();
+        assert_eq!(
+            host_path.sandbox.hand_repo_cache(),
+            Some(HandRepoCacheSource::HostPath(
+                "/var/lib/centaur/repos".to_owned()
+            ))
+        );
+
+        let pvc = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--repos-path",
+            "/var/lib/centaur/repos",
+            "--repos-pvc",
+            "centaur-repo-cache",
+        ])
+        .unwrap();
+        assert_eq!(
+            pvc.sandbox.hand_repo_cache(),
+            Some(HandRepoCacheSource::PersistentVolumeClaim(
+                "centaur-repo-cache".to_owned()
+            ))
+        );
     }
 }

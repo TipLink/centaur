@@ -1,0 +1,1997 @@
+diff --git a/Dockerfile.rust b/Dockerfile.rust
+index e8ca8b188c3332eb37650b90c259095ebdb2c252..d6c8cba6fc7c746e8af7c3f001f7163266285232 100644
+--- a/Dockerfile.rust
++++ b/Dockerfile.rust
+@@ -259,8 +259,10 @@ RUN --mount=type=cache,target=/root/.npm \
+     && npm install --global --ignore-scripts --no-fund --no-audit pnpm@10.34.10
+ 
+ # Git is forced to HTTPS so a clone never tries an SSH key the hand does not
+-# have, and gh delegates GitHub credentials to the sidecar proxy.
++# have, and safe.directory allows uid 1001 to read root-owned cache checkouts.
+ RUN printf '%s\n' \
++    '[safe]' \
++    '    directory = *' \
+     '[url "https://github.com/"]' \
+     '    insteadOf = git@github.com:' \
+     '    insteadOf = ssh://git@github.com/' \
+diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
+index f60104e0c031519982729c85c645b37ff1abd7a2..6562d95cfc49179fa2e7c05f8d4bc5ec3c9fd8d2 100644
+--- a/contrib/chart/values.yaml
++++ b/contrib/chart/values.yaml
+@@ -337,6 +337,8 @@ hands:
+   # Hand container only. Use non-secret values. Hand proxies inherit no
+   # room credentials. Enabling hands requires an unprivileged runner in
+   # sandbox.serviceAccountName distinct from the default and proxy accounts.
++  # When repoCache.enabled (or sandbox.reposPath) is set, api-rs mounts it
++  # read-only at /home/agent/github only on hands for repo_cache=all principals.
+   extraEnv: {}
+   # How long a thread's hand lives without use.
+   leaseSeconds: 259200
+diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
+index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44124cc0cd 100644
+--- a/crates/centaur-api-server/src/args.rs
++++ b/crates/centaur-api-server/src/args.rs
+@@ -18,7 +18,8 @@ use centaur_api_server::{
+ };
+ use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
+ use centaur_hands::{
+-    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, KubernetesHandInfra, PgHandStore,
++    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, HandRepoCacheSource, KubernetesHandInfra,
++    PgHandStore,
+ };
+ use centaur_iron_control::{
+     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
+@@ -190,6 +191,7 @@ impl Args {
+         let proxy = self.sandbox.iron_proxy.to_config()?;
+         let control_url = self.sandbox.iron_control.settings()?.control_url;
+         let kube = self.sandbox.kube_client().await?;
++        let repo_cache = self.sandbox.hand_repo_cache();
+         let infra = KubernetesHandInfra::new(
+             kube,
+             iron_control_client,
+@@ -241,17 +243,20 @@ impl Args {
+                     self.sandbox.priority_class_name.as_deref(),
+                 ),
+                 pod_annotations: self.sandbox.pod_annotations()?,
++                repo_cache: repo_cache.clone(),
+             },
+         );
+         let config = HandPoolConfig::new(
+             self.hands.pool_size,
+             Duration::from_secs(self.hands.lease_seconds),
+             self.hands.max_hands,
+-        );
++        )
++        .with_repo_cache(repo_cache.is_some());
+         info!(
+             pool_size = self.hands.pool_size,
+             max_hands = self.hands.max_hands,
+             lease_seconds = self.hands.lease_seconds,
++            repo_cache = repo_cache.is_some(),
+             "hand pool and lease API enabled"
+         );
+         let infra: Arc<dyn HandInfra> = Arc::new(infra);
+@@ -1756,6 +1761,15 @@ impl SandboxArgs {
+         }
+     }
+ 
++    fn hand_repo_cache(&self) -> Option<HandRepoCacheSource> {
++        let repos_path = clean_optional_value(self.repos_path.as_deref())?;
++        if let Some(claim_name) = clean_optional_value(self.repos_pvc.as_deref()) {
++            Some(HandRepoCacheSource::PersistentVolumeClaim(claim_name))
++        } else {
++            Some(HandRepoCacheSource::HostPath(repos_path))
++        }
++    }
++
+     fn codex_app_server_env_template(&self) -> Result<Vec<(String, String)>, ServerError> {
+         let mut envs = vec![("CENTAUR_API_URL".to_owned(), self.centaur_api_url())];
+ 
+@@ -5563,4 +5577,47 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn hand_repo_cache_follows_sandbox_repos_path_and_pvc() {
++        let unconfigured = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://postgres:postgres@localhost/centaur",
++        ])
++        .unwrap();
++        assert_eq!(unconfigured.sandbox.hand_repo_cache(), None);
++
++        let host_path = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://postgres:postgres@localhost/centaur",
++            "--repos-path",
++            "/var/lib/centaur/repos",
++        ])
++        .unwrap();
++        assert_eq!(
++            host_path.sandbox.hand_repo_cache(),
++            Some(HandRepoCacheSource::HostPath(
++                "/var/lib/centaur/repos".to_owned()
++            ))
++        );
++
++        let pvc = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://postgres:postgres@localhost/centaur",
++            "--repos-path",
++            "/var/lib/centaur/repos",
++            "--repos-pvc",
++            "centaur-repo-cache",
++        ])
++        .unwrap();
++        assert_eq!(
++            pvc.sandbox.hand_repo_cache(),
++            Some(HandRepoCacheSource::PersistentVolumeClaim(
++                "centaur-repo-cache".to_owned()
++            ))
++        );
++    }
+ }
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index 5f74bc86c5dabf2363c69308a1daeebf5ec56c49..fbe42c3291d2a08114a04ae535488ee75ae39703 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -53,7 +53,7 @@ const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.
+ 
+ /// The `[Hands]` section of a thread's instructions when hands are on.
+ pub const INSTRUCTIONS: &str = r#"[Hands]
+-|For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, `gh`, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
++|For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
+ |Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
+ |- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
+ |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
+diff --git a/crates/centaur-hands/src/k8s.rs b/crates/centaur-hands/src/k8s.rs
+index bc4c30074285c0835788544f6a4ccd66c13b7de4..e907abb54b7dcebf95a3a203c92e7089e1e80d9d 100644
+--- a/crates/centaur-hands/src/k8s.rs
++++ b/crates/centaur-hands/src/k8s.rs
+@@ -4,13 +4,14 @@ use std::{
+ };
+ 
+ use async_trait::async_trait;
+-use centaur_iron_control::IronControlClient;
+-use centaur_sandbox_core::ResourceRequirements;
++use centaur_iron_control::{IronControlClient, Principal};
++use centaur_sandbox_core::{RepoCacheAccess, ResourceRequirements};
+ use k8s_openapi::{
+     ByteString,
+     api::core::v1::{
+         Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource,
+-        HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe,
++        HTTPGetAction, HostPathVolumeSource, KeyToPath, LocalObjectReference,
++        PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, Probe,
+         ProjectedVolumeSource, SeccompProfile, Secret, SecretKeySelector, SecretProjection,
+         SecurityContext, Toleration, Volume, VolumeMount, VolumeProjection,
+     },
+@@ -62,6 +63,9 @@ const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
+ const PROXY_LOG_LEVEL: &str = "info";
+ const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
+ const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
++const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
++const HAND_REPO_CACHE_VOLUME_NAME: &str = "repo-cache";
++const HAND_REPO_CACHE_MOUNT_PATH: &str = "/home/agent/github";
+ /// The sidecar's management API, as for sandbox iron-proxies; the chart's
+ /// NetworkPolicies open the same port.
+ const PROXY_MANAGEMENT_PORT: u16 = 9092;
+@@ -86,7 +90,11 @@ pub trait HandInfra: Send + Sync {
+     /// Register the hand's proxy and create its Secret and pod; returns the
+     /// proxy id. The durable row already exists in `creating`, and a failed
+     /// create leaves resources [`Self::delete_hand`] finds by the hand's label.
+-    async fn create_hand(&self, id: &str) -> HandsResult<String>;
++    /// `repo_cache` controls whether the deployment's read-only repo cache is
++    /// mounted into the hand container.
++    async fn create_hand(&self, id: &str, repo_cache: bool) -> HandsResult<String>;
++    /// Resolve the principal's sandbox repo-cache access level from Console.
++    async fn principal_repo_cache(&self, principal: &str) -> HandsResult<RepoCacheAccess>;
+     async fn observe_hand(&self, id: &str) -> HandObservation;
+     /// Assign the lease principal to the hand's proxy, once, and wait until
+     /// the proxy reports that principal's configuration applied. No requester
+@@ -99,6 +107,28 @@ pub trait HandInfra: Send + Sync {
+     async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<()>;
+ }
+ 
++/// Read-only backing volume for the deployment's local repo cache.
++#[derive(Clone, Debug, Eq, PartialEq)]
++pub enum HandRepoCacheSource {
++    HostPath(String),
++    PersistentVolumeClaim(String),
++}
++
++/// Resolve a principal's repo-cache access level using the same label boundary
++/// regular sandboxes enforce. Unknown or absent labels fail closed to `None`.
++#[must_use]
++pub fn sandbox_repo_cache_access_from_principal(principal: &Principal) -> RepoCacheAccess {
++    match principal
++        .labels
++        .get(SANDBOX_REPO_CACHE_LABEL)
++        .map(|value| value.trim().to_ascii_lowercase())
++    {
++        Some(value) if value == "all" => RepoCacheAccess::All,
++        Some(value) if value == "public" => RepoCacheAccess::Public,
++        Some(_) | None => RepoCacheAccess::None,
++    }
++}
++
+ /// Configuration for the Kubernetes hand driver.
+ #[derive(Clone, Debug)]
+ pub struct HandK8sConfig {
+@@ -128,6 +158,9 @@ pub struct HandK8sConfig {
+     pub runtime_class_name: Option<String>,
+     pub priority_class_name: Option<String>,
+     pub pod_annotations: BTreeMap<String, String>,
++    /// Optional read-only repo-cache volume mounted only on `repo_cache: all`
++    /// hands.
++    pub repo_cache: Option<HandRepoCacheSource>,
+ }
+ 
+ /// Kubernetes-backed hand lifecycle and iron-control proxy binding.
+@@ -189,7 +222,12 @@ impl KubernetesHandInfra {
+ 
+ #[async_trait]
+ impl HandInfra for KubernetesHandInfra {
+-    async fn create_hand(&self, id: &str) -> HandsResult<String> {
++    async fn create_hand(&self, id: &str, repo_cache: bool) -> HandsResult<String> {
++        if repo_cache && self.config.repo_cache.is_none() {
++            return Err(HandsError::Backend(
++                "hand repo cache requested but not configured".to_owned(),
++            ));
++        }
+         let labels = Self::labels(id);
+         let proxy = self
+             .iron_control
+@@ -233,7 +271,7 @@ impl HandInfra for KubernetesHandInfra {
+             return Err(backend("create hand Secret", error));
+         }
+ 
+-        let pod = self.build_pod(&pod_name, &secret_name, &labels);
++        let pod = build_hand_pod(&self.config, &pod_name, &secret_name, &labels, repo_cache);
+         if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
+             let _ = self
+                 .secrets()
+@@ -246,6 +284,23 @@ impl HandInfra for KubernetesHandInfra {
+         Ok(proxy.id)
+     }
+ 
++    async fn principal_repo_cache(&self, principal: &str) -> HandsResult<RepoCacheAccess> {
++        if principal == self.config.bootstrap_principal {
++            return Ok(RepoCacheAccess::None);
++        }
++        let record = self
++            .iron_control
++            .get_principal(principal)
++            .await
++            .map_err(|error| HandsError::Backend(format!("lookup hand principal: {error}")))?;
++        if record.id == self.config.bootstrap_principal
++            || record.foreign_id.as_deref() == Some(self.config.bootstrap_principal.as_str())
++        {
++            return Ok(RepoCacheAccess::None);
++        }
++        Ok(sandbox_repo_cache_access_from_principal(&record))
++    }
++
+     async fn observe_hand(&self, id: &str) -> HandObservation {
+         let pod = match self.pods().get(&pod_name_for_hand(id)).await {
+             Ok(pod) => pod,
+@@ -437,248 +492,283 @@ impl HandInfra for KubernetesHandInfra {
+     }
+ }
+ 
+-impl KubernetesHandInfra {
+-    fn build_pod(
+-        &self,
+-        pod_name: &str,
+-        secret_name: &str,
+-        labels: &BTreeMap<String, String>,
+-    ) -> Pod {
+-        let annotations = warm_pod_annotations(&self.config.pod_annotations);
+-        Pod {
+-            metadata: ObjectMeta {
+-                name: Some(pod_name.to_owned()),
+-                labels: Some(labels.clone()),
+-                annotations: Some(annotations),
++fn build_hand_pod(
++    config: &HandK8sConfig,
++    pod_name: &str,
++    secret_name: &str,
++    labels: &BTreeMap<String, String>,
++    repo_cache: bool,
++) -> Pod {
++    let annotations = warm_pod_annotations(&config.pod_annotations);
++    let repo_cache_source = repo_cache.then_some(config.repo_cache.as_ref()).flatten();
++    let mut volumes = vec![
++        secret_volume(
++            "hand-token",
++            secret_name,
++            &[KeyToPath {
++                key: "token".to_owned(),
++                path: "token".to_owned(),
+                 ..Default::default()
+-            },
+-            spec: Some(PodSpec {
+-                automount_service_account_token: Some(false),
+-                service_account_name: Some(self.config.service_account_name.clone()),
+-                share_process_namespace: Some(false),
+-                restart_policy: Some("Never".to_owned()),
+-                image_pull_secrets: (!self.config.image_pull_secrets.is_empty()).then(|| {
+-                    self.config
+-                        .image_pull_secrets
+-                        .iter()
+-                        .map(|name| LocalObjectReference { name: name.clone() })
+-                        .collect()
+-                }),
+-                node_selector: (!self.config.node_selector.is_empty())
+-                    .then(|| self.config.node_selector.clone()),
+-                tolerations: (!self.config.tolerations.is_empty())
+-                    .then(|| self.config.tolerations.clone()),
+-                runtime_class_name: clean(self.config.runtime_class_name.as_deref()),
+-                priority_class_name: clean(self.config.priority_class_name.as_deref()),
+-                security_context: Some(PodSecurityContext {
+-                    fs_group: Some(1001),
+-                    fs_group_change_policy: Some("OnRootMismatch".to_owned()),
+-                    ..Default::default()
+-                }),
+-                containers: vec![self.hand_container(), self.proxy_container(secret_name)],
+-                volumes: Some(vec![
+-                    secret_volume(
+-                        "hand-token",
+-                        secret_name,
+-                        &[KeyToPath {
+-                            key: "token".to_owned(),
+-                            path: "token".to_owned(),
+-                            ..Default::default()
+-                        }],
++            }],
++        ),
++        // The CA comes straight from the deployment's CA Secrets:
++        // the hand container sees only the certificate, and the
++        // key never leaves the proxy container or gets copied.
++        secret_volume(
++            "hand-ca",
++            &config.ca_cert_secret_name,
++            &[KeyToPath {
++                key: config.ca_cert_secret_key.clone(),
++                path: "ca.crt".to_owned(),
++                ..Default::default()
++            }],
++        ),
++        empty_dir_volume("iron-proxy-config"),
++        empty_dir_volume("iron-proxy-certs"),
++        Volume {
++            name: "iron-proxy-ca".to_owned(),
++            projected: Some(ProjectedVolumeSource {
++                sources: Some(vec![
++                    secret_projection(
++                        &config.ca_cert_secret_name,
++                        &config.ca_cert_secret_key,
++                        "ca-cert.pem",
+                     ),
+-                    // The CA comes straight from the deployment's CA Secrets:
+-                    // the hand container sees only the certificate, and the
+-                    // key never leaves the proxy container or gets copied.
+-                    secret_volume(
+-                        "hand-ca",
+-                        &self.config.ca_cert_secret_name,
+-                        &[KeyToPath {
+-                            key: self.config.ca_cert_secret_key.clone(),
+-                            path: "ca.crt".to_owned(),
+-                            ..Default::default()
+-                        }],
++                    secret_projection(
++                        &config.ca_key_secret_name,
++                        &config.ca_key_secret_key,
++                        "ca-key.pem",
+                     ),
+-                    empty_dir_volume("iron-proxy-config"),
+-                    empty_dir_volume("iron-proxy-certs"),
+-                    Volume {
+-                        name: "iron-proxy-ca".to_owned(),
+-                        projected: Some(ProjectedVolumeSource {
+-                            sources: Some(vec![
+-                                secret_projection(
+-                                    &self.config.ca_cert_secret_name,
+-                                    &self.config.ca_cert_secret_key,
+-                                    "ca-cert.pem",
+-                                ),
+-                                secret_projection(
+-                                    &self.config.ca_key_secret_name,
+-                                    &self.config.ca_key_secret_key,
+-                                    "ca-key.pem",
+-                                ),
+-                            ]),
+-                            ..Default::default()
+-                        }),
+-                        ..Default::default()
+-                    },
+                 ]),
+                 ..Default::default()
+             }),
+             ..Default::default()
+-        }
++        },
++    ];
++    if let Some(source) = repo_cache_source {
++        volumes.push(repo_cache_volume(source));
+     }
++    Pod {
++        metadata: ObjectMeta {
++            name: Some(pod_name.to_owned()),
++            labels: Some(labels.clone()),
++            annotations: Some(annotations),
++            ..Default::default()
++        },
++        spec: Some(PodSpec {
++            automount_service_account_token: Some(false),
++            service_account_name: Some(config.service_account_name.clone()),
++            share_process_namespace: Some(false),
++            restart_policy: Some("Never".to_owned()),
++            image_pull_secrets: (!config.image_pull_secrets.is_empty()).then(|| {
++                config
++                    .image_pull_secrets
++                    .iter()
++                    .map(|name| LocalObjectReference { name: name.clone() })
++                    .collect()
++            }),
++            node_selector: (!config.node_selector.is_empty()).then(|| config.node_selector.clone()),
++            tolerations: (!config.tolerations.is_empty()).then(|| config.tolerations.clone()),
++            runtime_class_name: clean(config.runtime_class_name.as_deref()),
++            priority_class_name: clean(config.priority_class_name.as_deref()),
++            security_context: Some(PodSecurityContext {
++                fs_group: Some(1001),
++                fs_group_change_policy: Some("OnRootMismatch".to_owned()),
++                ..Default::default()
++            }),
++            containers: vec![
++                hand_container(config, repo_cache_source.is_some()),
++                proxy_container(config, secret_name),
++            ],
++            volumes: Some(volumes),
++            ..Default::default()
++        }),
++        ..Default::default()
++    }
++}
+ 
+-    fn hand_container(&self) -> Container {
+-        let proxy_url = format!("http://127.0.0.1:{PROXY_TUNNEL_PORT}");
+-        let mut env_vars = BTreeMap::new();
+-        for (name, value) in [
+-            ("CENTAUR_HAND_LISTEN", format!("0.0.0.0:{HAND_PORT}")),
+-            (
+-                "CENTAUR_HAND_HEALTH_LISTEN",
+-                format!("0.0.0.0:{HAND_HEALTH_PORT}"),
+-            ),
+-            ("CENTAUR_HAND_TOKEN_FILE", HAND_TOKEN_FILE.to_owned()),
+-            ("CENTAUR_HAND_WORKSPACE", "/home/agent/workspace".to_owned()),
+-            ("HTTP_PROXY", proxy_url.clone()),
+-            ("HTTPS_PROXY", proxy_url.clone()),
+-            ("http_proxy", proxy_url.clone()),
+-            ("https_proxy", proxy_url),
+-            ("NO_PROXY", "localhost,127.0.0.1".to_owned()),
+-            ("no_proxy", "localhost,127.0.0.1".to_owned()),
+-        ] {
+-            env_vars.insert(name.to_owned(), env(name, &value));
+-        }
+-        for (name, value) in &self.config.extra_env {
+-            env_vars.insert(name.clone(), env(name, value));
+-        }
+-        Container {
+-            name: "hand".to_owned(),
+-            image: Some(self.config.image.clone()),
+-            image_pull_policy: self.config.image_pull_policy.clone(),
+-            env: Some(env_vars.into_values().collect()),
+-            ports: Some(vec![
+-                container_port("hand", HAND_PORT),
+-                container_port("health", HAND_HEALTH_PORT),
+-            ]),
+-            readiness_probe: Some(Probe {
+-                http_get: Some(HTTPGetAction {
+-                    path: Some("/healthz".to_owned()),
+-                    port: IntOrString::Int(i32::from(HAND_HEALTH_PORT)),
+-                    ..Default::default()
+-                }),
+-                period_seconds: Some(2),
+-                failure_threshold: Some(30),
++fn hand_container(config: &HandK8sConfig, mount_repo_cache: bool) -> Container {
++    let proxy_url = format!("http://127.0.0.1:{PROXY_TUNNEL_PORT}");
++    let mut env_vars = BTreeMap::new();
++    for (name, value) in [
++        ("CENTAUR_HAND_LISTEN", format!("0.0.0.0:{HAND_PORT}")),
++        (
++            "CENTAUR_HAND_HEALTH_LISTEN",
++            format!("0.0.0.0:{HAND_HEALTH_PORT}"),
++        ),
++        ("CENTAUR_HAND_TOKEN_FILE", HAND_TOKEN_FILE.to_owned()),
++        ("CENTAUR_HAND_WORKSPACE", "/home/agent/workspace".to_owned()),
++        ("HTTP_PROXY", proxy_url.clone()),
++        ("HTTPS_PROXY", proxy_url.clone()),
++        ("http_proxy", proxy_url.clone()),
++        ("https_proxy", proxy_url),
++        ("NO_PROXY", "localhost,127.0.0.1".to_owned()),
++        ("no_proxy", "localhost,127.0.0.1".to_owned()),
++    ] {
++        env_vars.insert(name.to_owned(), env(name, &value));
++    }
++    for (name, value) in &config.extra_env {
++        env_vars.insert(name.clone(), env(name, value));
++    }
++    let mut volume_mounts = vec![
++        volume_mount("hand-token", "/var/run/centaur-hand", true),
++        volume_mount("hand-ca", "/etc/centaur-hand", true),
++    ];
++    if mount_repo_cache {
++        volume_mounts.push(volume_mount(
++            HAND_REPO_CACHE_VOLUME_NAME,
++            HAND_REPO_CACHE_MOUNT_PATH,
++            true,
++        ));
++    }
++    Container {
++        name: "hand".to_owned(),
++        image: Some(config.image.clone()),
++        image_pull_policy: config.image_pull_policy.clone(),
++        env: Some(env_vars.into_values().collect()),
++        ports: Some(vec![
++            container_port("hand", HAND_PORT),
++            container_port("health", HAND_HEALTH_PORT),
++        ]),
++        readiness_probe: Some(Probe {
++            http_get: Some(HTTPGetAction {
++                path: Some("/healthz".to_owned()),
++                port: IntOrString::Int(i32::from(HAND_HEALTH_PORT)),
+                 ..Default::default()
+             }),
+-            security_context: Some(SecurityContext {
+-                allow_privilege_escalation: Some(false),
+-                capabilities: Some(Capabilities {
+-                    drop: Some(vec!["ALL".to_owned()]),
+-                    ..Default::default()
+-                }),
+-                run_as_group: Some(1001),
+-                run_as_non_root: Some(true),
+-                run_as_user: Some(1001),
+-                seccomp_profile: Some(SeccompProfile {
+-                    type_: "RuntimeDefault".to_owned(),
+-                    ..Default::default()
+-                }),
++            period_seconds: Some(2),
++            failure_threshold: Some(30),
++            ..Default::default()
++        }),
++        security_context: Some(SecurityContext {
++            allow_privilege_escalation: Some(false),
++            capabilities: Some(Capabilities {
++                drop: Some(vec!["ALL".to_owned()]),
++                ..Default::default()
++            }),
++            run_as_group: Some(1001),
++            run_as_non_root: Some(true),
++            run_as_user: Some(1001),
++            seccomp_profile: Some(SeccompProfile {
++                type_: "RuntimeDefault".to_owned(),
+                 ..Default::default()
+             }),
+-            volume_mounts: Some(vec![
+-                volume_mount("hand-token", "/var/run/centaur-hand", true),
+-                volume_mount("hand-ca", "/etc/centaur-hand", true),
+-            ]),
+-            resources: self.config.resources.as_ref().and_then(container_resources),
+             ..Default::default()
+-        }
++        }),
++        volume_mounts: Some(volume_mounts),
++        resources: config.resources.as_ref().and_then(container_resources),
++        ..Default::default()
+     }
++}
+ 
+-    fn proxy_container(&self, secret_name: &str) -> Container {
+-        let mut env_vars = BTreeMap::new();
+-        env_vars.insert(
+-            "IRON_MANAGEMENT_API_KEY".to_owned(),
+-            secret_env(secret_name, "management-api-key", "IRON_MANAGEMENT_API_KEY"),
+-        );
++fn proxy_container(config: &HandK8sConfig, secret_name: &str) -> Container {
++    let mut env_vars = BTreeMap::new();
++    env_vars.insert(
++        "IRON_MANAGEMENT_API_KEY".to_owned(),
++        secret_env(secret_name, "management-api-key", "IRON_MANAGEMENT_API_KEY"),
++    );
++    env_vars.insert(
++        "IRON_MANAGEMENT_LISTEN".to_owned(),
++        env(
++            "IRON_MANAGEMENT_LISTEN",
++            &format!(":{}", PROXY_MANAGEMENT_PORT),
++        ),
++    );
++    env_vars.insert(
++        "IRON_CONTROL_PLANE_URL".to_owned(),
++        env("IRON_CONTROL_PLANE_URL", &config.control_url),
++    );
++    env_vars.insert(
++        "IRON_PROXY_TOKEN".to_owned(),
++        secret_env(secret_name, "proxy-token", "IRON_PROXY_TOKEN"),
++    );
++    for (name, value) in [
++        ("IRON_PROXY_TUNNEL_LISTEN", PROXY_TUNNEL_LISTEN.to_owned()),
++        ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
++        ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
++        (
++            "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
++            PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
++        ),
++        // The hand resolves names through cluster DNS and reaches the
++        // proxy through HTTP(S)_PROXY; the sidecar serves no DNS.
++        ("IRON_DNS_ENABLED", "false".to_owned()),
++        ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
++        ("IRON_TLS_CA_CERT", PROXY_TLS_CA_CERT_PATH.to_owned()),
++        ("IRON_TLS_CA_KEY", PROXY_TLS_CA_KEY_PATH.to_owned()),
++        ("IRON_LOG_LEVEL", PROXY_LOG_LEVEL.to_owned()),
++    ] {
++        env_vars.insert(name.to_owned(), env(name, &value));
++    }
++    if !config.iron_proxy_upstream_deny_cidrs.is_empty() {
+         env_vars.insert(
+-            "IRON_MANAGEMENT_LISTEN".to_owned(),
++            PROXY_UPSTREAM_DENY_CIDRS_ENV.to_owned(),
+             env(
+-                "IRON_MANAGEMENT_LISTEN",
+-                &format!(":{}", PROXY_MANAGEMENT_PORT),
++                PROXY_UPSTREAM_DENY_CIDRS_ENV,
++                &config.iron_proxy_upstream_deny_cidrs.join(","),
+             ),
+         );
+-        env_vars.insert(
+-            "IRON_CONTROL_PLANE_URL".to_owned(),
+-            env("IRON_CONTROL_PLANE_URL", &self.config.control_url),
+-        );
+-        env_vars.insert(
+-            "IRON_PROXY_TOKEN".to_owned(),
+-            secret_env(secret_name, "proxy-token", "IRON_PROXY_TOKEN"),
+-        );
+-        for (name, value) in [
+-            ("IRON_PROXY_TUNNEL_LISTEN", PROXY_TUNNEL_LISTEN.to_owned()),
+-            ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
+-            ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
+-            (
+-                "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
+-                PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
+-            ),
+-            // The hand resolves names through cluster DNS and reaches the
+-            // proxy through HTTP(S)_PROXY; the sidecar serves no DNS.
+-            ("IRON_DNS_ENABLED", "false".to_owned()),
+-            ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
+-            ("IRON_TLS_CA_CERT", PROXY_TLS_CA_CERT_PATH.to_owned()),
+-            ("IRON_TLS_CA_KEY", PROXY_TLS_CA_KEY_PATH.to_owned()),
+-            ("IRON_LOG_LEVEL", PROXY_LOG_LEVEL.to_owned()),
+-        ] {
+-            env_vars.insert(name.to_owned(), env(name, &value));
+-        }
+-        if !self.config.iron_proxy_upstream_deny_cidrs.is_empty() {
+-            env_vars.insert(
+-                PROXY_UPSTREAM_DENY_CIDRS_ENV.to_owned(),
+-                env(
+-                    PROXY_UPSTREAM_DENY_CIDRS_ENV,
+-                    &self.config.iron_proxy_upstream_deny_cidrs.join(","),
+-                ),
+-            );
+-        }
+-        // The hand's proxy only needs its own control credentials and CA.
+-        // Never import the sandbox proxy's Secret bundles or provider settings.
+-        Container {
+-            name: "iron-proxy".to_owned(),
+-            image: Some(self.config.iron_proxy_image.clone()),
+-            image_pull_policy: self.config.iron_proxy_image_pull_policy.clone(),
+-            env: Some(env_vars.into_values().collect()),
+-            resources: self
+-                .config
+-                .iron_proxy_resources
+-                .as_ref()
+-                .and_then(container_resources),
+-            ports: Some(vec![
+-                container_port("management", PROXY_MANAGEMENT_PORT),
+-                container_port("health", PROXY_HEALTH_PORT),
+-            ]),
+-            readiness_probe: Some(proxy_health_probe(Some(1), Some(150))),
+-            liveness_probe: Some(proxy_health_probe(None, None)),
+-            security_context: Some(SecurityContext {
+-                allow_privilege_escalation: Some(false),
+-                capabilities: Some(Capabilities {
+-                    drop: Some(vec!["ALL".to_owned()]),
+-                    ..Default::default()
+-                }),
+-                seccomp_profile: Some(SeccompProfile {
+-                    type_: "RuntimeDefault".to_owned(),
+-                    ..Default::default()
+-                }),
++    }
++    // The hand's proxy only needs its own control credentials and CA.
++    // Never import the sandbox proxy's Secret bundles or provider settings.
++    Container {
++        name: "iron-proxy".to_owned(),
++        image: Some(config.iron_proxy_image.clone()),
++        image_pull_policy: config.iron_proxy_image_pull_policy.clone(),
++        env: Some(env_vars.into_values().collect()),
++        resources: config
++            .iron_proxy_resources
++            .as_ref()
++            .and_then(container_resources),
++        ports: Some(vec![
++            container_port("management", PROXY_MANAGEMENT_PORT),
++            container_port("health", PROXY_HEALTH_PORT),
++        ]),
++        readiness_probe: Some(proxy_health_probe(Some(1), Some(150))),
++        liveness_probe: Some(proxy_health_probe(None, None)),
++        security_context: Some(SecurityContext {
++            allow_privilege_escalation: Some(false),
++            capabilities: Some(Capabilities {
++                drop: Some(vec!["ALL".to_owned()]),
++                ..Default::default()
++            }),
++            seccomp_profile: Some(SeccompProfile {
++                type_: "RuntimeDefault".to_owned(),
+                 ..Default::default()
+             }),
+-            volume_mounts: Some(vec![
+-                volume_mount("iron-proxy-config", "/etc/iron-proxy", false),
+-                volume_mount("iron-proxy-certs", "/certs", false),
+-                volume_mount("iron-proxy-ca", "/etc/iron-proxy-ca", true),
+-            ]),
+             ..Default::default()
+-        }
++        }),
++        volume_mounts: Some(vec![
++            volume_mount("iron-proxy-config", "/etc/iron-proxy", false),
++            volume_mount("iron-proxy-certs", "/certs", false),
++            volume_mount("iron-proxy-ca", "/etc/iron-proxy-ca", true),
++        ]),
++        ..Default::default()
++    }
++}
++
++fn repo_cache_volume(source: &HandRepoCacheSource) -> Volume {
++    match source {
++        HandRepoCacheSource::HostPath(path) => Volume {
++            name: HAND_REPO_CACHE_VOLUME_NAME.to_owned(),
++            host_path: Some(HostPathVolumeSource {
++                path: path.clone(),
++                ..Default::default()
++            }),
++            ..Default::default()
++        },
++        HandRepoCacheSource::PersistentVolumeClaim(claim_name) => Volume {
++            name: HAND_REPO_CACHE_VOLUME_NAME.to_owned(),
++            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
++                claim_name: claim_name.clone(),
++                read_only: Some(true),
++            }),
++            ..Default::default()
++        },
+     }
++}
+ 
++impl KubernetesHandInfra {
+     /// Wait until the hand's sidecar reports the lease principal as its
+     /// applied configuration. A hand is bound exactly once, away from the
+     /// bootstrap principal, so the proxy reporting `principal` is proof it
+@@ -1054,4 +1144,183 @@ mod tests {
+             })
+         );
+     }
++
++    fn test_config(repo_cache: Option<HandRepoCacheSource>) -> HandK8sConfig {
++        HandK8sConfig {
++            namespace: "centaur".to_owned(),
++            image: "centaur-hand:test".to_owned(),
++            image_pull_policy: Some("IfNotPresent".to_owned()),
++            image_pull_secrets: Vec::new(),
++            iron_proxy_image: "iron-proxy:test".to_owned(),
++            iron_proxy_image_pull_policy: Some("IfNotPresent".to_owned()),
++            iron_proxy_resources: None,
++            service_account_name: "centaur-runner".to_owned(),
++            iron_proxy_upstream_deny_cidrs: Vec::new(),
++            ca_cert_secret_name: "ca-cert".to_owned(),
++            ca_cert_secret_key: "ca.crt".to_owned(),
++            ca_key_secret_name: "ca-key".to_owned(),
++            ca_key_secret_key: "ca.key".to_owned(),
++            control_url: "http://proxy-sync:8080".to_owned(),
++            bootstrap_principal: "prn_bootstrap".to_owned(),
++            resources: None,
++            extra_env: BTreeMap::new(),
++            node_selector: BTreeMap::new(),
++            tolerations: Vec::new(),
++            runtime_class_name: None,
++            priority_class_name: None,
++            pod_annotations: BTreeMap::new(),
++            repo_cache,
++        }
++    }
++
++    fn test_principal(repo_cache_label: Option<&str>) -> Principal {
++        let mut labels = BTreeMap::new();
++        if let Some(value) = repo_cache_label {
++            labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), value.to_owned());
++        }
++        Principal {
++            id: "prn_test".to_owned(),
++            kind: "slack_channel".to_owned(),
++            slack_user_id: None,
++            slack_team_id: None,
++            console_user_id: None,
++            foreign_id: Some("slack:channel:C1".to_owned()),
++            name: "test".to_owned(),
++            labels,
++            sandbox_observability_enabled: true,
++        }
++    }
++
++    #[test]
++    fn principal_repo_cache_access_fails_closed() {
++        assert_eq!(
++            sandbox_repo_cache_access_from_principal(&test_principal(Some("all"))),
++            RepoCacheAccess::All
++        );
++        assert_eq!(
++            sandbox_repo_cache_access_from_principal(&test_principal(Some(" ALL "))),
++            RepoCacheAccess::All
++        );
++        assert_eq!(
++            sandbox_repo_cache_access_from_principal(&test_principal(Some("public"))),
++            RepoCacheAccess::Public
++        );
++        assert_eq!(
++            sandbox_repo_cache_access_from_principal(&test_principal(Some("none"))),
++            RepoCacheAccess::None
++        );
++        assert_eq!(
++            sandbox_repo_cache_access_from_principal(&test_principal(Some("bogus"))),
++            RepoCacheAccess::None
++        );
++        assert_eq!(
++            sandbox_repo_cache_access_from_principal(&test_principal(None)),
++            RepoCacheAccess::None
++        );
++    }
++
++    #[test]
++    fn hand_pod_mounts_readonly_hostpath_repo_cache_only_when_requested() {
++        let config = test_config(Some(HandRepoCacheSource::HostPath(
++            "/var/lib/centaur/repos".to_owned(),
++        )));
++        let labels = KubernetesHandInfra::labels("hnd_cached");
++
++        let cached_pod = build_hand_pod(&config, "hand-hnd-cached", "hand-secret", &labels, true);
++        let spec = cached_pod.spec.expect("pod spec");
++        assert_eq!(spec.service_account_name.as_deref(), Some("centaur-runner"));
++        assert_eq!(spec.automount_service_account_token, Some(false));
++        let hand = spec
++            .containers
++            .iter()
++            .find(|c| c.name == "hand")
++            .expect("hand container");
++        let proxy = spec
++            .containers
++            .iter()
++            .find(|c| c.name == "iron-proxy")
++            .expect("proxy container");
++        assert!(proxy.env_from.is_none(), "hand proxy inherits zero envFrom");
++        assert!(
++            !proxy
++                .volume_mounts
++                .as_deref()
++                .unwrap_or_default()
++                .iter()
++                .any(|m| m.name == HAND_REPO_CACHE_VOLUME_NAME),
++            "hand proxy must never mount repo-cache"
++        );
++        let mount = hand
++            .volume_mounts
++            .as_deref()
++            .unwrap_or_default()
++            .iter()
++            .find(|m| m.name == HAND_REPO_CACHE_VOLUME_NAME)
++            .expect("hand mounts repo-cache");
++        assert_eq!(mount.mount_path, HAND_REPO_CACHE_MOUNT_PATH);
++        assert_eq!(mount.read_only, Some(true));
++        let volume = spec
++            .volumes
++            .as_deref()
++            .unwrap_or_default()
++            .iter()
++            .find(|v| v.name == HAND_REPO_CACHE_VOLUME_NAME)
++            .expect("pod defines repo-cache volume");
++        assert_eq!(
++            volume.host_path.as_ref().map(|h| h.path.as_str()),
++            Some("/var/lib/centaur/repos")
++        );
++
++        let uncached_pod =
++            build_hand_pod(&config, "hand-hnd-uncached", "hand-secret", &labels, false);
++        let uncached_spec = uncached_pod.spec.expect("uncached pod spec");
++        let uncached_hand = uncached_spec
++            .containers
++            .iter()
++            .find(|c| c.name == "hand")
++            .expect("hand container");
++        assert!(
++            !uncached_hand
++                .volume_mounts
++                .as_deref()
++                .unwrap_or_default()
++                .iter()
++                .any(|m| m.name == HAND_REPO_CACHE_VOLUME_NAME
++                    || m.mount_path == HAND_REPO_CACHE_MOUNT_PATH),
++            "cache-less hand must never mount repo-cache"
++        );
++        assert!(
++            !uncached_spec
++                .volumes
++                .as_deref()
++                .unwrap_or_default()
++                .iter()
++                .any(|v| v.name == HAND_REPO_CACHE_VOLUME_NAME),
++            "cache-less hand pod must never define repo-cache volume"
++        );
++    }
++
++    #[test]
++    fn hand_pod_mounts_readonly_pvc_repo_cache_when_configured() {
++        let config = test_config(Some(HandRepoCacheSource::PersistentVolumeClaim(
++            "centaur-repo-cache".to_owned(),
++        )));
++        let labels = KubernetesHandInfra::labels("hnd_pvc");
++
++        let pod = build_hand_pod(&config, "hand-hnd-pvc", "hand-secret", &labels, true);
++        let spec = pod.spec.expect("pod spec");
++        let volume = spec
++            .volumes
++            .as_deref()
++            .unwrap_or_default()
++            .iter()
++            .find(|v| v.name == HAND_REPO_CACHE_VOLUME_NAME)
++            .expect("pod defines repo-cache PVC volume");
++        let pvc = volume
++            .persistent_volume_claim
++            .as_ref()
++            .expect("PVC volume source");
++        assert_eq!(pvc.claim_name, "centaur-repo-cache");
++        assert_eq!(pvc.read_only, Some(true));
++    }
+ }
+diff --git a/crates/centaur-hands/src/lib.rs b/crates/centaur-hands/src/lib.rs
+index 1981760bf2cf69625a3efc77d7835392b6bf567e..57a0d21cea983f00198557a203e2ed4226e49282 100644
+--- a/crates/centaur-hands/src/lib.rs
++++ b/crates/centaur-hands/src/lib.rs
+@@ -12,7 +12,10 @@ mod model;
+ mod pool;
+ mod store;
+ 
+-pub use k8s::{HandInfra, HandK8sConfig, KubernetesHandInfra};
++pub use k8s::{
++    HandInfra, HandK8sConfig, HandRepoCacheSource, KubernetesHandInfra,
++    sandbox_repo_cache_access_from_principal,
++};
+ pub use model::{HandLease, LeaseExpiry, LeaseRequest};
+ pub use pool::{HandPool, HandPoolConfig};
+ pub use store::{HandsError, PgHandStore};
+diff --git a/crates/centaur-hands/src/model.rs b/crates/centaur-hands/src/model.rs
+index b0513098defbb147f2cb74b20cd53c0e0ac8d0b5..d7082530c404ddbcb56f1b4d3ce1ba5cb7d4c38a 100644
+--- a/crates/centaur-hands/src/model.rs
++++ b/crates/centaur-hands/src/model.rs
+@@ -9,6 +9,7 @@ use uuid::Uuid;
+ pub struct HandBox {
+     pub id: String,
+     pub state: String,
++    pub repo_cache: bool,
+     pub pod_ip: Option<String>,
+     pub iron_proxy_id: Option<String>,
+     pub lease_id: Option<String>,
+@@ -45,6 +46,7 @@ pub struct LeaseClaim {
+     pub lease_id: String,
+     pub thread_key: String,
+     pub principal: String,
++    pub repo_cache: bool,
+ }
+ 
+ /// The lease API response.
+diff --git a/crates/centaur-hands/src/pool.rs b/crates/centaur-hands/src/pool.rs
+index 2b37ca37f71c2f9510ba370cb03d4754343fd9a9..85c5421db09b0c6c9b14484aee7c1505a0760481 100644
+--- a/crates/centaur-hands/src/pool.rs
++++ b/crates/centaur-hands/src/pool.rs
+@@ -1,5 +1,6 @@
+ use std::{collections::BTreeSet, sync::Arc, time::Duration};
+ 
++use centaur_sandbox_core::RepoCacheAccess;
+ use time::OffsetDateTime;
+ use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
+ use tracing::{info, warn};
+@@ -39,6 +40,11 @@ pub struct HandPoolConfig {
+     /// concurrent checkouts can briefly overshoot it. Kubernetes remains the
+     /// hard boundary.
+     pub max_hands: usize,
++    /// Whether the deployment provides a read-only repo cache for
++    /// `repo_cache: all` hands. When true, the warm pool pre-warms cache-mounted
++    /// hands for `All` principals while `Public`/`None` principals receive
++    /// cache-less hands.
++    pub repo_cache_enabled: bool,
+ }
+ 
+ impl HandPoolConfig {
+@@ -54,8 +60,15 @@ impl HandPoolConfig {
+             warming_timeout: Duration::from_secs(300),
+             orphan_grace: Duration::from_secs(120),
+             max_hands,
++            repo_cache_enabled: false,
+         }
+     }
++
++    #[must_use]
++    pub fn with_repo_cache(mut self, enabled: bool) -> Self {
++        self.repo_cache_enabled = enabled;
++        self
++    }
+ }
+ 
+ /// Warm-pool replenishment, lease transitions, and orphan cleanup.
+@@ -118,17 +131,19 @@ impl HandPool {
+     /// Lease a hand to the thread named by the request. A lease belongs to one
+     /// `(thread_key, principal)` for the hand's whole life: a checkout from any
+     /// turn of the thread returns the thread's live hand and extends it, while
+-    /// a hand bound to another principal is retired and replaced. A hand is
+-    /// never rebound.
++    /// a hand bound to another principal or mismatched repo-cache access is
++    /// retired and replaced. A hand is never rebound.
+     pub async fn lease(&self, request: LeaseRequest<'_>) -> HandsResult<HandLease> {
++        let repo_cache = self.desired_repo_cache(request.principal).await?;
+         for _ in 0..MAX_ACQUIRE_ATTEMPTS {
+-            if let Some(lease) = self.wait_for_thread(&request).await? {
++            if let Some(lease) = self.wait_for_thread(&request, repo_cache).await? {
+                 return Ok(lease);
+             }
+             let claim = LeaseClaim {
+                 lease_id: new_lease_id(),
+                 thread_key: request.thread_key.to_owned(),
+                 principal: request.principal.to_owned(),
++                repo_cache,
+             };
+             match self.store.claim_ready(&claim).await {
+                 Ok(Some(binding)) => return self.bind_claimed(binding, &claim).await,
+@@ -142,7 +157,7 @@ impl HandPool {
+             if !self.has_capacity().await? {
+                 return Err(HandsError::Capacity);
+             }
+-            let warming = self.create_warming().await?;
++            let warming = self.create_warming(repo_cache).await?;
+             self.wait_until_ready(&warming).await?;
+         }
+         Err(HandsError::NotReady(
+@@ -152,18 +167,31 @@ impl HandPool {
+ 
+     /// Extend a live lease that is in use. Only the owning thread and
+     /// principal may touch it; an expired or unknown lease is `NotFound`, and
+-    /// is never revived.
++    /// is never revived. If the principal lost `repo_cache: all` access while
++    /// holding a repo-cache-mounted hand, retire the hand and return `NotFound`
++    /// so the caller forgets the lease immediately.
+     pub async fn touch(
+         &self,
+         lease_id: &str,
+         thread_key: &str,
+         principal: &str,
+     ) -> HandsResult<LeaseExpiry> {
++        let desired_repo_cache = self.desired_repo_cache(principal).await?;
+         let extended = self
+             .store
+             .extend_lease(lease_id, thread_key, principal, self.config.lease_duration)
+             .await?
+             .ok_or(HandsError::NotFound)?;
++        if extended.repo_cache && !desired_repo_cache {
++            warn!(
++                hand_id = %extended.id,
++                lease_id,
++                principal,
++                "retiring hand lease after repo-cache access was revoked"
++            );
++            self.retire(&extended, "leased").await?;
++            return Err(HandsError::NotFound);
++        }
+         let expires_at = extended.lease_expires_at.ok_or(HandsError::NotFound)?;
+         Ok(LeaseExpiry { expires_at })
+     }
+@@ -178,13 +206,17 @@ impl HandPool {
+             0 => usize::MAX,
+             cap => cap.saturating_sub(total),
+         };
++        let warm_repo_cache = self.config.repo_cache_enabled;
+         // Hands still being created count: a slow create is never doubled.
+         let pooled = rows
+             .iter()
+-            .filter(|hand| matches!(hand.state.as_str(), "creating" | "warming" | "ready"))
++            .filter(|hand| {
++                hand.repo_cache == warm_repo_cache
++                    && matches!(hand.state.as_str(), "creating" | "warming" | "ready")
++            })
+             .count();
+         for _ in 0..self.config.pool_size.saturating_sub(pooled).min(room) {
+-            if let Err(error) = self.create_warming().await {
++            if let Err(error) = self.create_warming(warm_repo_cache).await {
+                 warn!(%error, "failed to add a warming hand");
+                 break;
+             }
+@@ -207,7 +239,15 @@ impl HandPool {
+                     self.retire(hand, "creating").await?;
+                 }
+                 "ready" => {
+-                    if self.infra.observe_hand(&hand.id).await == HandObservation::Gone {
++                    if hand.repo_cache != self.config.repo_cache_enabled
++                        && hand.updated_at < now - self.config.bind_timeout
++                    {
++                        warn!(
++                            hand_id = %hand.id,
++                            "deleting an idle ready hand with mismatched repo cache"
++                        );
++                        self.retire(hand, "ready").await?;
++                    } else if self.infra.observe_hand(&hand.id).await == HandObservation::Gone {
+                         warn!(hand_id = %hand.id, "ready hand pod disappeared");
+                         self.retire(hand, "ready").await?;
+                     }
+@@ -282,10 +322,21 @@ impl HandPool {
+         Ok(())
+     }
+ 
++    async fn desired_repo_cache(&self, principal: &str) -> HandsResult<bool> {
++        if !self.config.repo_cache_enabled {
++            return Ok(false);
++        }
++        Ok(matches!(
++            self.infra.principal_repo_cache(principal).await?,
++            RepoCacheAccess::All
++        ))
++    }
++
+     async fn reconcile_thread_hand(
+         &self,
+         hand: HandBox,
+         request: &LeaseRequest<'_>,
++        desired_repo_cache: bool,
+     ) -> HandsResult<ThreadHand> {
+         if hand.state == "binding" {
+             let stale = hand.updated_at < OffsetDateTime::now_utc() - self.config.bind_timeout;
+@@ -296,9 +347,12 @@ impl HandPool {
+             }
+             return Ok(ThreadHand::Wait);
+         }
+-        // A hand bound to another principal (the thread's principal changed)
+-        // is never rebound: retire it and acquire a fresh one.
+-        if !hand.belongs_to(request.thread_key, request.principal) {
++        // A hand bound to another principal or a different repo-cache mount
++        // (the thread's principal or its repo-cache policy changed) is never
++        // rebound: retire it and acquire a fresh one.
++        if !hand.belongs_to(request.thread_key, request.principal)
++            || hand.repo_cache != desired_repo_cache
++        {
+             self.retire(&hand, "leased").await?;
+             return Ok(ThreadHand::Free);
+         }
+@@ -348,13 +402,20 @@ impl HandPool {
+     /// The thread's live hand, waiting (bounded) while another checkout binds
+     /// it. `None` means the thread has no usable hand and the caller should
+     /// acquire one.
+-    async fn wait_for_thread(&self, request: &LeaseRequest<'_>) -> HandsResult<Option<HandLease>> {
++    async fn wait_for_thread(
++        &self,
++        request: &LeaseRequest<'_>,
++        desired_repo_cache: bool,
++    ) -> HandsResult<Option<HandLease>> {
+         let deadline = Instant::now() + self.config.cold_create_timeout;
+         loop {
+             let Some(hand) = self.store.find_thread_live(request.thread_key).await? else {
+                 return Ok(None);
+             };
+-            match self.reconcile_thread_hand(hand, request).await? {
++            match self
++                .reconcile_thread_hand(hand, request, desired_repo_cache)
++                .await?
++            {
+                 ThreadHand::Lease(lease) => return Ok(Some(*lease)),
+                 ThreadHand::Free => return Ok(None),
+                 ThreadHand::Wait => {}
+@@ -368,13 +429,13 @@ impl HandPool {
+         }
+     }
+ 
+-    async fn create_warming(&self) -> HandsResult<HandBox> {
++    async fn create_warming(&self, repo_cache: bool) -> HandsResult<HandBox> {
+         let id = new_hand_id();
+         // The row exists before the proxy, Secret, or pod. Everything without a
+         // row is therefore an orphan, and a row that never learned its proxy
+         // id finds the proxy by the hand's label when it is deleted.
+-        let creating = self.store.insert_creating(&id).await?;
+-        let proxy_id = match self.infra.create_hand(&id).await {
++        let creating = self.store.insert_creating(&id, repo_cache).await?;
++        let proxy_id = match self.infra.create_hand(&id, repo_cache).await {
+             Ok(proxy_id) => proxy_id,
+             Err(error) => {
+                 self.retire(&creating, "creating").await?;
+@@ -533,13 +594,19 @@ mod tests {
+ 
+     impl FakeStore {
+         fn with_ready(count: usize) -> Self {
++            Self::with_ready_repo_cache(count, false)
++        }
++
++        fn with_ready_repo_cache(count: usize, repo_cache: bool) -> Self {
+             let mut hands = Vec::new();
+             for index in 0..count {
+-                hands.push(hand(
++                let mut row = hand(
+                     &format!("hnd_ready{index}"),
+                     "ready",
+                     Some(&format!("10.0.0.{}", index + 2)),
+-                ));
++                );
++                row.repo_cache = repo_cache;
++                hands.push(row);
+             }
+             Self {
+                 hands: Mutex::new(hands),
+@@ -588,6 +655,7 @@ mod tests {
+         HandBox {
+             id: id.to_owned(),
+             state: state.to_owned(),
++            repo_cache: false,
+             pod_ip: pod_ip.map(ToOwned::to_owned),
+             iron_proxy_id: Some(format!("prx_{id}")),
+             lease_id: matches!(state, "binding" | "leased").then(|| format!("hls_{id}")),
+@@ -616,8 +684,9 @@ mod tests {
+                 .cloned())
+         }
+ 
+-        async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
++        async fn insert_creating(&self, id: &str, repo_cache: bool) -> HandsResult<HandBox> {
+             let mut hand = hand(id, "creating", None);
++            hand.repo_cache = repo_cache;
+             hand.iron_proxy_id = None;
+             self.hands().push(hand.clone());
+             Ok(hand)
+@@ -652,7 +721,10 @@ mod tests {
+             }) {
+                 return Err(HandsError::ThreadBusy);
+             }
+-            let Some(hand) = hands.iter_mut().find(|hand| hand.state == "ready") else {
++            let Some(hand) = hands
++                .iter_mut()
++                .find(|hand| hand.state == "ready" && hand.repo_cache == claim.repo_cache)
++            else {
+                 return Ok(None);
+             };
+             hand.state = "binding".to_owned();
+@@ -741,7 +813,7 @@ mod tests {
+ 
+     #[derive(Default)]
+     struct FakeInfraState {
+-        proxies: Vec<String>,
++        proxies: Vec<(String, bool)>,
+         delete_attempts: Vec<String>,
+         deleted: Vec<String>,
+         delete_failures: BTreeMap<String, usize>,
+@@ -749,6 +821,7 @@ mod tests {
+         fail_bind: BTreeSet<String>,
+         observation: BTreeMap<String, HandObservation>,
+         missing_tokens: BTreeSet<String>,
++        principal_repo_cache: BTreeMap<String, RepoCacheAccess>,
+     }
+ 
+     impl FakeInfra {
+@@ -756,6 +829,12 @@ mod tests {
+             self.state.lock().expect("fake infra lock")
+         }
+ 
++        fn set_principal_repo_cache(&self, principal: &str, access: RepoCacheAccess) {
++            self.state()
++                .principal_repo_cache
++                .insert(principal.to_owned(), access);
++        }
++
+         fn observe(&self, id: &str, observation: HandObservation) {
+             self.state().observation.insert(id.to_owned(), observation);
+         }
+@@ -775,11 +854,20 @@ mod tests {
+ 
+     #[async_trait]
+     impl HandInfra for FakeInfra {
+-        async fn create_hand(&self, id: &str) -> HandsResult<String> {
+-            self.state().proxies.push(id.to_owned());
++        async fn create_hand(&self, id: &str, repo_cache: bool) -> HandsResult<String> {
++            self.state().proxies.push((id.to_owned(), repo_cache));
+             Ok(format!("prx_{id}"))
+         }
+ 
++        async fn principal_repo_cache(&self, principal: &str) -> HandsResult<RepoCacheAccess> {
++            Ok(self
++                .state()
++                .principal_repo_cache
++                .get(principal)
++                .cloned()
++                .unwrap_or(RepoCacheAccess::None))
++        }
++
+         async fn observe_hand(&self, id: &str) -> HandObservation {
+             self.state()
+                 .observation
+@@ -847,7 +935,7 @@ mod tests {
+         fn store_hands(&self) -> std::sync::MutexGuard<'_, Vec<HandBox>> {
+             self.store.hands()
+         }
+-        fn infra_created(&self) -> Vec<String> {
++        fn infra_created(&self) -> Vec<(String, bool)> {
+             self.infra.state().proxies.clone()
+         }
+         fn infra_deleted(&self) -> Vec<String> {
+@@ -859,6 +947,15 @@ mod tests {
+     }
+ 
+     fn pool(store: FakeStore, infra: FakeInfra, max_hands: usize) -> TestPool {
++        pool_with_repo_cache(store, infra, max_hands, false)
++    }
++
++    fn pool_with_repo_cache(
++        store: FakeStore,
++        infra: FakeInfra,
++        max_hands: usize,
++        repo_cache_enabled: bool,
++    ) -> TestPool {
+         let store = Arc::new(store);
+         let infra = Arc::new(infra);
+         TestPool {
+@@ -875,6 +972,7 @@ mod tests {
+                     warming_timeout: Duration::from_secs(300),
+                     orphan_grace: Duration::from_secs(60),
+                     max_hands,
++                    repo_cache_enabled,
+                 },
+             )),
+             store,
+@@ -1138,7 +1236,11 @@ mod tests {
+             pool.lease(request("thread:a", "prn_channel")).await,
+             Err(HandsError::NotReady(_))
+         ));
+-        let warming = pool.pool.create_warming().await.expect("create warming");
++        let warming = pool
++            .pool
++            .create_warming(false)
++            .await
++            .expect("create warming");
+         pool.infra.observe(&warming.id, unknown());
+         assert!(matches!(
+             pool.pool.wait_until_ready(&warming).await,
+@@ -1160,4 +1262,136 @@ mod tests {
+         let pooled = ["creating", "warming", "ready"];
+         assert_eq!(pool.store.count(&pooled), 2);
+     }
++
++    #[tokio::test]
++    async fn all_principal_claims_warm_repo_cache_hand_while_public_and_none_stay_isolated() {
++        let store = FakeStore::with_ready_repo_cache(2, true);
++        let infra = FakeInfra::default();
++        infra.set_principal_repo_cache("prn_all", RepoCacheAccess::All);
++        infra.set_principal_repo_cache("prn_public", RepoCacheAccess::Public);
++        infra.set_principal_repo_cache("prn_none", RepoCacheAccess::None);
++        let pool = pool_with_repo_cache(store, infra, 10, true);
++
++        // Public and None principals must NEVER claim a warm repo-cache hand;
++        // each cold-creates a cache-less hand instead.
++        let public_lease = pool
++            .lease(request("thread:public", "prn_public"))
++            .await
++            .expect("public lease");
++        let none_lease = pool
++            .lease(request("thread:none", "prn_none"))
++            .await
++            .expect("none lease");
++        assert!(
++            !public_lease.hand_id.starts_with("hnd_ready"),
++            "public principal claimed a warm repo-cache hand"
++        );
++        assert!(
++            !none_lease.hand_id.starts_with("hnd_ready"),
++            "none principal claimed a warm repo-cache hand"
++        );
++        assert_eq!(
++            pool.infra_created(),
++            vec![
++                (public_lease.hand_id.clone(), false),
++                (none_lease.hand_id.clone(), false),
++            ]
++        );
++        for lease in [&public_lease, &none_lease] {
++            let row = pool
++                .store_hands()
++                .iter()
++                .find(|h| h.id == lease.hand_id)
++                .cloned()
++                .expect("leased row");
++            assert!(!row.repo_cache);
++        }
++
++        // An All principal claims one of the untouched warm repo-cache hands.
++        let all_lease = pool
++            .lease(request("thread:all", "prn_all"))
++            .await
++            .expect("all lease");
++        assert_eq!(all_lease.hand_id, "hnd_ready0");
++        let all_row = pool
++            .store_hands()
++            .iter()
++            .find(|h| h.id == all_lease.hand_id)
++            .cloned()
++            .expect("all row");
++        assert!(all_row.repo_cache);
++    }
++
++    #[tokio::test]
++    async fn revoking_repo_cache_access_retires_live_hand_on_lease_and_touch() {
++        let store = FakeStore::with_ready_repo_cache(2, true);
++        let infra = FakeInfra::default();
++        infra.set_principal_repo_cache("prn_a", RepoCacheAccess::All);
++        infra.set_principal_repo_cache("prn_b", RepoCacheAccess::All);
++        let pool = pool_with_repo_cache(store, infra, 10, true);
++
++        let lease_a = pool
++            .lease(request("thread:a", "prn_a"))
++            .await
++            .expect("lease a");
++        let lease_b = pool
++            .lease(request("thread:b", "prn_b"))
++            .await
++            .expect("lease b");
++
++        // Downgrade prn_a to Public: next checkout retires the cache-mounted
++        // hand and replaces it with a cache-less hand.
++        pool.infra
++            .set_principal_repo_cache("prn_a", RepoCacheAccess::Public);
++        let replaced_a = pool
++            .lease(request("thread:a", "prn_a"))
++            .await
++            .expect("replaced lease a");
++        assert_ne!(replaced_a.hand_id, lease_a.hand_id);
++        assert!(pool.infra_deleted().contains(&lease_a.hand_id));
++        let row_a = pool
++            .store_hands()
++            .iter()
++            .find(|h| h.id == replaced_a.hand_id)
++            .cloned()
++            .expect("replaced row a");
++        assert!(!row_a.repo_cache);
++
++        // Downgrade prn_b to None: touch retires the cache-mounted hand and
++        // returns NotFound so callers drop the cached lease.
++        pool.infra
++            .set_principal_repo_cache("prn_b", RepoCacheAccess::None);
++        assert!(matches!(
++            pool.touch(&lease_b.lease_id, "thread:b", "prn_b").await,
++            Err(HandsError::NotFound)
++        ));
++        assert!(pool.infra_deleted().contains(&lease_b.hand_id));
++    }
++
++    #[tokio::test]
++    async fn replenisher_warms_repo_cache_hands_and_sweep_retires_mismatched_idle_ready_hands() {
++        let store = FakeStore::default();
++        let mut stale_uncached = hand("hnd_old_uncached", "ready", Some("10.0.0.9"));
++        stale_uncached.repo_cache = false;
++        stale_uncached.updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(600);
++        store.insert_raw(stale_uncached);
++
++        let pool = pool_with_repo_cache(store, FakeInfra::default(), 10, true);
++        pool.replenish_once().await.expect("replenish");
++        assert_eq!(pool.infra_created().len(), 2);
++        assert!(
++            pool.infra_created()
++                .iter()
++                .all(|(_, repo_cache)| *repo_cache),
++            "replenisher must warm repo-cache hands when enabled"
++        );
++
++        pool.sweep_once().await.expect("sweep");
++        assert!(
++            pool.infra_deleted()
++                .iter()
++                .any(|id| id == "hnd_old_uncached"),
++            "sweep must retire stale ready hands with mismatched repo cache"
++        );
++    }
+ }
+diff --git a/crates/centaur-hands/src/store.rs b/crates/centaur-hands/src/store.rs
+index eec2512fda42a1d9082b86f6c5e9b0f12dee8090..affc398212f88876a5b2bc48d4e1bde462708ce9 100644
+--- a/crates/centaur-hands/src/store.rs
++++ b/crates/centaur-hands/src/store.rs
+@@ -36,7 +36,7 @@ pub trait HandStore: Send + Sync {
+     /// The thread's `binding` or `leased` row; at most one by construction.
+     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
+     /// Insert the authoritative row before any proxy, Secret, or pod exists.
+-    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox>;
++    async fn insert_creating(&self, id: &str, repo_cache: bool) -> HandsResult<HandBox>;
+     /// `creating -> warming` once the proxy and pod exist, recording the proxy.
+     async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
+     /// `warming -> ready` with the pod's IP.
+@@ -115,11 +115,12 @@ impl HandStore for PgHandStore {
+         .await?)
+     }
+ 
+-    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
++    async fn insert_creating(&self, id: &str, repo_cache: bool) -> HandsResult<HandBox> {
+         Ok(sqlx::query_as::<_, HandBox>(
+-            "insert into hand_boxes (id, state) values ($1, 'creating') returning *",
++            "insert into hand_boxes (id, state, repo_cache) values ($1, 'creating', $2) returning *",
+         )
+         .bind(id)
++        .bind(repo_cache)
+         .fetch_one(&self.pool)
+         .await?)
+     }
+@@ -166,6 +167,7 @@ impl HandStore for PgHandStore {
+             where id = (
+                 select id from hand_boxes
+                 where state = 'ready'
++                  and repo_cache = $4
+                 order by created_at
+                 for update skip locked
+                 limit 1
+@@ -176,6 +178,7 @@ impl HandStore for PgHandStore {
+         .bind(&claim.lease_id)
+         .bind(&claim.thread_key)
+         .bind(&claim.principal)
++        .bind(claim.repo_cache)
+         .fetch_optional(&self.pool)
+         .await
+         .map_err(|error| {
+@@ -330,15 +333,31 @@ mod tests {
+     }
+ 
+     fn claim(thread: &str) -> LeaseClaim {
++        claim_with_repo_cache(thread, false)
++    }
++
++    fn claim_with_repo_cache(thread: &str, repo_cache: bool) -> LeaseClaim {
+         LeaseClaim {
+             lease_id: new_lease_id(),
+             thread_key: thread.to_owned(),
+             principal: "prn_hand_test".to_owned(),
++            repo_cache,
+         }
+     }
+ 
+     async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
+-        store.insert_creating(id).await.expect("insert creating");
++        ready_hand_with_repo_cache(store, id, false).await
++    }
++
++    async fn ready_hand_with_repo_cache(
++        store: &PgHandStore,
++        id: &str,
++        repo_cache: bool,
++    ) -> HandBox {
++        store
++            .insert_creating(id, repo_cache)
++            .await
++            .expect("insert creating");
+         store
+             .mark_warming(id, &format!("prx_{id}"))
+             .await
+@@ -374,7 +393,10 @@ mod tests {
+             return;
+         };
+         let claim = claim("test:hands:lifecycle");
+-        store.insert_creating("hnd_life").await.expect("insert");
++        store
++            .insert_creating("hnd_life", false)
++            .await
++            .expect("insert");
+         assert!(
+             store
+                 .mark_ready("hnd_life", "10.0.0.1")
+@@ -567,4 +589,28 @@ mod tests {
+         assert_eq!(expired.state, "deleting");
+         store.delete_deleting("hnd_expiry").await.unwrap();
+     }
++
++    #[tokio::test]
++    async fn claim_ready_isolates_repo_cache_hands() {
++        let Some((store, _exclusive)) = test_store().await else {
++            eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
++            return;
++        };
++        ready_hand_with_repo_cache(&store, "hnd_cached", true).await;
++        assert!(
++            store
++                .claim_ready(&claim_with_repo_cache("test:hands:public", false))
++                .await
++                .unwrap()
++                .is_none(),
++            "a cache-less claim must never claim a repo-cache hand"
++        );
++        let claimed = store
++            .claim_ready(&claim_with_repo_cache("test:hands:all", true))
++            .await
++            .unwrap()
++            .expect("repo-cache claim claims repo-cache hand");
++        assert_eq!(claimed.id, "hnd_cached");
++        assert!(claimed.repo_cache);
++    }
+ }
+diff --git a/crates/centaur-session-sqlx/migrations/0067_hand_boxes_repo_cache.sql b/crates/centaur-session-sqlx/migrations/0067_hand_boxes_repo_cache.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..221a100ce2f6fa4f83420b366ed6952706c19919
+--- /dev/null
++++ b/crates/centaur-session-sqlx/migrations/0067_hand_boxes_repo_cache.sql
+@@ -0,0 +1,9 @@
++-- Track whether each hand pod mounts the deployment's read-only repo cache so
++-- principals without full repo-cache access never claim a cache-mounted hand.
++alter table hand_boxes
++    add column if not exists repo_cache boolean not null default false;
++
++drop index if exists hand_boxes_claim_idx;
++create index if not exists hand_boxes_claim_idx
++    on hand_boxes (repo_cache, created_at)
++    where state = 'ready';
+diff --git a/docs/pages/reference/configuration.mdx b/docs/pages/reference/configuration.mdx
+index 89e034e8474b3345bf1dcb9fc8e91ff1884e257d..f735b9e4369df360731011b4de8066bf849c474f 100644
+--- a/docs/pages/reference/configuration.mdx
++++ b/docs/pages/reference/configuration.mdx
+@@ -100,7 +100,7 @@ created. Changing a default does not rewrite existing principals.
+ | `apiRs.mcpEnabled` / `CENTAUR_MCP_ENABLED` | Helm value, default `true`; unset also means enabled; override with `apiRs.extraEnv`. | `true` serves `/mcp` through Code Mode: api-rs runs a `centaur-codemode` sandbox per principal and forwards `centaur_catalog_search`, `centaur_catalog_load` and `centaur_execute` over HTTP. A principal normally has one sandbox; with several api-rs replicas or during a rolling deploy it may briefly have more, which is harmless. api-rs caches each endpoint for 30 seconds, adopts a running sandbox when its cache is cold, and otherwise creates one; readiness is the sandbox pod's readiness probe on `/healthz`, so api-rs never polls the sandbox. Replacing the engine image or changing a principal's sandbox capabilities builds a new sandbox (a new `centaur.ai/codemode-fingerprint` generation) and stops the old one after 12 minutes, longer than the longest cell. `false` (or `0`, `no`, `off`) does not serve `/mcp` or its OAuth protected-resource metadata, and api-rs starts no Code Mode sandboxes. This replaces `apiRs.mcpV2Enabled` / `CENTAUR_MCP_V2_ENABLED`, which is now ignored. Connector credentials come from the deployment's tool secret declarations, so a connector works only if a tool declares the secrets it needs. |
+ | `codemode.image` / `CENTAUR_CODEMODE_IMAGE` | Helm value (`repository:tag`), default `centaur-codemode:latest`; override with `apiRs.extraEnv`. api-rs also defaults to `centaur-codemode:latest` when the variable is unset or blank. | Dedicated slim Code Mode runtime image, used when `apiRs.mcpEnabled` is `true`. It contains the `centaur-codemode` binary and the repository connectors at `/opt/centaur/connectors`. Pull policy and pull secrets reuse `sandbox.image.pullPolicy` and `global.imagePullSecrets`. |
+ | `codemode.executor.*` | Helm values; rendered when `brain.enabled` is `true`, which then requires `codemode.executor.existingSecretName`. | Runs the Code Mode executor (`centaur-codemode serve-executor`) from `codemode.image` and a shared tenancy iron-proxy from `ironProxy.image`, giving nanocode turns the Code Mode tools. The turn token api-rs mints is the only credential on the path: the brain sends it with every exec, search, and load, and the executor sends every connector request through the tenancy iron-proxy with it as `Proxy-Authorization`. The proxy verifies it, fetches the turn principal's configuration from proxy-sync, and injects that principal's credentials. The Secret has three keys: `token-signing-key` (api-rs only), `token-public-key` (brain, executor, tenancy iron-proxy, proxy-sync), and `sync-token` (tenancy iron-proxy and proxy-sync); `just bootstrap-codemode-secret` creates it. The executor loads the image's connectors and every overlay's. See `crates/centaur-codemode/README.md`. |
+-| `hands.enabled` / `CENTAUR_HANDS_ENABLED` | Helm value, default `false`. | Serves the turn-token-authenticated hand lease API and starts the warm pool. Disabled hides the routes (404) and starts no replenisher or sweeper. Requires `brain.enabled` and an unprivileged `sandbox.serviceAccountName` distinct from the default and proxy accounts. Hand pods have public egress with these exclusions: private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), and link-local (`169.254.0.0/16`) ranges are denied, as are the IPv4 entries of `ironProxy.upstreamDenyCidrs`. |
++| `hands.enabled` / `CENTAUR_HANDS_ENABLED` | Helm value, default `false`. | Serves the turn-token-authenticated hand lease API and starts the warm pool. Disabled hides the routes (404) and starts no replenisher or sweeper. Requires `brain.enabled` and an unprivileged `sandbox.serviceAccountName` distinct from the default and proxy accounts. When `repoCache.enabled` (or `sandbox.reposPath`) is configured, hands leased to principals with `repo_cache: all` mount the repo cache read-only at `/home/agent/github`, while `public` and `none` principals receive cache-less hands. Hand pods have public egress with these exclusions: private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), and link-local (`169.254.0.0/16`) ranges are denied, as are the IPv4 entries of `ironProxy.upstreamDenyCidrs`. |
+ | `hands.image` / `CENTAUR_HANDS_IMAGE` | Helm value, default `centaur-hand:latest`. | Hand pod image. Users extend the base image and select it here; keep the `/usr/bin/tini -- /entrypoint.sh` entrypoint and uid 1001. Pull policy and pull secrets reuse `sandbox.image.pullPolicy` and `global.imagePullSecrets`. |
+ | `hands.poolSize` / `CENTAUR_HANDS_POOL_SIZE` | Helm value, default `2`. | Ready hands the replenisher keeps warm. A checkout that misses the pool creates a hand and waits for it, up to a minute. |
+ | `hands.resources.{hand,proxy}` / `CENTAUR_HANDS_RESOURCES`, `CENTAUR_HANDS_RESOURCES_PROXY` | Helm values; the hand requests 500m CPU and 1Gi with limits 2 CPU and 4Gi, and its iron-proxy sidecar requests 100m CPU and 128Mi with limits 1 CPU and 512Mi. | The hand container's and its iron-proxy sidecar's resource requirements, each as a JSON Kubernetes `ResourceRequirements` object. |
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index 7e853d403ceda0a5e5aeb002e7169e882358cec2..f9e145eb14cbec89e7c9f65d8822b579b1d3eca5 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -1,12 +1,10 @@
+ # This hand
+ 
+ - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
+-- Shell tools include bash, git, gh, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
++- Shell tools include bash, git, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
+ - Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
+ - Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
+ - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
+-- For edits, `git-branch owner/repo short-slug` prints a writable checkout under the workspace. Verify its branch and status before reusing it.
+-- The hand inherits no conversation credentials. Use authorized Code Mode connectors for authenticated work. Never put tokens in commands or files.
+-
+-Images built `FROM centaur-hand` add a section below describing what they install.
++- When a read-only local repo cache is mounted at `~/github`, use `git-branch owner/repo short-slug` to create a writable local checkout under `~/workspace` offline. Verify its branch and status before reusing it.
++- The hand has no GitHub or conversation credentials: never run `gh` or `git push` from the hand, and never put tokens in commands or files. Publish commits and pull requests through authorized Code Mode connectors (such as `tools.github.create_verified_commit` and `tools.github.create_pr`).
+diff --git a/services/hand/README.md b/services/hand/README.md
+index 6c22e2dae8bf046a198ebc1dd3e3ddf02652dbc0..7d8fad2267a75a3da48a0322ba53b05e35c2e77c 100644
+--- a/services/hand/README.md
++++ b/services/hand/README.md
+@@ -52,12 +52,20 @@ When enabling hands, set `sandbox.serviceAccountName` to an unprivileged
+ runner account distinct from the namespace default and the proxy account.
+ Check that the runner has no cloud grants. Both containers share it.
+ 
+-For edits, `git-branch owner/repo short-slug` prints the checkout path under
+-`$CENTAUR_HAND_WORKSPACE/branches`. A fresh GitHub clone starts from the
+-advertised default branch and fetches historical file contents on demand.
+-Calling it again updates remote refs and keeps the local branch and edits.
++When the deployment configures a local repo cache (`repoCache.enabled` or
++`sandbox.reposPath`), api-rs mounts it read-only at `/home/agent/github` only
++on hands leased to principals with `repo_cache: all`. Principals with `public`
++or `none` receive cache-less hands and never claim cache-mounted warm hands.
+ 
+-Installed tools grant no access to private repositories or publication.
++For edits, `git-branch owner/repo short-slug` prints the checkout path under
++`$CENTAUR_HAND_WORKSPACE/branches`. When the repository is present in the
++read-only repo cache, `git-branch` creates and refreshes the checkout offline
++without GitHub credentials. Calling it again refreshes remote refs and keeps
++the local branch and edits.
++
++Installed tools grant no access to private repositories or publication. Use
++authorized Code Mode connectors (such as `tools.github.create_verified_commit`
++and `tools.github.create_pr`) to publish commits and pull requests.
+ 
+ ## Extending the image
+ 
+diff --git a/services/sandbox/git-branch.sh b/services/sandbox/git-branch.sh
+index 2247f6526d58644a1d757763fc13d08178b9f7d7..6789929dfc997a67b1bd41a0cd62bc6926e542ee 100755
+--- a/services/sandbox/git-branch.sh
++++ b/services/sandbox/git-branch.sh
+@@ -28,10 +28,53 @@ fi
+ 
+ REPO="$1"
+ SLUG="$2"
+-SRC="$HOME/github/$REPO"
+ # File transfers can only see paths under the hand daemon's workspace.
+ DEST="${CENTAUR_HAND_WORKSPACE:-$HOME}/branches/$REPO"
+ 
++resolve_cached_repo() {
++    local candidate
++    for candidate in \
++        "$HOME/github/$REPO" \
++        "$HOME/github/private/$REPO" \
++        "$HOME/github/public/$REPO"
++    do
++        if [ -d "$candidate/.git" ] || git -C "$candidate" rev-parse --git-dir >/dev/null 2>&1; then
++            printf '%s\n' "$candidate"
++            return 0
++        fi
++    done
++    return 1
++}
++
++sync_from_cache() {
++    local src="$1"
++    local repo_dir="$2"
++    local cached_head remote_refs
++
++    # Mirror the cache's remote-tracking branches (for example pinned repos in
++    # detached HEAD whose latest upstream branches live under refs/remotes/origin/*),
++    # or fall back to local branches when the cache checkout has no origin refs.
++    remote_refs=$(git -C "$src" for-each-ref --format='%(refname)' refs/remotes/origin/ | grep -v '^refs/remotes/origin/HEAD$' || true)
++    if [ -n "$remote_refs" ]; then
++        git -C "$repo_dir" fetch --quiet --no-tags "$src" '+refs/remotes/origin/*:refs/remotes/origin/*'
++    elif [ -n "$(git -C "$src" for-each-ref --count=1 --format='%(refname)' refs/heads/)" ]; then
++        git -C "$repo_dir" fetch --quiet --no-tags "$src" '+refs/heads/*:refs/remotes/origin/*'
++    fi
++
++    cached_head=$(git -C "$src" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)
++    if [ -n "$cached_head" ] && git -C "$repo_dir" rev-parse --verify --quiet "${cached_head}^{commit}" >/dev/null 2>&1; then
++        git -C "$repo_dir" symbolic-ref refs/remotes/origin/HEAD "$cached_head"
++    elif ! git -C "$repo_dir" rev-parse --verify --quiet 'refs/remotes/origin/HEAD^{commit}' >/dev/null 2>&1; then
++        cached_head=$(git -C "$src" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
++        if [ -n "$cached_head" ] && git -C "$repo_dir" rev-parse --verify --quiet "refs/remotes/origin/${cached_head}^{commit}" >/dev/null 2>&1; then
++            git -C "$repo_dir" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$cached_head"
++        elif git -C "$src" rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null 2>&1; then
++            git -C "$repo_dir" fetch --quiet --no-tags "$src" HEAD
++            git -C "$repo_dir" update-ref refs/remotes/origin/HEAD FETCH_HEAD
++        fi
++    fi
++}
++
+ # Match commit authorship to the account that will publish the PR so GitHub does
+ # not preserve a separate sandbox identity as a squash-merge co-author.
+ configure_git_identity() {
+@@ -76,7 +119,11 @@ fi
+ if [ -d "$DEST/.git" ]; then
+     echo "$DEST already exists — reusing" >&2
+     # Refresh remote refs without moving the user's branch or working files.
+-    git -C "$DEST" fetch --quiet --no-tags origin
++    if [[ -n "${CENTAUR_HAND_WORKSPACE:-}" ]] && SRC=$(resolve_cached_repo); then
++        sync_from_cache "$SRC" "$DEST"
++    else
++        git -C "$DEST" fetch --quiet --no-tags origin
++    fi
+     configure_git_identity
+     echo "$DEST"
+     exit 0
+@@ -87,7 +134,7 @@ mkdir -p "$(dirname "$DEST")"
+ CLONE_DIR=$(mktemp -d "$(dirname "$DEST")/.git-branch.XXXXXX")
+ trap 'rm -rf -- "$CLONE_DIR"' EXIT
+ 
+-if [ -d "$SRC/.git" ] || git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
++if SRC=$(resolve_cached_repo); then
+     if ! git clone --quiet --shared "$SRC" "$CLONE_DIR"; then
+         echo "shared clone failed; retrying with regular clone" >&2
+         rm -rf -- "$CLONE_DIR"
+@@ -95,16 +142,21 @@ if [ -d "$SRC/.git" ] || git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
+     fi
+ 
+     # --shared clones set origin to the local path; fix it to the upstream URL
+-    # so that git push and gh pr create target the real GitHub remote.
++    # so that remote references identify the real GitHub repository.
+     UPSTREAM_URL=$(git -C "$SRC" config --get remote.origin.url 2>/dev/null || echo "")
+     if [ -n "$UPSTREAM_URL" ]; then
+         git -C "$CLONE_DIR" remote set-url origin "$UPSTREAM_URL"
+     fi
+ 
+-    # A cached ref can be pinned or stale. A direct clone already resolved
+-    # origin/HEAD and downloaded the current refs.
+-    git -C "$CLONE_DIR" fetch --quiet --no-tags origin
+-    git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
++    if [[ -n "${CENTAUR_HAND_WORKSPACE:-}" ]]; then
++        # Hands are credential-free; sync refs offline from the read-only cache.
++        sync_from_cache "$SRC" "$CLONE_DIR"
++    else
++        # A cached ref can be pinned or stale. A direct clone already resolved
++        # origin/HEAD and downloaded the current refs.
++        git -C "$CLONE_DIR" fetch --quiet --no-tags origin
++        git -C "$CLONE_DIR" remote set-head origin --auto >/dev/null
++    fi
+ else
+     echo "$REPO is not in the local repo cache; cloning from GitHub" >&2
+     origin="https://github.com/$REPO"
+@@ -114,8 +166,12 @@ else
+     if [[ -n "${CENTAUR_HAND_WORKSPACE:-}" && "$(git ls-remote --get-url "$origin")" == "$origin" ]]; then
+         options+=(--filter=blob:none)
+     fi
+-    if ! git clone "${options[@]}" "$origin" "$CLONE_DIR"; then
+-        echo "Error: could not clone $REPO from GitHub — check the org/repo name and that the active GitHub credential can read it" >&2
++    if ! GIT_TERMINAL_PROMPT=0 git clone "${options[@]}" "$origin" "$CLONE_DIR"; then
++        if [[ -n "${CENTAUR_HAND_WORKSPACE:-}" ]]; then
++            echo "Error: could not clone $REPO from GitHub — check the org/repo name; private repositories require the read-only local repo cache" >&2
++        else
++            echo "Error: could not clone $REPO from GitHub — check the org/repo name and that the active GitHub credential can read it" >&2
++        fi
+         exit 1
+     fi
+ fi
+diff --git a/services/sandbox/test_git_branch.py b/services/sandbox/test_git_branch.py
+index 8d74caf66dc8481f31a55d9224e84d19dbaea7de..28e10e0c789a999f019d966486d37b796fc202cf 100644
+--- a/services/sandbox/test_git_branch.py
++++ b/services/sandbox/test_git_branch.py
+@@ -319,6 +319,163 @@ class GitBranchTest(unittest.TestCase):
+             "--filter=blob:none https://github.com/acme/centaur", trace.read_text()
+         )
+ 
++    def _set_readonly(self, root: Path, readonly: bool) -> None:
++        for dirpath, dirnames, filenames in os.walk(root, topdown=not readonly):
++            for name in filenames:
++                path = Path(dirpath) / name
++                if path.is_symlink():
++                    continue
++                mode = path.stat().st_mode
++                path.chmod(mode & ~0o222 if readonly else mode | 0o200)
++            p = Path(dirpath)
++            mode = p.stat().st_mode
++            p.chmod(mode & ~0o222 if readonly else mode | 0o200)
++
++    def test_hand_checks_out_and_reuses_private_repo_offline_from_readonly_cache(self) -> None:
++        upstream = self.root / "private-upstream"
++        self._git("clone", str(self.source), str(upstream))
++        self._git("-C", str(upstream), "config", "user.name", "Seed User")
++        self._git("-C", str(upstream), "config", "user.email", "seed@example.com")
++
++        cache_root = self.home / "github"
++        cache_repo = cache_root / "private" / "TipLink" / "fin"
++        cache_repo.parent.mkdir(parents=True)
++        self._git("clone", "--quiet", str(upstream), str(cache_repo))
++        self._git("-C", str(cache_repo), "remote", "set-head", "origin", "-a")
++        self._git(
++            "-C", str(cache_repo), "remote", "set-url", "origin", "https://github.com/TipLink/fin.git"
++        )
++        link = cache_root / "TipLink" / "fin"
++        link.parent.mkdir(parents=True)
++        link.symlink_to("../private/TipLink/fin")
++        head_v1 = self._git("-C", str(cache_repo), "rev-parse", "HEAD").stdout.strip()
++
++        self._set_readonly(cache_repo, True)
++        self.addCleanup(self._set_readonly, cache_repo, False)
++
++        workspace = self.home / "workspace"
++        env = {
++            **os.environ,
++            "GIT_CONFIG_NOSYSTEM": "1",
++            "HOME": str(self.home),
++            "CENTAUR_HAND_WORKSPACE": str(workspace),
++            "GITHUB_TOKEN": "",
++            "GIT_ALLOW_PROTOCOL": "file",
++        }
++        result = subprocess.run(
++            [str(GIT_BRANCH), "TipLink/fin", "offline-edit"],
++            check=True,
++            capture_output=True,
++            text=True,
++            env=env,
++        )
++        destination = Path(result.stdout.strip())
++        self.assertEqual(destination, workspace / "branches/TipLink/fin")
++        self.assertEqual(
++            self._git("-C", str(destination), "rev-parse", "HEAD").stdout.strip(),
++            head_v1,
++        )
++        self.assertEqual(
++            self._git("-C", str(destination), "remote", "get-url", "origin").stdout.strip(),
++            "https://github.com/TipLink/fin.git",
++        )
++        # Writable checkout despite read-only cache mount.
++        (destination / "README.md").write_text("local hand edit\n")
++
++        # Simulate repo-cache DaemonSet advancing the read-only cache on disk.
++        (upstream / "README.md").write_text("v2 from upstream\n")
++        self._git("-C", str(upstream), "commit", "-am", "chore: advance")
++        head_v2 = self._git("-C", str(upstream), "rev-parse", "HEAD").stdout.strip()
++        self._set_readonly(cache_repo, False)
++        self._git("-C", str(cache_repo), "remote", "set-url", "origin", str(upstream))
++        self._git("-C", str(cache_repo), "fetch", "--force", "--prune", "origin")
++        self._git("-C", str(cache_repo), "checkout", "-q", "-B", "main", "origin/main")
++        self._git(
++            "-C", str(cache_repo), "remote", "set-url", "origin", "https://github.com/TipLink/fin.git"
++        )
++        self._set_readonly(cache_repo, True)
++
++        # Reusing git-branch refreshes origin/main offline without touching edits.
++        reused = subprocess.run(
++            [str(GIT_BRANCH), "TipLink/fin", "offline-edit"],
++            check=True,
++            capture_output=True,
++            text=True,
++            env=env,
++        )
++        self.assertEqual(Path(reused.stdout.strip()), destination)
++        self.assertEqual(
++            self._git("-C", str(destination), "rev-parse", "origin/main").stdout.strip(),
++            head_v2,
++        )
++        self.assertEqual(
++            self._git("-C", str(destination), "rev-parse", "HEAD").stdout.strip(),
++            head_v1,
++        )
++        self.assertEqual((destination / "README.md").read_text(), "local hand edit\n")
++
++    def test_hand_checks_out_pinned_detached_repo_offline_from_readonly_cache(self) -> None:
++        upstream = self.root / "overlay-upstream"
++        self._git("clone", str(self.source), str(upstream))
++        self._git("-C", str(upstream), "config", "user.name", "Seed User")
++        self._git("-C", str(upstream), "config", "user.email", "seed@example.com")
++        pinned_head = self._git("-C", str(upstream), "rev-parse", "HEAD").stdout.strip()
++
++        cache_root = self.home / "github"
++        cache_repo = cache_root / "private" / "TipLink" / "fineas-centaur-overlay"
++        cache_repo.parent.mkdir(parents=True)
++        self._git("clone", "--quiet", str(upstream), str(cache_repo))
++
++        # Advance upstream past the pinned ref; sync cache and detach at pinned ref.
++        (upstream / "README.md").write_text("latest main\n")
++        self._git("-C", str(upstream), "commit", "-am", "chore: advance main")
++        latest_main = self._git("-C", str(upstream), "rev-parse", "HEAD").stdout.strip()
++
++        self._git("-C", str(cache_repo), "fetch", "--force", "--prune", "--tags", "origin")
++        self._git("-C", str(cache_repo), "remote", "set-head", "origin", "-a")
++        self._git("-C", str(cache_repo), "checkout", "-q", "-f", "--detach", pinned_head)
++        self._git("-C", str(cache_repo), "branch", "-D", "main")
++        self._git(
++            "-C",
++            str(cache_repo),
++            "remote",
++            "set-url",
++            "origin",
++            "https://github.com/TipLink/fineas-centaur-overlay.git",
++        )
++        # Also verify lookup under private/ even without a top-level symlink.
++        self._set_readonly(cache_repo, True)
++        self.addCleanup(self._set_readonly, cache_repo, False)
++
++        workspace = self.home / "workspace"
++        result = subprocess.run(
++            [str(GIT_BRANCH), "TipLink/fineas-centaur-overlay", "overlay-fix"],
++            check=True,
++            capture_output=True,
++            text=True,
++            env={
++                **os.environ,
++                "GIT_CONFIG_NOSYSTEM": "1",
++                "HOME": str(self.home),
++                "CENTAUR_HAND_WORKSPACE": str(workspace),
++                "GITHUB_TOKEN": "",
++                "GIT_ALLOW_PROTOCOL": "file",
++            },
++        )
++        destination = Path(result.stdout.strip())
++        self.assertEqual(
++            destination, workspace / "branches/TipLink/fineas-centaur-overlay"
++        )
++        self.assertEqual(
++            self._git("-C", str(destination), "rev-parse", "HEAD").stdout.strip(),
++            latest_main,
++        )
++        self.assertEqual((destination / "README.md").read_text(), "latest main\n")
++        self.assertEqual(
++            self._git("-C", str(destination), "remote", "get-url", "origin").stdout.strip(),
++            "https://github.com/TipLink/fineas-centaur-overlay.git",
++        )
++
+     def test_reuses_clone_when_cache_is_missing(self) -> None:
+         upstream_head = self._advance_upstream()
+         destination = self.home / "branches" / "acme" / "centaur"

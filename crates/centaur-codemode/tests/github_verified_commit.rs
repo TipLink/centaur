@@ -270,7 +270,12 @@ async fn fixture(fault: Fault) -> Fixture {
     // Only the connector under test, so every run compiles two files.
     let root = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
-    for path in ["github/connector.toml", "github/index.ts", "_lib/http.ts"] {
+    for path in [
+        "github/connector.toml",
+        "github/index.ts",
+        "_lib/http.ts",
+        "_lib/files.ts",
+    ] {
         let target = root.path().join(path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::copy(source.join(path), target).unwrap();
