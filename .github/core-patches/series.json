@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
-  "result_tree": "41dd1f7877df04188b8791aa662698521c866b9f",
+  "result_tree": "b93d6b46bb5410324544cd79a9e2b9ba1538faf3",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -267,6 +267,10 @@
     {
       "file": "0067-console-gemini-3-flash-preview.patch",
       "sha256": "a63e3cf5bf54af883b35c7b0ca711644a649572edadf339462d015ac2f1be3df"
+    },
+    {
+      "file": "0068-ambient-ts-catalog.patch",
+      "sha256": "baa6d34a97a5d62f267a5c639dc921f994b393bc85e34322246ada2443da8df9"
     }
   ]
 }
