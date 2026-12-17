@@ -9,6 +9,7 @@ use uuid::Uuid;
 pub struct HandBox {
     pub id: String,
     pub state: String,
+    pub repo_cache: bool,
     pub pod_ip: Option<String>,
     pub iron_proxy_id: Option<String>,
     pub lease_id: Option<String>,
@@ -45,6 +46,7 @@ pub struct LeaseClaim {
     pub lease_id: String,
     pub thread_key: String,
     pub principal: String,
+    pub repo_cache: bool,
 }
 
 /// The lease API response.

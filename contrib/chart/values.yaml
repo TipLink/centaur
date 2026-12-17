@@ -337,6 +337,8 @@ hands:
   # Hand container only. Use non-secret values. Hand proxies inherit no
   # room credentials. Enabling hands requires an unprivileged runner in
   # sandbox.serviceAccountName distinct from the default and proxy accounts.
+  # When repoCache.enabled (or sandbox.reposPath) is set, api-rs mounts it
+  # read-only at /home/agent/github only on hands for repo_cache=all principals.
   extraEnv: {}
   # How long a thread's hand lives without use.
   leaseSeconds: 259200

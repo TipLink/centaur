@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "9808b494bc3c06950cc63b66f532cfc3371a7558",
-  "result_tree": "2dbe3d61a19ba05b44681081ad8fb7d44768b33e",
+  "result_tree": "af451b54770bb5202e9f0031fc72b163382c63d8",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -251,6 +251,10 @@
     {
       "file": "0063-github-create-verified-commit.patch",
       "sha256": "172344c6818548afb17eda92dbc54f129e95fff16e0c78dfcac13fd8fd24ae2a"
+    },
+    {
+      "file": "0064-hand-readonly-repocache.patch",
+      "sha256": "5fb196bdf8a1c3f295d5b29ee19c5b57a54d14897a029fe8af23e34f78220e92"
     }
   ]
 }

@@ -319,6 +319,163 @@ class GitBranchTest(unittest.TestCase):
             "--filter=blob:none https://github.com/acme/centaur", trace.read_text()
         )
 
+    def _set_readonly(self, root: Path, readonly: bool) -> None:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=not readonly):
+            for name in filenames:
+                path = Path(dirpath) / name
+                if path.is_symlink():
+                    continue
+                mode = path.stat().st_mode
+                path.chmod(mode & ~0o222 if readonly else mode | 0o200)
+            p = Path(dirpath)
+            mode = p.stat().st_mode
+            p.chmod(mode & ~0o222 if readonly else mode | 0o200)
+
+    def test_hand_checks_out_and_reuses_private_repo_offline_from_readonly_cache(self) -> None:
+        upstream = self.root / "private-upstream"
+        self._git("clone", str(self.source), str(upstream))
+        self._git("-C", str(upstream), "config", "user.name", "Seed User")
+        self._git("-C", str(upstream), "config", "user.email", "seed@example.com")
+
+        cache_root = self.home / "github"
+        cache_repo = cache_root / "private" / "TipLink" / "fin"
+        cache_repo.parent.mkdir(parents=True)
+        self._git("clone", "--quiet", str(upstream), str(cache_repo))
+        self._git("-C", str(cache_repo), "remote", "set-head", "origin", "-a")
+        self._git(
+            "-C", str(cache_repo), "remote", "set-url", "origin", "https://github.com/TipLink/fin.git"
+        )
+        link = cache_root / "TipLink" / "fin"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../private/TipLink/fin")
+        head_v1 = self._git("-C", str(cache_repo), "rev-parse", "HEAD").stdout.strip()
+
+        self._set_readonly(cache_repo, True)
+        self.addCleanup(self._set_readonly, cache_repo, False)
+
+        workspace = self.home / "workspace"
+        env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "HOME": str(self.home),
+            "CENTAUR_HAND_WORKSPACE": str(workspace),
+            "GITHUB_TOKEN": "",
+            "GIT_ALLOW_PROTOCOL": "file",
+        }
+        result = subprocess.run(
+            [str(GIT_BRANCH), "TipLink/fin", "offline-edit"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        destination = Path(result.stdout.strip())
+        self.assertEqual(destination, workspace / "branches/TipLink/fin")
+        self.assertEqual(
+            self._git("-C", str(destination), "rev-parse", "HEAD").stdout.strip(),
+            head_v1,
+        )
+        self.assertEqual(
+            self._git("-C", str(destination), "remote", "get-url", "origin").stdout.strip(),
+            "https://github.com/TipLink/fin.git",
+        )
+        # Writable checkout despite read-only cache mount.
+        (destination / "README.md").write_text("local hand edit\n")
+
+        # Simulate repo-cache DaemonSet advancing the read-only cache on disk.
+        (upstream / "README.md").write_text("v2 from upstream\n")
+        self._git("-C", str(upstream), "commit", "-am", "chore: advance")
+        head_v2 = self._git("-C", str(upstream), "rev-parse", "HEAD").stdout.strip()
+        self._set_readonly(cache_repo, False)
+        self._git("-C", str(cache_repo), "remote", "set-url", "origin", str(upstream))
+        self._git("-C", str(cache_repo), "fetch", "--force", "--prune", "origin")
+        self._git("-C", str(cache_repo), "checkout", "-q", "-B", "main", "origin/main")
+        self._git(
+            "-C", str(cache_repo), "remote", "set-url", "origin", "https://github.com/TipLink/fin.git"
+        )
+        self._set_readonly(cache_repo, True)
+
+        # Reusing git-branch refreshes origin/main offline without touching edits.
+        reused = subprocess.run(
+            [str(GIT_BRANCH), "TipLink/fin", "offline-edit"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(Path(reused.stdout.strip()), destination)
+        self.assertEqual(
+            self._git("-C", str(destination), "rev-parse", "origin/main").stdout.strip(),
+            head_v2,
+        )
+        self.assertEqual(
+            self._git("-C", str(destination), "rev-parse", "HEAD").stdout.strip(),
+            head_v1,
+        )
+        self.assertEqual((destination / "README.md").read_text(), "local hand edit\n")
+
+    def test_hand_checks_out_pinned_detached_repo_offline_from_readonly_cache(self) -> None:
+        upstream = self.root / "overlay-upstream"
+        self._git("clone", str(self.source), str(upstream))
+        self._git("-C", str(upstream), "config", "user.name", "Seed User")
+        self._git("-C", str(upstream), "config", "user.email", "seed@example.com")
+        pinned_head = self._git("-C", str(upstream), "rev-parse", "HEAD").stdout.strip()
+
+        cache_root = self.home / "github"
+        cache_repo = cache_root / "private" / "TipLink" / "fineas-centaur-overlay"
+        cache_repo.parent.mkdir(parents=True)
+        self._git("clone", "--quiet", str(upstream), str(cache_repo))
+
+        # Advance upstream past the pinned ref; sync cache and detach at pinned ref.
+        (upstream / "README.md").write_text("latest main\n")
+        self._git("-C", str(upstream), "commit", "-am", "chore: advance main")
+        latest_main = self._git("-C", str(upstream), "rev-parse", "HEAD").stdout.strip()
+
+        self._git("-C", str(cache_repo), "fetch", "--force", "--prune", "--tags", "origin")
+        self._git("-C", str(cache_repo), "remote", "set-head", "origin", "-a")
+        self._git("-C", str(cache_repo), "checkout", "-q", "-f", "--detach", pinned_head)
+        self._git("-C", str(cache_repo), "branch", "-D", "main")
+        self._git(
+            "-C",
+            str(cache_repo),
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/TipLink/fineas-centaur-overlay.git",
+        )
+        # Also verify lookup under private/ even without a top-level symlink.
+        self._set_readonly(cache_repo, True)
+        self.addCleanup(self._set_readonly, cache_repo, False)
+
+        workspace = self.home / "workspace"
+        result = subprocess.run(
+            [str(GIT_BRANCH), "TipLink/fineas-centaur-overlay", "overlay-fix"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "HOME": str(self.home),
+                "CENTAUR_HAND_WORKSPACE": str(workspace),
+                "GITHUB_TOKEN": "",
+                "GIT_ALLOW_PROTOCOL": "file",
+            },
+        )
+        destination = Path(result.stdout.strip())
+        self.assertEqual(
+            destination, workspace / "branches/TipLink/fineas-centaur-overlay"
+        )
+        self.assertEqual(
+            self._git("-C", str(destination), "rev-parse", "HEAD").stdout.strip(),
+            latest_main,
+        )
+        self.assertEqual((destination / "README.md").read_text(), "latest main\n")
+        self.assertEqual(
+            self._git("-C", str(destination), "remote", "get-url", "origin").stdout.strip(),
+            "https://github.com/TipLink/fineas-centaur-overlay.git",
+        )
+
     def test_reuses_clone_when_cache_is_missing(self) -> None:
         upstream_head = self._advance_upstream()
         destination = self.home / "branches" / "acme" / "centaur"
