@@ -2113,4 +2113,433 @@ mod tests {
             "forwarded traceparent should parent executor spans to the turn span"
         );
     }
+
+    async fn multi_provider_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    ) {
+        use axum::response::IntoResponse;
+        let openai_bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let claude_bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let gemini_bodies: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Default::default();
+
+        let oai = std::sync::Arc::clone(&openai_bodies);
+        let openai_handler = move |Json(body): Json<Value>| {
+            let oai = std::sync::Arc::clone(&oai);
+            async move {
+                let model = body["model"].as_str().unwrap_or("gpt-6.3-astra").to_owned();
+                oai.lock().unwrap().push(body);
+                let usage = json!({
+                    "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 15
+                });
+                let reply = "Deep Astra reply.";
+                let part = json!({"type": "output_text", "text": reply, "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
+                let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": model, "status": status, "output": output, "usage": usage});
+                let events = vec![
+                    json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": reply}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": response("completed", json!([message("completed", json!([part]))]))}),
+                ];
+                let stream = events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(sequence, mut event)| {
+                        event["sequence_number"] = json!(sequence);
+                        format!(
+                            "event: {}\ndata: {event}\n\n",
+                            event["type"].as_str().unwrap()
+                        )
+                    })
+                    .collect::<String>();
+                ([("content-type", "text/event-stream")], stream).into_response()
+            }
+        };
+
+        let cld = std::sync::Arc::clone(&claude_bodies);
+        let claude_handler = move |Json(body): Json<Value>| {
+            let cld = std::sync::Arc::clone(&cld);
+            async move {
+                let model = body["model"]
+                    .as_str()
+                    .unwrap_or("claude-sonnet-5-5")
+                    .to_owned();
+                cld.lock().unwrap().push(body);
+                let events = [
+                    (
+                        "message_start",
+                        json!({"type": "message_start", "message": {"id": "msg_c1", "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+                    ),
+                    (
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ),
+                    (
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Quick Claude reply."}}),
+                    ),
+                    (
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": 0}),
+                    ),
+                    (
+                        "message_delta",
+                        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 4}}),
+                    ),
+                    ("message_stop", json!({"type": "message_stop"})),
+                ];
+                let stream = events
+                    .into_iter()
+                    .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                    .collect::<String>();
+                ([("content-type", "text/event-stream")], stream).into_response()
+            }
+        };
+
+        let gem = std::sync::Arc::clone(&gemini_bodies);
+        let gemini_handler = move |uri: axum::http::Uri, Json(body): Json<Value>| {
+            let gem = std::sync::Arc::clone(&gem);
+            async move {
+                gem.lock().unwrap().push((uri.to_string(), body));
+                let chunk = json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "Quick Gemini reply."}]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 10,
+                        "candidatesTokenCount": 4,
+                        "totalTokenCount": 14
+                    }
+                });
+                let sse = format!("data: {chunk}\n\n");
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+                    .into_response()
+            }
+        };
+
+        let app = Router::new()
+            .route("/v1/responses", post(openai_handler))
+            .route("/v1/messages", post(claude_handler))
+            .fallback(gemini_handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, openai_bodies, claude_bodies, gemini_bodies)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_turn_same_provider_thinking_escalation_reuses_session() {
+        let (url, openai_bodies, _, _) = multi_provider_server().await;
+        let brain = brain_with(&url, "http://127.0.0.1:1", None).await;
+        let thread = "slack:T:C:same-provider-routing";
+        let (token, _) = brain.token(thread, now());
+
+        // Turn 1: gpt-6.3-astra / medium.
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_1",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": "medium",
+                        "message": {"content": [{"type": "text", "text": "quick check"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "medium");
+        assert!(
+            events(&brain, thread, "exe_1")
+                .await
+                .contains("Deep Astra reply.")
+        );
+
+        // Turn 2: escalate thinking to high on the same model & session.
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_2",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": "high",
+                        "message": {"content": [{"type": "text", "text": "deep architectural dive"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "high");
+        assert!(
+            events(&brain, thread, "exe_2")
+                .await
+                .contains("Deep Astra reply.")
+        );
+
+        // Turn 3: omit model/reasoning (fail-open) -> keeps gpt-6.3-astra / high.
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_3",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "one more question"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "high");
+        assert!(
+            events(&brain, thread, "exe_3")
+                .await
+                .contains("Deep Astra reply.")
+        );
+
+        let effective_effort = |req: &Value| -> Option<String> {
+            req["input"]
+                .as_array()
+                .and_then(|items| {
+                    items.iter().rev().find_map(|item| {
+                        (item["type"] == "configuration_update")
+                            .then(|| item["reasoning"]["effort"].as_str())
+                            .flatten()
+                            .map(str::to_owned)
+                    })
+                })
+                .or_else(|| req["reasoning"]["effort"].as_str().map(str::to_owned))
+        };
+        let recorded = openai_bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "recorded: {recorded:?}");
+        assert_eq!(recorded[0]["model"], "gpt-6.3-astra");
+        assert_eq!(effective_effort(&recorded[0]).as_deref(), Some("medium"));
+        assert_eq!(recorded[1]["model"], "gpt-6.3-astra");
+        assert_eq!(
+            effective_effort(&recorded[1]).as_deref(),
+            Some("high"),
+            "turn 2 request: {}",
+            recorded[1]
+        );
+        assert_eq!(
+            recorded[1]["prompt_cache_key"], recorded[0]["prompt_cache_key"],
+            "same-model thinking escalation must reuse the existing session & prompt cache"
+        );
+        assert!(
+            recorded[1]["input"].to_string().contains("quick check"),
+            "turn 2 must keep turn 1 history: {}",
+            recorded[1]
+        );
+        assert_eq!(recorded[2]["model"], "gpt-6.3-astra");
+        assert_eq!(effective_effort(&recorded[2]).as_deref(), Some("high"));
+        assert_eq!(
+            recorded[2]["prompt_cache_key"], recorded[0]["prompt_cache_key"],
+            "fail-open follow-up must keep the same session"
+        );
+        assert!(
+            recorded[2]["input"]
+                .to_string()
+                .contains("deep architectural dive"),
+            "turn 3 must keep turn 2 history: {}",
+            recorded[2]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_turn_cross_provider_escalation_preserves_transcript() {
+        let (url, openai_bodies, claude_bodies, gemini_bodies) = multi_provider_server().await;
+        let brain = brain_with(&url, "http://127.0.0.1:1", None).await;
+
+        // 1. Claude Sonnet (low) -> OpenAI gpt-6.3-astra (high) -> fail-open follow-up.
+        let claude_thread = "slack:T:C:claude-to-astra";
+        let (token, _) = brain.token(claude_thread, now());
+        let (status, body) = brain
+            .submit_body(
+                claude_thread,
+                json!({
+                    "request_id": "exe_c1",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "model": "claude-sonnet-5-5",
+                        "reasoning": "low",
+                        "message": {"content": [{"type": "text", "text": "hello from turn 1 claude"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+        assert_eq!(body["reasoning"], "low");
+        assert!(
+            events(&brain, claude_thread, "exe_c1")
+                .await
+                .contains("Quick Claude reply.")
+        );
+
+        let (status, body) = brain
+            .submit_body(
+                claude_thread,
+                json!({
+                    "request_id": "exe_c2",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": "high",
+                        "message": {"content": [{"type": "text", "text": "now escalate to astra"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "high");
+        let stream = events(&brain, claude_thread, "exe_c2").await;
+        assert!(
+            stream.contains("Deep Astra reply."),
+            "exe_c2 stream: {stream}"
+        );
+
+        // Fail-open follow-up (no model/reasoning) stays on gpt-6.3-astra / high.
+        let (status, body) = brain
+            .submit_body(
+                claude_thread,
+                json!({
+                    "request_id": "exe_c3",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "follow up without route"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "high");
+        assert!(
+            events(&brain, claude_thread, "exe_c3")
+                .await
+                .contains("Deep Astra reply.")
+        );
+
+        {
+            let claude_seen = claude_bodies.lock().unwrap();
+            assert_eq!(claude_seen.len(), 1);
+            assert_eq!(claude_seen[0]["model"], "claude-sonnet-5-5");
+            let oai_seen = openai_bodies.lock().unwrap();
+            assert_eq!(oai_seen.len(), 2);
+            assert_eq!(oai_seen[0]["model"], "gpt-6.3-astra");
+            assert_eq!(oai_seen[0]["reasoning"]["effort"], "high");
+            let input_str = oai_seen[0]["input"].to_string();
+            assert!(
+                input_str.contains("hello from turn 1 claude"),
+                "escalated Astra turn must inherit Claude user turn: {input_str}"
+            );
+            assert!(
+                input_str.contains("Quick Claude reply."),
+                "escalated Astra turn must inherit Claude assistant reply: {input_str}"
+            );
+            assert_eq!(oai_seen[1]["model"], "gpt-6.3-astra");
+            assert_eq!(oai_seen[1]["reasoning"]["effort"], "high");
+        }
+
+        // 2. Gemini 2.5 Flash (low) -> OpenAI gpt-6.3-astra (high).
+        let gemini_thread = "slack:T:C:gemini-to-astra";
+        let (token, _) = brain.token(gemini_thread, now());
+        let (status, body) = brain
+            .submit_body(
+                gemini_thread,
+                json!({
+                    "request_id": "exe_g1",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "model": "gemini-2.5-flash",
+                        "reasoning": "low",
+                        "message": {"content": [{"type": "text", "text": "hello from turn 1 gemini"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gemini-2.5-flash");
+        assert!(
+            events(&brain, gemini_thread, "exe_g1")
+                .await
+                .contains("Quick Gemini reply.")
+        );
+
+        let (status, body) = brain
+            .submit_body(
+                gemini_thread,
+                json!({
+                    "request_id": "exe_g2",
+                    "tool_token": token,
+                    "input_line": {
+                        "type": "user",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": "high",
+                        "message": {"content": [{"type": "text", "text": "now escalate from gemini"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "high");
+        assert!(
+            events(&brain, gemini_thread, "exe_g2")
+                .await
+                .contains("Deep Astra reply.")
+        );
+
+        {
+            let gemini_seen = gemini_bodies.lock().unwrap();
+            assert_eq!(gemini_seen.len(), 1);
+            assert!(
+                gemini_seen[0].0.contains("gemini-2.5-flash"),
+                "expected gemini-2.5-flash URI, got {}",
+                gemini_seen[0].0
+            );
+            let oai_seen = openai_bodies.lock().unwrap();
+            assert_eq!(oai_seen.len(), 3);
+            assert_eq!(oai_seen[2]["model"], "gpt-6.3-astra");
+            assert_eq!(oai_seen[2]["reasoning"]["effort"], "high");
+            let input_str = oai_seen[2]["input"].to_string();
+            assert!(
+                input_str.contains("hello from turn 1 gemini"),
+                "escalated Astra turn must inherit Gemini user turn: {input_str}"
+            );
+            assert!(
+                input_str.contains("Quick Gemini reply."),
+                "escalated Astra turn must inherit Gemini assistant reply: {input_str}"
+            );
+        }
+    }
 }

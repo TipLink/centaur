@@ -131,7 +131,7 @@ pub(crate) struct ThreadTracer {
     session_id: String,
     default_model: String,
     gen_ai_system: &'static str,
-    thinking: String,
+    thinking: Mutex<String>,
     capture_transcripts: bool,
     capture_tool_traces: bool,
     active: Mutex<Option<ActiveTurn>>,
@@ -169,11 +169,18 @@ impl ThreadTracer {
             session_id: session_id.into(),
             default_model: default_model.into(),
             gen_ai_system: gen_ai_system(backend),
-            thinking: thinking.into(),
+            thinking: Mutex::new(thinking.into()),
             capture_transcripts,
             capture_tool_traces,
             active: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_thinking(&self, thinking: impl Into<String>) {
+        *self
+            .thinking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = thinking.into();
     }
 
     pub(crate) fn capture_transcripts(&self) -> bool {
@@ -232,7 +239,13 @@ impl ThreadTracer {
             KeyValue::new("centaur.harness", "nanocode"),
             KeyValue::new("centaur.turn_id", request_id.to_owned()),
             KeyValue::new("centaur.model", resolved_model.to_owned()),
-            KeyValue::new("centaur.thinking", self.thinking.clone()),
+            KeyValue::new(
+                "centaur.thinking",
+                self.thinking
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            ),
         ]);
         if let Some(meta) = turn_metadata {
             for (key, value) in meta {
