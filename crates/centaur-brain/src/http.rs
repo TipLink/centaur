@@ -1,6 +1,5 @@
-//! The brain's one HTTP call shape: a bearer-authenticated JSON `POST` to an
-//! in-cluster service, with a bounded answer. Code Mode and the hand lease API
-//! both use it.
+//! Bearer-authenticated JSON HTTP helpers to in-cluster services with bounded
+//! responses, shared by Code Mode and the hand lease API.
 
 use std::time::Duration;
 
@@ -25,6 +24,24 @@ pub(crate) struct Service {
     pub too_large: &'static str,
 }
 
+/// `GET` JSON with `token` as the bearer. Transport failures, a too-large
+/// answer, and unreadable JSON are `Err` with a model-readable message; any
+/// HTTP status is a [`Reply`].
+pub(crate) async fn get_json(
+    client: &reqwest::Client,
+    service: &Service,
+    url: &str,
+    token: &str,
+    timeout: Duration,
+    traceparent: Option<&str>,
+) -> Result<Reply, String> {
+    let mut request = client.get(url).bearer_auth(token);
+    if let Some(traceparent) = traceparent {
+        request = request.header("traceparent", traceparent);
+    }
+    send_json(request, service, timeout).await
+}
+
 /// `POST` `body` as JSON with `token` as the bearer. Transport failures, a
 /// too-large answer, and unreadable JSON are `Err` with a model-readable
 /// message; any HTTP status is a [`Reply`].
@@ -37,6 +54,20 @@ pub(crate) async fn post_json(
     timeout: Duration,
     traceparent: Option<&str>,
 ) -> Result<Reply, String> {
+    let mut request = client.post(url).bearer_auth(token).json(body);
+    if let Some(traceparent) = traceparent {
+        request = request.header("traceparent", traceparent);
+    }
+    send_json(request, service, timeout).await
+}
+
+/// Send a bearer-authenticated JSON request and bound its response body, even
+/// when the service uses chunked transfer encoding.
+pub(crate) async fn send_json(
+    request: reqwest::RequestBuilder,
+    service: &Service,
+    timeout: Duration,
+) -> Result<Reply, String> {
     let unreachable = |error: reqwest::Error| {
         if error.is_timeout() {
             format!(
@@ -48,15 +79,7 @@ pub(crate) async fn post_json(
             format!("{} is unreachable: {}", service.name, without_url(&error))
         }
     };
-    let mut request = client
-        .post(url)
-        .bearer_auth(token)
-        .json(body)
-        .timeout(timeout);
-    if let Some(traceparent) = traceparent {
-        request = request.header("traceparent", traceparent);
-    }
-    let mut response = request.send().await.map_err(unreachable)?;
+    let mut response = request.timeout(timeout).send().await.map_err(unreachable)?;
     let status = response.status();
     let max = service.max_response_bytes;
     if response

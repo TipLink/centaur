@@ -30,8 +30,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use centaur_codemode_protocol::{
     token::{TurnClaims, TurnTokenVerifier, bearer},
     wire::{
-        EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
-        SEARCH_PATH, SearchRequest,
+        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH,
+        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
     },
 };
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::{
-    catalog::{Policy, connector_brief},
+    catalog::{DEFAULT_AMBIENT_MAX_BYTES, Policy, connector_brief},
     engine::{Egress, Engine, ExecRequest, permissions_data, turn_context},
     files::Files,
     search,
@@ -112,6 +112,7 @@ pub fn router(engine: Engine, config: Config) -> Router {
         )
         .route(SEARCH_PATH, post(search_tools))
         .route(LOAD_PATH, post(load))
+        .route(AMBIENT_PATH, get(ambient))
         // Before any body is read: nothing runs without a valid turn token.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_turn))
         .route("/healthz", get(healthz))
@@ -425,6 +426,29 @@ async fn load(
         "description": connector.description,
         "brief": connector_brief(connector).trim_end(),
     }))
+    .into_response()
+}
+
+async fn ambient(State(state): State<AppState>, Extension(turn): Extension<Turn>) -> Response {
+    let policy = policy(&turn.claims);
+    let catalog = state.engine.catalog();
+    let snapshot = catalog.ambient(
+        Some(&policy),
+        turn.claims.as_of.is_some(),
+        DEFAULT_AMBIENT_MAX_BYTES,
+    );
+    tracing::info!(
+        route = AMBIENT_PATH,
+        principal = %turn.claims.sub,
+        bytes = snapshot.ambient.len(),
+        truncated = snapshot.truncated,
+        "request"
+    );
+    Json(AmbientResponse {
+        catalog_revision: catalog.revision.clone(),
+        ambient: snapshot.ambient,
+        truncated: snapshot.truncated,
+    })
     .into_response()
 }
 

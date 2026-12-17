@@ -22,8 +22,8 @@ use centaur_codemode_protocol::{
     token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{
-        EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
-        SEARCH_PATH, SearchRequest,
+        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH,
+        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
     },
 };
 use nanocode::{
@@ -39,6 +39,9 @@ use crate::http::{self, Reply};
 
 /// Search and load answer from the executor's catalog.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+/// Best-effort Turn-1 ambient catalog fetch; bounded short so rolling deploys
+/// or unreachable executors never stall turn startup.
+const AMBIENT_TIMEOUT: Duration = Duration::from_secs(3);
 /// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
@@ -167,6 +170,53 @@ impl CodeMode {
             client,
             runtime,
         })
+    }
+
+    /// Fetch the turn's policy-filtered ambient TypeScript catalog from the
+    /// executor. Returns `None` on expired tokens, `404` (rolling deploy
+    /// against an older executor), timeout, NUL bytes (rejected by Postgres
+    /// `text`), or any transport/decode error so ambient discovery never fails
+    /// a turn.
+    pub async fn ambient(
+        &self,
+        token: &TurnToken,
+        traceparent: Option<&str>,
+    ) -> Option<AmbientResponse> {
+        if token.expires_at <= now_secs() {
+            return None;
+        }
+        let url = format!("{}{AMBIENT_PATH}", self.endpoints.executor_url);
+        match http::get_json(
+            &self.client,
+            &SERVICE,
+            &url,
+            &token.token,
+            AMBIENT_TIMEOUT,
+            traceparent,
+        )
+        .await
+        {
+            Ok(Reply::Ok(body)) => match serde_json::from_value::<AmbientResponse>(body) {
+                Ok(snapshot) if !snapshot.ambient.contains('\0') => Some(snapshot),
+                Ok(_) => {
+                    warn!("executor returned NUL byte in /ambient payload");
+                    None
+                }
+                Err(error) => {
+                    warn!(%error, "executor returned unreadable /ambient JSON");
+                    None
+                }
+            },
+            Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => None,
+            Ok(Reply::Status(status, message)) => {
+                warn!(status = status.as_u16(), %message, "ambient catalog fetch refused");
+                None
+            }
+            Err(error) => {
+                warn!(%error, "ambient catalog fetch failed");
+                None
+            }
+        }
     }
 
     /// The three tools, bound to one thread. `log` is the thread's session
@@ -676,7 +726,7 @@ pub(crate) mod tests {
         format!("http://{address}/")
     }
 
-    fn code_mode(executor_url: &str) -> Arc<CodeMode> {
+    pub(crate) fn code_mode(executor_url: &str) -> Arc<CodeMode> {
         Arc::new(
             CodeMode::new(
                 Endpoints {
@@ -1161,6 +1211,108 @@ pub(crate) mod tests {
         assert_eq!(
             seen[1].2["hand"],
             json!({"url": "http://hand.test:7070", "token": "hand-secret"})
+        );
+    }
+
+    #[tokio::test]
+    async fn ambient_fetches_snapshot_and_degrades_gracefully_on_failures() {
+        use axum::routing::get;
+
+        type SeenHeaders = Arc<Mutex<Vec<(String, Option<String>)>>>;
+        let seen: SeenHeaders = Arc::default();
+        let seen_ok = Arc::clone(&seen);
+        let ok_app = Router::new().route(
+            AMBIENT_PATH,
+            get(move |headers: HeaderMap| {
+                let seen_ok = Arc::clone(&seen_ok);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_ok.lock().unwrap().push((auth, tp));
+                    Json(json!({
+                        "catalog_revision": "rev_ok",
+                        "ambient": "// tools.slack — Slack\ndeclare module \"tools.slack\"{\nfunction post(args:{text:string;});\n}\n",
+                        "truncated": false
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, ok_app).await });
+
+        let cm = code_mode(&ok_url);
+        let valid_token = TurnToken {
+            requester: None,
+            token: "tok-ambient".into(),
+            expires_at: now_secs() + 600,
+            as_of: None,
+        };
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let got = cm
+            .ambient(&valid_token, Some(traceparent))
+            .await
+            .expect("200 ambient response");
+        assert_eq!(got.catalog_revision, "rev_ok");
+        assert!(!got.truncated);
+        assert!(got.ambient.contains("tools.slack"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "Bearer tok-ambient".to_owned(),
+                Some(traceparent.to_owned())
+            )]
+        );
+
+        // Expired token never hits the network.
+        let expired = TurnToken {
+            expires_at: now_secs() - 1,
+            ..valid_token.clone()
+        };
+        assert_eq!(cm.ambient(&expired, None).await, None);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // NUL bytes in payload are rejected for Postgres `text` safety.
+        let nul_app = Router::new().route(
+            AMBIENT_PATH,
+            get(|| async {
+                Json(json!({
+                    "catalog_revision": "rev_nul",
+                    "ambient": "bad\0payload",
+                    "truncated": false
+                }))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let u = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, nul_app).await });
+        assert_eq!(code_mode(&u).ambient(&valid_token, None).await, None);
+
+        // 404 (older executor during rolling deploy) and 500 degrade to None.
+        for status in [AxumStatus::NOT_FOUND, AxumStatus::INTERNAL_SERVER_ERROR] {
+            let app = Router::new().route(
+                AMBIENT_PATH,
+                get(move || async move { (status, Json(json!({"error": "nope"}))) }),
+            );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let u = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await });
+            assert_eq!(code_mode(&u).ambient(&valid_token, None).await, None);
+        }
+
+        // Unreachable executor degrades to None.
+        assert_eq!(
+            code_mode("http://127.0.0.1:1")
+                .ambient(&valid_token, None)
+                .await,
+            None
         );
     }
 

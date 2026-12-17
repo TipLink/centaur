@@ -18,14 +18,14 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
 /// Guidance for the model, given as MCP server instructions or as developer
 /// instructions in the brain.
 pub const INSTRUCTIONS: &str = concat!(
-    "Centaur Code Mode exposes a large, dynamic connector catalog through a few tools. ",
-    "Whenever a task involves an external service, private or current data, an external ",
-    "action, or a service URL, first call `centaur_catalog_search` with the relevant ",
-    "service names, URLs, domains and action; results include each function's ",
-    "signature. Load a connector's full TypeScript declarations with ",
-    "`centaur_catalog_load` when the one-line signature is not enough. Then call ",
-    "connectors by writing JavaScript for `centaur_execute`: `code` is the body of an ",
-    "async function, call connectors as ",
+    "Centaur Code Mode exposes a dynamic connector catalog through three tools. ",
+    "If `[Available connectors]` lists the function and its input signature, call ",
+    "`centaur_execute` directly on your first call without calling `centaur_catalog_search`. ",
+    "Use `centaur_catalog_search` when `[Available connectors]` is absent, truncated to an ",
+    "index, or missing a needed service, including service names, URLs, domains and the ",
+    "requested action. Use `centaur_catalog_load` for full TypeScript declarations, JSDoc, ",
+    "or return shapes when needed. Write JavaScript for `centaur_execute`: `code` is the ",
+    "body of an async function; all connectors return promises; call them as ",
     "`await tools.<connector>.<function>(args)`, run independent calls together with ",
     "`Promise.all` or `Promise.allSettled` in one cell instead of several tool calls, ",
     "and `return` the JSON-serializable value you want back. `console.log` output is ",
@@ -62,11 +62,11 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: SEARCH,
             description: concat!(
-                "Search Centaur's live connector catalog. The catalog is large and dynamic, so ",
-                "search whenever a task involves an external service, private or current data, an ",
-                "external action, or a service URL; include service names, URLs, domains and the ",
-                "requested action as terms. Results include each function's signature. Load a ",
-                "connector's full TypeScript declarations with `centaur_catalog_load` when needed."
+                "Search Centaur's live connector catalog for functions or input signatures missing ",
+                "from `[Available connectors]`, or when `[Available connectors]` is absent or ",
+                "truncated to an index. Skip this when the needed signature is already listed and ",
+                "call `centaur_execute` directly. Include service names, URLs, domains and the ",
+                "requested action as terms. Results include each function's signature."
             ),
             input_schema: json!({
                 "type": "object",
@@ -86,8 +86,8 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: LOAD,
             description: concat!(
-                "Load a connector's full TypeScript declarations and JSDoc when ",
-                "a `centaur_catalog_search` signature is insufficient."
+                "Load a connector's full TypeScript declarations, JSDoc and return shapes when ",
+                "`[Available connectors]` or a `centaur_catalog_search` signature is insufficient."
             ),
             input_schema: json!({
                 "type": "object",
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "tool": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Copy the search result's `tool` field verbatim (connector name only).",
+                        "description": "Connector name only, from `[Available connectors]` (`tools.<name>`) or a search result's `tool` field.",
                     },
                 },
             }),

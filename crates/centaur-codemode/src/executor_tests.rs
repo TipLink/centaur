@@ -12,8 +12,9 @@ use axum::{
     http::{Method, StatusCode},
     response::IntoResponse,
 };
-use centaur_codemode_protocol::token::{
-    ToolPolicy, TurnGrant, TurnTokenSigner, TurnTokenVerifier, testing,
+use centaur_codemode_protocol::{
+    token::{ToolPolicy, TurnGrant, TurnTokenSigner, TurnTokenVerifier, testing},
+    wire::{AMBIENT_PATH, AmbientResponse},
 };
 use serde_json::{Value, json};
 
@@ -129,12 +130,12 @@ async fn executor() -> Fixture {
 
 async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    for (name, source) in [("demo", CONNECTOR), ("other", OTHER)] {
+    for (name, source, as_of) in [("demo", CONNECTOR, true), ("other", OTHER, false)] {
         let connector = dir.path().join("connectors").join(name);
         std::fs::create_dir_all(&connector).unwrap();
         std::fs::write(
             connector.join("connector.toml"),
-            format!("description = \"{name} connector\"\n"),
+            format!("description = \"{name} connector\"\nas_of = {as_of}\n"),
         )
         .unwrap();
         std::fs::write(connector.join("index.ts"), source).unwrap();
@@ -170,12 +171,13 @@ impl Fixture {
         self.turn_token(principal, None, tools, "exe_1")
     }
 
-    fn turn_token(
+    fn turn_token_with_as_of(
         &self,
         principal: &str,
         requester: Option<&str>,
         tools: ToolPolicy,
         execution: &str,
+        as_of: Option<&str>,
     ) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -190,12 +192,32 @@ impl Fixture {
                     thread_key: format!("slack:T1:C1:{principal}"),
                     execution_id: execution.to_owned(),
                     tools,
-                    as_of: None,
+                    as_of: as_of.map(str::to_owned),
                 },
                 now,
             )
             .unwrap()
             .0
+    }
+
+    fn turn_token(
+        &self,
+        principal: &str,
+        requester: Option<&str>,
+        tools: ToolPolicy,
+        execution: &str,
+    ) -> String {
+        self.turn_token_with_as_of(principal, requester, tools, execution, None)
+    }
+
+    async fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
+        let mut request = reqwest::Client::new().get(format!("{}{path}", self.url));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
     }
 
     async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
@@ -258,6 +280,10 @@ async fn nothing_runs_without_a_valid_turn_token() {
                 .await;
             assert_eq!(status, 401, "{path} {token:?}");
         }
+    }
+    for token in [None, Some("not-a-token"), Some(forged.as_str())] {
+        let (status, _) = fx.get(AMBIENT_PATH, token).await;
+        assert_eq!(status, 401, "{AMBIENT_PATH} {token:?}");
     }
     assert!(fx.seen().is_empty(), "nothing reached the proxy");
 }
@@ -599,4 +625,98 @@ async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
     let (_, reply) = fx.post(path, Some(&denied), body).await;
     assert_eq!(reply["ok"], false);
     assert!(reply["preview"].is_null());
+}
+
+#[tokio::test]
+async fn ambient_enforces_turn_policy_deployment_policy_and_as_of() {
+    let fx = executor_with_policy(ToolPolicy {
+        allowlist: Some(vec!["demo".to_owned(), "other".to_owned()]),
+        blocklist: None,
+    })
+    .await;
+
+    let all_token = fx.token("prn_all", ToolPolicy::default());
+    let (status, raw) = fx.get(AMBIENT_PATH, Some(&all_token)).await;
+    assert_eq!(status, 200, "{raw}");
+    let all: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert!(!all.truncated);
+    assert_eq!(all.catalog_revision, fx.engine.catalog().revision);
+    let demo_idx = all.ambient.find("// tools.demo — demo connector").unwrap();
+    let other_idx = all
+        .ambient
+        .find("// tools.other — other connector")
+        .unwrap();
+    assert!(demo_idx < other_idx, "{}", all.ambient);
+    assert!(
+        all.ambient.contains("function get(args:{url:string;})"),
+        "{}",
+        all.ambient
+    );
+    assert!(
+        all.ambient.contains("function ping(args:{})"),
+        "{}",
+        all.ambient
+    );
+
+    let block_other = fx.token(
+        "prn_block",
+        ToolPolicy {
+            allowlist: None,
+            blocklist: Some(vec!["other".to_owned()]),
+        },
+    );
+    let (status, raw) = fx.get(AMBIENT_PATH, Some(&block_other)).await;
+    assert_eq!(status, 200);
+    let filtered: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert!(filtered.ambient.contains("tools.demo"));
+    assert!(!filtered.ambient.contains("tools.other"));
+
+    let only_other = fx.token(
+        "prn_only_other",
+        ToolPolicy::from_allowlist(vec!["other".to_owned()]),
+    );
+    let (status, raw) = fx.get(AMBIENT_PATH, Some(&only_other)).await;
+    assert_eq!(status, 200);
+    let only_other_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert!(!only_other_resp.ambient.contains("tools.demo"));
+    assert!(only_other_resp.ambient.contains("tools.other"));
+
+    let cutoff_token = fx.turn_token_with_as_of(
+        "prn_cutoff",
+        None,
+        ToolPolicy::default(),
+        "exe_cutoff",
+        Some("2025-06-15T00:00:00Z"),
+    );
+    let (status, raw) = fx.get(AMBIENT_PATH, Some(&cutoff_token)).await;
+    assert_eq!(status, 200);
+    let cutoff_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert!(cutoff_resp.ambient.contains("tools.demo"));
+    assert!(!cutoff_resp.ambient.contains("tools.other"));
+
+    let disjoint_cutoff = fx.turn_token_with_as_of(
+        "prn_empty",
+        None,
+        ToolPolicy::from_allowlist(vec!["other".to_owned()]),
+        "exe_empty",
+        Some("2025-06-15T00:00:00Z"),
+    );
+    let (status, raw) = fx.get(AMBIENT_PATH, Some(&disjoint_cutoff)).await;
+    assert_eq!(status, 200);
+    let empty_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert_eq!(empty_resp.ambient, "");
+    assert!(!empty_resp.truncated);
+
+    // Deployment policy cannot be widened by turn token.
+    let narrow_fx = executor_with_policy(ToolPolicy::from_allowlist(vec!["demo".to_owned()])).await;
+    let widen_attempt = narrow_fx.token(
+        "prn_widen",
+        ToolPolicy::from_allowlist(vec!["demo".to_owned(), "other".to_owned()]),
+    );
+    let (status, raw) = narrow_fx.get(AMBIENT_PATH, Some(&widen_attempt)).await;
+    assert_eq!(status, 200);
+    let narrow_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert!(narrow_resp.ambient.contains("tools.demo"));
+    assert!(!narrow_resp.ambient.contains("tools.other"));
+    assert!(fx.seen().is_empty());
 }

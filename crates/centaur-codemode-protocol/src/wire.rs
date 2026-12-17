@@ -10,6 +10,7 @@
 //! | `POST /v1/exec/images` | [`ImageCell`] | the cell response with an optional base64 preview |
 //! | `POST /v1/search` | [`SearchRequest`] | `{results, catalog_revision}` |
 //! | `POST /v1/load` | [`LoadRequest`] | `{tool, description, brief}`, or `404` |
+//! | `GET /ambient` | — | [`AmbientResponse`]: `{catalog_revision, ambient, truncated}` |
 //!
 //! `401` means a missing, invalid or expired turn token; `503 {"error":
 //! "busy", "retryable": true}` means the executor is at capacity.
@@ -27,6 +28,7 @@ pub const EXEC_PATH: &str = "/v1/exec";
 pub const IMAGE_EXEC_PATH: &str = "/v1/exec/images";
 pub const SEARCH_PATH: &str = "/v1/search";
 pub const LOAD_PATH: &str = "/v1/load";
+pub const AMBIENT_PATH: &str = "/ambient";
 
 /// A leased hand attached to one cell.
 ///
@@ -84,6 +86,14 @@ pub struct LoadRequest {
     pub tool: String,
 }
 
+/// The visible connector signatures or, when truncated, a function index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbientResponse {
+    pub catalog_revision: String,
+    pub ambient: String,
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +124,16 @@ mod tests {
         let encoded = serde_json::to_string(&with).unwrap();
         let decoded: ExecRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with);
+
+        let ambient = AmbientResponse {
+            catalog_revision: "abcdef0123456789".to_owned(),
+            ambient:
+                "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction ping(args:{});\n}\n"
+                    .to_owned(),
+            truncated: false,
+        };
+        let encoded_ambient = serde_json::to_string(&ambient).unwrap();
+        let decoded_ambient: AmbientResponse = serde_json::from_str(&encoded_ambient).unwrap();
+        assert_eq!(decoded_ambient, ambient);
     }
 }

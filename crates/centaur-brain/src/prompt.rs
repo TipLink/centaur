@@ -2,10 +2,11 @@
 //!
 //! They are, in order: the brain's base prompt (whose workspace line depends
 //! on whether hands are on), the Code Mode tool instructions, the hand
-//! instructions when hands are on, and the
-//! deployment's custom system prompt, set in the Console, when it is not
-//! empty. The custom prompt is last because it is the most specific. Each part
-//! is separated by a horizontal rule, as the sandbox composes its prompt.
+//! instructions when hands are on, any point-in-time cutoff notice, the
+//! optional pinned connector snapshot, and the deployment's custom system
+//! prompt, set in the Console, when it is not empty. The custom prompt is last
+//! because it is the most specific. Each part is separated by a horizontal
+//! rule, as the sandbox composes its prompt.
 
 /// The brain's built-in prompt, with a `{workspace}` line [`base`] fills in.
 const BASE: &str = include_str!("prompts/base.md");
@@ -31,6 +32,47 @@ pub fn custom(prompt: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty())
         .map(str::to_owned)
+}
+
+/// Persist the pinned ambient catalog and Console custom prompt together as
+/// plain text. Existing pins remain valid, and reopening a thread after a
+/// restart or cross-provider switch never needs the executor.
+pub fn snapshot(
+    prompt: Option<&str>,
+    ambient: Option<centaur_codemode_protocol::wire::AmbientResponse>,
+) -> Option<String> {
+    let custom = custom(prompt);
+    let Some(catalog) = ambient.filter(|response| !response.ambient.trim().is_empty()) else {
+        return custom;
+    };
+    let body = catalog.ambient.trim_end();
+    let mut text = if catalog.truncated {
+        format!(
+            "[Available connectors]\n\
+             Function index only (declarations omitted for size). Call `centaur_catalog_load` for \
+             a listed connector's input types or `centaur_catalog_search` for unlisted tools \
+             before calling `centaur_execute`:\n\
+             ```ts\n\
+             {body}\n\
+             ```"
+        )
+    } else {
+        format!(
+            "[Available connectors]\n\
+             Call listed functions directly via `centaur_execute` \
+             (`await tools.<connector>.<function>(args)`) without calling \
+             `centaur_catalog_search` first. Call `centaur_catalog_load` only when you need \
+             full JSDoc or return shapes:\n\
+             ```ts\n\
+             {body}\n\
+             ```"
+        )
+    };
+    if let Some(custom) = custom {
+        text.push_str(SEPARATOR);
+        text.push_str(&custom);
+    }
+    Some(text)
 }
 
 /// The instructions for a thread.
@@ -131,5 +173,47 @@ mod tests {
         assert!(composed.contains("[Point-in-time cutoff]"));
         assert!(composed.contains("2025-06-15T00:00:00Z"));
         assert!(!compose(None, false, None).contains("[Point-in-time cutoff]"));
+    }
+
+    #[test]
+    fn snapshot_formats_full_and_truncated_ambient_before_custom_prompt() {
+        let catalog =
+            |text: &str, truncated: bool| centaur_codemode_protocol::wire::AmbientResponse {
+                catalog_revision: "rev".into(),
+                truncated,
+                ambient: text.into(),
+            };
+        assert_eq!(snapshot(None, Some(catalog("  ", false))), None);
+        assert_eq!(
+            snapshot(Some("  Custom  "), None).as_deref(),
+            Some("Custom")
+        );
+
+        let full = snapshot(
+            Some(" Be terse. "),
+            Some(catalog(
+                "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction ping();\n}\n",
+                false,
+            )),
+        );
+        let composed = compose(full.as_deref(), true, None);
+        let tools_idx = composed
+            .find(centaur_codemode_protocol::tools::INSTRUCTIONS)
+            .unwrap();
+        let hands_idx = composed.find(crate::hands::INSTRUCTIONS).unwrap();
+        let ambient_idx = composed.find("---\n\n[Available connectors]\n").unwrap();
+        let custom_idx = composed.find("---\n\nBe terse.").unwrap();
+        assert!(tools_idx < hands_idx && hands_idx < ambient_idx && ambient_idx < custom_idx);
+        assert!(composed.contains("without calling `centaur_catalog_search` first"));
+        assert!(composed.ends_with("---\n\nBe terse."));
+
+        let index = snapshot(
+            Some("Custom"),
+            Some(catalog("// tools.demo — Demo: ping\n", true)),
+        );
+        let index_composed = compose(index.as_deref(), false, None);
+        assert!(index_composed.contains("[Available connectors]\nFunction index only"));
+        assert!(index_composed.contains("// tools.demo — Demo: ping"));
+        assert!(index_composed.ends_with("```\n\n---\n\nCustom"));
     }
 }

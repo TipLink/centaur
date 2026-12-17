@@ -34,6 +34,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub code_mode: std::sync::Arc<crate::codemode::CodeMode>,
     pub commands: mpsc::UnboundedSender<Command>,
     pub sessions: SessionIds,
     pub allowed_slack_channels: Option<String>,
@@ -44,18 +45,26 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The thread with its nanocode session, assigning one if it is new. With
-    /// `pin`, a thread with no pinned system prompt pins this one (`None` pins
-    /// none); see [`SessionIds::pin`].
+    /// Read the durable pin before contacting the executor, including on a
+    /// cold process. Concurrent first submits converge on the single winner
+    /// returned by [`SessionIds::pin`].
     async fn thread(
         &self,
         thread_key: String,
-        pin: Option<Option<&str>>,
+        submit: Option<(&SubmitRequest, Option<&TurnToken>, Option<&str>)>,
     ) -> Result<ThreadRef, Box<Response>> {
-        let resolved = match pin {
-            Some(system_prompt) => self.sessions.pin(&thread_key, system_prompt).await,
-            None => self.sessions.resolve(&thread_key).await,
-        };
+        let mut resolved = self.sessions.resolve(&thread_key).await;
+        if let Ok(thread) = &resolved
+            && thread.system_prompt.is_none()
+            && let Some((request, token, traceparent)) = submit
+        {
+            let ambient = match token {
+                Some(token) => self.code_mode.ambient(token, traceparent).await,
+                None => None,
+            };
+            let prompt = crate::prompt::snapshot(request.system_prompt.as_deref(), ambient);
+            resolved = self.sessions.pin(&thread_key, prompt.as_deref()).await;
+        }
         match resolved {
             Ok(resolved) => Ok(ThreadRef {
                 key: thread_key,
@@ -211,12 +220,10 @@ async fn submit(
     } else {
         verified_hands_token(&state, &thread_key, request.hands_token.as_deref())
     };
-    // The thread's first turn pins its custom system prompt for life.
-    let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
-    let thread = match state
-        .thread(thread_key, Some(system_prompt.as_deref()))
-        .await
-    {
+    // The thread's first non-steer turn pins its ambient catalog and custom
+    // system prompt for life.
+    let pin = (!request.steer).then_some((&request, tool_token.as_ref(), traceparent.as_deref()));
+    let thread = match state.thread(thread_key, pin).await {
         Ok(thread) => thread,
         Err(response) => return *response,
     };
@@ -537,15 +544,7 @@ mod tests {
     ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
-        let code_mode = std::sync::Arc::new(
-            crate::codemode::CodeMode::new(
-                crate::codemode::Endpoints {
-                    executor_url: code_mode_url.trim_end_matches('/').to_owned(),
-                },
-                tokio::runtime::Handle::current(),
-            )
-            .unwrap(),
-        );
+        let code_mode = crate::codemode::tests::code_mode(code_mode_url);
         worker::spawn(
             worker::Config {
                 hands,
@@ -558,7 +557,7 @@ mod tests {
                 anthropic_base_url: Some(model_url.into()),
                 anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
                 gemini_base_url: Some(model_url.into()),
-                code_mode,
+                code_mode: code_mode.clone(),
                 activity_events: None,
                 tracer,
                 capture_transcripts: false,
@@ -570,6 +569,7 @@ mod tests {
         let sessions = SessionIds::new(None).unwrap();
         let state = AppState {
             allowed_slack_channels: None,
+            code_mode,
             commands,
             sessions: sessions.clone(),
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
@@ -655,8 +655,8 @@ mod tests {
 
     /// A hands token is verified for the `centaur-hands` audience and its
     /// claims are kept with the token; an unverifiable one is dropped.
-    #[test]
-    fn a_hands_token_is_verified_and_keeps_its_claims() {
+    #[tokio::test]
+    async fn a_hands_token_is_verified_and_keeps_its_claims() {
         let (private, public) = keys::pair();
         let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let grant = TurnGrant {
@@ -672,6 +672,7 @@ mod tests {
         let (commands, _receiver) = mpsc::unbounded_channel();
         let state = AppState {
             allowed_slack_channels: None,
+            code_mode: crate::codemode::tests::code_mode("http://localhost"),
             commands,
             sessions: SessionIds::new(None).unwrap(),
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
@@ -2541,5 +2542,181 @@ mod tests {
                 "escalated Astra turn must inherit Gemini assistant reply: {input_str}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ambient_pins_on_turn_1_skips_turn_2_steer_tokenless_and_404_upgrades() {
+        use centaur_codemode_protocol::wire::AMBIENT_PATH;
+        use std::sync::{Arc, Mutex};
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let current_ambient = Arc::new(Mutex::new(Some(json!({
+            "catalog_revision": "rev_v1",
+            "ambient": "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction v1(args:{text:string;});\n}\n",
+            "truncated": false
+        }))));
+        let calls_for_route = Arc::clone(&calls);
+        let payload_for_route = Arc::clone(&current_ambient);
+
+        let app = Router::new()
+            .route(
+                AMBIENT_PATH,
+                get(move |headers: HeaderMap| {
+                    let calls = Arc::clone(&calls_for_route);
+                    let payload = Arc::clone(&payload_for_route);
+                    async move {
+                        let auth = headers
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        calls.lock().unwrap().push(auth);
+                        match payload.lock().unwrap().clone() {
+                            Some(body) => Json(body).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/exec",
+                post(|| async { Json(json!({"ok": true, "result": 42, "logs": []})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let executor_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (model_url, bodies) = model_server(None).await;
+        let brain = brain_with(&model_url, &executor_url, None).await;
+
+        let latest_instructions = || {
+            let bodies = bodies.lock().unwrap();
+            developer_texts(bodies.last().unwrap())
+                .into_iter()
+                .find(|text| text.contains(&crate::prompt::base(false)))
+                .expect("developer instructions")
+        };
+
+        // 1. A steer on a brand-new thread returns 409, makes zero /ambient calls,
+        //    and leaves the thread unpinned so Turn 1 still fetches /ambient.
+        let thread = "slack:T:C:ambient-lifecycle";
+        let (tok1, _) = brain.token(thread, now() - 30);
+        let (status, _) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_steer_empty",
+                    "steer": true,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "steer"}]}},
+                    "tool_token": tok1,
+                }),
+            )
+            .await;
+        assert_eq!(status, 409);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "steer=true must not fetch /ambient"
+        );
+        assert_eq!(
+            brain.sessions.resolve(thread).await.unwrap().system_prompt,
+            None,
+            "rejected steer must not pin system_prompt"
+        );
+
+        // 2. Turn 1 fetches /ambient once with the turn token and pins it.
+        let (status, body) = brain.submit(thread, "exe_1", Some(&tok1)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            events(&brain, thread, "exe_1")
+                .await
+                .contains("The answer is 42.")
+        );
+        assert_eq!(*calls.lock().unwrap(), vec![format!("Bearer {tok1}")]);
+        let turn1_instructions = latest_instructions();
+        assert!(turn1_instructions.contains("---\n\n[Available connectors]\n"));
+        assert!(turn1_instructions.contains("function v1(args:{text:string;});"));
+        let pinned_in_store = brain
+            .sessions
+            .resolve(thread)
+            .await
+            .unwrap()
+            .system_prompt
+            .expect("pinned in SessionIds");
+        assert!(pinned_in_store.contains("function v1(args:{text:string;});"));
+
+        // 3. Simulate executor catalog hot-reload; Turn 2 makes zero /ambient calls
+        //    and sends 100% identical system instructions (KV cache stability).
+        *current_ambient.lock().unwrap() = Some(json!({
+            "catalog_revision": "rev_v2",
+            "ambient": "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction v2_reloaded(args:{});\n}\n",
+            "truncated": false
+        }));
+        let (tok2, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_2", Some(&tok2)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            events(&brain, thread, "exe_2")
+                .await
+                .contains("The answer is 42.")
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let turn2_instructions = latest_instructions();
+        assert_eq!(turn2_instructions, turn1_instructions);
+        assert!(!turn2_instructions.contains("v2_reloaded"));
+
+        // 4. tool_token: None makes zero /ambient calls and injects no catalog.
+        let tokenless = "slack:T:C:ambient-tokenless";
+        let (status, body) = brain.submit(tokenless, "exe_nt1", None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            events(&brain, tokenless, "exe_nt1")
+                .await
+                .contains("The answer is 42.")
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(
+            !latest_instructions().contains("---\n\n[Available connectors]\n"),
+            "{}",
+            latest_instructions()
+        );
+
+        // 5. Rolling deploy 404 on Turn 1 degrades gracefully and pins absence so
+        //    Turn 2 keeps Turn 1's prompt even after executor upgrades to 200 OK.
+        *current_ambient.lock().unwrap() = None;
+        let rolling = "slack:T:C:ambient-rolling";
+        let (tok_r1, _) = brain.token(rolling, now());
+        let (status, body) = brain.submit(rolling, "exe_r1", Some(&tok_r1)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            events(&brain, rolling, "exe_r1")
+                .await
+                .contains("The answer is 42.")
+        );
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        let rolling_t1 = latest_instructions();
+        assert!(
+            !rolling_t1.contains("---\n\n[Available connectors]\n"),
+            "{rolling_t1}"
+        );
+
+        *current_ambient.lock().unwrap() = Some(json!({
+            "catalog_revision": "rev_v3",
+            "ambient": "// tools.late — Late\ndeclare module \"tools.late\"{\nfunction late();\n}\n",
+            "truncated": false
+        }));
+        let (tok_r2, _) = brain.token(rolling, now());
+        let (status, body) = brain.submit(rolling, "exe_r2", Some(&tok_r2)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            events(&brain, rolling, "exe_r2")
+                .await
+                .contains("The answer is 42.")
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            2,
+            "Turn 2 must not re-fetch /ambient after Turn 1 pinned 404 absence"
+        );
+        assert_eq!(latest_instructions(), rolling_t1);
     }
 }
