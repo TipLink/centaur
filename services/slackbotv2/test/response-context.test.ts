@@ -125,6 +125,22 @@ describe('reasoningForModel', () => {
     }
   })
 
+  test('validates Gemini 3 Flash Preview efforts on Nanocode', () => {
+    for (const model of [
+      'gemini-3-flash-preview',
+      'google/gemini-3-flash-preview',
+      'antigravity/gemini-3-flash-preview'
+    ]) {
+      for (const effort of ['low', 'medium', 'high']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
+      }
+      for (const effort of ['none', 'minimal', 'xhigh', 'max', 'ultra']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
+      }
+      expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
+    }
+  })
+
   test('forwards Claude Code effort levels and rejects Codex-only efforts', () => {
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       for (const model of ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
@@ -264,6 +280,7 @@ describe('modelDisplayName', () => {
     expect(modelDisplayName('neon')).toBe('Gemini 4 Neon')
     expect(modelDisplayName('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen')
     expect(modelDisplayName('hydrogen')).toBe('Gemini 4 Hydrogen')
+    expect(modelDisplayName('gemini-3-flash-preview')).toBe('Gemini 3 Flash Preview')
     expect(modelDisplayName('gemini-2.5-pro')).toBe('Gemini 2.5 Pro')
   })
 
