@@ -99,10 +99,10 @@ index d5d048dfa93e69dbaff1d29318b26ee8d9ed13ea..168317d4b20cf0d1c097c642a52cea44
          json!({"source": "agent", "event": {"seq": 1, "type": kind, "payload": payload}})
      }
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 1da94811c5e5498283a6ef8b69454cac0d2bbdd3..f9bfa6d003728add8745b37329da8b710f3a4331 100644
+index 3dd0a632d3fb59fab4b05720c42dd817b348e24b..9ab548daddf2d174734f586c88909058bc98a667 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -972,8 +972,17 @@ mod tests {
+@@ -979,8 +979,17 @@ mod tests {
              brain.submit_body(thread, turn.clone()).await.1["created"],
              true
          );
@@ -121,7 +121,7 @@ index 1da94811c5e5498283a6ef8b69454cac0d2bbdd3..f9bfa6d003728add8745b37329da8b71
          let (first, rest) = stream.split_once("\n\n").unwrap();
          assert!(first.contains("event: session.user_message"));
          assert!(
-@@ -1011,6 +1020,7 @@ mod tests {
+@@ -1018,6 +1027,7 @@ mod tests {
                  .collect::<Vec<_>>()
          };
          let ids = event_ids(&stream);
@@ -129,7 +129,7 @@ index 1da94811c5e5498283a6ef8b69454cac0d2bbdd3..f9bfa6d003728add8745b37329da8b71
          assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
          let replay = events_after(&brain, thread, "exe_1", ids[0]).await;
          assert_eq!(event_ids(&replay), ids[1..]);
-@@ -1076,9 +1086,14 @@ mod tests {
+@@ -1083,9 +1093,14 @@ mod tests {
                  .send()
                  .await
                  .unwrap();
@@ -146,20 +146,10 @@ index 1da94811c5e5498283a6ef8b69454cac0d2bbdd3..f9bfa6d003728add8745b37329da8b71
                      let chunk = response.chunk().await.unwrap().unwrap();
                      stream.push_str(std::str::from_utf8(&chunk).unwrap());
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc2ca2042a 100644
+index 66f8a99606ac132bb5f371b32afd19d4cf537ac6..9770ff23fe8527c1c085e595281602ad75de8044 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -20,7 +20,8 @@ use nanocode::{
-     backend::Prompt,
-     claude::{ClaudeEnvironment, ClaudeTools},
-     durability::{
--        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlStatement, TurnStatus,
-+        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlAccess, SqlStatement,
-+        TurnStatus,
-     },
-     http,
-     session_host::{
-@@ -751,6 +752,34 @@ impl Thread {
+@@ -943,6 +943,34 @@ impl Thread {
          if self.capture_transcripts && !goal_text.trim().is_empty() {
              metadata["trace_input"] = json!(otel::bounded_span_value(goal_text.trim()));
          }
@@ -194,7 +184,7 @@ index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc
          let submission = Submission {
              request_id: request_id.to_owned(),
              prompt,
-@@ -798,34 +827,17 @@ impl Thread {
+@@ -990,34 +1018,17 @@ impl Thread {
                  MovedQueued::Moved
              );
          }
@@ -238,14 +228,15 @@ index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc
          Ok(SubmitOutcome {
              status: record.state.as_str(),
              created: true,
-@@ -931,12 +943,15 @@ impl Thread {
-             .page(after, PAGE_LIMIT)
-             .await
-             .map_err(|error| error.to_string())?;
+@@ -1123,13 +1134,16 @@ impl Thread {
+         // a crash could take back.
+         let durable = *self.wake.borrow();
+         let complete = page.events.iter().all(|event| event.seq <= durable);
 -        let events = page
 +        let mut events = page
              .events
              .into_iter()
+             .filter(|event| event.seq <= durable)
              .map(|event| event.expanded(&self.session_id))
              .collect::<Result<Vec<_>, _>>()
              .map_err(|error| error.to_string())?;
@@ -254,8 +245,8 @@ index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc
 +            .map_err(|error| error.to_string())?;
          Ok(Page {
              session_id: self.session_id.clone(),
-             next_cursor: page.next_cursor,
-@@ -1379,6 +1394,62 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
+             next_cursor: events.last().map_or(after, |event| event.seq),
+@@ -1556,6 +1570,62 @@ async fn last_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
      }
  }
  
@@ -315,23 +306,37 @@ index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc
 +    Ok(())
 +}
 +
- // The SDK lists a session only after its first checkpoint. SessionLog
- // already holds the accepted prompt and its effective settings before that,
- // even if the process exits before the driver starts.
-@@ -2185,6 +2256,53 @@ mod tests {
+ // SessionLog holds the first accepted turn's effective settings even before
+ // a driver starts or when reopening a pre-SqlGates SessionLog thread.
+ async fn first_settings(
+@@ -2362,6 +2432,67 @@ mod tests {
          }
      }
  
 +    #[test]
 +    fn committed_input_survives_reopen_without_a_second_append() {
-+        let runtime = nanocode_executor::Builder::new_multi_thread()
-+            .enable_all()
-+            .build()
-+            .unwrap();
-+        runtime.block_on(async {
-+            let logs = thread_logs(None).await.unwrap();
-+            let open =
-+                |id: &str| ThreadLog::new(Arc::clone(&logs.sql), id.to_owned(), &logs.migrated);
++        run_on_executor(async {
++            let dir = tempfile::tempdir().unwrap();
++            let storage = test_storage(&dir.path().join("committed.sqlite")).await;
++            let open = |id: &str| {
++                ThreadLog::new(
++                    Arc::clone(&storage.sql),
++                    id.to_owned(),
++                    &storage.session_log_migrated,
++                )
++            };
++            let submission = |id: &str, thinking: Thinking| Submission {
++                request_id: id.to_owned(),
++                prompt: Prompt::new(id),
++                hand: None,
++                metadata: to_raw_value(&json!({
++                    "session": {
++                        "model": parse_model("claude-fable-5-2").unwrap(),
++                        "thinking": thinking,
++                    }
++                }))
++                .unwrap(),
++            };
 +            let mut turn = submission("same-id", Thinking::Medium);
 +            let input = json!({"type":"session.user_message","payload":{"text":"original"}});
 +            turn.metadata =
@@ -371,4 +376,4 @@ index 0211ad8b3aab4f6b604ea33a4ac66e4fc6842948..32fbdf91e203b23768da0943404e20cc
 +
      #[test]
      fn retired_restricted_threads_cannot_resume_as_ordinary_sessions() {
-         let runtime = nanocode_executor::Builder::new_multi_thread()
+         run_on_executor(async {

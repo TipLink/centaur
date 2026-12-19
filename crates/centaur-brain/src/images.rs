@@ -446,6 +446,7 @@ mod tests {
             Arc::new(Fixed(Some(Running {
                 request_id: "run".into(),
                 token,
+                bot_token: None,
                 hands_token: None,
             })))
         };
@@ -526,7 +527,7 @@ mod tests {
 
     #[test]
     fn the_request_replaces_the_view_including_for_empty_or_partial_replays() {
-        let mut body = json!({"model":"gpt-6.3-astra","store":false,"parallel_tool_calls":true,
+        let mut body = json!({"model":"gpt-6.3-astra","store":false,"parallel_tool_calls":false,
             "input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":SAMPLE}]}]});
         let mut view = None;
         let mut compact = body["input"].clone();
@@ -537,7 +538,7 @@ mod tests {
         assert!(capture(&to_raw_value(&compact).unwrap()).is_none());
         for key in ["previous_response_id", "compaction_trigger", "input"] {
             let bytes = nanocode_zstd::compress(&serde_json::to_vec(&body).unwrap(), 3).unwrap();
-            crate::worker::lite_body(&bytes, true, Some(&mut view)).unwrap();
+            crate::worker::astra_body(&bytes, true, Some(&mut view)).unwrap();
             assert!(view.is_some());
             let mut other = body.clone();
             other[key] = if key == "input" {
@@ -545,7 +546,7 @@ mod tests {
             } else {
                 json!("previous")
             };
-            crate::worker::lite_body(&serde_json::to_vec(&other).unwrap(), false, Some(&mut view))
+            crate::worker::astra_body(&serde_json::to_vec(&other).unwrap(), false, Some(&mut view))
                 .unwrap();
             assert!(view.is_none());
         }

@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1b449d18436810beadbf7fbc2f0754a4c0521d40..663fb59846b6155a10ab9872a8ba77c8afa16899 100644
+index 7fe1fcae51ab689b7acb77d08653829a1479e18e..ea744313b80b307d2a7b4cefa316ef2757688c25 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -698,6 +698,7 @@ dependencies = [
+@@ -683,6 +683,7 @@ dependencies = [
   "axum",
   "chrono",
   "clap",
@@ -11,7 +11,7 @@ index 1b449d18436810beadbf7fbc2f0754a4c0521d40..663fb59846b6155a10ab9872a8ba77c8
   "hex",
   "http",
 diff --git a/crates/centaur-company-context/Cargo.toml b/crates/centaur-company-context/Cargo.toml
-index 3b14d210ffe45fd66d2232aa4ce0c711a0293394..e3086bfe5a886b6a90444c3cf6903f0b59f810b4 100644
+index 8f85a08ff4e0f6325d88eb11da50eb5de9e6a04f..f604167e427da9def5432ef38ba5dfce0ffc986a 100644
 --- a/crates/centaur-company-context/Cargo.toml
 +++ b/crates/centaur-company-context/Cargo.toml
 @@ -11,6 +11,7 @@ anyhow = "1"

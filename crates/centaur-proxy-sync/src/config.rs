@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ApiError,
     models::{AppState, ProxyRecord},
-    tokens::{append_codemode_sandbox_token, append_sandbox_token},
+    tokens::{append_centaur_id_tokens, append_codemode_sandbox_token, append_sandbox_token},
 };
 
 pub(crate) async fn build_config(
@@ -17,6 +17,7 @@ pub(crate) async fn build_config(
 ) -> Result<Config, ApiError> {
     let mut config = assemble_config(state, proxy).await?;
     append_sandbox_token(state, proxy, &mut config, now).await?;
+    append_centaur_id_tokens(state, proxy, &mut config, now)?;
     Ok(config)
 }
 
@@ -30,6 +31,7 @@ pub(crate) async fn build_codemode_config(
 ) -> Result<Config, ApiError> {
     let mut config = assemble_config(state, proxy).await?;
     append_codemode_sandbox_token(state, proxy, claims, &mut config, now).await?;
+    append_centaur_id_tokens(state, proxy, &mut config, now)?;
     Ok(config)
 }
 

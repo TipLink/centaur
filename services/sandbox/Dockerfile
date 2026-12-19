@@ -43,7 +43,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     && pip3 install --break-system-packages --no-compile \
     python-docx==1.2.0 lxml==6.2.1 docx-revisions==0.1.5 \
     matplotlib==3.11.2 numpy==2.5.5 pandas==3.1.2 \
-    python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==1.28.2 mammoth==1.13.0 \
+    python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==2.2 mammoth==1.13.1 \
     faster-whisper \
     asyncpg==0.32.0 \
     boto3>=1.40.0 \
@@ -59,7 +59,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     "githubkit>=0.16.1" \
     pysocks>=1.7.1 \
     rich>=13.0.0 \
-    slack-sdk==3.48.0 \
+    slack-sdk==3.50.0 \
     tomli-w==1.2.0 \
     && find /usr/local/lib/python3.12 /usr/lib/python3 -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
@@ -90,15 +90,19 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
 RUN useradd -m -s /bin/bash -u 1001 agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
 
-ARG CLAUDE_CODE_VERSION=2.1.334
+ARG CLAUDE_CODE_VERSION=2.1.340
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
 ARG CODEX_VERSION=0.177.4
 ARG PI_CODING_AGENT_VERSION=1.10.0
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
+# The pinned Hermes checkout pins certifi 2026.5.20, which still trusts the
+# emSign roots removed in 2026.10.18 (CVE-2026-144304). Override it until the
+# Hermes pin moves to a release that ships a fixed certifi.
+ARG HERMES_CERTIFI_VERSION=2026.11.20
 ARG NUSHELL_VERSION=0.117.0
-ARG KUBECTL_VERSION=v1.37.3
+ARG KUBECTL_VERSION=v1.37.4
 ARG KACHE_VERSION=v0.28.1
 # Bootstrap pnpm for agents working in JS monorepos. The exact baked version
 # doesn't constrain repos: when a repo's `packageManager` field declares a
@@ -178,6 +182,8 @@ RUN git init /opt/hermes-agent \
     && git -C /opt/hermes-agent checkout --detach FETCH_HEAD \
     && python3 -m venv /opt/hermes \
     && /opt/hermes/bin/pip install --no-cache-dir --editable /opt/hermes-agent \
+    && /opt/hermes/bin/pip install --no-cache-dir "certifi==${HERMES_CERTIFI_VERSION}" \
+    && /opt/hermes/bin/python3 -c "import certifi, sys; sys.exit(certifi.__version__ != '${HERMES_CERTIFI_VERSION}')" \
     && rm -rf /opt/hermes-agent/.git \
     && ln -s /opt/hermes/bin/hermes /usr/local/bin/hermes \
     && hermes version
@@ -207,9 +213,9 @@ WORKDIR /home/agent
 ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin:/home/agent/.bun/bin:${PATH}"
 
 ARG FOUNDRY_VERSION=v1.10.1
-ARG AMP_CLI_VERSION=0.0.1796227245-g2b8106
+ARG AMP_CLI_VERSION=0.0.1796817645-g356eb0
 ARG BUN_VERSION=bun-v1.4.5
-ARG UV_VERSION=0.13.12
+ARG UV_VERSION=0.13.13
 ARG OMP_VERSION=19.6.1
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
@@ -226,7 +232,7 @@ RUN --mount=type=cache,target=/home/agent/.cargo/registry,uid=1001,gid=1001,shar
     --mount=type=cache,target=/home/agent/.cargo/git,uid=1001,gid=1001,sharing=locked \
     --mount=type=cache,target=/home/agent/.cache/kache-install-target,uid=1001,gid=1001,sharing=locked \
     CARGO_TARGET_DIR=/home/agent/.cache/kache-install-target \
-    cargo install --git https://github.com/kunobi-ninja/kache --tag "${KACHE_VERSION}" --locked kache \
+    cargo +stable install --git https://github.com/kunobi-ninja/kache --tag "${KACHE_VERSION}" --locked kache \
     && kache --version
 RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh \
     && uv --version | grep -F "uv ${UV_VERSION} "
@@ -270,11 +276,11 @@ RUN set -eux; \
     amp --version >/dev/null
 
 # ── agent-browser: download Chrome binary (runs as agent, deps already installed) ─
-# Pinned to Chrome for Testing Stable 159.0.8154.59, which includes the fix for CVE-2026-147913
-# (earlier pins covered CVE-2026-134401, CVE-2026-130963, CVE-2026-126846, CVE-2026-125350, and
-# CVE-2026-121030, -121035, -121071, -121189).
+# Pinned to Chrome for Testing Stable 159.0.8154.112, which includes the fix for CVE-2026-155242
+# (earlier pins covered CVE-2026-153100, CVE-2026-147913, CVE-2026-134401, CVE-2026-130963,
+# CVE-2026-126846, CVE-2026-125350, and CVE-2026-121030, -121035, -121071, -121189).
 # agent-browser discovers the browser at ~/.agent-browser/browsers/chrome-<version>.
-ARG CHROME_FOR_TESTING_VERSION=159.0.8154.59
+ARG CHROME_FOR_TESTING_VERSION=159.0.8154.112
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
       set -eux; \
       dest="$HOME/.agent-browser/browsers/chrome-${CHROME_FOR_TESTING_VERSION}"; \

@@ -1,0 +1,968 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1288fec13fc47fa3b71df47026376b1f1c95cb54..b193f4d912ceed3f8b330325c5bed36b1d7877e6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -617,6 +617,7 @@ dependencies = [
+  "nanocode-store-sql",
+  "nanocode-store-sqlite",
+  "nanocode-types-core",
++ "nanocode-zstd",
+  "opentelemetry",
+  "opentelemetry_sdk",
+  "reqwest",
+diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
+index a1fc6e8c1d15eb988b6347001a50e681358ee681..07edb7c2db950a1b9c06ab88dbc4bfaee239f8bf 100644
+--- a/crates/centaur-brain/Cargo.toml
++++ b/crates/centaur-brain/Cargo.toml
+@@ -23,13 +23,14 @@ nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c
+ nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
++nanocode-zstd = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ opentelemetry.workspace = true
+ opentelemetry_sdk.workspace = true
+ reqwest.workspace = true
+ # Enables rustls `prefer-post-quantum` so reqwest/sqlx TLS leads with X25519MLKEM768.
+ rustls.workspace = true
+ serde.workspace = true
+-serde_json.workspace = true
++serde_json = { workspace = true, features = ["raw_value"] }
+ sqlx.workspace = true
+ tempfile.workspace = true
+ time.workspace = true
+diff --git a/crates/centaur-brain/src/astra.rs b/crates/centaur-brain/src/astra.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..64956b742beeebc7aea8ec3587ab2be87ad02d31
+--- /dev/null
++++ b/crates/centaur-brain/src/astra.rs
+@@ -0,0 +1,463 @@
++//! The subscription proxy's stateless Responses envelope for Astra Fast.
++use centaur_codemode_protocol::tools;
++use serde::Deserialize;
++use serde_json::{
++    Value, json,
++    value::{RawValue, to_raw_value},
++};
++use std::{
++    collections::BTreeMap,
++    sync::{Arc, LazyLock},
++};
++type Error = Box<dyn std::error::Error + Send + Sync>;
++
++fn subagent_definitions() -> &'static [nanocode::oai::ToolDefinition] {
++    static DEFS: LazyLock<Vec<nanocode::oai::ToolDefinition>> = LazyLock::new(|| {
++        struct Collect(Vec<nanocode::oai::ToolDefinition>);
++        impl nanocode::backend::ToolCollection for Collect {
++            type Error = std::convert::Infallible;
++            fn add_shared_tool(
++                mut self,
++                tool: Arc<dyn nanocode::backend::Tool>,
++            ) -> Result<Self, Self::Error> {
++                self.0.push(tool.definition());
++                Ok(self)
++            }
++            fn add_shared_tools(
++                mut self,
++                tools: impl IntoIterator<Item = Arc<dyn nanocode::backend::Tool>>,
++            ) -> Result<Self, Self::Error> {
++                self.0.extend(tools.into_iter().map(|t| t.definition()));
++                Ok(self)
++            }
++        }
++        let (registry, _control, _updates) = nanocode::subagents::channel(1);
++        registry.set_parent_resolver(Arc::new(|_| None));
++        let model: nanocode::ModelSelection = "gpt-6.3-astra".parse().expect("valid Astra63 model");
++        let handle = nanocode::backend::AgentHandle::new(
++            "astra",
++            model,
++            Arc::new(nanocode::backend::CrossHarnessOnly),
++        );
++        let Ok(Collect(defs)) =
++            nanocode::subagents::install_tools(Collect(Vec::new()), handle, Arc::clone(&registry));
++        defs
++    });
++    &DEFS
++}
++
++fn definitions(
++    with_hand: bool,
++    credential_selector: bool,
++    with_subagents: bool,
++) -> Vec<nanocode::oai::ToolDefinition> {
++    // Match the SDK's direct-tool order and canonicalization in both the Lite
++    // inventory and ordinary requests.
++    let mut specs = tools::specs_for(credential_selector);
++    if with_hand {
++        specs.push(crate::hands::checkout_spec());
++    }
++    let mut defs: Vec<nanocode::oai::ToolDefinition> = specs
++        .into_iter()
++        .map(|s| nanocode::oai::ToolDefinition::function(s.name, s.description, s.input_schema))
++        .collect();
++    defs.push(nanocode::codex_tools::extensions::definition(
++        "update_up_next",
++    ));
++    if with_subagents {
++        defs.extend_from_slice(subagent_definitions());
++    }
++    defs.sort_unstable_by(|a, b| a.name().cmp(b.name()));
++    nanocode::oai::responses::canonicalize_tool_definitions(defs)
++}
++
++// The pinned SDK has no ordinary-format override for native Astra. Accept only
++// the stateless HTTPS shape with the registered direct tools. Preserve
++// input items as raw JSON, including nested schemas, large numbers and text.
++pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
++    let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(body)?;
++    let take = |name: &str| fields.get(name).map(|v| v.get());
++    if take("model") != Some(r#""gpt-6.3-astra""#)
++        || take("store") != Some("false")
++        || take("stream") != Some("true")
++        || take("parallel_tool_calls") != Some("false")
++        || fields.contains_key("previous_response_id")
++        || fields.contains_key("tools")
++    {
++        return Err("unexpected Astra request".into());
++    }
++    let mut reasoning: BTreeMap<&str, &RawValue> =
++        serde_json::from_str(take("reasoning").ok_or("missing reasoning")?)?;
++    if reasoning.remove("context").map(|v| v.get()) != Some(r#""all_turns""#) {
++        return Err("unexpected reasoning context".into());
++    }
++    let input: Vec<&RawValue> = serde_json::from_str(take("input").ok_or("missing input")?)?;
++    let (first, rest) = input.split_first().ok_or("empty input")?;
++    let received: Value = serde_json::from_str(first.get())?;
++    let declared = received["tools"][0]["tools"].as_array();
++    let has = |name: &str| declared.is_some_and(|items| items.iter().any(|t| t["name"] == name));
++    let with_hand = has(crate::hands::CHECKOUT);
++    let with_subagents = has("spawn_agent");
++    let credential_selector = declared.is_some_and(|items| {
++        items.iter().any(|t| {
++            t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
++        })
++    });
++    let functions = definitions(with_hand, credential_selector, with_subagents);
++    let inventory = json!({
++        "id": received["id"], "type": "additional_tools", "role": "developer",
++        "tools": [{"type":"namespace", "name":"functions", "description":"", "tools":functions}]
++    });
++    // Sessions can replay a previous tool schema. Keep their established
++    // Lite request intact until the SDK supplies the current inventory.
++    if received["id"].is_string() && received != inventory {
++        return Ok(None);
++    }
++    if !received["id"].is_string() {
++        return Err("unexpected direct tools".into());
++    }
++    #[derive(Deserialize)]
++    struct Item {
++        #[serde(rename = "type")]
++        kind: Option<String>,
++    }
++    for item in rest {
++        match serde_json::from_str::<Item>(item.get())?.kind.as_deref() {
++            // A remote compaction needs the SDK's original beta headers.
++            Some("compaction_trigger") => return Ok(None),
++            Some("additional_tools") => {
++                return Err("additional tool declarations in history".into());
++            }
++            _ => {}
++        }
++    }
++    let parallel = RawValue::from_string("true".into())?;
++    let tools = to_raw_value(&functions)?;
++    let input = to_raw_value(rest)?;
++    let reasoning = to_raw_value(&reasoning)?;
++    fields.insert("parallel_tool_calls", &parallel);
++    fields.insert("tools", &tools);
++    fields.insert("input", &input);
++    fields.insert("reasoning", &reasoning);
++    Ok(Some(serde_json::to_vec(&fields)?))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use nanocode::oai::{
++        ContentItem, MessageRole, Model, ModelConfig, ResponseItem, ResponsesTransport,
++        responses::{RenderTemplate, RequestProfile, ResponseHistory, ResponsesInput},
++    };
++
++    #[test]
++    fn ordinary_preserves_declared_tools_and_parallelism() {
++        for with_hand in [false, true] {
++            for credential_selector in [false, true] {
++                for with_subagents in [false, true] {
++                    check_wire(with_hand, credential_selector, with_subagents);
++                }
++            }
++        }
++    }
++
++    fn check_wire(with_hand: bool, credential_selector: bool, with_subagents: bool) {
++        let mut cfg = ModelConfig::for_sim(Model::Astra63);
++        cfg.responses_transport = ResponsesTransport::Https;
++        cfg.store_responses = false;
++        cfg.service_tier = nanocode::ServiceTier::Fast;
++        cfg.thinking = nanocode::Thinking::High;
++
++        let mut inventory = ResponseItem::additional_tools(definitions(
++            with_hand,
++            credential_selector,
++            with_subagents,
++        ));
++        inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
++        let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
++        let template =
++            RenderTemplate::resolve(&cfg, cfg.model, cfg.thinking, cfg.service_tier, &profile)
++                .unwrap();
++        let history = ResponseHistory::new(vec![
++            ResponseItem::message(
++                MessageRole::User,
++                [ContentItem::input_text("Read the report")],
++            ),
++            serde_json::from_value(json!({
++                "type": "function_call",
++                "name": "centaur_execute",
++                "arguments": "{}",
++                "call_id": "call_a"
++            }))
++            .unwrap(),
++            serde_json::from_value(json!({
++                "type": "function_call_output",
++                "call_id": "call_a",
++                "output": "additional_tools: parallel_tool_calls"
++            }))
++            .unwrap(),
++        ]);
++        let raw = template
++            .render(
++                ResponsesInput::history(profile.prefix(), &history, None),
++                None,
++                1,
++            )
++            .unwrap();
++        let parsed_lite: Value = serde_json::from_str(&raw).unwrap();
++        assert_eq!(parsed_lite["parallel_tool_calls"], json!(false));
++
++        let mut expected = parsed_lite;
++        let inventory = expected["input"].as_array_mut().unwrap().remove(0);
++        expected["tools"] = inventory["tools"][0]["tools"].clone();
++        expected["parallel_tool_calls"] = json!(true);
++        expected["reasoning"]
++            .as_object_mut()
++            .unwrap()
++            .remove("context");
++        let result = ordinary(raw.as_bytes()).unwrap().unwrap();
++        assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), expected);
++        assert_eq!(
++            expected["tools"].as_array().unwrap().len(),
++            4 + usize::from(with_hand) + if with_subagents { 8 } else { 0 }
++        );
++        let compressed = nanocode_zstd::compress(raw.as_bytes(), 3).unwrap();
++        let converted_zstd = crate::worker::astra_body(&compressed, true)
++            .unwrap()
++            .unwrap();
++        let decompressed = nanocode_zstd::StreamingDecoder::default()
++            .decompress_reuse(&converted_zstd, Default::default(), None)
++            .unwrap();
++        assert_eq!(
++            serde_json::from_slice::<Value>(&decompressed).unwrap(),
++            expected
++        );
++
++        let mut duplicate = inventory.clone();
++        duplicate["tools"][0]["tools"][0] = inventory["tools"][0]["tools"][1].clone();
++        let mut changed = inventory.clone();
++        changed["tools"][0]["tools"][0]["parameters"] = json!({});
++        // Simulate a pre-bab08ca22d checkpointed session without `update_up_next`:
++        // it must stay on Lite (`Ok(None)`) without rewriting or failing.
++        let mut without_up_next = inventory.clone();
++        without_up_next["tools"][0]["tools"]
++            .as_array_mut()
++            .unwrap()
++            .retain(|t| t["name"] != "update_up_next");
++        for input in [
++            json!([changed]),
++            json!([duplicate]),
++            json!([without_up_next]),
++            json!([inventory, {"type": "compaction_trigger"}]),
++        ] {
++            let mut lite: Value = serde_json::from_str(&raw).unwrap();
++            lite["input"] = input;
++            let body = serde_json::to_vec(&lite).unwrap();
++            assert!(ordinary(&body).unwrap().is_none());
++            assert!(crate::worker::astra_body(&body, false).unwrap().is_none());
++        }
++        for (k, v) in [
++            ("store", json!(true)),
++            ("parallel_tool_calls", json!(true)),
++            ("model", json!("gpt-6.2-astra")),
++            ("previous_response_id", json!("old")),
++            ("tools", json!([])),
++            ("input", json!([inventory, inventory])),
++        ] {
++            let mut invalid: Value = serde_json::from_str(&raw).unwrap();
++            invalid[k] = v;
++            assert!(ordinary(&serde_json::to_vec(&invalid).unwrap()).is_err());
++        }
++    }
++
++    #[test]
++    fn ordinary_accepts_live_nanocode_astra63_request_shape() {
++        use nanocode::{
++            CodexHarness, ModelSelection, Nanocode, OpenAi, ServiceTier, Thinking, Tools, http,
++            oai::{OpenAiAuth, transport::ResponsesTransport},
++            tool_contract::{Tool, ToolCallFuture, ToolContext, ToolInput, ToolOutput, ToolResult},
++            tools::ToolExposure,
++        };
++        use std::sync::Mutex;
++
++        struct NoopTool(nanocode::tool_contract::ToolDefinition);
++        impl Tool for NoopTool {
++            fn definition(&self) -> nanocode::tool_contract::ToolDefinition {
++                self.0.clone()
++            }
++            fn execute<'life0, 'life1, 'async_trait>(
++                &'life0 self,
++                _input: ToolInput,
++                _ctx: ToolContext<'life1>,
++            ) -> ToolCallFuture<'async_trait, ToolResult>
++            where
++                'life0: 'async_trait,
++                'life1: 'async_trait,
++                Self: 'async_trait,
++            {
++                Box::pin(async { Ok(ToolOutput::text("ok")) })
++            }
++        }
++
++        struct CaptureLayer(Arc<Mutex<Vec<(bool, Vec<u8>)>>>);
++        impl http::Layer for CaptureLayer {
++            fn send<'a>(
++                &'a self,
++                request: http::Request,
++                next: http::Next<'a>,
++            ) -> http::BoxFuture<'a, Result<http::Response, http::Error>> {
++                let captured = Arc::clone(&self.0);
++                Box::pin(async move {
++                    let is_lite = request
++                        .headers
++                        .get("x-openai-internal-codex-responses-lite")
++                        .is_some_and(|v| v.as_bytes() == b"true");
++                    let compressed = request
++                        .headers
++                        .get("content-encoding")
++                        .is_some_and(|v| v.as_bytes() == b"zstd");
++                    let raw = request.body.collect().await?;
++                    let body = if compressed {
++                        nanocode_zstd::StreamingDecoder::default()
++                            .decompress_reuse(&raw, Default::default(), None)
++                            .map_err(|e| http::Error::new(e.to_string()))?
++                    } else {
++                        raw.to_vec()
++                    };
++                    captured.lock().unwrap().push((is_lite, body));
++                    let mut forwarded = request;
++                    forwarded.body = raw.into();
++                    next.send(forwarded).await
++                })
++            }
++        }
++
++        let rt = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        let (base, server) = rt.block_on(async {
++            use axum::{Router, response::IntoResponse, routing::post};
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let base = format!("http://{}", listener.local_addr().unwrap());
++            let app = Router::new().fallback(post(|| async {
++                let sse = concat!(
++                    "event: response.output_item.done\n",
++                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ready\"}]}}\n\n",
++                    "event: response.completed\n",
++                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ready\"}]}],\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":12}}}\n\n",
++                );
++                ([("content-type", "text/event-stream")], sse).into_response()
++            }));
++            let handle = tokio::spawn(async move { axum::serve(listener, app).await });
++            (base, handle)
++        });
++        let _server_thread = std::thread::spawn(move || {
++            let _ = rt.block_on(server);
++        });
++
++        nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let captured = Arc::new(Mutex::new(Vec::new()));
++                let openai = OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
++                    .api_base_url(&base)
++                    .http_layer(CaptureLayer(Arc::clone(&captured)))
++                    .transport(ResponsesTransport::Https)
++                    .websocket_warmup(false)
++                    .build()
++                    .unwrap();
++
++                let mut tools = Tools::builder()
++                    .without_defaults()
++                    .exposure(ToolExposure::DirectOnly);
++                for mut spec in tools::specs_for(true) {
++                    tools =
++                        tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
++                            spec.name,
++                            spec.description,
++                            std::mem::take(&mut spec.input_schema),
++                        )));
++                }
++                let checkout = crate::hands::checkout_spec();
++                tools = tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
++                    checkout.name,
++                    checkout.description,
++                    checkout.input_schema,
++                )));
++                let model: ModelSelection = "gpt-6.3-astra".parse().unwrap();
++                let runtime = Nanocode::builder()
++                    .openai(
++                        CodexHarness::new(openai)
++                            .direct_subagents(true)
++                            .configure(|b| {
++                                Ok(b.service_tier(ServiceTier::Fast)
++                                    .additional_instructions(Arc::<str>::from("test instructions")))
++                            }),
++                    )
++                    .tools(tools.build().unwrap())
++                    .without_cua()
++                    .runner_management(false)
++                    .thinking(Thinking::High)
++                    .build_async()
++                    .await
++                    .unwrap();
++
++                let (agent, _events) = runtime
++                    .spawn()
++                    .harness_model(model)
++                    .thinking(Thinking::High)
++                    .build()
++                    .await
++                    .unwrap();
++                agent
++                    .prompt("turn one")
++                    .await
++                    .unwrap()
++                    .result()
++                    .await
++                    .unwrap();
++                agent
++                    .prompt("turn two")
++                    .await
++                    .unwrap()
++                    .result()
++                    .await
++                    .unwrap();
++
++                let requests = captured.lock().unwrap().clone();
++                assert_eq!(requests.len(), 2);
++                let mut converted_tools = Vec::new();
++                let mut cache_keys = Vec::new();
++                for (is_lite, body) in &requests {
++                    assert!(is_lite, "Astra63 SDK request must carry Lite header");
++                    let raw_json: Value = serde_json::from_slice(body).unwrap();
++                    assert_eq!(raw_json["parallel_tool_calls"], json!(false));
++                    assert_eq!(raw_json["service_tier"], json!("priority"));
++
++                    let rewritten = crate::worker::astra_body(body, false)
++                        .expect("astra_body must not reject live SDK request")
++                        .expect("astra_body must convert live Astra63 Fast request");
++                    let ordinary_json: Value = serde_json::from_slice(&rewritten).unwrap();
++                    assert_eq!(ordinary_json["parallel_tool_calls"], json!(true));
++                    assert!(ordinary_json["reasoning"].get("context").is_none());
++                    let tool_names: Vec<&str> = ordinary_json["tools"]
++                        .as_array()
++                        .unwrap()
++                        .iter()
++                        .map(|t| t["name"].as_str().unwrap())
++                        .collect();
++                    assert!(tool_names.contains(&"update_up_next"));
++                    assert!(tool_names.contains(&"spawn_agent"));
++                    assert!(tool_names.contains(&"centaur_hand_checkout"));
++                    converted_tools.push(serde_json::to_vec(&ordinary_json["tools"]).unwrap());
++                    cache_keys.push(ordinary_json["prompt_cache_key"].clone());
++                }
++                // Byte-identical tool declarations and cache key across turns (no KV-cache bust).
++                assert_eq!(converted_tools[0], converted_tools[1]);
++                assert_eq!(cache_keys[0], cache_keys[1]);
++            });
++    }
++}
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 62ac5b2b5193b726c788ce661101b522a8a14667..bd51749521d1e12df761596f54a2052e8e17f3dc 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -150,6 +150,20 @@ pub fn effects() -> Effects {
+         .declare("list_agent_models", EffectClass::None)
+         .declare("wait_agent", EffectClass::None)
+         .declare("list_models", EffectClass::None)
++        .declare("update_up_next", EffectClass::None)
++}
++
++/// One per Codex thread. Move the guard into the spawned task so a cancelled
++/// wait releases its slot only when the local task has actually stopped.
++pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<()>>;
++
++pub(super) async fn acquire(
++    lock: &Option<ExecutionLock>,
++) -> Option<tokio::sync::OwnedMutexGuard<()>> {
++    match lock {
++        Some(lock) => Some(lock.clone().lock_owned().await),
++        None => None,
++    }
+ }
+ 
+ /// Calls the executor for every thread's tools.
+@@ -188,12 +202,14 @@ impl CodeMode {
+         hands: Option<Arc<crate::hands::ThreadHands>>,
+         tracer: Option<Arc<crate::otel::ThreadTracer>>,
+         credential_selector: bool,
++        execution: Option<&ExecutionLock>,
+     ) -> Vec<CentaurTool> {
+         Kind::ALL
+             .into_iter()
+             .map(|kind| CentaurTool {
+                 code_mode: Arc::clone(self),
+                 kind,
++                execution: execution.filter(|_| kind == Kind::Execute).cloned(),
+                 spec: kind.spec(credential_selector),
+                 thread_key: thread_key.to_owned(),
+                 log: Arc::clone(log),
+@@ -204,12 +220,20 @@ impl CodeMode {
+     }
+ 
+     /// Run one call on the tokio runtime, from any executor.
+-    async fn run(self: &Arc<Self>, kind: Kind, turn: Turn, call_id: &str, args: Value) -> Rendered {
++    async fn run(
++        self: &Arc<Self>,
++        kind: Kind,
++        turn: Turn,
++        call_id: &str,
++        args: Value,
++        slot: Option<tokio::sync::OwnedMutexGuard<()>>,
++    ) -> Rendered {
+         let this = Arc::clone(self);
+         let call_id = call_id.to_owned();
+-        let task = self
+-            .runtime
+-            .spawn(async move { this.call(kind, &turn, &call_id, args).await });
++        let task = self.runtime.spawn(async move {
++            let _slot = slot;
++            this.call(kind, &turn, &call_id, args).await
++        });
+         match AbortOnDrop(task).await {
+             Ok(rendered) => rendered,
+             Err(error) => Rendered::error(format!("The Code Mode call did not finish: {error}")),
+@@ -415,6 +439,7 @@ impl<T> Drop for AbortOnDrop<T> {
+ pub struct CentaurTool {
+     code_mode: Arc<CodeMode>,
+     kind: Kind,
++    execution: Option<ExecutionLock>,
+     spec: ToolSpec,
+     thread_key: String,
+     log: Arc<dyn Turns>,
+@@ -579,6 +604,7 @@ impl Tool for CentaurTool {
+         let call_id = context.call_id().to_owned();
+         let args = input.decode_json::<Value>();
+         Box::pin(async move {
++            let slot = acquire(&self.execution).await;
+             // Read here, on nanocode's executor, where the session log lives.
+             let running = match self.log.running().await {
+                 Ok(Some(running)) => running,
+@@ -610,7 +636,11 @@ impl Tool for CentaurTool {
+                 traceparent,
+             };
+             let rendered = match args {
+-                Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
++                Ok(args) => {
++                    self.code_mode
++                        .run(self.kind, turn, &call_id, args, slot)
++                        .await
++                }
+                 Err(error) => Rendered::error(format!(
+                     "Invalid arguments for {}: {error}",
+                     self.kind.name()
+@@ -718,6 +748,43 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn codex_orders_checkout_and_cells_but_not_catalog_tools() {
++        // With no running turn the handler refuses immediately, unless it is
++        // waiting for the thread's slot. No HTTP call or timer is involved.
++        let turns: Arc<dyn Turns> = Arc::new(Fixed(None));
++        let code = code_mode("http://localhost");
++        let hands = Arc::new(
++            crate::hands::Hands::new("http://localhost", tokio::runtime::Handle::current())
++                .unwrap(),
++        );
++        let slot = Arc::new(tokio::sync::Mutex::new(()));
++        let active = slot.lock().await;
++        let tools = code.tools("one", &turns, None, None, false, Some(&slot));
++        let checkout = hands
++            .thread("one", Arc::clone(&turns))
++            .tool(Some(slot.clone()));
++        let input = || ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
++        let context = ToolContext::new("codex", "one", "call", &[], usize::MAX);
++        let mut cx = Context::from_waker(std::task::Waker::noop());
++        let mut cancelled = checkout.execute(input(), context);
++        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
++        for tool in &tools {
++            let mut call = tool.execute(input(), context);
++            assert_eq!(
++                call.as_mut().poll(&mut cx).is_pending(),
++                tool.kind() == Kind::Execute
++            );
++        }
++        let cell = tools.iter().find(|t| t.kind() == Kind::Execute).unwrap();
++        let mut next = cell.execute(input(), context);
++        drop(cancelled);
++        assert!(next.as_mut().poll(&mut cx).is_pending());
++        drop(active);
++        assert!(next.as_mut().poll(&mut cx).is_ready());
++        assert!(slot.try_lock().is_ok());
++    }
++
+     #[tokio::test]
+     async fn forwards_the_tokens_and_renders_results() {
+         let seen = Seen::default();
+@@ -1000,7 +1067,7 @@ pub(crate) mod tests {
+         hands: Option<Arc<crate::hands::ThreadHands>>,
+         code: &str,
+     ) -> ToolOutput {
+-        let tools = code_mode.tools("thread-1", &turns, hands, None, false);
++        let tools = code_mode.tools("thread-1", &turns, hands, None, false, None);
+         let input =
+             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
+         let (sender, receiver) = tokio::sync::oneshot::channel();
+@@ -1146,7 +1213,14 @@ pub(crate) mod tests {
+         .await;
+         let input = ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
+         let context = ToolContext::new("luna", "session-1", "call-co", &[], usize::MAX);
+-        assert!(thread.tool().execute(input, context).await.unwrap().success);
++        assert!(
++            thread
++                .tool(None)
++                .execute(input, context)
++                .await
++                .unwrap()
++                .success
++        );
+         execute_on_nanocode(&code_mode, turns, Some(thread), "1").await;
+ 
+         let seen = seen.lock().unwrap();
+@@ -1175,6 +1249,7 @@ pub(crate) mod tests {
+             token: "bot-tok".into(),
+             expires_at: now_secs() + 60,
+             as_of: None,
++            requester: None,
+         });
+         both.hand = Some(HandTarget {
+             url: "http://hand.test:7070".into(),
+@@ -1234,6 +1309,7 @@ pub(crate) mod tests {
+             token: "expired-bot-tok".into(),
+             expires_at: now_secs() - 10,
+             as_of: None,
++            requester: None,
+         });
+         let expired_res = cm
+             .call(
+@@ -1261,7 +1337,7 @@ pub(crate) mod tests {
+         let cm = code_mode("http://127.0.0.1:1");
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(None));
+ 
+-        let without = cm.tools("thread-1", &turns, None, None, false);
++        let without = cm.tools("thread-1", &turns, None, None, false, None);
+         let exec_without = without
+             .into_iter()
+             .find(|tool| tool.kind() == Kind::Execute)
+@@ -1272,7 +1348,7 @@ pub(crate) mod tests {
+                 .is_none()
+         );
+ 
+-        let with = cm.tools("thread-1", &turns, None, None, true);
++        let with = cm.tools("thread-1", &turns, None, None, true, None);
+         let exec_with = with
+             .into_iter()
+             .find(|tool| tool.kind() == Kind::Execute)
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index 6a29873151b8891b6d8f9776b0e14ed3fec65ab3..cbf44893d9fa1fec51bf75975c0b2c060e642100 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -26,7 +26,7 @@ use serde_json::json;
+ use tracing::{info, warn};
+ 
+ use crate::{
+-    codemode::{self, AbortOnDrop, HandsToken, Turns},
++    codemode::{self, AbortOnDrop, ExecutionLock, HandsToken, Turns, acquire},
+     http::{self, Reply},
+ };
+ 
+@@ -156,9 +156,10 @@ pub struct ThreadHands {
+ 
+ impl ThreadHands {
+     /// The `centaur_hand_checkout` tool, registered direct-only on the thread.
+-    pub fn tool(self: &Arc<Self>) -> CheckoutTool {
++    pub fn tool(self: &Arc<Self>, execution: Option<ExecutionLock>) -> CheckoutTool {
+         CheckoutTool {
+             thread: Arc::clone(self),
++            execution,
+         }
+     }
+ 
+@@ -314,15 +315,21 @@ fn checkout_text(lease: &Lease) -> String {
+ 
+ pub struct CheckoutTool {
+     thread: Arc<ThreadHands>,
++    execution: Option<ExecutionLock>,
++}
++
++pub(super) fn checkout_spec() -> centaur_codemode_protocol::tools::ToolSpec {
++    centaur_codemode_protocol::tools::ToolSpec {
++        name: CHECKOUT,
++        description: "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
++        input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
++    }
+ }
+ 
+ impl Tool for CheckoutTool {
+     fn definition(&self) -> ToolDefinition {
+-        ToolDefinition::function(
+-            CHECKOUT,
+-            "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
+-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+-        )
++        let spec = checkout_spec();
++        ToolDefinition::function(spec.name, spec.description, spec.input_schema)
+     }
+ 
+     fn execute<'life0, 'life1, 'async_trait>(
+@@ -344,6 +351,7 @@ impl Tool for CheckoutTool {
+                     "Invalid arguments for {CHECKOUT}: {error}"
+                 )));
+             }
++            let slot = acquire(&self.execution).await;
+             let token = match self.thread.log.running().await {
+                 Ok(Some(running)) => running.hands_token,
+                 Ok(None) => None,
+@@ -360,11 +368,10 @@ impl Tool for CheckoutTool {
+                 return Ok(ToolOutput::error(EXPIRED));
+             }
+             let thread = Arc::clone(&self.thread);
+-            let task = self
+-                .thread
+-                .hands
+-                .runtime
+-                .spawn(async move { thread.checkout(&token).await });
++            let task = self.thread.hands.runtime.spawn(async move {
++                let _slot = slot;
++                thread.checkout(&token).await
++            });
+             Ok(match AbortOnDrop(task).await {
+                 Ok(Ok(text)) => ToolOutput::text(text),
+                 Ok(Err(message)) => ToolOutput::error(message),
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index ffe7101bd077275a0f9ad7eac645b3919a9daa0f..38a93845ca1db1be9f81f2a53b4f29a0275678ea 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -1,6 +1,7 @@
+ //! centaur-brain: runs agent loops for harness `nanocode` outside sandboxes.
+ 
+ mod activity_summary;
++mod astra;
+ mod blocks;
+ mod codemode;
+ mod hands;
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 9ab548daddf2d174734f586c88909058bc98a667..7a1224742dd35d5861e376064ea6ca1b2182d922 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -1190,6 +1190,18 @@ mod tests {
+         let bodies = bodies.lock().unwrap();
+         let last = bodies.last().unwrap();
+         assert_eq!(last["model"], "gpt-6.3-astra");
++        // Check the SDK's actual DirectOnly inventory, including built-ins and
++        // subagents, on both the initial request and a continuation after a tool call.
++        for request in bodies.iter() {
++            assert_eq!(request["parallel_tool_calls"], false);
++            let bytes = serde_json::to_vec(request).unwrap();
++            let converted = crate::astra::ordinary(&bytes, false)
++                .unwrap()
++                .expect("current SDK inventory must convert");
++            let ordinary: Value = serde_json::from_slice(&converted).unwrap();
++            assert_eq!(ordinary["tools"], request["input"][0]["tools"][0]["tools"]);
++            assert_eq!(ordinary["parallel_tool_calls"], true);
++        }
+         assert_eq!(last["reasoning"]["effort"], "high");
+         assert!(last.get("service_tier").is_none());
+         let result = last["input"]
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 3c52ef955f4c1107e920fb265178ccff1fdd2bee..938f2db9b70c04b820aa3673e104a6cec41f2a41 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -755,22 +755,30 @@ impl Brain {
+                 self.capture_tool_traces,
+             ))
+         });
+-        let log: Arc<dyn codemode::Turns> = session_log.clone();
+-        let hands = hands_on
+-            .then_some(self.hands.as_ref())
+-            .flatten()
+-            .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
++        let turns: Arc<dyn codemode::Turns> = session_log.clone();
++        // Codex polls an entire batch even for tools that opt out of parallel calls.
++        // Only checkout and cells share mutable state. Discovery can run alongside them.
++        let execution = session_model
++            .as_codex()
++            .is_some()
++            .then(|| Arc::new(tokio::sync::Mutex::new(())));
++        let hands = self
++            .hands
++            .as_ref()
++            .filter(|_| hands_on)
++            .map(|hands| hands.thread(thread_key, Arc::clone(&turns)));
+         for tool in self.code_mode.tools(
+             thread_key,
+-            &log,
++            &turns,
+             hands.clone(),
+             tracer.clone(),
+             bot_credentials,
++            execution.as_ref(),
+         ) {
+             tools = tools.tool(tool);
+         }
+         if let Some(hands) = &hands {
+-            tools = tools.tool(hands.tool());
++            tools = tools.tool(hands.tool(execution));
+         }
+         let tools = tools.build()?;
+         let instructions: Arc<str> = prompt::compose(
+@@ -1702,8 +1710,72 @@ impl http::Layer for CodexProxy {
+         {
+             return Box::pin(async { Err(http::Error::new("invalid subscription proxy request")) });
+         }
+-        next.send(request)
++        if !request
++            .headers
++            .get("x-openai-internal-codex-responses-lite")
++            .is_some_and(|value| value.as_bytes() == b"true")
++        {
++            return next.send(request);
++        }
++        Box::pin(async move {
++            let mut request = request;
++            let compressed = match request
++                .headers
++                .get("content-encoding")
++                .map(|h| h.as_bytes())
++            {
++                None | Some(b"identity") => false,
++                Some(b"zstd") => true,
++                _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
++            };
++            let body = request.body.collect().await?;
++            let converted =
++                nanocode::platform::spawn_blocking(move || astra_body(&body, compressed))
++                    .await
++                    .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
++                    .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
++            if let Some(body) = converted {
++                request
++                    .headers
++                    .remove("x-openai-internal-codex-responses-lite");
++                request.headers.remove("x-codex-beta-features");
++                request.headers.remove("content-length");
++                request.body = body.into();
++            }
++            next.send(request).await
++        })
++    }
++}
++
++// The SDK renders nominal Codex models as Lite (with parallel_tool_calls=false).
++// The subscription backend accepts concurrent tool declarations on ordinary Responses.
++pub(super) fn astra_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>>, Error> {
++    #[derive(serde::Deserialize)]
++    struct Options<'a> {
++        model: Option<&'a str>,
++        service_tier: Option<&'a str>,
++    }
++
++    let json = if compressed {
++        nanocode_zstd::StreamingDecoder::default().decompress_reuse(
++            body,
++            Default::default(),
++            None,
++        )?
++    } else {
++        body.to_vec()
++    };
++    let options: Options<'_> = serde_json::from_slice(&json)?;
++    if options.model != Some("gpt-6.3-astra") || options.service_tier != Some("priority") {
++        return Ok(None);
++    }
++    let Some(mut converted) = crate::astra::ordinary(&json)? else {
++        return Ok(None);
++    };
++    if compressed {
++        converted = nanocode_zstd::compress(&converted, 3)?;
+     }
++    Ok(Some(converted))
+ }
+ 
+ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
+diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
+index 0f1f33edce8b3d1f9af46f726d2e0ebe89a1abcc..4413ecf2d7387a980b01ef0c27e383c46c3c571a 100644
+--- a/crates/centaur-codemode-protocol/src/tools.rs
++++ b/crates/centaur-codemode-protocol/src/tools.rs
+@@ -126,16 +126,19 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
+         ToolSpec {
+             name: LOAD,
+             description: concat!(
+-                "Load a connector's full TypeScript declarations and JSDoc, for a connector found ",
+-                "with `centaur_catalog_search`. Use it when the one-line signature from search is ",
+-                "not enough to call the connector correctly."
++                "Load a connector's full TypeScript declarations and JSDoc when ",
++                "a `centaur_catalog_search` signature is insufficient."
+             ),
+             input_schema: json!({
+                 "type": "object",
+                 "required": ["tool"],
+                 "additionalProperties": false,
+                 "properties": {
+-                    "tool": {"type": "string", "minLength": 1},
++                    "tool": {
++                        "type": "string",
++                        "minLength": 1,
++                        "description": "Copy the search result's `tool` field verbatim (connector name only).",
++                    },
+                 },
+             }),
+         },
+diff --git a/services/brain/README.md b/services/brain/README.md
+index df463b1c5626cb92fddb5302dd35261f0bb1ba37..0b8f6222e99aa8eab1167f991fb12798901b0245 100644
+--- a/services/brain/README.md
++++ b/services/brain/README.md
+@@ -208,6 +208,10 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
+   to request Fast only for that model. The provider decides availability and
+   may charge more. The tier is independent of reasoning effort and stays with
+   the thread after restarts. Removing the setting affects new threads.
++  Astra Fast uses ordinary Responses for the current direct tools. Compaction
++  and older tool schemas keep the SDK's Lite format. Within a Codex thread,
++  checkout and cells run one at a time. Catalog requests and parallel reads
++  inside a cell can still overlap.
+ - `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
+   for enabled activity summaries. Set it via a single Secret key reference.
+   It only targets `SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL` or, by default,

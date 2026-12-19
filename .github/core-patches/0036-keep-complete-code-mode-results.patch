@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
-index 13a01d7..c9b011d 100644
+index 3abaeecb21197474675f3761a7e277870d5de65d..0f1f33edce8b3d1f9af46f726d2e0ebe89a1abcc 100644
 --- a/crates/centaur-codemode-protocol/src/tools.rs
 +++ b/crates/centaur-codemode-protocol/src/tools.rs
-@@ -246,7 +246,26 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
+@@ -280,7 +280,26 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
              Some(result) => serde_json::to_string_pretty(result)?,
              None => "null".to_owned(),
          };
@@ -29,7 +29,7 @@ index 13a01d7..c9b011d 100644
          let (text, truncated) = limit_output(raw, MAX_OUTPUT_TOKENS);
          return Ok(Rendered {
              text,
-@@ -368,6 +387,36 @@ mod tests {
+@@ -402,6 +421,36 @@ mod tests {
          assert!(out.ends_with("🦀🦀"));
      }
  

@@ -1,35 +1,18 @@
 diff --git a/connectors/github/connector.toml b/connectors/github/connector.toml
-index e2c5ff36957f28b4ebcbb58540b81da6ddad60b0..812f0d0cd5c91f8de16d25bfa7564d220e8a2336 100644
+index 1a3662a81b9c1ffc671e2c96c310a067761dfc0f..5241ec717bb55abf3d0451531e99c6386a27b684 100644
 --- a/connectors/github/connector.toml
 +++ b/connectors/github/connector.toml
 @@ -1,4 +1,4 @@
--description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; plus any other GitHub REST API endpoint, without cloning"
-+description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; plus any other GitHub REST API endpoint, without cloning"
+-description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; list, filter and manage Dependabot vulnerability alerts, secret scanning alerts and security advisories; plus any other GitHub REST API endpoint, without cloning"
++description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; list, filter and manage Dependabot vulnerability alerts, secret scanning alerts and security advisories; plus any other GitHub REST API endpoint, without cloning"
  
  # No declared secrets. As for git and gh in the sandbox, the credential is the
  # platform GITHUB_TOKEN grant: the connector sends the GITHUB_TOKEN placeholder
 diff --git a/connectors/github/index.ts b/connectors/github/index.ts
-index 3da069e49a979de5102a753f7ce4b6be95fbdaca..3f4499f9fb7a08146cd0d6370cec177673ea3f5b 100644
+index 36e3c3d7cd1970bae46868f8fd535f3e467150ce..162dada5a8e6afb51a3c040cd3b7da27749d8b54 100644
 --- a/connectors/github/index.ts
 +++ b/connectors/github/index.ts
-@@ -157,6 +157,8 @@ interface CallOptions {
-   accept?: string;
-   /** Return the body as text instead of parsing JSON. */
-   text?: boolean;
-+  /** Return `null` on 404 instead of throwing. */
-+  nullable?: boolean;
- }
- 
- /**
-@@ -186,6 +188,7 @@ async function gh(ctx: Ctx, method: string, path: string, options: CallOptions =
-     res = await ctx.fetch(url, init);
-   }
-   const text = await res.text();
-+  if (res.status === 404 && options.nullable) return null;
-   if (res.status >= 400) throw new Error(`GitHub API error (${res.status}): ${errorMessage(text)}`);
-   if (options.text) return text;
-   if (res.status === 204 || !text) return {};
-@@ -687,6 +690,290 @@ export async function compare_commits(
+@@ -726,6 +726,290 @@ export async function compare_commits(
    );
  }
  
@@ -210,8 +193,8 @@ index 3da069e49a979de5102a753f7ce4b6be95fbdaca..3f4499f9fb7a08146cd0d6370cec1776
 +
 +/** The commit a branch points to, or `null` when the branch does not exist. */
 +async function branchHead(ctx: Ctx, repo: string, branch: string): Promise<string | null> {
-+  const ref = await gh(ctx, "GET", `${repo}/git/ref/heads/${filePath(branch)}`, { nullable: true });
-+  if (ref === null) return null;
++  const { status, data: ref } = await ghRaw(ctx, "GET", `${repo}/git/ref/heads/${filePath(branch)}`, { allow404: true });
++  if (status === 404) return null;
 +  if (ref.ref !== `refs/heads/${branch}`) throw new Error(`GitHub returned another ref for ${JSON.stringify(branch)}`);
 +  return objectId(ref.object?.sha, "GitHub's branch head");
 +}
@@ -320,7 +303,7 @@ index 3da069e49a979de5102a753f7ce4b6be95fbdaca..3f4499f9fb7a08146cd0d6370cec1776
  // ---- pulls ----
  
  // Pull requests: listing, inspecting, creating, updating, merging, diffs, files, checks and
-@@ -913,7 +1200,8 @@ export async function get_pr(
+@@ -952,7 +1236,8 @@ export async function get_pr(
  /**
   * Open a pull request as `{ pull_request }`. `head` is the branch with the commits: `"branch"` for
   * a branch in this repository, `"owner:branch"` for a fork. The head branch must already be

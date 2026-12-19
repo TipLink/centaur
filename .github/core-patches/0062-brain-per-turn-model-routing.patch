@@ -49,11 +49,11 @@ index 64117808f2b5933c1f68c0242f669a72501c93b4..af39e7aa188b5ff368e44ba8618153db
          if let Some(meta) = turn_metadata {
              for (key, value) in meta {
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 5b571e08431e3480f0d1f1f1239b6b883ebc944e..6d872f88079d1bcd18830f0e36e6d3e340d4df40 100644
+index aaa2491ba9db743df8f7416dddbf144c492547a6..c9f8c7177f928c01705f5c1c7c2c5ae08d4f7c88 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -2113,4 +2113,433 @@ mod tests {
-             "forwarded traceparent should parent executor spans to the turn span"
+@@ -2476,4 +2476,433 @@ mod tests {
+             "centaur_execute tool should expose credentials selector: {request_text}"
          );
      }
 +
@@ -487,22 +487,33 @@ index 5b571e08431e3480f0d1f1f1239b6b883ebc944e..6d872f88079d1bcd18830f0e36e6d3e3
 +    }
  }
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8da79057f 100644
+index cbc1d74a1cab71d72188d730a2704357acb3bcdf..4e9c5157dbc88c701f6e0fae41a63fa40b3ccb25 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -14,8 +14,8 @@ use std::{
+@@ -16,8 +16,8 @@ use std::{
  };
  
  use nanocode::{
--    ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, ModelSelection, Nanocode, OpenAi,
--    ServiceTier, Thinking, Tools,
-+    ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, Lineage, ModelSelection, ModelTransport,
-+    Nanocode, OpenAi, Origin, ServiceTier, Thinking, Tools,
+-    ClaudeClient, ClaudeHarness, CodexHarness, ModelSelection, Nanocode, OpenAi, ServiceTier,
+-    Thinking, Tools,
++    ClaudeClient, ClaudeHarness, CodexHarness, Lineage, ModelSelection, ModelTransport, Nanocode,
++    OpenAi, Origin, ServiceTier, Thinking, Tools,
      antigravity::{self, AntigravityHarness, GoogleBuilder},
      backend::Prompt,
      claude::{ClaudeEnvironment, ClaudeTools},
-@@ -298,6 +298,13 @@ struct Brain {
-     opened: watch::Sender<u64>,
+@@ -35,8 +35,8 @@ use nanocode::{
+     },
+     http,
+     session_host::{
+-        Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, SessionLog, Submission, Submitted,
+-        TurnInbox, TurnState,
++        Driven, InboxError, InboxHost, LogEntry, LoggedEvent, MovedQueued, SessionLog, Submission,
++        Submitted, TurnInbox, TurnState,
+     },
+     tools::ToolExposure,
+     turnlog::{EffectClass, EffectGate, Effects},
+@@ -407,6 +407,13 @@ impl Drop for OpeningEntry<'_> {
+     }
  }
  
 +/// Next action for [`Thread::drive`] after inspecting pending turns.
@@ -515,7 +526,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
  /// How [`Brain::thread`] may open a thread that is not open yet.
  enum Open {
      /// Only a thread whose nanocode session exists: reads never create one.
-@@ -312,21 +319,97 @@ enum Open {
+@@ -421,21 +428,98 @@ enum Open {
      },
  }
  
@@ -532,6 +543,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 -    initial: InitialSettings,
 -    as_of: Option<String>,
 +    initial: Mutex<InitialSettings>,
++    store: SessionStore,
      inbox: TurnInbox<ThreadLog>,
 -    wake: watch::Sender<u64>,
 -    driving: AtomicBool,
@@ -620,7 +632,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
  impl Brain {
      async fn handle(self: Arc<Self>, command: Command) {
          match command {
-@@ -453,7 +536,7 @@ impl Brain {
+@@ -565,7 +649,7 @@ impl Brain {
              .thread(
                  thread_ref,
                  Open::Create {
@@ -629,7 +641,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                      thinking,
                      as_of,
                  },
-@@ -475,6 +558,10 @@ impl Brain {
+@@ -588,6 +672,10 @@ impl Brain {
                  hands_token,
                  caller_metadata,
                  turn.model.as_deref(),
@@ -640,72 +652,178 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                  traceparent,
                  &turn.goal_text,
                  turn.client_user_message_id.as_deref(),
-@@ -556,34 +643,104 @@ impl Brain {
+@@ -602,7 +690,7 @@ impl Brain {
+                 &turn.goal_text,
+             ));
+         }
+-        thread.drive();
++        thread.drive(self, thread_ref);
+         Ok(outcome)
+     }
+ 
+@@ -628,17 +716,17 @@ impl Brain {
+             return Ok(Some(open));
+         }
+         let custom = prompt::custom(Some(system_prompt));
+-        let Some(thread) = self.open(&session_id, &thread.key, open, custom).await? else {
++        let Some(opened) = self.open(&session_id, &thread.key, open, custom).await? else {
+             return Ok(None);
+         };
+-        let thread = Arc::new(thread);
++        let opened = Arc::new(opened);
+         self.threads
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+-            .insert(session_id, Arc::clone(&thread));
+-        self.opened.send_modify(|opened| *opened += 1);
+-        thread.drive();
+-        Ok(Some(thread))
++            .insert(session_id, Arc::clone(&opened));
++        self.opened.send_modify(|count| *count += 1);
++        opened.drive(self, thread);
++        Ok(Some(opened))
+     }
+ 
+     fn open_thread(&self, session_id: &str) -> Option<Arc<Thread>> {
+@@ -662,81 +750,155 @@ impl Brain {
+             Open::Create { as_of, .. } => as_of.clone(),
+             Open::Existing => None,
+         };
+-        let session_log = Arc::new(SessionLog::new(
++        let log = Arc::new(SessionLog::new(
+             Arc::clone(&self.storage.sql),
              session_id,
-             &self.thread_logs.migrated,
+             &self.storage.session_log_migrated,
          ));
--        let (session_model, initial, as_of) = match first_settings(&log).await? {
--            Some(settings) => settings,
--            None => {
--                if store.summary(session_id).await?.is_some() {
--                    return Err("session has model history but no durable inbox".into());
--                }
--                match open {
--                    Open::Create {
--                        model,
--                        thinking,
--                        as_of,
--                    } => {
--                        let model = model.unwrap_or_else(|| self.default_model.clone());
--                        let settings = InitialSettings {
--                            thinking: thinking.unwrap_or(self.thinking),
--                            service_tier: codex_tier(&model, &self.codex_fast_models),
--                        };
--                        (model, settings, as_of)
-+        let (active_session_id, session_model, initial, latest_model, latest_initial, as_of) =
-+            match active_session_for_thread(&log, store, session_id).await? {
-+                Some(recovered) => (
-+                    recovered.active_session_id,
-+                    recovered.active_model,
-+                    recovered.active_initial,
-+                    recovered.latest_model,
-+                    recovered.latest_initial,
-+                    recovered.as_of,
-+                ),
-+                None => {
-+                    if store.summary(session_id).await?.is_some() {
-+                        return Err("session has model history but no durable inbox".into());
-+                    }
-+                    match open {
-+                        Open::Create {
+-        let first_turn = first_settings(&session_log).await?;
+-        let existing = load_record(self.storage.sql.as_ref(), session_id).await?;
+-        if existing.is_none()
+-            && first_turn.is_none()
+-            && self
+-                .storage
+-                .gates
+-                .tip(&GateSession::new(session_id))
+-                .await?
+-                .is_some()
++        let (
++            active_session_id,
++            session_model,
++            initial,
++            latest_model,
++            latest_initial,
++            recovered_as_of,
++        ) = match active_session_for_thread(
++            &log,
++            self.storage.sql.as_ref(),
++            session_id,
++            self.thinking,
++        )
++        .await?
+         {
+-            return Err(format!(
+-                "session {session_id} has gate history without a persisted summary"
+-            )
+-            .into());
+-        }
+-        let (session_model, initial, turn_as_of) = match (open, &existing, first_turn) {
+-            (_, Some(record), first) => (
+-                record.model.clone(),
+-                record
+-                    .initial
+-                    .or_else(|| first.as_ref().map(|(_, initial, _)| *initial))
+-                    .unwrap_or(InitialSettings {
+-                        thinking: self.thinking,
+-                        service_tier: ServiceTier::default(),
+-                    }),
+-                first.and_then(|(_, _, as_of)| as_of),
++            Some(recovered) => (
++                recovered.active_session_id,
++                recovered.active_model,
++                recovered.active_initial,
++                recovered.latest_model,
++                recovered.latest_initial,
++                recovered.as_of,
+             ),
+-            (_, None, Some((model, initial, as_of))) => (model, initial, as_of),
+-            (
+-                Open::Create {
+-                    model, thinking, ..
+-                },
+-                None,
+-                None,
+-            ) => {
+-                let model = model.unwrap_or_else(|| self.default_model.clone());
+-                let initial = InitialSettings {
+-                    thinking: thinking.unwrap_or(self.thinking),
+-                    service_tier: codex_tier(&model, &self.codex_fast_models),
+-                };
+-                (model, initial, None)
++            None => {
++                if self
++                    .storage
++                    .gates
++                    .tip(&GateSession::new(session_id))
++                    .await?
++                    .is_some()
++                {
++                    return Err(format!(
++                        "session {session_id} has gate history without a persisted summary"
++                    )
++                    .into());
++                }
++                match open {
++                    Open::Create {
++                        model,
++                        thinking,
++                        as_of,
++                    } => {
++                        let model = model.unwrap_or_else(|| self.default_model.clone());
++                        let settings = InitialSettings {
++                            thinking: resolve_thinking(&model, thinking, self.thinking),
++                            service_tier: codex_tier(&model, &self.codex_fast_models),
++                        };
++                        (
++                            session_id.to_owned(),
++                            model.clone(),
++                            settings,
 +                            model,
-+                            thinking,
++                            settings,
 +                            as_of,
-+                        } => {
-+                            let model = model.unwrap_or_else(|| self.default_model.clone());
-+                            let settings = InitialSettings {
-+                                thinking: resolve_thinking(&model, thinking, self.thinking),
-+                                service_tier: codex_tier(&model, &self.codex_fast_models),
-+                            };
-+                            (
-+                                session_id.to_owned(),
-+                                model.clone(),
-+                                settings,
-+                                model,
-+                                settings,
-+                                as_of,
-+                            )
-+                        }
-+                        Open::Existing => return Ok(None),
-                     }
--                    Open::Existing => return Ok(None),
-                 }
--            }
--        };
-+            };
-+        check_restart_budget(&log, store, &active_session_id).await?;
-+        let (wake, _) = watch::channel(0);
-+        let last_forwarded_seq = Arc::new(AtomicU64::new(0));
++                        )
++                    }
++                    Open::Existing => return Ok(None),
++                }
+             }
+-            (Open::Existing, None, None) => return Ok(None),
+         };
+-        let (facts, store) = self.storage.open_session_store(&session_model)?;
+-        let mut durable = last_seq(&session_log).await?;
++        let mut durable = last_seq(&log).await?;
+         if durable == 0
+             && self.storage.has_legacy_log
+             && has_legacy_session(self.storage.sql.as_ref(), session_id).await?
+         {
+-            durable = seed_cutover_seq(&session_log).await?;
++            durable = seed_cutover_seq(&log).await?;
+         }
+-        let existing_as_of = existing
+-            .as_ref()
+-            .and_then(|record| record.metadata.get(AS_OF_KEY))
+-            .and_then(Value::as_str)
+-            .map(str::to_owned);
+-        let persisted = match existing_as_of.clone().or(turn_as_of) {
++        let persisted = match recovered_as_of {
+             Some(as_of) => Some(as_of),
+-            None => persisted_as_of(&session_log).await,
++            None => persisted_as_of(&log).await,
+         };
+         let as_of = persisted.or(initial_as_of);
+-        let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
+-        let hands_on = self.hands.is_some() && as_of.is_none();
++        // Everything already in the log is durable; later events become
++        // visible only once the host has committed them.
++        let (wake, _) = watch::channel(durable);
++        let last_forwarded_seq = Arc::new(AtomicU64::new(durable));
 +        let active = self
 +            .build_session(
 +                session_id,
@@ -721,6 +839,15 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +                None,
 +            )
 +            .await?;
++        if let Some(seq) =
++            fail_exhausted_restarts(self.storage.sql.as_ref(), &log, session_id).await?
++        {
++            wake.send_if_modified(|latest| {
++                let newer = seq > *latest;
++                *latest = (*latest).max(seq);
++                newer
++            });
++        }
 +        info!(
 +            session_id,
 +            active_session_id = %active.session_id,
@@ -762,11 +889,13 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
          {
              return Err("resuming a Fast thread requires Codex subscription auth".into());
          }
-+        let store = &self.thread_logs.store;
-         let hands_on = self.hands.is_some() && as_of.is_none();
++        let (facts, store) = self.storage.open_session_store(&session_model)?;
++        let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
++        let hands_on = self.hands.is_some() && as_of.is_none();
          let session_thinking = initial.thinking;
          // Direct function tools. By default nanocode offers only its own code
-@@ -597,7 +754,7 @@ impl Brain {
+         // mode (`exec`, calling the tools from JavaScript) and refuses direct
+@@ -749,7 +911,7 @@ impl Brain {
              Arc::new(otel::ThreadTracer::new(
                  tracer,
                  thread_key,
@@ -775,36 +904,53 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                  session_model.as_str(),
                  session_model.backend.as_str(),
                  session_thinking.as_str(),
-@@ -650,8 +807,7 @@ impl Brain {
+@@ -757,7 +919,7 @@ impl Brain {
+                 self.capture_tool_traces,
+             ))
+         });
+-        let turns: Arc<dyn codemode::Turns> = session_log.clone();
++        let turns: Arc<dyn codemode::Turns> = log.clone();
+         // Codex polls an entire batch even for tools that opt out of parallel calls.
+         // Only checkout and cells share mutable state. Discovery can run alongside them.
+         let execution = session_model
+@@ -803,13 +965,8 @@ impl Brain {
              tools = tools.tool(hands.tool(execution));
          }
          let tools = tools.build()?;
--        let instructions: Arc<str> =
--            prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
-+        let instructions: Arc<str> = prompt::compose(custom, hands_on, as_of).into();
+-        let instructions: Arc<str> = prompt::compose(
+-            custom.as_deref(),
+-            hands_on,
+-            as_of.as_deref(),
+-            bot_credentials,
+-        )
+-        .into();
++        let instructions: Arc<str> =
++            prompt::compose(custom, hands_on, as_of, bot_credentials).into();
          let mut builder = Nanocode::builder()
-             .openai(CodexHarness::new(model_client).configure({
-                 let instructions = Arc::clone(&instructions);
-@@ -665,7 +821,7 @@ impl Brain {
+             .openai(
+                 CodexHarness::new(model_client)
+@@ -827,7 +984,7 @@ impl Brain {
                  self.anthropic_base_url.as_deref(),
                  self.anthropic_auth_mode,
                  Arc::clone(&instructions),
 -                as_of.as_deref(),
 +                as_of,
              ))
-             .google(google(self.gemini_base_url.as_deref()))
+             .google(self.google.clone())
              .tools(tools)
-@@ -678,38 +834,193 @@ impl Brain {
+@@ -840,61 +997,215 @@ impl Brain {
              builder = builder.model_instructions(session_model.clone(), instructions);
          }
          let runtime = builder.build_async().await?;
--        check_restart_budget(&log, store, session_id).await?;
--        let (wake, _) = watch::channel(0);
+-        // Everything already in the log is durable; later events become
+-        // visible only once the host has committed them.
+-        let (wake, _) = watch::channel(durable);
          let host = Arc::new(Host {
-             log: Arc::clone(&log),
+-            log: Arc::clone(&session_log),
 -            wake: wake.clone(),
--            last_forwarded_seq: AtomicU64::new(0),
+-            last_forwarded_seq: AtomicU64::new(durable),
 -            session_id: session_id.to_owned(),
++            log: Arc::clone(&log),
 +            wake,
 +            last_forwarded_seq,
 +            session_id: thread_session_id.to_owned(),
@@ -813,13 +959,55 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
          });
 -        let mut record = SessionRecord::root(session_id, session_model.clone(), None);
 -        record.initial = Some(initial);
-+        let record = override_record.unwrap_or_else(|| {
-+            let mut record = SessionRecord::root(nanocode_session_id, session_model.clone(), None);
-+            record.initial = Some(initial);
-+            record
-+        });
-         let (inbox, pump) =
-             TurnInbox::open((*runtime).clone(), store, record, log, host, LOG_WINDOW).await?;
+-        if let Some(as_of) = &as_of {
++        let existing = load_record(self.storage.sql.as_ref(), nanocode_session_id).await?;
++        let has_override = override_record.is_some();
++        let mut record = match (override_record, existing.clone()) {
++            (Some(record), _) => record,
++            (None, Some(mut record)) => {
++                if record.initial.is_none() {
++                    record.initial = Some(initial);
++                }
++                record
++            }
++            (None, None) => {
++                let mut record =
++                    SessionRecord::root(nanocode_session_id, session_model.clone(), None);
++                record.initial = Some(initial);
++                record
++            }
++        };
++        if let Some(as_of) = as_of {
+             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
+         }
+-        if existing.is_none() || (existing_as_of.is_none() && as_of.is_some()) {
++        let needs_overwrite = has_override
++            || existing
++                .as_ref()
++                .is_some_and(|prev| !prev.metadata.contains_key(AS_OF_KEY) && as_of.is_some());
++        if existing.is_none() || needs_overwrite {
+             save_record(self.storage.sql.as_ref(), &record, existing.is_some()).await?;
+         }
+-        let (inbox, pump) = TurnInbox::open(
+-            (*runtime).clone(),
+-            &store,
+-            record,
+-            session_log,
+-            host,
+-            LOG_WINDOW,
+-        )
+-        .await?;
+-        if let Some(seq) =
+-            fail_exhausted_restarts(self.storage.sql.as_ref(), inbox.log(), session_id).await?
+-        {
+-            wake.send_if_modified(|latest| {
+-                let newer = seq > *latest;
+-                *latest = (*latest).max(seq);
+-                newer
+-            });
+-        }
++        let (inbox, pump) =
++            TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
          nanocode_executor::spawn(pump);
 -        info!(
 -            session_id,
@@ -834,6 +1022,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 -            initial,
 -            as_of,
 +            initial: Mutex::new(initial),
++            store,
              inbox,
 -            wake,
 -            driving: AtomicBool::new(false),
@@ -854,11 +1043,10 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +            return NextTurn::Resume;
 +        };
 +        if pending.is_empty() {
-+            let active_id = thread.active_session().session_id.clone();
-+            if self
-+                .thread_logs
++            let active = thread.active_session();
++            if active
 +                .store
-+                .pending_turns(&active_id)
++                .pending_turns(&active.session_id)
 +                .await
 +                .is_ok_and(|turns| !turns.is_empty())
 +            {
@@ -953,14 +1141,14 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +        target_model: &ModelSelection,
 +        target_initial: InitialSettings,
 +    ) -> Result<(), Error> {
-+        let store = &self.thread_logs.store;
++        let sql = self.storage.sql.as_ref();
 +        let next_session_id = switched_session_id(&thread.session_id, request_id);
-+        let override_record = if store.summary(&next_session_id).await?.is_some() {
++        let override_record = if load_record(sql, &next_session_id).await?.is_some() {
 +            None
 +        } else {
 +            let _ = active.inbox.agent().flush().await;
 +            let transcript = active.inbox.agent().transcript().await?;
-+            let parent_lineage = match store.record(&active.session_id).await? {
++            let parent_lineage = match load_record(sql, &active.session_id).await? {
 +                Some(parent) => parent.lineage,
 +                None => Lineage::root(&active.session_id),
 +            };
@@ -1008,8 +1196,8 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
      }
  }
  
-@@ -726,7 +1037,11 @@ impl Thread {
-         tool_token: Option<codemode::TurnToken>,
+@@ -912,7 +1223,11 @@ impl Thread {
+         bot_tool_token: Option<codemode::TurnToken>,
          hands_token: Option<codemode::HandsToken>,
          caller_metadata: Option<&Value>,
 -        requested_model: Option<&str>,
@@ -1021,7 +1209,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
          traceparent: Option<&str>,
          goal_text: &str,
          client_user_message_id: Option<&str>,
-@@ -737,15 +1052,44 @@ impl Thread {
+@@ -923,15 +1238,44 @@ impl Thread {
              ));
          }
          let internal = |error: &dyn std::fmt::Display| ThreadError::Internal(error.to_string());
@@ -1069,16 +1257,20 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                  .running()
                  .await
                  .map_err(|error| internal(&error))?
-@@ -763,7 +1107,7 @@ impl Thread {
-         // idempotent retries, but only the running turn can use a token.
+@@ -951,9 +1295,9 @@ impl Thread {
          let mut metadata = json!({
              "thread_key": thread_key,
--            "session": { "model": self.model, "thinking": self.initial.thinking, "service_tier": self.initial.service_tier },
-+            "session": { "model": turn_model, "thinking": turn_initial.thinking, "service_tier": turn_initial.service_tier },
+             "session": {
+-                "model": self.model,
+-                "thinking": self.initial.thinking,
+-                "service_tier": self.initial.service_tier,
++                "model": turn_model,
++                "thinking": turn_initial.thinking,
++                "service_tier": turn_initial.service_tier,
+             },
          });
          if let Some(token) = tool_token {
-             metadata["tool_token"] = json!(token);
-@@ -774,7 +1118,7 @@ impl Thread {
+@@ -968,7 +1312,7 @@ impl Thread {
          if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
              metadata["turn_metadata"] = Value::Object(turn_metadata);
          }
@@ -1087,7 +1279,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              metadata["model"] = json!(model);
          }
          if let Some(tp) =
-@@ -826,23 +1170,28 @@ impl Thread {
+@@ -1020,23 +1364,28 @@ impl Thread {
              metadata: to_raw_value(&metadata).map_err(|error| internal(&error))?,
          };
          let submitted = self
@@ -1120,7 +1312,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                  });
              }
              Submitted::Conflict(_) => {
-@@ -859,7 +1208,8 @@ impl Thread {
+@@ -1053,7 +1402,8 @@ impl Thread {
          let mut steered = false;
          if let Some(running) = running {
              steered = matches!(
@@ -1130,7 +1322,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                      .move_queued(request_id, Some(&running))
                      .await
                      .map_err(|error| internal(&error))?,
-@@ -881,15 +1231,14 @@ impl Thread {
+@@ -1075,15 +1425,14 @@ impl Thread {
              status: record.state.as_str(),
              created: true,
              steered,
@@ -1149,7 +1341,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              .pending()
              .await
              .map_err(|error| error.to_string())?;
-@@ -901,8 +1250,7 @@ impl Thread {
+@@ -1095,8 +1444,7 @@ impl Thread {
  
      async fn status(&self) -> Result<ThreadStatus, String> {
          let pending = self
@@ -1159,7 +1351,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              .pending()
              .await
              .map_err(|error| error.to_string())?;
-@@ -924,7 +1272,8 @@ impl Thread {
+@@ -1118,7 +1466,8 @@ impl Thread {
          let Some(running) = self.running().await? else {
              return Ok(None);
          };
@@ -1169,7 +1361,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              .cancel(&running, &Map::new())
              .await
              .map_err(|error| error.to_string())?;
-@@ -960,8 +1309,7 @@ impl Thread {
+@@ -1154,8 +1503,7 @@ impl Thread {
              event: to_raw_value(&body).map_err(|error| error.to_string())?,
          };
          let appended = self
@@ -1179,9 +1371,9 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              .append(&[entry])
              .await
              .map_err(|error| error.to_string())?;
-@@ -977,8 +1325,7 @@ impl Thread {
-         // committed rows from the database, including after a restart.
-         let wake = self.wake.subscribe();
+@@ -1167,8 +1515,7 @@ impl Thread {
+ 
+     async fn page(&self, after: u64) -> Result<Page, String> {
          let page = self
 -            .inbox
 -            .log()
@@ -1189,7 +1381,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              .page(after, PAGE_LIMIT)
              .await
              .map_err(|error| error.to_string())?;
-@@ -988,7 +1335,7 @@ impl Thread {
+@@ -1183,7 +1530,7 @@ impl Thread {
              .map(|event| event.expanded(&self.session_id))
              .collect::<Result<Vec<_>, _>>()
              .map_err(|error| error.to_string())?;
@@ -1198,8 +1390,18 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
              .await
              .map_err(|error| error.to_string())?;
          Ok(Page {
-@@ -1018,9 +1365,15 @@ impl Thread {
-         let thread_ref = thread_ref.clone();
+@@ -1204,22 +1551,57 @@ impl Thread {
+     }
+ 
+     /// Run queued turns until the inbox is idle. One driver per thread.
+-    fn drive(self: &Arc<Self>) {
++    fn drive(self: &Arc<Self>, brain: &Arc<Brain>, thread_ref: &ThreadRef) {
+         if self.driving.swap(true, Ordering::AcqRel) {
+             return;
+         }
+         let thread = Arc::clone(self);
++        let brain = Arc::clone(brain);
++        let thread_ref = thread_ref.clone();
          nanocode_executor::spawn(async move {
              loop {
 -                match thread.inbox.drive(None).await {
@@ -1216,16 +1418,41 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                          if pending.is_ok_and(|pending| pending.is_empty()) {
                              break;
                          }
-@@ -1034,7 +1387,7 @@ impl Thread {
-                         // Reopen through the normal restart budget even if no
-                         // client is currently tailing the queued turns.
-                         warn!(session_id = %thread.session_id, "retiring interrupted nanocode session");
--                        let _ = thread.inbox.shutdown().await;
+                         nanocode_executor::sleep(DRIVE_POLL).await;
+                     }
+-                    Ok(Driven::Busy) => nanocode_executor::sleep(DRIVE_POLL).await,
++                    Ok(Driven::Busy | Driven::Waiting(_)) => {
++                        nanocode_executor::sleep(DRIVE_POLL).await
++                    }
++                    Ok(Driven::Interrupted(_)) | Err(InboxError::Events(_)) => {
++                        // A stopped event pump cannot deliver a second attempt.
++                        // Reopen through the normal restart budget even if no
++                        // client is currently tailing the queued turns.
++                        warn!(session_id = %thread.session_id, "retiring interrupted nanocode session");
 +                        let _ = active.inbox.shutdown().await;
-                         {
-                             let mut threads = brain
-                                 .threads
-@@ -1061,14 +1414,13 @@ impl Thread {
++                        {
++                            let mut threads = brain
++                                .threads
++                                .lock()
++                                .unwrap_or_else(std::sync::PoisonError::into_inner);
++                            if threads
++                                .get(&thread.session_id)
++                                .is_some_and(|t| Arc::ptr_eq(t, &thread))
++                            {
++                                threads.remove(&thread.session_id);
++                            }
++                        }
++                        thread.wake.send_modify(|_| {});
++                        nanocode_executor::sleep(DRIVE_POLL).await;
++                        if let Err(error) = brain.thread(&thread_ref, Open::Existing).await {
++                            warn!(session_id = %thread.session_id, %error, "reopening interrupted session failed");
++                        }
++                        return;
++                    }
+                     Ok(_) => {}
+                     Err(error) => {
+                         warn!(session_id = %thread.session_id, %error, "drive failed");
+@@ -1227,19 +1609,18 @@ impl Thread {
                      }
                  }
              }
@@ -1242,7 +1469,13 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
                  .pending()
                  .await
                  .is_ok_and(|pending| !pending.is_empty())
-@@ -1087,7 +1439,7 @@ struct Host {
+             {
+-                thread.drive();
++                thread.drive(&brain, &thread_ref);
+             }
+         });
+     }
+@@ -1254,7 +1635,7 @@ struct Host {
      /// The highest seq already forwarded to `activity_events`, tracked
      /// independently of `wake` so host-appended summary events advancing `wake`
      /// never cause published turn events to be skipped.
@@ -1251,7 +1484,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
      session_id: String,
      activity_events: Option<mpsc::Sender<ActivityInput>>,
      tracer: Option<Arc<otel::ThreadTracer>>,
-@@ -1492,23 +1844,163 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
+@@ -1671,22 +2052,187 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
      Ok(())
  }
  
@@ -1321,11 +1554,33 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +
 +async fn active_session_for_thread(
 +    log: &ThreadLog,
-+    store: &SessionStore,
++    sql: &dyn Sql,
 +    thread_session_id: &str,
++    default_thinking: Thinking,
 +) -> Result<Option<RecoveredThread>, Error> {
-+    let Some((first_model, first_initial, as_of)) = first_settings(log).await? else {
-+        return Ok(None);
++    let root_record = load_record(sql, thread_session_id).await?;
++    let root_as_of = root_record
++        .as_ref()
++        .and_then(|record| record.metadata.get(AS_OF_KEY))
++        .and_then(Value::as_str)
++        .map(str::to_owned);
++    let (first_model, first_initial, as_of) = match (first_settings(log).await?, &root_record) {
++        (Some((model, initial, turn_as_of)), _) => (model, initial, root_as_of.or(turn_as_of)),
++        (None, Some(record)) => {
++            let initial = record.initial.unwrap_or(InitialSettings {
++                thinking: default_thinking,
++                service_tier: ServiceTier::default(),
++            });
++            return Ok(Some(RecoveredThread {
++                active_session_id: thread_session_id.to_owned(),
++                active_model: record.model.clone(),
++                active_initial: initial,
++                latest_model: record.model.clone(),
++                latest_initial: initial,
++                as_of: root_as_of,
++            }));
++        }
++        (None, None) => return Ok(None),
 +    };
 +    let select = SqlStatement {
 +        sql: log.host().dialect().pick(&[
@@ -1349,6 +1604,9 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +            latest = parsed.clone();
 +        }
 +        if active.is_some() {
++            if latest.is_some() {
++                break;
++            }
 +            continue;
 +        }
 +        if let Some(sid) = result
@@ -1362,7 +1620,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +                    .map(str::to_owned)
 +            })
 +        {
-+            let record = store.record(&sid).await?;
++            let record = load_record(sql, &sid).await?;
 +            let model = record
 +                .as_ref()
 +                .map(|r| r.model.clone())
@@ -1376,7 +1634,7 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +            continue;
 +        }
 +        let candidate = switched_session_id(thread_session_id, request_id);
-+        if let Some(record) = store.record(&candidate).await? {
++        if let Some(record) = load_record(sql, &candidate).await? {
 +            let initial = record
 +                .initial
 +                .or_else(|| parsed.map(|(_, i)| i))
@@ -1402,9 +1660,8 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +    }))
 +}
 +
- // The SDK lists a session only after its first checkpoint. SessionLog
- // already holds the accepted prompt and its effective settings before that,
- // even if the process exits before the driver starts.
+ // SessionLog holds the first accepted turn's effective settings even before
+ // a driver starts or when reopening a pre-SqlGates SessionLog thread.
  async fn first_settings(
      log: &ThreadLog,
  ) -> Result<Option<(ModelSelection, InitialSettings, Option<String>)>, Error> {
@@ -1422,22 +1679,23 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +        session: Option<TurnSessionSettings>,
          responses_eval_session: Option<serde::de::IgnoredAny>,
      }
-     let page = log.page(0, 1).await?;
-@@ -2666,4 +3158,90 @@ mod tests {
-             assert_ne!(first.state, TurnState::Failed);
+     let select = SqlStatement {
+@@ -2873,4 +3419,96 @@ mod tests {
+             assert!(opening.locks.lock().unwrap().is_empty());
          });
      }
 +
 +    #[test]
 +    fn active_session_for_thread_recovers_switched_session_across_reopen() {
-+        let runtime = nanocode_executor::Builder::new_multi_thread()
-+            .enable_all()
-+            .build()
-+            .unwrap();
-+        runtime.block_on(async {
-+            let logs = thread_logs(None).await.unwrap();
++        run_on_executor(async {
++            let dir = tempfile::tempdir().unwrap();
++            let storage = test_storage(&dir.path().join("switch_recover.sqlite")).await;
 +            let id = uuid::Uuid::now_v7().to_string();
-+            let log = ThreadLog::new(Arc::clone(&logs.sql), id.clone(), &logs.migrated);
++            let log = ThreadLog::new(
++                Arc::clone(&storage.sql),
++                id.clone(),
++                &storage.session_log_migrated,
++            );
 +            let make_sub = |req: &str, model: &str, thinking: Thinking| Submission {
 +                request_id: req.into(),
 +                prompt: Prompt::new(format!("prompt {req}")),
@@ -1465,16 +1723,17 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +                .await
 +                .unwrap();
 +
-+            let before_switch = active_session_for_thread(&log, &logs.store, &id)
-+                .await
-+                .unwrap()
-+                .unwrap();
++            let before_switch =
++                active_session_for_thread(&log, storage.sql.as_ref(), &id, Thinking::Low)
++                    .await
++                    .unwrap()
++                    .unwrap();
 +            assert_eq!(before_switch.active_session_id, id);
 +            assert_eq!(before_switch.active_model.as_str(), "claude-sonnet-5-5");
 +            assert_eq!(before_switch.latest_model.as_str(), "gpt-6.3-astra");
 +            assert_eq!(before_switch.latest_initial.thinking, Thinking::High);
 +
-+            // Turn 2 created its switched session in SessionStore before crashing.
++            // Turn 2 created its switched session in centaur_session_summaries before crashing.
 +            let sid2 = switched_session_id(&id, "t2");
 +            let mut switched_record =
 +                SessionRecord::root(sid2.clone(), parse_model("gpt-6.3-astra").unwrap(), None)
@@ -1483,12 +1742,15 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +                thinking: Thinking::High,
 +                service_tier: ServiceTier::Standard,
 +            });
-+            logs.store.session(switched_record).await.unwrap();
-+
-+            let during_switch = active_session_for_thread(&log, &logs.store, &id)
++            save_record(storage.sql.as_ref(), &switched_record, true)
 +                .await
-+                .unwrap()
 +                .unwrap();
++
++            let during_switch =
++                active_session_for_thread(&log, storage.sql.as_ref(), &id, Thinking::Low)
++                    .await
++                    .unwrap()
++                    .unwrap();
 +            assert_eq!(during_switch.active_session_id, sid2);
 +            assert_eq!(during_switch.active_model.as_str(), "gpt-6.3-astra");
 +            assert_eq!(during_switch.active_initial.thinking, Thinking::High);
@@ -1504,18 +1766,39 @@ index 7b7c923149b1e4f33be27dea0884275eb6125d3e..ed55f3ee876392720ad00b65de9ea6c8
 +                .await
 +                .unwrap();
 +
-+            let after_complete = active_session_for_thread(&log, &logs.store, &id)
-+                .await
-+                .unwrap()
-+                .unwrap();
++            let after_complete =
++                active_session_for_thread(&log, storage.sql.as_ref(), &id, Thinking::Low)
++                    .await
++                    .unwrap()
++                    .unwrap();
 +            assert_eq!(after_complete.active_session_id, sid2);
 +            assert_eq!(after_complete.active_model.as_str(), "gpt-6.3-astra");
 +            assert_eq!(after_complete.active_initial.thinking, Thinking::High);
 +        });
 +    }
  }
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 3258a9518d0accadb97df5ee038028455931a0d0..98d7c7bc3e28bbadc3e16e191856f411e320a21c 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -666,6 +666,7 @@ mod tests {
+                 None,
+                 None,
+                 None,
++                None,
+             )
+             .await
+             .unwrap();
+@@ -738,6 +739,7 @@ mod tests {
+                 None,
+                 None,
+                 None,
++                None,
+             )
+             .await
+             .unwrap_err();
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60fb1631a18 100644
+index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40bdef6dcb 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -124,7 +124,6 @@ type ModelRouter = Arc<
@@ -1542,7 +1825,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
              capacity: None,
              stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
              shutting_down: Arc::new(AtomicBool::new(false)),
-@@ -2696,17 +2693,6 @@ impl SessionRuntime {
+@@ -2743,17 +2740,6 @@ impl SessionRuntime {
              &line,
          );
          let mut input_line = brain_input_line(&line)?;
@@ -1560,7 +1843,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          // On a 1:1 DM with a named Slack bot, the session's primary principal is
          // the user's `slack_dm` principal and the bot's principal layers below
          // as a fallback so the union of both applies with the user taking precedence.
-@@ -2723,19 +2709,46 @@ impl SessionRuntime {
+@@ -2770,19 +2756,46 @@ impl SessionRuntime {
          } else {
              None
          };
@@ -1618,9 +1901,9 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
 +                input_line = parsed;
 +            }
          }
-         // Time-bounded sessions do not lease hands: a hand has shell and
-         // network access outside the Code Mode cutoff boundary.
-@@ -2744,15 +2757,6 @@ impl SessionRuntime {
+         // On a 1:1 DM with a named Slack bot, also mint a pure-bot Code Mode
+         // token so the agent can explicitly run a cell with the bot's own
+@@ -2806,15 +2819,6 @@ impl SessionRuntime {
          } else {
              self.brain_hands_token(thread_key, session, &request_id)
          };
@@ -1636,7 +1919,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          let fallback_model = input_line
              .get("model")
              .and_then(Value::as_str)
-@@ -2780,10 +2784,6 @@ impl SessionRuntime {
+@@ -2843,10 +2847,6 @@ impl SessionRuntime {
                  traceparent.as_deref(),
              )
              .await?;
@@ -1647,7 +1930,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          info!(
              component = COMPONENT_SESSION_RUNTIME,
              event = "session_brain_turn_submitted",
-@@ -2805,20 +2805,17 @@ impl SessionRuntime {
+@@ -2868,20 +2868,17 @@ impl SessionRuntime {
          })
      }
  
@@ -1673,7 +1956,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          let has_model = input_line
              .get("model")
              .and_then(Value::as_str)
-@@ -2855,7 +2852,7 @@ impl SessionRuntime {
+@@ -2918,7 +2915,7 @@ impl SessionRuntime {
                      classifier_model = %decision.classifier_model,
                      confidence = decision.confidence,
                      elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1682,7 +1965,16 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
                  );
                  Some(decision)
              }
-@@ -8963,7 +8960,7 @@ mod tests {
+@@ -3180,7 +3177,7 @@ impl SessionRuntime {
+             requester: None,
+             thread_key: thread_key.as_str().to_owned(),
+             execution_id: execution_id.to_owned(),
+-            tools: codemode_tool_policy(policy.tool_filter()),
++            tools: policy.tool_filter().clone(),
+             as_of: as_of.map(ToOwned::to_owned),
+         };
+         match signer.sign(&grant, unix_now_secs()) {
+@@ -9108,7 +9105,7 @@ mod tests {
      }
  
      #[tokio::test]
@@ -1691,7 +1983,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          use std::sync::atomic::AtomicUsize;
  
          struct RoutingSource(ModelRoutingConfig);
-@@ -8984,12 +8981,20 @@ mod tests {
+@@ -9129,12 +9126,20 @@ mod tests {
          let config = ModelRoutingConfig {
              enabled: true,
              classifier_model: None,
@@ -1718,7 +2010,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          };
          let calls = Arc::new(AtomicUsize::new(0));
          let calls_for_router = Arc::clone(&calls);
-@@ -8998,24 +9003,33 @@ mod tests {
+@@ -9143,24 +9148,33 @@ mod tests {
              .with_model_router(move |_cfg, _prompt| {
                  let calls = Arc::clone(&calls_for_router);
                  async move {
@@ -1762,7 +2054,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          assert_eq!(calls.load(Ordering::SeqCst), 1);
          assert_eq!(
              fake_brain.recorded_turns()[0].body["input_line"]["model"],
-@@ -9026,16 +9040,39 @@ mod tests {
+@@ -9171,16 +9185,39 @@ mod tests {
              "low"
          );
  
@@ -1808,7 +2100,7 @@ index 34dcfcb4502efb7b37d5f3a71a92b305605c5917..4dd0b1f1846eb9065a0c3de6fc74f60f
          let mut override_input = nanocode_turn_input(None);
          override_input.input_lines = vec![
              json!({
-@@ -9046,12 +9083,12 @@ mod tests {
+@@ -9191,12 +9228,12 @@ mod tests {
              .to_string(),
          ];
          runtime

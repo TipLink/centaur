@@ -28,7 +28,7 @@ index f46025ada63c487bb259f2ecc8b9ffbcfa6f3ccd..c2cab8af1c469e6cb1d324d6a0cee2e6
              Self::Runtime(SessionRuntimeError::Brain(_)) => StatusCode::BAD_GATEWAY,
              Self::Runtime(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => {
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index dbd43591a21c2dd39c138ef78f53db89a8c0ca33..5f67adef284cef441da55bac1c5385ecc58a81c7 100644
+index 39449697e525e8e4e4ab9844e47ea1a5ce17f009..12181434e33ad17a9bfc67c4370ac8141cb59260 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -317,6 +317,66 @@ mod tests {
@@ -99,7 +99,7 @@ index dbd43591a21c2dd39c138ef78f53db89a8c0ca33..5f67adef284cef441da55bac1c5385ec
      async fn admin_key_passes_every_capability_route_family() {
          for request in [
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 2cf6a6794500c3c97bd0de60939567578a68aab4..234ba8dc300f994d2377d57277fe0e6d97383510 100644
+index f3a0b1070dc5d57ba94a3390cda9d60c4972a60a..cb3feafba228b77a1bb4f4a0162325bcd934c0a2 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -55,12 +55,12 @@ use crate::{
@@ -141,7 +141,7 @@ index 2cf6a6794500c3c97bd0de60939567578a68aab4..234ba8dc300f994d2377d57277fe0e6d
          .methods(
              "/api/session/{thread_key}/pause",
              post(pause_session_sandbox),
-@@ -1142,6 +1155,62 @@ async fn interrupt_session_execution(
+@@ -1164,6 +1177,62 @@ async fn interrupt_session_execution(
      }))
  }
  
@@ -406,7 +406,7 @@ index 0000000000000000000000000000000000000000..4cedec20434dcc3eb7adb0adb07d426b
 +    }
 +}
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148bb86bc9c 100644
+index 6148c70d5479ed2b88afeff430eca308ae141587..00c149dabc234231162c21ce0049cf247ab7708c 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -6,6 +6,7 @@ mod fake_brain;
@@ -425,7 +425,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
  
  pub const SESSION_OUTPUT_LINE_EVENT: &str = "session.output.line";
  pub const SESSION_FIRST_TOKEN_EVENT: &str = "session.first_token";
-@@ -2072,6 +2074,7 @@ impl SessionRuntime {
+@@ -2119,6 +2121,7 @@ impl SessionRuntime {
                  ));
              }
              let requester_metadata = metadata.clone();
@@ -433,7 +433,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
              let persona_model = self.persona_model(&session);
              let input_lines = match persona_model {
                  Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -5717,6 +5720,12 @@ async fn run_stdout_pump(
+@@ -5862,6 +5865,12 @@ async fn run_stdout_pump(
                  }
                  continue;
              };
@@ -446,7 +446,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
              let first_token_execution = active_execution
                  .as_ref()
                  .filter(|execution| {
-@@ -6863,6 +6872,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
+@@ -7008,6 +7017,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
  fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
      match error {
          SessionRuntimeError::BadRequest(_) => "bad_request",
@@ -454,7 +454,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
          SessionRuntimeError::ShuttingDown => "shutting_down",
          SessionRuntimeError::Store(_) => "store",
          SessionRuntimeError::Sandbox(SandboxError::NotFound(_)) => "sandbox_not_found",
-@@ -7473,9 +7483,12 @@ fn input_line_with_session_context(
+@@ -7618,9 +7628,12 @@ fn input_line_with_session_context(
              .entry("trace_metadata")
              .or_insert_with(|| Value::Object(serde_json::Map::new()));
          if let Value::Object(metadata) = trace_metadata {
@@ -470,7 +470,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
          }
      }
      if let Some(destination) = thread_key.chat_destination() {
-@@ -8383,6 +8396,8 @@ pub enum SessionRuntimeError {
+@@ -8528,6 +8541,8 @@ pub enum SessionRuntimeError {
      BadRequest(String),
      #[error("{0}")]
      SystemPrompt(String),
@@ -479,7 +479,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
      #[error("control plane is shutting down")]
      ShuttingDown,
      #[error(transparent)]
-@@ -10856,7 +10871,7 @@ mod tests {
+@@ -11013,7 +11028,7 @@ mod tests {
          let line = input_line_with_session_context(
              &thread_key,
              &trace,
@@ -488,7 +488,7 @@ index 64e64026f36086d3fe4da1a5321fe4afc83759f6..84ac408b86dc00b5c6318c33c0c00148
          );
          let value: Value = serde_json::from_str(&line).unwrap();
  
-@@ -11881,6 +11896,140 @@ mod adoption_tests {
+@@ -12038,6 +12053,140 @@ mod adoption_tests {
          )
      }
  
@@ -953,7 +953,7 @@ index 0000000000000000000000000000000000000000..bbe6b0b1fba02185d8a039fc9b4e355e
 +    after update of status on session_executions
 +    for each row execute function cancel_execution_user_input_requests();
 diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
-index 46df21537b9ff77867a39ff15bb12431ce8bdbb4..8acda43f285506a8e92b733cd55eede10d13de4d 100644
+index 1e461f9e801a1ad88f345240676e4169b32bb4dc..d6d6b12831d6d3b04977038fdb1ac37dd6844c99 100644
 --- a/crates/centaur-session-sqlx/src/lib.rs
 +++ b/crates/centaur-session-sqlx/src/lib.rs
 @@ -23,6 +23,9 @@ use time::{Duration as TimeDuration, OffsetDateTime};

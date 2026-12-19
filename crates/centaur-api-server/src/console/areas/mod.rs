@@ -8,6 +8,7 @@ pub(crate) mod bots;
 pub(crate) mod oauth;
 pub(crate) mod principals;
 pub(crate) mod secrets;
+pub(crate) mod subagents;
 pub(crate) mod tool_approvals;
 
 use axum::Router;
@@ -37,6 +38,7 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = bots::sandbox(routes);
     let routes = oauth::sandbox(routes);
     let routes = automation::sandbox(routes);
+    let routes = subagents::sandbox(routes);
     let routes = tool_approvals::sandbox(routes);
     auth_pages::sandbox(routes)
 }

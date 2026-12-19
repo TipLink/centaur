@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 53d222db24fbe2209c522a092a1eaf6a4f91021e..7fda0bcd7ed4d978c3fb9d33a64247058e3e8dbd 100644
+index 98a13a034b273e56e33f746681fccd19543820ef..b165f2086fa2708e21ceb2874559baca30e08860 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
 @@ -1363,6 +1363,16 @@ struct SandboxArgs {

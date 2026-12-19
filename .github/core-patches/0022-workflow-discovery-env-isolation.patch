@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 737b1b1a2d6ce326258b67f7ef5fbd678f0b5e86..53d222db24fbe2209c522a092a1eaf6a4f91021e 100644
+index 6ab4dd35251bd98f6947578901ac94d0392022a7..98a13a034b273e56e33f746681fccd19543820ef 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
 @@ -1353,6 +1353,16 @@ struct SandboxArgs {
@@ -162,7 +162,7 @@ index 737b1b1a2d6ce326258b67f7ef5fbd678f0b5e86..53d222db24fbe2209c522a092a1eaf6a
      fn workflow_host_env_template_splits_passthrough_env_from_environment() {
          let _lock = ENV_LOCK.lock().unwrap();
 diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
-index 3b994f57f0ea143aa399989b2226918249be4603..441572c765cf378984c2f8a386806cb1e85af848 100644
+index 4380b98cde47cc1963cb2130d90290e8790a83f8..194ed42cd2900bb20cb09cc78ebbd8769cd065f8 100644
 --- a/crates/centaur-workflows/src/lib.rs
 +++ b/crates/centaur-workflows/src/lib.rs
 @@ -344,6 +344,16 @@ impl WorkflowDiscoveryClient {

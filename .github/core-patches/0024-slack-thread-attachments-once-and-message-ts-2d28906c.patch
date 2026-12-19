@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 7db271eb8021c03a50e6656c636886f417fdb1f8..4e4bbac5d975a22241506eda3e547c84448e2067 100644
+index 9bd076afa06ee01dc39479eb47588e843d574874..da10024e80b0e399529ea25b08d6f25dd592e5fc 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
-@@ -784,11 +784,17 @@ async fn create_or_get_session(
+@@ -788,11 +788,17 @@ async fn create_or_get_session(
      };
      let persona_model =
          bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
@@ -20,7 +20,7 @@ index 7db271eb8021c03a50e6656c636886f417fdb1f8..4e4bbac5d975a22241506eda3e547c84
      }))
  }
  
-@@ -928,8 +934,8 @@ async fn execute_session(
+@@ -932,8 +938,8 @@ async fn execute_session(
      SessionTarget::from_thread_key(&thread_key)
          .admit(&state, &caller, &thread_key, metadata.as_ref())
          .await?;
@@ -31,7 +31,7 @@ index 7db271eb8021c03a50e6656c636886f417fdb1f8..4e4bbac5d975a22241506eda3e547c84
              &thread_key,
              ExecuteSessionInput {
                  idempotency_key: request.idempotency_key,
-@@ -940,6 +946,7 @@ async fn execute_session(
+@@ -944,6 +950,7 @@ async fn execute_session(
              },
          )
          .await?;
@@ -39,7 +39,7 @@ index 7db271eb8021c03a50e6656c636886f417fdb1f8..4e4bbac5d975a22241506eda3e547c84
      let model = execution
          .metadata
          .get("model")
-@@ -961,6 +968,7 @@ async fn execute_session(
+@@ -965,6 +972,7 @@ async fn execute_session(
          status: execution.status.to_string(),
          model,
          reasoning,
@@ -102,7 +102,7 @@ index 124f017c029c9cd1a3e9631a2a96ca34a4242492..3e547b2f0bc5444b7833880e23d16478
          )
          .await
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d5226284c17f 100644
+index e1ef953ebc7074b55d95b0182155f14835ca5b8a..328f7ca84fe8b24f4df9d299d39ffc3d6526c4e4 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -558,6 +558,16 @@ pub struct WorkflowSandboxCleanupReport {
@@ -122,7 +122,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
  #[derive(Clone, Debug, Deserialize, Serialize)]
  pub struct ExecuteSessionInput {
      pub idempotency_key: Option<String>,
-@@ -1754,6 +1764,37 @@ impl SessionRuntime {
+@@ -1801,6 +1811,37 @@ impl SessionRuntime {
          .await
      }
  
@@ -160,7 +160,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
      /// Stop and delete a session's sandbox for a caller that will not use it
      /// again; a later turn provisions a fresh one. Refuses while a turn is
      /// queued or running. Returns the released sandbox id, or `None` if the
-@@ -2063,7 +2104,8 @@ impl SessionRuntime {
+@@ -2110,7 +2151,8 @@ impl SessionRuntime {
                              max_duration_ms,
                          },
                      )
@@ -170,7 +170,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
              }
              if session.as_of.is_some() {
                  return Err(SessionRuntimeError::BadRequest(
-@@ -2362,6 +2404,20 @@ impl SessionRuntime {
+@@ -2409,6 +2451,20 @@ impl SessionRuntime {
          thread_key: &ThreadKey,
          input: ExecuteSessionInput,
      ) -> Result<SessionExecution, SessionRuntimeError> {
@@ -191,7 +191,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
          if self.shutting_down.load(Ordering::SeqCst) {
              return Err(SessionRuntimeError::ShuttingDown);
          }
-@@ -2431,7 +2487,10 @@ impl SessionRuntime {
+@@ -2478,7 +2534,10 @@ impl SessionRuntime {
              created = execution.created,
              "persisted session execution request"
          );
@@ -203,7 +203,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
      }
  
      /// Submit one `nanocode` turn to the brain and return the execution-shaped
-@@ -2444,7 +2503,7 @@ impl SessionRuntime {
+@@ -2491,7 +2550,7 @@ impl SessionRuntime {
          thread_key: &ThreadKey,
          session: &Session,
          input: ExecuteSessionInput,
@@ -212,7 +212,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
          let folded = fold_brain_input_lines(input.input_lines);
          if folded.len() != 1 {
              return Err(SessionRuntimeError::BadRequest(format!(
-@@ -2581,13 +2640,16 @@ impl SessionRuntime {
+@@ -2644,13 +2703,16 @@ impl SessionRuntime {
              created = submitted.created,
              "submitted nanocode turn to the brain"
          );
@@ -236,7 +236,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
      }
  
      /// Classifies a new `nanocode` thread's first message against System
-@@ -8496,7 +8558,7 @@ mod tests {
+@@ -8641,7 +8703,7 @@ mod tests {
          let session = nanocode_test_session(&thread_key);
          let expected_request_id = brain::request_id(&thread_key, Some("1773364194.179929"));
  
@@ -245,7 +245,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
              .submit_brain_turn(
                  &brain,
                  &thread_key,
-@@ -8505,6 +8567,8 @@ mod tests {
+@@ -8650,6 +8712,8 @@ mod tests {
              )
              .await
              .expect("submit brain turn");
@@ -254,7 +254,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
          assert_eq!(execution.execution_id, expected_request_id);
          assert_eq!(execution.thread_key, thread_key);
          assert_eq!(execution.status, ExecutionStatus::Queued);
-@@ -8523,7 +8587,8 @@ mod tests {
+@@ -8668,7 +8732,8 @@ mod tests {
              )
              .await
              .expect("resubmit brain turn");
@@ -264,7 +264,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
  
          let turns = fake_brain.recorded_turns();
          assert_eq!(turns.len(), 2);
-@@ -8552,11 +8617,13 @@ mod tests {
+@@ -8697,11 +8762,13 @@ mod tests {
          let first = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
@@ -280,7 +280,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
          assert_ne!(first.execution_id, second.execution_id);
          assert!(first.execution_id.starts_with("exe_"));
      }
-@@ -8593,7 +8660,8 @@ mod tests {
+@@ -8738,7 +8805,8 @@ mod tests {
          let execution = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
@@ -290,7 +290,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
          let turns = fake_brain.recorded_turns();
          let token = turns[1].body["tool_token"]
              .as_str()
-@@ -8653,7 +8721,8 @@ mod tests {
+@@ -8798,7 +8866,8 @@ mod tests {
              .with_hands_tokens(true)
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
@@ -300,7 +300,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
          let turns = fake_brain.recorded_turns();
          let token = turns[1].body["hands_token"]
              .as_str()
-@@ -9165,8 +9234,14 @@ mod tests {
+@@ -9322,8 +9391,14 @@ mod tests {
              json!("claude-sonnet-5-5")
          );
          assert_eq!(turns[0].body["input_line"]["reasoning"], json!("medium"));
@@ -317,7 +317,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
  
          assert_eq!(
              turns[1].body.get("system_prompt"),
-@@ -9174,8 +9249,8 @@ mod tests {
+@@ -9331,8 +9406,8 @@ mod tests {
          );
          assert_eq!(turns[1].body["input_line"]["model"], json!("gpt-5.4"));
          assert_eq!(turns[1].body["input_line"]["reasoning"], json!("low"));
@@ -328,7 +328,7 @@ index e4fd45e23e5a6c23b759196edbff1c515bb28e0d..465fd9981871b2938a017f5c93f5d522
      }
  
      #[tokio::test]
-@@ -13060,6 +13135,143 @@ mod adoption_tests {
+@@ -13217,6 +13292,143 @@ mod adoption_tests {
          }
      }
  
@@ -1219,7 +1219,7 @@ index 04e5f013e542bbd4672e9c4e5d96e4b8196341a9..53077325a1a3e60987c168051aa324c5
    threadId: string
    trace?: SlackbotV2Trace
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7ed8e0725 100644
+index 223837a18401e9828a3318997412ccea96cf2da4..c472292576a2b82545d1b48a6ae2d7f6ebc1d63e 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -26,7 +26,11 @@ import {
@@ -1235,7 +1235,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
  import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
  import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
  import type { ProactivityRules } from '../src/proactivity-rules'
-@@ -2093,6 +2097,334 @@ describe('slackbotv2', () => {
+@@ -2116,6 +2120,334 @@ describe('slackbotv2', () => {
      expect(executeInput).not.toContain('data:image/png;base64')
    })
  
@@ -1570,7 +1570,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
    it('does not fetch a thread attachment hosted outside Slack', async () => {
      let elsewhereRequests = 0
      const elsewhere = createServer((_req, res) => {
-@@ -7495,7 +7827,21 @@ type MockSessionApi = {
+@@ -7518,7 +7850,21 @@ type MockSessionApi = {
    nextAppendSteering: Record<string, unknown> | null
    queueCreateResponse(body: Record<string, unknown>, status?: number): void
    queueExecuteResponse(body: Record<string, unknown>): void
@@ -1592,7 +1592,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
    streamCount: number
    url: string
    workflowEvents: MockWorkflowEventRequest[]
-@@ -7521,6 +7867,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7544,6 +7890,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
    let failNextExecuteAfterAccept = false
    let externalTeamIds: string[] | null = []
    let nextAppendSteering: Record<string, unknown> | null = null
@@ -1602,7 +1602,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
    const port = await availablePort(4063)
    const closeStreams = () => {
      for (const stream of streams) stream.end()
-@@ -7554,6 +7903,18 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7577,6 +7926,18 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
          return failNextEvents
        },
        idempotentExecutions,
@@ -1621,7 +1621,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
        takeAppendSteering() {
          const steering = nextAppendSteering
          nextAppendSteering = null
-@@ -7607,6 +7968,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7630,6 +7991,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
        failNextExecuteAfterAccept = false
        externalTeamIds = []
        nextAppendSteering = null
@@ -1631,7 +1631,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
        workflowEvents.length = 0
      },
      queueCreateResponse(body: Record<string, unknown>, status = 200) {
-@@ -7615,6 +7979,16 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+@@ -7638,6 +8002,16 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
      queueExecuteResponse(body: Record<string, unknown>) {
        executeResponses.push(body)
      },
@@ -1648,7 +1648,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
      url: `http://127.0.0.1:${port}`,
      workflowEvents,
      closeStreams,
-@@ -7720,6 +8094,9 @@ async function handleMockCodexRequest(
+@@ -7743,6 +8117,9 @@ async function handleMockCodexRequest(
      failNextEvents: boolean
      failNextExecute: boolean
      idempotentExecutions: Map<string, string>
@@ -1658,7 +1658,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
      takeAppendSteering(): Record<string, unknown> | null
      nextEventId(): number
      port: number
-@@ -7767,7 +8144,10 @@ async function handleMockCodexRequest(
+@@ -7790,7 +8167,10 @@ async function handleMockCodexRequest(
        res,
        Response.json({
          thread_key: threadKey,
@@ -1670,7 +1670,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
          harness_type: body.harness_type,
          harness_thread_id: null,
          harness_switched: false,
-@@ -7843,6 +8223,18 @@ async function handleMockCodexRequest(
+@@ -7866,6 +8246,18 @@ async function handleMockCodexRequest(
    if (idempotencyMapKey && !existingExecutionId) {
      input.idempotentExecutions.set(idempotencyMapKey, executionId)
    }
@@ -1689,7 +1689,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
    if (!existingExecutionId && input.autoRespond) {
      for (const line of sampleCodexOutputLines(`Executed request ${input.idempotentExecutions.size}.`)) {
        emitMockSessionEvent({
-@@ -7872,6 +8264,7 @@ async function handleMockCodexRequest(
+@@ -7895,6 +8287,7 @@ async function handleMockCodexRequest(
        execution_id: executionId,
        thread_key: threadKey,
        status: 'completed',
@@ -1697,7 +1697,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
        ...(queuedExecute ?? {})
      })
    )
-@@ -7918,6 +8311,9 @@ type PatchedSlackApi = {
+@@ -7941,6 +8334,9 @@ type PatchedSlackApi = {
    failNextStreamStop(): void
    /** Rejects the next chat.postMessage/chat.update that carries Block Kit blocks. */
    failNextBlocksMessage(): void
@@ -1707,7 +1707,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
    fileInfoRequestCount(fileId: string): number
    holdAssistantStatus(): () => void
    reset(): void
-@@ -7985,6 +8381,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8008,6 +8404,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
    const userProfileRequests = new Map<string, number>()
    const threadNotFoundReplies = new Set<string>()
    const repliesRequests = { count: 0 }
@@ -1715,7 +1715,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
    let assistantStatusGate: Promise<void> | null = null
    let releaseAssistantStatusGate: (() => void) | null = null
    let maxStreamStopChars: number | null = null
-@@ -8022,6 +8419,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8045,6 +8442,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
        streams,
        threadNotFoundReplies,
        repliesRequests,
@@ -1723,7 +1723,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
        threadMessageFiles,
        userProfiles,
        userProfileRequests,
-@@ -8061,6 +8459,12 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8084,6 +8482,12 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
      failStreamStopsLongerThan(maxChars: number) {
        maxStreamStopChars = maxChars
      },
@@ -1736,7 +1736,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
      fileInfoRequestCount(fileId: string) {
        return fileInfoRequests.get(fileId) ?? 0
      },
-@@ -8085,6 +8489,8 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+@@ -8108,6 +8512,8 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
        reactionResponses.length = 0
        threadNotFoundReplies.clear()
        repliesRequests.count = 0
@@ -1745,7 +1745,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
        threadMessageFiles.clear()
        fileInfo.clear()
        fileInfoRequests.clear()
-@@ -8137,6 +8543,7 @@ async function handlePatchedSlackRequest(
+@@ -8160,6 +8566,7 @@ async function handlePatchedSlackRequest(
      streams: Map<string, StreamRecord>
      threadNotFoundReplies: Set<string>
      repliesRequests: { count: number }
@@ -1753,7 +1753,7 @@ index 85f0bc8b3077dbbd19b280a23889c3847539ca7d..782521faf49eebdf86a03efeb390a0f7
      threadMessageFiles: Map<string, Record<string, unknown>[]>
      userProfiles: Map<string, Record<string, unknown>>
      userProfileRequests: Map<string, number>
-@@ -8147,6 +8554,12 @@ async function handlePatchedSlackRequest(
+@@ -8170,6 +8577,12 @@ async function handlePatchedSlackRequest(
    const request = await nodeRequestToWebRequest(req, url)
  
    if (url.pathname.endsWith('/files/captured.png') || url.pathname.endsWith('/captured.png')) {

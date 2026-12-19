@@ -50,10 +50,10 @@ index 1ab8b37b3d8d759ed932d98b6f4b1a1fa500853e..ed1afcb8632eaa771a8590be92a17773
                : undefined
          }
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 4587f8a3dd5540922cb63070ca3baa02f85336a1..31edcf0e16a4ba9ff7906e2bc12acdf2cf44081a 100644
+index 7742e5d3bb569f9b5d353fa56a050f622c2cbf70..58ea61ac7b392b5a86c48382fafcc53d5eb923ae 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-@@ -1699,6 +1699,46 @@ describe('slackbotv2', () => {
+@@ -1722,6 +1722,46 @@ describe('slackbotv2', () => {
      ).toEqual(expect.objectContaining({ model: 'gpt-5.4' }))
    })
  
@@ -100,7 +100,7 @@ index 4587f8a3dd5540922cb63070ca3baa02f85336a1..31edcf0e16a4ba9ff7906e2bc12acdf2
    it('drops a per-channel reasoning default incompatible with its selected model', async () => {
      const sharedState = createMemoryState()
      await sharedState.connect()
-@@ -1770,6 +1810,8 @@ describe('slackbotv2', () => {
+@@ -1793,6 +1833,8 @@ describe('slackbotv2', () => {
        expect(inputLine.provider).toBeUndefined()
        expect(execute.body.metadata.harness_type).toBe('nanocode')
      }

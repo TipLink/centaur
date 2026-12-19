@@ -5,12 +5,56 @@ use serde_json::{
     Value, json,
     value::{RawValue, to_raw_value},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-fn definitions(with_hand: bool, images: bool) -> Vec<nanocode::oai::ToolDefinition> {
-    // Match the SDK's direct-tool order in both the Lite inventory and ordinary requests.
-    let mut specs = tools::specs();
+fn subagent_definitions() -> &'static [nanocode::oai::ToolDefinition] {
+    static DEFS: LazyLock<Vec<nanocode::oai::ToolDefinition>> = LazyLock::new(|| {
+        struct Collect(Vec<nanocode::oai::ToolDefinition>);
+        impl nanocode::backend::ToolCollection for Collect {
+            type Error = std::convert::Infallible;
+            fn add_shared_tool(
+                mut self,
+                tool: Arc<dyn nanocode::backend::Tool>,
+            ) -> Result<Self, Self::Error> {
+                self.0.push(tool.definition());
+                Ok(self)
+            }
+            fn add_shared_tools(
+                mut self,
+                tools: impl IntoIterator<Item = Arc<dyn nanocode::backend::Tool>>,
+            ) -> Result<Self, Self::Error> {
+                self.0.extend(tools.into_iter().map(|t| t.definition()));
+                Ok(self)
+            }
+        }
+        let (registry, _control, _updates) = nanocode::subagents::channel(1);
+        registry.set_parent_resolver(Arc::new(|_| None));
+        let model: nanocode::ModelSelection = "gpt-6.3-astra".parse().expect("valid Astra63 model");
+        let handle = nanocode::backend::AgentHandle::new(
+            "astra",
+            model,
+            Arc::new(nanocode::backend::CrossHarnessOnly),
+        );
+        let Ok(Collect(defs)) =
+            nanocode::subagents::install_tools(Collect(Vec::new()), handle, Arc::clone(&registry));
+        defs
+    });
+    &DEFS
+}
+
+fn definitions(
+    with_hand: bool,
+    images: bool,
+    credential_selector: bool,
+    with_subagents: bool,
+) -> Vec<nanocode::oai::ToolDefinition> {
+    // Match the SDK's direct-tool order and canonicalization in both the Lite
+    // inventory and ordinary requests.
+    let mut specs = tools::specs_for(credential_selector);
     if images {
         for spec in &mut specs {
             crate::images::extend(spec);
@@ -20,11 +64,18 @@ fn definitions(with_hand: bool, images: bool) -> Vec<nanocode::oai::ToolDefiniti
     if with_hand {
         specs.push(crate::hands::checkout_spec());
     }
-    specs.sort_unstable_by_key(|s| s.name);
-    specs
+    let mut defs: Vec<nanocode::oai::ToolDefinition> = specs
         .into_iter()
         .map(|s| nanocode::oai::ToolDefinition::function(s.name, s.description, s.input_schema))
-        .collect()
+        .collect();
+    defs.push(nanocode::codex_tools::extensions::definition(
+        "update_up_next",
+    ));
+    if with_subagents {
+        defs.extend_from_slice(subagent_definitions());
+    }
+    defs.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+    nanocode::oai::responses::canonicalize_tool_definitions(defs)
 }
 
 // The pinned SDK has no ordinary-format override for native Astra. Accept only
@@ -36,7 +87,7 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     if take("model") != Some(r#""gpt-6.3-astra""#)
         || take("store") != Some("false")
         || take("stream") != Some("true")
-        || take("parallel_tool_calls") != Some("true")
+        || take("parallel_tool_calls") != Some("false")
         || fields.contains_key("previous_response_id")
         || fields.contains_key("tools")
     {
@@ -50,14 +101,17 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     let input: Vec<&RawValue> = serde_json::from_str(take("input").ok_or("missing input")?)?;
     let (first, rest) = input.split_first().ok_or("empty input")?;
     let received: Value = serde_json::from_str(first.get())?;
-    let has = |name: &str| {
-        received["tools"][0]["tools"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|tool| tool["name"] == name))
-    };
+    let declared = received["tools"][0]["tools"].as_array();
+    let has = |name: &str| declared.is_some_and(|items| items.iter().any(|t| t["name"] == name));
     let with_hand = has(crate::hands::CHECKOUT);
     let saved_images = has(crate::images::GENERATE);
-    let functions = definitions(with_hand, saved_images);
+    let with_subagents = has("spawn_agent");
+    let credential_selector = declared.is_some_and(|items| {
+        items.iter().any(|t| {
+            t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
+        })
+    });
+    let functions = definitions(with_hand, saved_images, credential_selector, with_subagents);
     let inventory = json!({
         "id": received["id"], "type": "additional_tools", "role": "developer",
         "tools": [{"type":"namespace", "name":"functions", "description":"", "tools":functions}]
@@ -90,11 +144,13 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     let functions = if saved_images == images {
         functions
     } else {
-        definitions(with_hand, images)
+        definitions(with_hand, images, credential_selector, with_subagents)
     };
+    let parallel = RawValue::from_string("true".into())?;
     let tools = to_raw_value(&functions)?;
     let input = to_raw_value(rest)?;
     let reasoning = to_raw_value(&reasoning)?;
+    fields.insert("parallel_tool_calls", &parallel);
     fields.insert("tools", &tools);
     fields.insert("input", &input);
     fields.insert("reasoning", &reasoning);
@@ -108,32 +164,56 @@ mod tests {
         ContentItem, MessageRole, Model, ModelConfig, ResponseItem, ResponsesTransport,
         responses::{RenderTemplate, RequestProfile, ResponseHistory, ResponsesInput},
     };
-    use std::sync::Arc;
 
     #[test]
     fn ordinary_preserves_declared_tools_and_parallelism() {
         for with_hand in [false, true] {
-            check_wire(with_hand, false);
-            check_wire(with_hand, true);
+            for images in [false, true] {
+                for credential_selector in [false, true] {
+                    for with_subagents in [false, true] {
+                        check_wire(with_hand, images, credential_selector, with_subagents);
+                    }
+                }
+            }
         }
     }
-    fn check_wire(with_hand: bool, images: bool) {
+
+    fn check_wire(with_hand: bool, images: bool, credential_selector: bool, with_subagents: bool) {
         let mut cfg = ModelConfig::for_sim(Model::Astra63);
         cfg.responses_transport = ResponsesTransport::Https;
         cfg.store_responses = false;
         cfg.service_tier = nanocode::ServiceTier::Fast;
         cfg.thinking = nanocode::Thinking::High;
 
-        let mut inventory = ResponseItem::additional_tools(definitions(with_hand, images));
+        let mut inventory = ResponseItem::additional_tools(definitions(
+            with_hand,
+            images,
+            credential_selector,
+            with_subagents,
+        ));
         inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
         let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
         let template =
             RenderTemplate::resolve(&cfg, cfg.model, cfg.thinking, cfg.service_tier, &profile)
                 .unwrap();
         let history = ResponseHistory::new(vec![
-            ResponseItem::message(MessageRole::User,[ContentItem::input_text("Read the report")]),
-            serde_json::from_value(json!({"type":"function_call","name":"centaur_execute","arguments":"{}","call_id":"call_a"})).unwrap(),
-            serde_json::from_value(json!({"type":"function_call_output","call_id":"call_a","output":"additional_tools: parallel_tool_calls"})).unwrap(),
+            ResponseItem::message(
+                MessageRole::User,
+                [ContentItem::input_text("Read the report")],
+            ),
+            serde_json::from_value(json!({
+                "type": "function_call",
+                "name": "centaur_execute",
+                "arguments": "{}",
+                "call_id": "call_a"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "type": "function_call_output",
+                "call_id": "call_a",
+                "output": "additional_tools: parallel_tool_calls"
+            }))
+            .unwrap(),
         ]);
         let raw = template
             .render(
@@ -142,54 +222,82 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut expected: Value = serde_json::from_str(&raw).unwrap();
+        let parsed_lite: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed_lite["parallel_tool_calls"], json!(false));
+
+        let mut expected = parsed_lite;
         let inventory = expected["input"].as_array_mut().unwrap().remove(0);
         expected["tools"] = inventory["tools"][0]["tools"].clone();
+        expected["parallel_tool_calls"] = json!(true);
         expected["reasoning"]
             .as_object_mut()
             .unwrap()
             .remove("context");
-        assert_eq!(expected["parallel_tool_calls"], json!(true));
         let result = ordinary(raw.as_bytes(), images).unwrap().unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), expected);
         assert_eq!(
             expected["tools"].as_array().unwrap().len(),
-            3 + usize::from(with_hand) + usize::from(images)
+            4 + usize::from(with_hand) + usize::from(images) + if with_subagents { 8 } else { 0 }
         );
         // A resumed SDK session can retain the previous release's tool declarations.
         // Only the active brain decides whether pictures are available for this request.
         let mut view = None;
         let mut resumed = expected.clone();
-        resumed["tools"] = json!(definitions(with_hand, !images));
-        let (body, converted) =
-            crate::worker::lite_body(raw.as_bytes(), false, (!images).then_some(&mut view))
+        resumed["tools"] = json!(definitions(
+            with_hand,
+            !images,
+            credential_selector,
+            with_subagents,
+        ));
+        let body = crate::worker::astra_body(raw.as_bytes(), false, (!images).then_some(&mut view))
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), resumed);
+
+        let compressed = nanocode_zstd::compress(raw.as_bytes(), 3).unwrap();
+        let mut zstd_view = None;
+        let converted_zstd =
+            crate::worker::astra_body(&compressed, true, images.then_some(&mut zstd_view))
                 .unwrap()
                 .unwrap();
-        assert!(converted);
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), resumed);
+        let decompressed = nanocode_zstd::StreamingDecoder::default()
+            .decompress_reuse(&converted_zstd, Default::default(), None)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decompressed).unwrap(),
+            expected
+        );
+
         let mut duplicate = inventory.clone();
         duplicate["tools"][0]["tools"][0] = inventory["tools"][0]["tools"][1].clone();
         let mut changed = inventory.clone();
         changed["tools"][0]["tools"][0]["parameters"] = json!({});
+        // Simulate a pre-bab08ca22d checkpointed session without `update_up_next`:
+        // it must stay on Lite (`Ok(None)`) without rewriting or failing.
+        let mut without_up_next = inventory.clone();
+        without_up_next["tools"][0]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| t["name"] != "update_up_next");
         for input in [
             json!([changed]),
             json!([duplicate]),
-            json!([inventory,{"type":"compaction_trigger"}]),
+            json!([without_up_next]),
+            json!([inventory, {"type": "compaction_trigger"}]),
         ] {
             let mut lite: Value = serde_json::from_str(&raw).unwrap();
             lite["input"] = input;
             let body = serde_json::to_vec(&lite).unwrap();
             assert!(ordinary(&body, !images).unwrap().is_none());
-            let (wire, converted) = crate::worker::lite_body(&body, false, None)
-                .unwrap()
-                .unwrap();
-            assert!(!converted);
-            lite["parallel_tool_calls"] = json!(false);
-            assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), lite);
+            assert!(
+                crate::worker::astra_body(&body, false, None)
+                    .unwrap()
+                    .is_none()
+            );
         }
         for (k, v) in [
             ("store", json!(true)),
-            ("parallel_tool_calls", json!(false)),
+            ("parallel_tool_calls", json!(true)),
             ("model", json!("gpt-6.2-astra")),
             ("previous_response_id", json!("old")),
             ("tools", json!([])),
@@ -199,5 +307,206 @@ mod tests {
             invalid[k] = v;
             assert!(ordinary(&serde_json::to_vec(&invalid).unwrap(), images).is_err());
         }
+    }
+
+    #[test]
+    fn ordinary_accepts_live_nanocode_astra63_request_shape() {
+        use nanocode::{
+            CodexHarness, ModelSelection, Nanocode, OpenAi, ServiceTier, Thinking, Tools, http,
+            oai::{OpenAiAuth, transport::ResponsesTransport},
+            tool_contract::{Tool, ToolCallFuture, ToolContext, ToolInput, ToolOutput, ToolResult},
+            tools::ToolExposure,
+        };
+        use std::sync::Mutex;
+
+        struct NoopTool(nanocode::tool_contract::ToolDefinition);
+        impl Tool for NoopTool {
+            fn definition(&self) -> nanocode::tool_contract::ToolDefinition {
+                self.0.clone()
+            }
+            fn execute<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _input: ToolInput,
+                _ctx: ToolContext<'life1>,
+            ) -> ToolCallFuture<'async_trait, ToolResult>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(ToolOutput::text("ok")) })
+            }
+        }
+
+        type CapturedRequests = Arc<Mutex<Vec<(bool, Vec<u8>)>>>;
+        struct CaptureLayer(CapturedRequests);
+        impl http::Layer for CaptureLayer {
+            fn send<'a>(
+                &'a self,
+                request: http::Request,
+                next: http::Next<'a>,
+            ) -> http::BoxFuture<'a, Result<http::Response, http::Error>> {
+                let captured = Arc::clone(&self.0);
+                Box::pin(async move {
+                    let is_lite = request
+                        .headers
+                        .get("x-openai-internal-codex-responses-lite")
+                        .is_some_and(|v| v.as_bytes() == b"true");
+                    let compressed = request
+                        .headers
+                        .get("content-encoding")
+                        .is_some_and(|v| v.as_bytes() == b"zstd");
+                    let raw = request.body.collect().await?;
+                    let body = if compressed {
+                        nanocode_zstd::StreamingDecoder::default()
+                            .decompress_reuse(&raw, Default::default(), None)
+                            .map_err(|e| http::Error::new(e.to_string()))?
+                    } else {
+                        raw.to_vec()
+                    };
+                    captured.lock().unwrap().push((is_lite, body));
+                    let mut forwarded = request;
+                    forwarded.body = raw.into();
+                    next.send(forwarded).await
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (base, server) = rt.block_on(async {
+            use axum::{Router, response::IntoResponse, routing::post};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().fallback(post(|| async {
+                let sse = concat!(
+                    "event: response.output_item.done\n",
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ready\"}]}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ready\"}]}],\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":12}}}\n\n",
+                );
+                ([("content-type", "text/event-stream")], sse).into_response()
+            }));
+            let handle = tokio::spawn(async move { axum::serve(listener, app).await });
+            (base, handle)
+        });
+        let _server_thread = std::thread::spawn(move || {
+            let _ = rt.block_on(server);
+        });
+
+        nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let captured = Arc::new(Mutex::new(Vec::new()));
+                let openai = OpenAi::builder(OpenAiAuth::host_managed_chatgpt())
+                    .api_base_url(&base)
+                    .http_layer(CaptureLayer(Arc::clone(&captured)))
+                    .transport(ResponsesTransport::Https)
+                    .websocket_warmup(false)
+                    .build()
+                    .unwrap();
+
+                let mut tools = Tools::builder()
+                    .without_defaults()
+                    .exposure(ToolExposure::DirectOnly);
+                for mut spec in tools::specs_for(true) {
+                    crate::images::extend(&mut spec);
+                    tools =
+                        tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                            spec.name,
+                            spec.description,
+                            std::mem::take(&mut spec.input_schema),
+                        )));
+                }
+                let img = crate::images::spec();
+                tools = tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                    img.name,
+                    img.description,
+                    img.input_schema,
+                )));
+                let checkout = crate::hands::checkout_spec();
+                tools = tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                    checkout.name,
+                    checkout.description,
+                    checkout.input_schema,
+                )));
+                let model: ModelSelection = "gpt-6.3-astra".parse().unwrap();
+                let runtime = Nanocode::builder()
+                    .openai(
+                        CodexHarness::new(openai)
+                            .direct_subagents(true)
+                            .configure(|b| {
+                                Ok(b.service_tier(ServiceTier::Fast)
+                                    .additional_instructions(Arc::<str>::from("test instructions")))
+                            }),
+                    )
+                    .tools(tools.build().unwrap())
+                    .without_cua()
+                    .runner_management(false)
+                    .thinking(Thinking::High)
+                    .build_async()
+                    .await
+                    .unwrap();
+
+                let (agent, _events) = runtime
+                    .spawn()
+                    .harness_model(model)
+                    .thinking(Thinking::High)
+                    .build()
+                    .await
+                    .unwrap();
+                agent
+                    .prompt("turn one")
+                    .await
+                    .unwrap()
+                    .result()
+                    .await
+                    .unwrap();
+                agent
+                    .prompt("turn two")
+                    .await
+                    .unwrap()
+                    .result()
+                    .await
+                    .unwrap();
+
+                let requests = captured.lock().unwrap().clone();
+                assert_eq!(requests.len(), 2);
+                let mut converted_tools = Vec::new();
+                let mut cache_keys = Vec::new();
+                for (is_lite, body) in &requests {
+                    assert!(is_lite, "Astra63 SDK request must carry Lite header");
+                    let raw_json: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(raw_json["parallel_tool_calls"], json!(false));
+                    assert_eq!(raw_json["service_tier"], json!("priority"));
+
+                    let mut view = None;
+                    let rewritten = crate::worker::astra_body(body, false, Some(&mut view))
+                        .expect("astra_body must not reject live SDK request")
+                        .expect("astra_body must convert live Astra63 Fast request");
+                    let ordinary_json: Value = serde_json::from_slice(&rewritten).unwrap();
+                    assert_eq!(ordinary_json["parallel_tool_calls"], json!(true));
+                    assert!(ordinary_json["reasoning"].get("context").is_none());
+                    let tool_names: Vec<&str> = ordinary_json["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t["name"].as_str().unwrap())
+                        .collect();
+                    assert!(tool_names.contains(&"update_up_next"));
+                    assert!(tool_names.contains(&"spawn_agent"));
+                    assert!(tool_names.contains(&"centaur_generate_image"));
+                    assert!(tool_names.contains(&"centaur_hand_checkout"));
+                    converted_tools.push(serde_json::to_vec(&ordinary_json["tools"]).unwrap());
+                    cache_keys.push(ordinary_json["prompt_cache_key"].clone());
+                }
+                // Byte-identical tool declarations and cache key across turns (no KV-cache bust).
+                assert_eq!(converted_tools[0], converted_tools[1]);
+                assert_eq!(cache_keys[0], cache_keys[1]);
+            });
     }
 }

@@ -141,11 +141,7 @@ impl Turn {
         // A call the turn ended during never completes on its own.
         let mut out = Vec::new();
         let mut open = self.tool_calls.drain().collect::<Vec<_>>();
-        // SessionLog assigns one timestamp to a batch. Keep item offsets
-        // stable across replay even when several calls start together.
-        open.sort_by(|(a, left), (b, right)| {
-            (left.started_at_ms, a).cmp(&(right.started_at_ms, b))
-        });
+        open.sort_by_key(|(_, call)| call.started_at_ms);
         for (id, call) in open {
             let at_ms = call.started_at_ms;
             let item = self.tool_item(
@@ -550,27 +546,6 @@ mod tests {
         assert_eq!(item["status"], "failed");
         assert_eq!(item["result"], Value::Null);
         assert_eq!(item["error"]["message"], "Unknown or unavailable tool x.");
-    }
-
-    #[test]
-    fn interrupted_batch_replays_in_timestamp_then_call_id_order() {
-        let (mut turn, _) = Turn::start("t", "turn-1", false);
-        for (id, time) in [("z", 9), ("b", 10), ("a", 10)] {
-            turn.event(
-                "tool.call",
-                &json!({
-                    "call_id": id, "tool": "centaur_execute", "arguments": {"code": "1"}
-                }),
-                time,
-            );
-        }
-        let end = turn.interrupt();
-        let ids = end
-            .iter()
-            .take(3)
-            .map(|line| parse(line)["params"]["item"]["id"].clone())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, ["z", "a", "b"]);
     }
 
     #[test]

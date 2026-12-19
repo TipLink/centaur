@@ -1,5 +1,5 @@
 diff --git a/services/sandbox/Dockerfile b/services/sandbox/Dockerfile
-index d5f47956..f5f70836 100644
+index 2013e64aef257c49440edc885918b69d3e55609e..6aa1f62e3c00490706519ce4f0d039aba47ea7b7 100644
 --- a/services/sandbox/Dockerfile
 +++ b/services/sandbox/Dockerfile
 @@ -5,15 +5,18 @@ FROM ubuntu:24.04 AS toolchain

@@ -89,7 +89,7 @@ index 0000000000000000000000000000000000000000..3e9ac9ff4603f2389691a5b5e8788dcb
 +  return primary + managed
 +}
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 3c35f38f8ef22261f8d5b7548c6ae1dad494e48b..0e98e69446cce64f7392a38dfe48b0d4ff284d5d 100644
+index 18fdf1c2b09056ffa2e4b7b282d11312e63a85fc..e26205b725a79ea047bbec724a57b980cfbd40cd 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -32,6 +32,7 @@ import {
@@ -100,7 +100,7 @@ index 3c35f38f8ef22261f8d5b7548c6ae1dad494e48b..0e98e69446cce64f7392a38dfe48b0d4
  import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
  import type { ProactivityRules } from '../src/proactivity-rules'
  import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
-@@ -5364,29 +5365,45 @@ describe('slackbotv2', () => {
+@@ -5387,29 +5388,45 @@ describe('slackbotv2', () => {
      }
    })
  
@@ -157,7 +157,7 @@ index 3c35f38f8ef22261f8d5b7548c6ae1dad494e48b..0e98e69446cce64f7392a38dfe48b0d4
    it('abandons an obligation after repeated non-retryable recovery failures', async () => {
      const sharedState = createMemoryState()
      await sharedState.connect()
-@@ -6086,9 +6103,17 @@ describe('slackbotv2', () => {
+@@ -6109,9 +6126,17 @@ describe('slackbotv2', () => {
      })
      await sharedState.appendToList('slackbotv2:render:index', key)
  

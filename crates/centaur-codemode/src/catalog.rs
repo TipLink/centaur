@@ -59,6 +59,9 @@ struct Manifest {
     /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
     #[serde(default)]
     as_of: bool,
+    /// Whether this connector is exposed only in MCP Code Mode (`serve`).
+    #[serde(default)]
+    mcp_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,6 +95,9 @@ pub struct Connector {
     /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
     #[serde(skip)]
     pub as_of: bool,
+    /// Whether this connector is exposed only in MCP Code Mode (`serve`).
+    #[serde(skip)]
+    pub mcp_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +110,8 @@ pub struct Catalog {
     pub revision: String,
     /// Whether this catalog keeps `@requires files` functions.
     pub files: bool,
+    /// Whether this catalog keeps `mcp_only = true` connectors.
+    pub include_mcp_only: bool,
     /// One BM25 document per connector function, built with the catalog.
     search: Index,
     pub deployment_policy: Policy,
@@ -121,11 +129,18 @@ pub struct AmbientCatalog {
 }
 
 impl Catalog {
-    /// Load every connector under `roots`. Later roots shadow earlier ones by
-    /// connector name, matching overlay order. `files` is whether the runner
-    /// has the files capability; without it, `@requires files` functions are
-    /// left out.
+    /// Load every non-MCP-only connector under `roots`. Later roots shadow
+    /// earlier ones by connector name, matching overlay order. `files` is
+    /// whether the runner has the files capability; without it,
+    /// `@requires files` functions are left out.
+    #[cfg(test)]
     pub fn load(roots: &[PathBuf], files: bool) -> Result<Self> {
+        Self::load_with_mcp(roots, files, false)
+    }
+
+    /// Load connectors under `roots`, optionally including `mcp_only = true`
+    /// connectors (only enabled by MCP Code Mode `serve`).
+    pub fn load_with_mcp(roots: &[PathBuf], files: bool, include_mcp_only: bool) -> Result<Self> {
         // Hash before reading anything. A file that changes during the load
         // then leaves the recorded revision behind the tree, so the next
         // reload check sees a difference and loads again; hashing afterwards
@@ -185,9 +200,13 @@ impl Catalog {
                 }
             }
         }
-        // After shadowing, so an overlay that only offers file functions
-        // still hides the connector it shadows.
+        // After shadowing, so an overlay that only offers file functions or
+        // marks a connector `mcp_only` still hides the connector it shadows.
         connectors.retain(|name, (connector, _)| {
+            if connector.mcp_only && !include_mcp_only {
+                tracing::info!(connector = %name, "connector is mcp_only; leaving it out");
+                return false;
+            }
             let keep = !connector.functions.is_empty();
             if !keep {
                 tracing::info!(connector = %name, "every function needs files; leaving the connector out");
@@ -233,6 +252,7 @@ impl Catalog {
             libs: Arc::new(lib_bytecode),
             revision,
             files,
+            include_mcp_only,
             search,
             deployment_policy: Policy::default(),
         })
@@ -282,7 +302,11 @@ impl Catalog {
             let description = single_line_comment_text(&connector.description);
             format!("// tools.{} — {description}", connector.name)
         };
-        let complete = self.visible(policy, require_as_of).all(|connector| {
+        let ambient_visible = || {
+            self.visible(policy, require_as_of)
+                .filter(|connector| !connector.mcp_only)
+        };
+        let complete = ambient_visible().all(|connector| {
             let title = header(connector);
             let needed = title.len() + 1 + connector.ambient_declarations.len();
             if needed > max_bytes.saturating_sub(ambient.len()) {
@@ -295,7 +319,7 @@ impl Catalog {
         });
         if !complete {
             ambient.clear();
-            for connector in self.visible(policy, require_as_of) {
+            for connector in ambient_visible() {
                 let names = connector
                     .functions
                     .iter()
@@ -517,6 +541,7 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
         declarations: compiled.declarations,
         ambient_declarations,
         as_of: manifest.as_of,
+        mcp_only: manifest.mcp_only,
     };
     Ok((connector, compiled.imports, compiled.js))
 }
@@ -1433,6 +1458,61 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
     }
 
     #[test]
+    fn mcp_only_connectors_are_hidden_unless_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        std::fs::create_dir_all(&regular).unwrap();
+        std::fs::write(
+            regular.join("connector.toml"),
+            "description = \"Regular\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            regular.join("index.ts"),
+            "export async function ping(): Promise<string> { return \"ok\"; }\n",
+        )
+        .unwrap();
+
+        let mcp = dir.path().join("mcp_tool");
+        std::fs::create_dir_all(&mcp).unwrap();
+        std::fs::write(
+            mcp.join("connector.toml"),
+            "description = \"MCP only\"\nmcp_only = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mcp.join("index.ts"),
+            "export async function spawn(): Promise<string> { return \"ok\"; }\n",
+        )
+        .unwrap();
+
+        let roots = [dir.path().to_path_buf()];
+        let default_catalog = Catalog::load(&roots, true).unwrap();
+        assert!(default_catalog.connectors.contains_key("regular"));
+        assert!(!default_catalog.connectors.contains_key("mcp_tool"));
+        assert!(default_catalog.search("spawn", 5, None, false).is_empty());
+        assert!(
+            !default_catalog
+                .ambient(None, false, DEFAULT_AMBIENT_MAX_BYTES)
+                .ambient
+                .contains("mcp_tool")
+        );
+
+        let mcp_catalog = Catalog::load_with_mcp(&roots, false, true).unwrap();
+        assert!(mcp_catalog.connectors.contains_key("regular"));
+        assert!(mcp_catalog.connectors.contains_key("mcp_tool"));
+        assert!(!mcp_catalog.search("spawn", 5, None, false).is_empty());
+        // Ambient Brain prompts must never expose `mcp_only = true` connectors,
+        // even if rendered from a catalog loaded with `include_mcp_only = true`.
+        let mcp_ambient = mcp_catalog.ambient(None, false, DEFAULT_AMBIENT_MAX_BYTES);
+        assert!(mcp_ambient.ambient.contains("tools.regular"));
+        assert!(!mcp_ambient.ambient.contains("mcp_tool"));
+        let mcp_truncated = mcp_catalog.ambient(None, false, 1);
+        assert!(mcp_truncated.truncated);
+        assert!(!mcp_truncated.ambient.contains("mcp_tool"));
+    }
+
+    #[test]
     fn ambient_follows_only_input_types_including_typeof_const_and_valid_dts() {
         let source = r#"
             import type { Ctx } from "../centaur";
@@ -1611,6 +1691,14 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
             !subset.truncated,
             "28 stratified connectors should fit in DEFAULT_AMBIENT_MAX_BYTES ({} bytes)",
             subset.ambient.len()
+        );
+        assert!(
+            !catalog.connectors.contains_key("centaur_subagents"),
+            "mcp_only centaur_subagents must not load into Brain executor catalogs"
+        );
+        assert!(
+            !all.ambient.contains("centaur_subagents"),
+            "mcp_only centaur_subagents must be excluded from ambient Brain prompts"
         );
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &subset.ambient, SourceType::d_ts()).parse();

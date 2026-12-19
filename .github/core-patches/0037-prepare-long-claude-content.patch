@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
-index 5d5c59e..a362d2b 100644
+index 02b039426a0b53cc7bd3072023c9c17d143246dd..ff2640f6bcdee74be6d08663ee5858f4b9f8f6ad 100644
 --- a/crates/centaur-brain/src/blocks.rs
 +++ b/crates/centaur-brain/src/blocks.rs
 @@ -25,6 +25,19 @@ pub async fn prepare_prompt(mut prompt: Prompt, backend: &str) -> Result<Prompt,
@@ -42,7 +42,7 @@ index 5d5c59e..a362d2b 100644
      }
      Some(())
  }
-@@ -269,7 +295,12 @@ fn push_attachment(
+@@ -284,7 +310,12 @@ fn push_attachment(
      let file_id = str_field(part, &["fileId", "file_id"]);
      let data_base64 = str_field(part, &["dataBase64"]);
      let fetch_error = str_field(part, &["fetchError"]);
@@ -56,7 +56,7 @@ index 5d5c59e..a362d2b 100644
  
      if let (Some(mime), Some(data)) = (image_mime(mime_type, name), data_base64) {
          let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
-@@ -454,42 +485,104 @@ fn decode_small_utf8(data_base64: &str) -> Option<String> {
+@@ -469,42 +500,104 @@ fn decode_small_utf8(data_base64: &str) -> Option<String> {
  mod tests {
      use super::*;
  
@@ -181,7 +181,7 @@ index 5d5c59e..a362d2b 100644
              UserInput::Text {
                  text: "compare".into(),
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index bbad995..2df1377 100644
+index 8f4063b9091b217afa0e067f23c356ef2d6ce8e5..44b4525aabce1f0e95132b8a41acb77105ceff54 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
 @@ -766,6 +766,28 @@ describe('Slack display text fallback', () => {

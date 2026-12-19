@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-brain/src/otel.rs b/crates/centaur-brain/src/otel.rs
-index 5d3a459..4143001 100644
+index 694518215aaadf25ba7da0efa534b0b38feb08fa..64117808f2b5933c1f68c0242f669a72501c93b4 100644
 --- a/crates/centaur-brain/src/otel.rs
 +++ b/crates/centaur-brain/src/otel.rs
-@@ -618,14 +618,13 @@ fn add_usage_attributes(
+@@ -671,14 +671,13 @@ fn add_usage_attributes(
      );
      push_u64(attributes, "gen_ai.usage.reasoning_tokens", reasoning);
  
@@ -24,7 +24,7 @@ index 5d3a459..4143001 100644
      }
  }
  
-@@ -695,6 +694,24 @@ mod tests {
+@@ -748,6 +747,24 @@ mod tests {
              .map(|kv| kv.value.as_str().into_owned())
      }
  
@@ -49,7 +49,7 @@ index 5d3a459..4143001 100644
      #[test]
      fn emits_turn_llm_and_tool_spans_with_laminar_attributes() {
          let (exporter, _provider, tracer) = test_tracer("codex", false, false);
-@@ -857,7 +874,7 @@ mod tests {
+@@ -920,7 +937,7 @@ mod tests {
          );
          assert_eq!(
              attr(llm, "gen_ai.usage.total_tokens").as_deref(),

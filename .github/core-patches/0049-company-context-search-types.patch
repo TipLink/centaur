@@ -1,5 +1,5 @@
 diff --git a/connectors/company_context/index.ts b/connectors/company_context/index.ts
-index 5b3c288..11e07c1 100644
+index 5b3c288c1e6cfb546b91c250e8325f4818c27d53..11e07c15ce54ae819722f8c559c5027debe0f24c 100644
 --- a/connectors/company_context/index.ts
 +++ b/connectors/company_context/index.ts
 @@ -105,24 +105,22 @@ function documentBody(args: CustomDocumentInput): Record<string, unknown> {

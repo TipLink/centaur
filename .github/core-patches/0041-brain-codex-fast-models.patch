@@ -68,10 +68,10 @@ index 21b5d293e16b12f0fd4dd71bdba2cb8f739190c6..ffe7101bd077275a0f9ad7eac645b391
 +    }
 +}
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 271dc971fbb437075ad43924b13472b6c8ada3a4..b56255b83459896be4fdf265613660a3383b04b1 100644
+index c46325bc063486ec0df0305642cd5836ca703e6a..2fa0180d54b947461cbe1dd215fe1a5d8192aad5 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -524,6 +524,7 @@ mod tests {
+@@ -531,6 +531,7 @@ mod tests {
                  database_url: None,
                  default_model: "luna".into(),
                  thinking: "low".into(),
@@ -79,7 +79,7 @@ index 271dc971fbb437075ad43924b13472b6c8ada3a4..b56255b83459896be4fdf265613660a3
                  openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
                      .unwrap(),
                  anthropic_base_url: Some(model_url.into()),
-@@ -973,6 +974,49 @@ mod tests {
+@@ -980,6 +981,49 @@ mod tests {
          );
      }
  
@@ -130,10 +130,10 @@ index 271dc971fbb437075ad43924b13472b6c8ada3a4..b56255b83459896be4fdf265613660a3
      /// its result reaches the model, and the stream shows it as an MCP call.
      #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b086b0f89 100644
+index 6efc360d2bba2867fb6a09cd9439ee8b06366924..ea1ae3d39552817f3259744d5bfbc387020d6a40 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -85,6 +85,7 @@ pub struct Config {
+@@ -88,6 +88,7 @@ pub struct Config {
      pub database_url: Option<String>,
      pub default_model: String,
      pub thinking: String,
@@ -141,51 +141,52 @@ index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b
      pub openai: OpenAi,
      pub anthropic_base_url: Option<String>,
      pub anthropic_auth_mode: AnthropicAuthMode,
-@@ -211,6 +212,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
-         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+@@ -223,6 +224,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+         storage,
          default_model: parse_model(&config.default_model)?,
          thinking: config.thinking.parse()?,
 +        codex_fast_models: config.codex_fast_models,
          openai: config.openai,
          anthropic_base_url: config.anthropic_base_url,
          anthropic_auth_mode: config.anthropic_auth_mode,
-@@ -252,6 +254,7 @@ struct Brain {
-     thread_logs: Arc<ThreadLogs>,
+@@ -298,6 +300,7 @@ struct Brain {
+     storage: Storage,
      default_model: ModelSelection,
      thinking: Thinking,
 +    codex_fast_models: Vec<String>,
      openai: OpenAi,
      anthropic_base_url: Option<String>,
      anthropic_auth_mode: AnthropicAuthMode,
-@@ -525,23 +528,22 @@ impl Brain {
-         };
-         let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
-         let existing = parts.store.summary(session_id).await?;
--        let (session_model, session_thinking) = match (open, existing) {
--            (_, Some(summary)) => {
--                let thinking = summary
--                    .record
+@@ -642,23 +645,27 @@ impl Brain {
+             )
+             .into());
+         }
+-        let (session_model, session_thinking) = match (open, &existing) {
+-            (_, Some(record)) => {
+-                let thinking = record
 -                    .initial
+-                    .as_ref()
 -                    .map_or(self.thinking, |initial| initial.thinking);
--                (summary.record.model, thinking)
+-                (record.model.clone(), thinking)
 -            }
--            (
--                Open::Create {
--                    model, thinking, ..
--                },
--                None,
--            ) => (
--                model.unwrap_or_else(|| self.default_model.clone()),
--                thinking.unwrap_or(self.thinking),
-+        let (session_model, initial) = match (open, existing) {
-+            (_, Some(summary)) => (
-+                summary.record.model,
-+                summary.record.initial.unwrap_or(InitialSettings {
++        let (session_model, initial) = match (open, &existing) {
++            (_, Some(record)) => (
++                record.model.clone(),
++                record.initial.unwrap_or(InitialSettings {
 +                    thinking: self.thinking,
 +                    service_tier: ServiceTier::default(),
 +                }),
-             ),
-+            (Open::Create { model, thinking }, None) => {
++            ),
+             (
+                 Open::Create {
+                     model, thinking, ..
+                 },
+                 None,
+-            ) => (
+-                model.unwrap_or_else(|| self.default_model.clone()),
+-                thinking.unwrap_or(self.thinking),
+-            ),
++            ) => {
 +                let model = model.unwrap_or_else(|| self.default_model.clone());
 +                let initial = InitialSettings {
 +                    thinking: thinking.unwrap_or(self.thinking),
@@ -195,10 +196,10 @@ index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b
 +            }
              (Open::Existing, None) => return Ok(None),
          };
-         let persisted = persisted_as_of(&parts.log).await;
-@@ -552,6 +554,12 @@ impl Brain {
-             parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
-         }
+         let session_log = Arc::new(SessionLog::new(
+@@ -686,6 +693,12 @@ impl Brain {
+         let as_of = persisted.or(initial_as_of);
+         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
          let hands_on = self.hands.is_some() && as_of.is_none();
 +        if initial.service_tier == ServiceTier::Fast
 +            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
@@ -208,8 +209,66 @@ index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b
 +        let session_thinking = initial.thinking;
          // Direct function tools. By default nanocode offers only its own code
          // mode (`exec`, calling the tools from JavaScript) and refuses direct
-         // calls; with direct tools, the subagent tools are direct functions
-@@ -624,10 +632,7 @@ impl Brain {
+         // calls.
+@@ -730,31 +743,32 @@ impl Brain {
+             bot_credentials,
+         )
+         .into();
+-        let mut builder =
+-            Nanocode::builder()
+-                .openai(
+-                    CodexHarness::new(self.openai.clone())
+-                        .direct_subagents(true)
+-                        .configure({
+-                            let instructions = Arc::clone(&instructions);
+-                            move |builder| {
+-                                Ok(builder.additional_instructions(Arc::clone(&instructions)))
+-                            }
+-                        }),
+-                )
+-                .claude(claude(
+-                    self.anthropic_base_url.as_deref(),
+-                    self.anthropic_auth_mode,
+-                    Arc::clone(&instructions),
+-                    as_of.as_deref(),
+-                ))
+-                .google(self.google.clone())
+-                .tools(tools)
+-                .without_cua()
+-                .runner_management(false)
+-                .thinking(session_thinking)
+-                .durability(store.clone())
+-                .gate_turns(facts);
++        let mut builder = Nanocode::builder()
++            .openai(
++                CodexHarness::new(self.openai.clone())
++                    .direct_subagents(true)
++                    .configure({
++                        let instructions = Arc::clone(&instructions);
++                        move |builder| {
++                            Ok(builder
++                                .service_tier(initial.service_tier)
++                                .additional_instructions(Arc::clone(&instructions)))
++                        }
++                    }),
++            )
++            .claude(claude(
++                self.anthropic_base_url.as_deref(),
++                self.anthropic_auth_mode,
++                Arc::clone(&instructions),
++                as_of.as_deref(),
++            ))
++            .google(self.google.clone())
++            .tools(tools)
++            .without_cua()
++            .runner_management(false)
++            .thinking(session_thinking)
++            .durability(store.clone())
++            .gate_turns(facts);
+         if session_model.backend.as_str() == antigravity::FAMILY {
+             builder = builder.model_instructions(session_model.clone(), instructions);
+         }
+@@ -771,10 +785,7 @@ impl Brain {
              tracer: tracer.clone(),
          });
          let mut record = SessionRecord::root(session_id, session_model.clone(), None);
@@ -218,10 +277,10 @@ index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b
 -            service_tier: ServiceTier::default(),
 -        });
 +        record.initial = Some(initial);
-         let (inbox, pump) = TurnInbox::open(
-             (*runtime).clone(),
-             &parts.store,
-@@ -1462,6 +1467,12 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
+         if let Some(as_of) = &as_of {
+             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
+         }
+@@ -1607,6 +1618,12 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
      harness
  }
  
@@ -234,7 +293,7 @@ index 9ae8e13a4283fd0e737de711af2a341fe5c33cdd..793e6a50a125afa8e848fde4dcdf077b
  /// Parse a model name into a nanocode [`ModelSelection`].
  ///
  /// Routes `neon` (alias for `gemini-4-neon`), `hydrogen` (alias for
-@@ -1643,6 +1654,27 @@ impl<F: Resident> Route<F> for NoRoute {
+@@ -1880,6 +1897,27 @@ async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Err
  mod tests {
      use super::*;
  

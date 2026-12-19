@@ -1,5 +1,5 @@
 diff --git a/Dockerfile.rust b/Dockerfile.rust
-index e8ca8b188c3332eb37650b90c259095ebdb2c252..d6c8cba6fc7c746e8af7c3f001f7163266285232 100644
+index b675d39c9c9359681a33d10bd26ff99c1f59a7b1..19c617b65363813430575a7b6ab210c8a5659014 100644
 --- a/Dockerfile.rust
 +++ b/Dockerfile.rust
 @@ -259,8 +259,10 @@ RUN --mount=type=cache,target=/root/.npm \
@@ -15,7 +15,7 @@ index e8ca8b188c3332eb37650b90c259095ebdb2c252..d6c8cba6fc7c746e8af7c3f001f71632
      '    insteadOf = git@github.com:' \
      '    insteadOf = ssh://git@github.com/' \
 diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
-index f60104e0c031519982729c85c645b37ff1abd7a2..6562d95cfc49179fa2e7c05f8d4bc5ec3c9fd8d2 100644
+index 8f279d43b3f2dfdf1a316d98104d3f43bf35d9a9..fb68cad2df2dcbd3a3cd3f99262acb8691e5d181 100644
 --- a/contrib/chart/values.yaml
 +++ b/contrib/chart/values.yaml
 @@ -337,6 +337,8 @@ hands:
@@ -136,10 +136,10 @@ index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44
 +    }
  }
 diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
-index 5f74bc86c5dabf2363c69308a1daeebf5ec56c49..fbe42c3291d2a08114a04ae535488ee75ae39703 100644
+index ee8e16b4fbdf26a5dd45fad8d4a50e859d7cc562..7c5c77983540ae9cce91b72241efa5176de9a8b1 100644
 --- a/crates/centaur-brain/src/hands.rs
 +++ b/crates/centaur-brain/src/hands.rs
-@@ -53,7 +53,7 @@ const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.
+@@ -54,7 +54,7 @@ const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.
  
  /// The `[Hands]` section of a thread's instructions when hands are on.
  pub const INSTRUCTIONS: &str = r#"[Hands]
