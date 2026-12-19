@@ -1,9 +1,8 @@
 # linux/amd64 validation of the Dockerfile.rust services. One bake invocation
-# shares a BuildKit daemon, so the rust-builder stage compiles once for every
-# selected service while each target keeps its own provenance record.
+# shares a BuildKit daemon backed by Blacksmith's sticky disk (/var/lib/buildkit),
+# so the rust-builder stage and its --mount=type=cache mounts (sccache, cargo,
+# apt) persist across runs while each target keeps its own provenance record.
 variable "RUST_BUILD_PROFILE" { default = "debug" }
-# Only push runs export layers. See .github/selective-publication.md.
-variable "EXPORT_CACHE" { default = "false" }
 
 target "rust" {
   name       = service
@@ -16,7 +15,5 @@ target "rust" {
   output     = ["type=cacheonly"]
   cache-from = [
     "type=registry,ref=ghcr.io/tiplink/centaur/centaur-${service}:buildcache-linux-amd64",
-    "type=gha,scope=validate-centaur-${service}-linux-amd64",
   ]
-  cache-to = EXPORT_CACHE == "true" ? ["type=gha,mode=min,scope=validate-centaur-${service}-linux-amd64"] : []
 }

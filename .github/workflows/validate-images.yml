@@ -18,8 +18,65 @@ env:
   RUST_BUILD_PROFILE: debug
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      has_build: ${{ steps.select.outputs.has_build }}
+      rust: ${{ steps.select.outputs.rust }}
+      run_policy: ${{ steps.select.outputs.run_policy }}
+      probe_agent: ${{ steps.select.outputs.probe_agent }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Prove the effective build tree even when every image check is reused.
+      - uses: ./.github/actions/prepare-patched-core
+      - name: Select affected image checks
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/plan-pr-images.py --carry "$RUNNER_TEMP/inherited" > "$RUNNER_TEMP/plan.json"
+          jq -r '"matrix=" + (.matrix|tojson), "has_build=" + (.has_build|tostring), "rust=" + (.rust|tojson)' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "run_policy=true" >> "$GITHUB_OUTPUT"
+            echo "probe_agent=true" >> "$GITHUB_OUTPUT"
+          else
+            changed_files="$(git diff --name-only "${BASE_SHA}...HEAD")"
+            if printf '%s\n' "$changed_files" | grep -Eq '^\.github/'; then
+              echo "run_policy=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_policy=false" >> "$GITHUB_OUTPUT"
+            fi
+            if printf '%s\n' "$changed_files" | grep -Eq '^(services/sandbox/|crates/harness-server/|crates/centaur-codemode|tools/|connectors/|workflows/|harness/|\.github/scripts/probe-agent-harness-image\.sh$|\.github/workflows/validate-images\.yml$)'; then
+              echo "probe_agent=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "probe_agent=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pr-inputs-inherited
+          path: ${{ runner.temp }}/inherited/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   release-policy:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: plan
+    if: needs.plan.outputs.run_policy == 'true'
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -39,46 +96,12 @@ jobs:
       - name: Reject unsigned, unchecked, or unrelated release candidates
         run: python3 .github/scripts/test-reviewed-image-release.py
 
-  plan:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
-      has_build: ${{ steps.select.outputs.has_build }}
-      rust: ${{ steps.select.outputs.rust }}
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      # Prove the effective build tree even when every image check is reused.
-      - uses: ./.github/actions/prepare-patched-core
-      - name: Select affected image checks
-        id: select
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/plan-pr-images.py --carry "$RUNNER_TEMP/inherited" > "$RUNNER_TEMP/plan.json"
-          jq -r '"matrix=" + (.matrix|tojson), "has_build=" + (.has_build|tostring), "rust=" + (.rust|tojson)' "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
-      - if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: pr-inputs-inherited
-          path: ${{ runner.temp }}/inherited/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 1
-
   rust:
     name: build (Dockerfile.rust, linux/amd64)
     needs: plan
     if: needs.plan.outputs.rust != '[]'
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -89,20 +112,16 @@ jobs:
       - name: Prepare official upstream with reviewed patches
         uses: ./.github/actions/prepare-patched-core
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Set up Blacksmith Docker Builder
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
         with:
-          version: v0.38.2
-          driver-opts: image=mirror.gcr.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
+          cache-key: centaur/validate-Dockerfile.rust-linux-amd64
+          buildx-version: v0.38.2
+          buildkit-version: v0.34.2
 
       - name: Build the selected services without registry credentials
         id: build
         uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6.10.0
-        env:
-          EXPORT_CACHE: ${{ github.event_name == 'push' }}
         with:
           source: .
           files: .github/docker-bake.rust.hcl
@@ -133,6 +152,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_build == 'true'
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -148,14 +168,32 @@ jobs:
         id: core
         uses: ./.github/actions/prepare-patched-core
 
-      - name: Reclaim runner disk for the agent image
-        if: matrix.service == 'agent' && matrix.platform == 'linux/amd64'
+      - name: Derive platform slug
         run: |
           set -euo pipefail
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          platform="${{ matrix.platform }}"
+          echo "PLATFORM_SLUG=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - name: Reclaim runner disk for the agent image
+        if: matrix.service == 'agent' && matrix.platform == 'linux/amd64' && needs.plan.outputs.probe_agent == 'true'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc &
+          wait
           df -h /
 
+      - name: Set up Blacksmith Docker Builder
+        if: matrix.platform == 'linux/amd64'
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2.4.0
+        with:
+          cache-key: centaur/validate-${{ matrix.dockerfile }}-${{ env.PLATFORM_SLUG }}
+          buildx-version: v0.38.2
+          buildkit-version: v0.34.2
+
       - name: Set up Docker Buildx
+        if: matrix.platform != 'linux/amd64'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           version: v0.38.2
@@ -163,12 +201,6 @@ jobs:
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
-
-      - name: Derive platform slug
-        run: |
-          set -euo pipefail
-          platform="${{ matrix.platform }}"
-          echo "PLATFORM_SLUG=${platform//\//-}" >> "$GITHUB_ENV"
 
       - name: Build ${{ matrix.image }} without registry credentials
         id: build
@@ -179,20 +211,20 @@ jobs:
           target: ${{ matrix.target }}
           platforms: ${{ matrix.platform }}
           push: false
-          load: ${{ matrix.service == 'agent' }}
-          tags: ${{ matrix.service == 'agent' && format('{0}:validate-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
+          load: ${{ matrix.service == 'agent' && needs.plan.outputs.probe_agent == 'true' }}
+          tags: ${{ matrix.service == 'agent' && needs.plan.outputs.probe_agent == 'true' && format('{0}:validate-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
           build-args: |
             RUST_BUILD_PROFILE=${{ env.RUST_BUILD_PROFILE }}
-          # Reuse the public cache written by reviewed releases. Only pushes export
-          # to the GitHub Actions cache: a PR's copy is invisible to other PRs, takes
-          # minutes to upload, and evicts the shared one from the 10 GB quota.
+          # Reuse the public cache written by reviewed releases. On linux/amd64,
+          # Blacksmith's sticky disk persists /var/lib/buildkit and --mount=type=cache
+          # locally; only GitHub-hosted arm64 push runs export to GHA cache.
           cache-from: |
             type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:buildcache-${{ env.PLATFORM_SLUG }}
-            type=gha,scope=validate-${{ matrix.image }}-${{ env.PLATFORM_SLUG }}
-          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=min,scope=validate-{0}-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
+            ${{ matrix.platform != 'linux/amd64' && format('type=gha,scope=validate-{0}-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
+          cache-to: ${{ github.event_name == 'push' && matrix.platform != 'linux/amd64' && format('type=gha,mode=min,scope=validate-{0}-{1}', matrix.image, env.PLATFORM_SLUG) || '' }}
 
       - name: Probe packaged agent harness
-        if: matrix.service == 'agent'
+        if: matrix.service == 'agent' && needs.plan.outputs.probe_agent == 'true'
         env:
           AGENT_IMAGE: ${{ matrix.image }}:validate-${{ env.PLATFORM_SLUG }}
         run: bash .github/scripts/probe-agent-harness-image.sh "$AGENT_IMAGE" _core/services/sandbox/Dockerfile
@@ -219,12 +251,14 @@ jobs:
   image-validation-success:
     name: Image validation success
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: always()
     needs: [plan, rust, build, release-policy]
     steps:
       - name: Require every image validation build to succeed
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
+          RUN_POLICY: ${{ needs.plan.outputs.run_policy }}
           HAS_BUILD: ${{ needs.plan.outputs.has_build }}
           BUILD_RESULT: ${{ needs.build.result }}
           RUST: ${{ needs.plan.outputs.rust }}
@@ -232,7 +266,8 @@ jobs:
           POLICY_RESULT: ${{ needs.release-policy.result }}
         run: |
           set -euo pipefail
-          [[ "$PLAN_RESULT" == success && "$POLICY_RESULT" == success ]]
+          [[ "$PLAN_RESULT" == success ]]
+          [[ "$RUN_POLICY/$POLICY_RESULT" == true/success || "$RUN_POLICY/$POLICY_RESULT" == false/skipped ]]
           [[ "$HAS_BUILD/$BUILD_RESULT" == true/success || "$HAS_BUILD/$BUILD_RESULT" == false/skipped ]]
           [[ "$RUST_RESULT" == success || "$RUST/$RUST_RESULT" == "[]/skipped" ]]
       - if: github.event_name == 'push'

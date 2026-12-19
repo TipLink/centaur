@@ -13,14 +13,22 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_HTTP_TIMEOUT: "30"
+  CARGO_HTTP_LOW_SPEED_LIMIT: "1024"
+  CARGO_NET_RETRY: "3"
+
 jobs:
   ci_changes:
     name: Detect CI changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       migration_order: ${{ steps.filter.outputs.migration_order }}
       rust_checks: ${{ steps.filter.outputs.rust_checks }}
       harness_server_checks: ${{ steps.filter.outputs.harness_server_checks }}
+      chart_renderer_checks: ${{ steps.filter.outputs.chart_renderer_checks }}
       company_context_checks: ${{ steps.filter.outputs.company_context_checks }}
       rust_api: ${{ steps.filter.outputs.rust_api }}
       proxy_sync_checks: ${{ steps.filter.outputs.proxy_sync_checks }}
@@ -29,6 +37,7 @@ jobs:
       workflow_python_tests: ${{ steps.filter.outputs.workflow_python_tests }}
       tool_tests: ${{ steps.filter.outputs.tool_tests }}
       slackbotv2_tests: ${{ steps.filter.outputs.slackbotv2_tests }}
+      linearbot_tests: ${{ steps.filter.outputs.linearbot_tests }}
       discordbot_checks: ${{ steps.filter.outputs.discordbot_checks }}
       githubbot_checks: ${{ steps.filter.outputs.githubbot_checks }}
       teamsbot_checks: ${{ steps.filter.outputs.teamsbot_checks }}
@@ -54,10 +63,20 @@ jobs:
             changed_files="$(git diff --name-only "${base}...HEAD")"
           fi
 
-          matches() {
+          # Separate standalone Cargo workspaces (excluded from root Cargo.toml)
+          # so edits there do not false-trigger root-workspace Rust jobs.
+          root_workspace_changed_files="$(
+            printf '%s\n' "${changed_files}" \
+              | grep -Ev '^crates/(centaur-chart-renderer|harness-server-conformance)/' \
+              || true
+          )"
+
+          matches_in() {
+            local files="$1"
+            shift
             local pattern
             for pattern in "$@"; do
-              if printf '%s\n' "${changed_files}" | grep -Eq "${pattern}"; then
+              if printf '%s\n' "${files}" | grep -Eq "${pattern}"; then
                 return 0
               fi
             done
@@ -67,7 +86,17 @@ jobs:
           set_output() {
             local name="$1"
             shift
-            if matches "$@"; then
+            if matches_in "${changed_files}" "$@"; then
+              echo "${name}=true" >>"${GITHUB_OUTPUT}"
+            else
+              echo "${name}=false" >>"${GITHUB_OUTPUT}"
+            fi
+          }
+
+          set_root_workspace_output() {
+            local name="$1"
+            shift
+            if matches_in "${root_workspace_changed_files}" "$@"; then
               echo "${name}=true" >>"${GITHUB_OUTPUT}"
             else
               echo "${name}=false" >>"${GITHUB_OUTPUT}"
@@ -80,39 +109,57 @@ jobs:
             '^crates/centaur-console-db/migrations/' \
             '^\.github/scripts/check-migration-order\.sh$' \
             '^\.github/workflows/ci\.yml$'
-          set_output rust_checks \
+          set_root_workspace_output rust_checks \
             '^Cargo\.(toml|lock)$' \
             '^crates/' \
             '^contrib/chart/charts/agent-sandbox/crds/' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
           set_output harness_server_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
+            '^\.github/nextest\.toml$' \
             '^crates/harness-server/' \
             '^crates/harness-server-conformance/' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
+          set_output chart_renderer_checks \
+            '^crates/centaur-chart-renderer/' \
+            '^services/chart-renderer/'
           set_output company_context_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
+            '^\.github/nextest\.toml$' \
             '^crates/absurd-sdk/' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-company-context/' \
             '^\.github/scripts/start-test-postgres\.sh$' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
           set_output proxy_sync_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
+            '^\.github/nextest\.toml$' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-proxy-sync/' \
             '^crates/centaur-console-db/' \
             '^\.github/scripts/start-test-postgres\.sh$' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
           set_output token_broker_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
+            '^\.github/nextest\.toml$' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-token-broker/' \
             '^crates/centaur-console-db/' \
             '^\.github/scripts/start-test-postgres\.sh$' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
-          set_output rust_api \
+          set_root_workspace_output rust_api \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
+            '^\.github/nextest\.toml$' \
             '^crates/absurd-sdk/' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-' \
@@ -122,6 +169,7 @@ jobs:
             '^\.github/scripts/start-test-postgres\.sh$' \
             '^services/workflow-python/' \
             '^workflows/' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
           set_output sandbox_tests \
             '^services/sandbox/' \
@@ -141,6 +189,14 @@ jobs:
             '^\.github/workflows/ci\.yml$'
           set_output slackbotv2_tests \
             '^services/slackbotv2/' \
+            '^package\.json$' \
+            '^pnpm-lock\.yaml$' \
+            '^pnpm-workspace\.yaml$' \
+            '^patches/' \
+            '^\.github/workflows/ci\.yml$'
+          set_output linearbot_tests \
+            '^services/linearbot/' \
+            '^packages/' \
             '^package\.json$' \
             '^pnpm-lock\.yaml$' \
             '^pnpm-workspace\.yaml$' \
@@ -168,14 +224,18 @@ jobs:
             '^connectors/' \
             '^crates/centaur-codemode/' \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
+            '^\.github/nextest\.toml$' \
             '^package\.json$' \
             '^pnpm-lock\.yaml$' \
             '^pnpm-workspace\.yaml$' \
+            '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
 
   migration-order:
     name: Migration order
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
     needs: ci_changes
     if: needs.ci_changes.outputs.migration_order == 'true'
     steps:
@@ -201,6 +261,7 @@ jobs:
   rust-checks:
     name: Rust fmt and clippy
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_checks == 'true'
     steps:
@@ -208,14 +269,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          toolchain: stable
+          cache-scope: rust-checks
           components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          tools: sccache,mold
 
       - name: Format
         run: cargo fmt --all --check
@@ -223,9 +281,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Stop sccache and show stats
+        if: ${{ always() }}
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
+
   harness-server-checks:
     name: Harness server tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
     steps:
@@ -233,20 +300,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-scope: harness-server
 
       - name: Test
-        run: cargo test --locked -p harness-server
+        run: cargo nextest run --config-file .github/nextest.toml --locked -p harness-server
+
+      - name: Stop sccache and show stats
+        if: ${{ always() }}
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   harness-server-conformance:
     name: Harness server Codex protocol conformance
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
     steps:
@@ -254,15 +326,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          toolchain: stable
+          cache-scope: harness-server-conformance
           components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: crates/harness-server-conformance
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          lockfile: crates/harness-server-conformance/Cargo.lock
+          target-dir: crates/harness-server-conformance/target
 
       - name: Format
         working-directory: crates/harness-server-conformance
@@ -274,11 +343,58 @@ jobs:
 
       - name: Test
         working-directory: crates/harness-server-conformance
-        run: cargo test --locked
+        run: cargo nextest run --config-file "${{ github.workspace }}/.github/nextest.toml" --locked
+
+      - name: Stop sccache and show stats
+        if: ${{ always() }}
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
+
+  chart-renderer-checks:
+    name: Chart renderer fmt, clippy, and tests
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    needs: ci_changes
+    if: needs.ci_changes.outputs.chart_renderer_checks == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: chart-renderer
+          components: rustfmt, clippy
+          lockfile: crates/centaur-chart-renderer/Cargo.lock
+          target-dir: crates/centaur-chart-renderer/target
+
+      - name: Format
+        working-directory: crates/centaur-chart-renderer
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        working-directory: crates/centaur-chart-renderer
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: crates/centaur-chart-renderer
+        run: cargo nextest run --config-file "${{ github.workspace }}/.github/nextest.toml" --locked
+
+      - name: Stop sccache and show stats
+        if: ${{ always() }}
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   company-context-checks:
     name: Company context tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.company_context_checks == 'true'
     steps:
@@ -286,35 +402,46 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - name: Start Test Postgres containers
+        run: |
+          .github/scripts/start-test-postgres.sh --no-wait company-context-test-postgres 5432 postgres
+          .github/scripts/start-test-postgres.sh --no-wait company-context-plain-postgres 5433 postgres pgvector
+
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh company-context-test-postgres 5432 postgres
+          cache-scope: company-context
 
       # On ParadeDB, tests use the paradedb text-search backend; migration
       # tests also cover postgres there.
       - name: Test
         env:
           COMPANY_CONTEXT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-        run: cargo test --locked -p centaur-company-context
+        run: |
+          .github/scripts/start-test-postgres.sh --wait company-context-test-postgres postgres
+          cargo nextest run --config-file .github/nextest.toml --locked -p centaur-company-context
 
       # Stock PostgreSQL plus pgvector, as on RDS and Cloud SQL: every test runs
       # on the postgres text-search backend without pg_search.
-      - name: Start Plain Test Postgres
-        run: .github/scripts/start-test-postgres.sh company-context-plain-postgres 5433 postgres pgvector
-
       - name: Test on plain Postgres
         env:
           COMPANY_CONTEXT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/postgres
-        run: cargo test --locked -p centaur-company-context
+        run: |
+          .github/scripts/start-test-postgres.sh --wait company-context-plain-postgres postgres
+          cargo nextest run --config-file .github/nextest.toml --locked -p centaur-company-context
+
+      - name: Cleanup and stop sccache
+        if: ${{ always() }}
+        run: |
+          docker rm -f company-context-test-postgres company-context-plain-postgres || true
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   proxy-sync-checks:
     name: Proxy sync tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.proxy_sync_checks == 'true'
     steps:
@@ -322,38 +449,45 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Test Active Record encryption crate
-        run: cargo test --locked -p active-record-encryption
-
       - name: Start test database
-        run: .github/scripts/start-test-postgres.sh proxy-sync-test-postgres 5432 proxy_sync_test pgvector
+        run: .github/scripts/start-test-postgres.sh --no-wait proxy-sync-test-postgres 5432 proxy_sync_test pgvector
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: proxy-sync
 
       # proxy-sync reads Console's tables directly, so its integration tests
-      # run against the schema api-rs migrates.
+      # run against the schema api-rs migrates. Clone the migrated database so
+      # centaur-console-db and centaur-proxy-sync can run in parallel.
       - name: Migrate Console schema
-        run: cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-
-      - name: Test Console database crate
-        env:
-          CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-        run: cargo test --locked -p centaur-console-db
+        run: |
+          .github/scripts/start-test-postgres.sh --wait proxy-sync-test-postgres proxy_sync_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/proxy_sync_test
+          docker exec proxy-sync-test-postgres createdb -U postgres --template proxy_sync_test console_db_test
 
       - name: Test
         env:
+          CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/console_db_test
           PROXY_SYNC_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-        run: cargo test --locked -p centaur-proxy-sync
+        run: |
+          cargo nextest run --config-file .github/nextest.toml --locked \
+            -p active-record-encryption \
+            -p centaur-console-db \
+            -p centaur-proxy-sync
+
+      - name: Cleanup and stop sccache
+        if: ${{ always() }}
+        run: |
+          docker rm -f proxy-sync-test-postgres || true
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   token-broker-checks:
     name: Token broker tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.token_broker_checks == 'true'
     steps:
@@ -361,30 +495,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Start test database
-        run: .github/scripts/start-test-postgres.sh token-broker-test-postgres 5432 token_broker_test pgvector
+        run: .github/scripts/start-test-postgres.sh --no-wait token-broker-test-postgres 5432 token_broker_test pgvector
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache-scope: token-broker
 
       # token-broker reads and writes Console's tables directly, so its
       # integration tests run against the schema api-rs migrates.
       - name: Migrate Console schema
-        run: cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/token_broker_test
+        run: |
+          .github/scripts/start-test-postgres.sh --wait token-broker-test-postgres token_broker_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/token_broker_test
 
       - name: Test
         env:
           TOKEN_BROKER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/token_broker_test
-        run: cargo test --locked -p centaur-token-broker
+        run: cargo nextest run --config-file .github/nextest.toml --locked -p centaur-token-broker
+
+      - name: Cleanup and stop sccache
+        if: ${{ always() }}
+        run: |
+          docker rm -f token-broker-test-postgres || true
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   rust-api:
     name: Rust API tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_api == 'true'
     steps:
@@ -392,100 +534,74 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh centaur-api-test-postgres 5432 centaur
+      - name: Start Test Postgres containers
+        run: |
+          .github/scripts/start-test-postgres.sh --no-wait centaur-api-test-postgres 5432 centaur
+          .github/scripts/start-test-postgres.sh --no-wait centaur-api-plain-postgres 5433 postgres pgvector
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-scope: rust-api
 
       # api-rs serves the Console from Console's tables, so its Console tests
       # run against the schema api-rs migrates. template0 keeps the ParadeDB
       # image's demo extensions out of it.
-      - name: Migrate Console schema
+      - name: Prepare test databases
         run: |
+          .github/scripts/start-test-postgres.sh --wait centaur-api-test-postgres centaur
           docker exec centaur-api-test-postgres createdb -U postgres --template template0 console_test
-          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/console_test
-
-      - name: Test Absurd SDK
-        env:
-          ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/absurd_sdk
-        run: |
           docker exec centaur-api-test-postgres createdb -U postgres absurd_sdk
           docker exec -i centaur-api-test-postgres \
             psql -v ON_ERROR_STOP=1 -U postgres -d absurd_sdk \
             < crates/centaur-session-sqlx/migrations/0007_absurd_workflows.sql
-          cargo test --locked -p absurd-sdk -- --test-threads=1
+          docker exec centaur-api-test-postgres createdb -U postgres tool_approvals
+          docker exec centaur-api-test-postgres createdb -U postgres session_runtime
+          docker exec centaur-api-test-postgres createdb -U postgres hands_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/console_test
 
       # Every workspace crate not covered by its own service job above.
+      # Clearing NVM_DIR prevents the runner's Bash login profile from sourcing
+      # nvm during centaur-hand's 250ms login probe and 750ms concurrency test.
       - name: Test
         env:
+          NVM_DIR: ""
+          ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/absurd_sdk
           SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
           TOOL_APPROVAL_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/tool_approvals
           CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/console_test
+          SESSION_RUNTIME_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/session_runtime
+          HANDS_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/hands_test
         run: |
-          PGPASSWORD=postgres createdb --host localhost --username postgres tool_approvals
-          cargo test --locked --workspace \
-            --exclude absurd-sdk \
+          cargo nextest run --config-file .github/nextest.toml --locked --workspace \
             --exclude active-record-encryption \
             --exclude harness-server \
             --exclude centaur-company-context \
             --exclude centaur-proxy-sync \
             --exclude centaur-token-broker \
-            --exclude centaur-console-db \
-            --exclude centaur-hand
-
-          # The runner's Bash login profile sources nvm from NVM_DIR. Its startup
-          # time counts against hand's 250ms login probe and 750ms concurrency test.
-          NVM_DIR='' cargo test --locked -p centaur-hand -- --test-threads=1
-
-          PGPASSWORD=postgres createdb --host localhost --username postgres session_runtime
-          SESSION_RUNTIME_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/session_runtime \
-            cargo test --locked -p centaur-session-runtime -p centaur-session-sqlx -- --test-threads=1
-
-      - name: Cleanup Test Postgres
-        if: ${{ always() }}
-        run: docker rm -f centaur-api-test-postgres || true
-
-  rust-api-postgres:
-    name: Rust API migrations on PostgreSQL
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    needs: ci_changes
-    if: needs.ci_changes.outputs.rust_api == 'true'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh centaur-api-plain-postgres 5432 postgres pgvector
-
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+            --exclude centaur-console-db
 
       # Core migrations and the postgres text-search backend must not need
-      # ParadeDB. The rust-api job covers both backends on ParadeDB.
-      - name: Test SQLx migrations
+      # ParadeDB. Reuse the already-compiled centaur-session-sqlx test binaries.
+      - name: Test SQLx migrations on plain PostgreSQL
         env:
-          SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-        run: cargo test --locked -p centaur-session-sqlx
+          SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/postgres
+        run: |
+          .github/scripts/start-test-postgres.sh --wait centaur-api-plain-postgres postgres
+          cargo nextest run --config-file .github/nextest.toml --locked -p centaur-session-sqlx
 
-      - name: Cleanup Test Postgres
+      - name: Cleanup Test Postgres and stop sccache
         if: ${{ always() }}
-        run: docker rm -f centaur-api-plain-postgres || true
+        run: |
+          docker rm -f centaur-api-test-postgres centaur-api-plain-postgres || true
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   sandbox-tests:
     name: Sandbox Python tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.sandbox_tests == 'true'
     steps:
@@ -512,6 +628,7 @@ jobs:
   workflow-python-tests:
     name: Workflow Python tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.workflow_python_tests == 'true'
     steps:
@@ -544,12 +661,16 @@ jobs:
   tool-tests:
     name: Tool tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.tool_tests == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Start Test Postgres
+        run: .github/scripts/start-test-postgres.sh --no-wait tool-test-postgres 5432 postgres
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -561,17 +682,21 @@ jobs:
           prune-cache: true
           cache-dependency-glob: tools/**/pyproject.toml
 
-      - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh tool-test-postgres 5432 postgres
-
       - name: Run tool tests
         env:
           COMPANY_CONTEXT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-        run: .github/scripts/run-tool-tests.sh
+        run: |
+          .github/scripts/start-test-postgres.sh --wait tool-test-postgres postgres
+          .github/scripts/run-tool-tests.sh
+
+      - name: Cleanup Test Postgres
+        if: ${{ always() }}
+        run: docker rm -f tool-test-postgres || true
 
   slackbotv2-tests:
     name: Slackbot v2 tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.slackbotv2_tests == 'true'
     steps:
@@ -600,6 +725,9 @@ jobs:
   linearbot-tests:
     name: Linearbot typecheck and tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    needs: ci_changes
+    if: needs.ci_changes.outputs.linearbot_tests == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -630,6 +758,7 @@ jobs:
   discordbot-checks:
     name: Discordbot typecheck and tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.discordbot_checks == 'true'
     steps:
@@ -664,6 +793,7 @@ jobs:
   githubbot-checks:
     name: Githubbot typecheck and tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.githubbot_checks == 'true'
     steps:
@@ -698,6 +828,7 @@ jobs:
   teamsbot-checks:
     name: Teamsbot typecheck and tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.teamsbot_checks == 'true'
     steps:
@@ -730,6 +861,7 @@ jobs:
   connector-checks:
     name: Code Mode connectors lint, typecheck, and tests
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
     needs: ci_changes
     if: needs.ci_changes.outputs.connector_checks == 'true'
     steps:
@@ -759,17 +891,21 @@ jobs:
         working-directory: connectors
         run: pnpm run lint
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust-ci
         with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-scope: connector-checks
 
       # Includes loading every repository connector the way the runtime does.
       - name: Test centaur-codemode
-        run: cargo test --locked -p centaur-codemode
+        run: cargo nextest run --config-file .github/nextest.toml --locked -p centaur-codemode
+
+      - name: Stop sccache and show stats
+        if: ${{ always() }}
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats || true
+            sccache --stop-server || true
+          fi
 
   ci-success:
     name: CI success
@@ -781,23 +917,24 @@ jobs:
       - rust-checks
       - harness-server-checks
       - harness-server-conformance
+      - chart-renderer-checks
       - company-context-checks
       - proxy-sync-checks
       - token-broker-checks
       - rust-api
-      - rust-api-postgres
       - sandbox-tests
       - workflow-python-tests
       - tool-tests
       - slackbotv2-tests
+      - linearbot-tests
       - discordbot-checks
       - githubbot-checks
       - teamsbot-checks
       - connector-checks
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          allowed-skips: migration-order, rust-checks, harness-server-checks, harness-server-conformance, company-context-checks, proxy-sync-checks, token-broker-checks, rust-api, rust-api-postgres, sandbox-tests, workflow-python-tests, tool-tests, slackbotv2-tests, discordbot-checks, githubbot-checks, teamsbot-checks, connector-checks
+          allowed-skips: migration-order, rust-checks, harness-server-checks, harness-server-conformance, chart-renderer-checks, company-context-checks, proxy-sync-checks, token-broker-checks, rust-api, sandbox-tests, workflow-python-tests, tool-tests, slackbotv2-tests, linearbot-tests, discordbot-checks, githubbot-checks, teamsbot-checks, connector-checks
           jobs: ${{ toJSON(needs) }}
