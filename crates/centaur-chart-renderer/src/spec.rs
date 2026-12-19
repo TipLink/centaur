@@ -3,6 +3,8 @@
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::branding::BrandingProfile;
+
 pub const MAX_SPEC_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_INLINE_VALUES: usize = 50_000;
 pub const MAX_DIMENSION: f64 = 1_600.0;
@@ -194,7 +196,21 @@ fn inspect_spec(value: &Value, key: Option<&str>) -> Result<usize, SpecError> {
     }
 }
 
-pub fn prepare_spec(spec: Value) -> Result<Value, SpecError> {
+fn is_transparent_or_profile_background(value: &Value, profile: BrandingProfile) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("transparent")
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case(profile.background_hex())
+        }
+        _ => false,
+    }
+}
+
+pub fn prepare_spec(spec: Value, branding: Option<BrandingProfile>) -> Result<Value, SpecError> {
     let mut map = match spec {
         Value::Object(map) => map,
         _ => return Err(SpecError("spec must be a JSON object".to_owned())),
@@ -236,11 +252,33 @@ pub fn prepare_spec(spec: Value) -> Result<Value, SpecError> {
             .or_insert_with(|| json!({"type": "fit", "contains": "padding"}));
     }
 
-    let merged_config = match map.get("config") {
+    let user_top_background = map.get("background").cloned();
+    let user_config_background = map
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("background"))
+        .cloned();
+
+    let mut merged_config = match map.get("config") {
         None => default_config(),
         Some(Value::Object(overrides)) => deep_merge(default_config(), overrides),
         Some(_) => return Err(SpecError("spec.config must be an object".to_owned())),
     };
+
+    if let Some(profile) = branding {
+        let custom_non_transparent = if let Some(ref top_bg) = user_top_background {
+            !is_transparent_or_profile_background(top_bg, profile)
+        } else if let Some(ref cfg_bg) = user_config_background {
+            !is_transparent_or_profile_background(cfg_bg, profile)
+        } else {
+            false
+        };
+        if !custom_non_transparent {
+            map.remove("background");
+            merged_config.insert("background".to_owned(), Value::Null);
+        }
+    }
+
     map.insert("config".to_owned(), Value::Object(merged_config));
 
     Ok(Value::Object(map))
@@ -256,7 +294,7 @@ mod tests {
             "data": {"url": "https://example.com/data.csv"},
             "mark": "bar"
         });
-        let err = prepare_spec(spec).unwrap_err();
+        let err = prepare_spec(spec, None).unwrap_err();
         assert!(err.0.contains("External data URLs are not allowed"));
     }
 
@@ -267,7 +305,7 @@ mod tests {
             "mark": "bar",
             "width": 2000
         });
-        let err = prepare_spec(spec).unwrap_err();
+        let err = prepare_spec(spec, None).unwrap_err();
         assert!(err.0.contains("width must be between"));
     }
 
@@ -277,7 +315,7 @@ mod tests {
             "data": {"values": [{"width": 2000, "count": 1}]},
             "mark": "bar"
         });
-        assert!(prepare_spec(spec).is_ok());
+        assert!(prepare_spec(spec, None).is_ok());
     }
 
     #[test]
@@ -288,7 +326,7 @@ mod tests {
             "data": {"name": "points"},
             "mark": "point"
         });
-        let err = prepare_spec(spec).unwrap_err();
+        let err = prepare_spec(spec, None).unwrap_err();
         assert!(err.0.contains("50001 inline values"));
     }
 
@@ -302,13 +340,37 @@ mod tests {
                 "title": {"fontSize": 18}
             }
         });
-        let prepared = prepare_spec(spec).unwrap();
+        let prepared = prepare_spec(spec, None).unwrap();
         assert_eq!(prepared["width"], 800);
         assert_eq!(prepared["height"], 450);
         assert_eq!(prepared["config"]["background"], "#FFFFFF");
         assert_eq!(prepared["config"]["title"]["fontSize"], 18);
         assert_eq!(prepared["config"]["title"]["anchor"], "start");
         assert_eq!(prepared["config"]["mark"]["color"], "#0072B2");
+    }
+
+    #[test]
+    fn branded_spec_uses_transparent_background_unless_custom_set() {
+        let plain = json!({ "data": {"values": [{"a": 1}]}, "mark": "bar" });
+        let prepared = prepare_spec(plain, Some(BrandingProfile::FinCream)).unwrap();
+        assert_eq!(prepared["config"]["background"], Value::Null);
+        assert!(prepared.get("background").is_none());
+
+        let matching_theme = json!({
+            "data": {"values": [{"a": 1}]},
+            "mark": "bar",
+            "config": {"background": "#FBFBF4"}
+        });
+        let prepared_theme = prepare_spec(matching_theme, Some(BrandingProfile::FinCream)).unwrap();
+        assert_eq!(prepared_theme["config"]["background"], Value::Null);
+
+        let custom_bg = json!({
+            "data": {"values": [{"a": 1}]},
+            "mark": "bar",
+            "background": "#123456"
+        });
+        let prepared_custom = prepare_spec(custom_bg, Some(BrandingProfile::FinCream)).unwrap();
+        assert_eq!(prepared_custom["background"], "#123456");
     }
 
     #[test]

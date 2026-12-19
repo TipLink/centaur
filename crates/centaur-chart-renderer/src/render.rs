@@ -8,6 +8,9 @@ use tokio::sync::Semaphore;
 use vl_convert_rs::converter::{VlOpts, svg_to_png};
 use vl_convert_rs::{VlConverter, VlVersion};
 
+use crate::branding::{
+    BrandAssetStore, BrandingProfile, compose_branded_svg, logo_bottom_from_spec,
+};
 use crate::spec::{OutputFormat, SpecError, prepare_spec, validate_scale};
 
 /// One process-wide `VlConverter`, matching `vl-convert-python`.
@@ -24,6 +27,7 @@ fn shared_converter() -> VlConverter {
 pub enum RenderError {
     InvalidSpec(String),
     CompileFailed(String),
+    BrandingUnavailable(String),
     Timeout,
     Internal(String),
 }
@@ -37,13 +41,24 @@ impl From<SpecError> for RenderError {
 pub struct RendererPool {
     permits: Arc<Semaphore>,
     timeout: Duration,
+    brand_assets: BrandAssetStore,
 }
 
 impl RendererPool {
+    #[cfg(test)]
     pub fn new(max_concurrency: usize, timeout: Duration) -> Self {
+        Self::with_brand_assets(max_concurrency, timeout, BrandAssetStore::unconfigured())
+    }
+
+    pub fn with_brand_assets(
+        max_concurrency: usize,
+        timeout: Duration,
+        brand_assets: BrandAssetStore,
+    ) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_concurrency.max(1))),
             timeout,
+            brand_assets,
         }
     }
 
@@ -52,9 +67,20 @@ impl RendererPool {
         spec: Value,
         format: OutputFormat,
         scale: f32,
+        branding: Option<BrandingProfile>,
     ) -> Result<Vec<u8>, RenderError> {
         let scale = validate_scale(scale)?;
-        let prepared = prepare_spec(spec)?;
+        let logo_bottom = logo_bottom_from_spec(&spec);
+        let prepared = prepare_spec(spec, branding)?;
+        let profile_assets = match branding {
+            Some(profile) => Some(
+                self.brand_assets
+                    .get(profile)
+                    .map_err(|msg| RenderError::BrandingUnavailable(msg.to_owned()))?
+                    .clone(),
+            ),
+            None => None,
+        };
 
         let _permit = self
             .permits
@@ -70,10 +96,17 @@ impl RendererPool {
             ..Default::default()
         };
 
-        let svg = tokio::time::timeout(self.timeout, converter.vegalite_to_svg(prepared, vl_opts))
-            .await
-            .map_err(|_| RenderError::Timeout)?
-            .map_err(|err| RenderError::CompileFailed(err.to_string()))?;
+        let mut svg =
+            tokio::time::timeout(self.timeout, converter.vegalite_to_svg(prepared, vl_opts))
+                .await
+                .map_err(|_| RenderError::Timeout)?
+                .map_err(|err| RenderError::CompileFailed(err.to_string()))?;
+
+        if let Some(assets) = profile_assets {
+            svg = compose_branded_svg(&svg, &assets, logo_bottom).map_err(|err| {
+                RenderError::Internal(format!("branding composition failed: {err}"))
+            })?;
+        }
 
         match format {
             OutputFormat::Svg => Ok(svg.into_bytes()),

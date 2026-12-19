@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "48f2b0eb0dbfec7d7029389762a23c3848490cdd",
+  "result_tree": "bc2b7b8f2e9d510993c9787bc7ef46cd0f3037cc",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -259,6 +259,10 @@
     {
       "file": "0064-ambient-ts-catalog.patch",
       "sha256": "e51295e1dc265c34fb2f253e00989c5faf120a3ca9079e9dcb28598fa791ee41"
+    },
+    {
+      "file": "0065-chart-renderer-branding.patch",
+      "sha256": "e9e8e641be8cef6fe17e729470d1b1c05755406b66bfe95aee7b450226e46427"
     }
   ]
 }

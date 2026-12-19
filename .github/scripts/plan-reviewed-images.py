@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 PLATFORMS = ("linux/amd64", "linux/arm64")
 RUST_TARGETS = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker", "brain", "hand")
 SERVICES = (*RUST_TARGETS, "slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot",
-            "agent", "iron-proxy")
+            "agent", "iron-proxy", "chart-renderer")
 REGISTRY_NAMESPACE = "ghcr.io/tiplink/centaur"
 AGENT_PROBE = ".github/scripts/probe-agent-harness-image.sh"
 SHA = r"[0-9a-f]{40}"

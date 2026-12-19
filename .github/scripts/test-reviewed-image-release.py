@@ -336,7 +336,7 @@ class AdmissionTest(unittest.TestCase):
     def test_publication_contract(self):
         planner = importlib.import_module("plan-reviewed-images")
         rust = ("api-rs", "company-context", "proxy-sync", "codemode", "token-broker", "brain", "hand")
-        others = ("slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot", "iron-proxy")
+        others = ("slackbotv2", "linearbot", "discordbot", "githubbot", "teamsbot", "iron-proxy", "chart-renderer")
         recipes = {service: ("Dockerfile.rust", service) for service in rust}
         recipes.update({service: (f"services/{service}/Dockerfile", "") for service in others})
         recipes["agent"] = ("services/sandbox/Dockerfile", "sandbox")
@@ -392,7 +392,7 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn("blacksmith", workflow)
         self.assertNotIn("depot-", workflow)
 
-        components = {service: "centaur-" + service for service in (*rust, "slackbotv2", "iron-proxy")}
+        components = {service: "centaur-" + service for service in (*rust, "slackbotv2", "iron-proxy", "chart-renderer")}
         components["sandbox"] = "centaur-agent"
         self.assertCountEqual(re.findall(r"^ +(\S+)\t(centaur-[\w-]+)$", workflow, re.M), components.items())
 
