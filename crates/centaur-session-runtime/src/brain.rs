@@ -19,7 +19,10 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use centaur_codemode_protocol::token::TurnTokenSigner;
-use centaur_session_core::{SessionEvent, ThreadKey};
+use centaur_session_core::{
+    SessionEvent, ThreadKey,
+    user_input::{SessionUserInputRequest, UserInputAnswers},
+};
 use eventsource_stream::{Event as SseFrame, Eventsource};
 use futures_util::{StreamExt, TryStreamExt, future::ready, stream::BoxStream};
 use serde::{Deserialize, Serialize};
@@ -168,6 +171,9 @@ impl BrainClient {
         metadata: Option<&Value>,
         traceparent: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
+        let requester_user_id = (!steer)
+            .then(|| crate::user_input::user_input_requester(metadata))
+            .flatten();
         let mut request = self
             .control
             .post(self.thread_url(thread_key, "turns"))
@@ -185,6 +191,8 @@ impl BrainClient {
                 hands_token,
                 system_prompt,
                 metadata,
+                supports_user_input: requester_user_id.is_some(),
+                requester_user_id,
             });
         if let Some(traceparent) = traceparent {
             request = request.header("traceparent", traceparent);
@@ -192,6 +200,60 @@ impl BrainClient {
         let response = request.send().await?;
         let response = ensure_success(response, "submit turn").await?;
         Ok(response.json().await?)
+    }
+
+    async fn user_input_request<T: serde::de::DeserializeOwned>(
+        &self,
+        thread_key: &ThreadKey,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, BrainError> {
+        let response = request
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.auth_header(thread_key)?,
+            )
+            .send()
+            .await?;
+        Ok(ensure_success(response, "user input").await?.json().await?)
+    }
+
+    pub(super) async fn list_user_input_requests(
+        &self,
+        key: &ThreadKey,
+    ) -> Result<Vec<SessionUserInputRequest>, BrainError> {
+        let body: ListUserInputResponse = self
+            .user_input_request(key, self.control.get(self.thread_url(key, "user-input")))
+            .await?;
+        Ok(body.requests)
+    }
+
+    pub(super) async fn get_user_input_request(
+        &self,
+        key: &ThreadKey,
+        id: &str,
+    ) -> Result<SessionUserInputRequest, BrainError> {
+        let url = self.thread_url(key, &format!("user-input/{}", urlencoding::encode(id)));
+        self.user_input_request(key, self.control.get(url)).await
+    }
+
+    pub(super) async fn answer_user_input(
+        &self,
+        key: &ThreadKey,
+        id: &str,
+        execution_id: &str,
+        responder_user_id: &str,
+        answers: &UserInputAnswers,
+    ) -> Result<SessionUserInputRequest, BrainError> {
+        let url = self.thread_url(
+            key,
+            &format!("user-input/{}/answers", urlencoding::encode(id)),
+        );
+        let request = self.control.post(url).json(&serde_json::json!({
+            "execution_id": execution_id,
+            "responder_user_id": responder_user_id,
+            "answers": answers,
+        }));
+        self.user_input_request(key, request).await
     }
 
     /// The thread's unfinished turns, from the brain's durable log.
@@ -305,9 +367,17 @@ impl BrainClient {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ListUserInputResponse {
+    requests: Vec<SessionUserInputRequest>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SubmitTurn<'a> {
     request_id: &'a str,
+    supports_user_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_user_id: Option<&'a str>,
     input_line: Value,
     steer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -694,7 +764,7 @@ mod tests {
                 Some("bot-token"),
                 None,
                 Some("Answer in French."),
-                None,
+                Some(&json!({"supports_user_input": true, "user_id": "U1"})),
                 None,
             )
             .await
@@ -711,6 +781,10 @@ mod tests {
         assert!(turns[0].body.get("bot_tool_token").is_none());
         assert_eq!(turns[1].body["tool_token"], "token");
         assert_eq!(turns[1].body["bot_tool_token"], "bot-token");
+        assert_eq!(turns[0].body["supports_user_input"], false);
+        assert!(turns[0].body.get("requester_user_id").is_none());
+        assert_eq!(turns[1].body["supports_user_input"], true);
+        assert_eq!(turns[1].body["requester_user_id"], "U1");
         // No system prompt is no field.
         assert!(turns[0].body.get("system_prompt").is_none());
         assert_eq!(turns[1].body["system_prompt"], "Answer in French.");

@@ -14,6 +14,7 @@ mod prompt;
 mod server;
 mod sessions;
 mod translate;
+mod user_input;
 mod worker;
 
 use centaur_telemetry::{TelemetryConfig, init_telemetry};

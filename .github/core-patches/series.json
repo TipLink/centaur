@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "27abe2c56d5f56a818811b5fb5352f130d0a1606",
+  "result_tree": "0d6f88fc15f358dddc22a5d49c3cfb09c53f60e3",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -279,6 +279,10 @@
     {
       "file": "0069-ambient-return-shapes-and-hand-capacity-guard.patch",
       "sha256": "fd1a79e06a0f1dad03cdeca13e8c77b113d8148a31f6fadb4cf6fa806388a1d7"
+    },
+    {
+      "file": "0070-brain-native-user-input.patch",
+      "sha256": "0b2062012d68b6999d5b0324b6a584d17db938e70ad72f4cd393b8d534b4b184"
     }
   ]
 }

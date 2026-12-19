@@ -91,6 +91,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
+        .route("/v1/threads/{thread_key}/user-input", get(list_questions))
+        .route(
+            "/v1/threads/{thread_key}/user-input/{request_id}",
+            get(get_question),
+        )
+        .route(
+            "/v1/threads/{thread_key}/user-input/{request_id}/answers",
+            post(answer_question),
+        )
         // Before any body is read or stream task spawned: every thread route
         // requires a valid api-rs bearer token scoped to this thread.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -161,6 +170,9 @@ fn in_slack_channel(thread_key: &str, channels: &str) -> bool {
 
 #[derive(Deserialize)]
 struct SubmitRequest {
+    #[serde(default)]
+    supports_user_input: bool,
+    requester_user_id: Option<String>,
     request_id: String,
     input_line: Value,
     #[serde(default)]
@@ -243,6 +255,10 @@ async fn submit(
         bot_tool_token: bot_tool_token.map(Box::new),
         hands_token,
         metadata: request.metadata,
+        requester_user_id: request
+            .requester_user_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| request.supports_user_input && !id.is_empty()),
         traceparent,
         reply,
     })
@@ -313,6 +329,40 @@ fn verified_hands_token(
         expires_at: claims.exp,
         principal: claims.principal().to_owned(),
     })
+}
+
+async fn questions(state: AppState, key: String, op: crate::user_input::Operation) -> Response {
+    let thread = match state.thread(key, None).await {
+        Ok(thread) => thread,
+        Err(response) => return *response,
+    };
+    match ask(&state, |reply| Command::Questions { thread, op, reply }).await {
+        Some(Ok(value)) => Json(value).into_response(),
+        Some(Err(e)) => e.into_response(),
+        None => unavailable(),
+    }
+}
+
+async fn list_questions(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+    questions(state, key, crate::user_input::Operation::List).await
+}
+
+async fn get_question(
+    State(state): State<AppState>,
+    Path((key, id)): Path<(String, String)>,
+) -> Response {
+    questions(state, key, crate::user_input::Operation::Get(id)).await
+}
+
+async fn answer_question(
+    State(state): State<AppState>,
+    Path((key, id)): Path<(String, String)>,
+    body: Result<Json<crate::user_input::Answer>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(answer)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid answer");
+    };
+    questions(state, key, crate::user_input::Operation::Answer(id, answer)).await
 }
 
 async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
@@ -501,6 +551,11 @@ impl IntoResponse for ThreadError {
     fn into_response(self) -> Response {
         match self {
             Self::BadRequest(message) => error(StatusCode::BAD_REQUEST, &message),
+            Self::NotFound => error(StatusCode::NOT_FOUND, "question request was not found"),
+            Self::Forbidden => error(
+                StatusCode::FORBIDDEN,
+                "only the original requester may answer these questions",
+            ),
             Self::Conflict(message) => error(StatusCode::CONFLICT, &message),
             Self::Internal(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
         }
@@ -899,6 +954,23 @@ mod tests {
         assert!(!request.contains("[Hands]"), "{request}");
     }
 
+    fn offers_question_tool(body: &Value) -> bool {
+        // Ordinary Responses declares tools at the top level. Lite puts a
+        // functions namespace in a developer additional_tools input item.
+        let tools = body.get("tools").or_else(|| {
+            body["input"]
+                .as_array()?
+                .iter()
+                .find(|item| item["type"] == "additional_tools")?
+                .get("tools")
+        });
+        tools.is_some_and(|tools| {
+            tools
+                .to_string()
+                .contains("\"name\":\"request_user_input\"")
+        })
+    }
+
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
     /// then answers. Returns its base URL and the request bodies it saw. With
     /// a `gate`, each tool call waits for a permit.
@@ -921,13 +993,17 @@ mod tests {
                 .unwrap_or(0);
             let answered = input[last_user..]
                 .iter()
-                .any(|item| item["type"] == "function_call_output");
+                .any(|item| item["type"] == "function_call_output")
+                || input
+                    .get(last_user)
+                    .is_some_and(|item| item.to_string().contains("decision withdrawn"));
             // Numbered by the tool outputs before it, so each turn's call id
             // is new.
             let turn = 1 + input
                 .iter()
                 .filter(|item| item["type"] == "function_call_output")
                 .count();
+            let native_questions = offers_question_tool(&body);
             bodies.lock().unwrap().push(body);
             if !answered && let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
@@ -951,7 +1027,12 @@ mod tests {
             } else {
                 let call = json!({
                     "type": "function_call", "id": format!("fc_{turn}"), "call_id": format!("call_cell_{turn}"), "status": "completed",
-                    "name": "centaur_execute", "arguments": "{\"code\":\"return 42\"}"
+                    "name": if native_questions { crate::user_input::NAME } else { "centaur_execute" },
+                    "arguments": if native_questions {
+                        json!({"questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[{"label":"UI"},{"label":"API"}]}]}).to_string()
+                    } else {
+                        json!({"code":"return 42"}).to_string()
+                    }
                 });
                 vec![
                     json!({"type": "response.created", "response": response("in_progress", json!([]))}),
@@ -1005,6 +1086,530 @@ mod tests {
         .await
         .expect("the turn ends")
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_questions_park_resume_replay_cancel_and_toggle() {
+        let (model, bodies) = model_server(None).await;
+        let brain = brain_with(&model, "http://127.0.0.1:1", None).await;
+        let thread = "slack:C123:123.456";
+        let root = format!("{}/v1/threads/{thread}", brain.url);
+        let list = format!("{root}/user-input");
+        let signed =
+            |req: reqwest::RequestBuilder| req.header(AUTHORIZATION, brain.auth_header(thread));
+
+        for execution in ["exe_ask", "exe_steer", "exe_cancel"] {
+            let interrupt = execution == "exe_cancel";
+            let steer = execution == "exe_steer";
+            let (status, _) = brain
+                .submit_body(
+                    thread,
+                    json!({
+                        "request_id": execution,
+                        "supports_user_input": true,
+                        "requester_user_id": "U1",
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Help choose"}]}}
+                    }),
+                )
+                .await;
+            assert_eq!(status, 200);
+
+            // Slack sees the requested event and immediately reads the card while
+            // the tool is parked and the execution stream stays open.
+            let question = tokio::time::timeout(Duration::from_secs(20), async {
+                let mut stream = signed(
+                    brain
+                        .client
+                        .get(format!("{root}/events?execution_id={execution}")),
+                )
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    bytes.extend(
+                        stream
+                            .chunk()
+                            .await
+                            .unwrap()
+                            .expect("requested before end of stream"),
+                    );
+                    for frame in String::from_utf8_lossy(&bytes).split_terminator("\n\n") {
+                        if frame
+                            .lines()
+                            .any(|line| line == "event: session.user_input.requested")
+                            && let Some(request) = frame.lines().find_map(|line| {
+                                line.strip_prefix("data: ")
+                                    .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                            })
+                        {
+                            return request;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("requested event while tool waits");
+
+            let listed: Value = signed(brain.client.get(&list))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(listed, json!({"requests": [question.clone()]}));
+
+            // Verify slackbotv2 contract: 36-char lowercase UUIDv4 + required card fields.
+            let id = question["request_id"].as_str().unwrap();
+            assert_eq!(id.len(), 36);
+            assert!(
+                id.bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+            );
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+            assert_eq!(question["execution_id"], execution);
+            assert_eq!(question["status"], "pending");
+            assert_eq!(question["requester_user_id"], "U1");
+            assert_eq!(question["questions"][0]["id"], "scope");
+
+            let url = format!("{list}/{id}");
+            let detail = signed(brain.client.get(&url))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(question, detail);
+
+            let post = |who: &str, turn: &str, answers: Value| {
+                signed(brain.client.post(format!("{url}/answers")))
+                    .json(&json!({"execution_id": turn, "responder_user_id": who, "answers": answers}))
+                    .send()
+            };
+            let answer = json!({"scope": {"answers": ["UI"]}});
+            assert_eq!(
+                post("U2", execution, answer.clone())
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            assert_eq!(
+                post("U1", "exe_stale", answer.clone())
+                    .await
+                    .unwrap()
+                    .status(),
+                409
+            );
+            assert_eq!(
+                post("U1", execution, json!({})).await.unwrap().status(),
+                400
+            );
+
+            if steer {
+                let (status, outcome) = brain
+                    .submit_body(
+                        thread,
+                        json!({
+                            "request_id": "steer_decision",
+                            "steer": true,
+                            "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "decision withdrawn"}]}}
+                        }),
+                    )
+                    .await;
+                assert_eq!(status, 200);
+                assert_eq!(outcome["steered"], true);
+                assert_eq!(
+                    post("U1", execution, answer.clone())
+                        .await
+                        .unwrap()
+                        .status(),
+                    409
+                );
+            } else if interrupt {
+                assert!(
+                    signed(brain.client.post(format!("{root}/interrupt")))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                        .is_success()
+                );
+                assert_eq!(
+                    post("U1", execution, answer.clone())
+                        .await
+                        .unwrap()
+                        .status(),
+                    409
+                );
+            } else {
+                let receipt = post("U1", execution, answer.clone())
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert_eq!(receipt["status"], "resolved");
+                assert_eq!(receipt["answers"], answer);
+            }
+
+            let replay = events(&brain, thread, execution).await;
+            // Native question tool must never emit generic commandExecution items.
+            assert!(!replay.contains("\"command\":\"request_user_input\""));
+            let frames: Vec<_> = replay.split("\n\n").collect();
+            let requested = frames
+                .iter()
+                .position(|f| f.contains("event: session.user_input.requested"))
+                .unwrap();
+            let resolved = frames
+                .iter()
+                .position(|f| f.contains("event: session.user_input.resolved"))
+                .unwrap();
+            let terminal = if interrupt { "cancelled" } else { "completed" };
+            assert!(
+                requested < resolved
+                    && frames[resolved + 1..]
+                        .iter()
+                        .any(|f| f.contains(&format!("event: session.execution_{terminal}"))),
+                "{replay}"
+            );
+            assert!(frames[resolved].contains(if interrupt || steer {
+                "\"reason\":\"cancelled\""
+            } else {
+                "\"reason\":\"answered\""
+            }));
+            let cursor = frames[requested]
+                .lines()
+                .find_map(|l| l.strip_prefix("id: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let tail = events_after(&brain, thread, execution, cursor).await;
+            assert!(!tail.contains("event: session.user_input.requested"));
+            assert!(tail.contains("event: session.user_input.resolved"));
+
+            if !interrupt && !steer {
+                assert_eq!(post("U1", execution, answer).await.unwrap().status(), 200);
+                assert_eq!(
+                    post("U1", execution, json!({"scope": {"answers": ["API"]}}))
+                        .await
+                        .unwrap()
+                        .status(),
+                    409
+                );
+                assert!(
+                    bodies.lock().unwrap().last().unwrap()["input"]
+                        .to_string()
+                        .contains("UI")
+                );
+            }
+        }
+
+        // Toggle off on the same thread: tool & guidance disappear while history stays intact.
+        let before_off = bodies.lock().unwrap().len();
+        assert_eq!(brain.submit(thread, "exe_disabled", None).await.0, 200);
+        let replay_off = events(&brain, thread, "exe_disabled").await;
+        assert!(!replay_off.contains("event: session.user_input.requested"));
+        {
+            let sent = bodies.lock().unwrap();
+            assert!(!offers_question_tool(&sent[before_off]));
+            assert!(
+                !developer_texts(&sent[before_off])
+                    .join(" ")
+                    .contains(centaur_session_core::user_input::QUESTION_GUIDANCE)
+            );
+            assert!(
+                sent[before_off]["input"]
+                    .to_string()
+                    .contains("Help choose"),
+                "toggling supports_user_input off must preserve conversation history"
+            );
+        }
+
+        // Toggle back on on the same thread: tool & guidance return while history stays intact.
+        let before_on = bodies.lock().unwrap().len();
+        let (status, _) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_reenabled",
+                    "supports_user_input": true,
+                    "requester_user_id": "U1",
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Ask again"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let req_id = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let listed: Value = signed(brain.client.get(&list))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(id) = listed["requests"][0]["request_id"].as_str() {
+                    return id.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("re-enabled turn opens a question");
+        assert_eq!(
+            signed(brain.client.post(format!("{list}/{req_id}/answers")))
+                .json(&json!({
+                    "execution_id": "exe_reenabled",
+                    "responder_user_id": "U1",
+                    "answers": {"scope": {"answers": ["API"]}}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let _ = events(&brain, thread, "exe_reenabled").await;
+        let sent = bodies.lock().unwrap();
+        assert!(offers_question_tool(&sent[before_on]));
+        assert!(
+            developer_texts(&sent[before_on])
+                .join(" ")
+                .contains(centaur_session_core::user_input::QUESTION_GUIDANCE)
+        );
+        assert!(
+            sent[before_on]["input"].to_string().contains("Help choose"),
+            "toggling supports_user_input back on must preserve conversation history"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn brain_restart_cancels_parked_question_and_preserves_resolved_idempotency() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite:{}", dir.path().join("restart.sqlite").display());
+        let (model, _) = model_server(None).await;
+        let keypair = keys::pair();
+        let sessions = SessionIds::new(None).unwrap();
+        let thread = "slack:C123:restart.1";
+
+        let spawn = |sessions: SessionIds, keypair: (String, String)| {
+            let db_url = db_url.clone();
+            let model = model.clone();
+            async move {
+                let (private, public) = keypair;
+                let (commands, receiver) = mpsc::unbounded_channel();
+                let code_mode = crate::codemode::tests::code_mode("http://127.0.0.1:1");
+                worker::spawn(
+                    worker::Config {
+                        hands: None,
+                        database_url: Some(db_url),
+                        default_model: "luna".into(),
+                        thinking: "low".into(),
+                        codex_fast_models: Vec::new(),
+                        openai: worker::openai_client(Some(&model), worker::CodexAuthMode::ApiKey)
+                            .unwrap(),
+                        anthropic_base_url: Some(model.clone()),
+                        anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                        gemini_base_url: Some(model),
+                        code_mode: code_mode.clone(),
+                        activity_events: None,
+                        tracer: None,
+                        capture_transcripts: false,
+                        capture_tool_traces: false,
+                    },
+                    receiver,
+                )
+                .unwrap();
+                let state = AppState {
+                    allowed_slack_channels: None,
+                    code_mode,
+                    commands,
+                    sessions: sessions.clone(),
+                    verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+                    hands_verifier: TurnTokenVerifier::from_pem_for(
+                        public.as_bytes(),
+                        HANDS_AUDIENCE,
+                    )
+                    .unwrap(),
+                };
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                let server = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router(state))
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                let brain = Brain {
+                    url,
+                    signer: TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                    sessions,
+                };
+                (brain, shutdown_tx, server)
+            }
+        };
+
+        let (brain1, shutdown1, server1) = spawn(sessions.clone(), keypair.clone()).await;
+        let list1 = format!("{}/v1/threads/{thread}/user-input", brain1.url);
+        let auth1 = brain1.auth_header(thread);
+
+        // Turn 1: answer and complete cleanly.
+        assert_eq!(
+            brain1
+                .submit_body(
+                    thread,
+                    json!({
+                        "request_id": "exe_done",
+                        "supports_user_input": true,
+                        "requester_user_id": "U1",
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "First"}]}}
+                    }),
+                )
+                .await
+                .0,
+            200
+        );
+        let resolved_id = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let listed: Value = brain1
+                    .client
+                    .get(&list1)
+                    .header(AUTHORIZATION, &auth1)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(id) = listed["requests"][0]["request_id"].as_str() {
+                    return id.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved_answer = json!({"scope": {"answers": ["UI"]}});
+        assert_eq!(
+            brain1
+                .client
+                .post(format!("{list1}/{resolved_id}/answers"))
+                .header(AUTHORIZATION, &auth1)
+                .json(&json!({
+                    "execution_id": "exe_done",
+                    "responder_user_id": "U1",
+                    "answers": saved_answer
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let _ = events(&brain1, thread, "exe_done").await;
+
+        // Turn 2: park on a question, then shut down Brain before it is answered.
+        assert_eq!(
+            brain1
+                .submit_body(
+                    thread,
+                    json!({
+                        "request_id": "exe_parked",
+                        "supports_user_input": true,
+                        "requester_user_id": "U1",
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Second"}]}}
+                    }),
+                )
+                .await
+                .0,
+            200
+        );
+        let parked_id = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let listed: Value = brain1
+                    .client
+                    .get(&list1)
+                    .header(AUTHORIZATION, &auth1)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(id) = listed["requests"][0]["request_id"].as_str() {
+                    return id.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = shutdown1.send(());
+        let _ = server1.await;
+        drop(brain1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Reopen Brain on the same SQLite log: parked question must be cancelled,
+        // while the previously resolved question keeps its answers for idempotent retry.
+        let (brain2, shutdown2, server2) = spawn(sessions, keypair).await;
+        let list2 = format!("{}/v1/threads/{thread}/user-input", brain2.url);
+        let auth2 = brain2.auth_header(thread);
+
+        let parked: Value = brain2
+            .client
+            .get(format!("{list2}/{parked_id}"))
+            .header(AUTHORIZATION, &auth2)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(parked["status"], "cancelled");
+        assert_eq!(
+            brain2
+                .client
+                .post(format!("{list2}/{parked_id}/answers"))
+                .header(AUTHORIZATION, &auth2)
+                .json(&json!({
+                    "execution_id": "exe_parked",
+                    "responder_user_id": "U1",
+                    "answers": saved_answer
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+
+        let retry = brain2
+            .client
+            .post(format!("{list2}/{resolved_id}/answers"))
+            .header(AUTHORIZATION, &auth2)
+            .json(&json!({
+                "execution_id": "exe_done",
+                "responder_user_id": "U1",
+                "answers": saved_answer
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), 200);
+        assert_eq!(retry.json::<Value>().await.unwrap()["status"], "resolved");
+
+        let _ = shutdown2.send(());
+        let _ = server2.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
