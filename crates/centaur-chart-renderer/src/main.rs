@@ -1,12 +1,15 @@
 //! Stateless HTTP service rendering declarative Vega-Lite specifications to PNG or SVG.
 
+mod branding;
 mod render;
 mod spec;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -18,6 +21,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::branding::{BrandAssetStore, BrandingProfile};
 use crate::render::{RenderError, RendererPool};
 use crate::spec::OutputFormat;
 
@@ -35,6 +39,12 @@ struct Args {
 
     #[arg(long, env = "CHART_RENDERER_TIMEOUT_SECONDS", default_value_t = 30)]
     timeout_seconds: u64,
+
+    #[arg(long, env = "CHART_RENDERER_BRAND_ASSETS_DIR")]
+    brand_assets_dir: Option<PathBuf>,
+
+    #[arg(long, env = "CHART_RENDERER_FONT_DIR")]
+    font_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -49,6 +59,8 @@ struct RenderRequest {
     format: OutputFormat,
     #[serde(default = "default_scale")]
     scale: f32,
+    #[serde(default)]
+    branding: Option<BrandingProfile>,
 }
 
 fn default_scale() -> f32 {
@@ -69,17 +81,37 @@ async fn healthz() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
-async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderRequest>) -> Response {
+async fn render_chart(
+    State(state): State<AppState>,
+    payload: Result<Json<RenderRequest>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(req) => req,
+        Err(rejection) => {
+            let status = match rejection {
+                JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => rejection.status(),
+            };
+            let message = rejection.body_text();
+            warn!(status = status.as_u16(), error = %message, "chart render request rejected");
+            return (status, Json(json!({ "error": message }))).into_response();
+        }
+    };
+
     let started = Instant::now();
     let format = req.format;
     let scale = req.scale;
+    let branding = req.branding;
 
-    match state.pool.render(req.spec, format, scale).await {
+    match state.pool.render(req.spec, format, scale, branding).await {
         Ok(bytes) => {
             let duration_ms = started.elapsed().as_millis() as u64;
             info!(
                 format = format.as_str(),
                 scale,
+                branding = branding.map(BrandingProfile::as_str),
                 bytes = bytes.len(),
                 duration_ms,
                 status = 200,
@@ -101,6 +133,7 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
                 RenderError::InvalidSpec(msg) | RenderError::CompileFailed(msg) => {
                     (StatusCode::BAD_REQUEST, msg)
                 }
+                RenderError::BrandingUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
                 RenderError::Timeout => (
                     StatusCode::GATEWAY_TIMEOUT,
                     "chart render timed out".to_owned(),
@@ -110,6 +143,7 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
             warn!(
                 format = format.as_str(),
                 scale,
+                branding = branding.map(BrandingProfile::as_str),
                 duration_ms,
                 status = status.as_u16(),
                 error = %message,
@@ -153,9 +187,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let max_concurrency = args.max_concurrency.max(1);
     let timeout = Duration::from_secs(args.timeout_seconds.max(1));
+    let brand_assets_dir = args
+        .brand_assets_dir
+        .filter(|path| !path.as_os_str().is_empty());
+    let font_dir = args.font_dir.filter(|path| !path.as_os_str().is_empty());
+
+    if let Some(ref dir) = font_dir {
+        if !dir.is_dir() {
+            return Err(format!(
+                "CHART_RENDERER_FONT_DIR does not exist or is not a directory: {}",
+                dir.display()
+            )
+            .into());
+        }
+        let dir_str = dir.to_str().ok_or_else(|| {
+            format!(
+                "CHART_RENDERER_FONT_DIR is not valid UTF-8: {}",
+                dir.display()
+            )
+        })?;
+        vl_convert_rs::text::register_font_directory(dir_str)?;
+        info!(font_dir = %dir.display(), "registered custom font directory");
+    }
+
+    let brand_assets = BrandAssetStore::load(brand_assets_dir.as_deref());
+    if let Some(ref dir) = brand_assets_dir {
+        let errors = brand_assets.load_errors();
+        if errors.is_empty() {
+            info!(brand_assets_dir = %dir.display(), "loaded chart branding assets");
+        } else {
+            for (profile, err) in errors {
+                warn!(
+                    brand_assets_dir = %dir.display(),
+                    branding = profile.as_str(),
+                    error = err,
+                    "chart branding profile unavailable"
+                );
+            }
+        }
+    }
 
     let state = AppState {
-        pool: Arc::new(RendererPool::new(max_concurrency, timeout)),
+        pool: Arc::new(RendererPool::with_brand_assets(
+            max_concurrency,
+            timeout,
+            brand_assets,
+        )),
     };
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -163,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bind = %args.bind,
         max_concurrency,
         timeout_seconds = timeout.as_secs(),
+        brand_assets_configured = brand_assets_dir.is_some(),
         "chart renderer listening"
     );
     axum::serve(listener, app)
@@ -178,7 +256,17 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    fn init_test_tracing() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::new("warn,swc_ecma_codegen=off"))
+                .try_init();
+        });
+    }
+
     fn test_app() -> Router {
+        init_test_tracing();
         router(AppState {
             pool: Arc::new(RendererPool::new(2, Duration::from_secs(30))),
         })
@@ -257,6 +345,7 @@ mod tests {
         assert!(svg.contains("#F8F9FA"));
         assert!(svg.contains("#0072B2"));
         assert!(svg.contains("Inter"));
+        assert!(!svg.contains("data:image/png;base64,"));
     }
 
     #[tokio::test]
@@ -286,5 +375,293 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    fn temp_brand_assets_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "centaur-chart-renderer-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_png = |w: u32, h: u32, fill: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" fill="{fill}"/></svg>"#
+            );
+            vl_convert_rs::converter::svg_to_png(&svg, 1.0, None).unwrap()
+        };
+
+        std::fs::write(
+            dir.join("fin-pattern-dark.png"),
+            make_png(118, 256, "rgba(31,38,23,0.08)"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("fin-green.png"), make_png(492, 108, "#1F2617")).unwrap();
+        std::fs::write(
+            dir.join("fin-pattern-light.png"),
+            make_png(118, 256, "rgba(231,231,197,0.08)"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("fin-yellow.png"), make_png(492, 108, "#E7E7C5")).unwrap();
+        dir
+    }
+
+    fn branded_test_app(dir: &std::path::Path) -> Router {
+        init_test_tracing();
+        router(AppState {
+            pool: Arc::new(RendererPool::with_brand_assets(
+                2,
+                Duration::from_secs(30),
+                BrandAssetStore::load(Some(dir)),
+            )),
+        })
+    }
+
+    #[tokio::test]
+    async fn renders_fin_cream_and_fin_forest_branded_svg_and_png() {
+        let dir = temp_brand_assets_dir("profiles");
+
+        for (profile, expected_bg) in [("fin_cream", "#FBFBF4"), ("fin_forest", "#1F2617")] {
+            let (status, content_type, body) = post_render(
+                branded_test_app(&dir),
+                json!({
+                    "spec": bar_spec(),
+                    "format": "svg",
+                    "branding": profile
+                }),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::OK, "profile {profile} SVG failed");
+            assert_eq!(
+                content_type.as_deref(),
+                Some("image/svg+xml; charset=utf-8")
+            );
+            let svg = String::from_utf8(body).unwrap();
+            let bg_needle =
+                format!(r#"<rect x="0" y="0" width="800" height="450" fill="{expected_bg}"/>"#);
+            let bg_idx = svg
+                .find(&bg_needle)
+                .unwrap_or_else(|| panic!("missing bg rect for {profile}"));
+            let pat_idx = svg
+                .find(r#"preserveAspectRatio="xMidYMid slice"/>"#)
+                .unwrap_or_else(|| panic!("missing pattern image for {profile}"));
+            let marks_idx = svg
+                .find(r#"class="mark-rect"#)
+                .unwrap_or_else(|| panic!("missing Vega chart marks for {profile}"));
+            let wm_idx = svg
+                .find(r#"x="702.67" y="421" width="68.33" height="15" preserveAspectRatio="xMidYMid meet"/>"#)
+                .unwrap_or_else(|| panic!("missing wordmark image for {profile}"));
+            assert!(bg_idx < pat_idx && pat_idx < marks_idx && marks_idx < wm_idx);
+            assert!(
+                !svg.contains("#F8F9FA"),
+                "default unbranded background must not paint over {profile}"
+            );
+
+            let (png_status, png_ct, png_body) = post_render(
+                branded_test_app(&dir),
+                json!({
+                    "spec": bar_spec(),
+                    "format": "png",
+                    "scale": 1.0,
+                    "branding": profile
+                }),
+            )
+            .await;
+            assert_eq!(png_status, StatusCode::OK, "profile {profile} PNG failed");
+            assert_eq!(png_ct.as_deref(), Some("image/png"));
+            assert!(png_body.starts_with(b"\x89PNG"));
+            let width = u32::from_be_bytes(png_body[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(png_body[20..24].try_into().unwrap());
+            assert_eq!((width, height), (800, 450));
+            assert!(png_body.len() > 1_000);
+        }
+
+        // Verify resvg actually rasterizes the embedded data-URI wordmark (changing
+        // the wordmark asset changes the rendered PNG bytes).
+        let (before_status, _, before_png) = post_render(
+            branded_test_app(&dir),
+            json!({
+                "spec": bar_spec(),
+                "format": "png",
+                "scale": 1.0,
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(before_status, StatusCode::OK);
+        let alt_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="492" height="108" viewBox="0 0 492 108"><rect width="492" height="108" fill="#FF00FF"/></svg>"##;
+        std::fs::write(
+            dir.join("fin-green.png"),
+            vl_convert_rs::converter::svg_to_png(alt_svg, 1.0, None).unwrap(),
+        )
+        .unwrap();
+        let (after_status, _, after_png) = post_render(
+            branded_test_app(&dir),
+            json!({
+                "spec": bar_spec(),
+                "format": "png",
+                "scale": 1.0,
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(after_status, StatusCode::OK);
+        assert_ne!(
+            before_png, after_png,
+            "embedded base64 wordmark must be rasterized into the PNG"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn honors_usermeta_logo_bottom_and_custom_non_transparent_background() {
+        let dir = temp_brand_assets_dir("custom-opts");
+
+        let mut spec_with_footer = bar_spec();
+        spec_with_footer["usermeta"] = json!({"fin": {"logo_bottom": 16}});
+        let (status, _, body) = post_render(
+            branded_test_app(&dir),
+            json!({
+                "spec": spec_with_footer,
+                "format": "svg",
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let svg = String::from_utf8(body).unwrap();
+        assert!(svg.contains(r#"x="702.67" y="419" width="68.33" height="15""#));
+
+        let mut spec_with_custom_bg = bar_spec();
+        spec_with_custom_bg["background"] = json!("#123456");
+        let (bg_status, _, bg_body) = post_render(
+            branded_test_app(&dir),
+            json!({
+                "spec": spec_with_custom_bg,
+                "format": "svg",
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(bg_status, StatusCode::OK);
+        let bg_svg = String::from_utf8(bg_body).unwrap();
+        assert!(bg_svg.contains("#123456"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn renders_branded_faceted_spec_using_actual_svg_dimensions() {
+        let dir = temp_brand_assets_dir("facet");
+        let faceted = json!({
+            "data": {
+                "values": [
+                    {"group": "G1", "x": "A", "y": 4},
+                    {"group": "G1", "x": "B", "y": 7},
+                    {"group": "G2", "x": "A", "y": 3},
+                    {"group": "G2", "x": "B", "y": 9}
+                ]
+            },
+            "mark": "bar",
+            "encoding": {
+                "column": {"field": "group", "type": "nominal"},
+                "x": {"field": "x", "type": "nominal"},
+                "y": {"field": "y", "type": "quantitative"}
+            }
+        });
+
+        let (status, _, body) = post_render(
+            branded_test_app(&dir),
+            json!({
+                "spec": faceted,
+                "format": "png",
+                "scale": 1.0,
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.starts_with(b"\x89PNG"));
+        let width = u32::from_be_bytes(body[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(body[20..24].try_into().unwrap());
+        assert!(width > 0 && height > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_branding_value_with_400() {
+        for bad in [
+            json!("unknown_profile"),
+            json!("https://example.com/logo.svg"),
+            json!("/etc/passwd"),
+            json!(123),
+        ] {
+            let (status, _, body) = post_render(
+                test_app(),
+                json!({
+                    "spec": bar_spec(),
+                    "branding": bad
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert!(parsed["error"].as_str().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn fails_closed_when_branding_assets_dir_not_configured_or_incomplete() {
+        let (status, _, body) = post_render(
+            test_app(),
+            json!({
+                "spec": bar_spec(),
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("CHART_RENDERER_BRAND_ASSETS_DIR"));
+
+        let missing_dir = std::env::temp_dir().join(format!(
+            "centaur-chart-renderer-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        let (missing_status, _, _) = post_render(
+            branded_test_app(&missing_dir),
+            json!({
+                "spec": bar_spec(),
+                "branding": "fin_forest"
+            }),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn rejects_external_data_url_even_when_branding_requested() {
+        let dir = temp_brand_assets_dir("ext-url");
+        let (status, _, body) = post_render(
+            branded_test_app(&dir),
+            json!({
+                "spec": {
+                    "data": {"url": "https://example.com/data.csv"},
+                    "mark": "bar",
+                    "encoding": {"x": {"field": "category", "type": "nominal"}}
+                },
+                "branding": "fin_cream"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("External data URLs are not allowed"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

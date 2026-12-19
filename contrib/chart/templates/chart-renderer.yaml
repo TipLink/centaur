@@ -51,6 +51,14 @@ spec:
               value: {{ .Values.chartRenderer.maxConcurrency | quote }}
             - name: CHART_RENDERER_TIMEOUT_SECONDS
               value: {{ .Values.chartRenderer.timeoutSeconds | quote }}
+            {{- if .Values.chartRenderer.brandAssetsConfigMap }}
+            - name: CHART_RENDERER_BRAND_ASSETS_DIR
+              value: /etc/centaur-chart-renderer/brand
+            {{- end }}
+            {{- if .Values.chartRenderer.fontsConfigMap }}
+            - name: CHART_RENDERER_FONT_DIR
+              value: /usr/share/fonts/truetype/fin
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.chartRenderer.port }}
@@ -72,6 +80,32 @@ spec:
                 - ALL
             seccompProfile:
               type: RuntimeDefault
+          {{- if or .Values.chartRenderer.brandAssetsConfigMap .Values.chartRenderer.fontsConfigMap }}
+          volumeMounts:
+            {{- if .Values.chartRenderer.brandAssetsConfigMap }}
+            - name: brand-assets
+              mountPath: /etc/centaur-chart-renderer/brand
+              readOnly: true
+            {{- end }}
+            {{- if .Values.chartRenderer.fontsConfigMap }}
+            - name: custom-fonts
+              mountPath: /usr/share/fonts/truetype/fin
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.chartRenderer.brandAssetsConfigMap .Values.chartRenderer.fontsConfigMap }}
+      volumes:
+        {{- if .Values.chartRenderer.brandAssetsConfigMap }}
+        - name: brand-assets
+          configMap:
+            name: {{ .Values.chartRenderer.brandAssetsConfigMap | quote }}
+        {{- end }}
+        {{- if .Values.chartRenderer.fontsConfigMap }}
+        - name: custom-fonts
+          configMap:
+            name: {{ .Values.chartRenderer.fontsConfigMap | quote }}
+        {{- end }}
+      {{- end }}
 ---
 # Stateless renderer: accepts HTTP from proxies only and needs zero egress.
 apiVersion: networking.k8s.io/v1

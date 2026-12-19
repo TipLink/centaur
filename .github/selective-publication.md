@@ -26,9 +26,9 @@ within RUN commands. After publication, lock the images in infra using the
 successful run URL and exact signed publisher head.
 
 The AWS descriptor covers api-rs, company-context, proxy-sync, codemode,
-token-broker, brain, hand, slackbotv2, sandbox (the agent image), and iron-proxy. Publication
-also builds linearbot, discordbot, githubbot, and teamsbot. An upstream revision
-change requires a full build of all 14 images.
+token-broker, brain, hand, slackbotv2, sandbox (the agent image), iron-proxy, and
+chart-renderer. Publication also builds linearbot, discordbot, githubbot, and
+teamsbot. An upstream revision change requires a full build of all 15 images.
 
 The first seven components use their named stages in the root `Dockerfile.rust`.
 The api-rs stage serves the Console web bundle. The agent uses the `sandbox`

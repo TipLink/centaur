@@ -357,6 +357,12 @@ chartRenderer:
   port: 8080
   maxConcurrency: 4
   timeoutSeconds: 30
+  # Optional ConfigMap containing trusted static branding PNGs mounted
+  # read-only at /etc/centaur-chart-renderer/brand.
+  brandAssetsConfigMap: ""
+  # Optional ConfigMap containing font files mounted read-only at
+  # /usr/share/fonts/truetype/fin.
+  fontsConfigMap: ""
   nodeSelector: {}
   affinity: {}
   tolerations: []

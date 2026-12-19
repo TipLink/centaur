@@ -141,7 +141,8 @@ jobs:
             centaur-githubbot \
             centaur-teamsbot \
             centaur-agent \
-            centaur-iron-proxy; do
+            centaur-iron-proxy \
+            centaur-chart-renderer; do
             bash .github/scripts/verify-registry-tag-absent.sh \
               "${IMAGE_NAMESPACE}/${image}" "$REVIEWED_TAG"
           done
@@ -496,7 +497,8 @@ jobs:
             centaur-githubbot \
             centaur-teamsbot \
             centaur-agent \
-            centaur-iron-proxy; do
+            centaur-iron-proxy \
+            centaur-chart-renderer; do
             repository="${IMAGE_NAMESPACE}/${image}"
             if jq -e --arg image "$image" 'has($image)' <<<"$REUSED" >/dev/null; then
               digest="$(jq -er --arg image "$image" '.[$image].digest' <<<"$REUSED")"
@@ -630,6 +632,7 @@ jobs:
           slackbotv2	centaur-slackbotv2
           sandbox	centaur-agent
           iron-proxy	centaur-iron-proxy
+          chart-renderer	centaur-chart-renderer
           COMPONENTS
 
       - name: Upload release descriptor

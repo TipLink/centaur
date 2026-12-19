@@ -1,0 +1,1338 @@
+diff --git a/contrib/chart/templates/chart-renderer.yaml b/contrib/chart/templates/chart-renderer.yaml
+index 5c7762724040a2de0d455b11d0154f0b455c7ea4..6d7233e0e87c597091f5c729de400ae6beee47f6 100644
+--- a/contrib/chart/templates/chart-renderer.yaml
++++ b/contrib/chart/templates/chart-renderer.yaml
+@@ -51,6 +51,14 @@ spec:
+               value: {{ .Values.chartRenderer.maxConcurrency | quote }}
+             - name: CHART_RENDERER_TIMEOUT_SECONDS
+               value: {{ .Values.chartRenderer.timeoutSeconds | quote }}
++            {{- if .Values.chartRenderer.brandAssetsConfigMap }}
++            - name: CHART_RENDERER_BRAND_ASSETS_DIR
++              value: /etc/centaur-chart-renderer/brand
++            {{- end }}
++            {{- if .Values.chartRenderer.fontsConfigMap }}
++            - name: CHART_RENDERER_FONT_DIR
++              value: /usr/share/fonts/truetype/fin
++            {{- end }}
+           ports:
+             - name: http
+               containerPort: {{ .Values.chartRenderer.port }}
+@@ -72,6 +80,32 @@ spec:
+                 - ALL
+             seccompProfile:
+               type: RuntimeDefault
++          {{- if or .Values.chartRenderer.brandAssetsConfigMap .Values.chartRenderer.fontsConfigMap }}
++          volumeMounts:
++            {{- if .Values.chartRenderer.brandAssetsConfigMap }}
++            - name: brand-assets
++              mountPath: /etc/centaur-chart-renderer/brand
++              readOnly: true
++            {{- end }}
++            {{- if .Values.chartRenderer.fontsConfigMap }}
++            - name: custom-fonts
++              mountPath: /usr/share/fonts/truetype/fin
++              readOnly: true
++            {{- end }}
++          {{- end }}
++      {{- if or .Values.chartRenderer.brandAssetsConfigMap .Values.chartRenderer.fontsConfigMap }}
++      volumes:
++        {{- if .Values.chartRenderer.brandAssetsConfigMap }}
++        - name: brand-assets
++          configMap:
++            name: {{ .Values.chartRenderer.brandAssetsConfigMap | quote }}
++        {{- end }}
++        {{- if .Values.chartRenderer.fontsConfigMap }}
++        - name: custom-fonts
++          configMap:
++            name: {{ .Values.chartRenderer.fontsConfigMap | quote }}
++        {{- end }}
++      {{- end }}
+ ---
+ # Stateless renderer: accepts HTTP from proxies only and needs zero egress.
+ apiVersion: networking.k8s.io/v1
+diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
+index fb68cad2df2dcbd3a3cd3f99262acb8691e5d181..8ecaf99995148bda362e3e284db2d1eae8c2e12d 100644
+--- a/contrib/chart/values.yaml
++++ b/contrib/chart/values.yaml
+@@ -357,6 +357,12 @@ chartRenderer:
+   port: 8080
+   maxConcurrency: 4
+   timeoutSeconds: 30
++  # Optional ConfigMap containing trusted static branding PNGs mounted
++  # read-only at /etc/centaur-chart-renderer/brand.
++  brandAssetsConfigMap: ""
++  # Optional ConfigMap containing font files mounted read-only at
++  # /usr/share/fonts/truetype/fin.
++  fontsConfigMap: ""
+   nodeSelector: {}
+   affinity: {}
+   tolerations: []
+diff --git a/crates/centaur-chart-renderer/src/branding.rs b/crates/centaur-chart-renderer/src/branding.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b58d2800cd549e870d17f92aefb5e333d521cd60
+--- /dev/null
++++ b/crates/centaur-chart-renderer/src/branding.rs
+@@ -0,0 +1,538 @@
++//! Closed, server-side branding compositor for `centaur-chart-renderer`.
++//!
++//! Only fixed, trusted branding profiles and static PNG assets from a configured
++//! local directory (`CHART_RENDERER_BRAND_ASSETS_DIR`) are accepted. Requests
++//! never supply SVG fragments, image URLs, or file paths.
++
++use std::fmt::Write as _;
++use std::fs;
++use std::path::Path;
++
++use serde::Deserialize;
++use serde_json::Value;
++
++pub const DEFAULT_LOGO_BOTTOM_PX: f64 = 14.0;
++pub const MAX_LOGO_BOTTOM_PX: f64 = 200.0;
++pub const LOGO_RIGHT_PAD_PX: f64 = 29.0;
++pub const LOGO_HEIGHT_PX: f64 = 15.0;
++
++const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
++const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++/// Closed set of supported chart branding profiles.
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
++#[serde(rename_all = "snake_case")]
++pub enum BrandingProfile {
++    FinCream,
++    FinForest,
++}
++
++impl BrandingProfile {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::FinCream => "fin_cream",
++            Self::FinForest => "fin_forest",
++        }
++    }
++
++    pub fn background_hex(self) -> &'static str {
++        match self {
++            Self::FinCream => "#FBFBF4",
++            Self::FinForest => "#1F2617",
++        }
++    }
++
++    pub fn pattern_filename(self) -> &'static str {
++        match self {
++            Self::FinCream => "fin-pattern-dark.png",
++            Self::FinForest => "fin-pattern-light.png",
++        }
++    }
++
++    pub fn wordmark_filename(self) -> &'static str {
++        match self {
++            Self::FinCream => "fin-green.png",
++            Self::FinForest => "fin-yellow.png",
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub struct EmbeddedPng {
++    pub width: u32,
++    pub height: u32,
++    pub data_uri: String,
++}
++
++#[derive(Clone, Debug)]
++pub struct ProfileAssets {
++    pub background_hex: &'static str,
++    pub pattern: EmbeddedPng,
++    pub wordmark: EmbeddedPng,
++}
++
++/// Preloaded, validated branding assets indexed by closed [`BrandingProfile`].
++#[derive(Clone, Debug)]
++pub struct BrandAssetStore {
++    fin_cream: Result<ProfileAssets, String>,
++    fin_forest: Result<ProfileAssets, String>,
++}
++
++impl BrandAssetStore {
++    pub fn unconfigured() -> Self {
++        let msg = "chart branding is not configured: CHART_RENDERER_BRAND_ASSETS_DIR is not set"
++            .to_owned();
++        Self {
++            fin_cream: Err(msg.clone()),
++            fin_forest: Err(msg),
++        }
++    }
++
++    pub fn load(dir: Option<&Path>) -> Self {
++        let Some(dir) = dir else {
++            return Self::unconfigured();
++        };
++        if !dir.is_dir() {
++            let msg = format!(
++                "chart branding assets directory does not exist or is not a directory: {}",
++                dir.display()
++            );
++            return Self {
++                fin_cream: Err(msg.clone()),
++                fin_forest: Err(msg),
++            };
++        }
++        Self {
++            fin_cream: load_profile_assets(dir, BrandingProfile::FinCream),
++            fin_forest: load_profile_assets(dir, BrandingProfile::FinForest),
++        }
++    }
++
++    pub fn get(&self, profile: BrandingProfile) -> Result<&ProfileAssets, &str> {
++        match profile {
++            BrandingProfile::FinCream => self.fin_cream.as_ref().map_err(String::as_str),
++            BrandingProfile::FinForest => self.fin_forest.as_ref().map_err(String::as_str),
++        }
++    }
++
++    pub fn load_errors(&self) -> Vec<(BrandingProfile, &str)> {
++        let mut errors = Vec::new();
++        if let Err(err) = &self.fin_cream {
++            errors.push((BrandingProfile::FinCream, err.as_str()));
++        }
++        if let Err(err) = &self.fin_forest {
++            errors.push((BrandingProfile::FinForest, err.as_str()));
++        }
++        errors
++    }
++}
++
++fn load_profile_assets(dir: &Path, profile: BrandingProfile) -> Result<ProfileAssets, String> {
++    let pattern = load_png_asset(dir, profile.pattern_filename())?;
++    let wordmark = load_png_asset(dir, profile.wordmark_filename())?;
++    Ok(ProfileAssets {
++        background_hex: profile.background_hex(),
++        pattern,
++        wordmark,
++    })
++}
++
++fn load_png_asset(dir: &Path, filename: &'static str) -> Result<EmbeddedPng, String> {
++    let path = dir.join(filename);
++    let bytes = fs::read(&path)
++        .map_err(|err| format!("failed to read branding asset {filename}: {err}"))?;
++    let (width, height) = parse_png_dimensions(&bytes)
++        .map_err(|err| format!("invalid PNG branding asset {filename}: {err}"))?;
++    let encoded = encode_base64(&bytes);
++    let mut data_uri = String::with_capacity("data:image/png;base64,".len() + encoded.len());
++    data_uri.push_str("data:image/png;base64,");
++    data_uri.push_str(&encoded);
++    Ok(EmbeddedPng {
++        width,
++        height,
++        data_uri,
++    })
++}
++
++fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
++    if bytes.len() < 24 || &bytes[0..8] != PNG_SIGNATURE {
++        return Err("missing PNG signature".to_owned());
++    }
++    let ihdr_len = u32::from_be_bytes(bytes[8..12].try_into().expect("4 bytes"));
++    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
++        return Err("missing PNG IHDR chunk".to_owned());
++    }
++    let width = u32::from_be_bytes(bytes[16..20].try_into().expect("4 bytes"));
++    let height = u32::from_be_bytes(bytes[20..24].try_into().expect("4 bytes"));
++    if width == 0 || height == 0 {
++        return Err("PNG dimensions must be positive".to_owned());
++    }
++    Ok((width, height))
++}
++
++fn encode_base64(input: &[u8]) -> String {
++    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
++    let (chunks, remainder) = input.as_chunks::<3>();
++    for chunk in chunks {
++        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
++        out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
++        out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
++        out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
++        out.push(BASE64_TABLE[(n & 0x3F) as usize] as char);
++    }
++    match remainder {
++        [a] => {
++            let n = (*a as u32) << 16;
++            out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
++            out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
++            out.push('=');
++            out.push('=');
++        }
++        [a, b] => {
++            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
++            out.push(BASE64_TABLE[((n >> 18) & 0x3F) as usize] as char);
++            out.push(BASE64_TABLE[((n >> 12) & 0x3F) as usize] as char);
++            out.push(BASE64_TABLE[((n >> 6) & 0x3F) as usize] as char);
++            out.push('=');
++        }
++        _ => {}
++    }
++    out
++}
++
++/// Optional bounded bottom offset (`usermeta.fin.logo_bottom`) matching `fin_chart.py`.
++pub fn logo_bottom_from_spec(spec: &Value) -> f64 {
++    spec.get("usermeta")
++        .and_then(|u| u.get("fin"))
++        .and_then(|f| f.get("logo_bottom"))
++        .and_then(Value::as_f64)
++        .filter(|v| v.is_finite() && (0.0..=MAX_LOGO_BOTTOM_PX).contains(v))
++        .unwrap_or(DEFAULT_LOGO_BOTTOM_PX)
++}
++
++#[derive(Debug, PartialEq)]
++struct SvgCanvas {
++    min_x: f64,
++    min_y: f64,
++    width: f64,
++    height: f64,
++    open_tag_end: usize,
++    close_tag_start: usize,
++}
++
++fn find_root_svg_tag(svg: &str) -> Result<(usize, usize), String> {
++    let bytes = svg.as_bytes();
++    let mut i = 0;
++    while i < bytes.len() {
++        if bytes[i] != b'<' {
++            i += 1;
++            continue;
++        }
++        if svg[i..].starts_with("<!--") {
++            let Some(end) = svg[i + 4..].find("-->") else {
++                return Err("unterminated XML comment in rendered SVG".to_owned());
++            };
++            i += 4 + end + 3;
++            continue;
++        }
++        if svg[i..].starts_with("<?") {
++            let Some(end) = svg[i + 2..].find("?>") else {
++                return Err("unterminated XML processing instruction in rendered SVG".to_owned());
++            };
++            i += 2 + end + 2;
++            continue;
++        }
++        if svg[i..].starts_with("<!") {
++            let Some(end) = svg[i + 2..].find('>') else {
++                return Err("unterminated XML declaration in rendered SVG".to_owned());
++            };
++            i += 2 + end + 1;
++            continue;
++        }
++        if svg[i..].starts_with("<svg")
++            && matches!(
++                bytes.get(i + 4),
++                Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
++            )
++        {
++            let tag_start = i;
++            let mut j = i + 4;
++            let mut quote: Option<u8> = None;
++            while j < bytes.len() {
++                let b = bytes[j];
++                if let Some(q) = quote {
++                    if b == q {
++                        quote = None;
++                    }
++                } else if b == b'"' || b == b'\'' {
++                    quote = Some(b);
++                } else if b == b'>' {
++                    if j > tag_start && bytes[j - 1] == b'/' {
++                        return Err("rendered SVG root element is self-closing".to_owned());
++                    }
++                    return Ok((tag_start, j + 1));
++                }
++                j += 1;
++            }
++            return Err("unterminated <svg> opening tag".to_owned());
++        }
++        return Err("rendered SVG does not start with an <svg> root element".to_owned());
++    }
++    Err("rendered SVG does not contain an <svg> root element".to_owned())
++}
++
++fn parse_svg_attributes(open_tag: &str) -> Vec<(&str, &str)> {
++    let mut attrs = Vec::new();
++    let bytes = open_tag.as_bytes();
++    // Skip `<svg`
++    let mut i = 4;
++    let end = open_tag.len().saturating_sub(1); // before `>`
++    while i < end {
++        while i < end && bytes[i].is_ascii_whitespace() {
++            i += 1;
++        }
++        if i >= end {
++            break;
++        }
++        let name_start = i;
++        while i < end && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
++            i += 1;
++        }
++        let name = &open_tag[name_start..i];
++        while i < end && bytes[i].is_ascii_whitespace() {
++            i += 1;
++        }
++        if i >= end || bytes[i] != b'=' {
++            continue;
++        }
++        i += 1; // skip `=`
++        while i < end && bytes[i].is_ascii_whitespace() {
++            i += 1;
++        }
++        if i >= end || (bytes[i] != b'"' && bytes[i] != b'\'') {
++            continue;
++        }
++        let quote = bytes[i];
++        i += 1;
++        let val_start = i;
++        while i < end && bytes[i] != quote {
++            i += 1;
++        }
++        if i <= end {
++            let val = &open_tag[val_start..i];
++            attrs.push((name, val));
++            if i < end {
++                i += 1;
++            }
++        }
++    }
++    attrs
++}
++
++fn parse_svg_length(raw: &str) -> Option<f64> {
++    let trimmed = raw.trim();
++    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
++    let v: f64 = numeric.parse().ok()?;
++    (v.is_finite() && v > 0.0).then_some(v)
++}
++
++fn parse_view_box(raw: &str) -> Option<(f64, f64, f64, f64)> {
++    let parts: Vec<f64> = raw
++        .split(|c: char| c.is_ascii_whitespace() || c == ',')
++        .filter(|s| !s.is_empty())
++        .map(|s| s.parse::<f64>().ok())
++        .collect::<Option<Vec<_>>>()?;
++    if parts.len() != 4 {
++        return None;
++    }
++    let (min_x, min_y, w, h) = (parts[0], parts[1], parts[2], parts[3]);
++    if min_x.is_finite()
++        && min_y.is_finite()
++        && w.is_finite()
++        && h.is_finite()
++        && w > 0.0
++        && h > 0.0
++    {
++        Some((min_x, min_y, w, h))
++    } else {
++        None
++    }
++}
++
++fn parse_svg_canvas(svg: &str) -> Result<SvgCanvas, String> {
++    let (tag_start, open_tag_end) = find_root_svg_tag(svg)?;
++    let close_tag_start = svg[open_tag_end..]
++        .rfind("</svg>")
++        .map(|rel| open_tag_end + rel)
++        .ok_or_else(|| "rendered SVG is missing closing </svg> tag".to_owned())?;
++
++    let open_tag = &svg[tag_start..open_tag_end];
++    let mut width: Option<f64> = None;
++    let mut height: Option<f64> = None;
++    let mut view_box: Option<(f64, f64, f64, f64)> = None;
++
++    for (name, value) in parse_svg_attributes(open_tag) {
++        match name {
++            "width" => width = parse_svg_length(value),
++            "height" => height = parse_svg_length(value),
++            "viewBox" => view_box = parse_view_box(value),
++            _ => {}
++        }
++    }
++
++    let (min_x, min_y, canvas_w, canvas_h) = if let Some((x, y, w, h)) = view_box {
++        (x, y, w, h)
++    } else if let (Some(w), Some(h)) = (width, height) {
++        (0.0, 0.0, w, h)
++    } else {
++        return Err("rendered SVG is missing positive width/height or viewBox".to_owned());
++    };
++
++    Ok(SvgCanvas {
++        min_x,
++        min_y,
++        width: canvas_w,
++        height: canvas_h,
++        open_tag_end,
++        close_tag_start,
++    })
++}
++
++fn fmt_coord(value: f64) -> String {
++    let rounded = (value * 100.0).round() / 100.0;
++    let normalized = if rounded == 0.0 { 0.0 } else { rounded };
++    let s = format!("{normalized:.2}");
++    s.trim_end_matches('0').trim_end_matches('.').to_owned()
++}
++
++/// Compose the trusted branding layers around a rendered Vega-Lite SVG:
++/// 1. Opaque profile background `<rect>`
++/// 2. Full-width, vertically center-cropped pattern `<image>`
++/// 3. Original chart SVG inner content
++/// 4. Bottom-right wordmark `<image>` matching `fin_chart.py` geometry
++pub fn compose_branded_svg(
++    svg: &str,
++    assets: &ProfileAssets,
++    logo_bottom: f64,
++) -> Result<String, String> {
++    let canvas = parse_svg_canvas(svg)?;
++
++    let pat_scaled_h = canvas.width * (assets.pattern.height as f64 / assets.pattern.width as f64);
++    let (pat_y, pat_h) = if pat_scaled_h >= canvas.height {
++        (
++            canvas.min_y - (pat_scaled_h - canvas.height) / 2.0,
++            pat_scaled_h,
++        )
++    } else {
++        (canvas.min_y, canvas.height)
++    };
++
++    let logo_h = LOGO_HEIGHT_PX;
++    let logo_w = logo_h * (assets.wordmark.width as f64 / assets.wordmark.height as f64);
++    let logo_x = canvas.min_x + canvas.width - LOGO_RIGHT_PAD_PX - logo_w;
++    let logo_y = canvas.min_y + canvas.height - logo_bottom - logo_h;
++
++    let min_x = fmt_coord(canvas.min_x);
++    let min_y = fmt_coord(canvas.min_y);
++    let width = fmt_coord(canvas.width);
++    let height = fmt_coord(canvas.height);
++    let pat_y_str = fmt_coord(pat_y);
++    let pat_h_str = fmt_coord(pat_h);
++    let logo_x_str = fmt_coord(logo_x);
++    let logo_y_str = fmt_coord(logo_y);
++    let logo_w_str = fmt_coord(logo_w);
++    let logo_h_str = fmt_coord(logo_h);
++
++    let extra_len = assets.pattern.data_uri.len() + assets.wordmark.data_uri.len() + 512;
++    let mut out = String::with_capacity(svg.len() + extra_len);
++
++    out.push_str(&svg[..canvas.open_tag_end]);
++    let _ = write!(
++        out,
++        r#"<rect x="{min_x}" y="{min_y}" width="{width}" height="{height}" fill="{bg}"/>"#,
++        bg = assets.background_hex
++    );
++    let _ = write!(
++        out,
++        r#"<image href="{pat_uri}" x="{min_x}" y="{pat_y_str}" width="{width}" height="{pat_h_str}" preserveAspectRatio="xMidYMid slice"/>"#,
++        pat_uri = assets.pattern.data_uri
++    );
++    out.push_str(&svg[canvas.open_tag_end..canvas.close_tag_start]);
++    let _ = write!(
++        out,
++        r#"<image href="{wm_uri}" x="{logo_x_str}" y="{logo_y_str}" width="{logo_w_str}" height="{logo_h_str}" preserveAspectRatio="xMidYMid meet"/>"#,
++        wm_uri = assets.wordmark.data_uri
++    );
++    out.push_str(&svg[canvas.close_tag_start..]);
++
++    Ok(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn encodes_base64_rfc4648_vectors() {
++        assert_eq!(encode_base64(b""), "");
++        assert_eq!(encode_base64(b"f"), "Zg==");
++        assert_eq!(encode_base64(b"fo"), "Zm8=");
++        assert_eq!(encode_base64(b"foo"), "Zm9v");
++        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
++        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
++        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
++    }
++
++    #[test]
++    fn parses_svg_canvas_from_viewbox_and_dimensions() {
++        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450"><g/></svg>"#;
++        let canvas = parse_svg_canvas(svg).unwrap();
++        assert_eq!(canvas.min_x, 0.0);
++        assert_eq!(canvas.min_y, 0.0);
++        assert_eq!(canvas.width, 800.0);
++        assert_eq!(canvas.height, 450.0);
++
++        let no_vb = r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="640px" height="320.5px"><g/></svg>"#;
++        let canvas2 = parse_svg_canvas(no_vb).unwrap();
++        assert_eq!(canvas2.width, 640.0);
++        assert_eq!(canvas2.height, 320.5);
++    }
++
++    #[test]
++    fn composes_layers_in_exact_order_and_geometry() {
++        let assets = ProfileAssets {
++            background_hex: "#FBFBF4",
++            pattern: EmbeddedPng {
++                width: 1179,
++                height: 2556,
++                data_uri: "data:image/png;base64,PAT".to_owned(),
++            },
++            wordmark: EmbeddedPng {
++                width: 492,
++                height: 108,
++                data_uri: "data:image/png;base64,WM".to_owned(),
++            },
++        };
++        let input = r#"<svg xmlns="http://www.w3.org/2000/svg" width="700" height="420" viewBox="0 0 700 420"><g class="chart-marks"/></svg>"#;
++        let composed = compose_branded_svg(input, &assets, DEFAULT_LOGO_BOTTOM_PX).unwrap();
++
++        let bg_idx = composed.find(r##"fill="#FBFBF4""##).unwrap();
++        let pat_idx = composed
++            .find(r#"href="data:image/png;base64,PAT""#)
++            .unwrap();
++        let marks_idx = composed.find(r#"<g class="chart-marks"/>"#).unwrap();
++        let wm_idx = composed.find(r#"href="data:image/png;base64,WM""#).unwrap();
++        assert!(bg_idx < pat_idx);
++        assert!(pat_idx < marks_idx);
++        assert!(marks_idx < wm_idx);
++
++        // Pattern: 700 * 2556 / 1179 = 1517.56, y = -(1517.56 - 420) / 2 = -548.78
++        assert!(composed.contains(
++            r#"x="0" y="-548.78" width="700" height="1517.56" preserveAspectRatio="xMidYMid slice""#
++        ));
++        // Wordmark: logo_h = 15, logo_w = 15 * 492 / 108 = 68.33, x = 700 - 29 - 68.33 = 602.67, y = 420 - 14 - 15 = 391
++        assert!(composed.contains(
++            r#"x="602.67" y="391" width="68.33" height="15" preserveAspectRatio="xMidYMid meet""#
++        ));
++    }
++}
+diff --git a/crates/centaur-chart-renderer/src/main.rs b/crates/centaur-chart-renderer/src/main.rs
+index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153502aec7e 100644
+--- a/crates/centaur-chart-renderer/src/main.rs
++++ b/crates/centaur-chart-renderer/src/main.rs
+@@ -1,12 +1,15 @@
+ //! Stateless HTTP service rendering declarative Vega-Lite specifications to PNG or SVG.
+ 
++mod branding;
+ mod render;
+ mod spec;
+ 
+ use std::net::SocketAddr;
++use std::path::PathBuf;
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
++use axum::extract::rejection::JsonRejection;
+ use axum::extract::{DefaultBodyLimit, State};
+ use axum::http::{HeaderValue, StatusCode, header};
+ use axum::response::{IntoResponse, Response};
+@@ -18,6 +21,7 @@ use serde_json::{Value, json};
+ use tracing::{info, warn};
+ use tracing_subscriber::EnvFilter;
+ 
++use crate::branding::{BrandAssetStore, BrandingProfile};
+ use crate::render::{RenderError, RendererPool};
+ use crate::spec::OutputFormat;
+ 
+@@ -35,6 +39,12 @@ struct Args {
+ 
+     #[arg(long, env = "CHART_RENDERER_TIMEOUT_SECONDS", default_value_t = 30)]
+     timeout_seconds: u64,
++
++    #[arg(long, env = "CHART_RENDERER_BRAND_ASSETS_DIR")]
++    brand_assets_dir: Option<PathBuf>,
++
++    #[arg(long, env = "CHART_RENDERER_FONT_DIR")]
++    font_dir: Option<PathBuf>,
+ }
+ 
+ #[derive(Clone)]
+@@ -49,6 +59,8 @@ struct RenderRequest {
+     format: OutputFormat,
+     #[serde(default = "default_scale")]
+     scale: f32,
++    #[serde(default)]
++    branding: Option<BrandingProfile>,
+ }
+ 
+ fn default_scale() -> f32 {
+@@ -69,17 +81,37 @@ async fn healthz() -> Json<Value> {
+     Json(json!({ "ok": true }))
+ }
+ 
+-async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderRequest>) -> Response {
++async fn render_chart(
++    State(state): State<AppState>,
++    payload: Result<Json<RenderRequest>, JsonRejection>,
++) -> Response {
++    let Json(req) = match payload {
++        Ok(req) => req,
++        Err(rejection) => {
++            let status = match rejection {
++                JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
++                    StatusCode::BAD_REQUEST
++                }
++                _ => rejection.status(),
++            };
++            let message = rejection.body_text();
++            warn!(status = status.as_u16(), error = %message, "chart render request rejected");
++            return (status, Json(json!({ "error": message }))).into_response();
++        }
++    };
++
+     let started = Instant::now();
+     let format = req.format;
+     let scale = req.scale;
++    let branding = req.branding;
+ 
+-    match state.pool.render(req.spec, format, scale).await {
++    match state.pool.render(req.spec, format, scale, branding).await {
+         Ok(bytes) => {
+             let duration_ms = started.elapsed().as_millis() as u64;
+             info!(
+                 format = format.as_str(),
+                 scale,
++                branding = branding.map(BrandingProfile::as_str),
+                 bytes = bytes.len(),
+                 duration_ms,
+                 status = 200,
+@@ -101,6 +133,7 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
+                 RenderError::InvalidSpec(msg) | RenderError::CompileFailed(msg) => {
+                     (StatusCode::BAD_REQUEST, msg)
+                 }
++                RenderError::BrandingUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+                 RenderError::Timeout => (
+                     StatusCode::GATEWAY_TIMEOUT,
+                     "chart render timed out".to_owned(),
+@@ -110,6 +143,7 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
+             warn!(
+                 format = format.as_str(),
+                 scale,
++                branding = branding.map(BrandingProfile::as_str),
+                 duration_ms,
+                 status = status.as_u16(),
+                 error = %message,
+@@ -153,9 +187,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     let args = Args::parse();
+     let max_concurrency = args.max_concurrency.max(1);
+     let timeout = Duration::from_secs(args.timeout_seconds.max(1));
++    let brand_assets_dir = args
++        .brand_assets_dir
++        .filter(|path| !path.as_os_str().is_empty());
++    let font_dir = args.font_dir.filter(|path| !path.as_os_str().is_empty());
++
++    if let Some(ref dir) = font_dir {
++        if !dir.is_dir() {
++            return Err(format!(
++                "CHART_RENDERER_FONT_DIR does not exist or is not a directory: {}",
++                dir.display()
++            )
++            .into());
++        }
++        let dir_str = dir.to_str().ok_or_else(|| {
++            format!(
++                "CHART_RENDERER_FONT_DIR is not valid UTF-8: {}",
++                dir.display()
++            )
++        })?;
++        vl_convert_rs::text::register_font_directory(dir_str)?;
++        info!(font_dir = %dir.display(), "registered custom font directory");
++    }
++
++    let brand_assets = BrandAssetStore::load(brand_assets_dir.as_deref());
++    if let Some(ref dir) = brand_assets_dir {
++        let errors = brand_assets.load_errors();
++        if errors.is_empty() {
++            info!(brand_assets_dir = %dir.display(), "loaded chart branding assets");
++        } else {
++            for (profile, err) in errors {
++                warn!(
++                    brand_assets_dir = %dir.display(),
++                    branding = profile.as_str(),
++                    error = err,
++                    "chart branding profile unavailable"
++                );
++            }
++        }
++    }
+ 
+     let state = AppState {
+-        pool: Arc::new(RendererPool::new(max_concurrency, timeout)),
++        pool: Arc::new(RendererPool::with_brand_assets(
++            max_concurrency,
++            timeout,
++            brand_assets,
++        )),
+     };
+     let app = router(state);
+     let listener = tokio::net::TcpListener::bind(args.bind).await?;
+@@ -163,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+         bind = %args.bind,
+         max_concurrency,
+         timeout_seconds = timeout.as_secs(),
++        brand_assets_configured = brand_assets_dir.is_some(),
+         "chart renderer listening"
+     );
+     axum::serve(listener, app)
+@@ -178,7 +256,17 @@ mod tests {
+     use axum::http::Request;
+     use tower::ServiceExt;
+ 
++    fn init_test_tracing() {
++        static INIT: std::sync::Once = std::sync::Once::new();
++        INIT.call_once(|| {
++            let _ = tracing_subscriber::fmt()
++                .with_env_filter(EnvFilter::new("warn,swc_ecma_codegen=off"))
++                .try_init();
++        });
++    }
++
+     fn test_app() -> Router {
++        init_test_tracing();
+         router(AppState {
+             pool: Arc::new(RendererPool::new(2, Duration::from_secs(30))),
+         })
+@@ -257,6 +345,7 @@ mod tests {
+         assert!(svg.contains("#F8F9FA"));
+         assert!(svg.contains("#0072B2"));
+         assert!(svg.contains("Inter"));
++        assert!(!svg.contains("data:image/png;base64,"));
+     }
+ 
+     #[tokio::test]
+@@ -287,4 +376,292 @@ mod tests {
+         .await;
+         assert_eq!(status, StatusCode::BAD_REQUEST);
+     }
++
++    fn temp_brand_assets_dir(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!(
++            "centaur-chart-renderer-test-{}-{name}",
++            std::process::id()
++        ));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++
++        let make_png = |w: u32, h: u32, fill: &str| {
++            let svg = format!(
++                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" fill="{fill}"/></svg>"#
++            );
++            vl_convert_rs::converter::svg_to_png(&svg, 1.0, None).unwrap()
++        };
++
++        std::fs::write(
++            dir.join("fin-pattern-dark.png"),
++            make_png(118, 256, "rgba(31,38,23,0.08)"),
++        )
++        .unwrap();
++        std::fs::write(dir.join("fin-green.png"), make_png(492, 108, "#1F2617")).unwrap();
++        std::fs::write(
++            dir.join("fin-pattern-light.png"),
++            make_png(118, 256, "rgba(231,231,197,0.08)"),
++        )
++        .unwrap();
++        std::fs::write(dir.join("fin-yellow.png"), make_png(492, 108, "#E7E7C5")).unwrap();
++        dir
++    }
++
++    fn branded_test_app(dir: &std::path::Path) -> Router {
++        init_test_tracing();
++        router(AppState {
++            pool: Arc::new(RendererPool::with_brand_assets(
++                2,
++                Duration::from_secs(30),
++                BrandAssetStore::load(Some(dir)),
++            )),
++        })
++    }
++
++    #[tokio::test]
++    async fn renders_fin_cream_and_fin_forest_branded_svg_and_png() {
++        let dir = temp_brand_assets_dir("profiles");
++
++        for (profile, expected_bg) in [("fin_cream", "#FBFBF4"), ("fin_forest", "#1F2617")] {
++            let (status, content_type, body) = post_render(
++                branded_test_app(&dir),
++                json!({
++                    "spec": bar_spec(),
++                    "format": "svg",
++                    "branding": profile
++                }),
++            )
++            .await;
++
++            assert_eq!(status, StatusCode::OK, "profile {profile} SVG failed");
++            assert_eq!(
++                content_type.as_deref(),
++                Some("image/svg+xml; charset=utf-8")
++            );
++            let svg = String::from_utf8(body).unwrap();
++            let bg_needle =
++                format!(r#"<rect x="0" y="0" width="800" height="450" fill="{expected_bg}"/>"#);
++            let bg_idx = svg
++                .find(&bg_needle)
++                .unwrap_or_else(|| panic!("missing bg rect for {profile}"));
++            let pat_idx = svg
++                .find(r#"preserveAspectRatio="xMidYMid slice"/>"#)
++                .unwrap_or_else(|| panic!("missing pattern image for {profile}"));
++            let marks_idx = svg
++                .find(r#"class="mark-rect"#)
++                .unwrap_or_else(|| panic!("missing Vega chart marks for {profile}"));
++            let wm_idx = svg
++                .find(r#"x="702.67" y="421" width="68.33" height="15" preserveAspectRatio="xMidYMid meet"/>"#)
++                .unwrap_or_else(|| panic!("missing wordmark image for {profile}"));
++            assert!(bg_idx < pat_idx && pat_idx < marks_idx && marks_idx < wm_idx);
++            assert!(
++                !svg.contains("#F8F9FA"),
++                "default unbranded background must not paint over {profile}"
++            );
++
++            let (png_status, png_ct, png_body) = post_render(
++                branded_test_app(&dir),
++                json!({
++                    "spec": bar_spec(),
++                    "format": "png",
++                    "scale": 1.0,
++                    "branding": profile
++                }),
++            )
++            .await;
++            assert_eq!(png_status, StatusCode::OK, "profile {profile} PNG failed");
++            assert_eq!(png_ct.as_deref(), Some("image/png"));
++            assert!(png_body.starts_with(b"\x89PNG"));
++            let width = u32::from_be_bytes(png_body[16..20].try_into().unwrap());
++            let height = u32::from_be_bytes(png_body[20..24].try_into().unwrap());
++            assert_eq!((width, height), (800, 450));
++            assert!(png_body.len() > 1_000);
++        }
++
++        // Verify resvg actually rasterizes the embedded data-URI wordmark (changing
++        // the wordmark asset changes the rendered PNG bytes).
++        let (before_status, _, before_png) = post_render(
++            branded_test_app(&dir),
++            json!({
++                "spec": bar_spec(),
++                "format": "png",
++                "scale": 1.0,
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(before_status, StatusCode::OK);
++        let alt_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="492" height="108" viewBox="0 0 492 108"><rect width="492" height="108" fill="#FF00FF"/></svg>"##;
++        std::fs::write(
++            dir.join("fin-green.png"),
++            vl_convert_rs::converter::svg_to_png(alt_svg, 1.0, None).unwrap(),
++        )
++        .unwrap();
++        let (after_status, _, after_png) = post_render(
++            branded_test_app(&dir),
++            json!({
++                "spec": bar_spec(),
++                "format": "png",
++                "scale": 1.0,
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(after_status, StatusCode::OK);
++        assert_ne!(
++            before_png, after_png,
++            "embedded base64 wordmark must be rasterized into the PNG"
++        );
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[tokio::test]
++    async fn honors_usermeta_logo_bottom_and_custom_non_transparent_background() {
++        let dir = temp_brand_assets_dir("custom-opts");
++
++        let mut spec_with_footer = bar_spec();
++        spec_with_footer["usermeta"] = json!({"fin": {"logo_bottom": 16}});
++        let (status, _, body) = post_render(
++            branded_test_app(&dir),
++            json!({
++                "spec": spec_with_footer,
++                "format": "svg",
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(status, StatusCode::OK);
++        let svg = String::from_utf8(body).unwrap();
++        assert!(svg.contains(r#"x="702.67" y="419" width="68.33" height="15""#));
++
++        let mut spec_with_custom_bg = bar_spec();
++        spec_with_custom_bg["background"] = json!("#123456");
++        let (bg_status, _, bg_body) = post_render(
++            branded_test_app(&dir),
++            json!({
++                "spec": spec_with_custom_bg,
++                "format": "svg",
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(bg_status, StatusCode::OK);
++        let bg_svg = String::from_utf8(bg_body).unwrap();
++        assert!(bg_svg.contains("#123456"));
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[tokio::test]
++    async fn renders_branded_faceted_spec_using_actual_svg_dimensions() {
++        let dir = temp_brand_assets_dir("facet");
++        let faceted = json!({
++            "data": {
++                "values": [
++                    {"group": "G1", "x": "A", "y": 4},
++                    {"group": "G1", "x": "B", "y": 7},
++                    {"group": "G2", "x": "A", "y": 3},
++                    {"group": "G2", "x": "B", "y": 9}
++                ]
++            },
++            "mark": "bar",
++            "encoding": {
++                "column": {"field": "group", "type": "nominal"},
++                "x": {"field": "x", "type": "nominal"},
++                "y": {"field": "y", "type": "quantitative"}
++            }
++        });
++
++        let (status, _, body) = post_render(
++            branded_test_app(&dir),
++            json!({
++                "spec": faceted,
++                "format": "png",
++                "scale": 1.0,
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(status, StatusCode::OK);
++        assert!(body.starts_with(b"\x89PNG"));
++        let width = u32::from_be_bytes(body[16..20].try_into().unwrap());
++        let height = u32::from_be_bytes(body[20..24].try_into().unwrap());
++        assert!(width > 0 && height > 0);
++
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[tokio::test]
++    async fn rejects_unknown_branding_value_with_400() {
++        for bad in [
++            json!("unknown_profile"),
++            json!("https://example.com/logo.svg"),
++            json!("/etc/passwd"),
++            json!(123),
++        ] {
++            let (status, _, body) = post_render(
++                test_app(),
++                json!({
++                    "spec": bar_spec(),
++                    "branding": bad
++                }),
++            )
++            .await;
++            assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
++            let parsed: Value = serde_json::from_slice(&body).unwrap();
++            assert!(parsed["error"].as_str().is_some());
++        }
++    }
++
++    #[tokio::test]
++    async fn fails_closed_when_branding_assets_dir_not_configured_or_incomplete() {
++        let (status, _, body) = post_render(
++            test_app(),
++            json!({
++                "spec": bar_spec(),
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
++        let text = String::from_utf8(body).unwrap();
++        assert!(text.contains("CHART_RENDERER_BRAND_ASSETS_DIR"));
++
++        let missing_dir = std::env::temp_dir().join(format!(
++            "centaur-chart-renderer-missing-{}",
++            std::process::id()
++        ));
++        let _ = std::fs::remove_dir_all(&missing_dir);
++        let (missing_status, _, _) = post_render(
++            branded_test_app(&missing_dir),
++            json!({
++                "spec": bar_spec(),
++                "branding": "fin_forest"
++            }),
++        )
++        .await;
++        assert_eq!(missing_status, StatusCode::SERVICE_UNAVAILABLE);
++    }
++
++    #[tokio::test]
++    async fn rejects_external_data_url_even_when_branding_requested() {
++        let dir = temp_brand_assets_dir("ext-url");
++        let (status, _, body) = post_render(
++            branded_test_app(&dir),
++            json!({
++                "spec": {
++                    "data": {"url": "https://example.com/data.csv"},
++                    "mark": "bar",
++                    "encoding": {"x": {"field": "category", "type": "nominal"}}
++                },
++                "branding": "fin_cream"
++            }),
++        )
++        .await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        let text = String::from_utf8(body).unwrap();
++        assert!(text.contains("External data URLs are not allowed"));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
+ }
+diff --git a/crates/centaur-chart-renderer/src/render.rs b/crates/centaur-chart-renderer/src/render.rs
+index 89d453d0a88c2d552dc0bd851db00eb5e4a10d4a..4b0c0f693fa0e93fd9f4d860ddee7fb33fab58c2 100644
+--- a/crates/centaur-chart-renderer/src/render.rs
++++ b/crates/centaur-chart-renderer/src/render.rs
+@@ -8,6 +8,9 @@ use tokio::sync::Semaphore;
+ use vl_convert_rs::converter::{VlOpts, svg_to_png};
+ use vl_convert_rs::{VlConverter, VlVersion};
+ 
++use crate::branding::{
++    BrandAssetStore, BrandingProfile, compose_branded_svg, logo_bottom_from_spec,
++};
+ use crate::spec::{OutputFormat, SpecError, prepare_spec, validate_scale};
+ 
+ /// One process-wide `VlConverter`, matching `vl-convert-python`.
+@@ -24,6 +27,7 @@ fn shared_converter() -> VlConverter {
+ pub enum RenderError {
+     InvalidSpec(String),
+     CompileFailed(String),
++    BrandingUnavailable(String),
+     Timeout,
+     Internal(String),
+ }
+@@ -37,13 +41,24 @@ impl From<SpecError> for RenderError {
+ pub struct RendererPool {
+     permits: Arc<Semaphore>,
+     timeout: Duration,
++    brand_assets: BrandAssetStore,
+ }
+ 
+ impl RendererPool {
++    #[cfg(test)]
+     pub fn new(max_concurrency: usize, timeout: Duration) -> Self {
++        Self::with_brand_assets(max_concurrency, timeout, BrandAssetStore::unconfigured())
++    }
++
++    pub fn with_brand_assets(
++        max_concurrency: usize,
++        timeout: Duration,
++        brand_assets: BrandAssetStore,
++    ) -> Self {
+         Self {
+             permits: Arc::new(Semaphore::new(max_concurrency.max(1))),
+             timeout,
++            brand_assets,
+         }
+     }
+ 
+@@ -52,9 +67,20 @@ impl RendererPool {
+         spec: Value,
+         format: OutputFormat,
+         scale: f32,
++        branding: Option<BrandingProfile>,
+     ) -> Result<Vec<u8>, RenderError> {
+         let scale = validate_scale(scale)?;
+-        let prepared = prepare_spec(spec)?;
++        let logo_bottom = logo_bottom_from_spec(&spec);
++        let prepared = prepare_spec(spec, branding)?;
++        let profile_assets = match branding {
++            Some(profile) => Some(
++                self.brand_assets
++                    .get(profile)
++                    .map_err(|msg| RenderError::BrandingUnavailable(msg.to_owned()))?
++                    .clone(),
++            ),
++            None => None,
++        };
+ 
+         let _permit = self
+             .permits
+@@ -70,10 +96,17 @@ impl RendererPool {
+             ..Default::default()
+         };
+ 
+-        let svg = tokio::time::timeout(self.timeout, converter.vegalite_to_svg(prepared, vl_opts))
+-            .await
+-            .map_err(|_| RenderError::Timeout)?
+-            .map_err(|err| RenderError::CompileFailed(err.to_string()))?;
++        let mut svg =
++            tokio::time::timeout(self.timeout, converter.vegalite_to_svg(prepared, vl_opts))
++                .await
++                .map_err(|_| RenderError::Timeout)?
++                .map_err(|err| RenderError::CompileFailed(err.to_string()))?;
++
++        if let Some(assets) = profile_assets {
++            svg = compose_branded_svg(&svg, &assets, logo_bottom).map_err(|err| {
++                RenderError::Internal(format!("branding composition failed: {err}"))
++            })?;
++        }
+ 
+         match format {
+             OutputFormat::Svg => Ok(svg.into_bytes()),
+diff --git a/crates/centaur-chart-renderer/src/spec.rs b/crates/centaur-chart-renderer/src/spec.rs
+index 5a031d45dc8784e7e3fdb441e2ab9a1b92038733..1a194e4f78a1525dee09b0dc5b981d70d9b66939 100644
+--- a/crates/centaur-chart-renderer/src/spec.rs
++++ b/crates/centaur-chart-renderer/src/spec.rs
+@@ -3,6 +3,8 @@
+ use serde::Deserialize;
+ use serde_json::{Map, Value, json};
+ 
++use crate::branding::BrandingProfile;
++
+ pub const MAX_SPEC_BYTES: usize = 2 * 1024 * 1024;
+ pub const MAX_INLINE_VALUES: usize = 50_000;
+ pub const MAX_DIMENSION: f64 = 1_600.0;
+@@ -194,7 +196,21 @@ fn inspect_spec(value: &Value, key: Option<&str>) -> Result<usize, SpecError> {
+     }
+ }
+ 
+-pub fn prepare_spec(spec: Value) -> Result<Value, SpecError> {
++fn is_transparent_or_profile_background(value: &Value, profile: BrandingProfile) -> bool {
++    match value {
++        Value::Null => true,
++        Value::String(s) => {
++            let trimmed = s.trim();
++            trimmed.is_empty()
++                || trimmed.eq_ignore_ascii_case("transparent")
++                || trimmed.eq_ignore_ascii_case("none")
++                || trimmed.eq_ignore_ascii_case(profile.background_hex())
++        }
++        _ => false,
++    }
++}
++
++pub fn prepare_spec(spec: Value, branding: Option<BrandingProfile>) -> Result<Value, SpecError> {
+     let mut map = match spec {
+         Value::Object(map) => map,
+         _ => return Err(SpecError("spec must be a JSON object".to_owned())),
+@@ -236,11 +252,33 @@ pub fn prepare_spec(spec: Value) -> Result<Value, SpecError> {
+             .or_insert_with(|| json!({"type": "fit", "contains": "padding"}));
+     }
+ 
+-    let merged_config = match map.get("config") {
++    let user_top_background = map.get("background").cloned();
++    let user_config_background = map
++        .get("config")
++        .and_then(Value::as_object)
++        .and_then(|c| c.get("background"))
++        .cloned();
++
++    let mut merged_config = match map.get("config") {
+         None => default_config(),
+         Some(Value::Object(overrides)) => deep_merge(default_config(), overrides),
+         Some(_) => return Err(SpecError("spec.config must be an object".to_owned())),
+     };
++
++    if let Some(profile) = branding {
++        let custom_non_transparent = if let Some(ref top_bg) = user_top_background {
++            !is_transparent_or_profile_background(top_bg, profile)
++        } else if let Some(ref cfg_bg) = user_config_background {
++            !is_transparent_or_profile_background(cfg_bg, profile)
++        } else {
++            false
++        };
++        if !custom_non_transparent {
++            map.remove("background");
++            merged_config.insert("background".to_owned(), Value::Null);
++        }
++    }
++
+     map.insert("config".to_owned(), Value::Object(merged_config));
+ 
+     Ok(Value::Object(map))
+@@ -256,7 +294,7 @@ mod tests {
+             "data": {"url": "https://example.com/data.csv"},
+             "mark": "bar"
+         });
+-        let err = prepare_spec(spec).unwrap_err();
++        let err = prepare_spec(spec, None).unwrap_err();
+         assert!(err.0.contains("External data URLs are not allowed"));
+     }
+ 
+@@ -267,7 +305,7 @@ mod tests {
+             "mark": "bar",
+             "width": 2000
+         });
+-        let err = prepare_spec(spec).unwrap_err();
++        let err = prepare_spec(spec, None).unwrap_err();
+         assert!(err.0.contains("width must be between"));
+     }
+ 
+@@ -277,7 +315,7 @@ mod tests {
+             "data": {"values": [{"width": 2000, "count": 1}]},
+             "mark": "bar"
+         });
+-        assert!(prepare_spec(spec).is_ok());
++        assert!(prepare_spec(spec, None).is_ok());
+     }
+ 
+     #[test]
+@@ -288,7 +326,7 @@ mod tests {
+             "data": {"name": "points"},
+             "mark": "point"
+         });
+-        let err = prepare_spec(spec).unwrap_err();
++        let err = prepare_spec(spec, None).unwrap_err();
+         assert!(err.0.contains("50001 inline values"));
+     }
+ 
+@@ -302,7 +340,7 @@ mod tests {
+                 "title": {"fontSize": 18}
+             }
+         });
+-        let prepared = prepare_spec(spec).unwrap();
++        let prepared = prepare_spec(spec, None).unwrap();
+         assert_eq!(prepared["width"], 800);
+         assert_eq!(prepared["height"], 450);
+         assert_eq!(prepared["config"]["background"], "#FFFFFF");
+@@ -311,6 +349,30 @@ mod tests {
+         assert_eq!(prepared["config"]["mark"]["color"], "#0072B2");
+     }
+ 
++    #[test]
++    fn branded_spec_uses_transparent_background_unless_custom_set() {
++        let plain = json!({ "data": {"values": [{"a": 1}]}, "mark": "bar" });
++        let prepared = prepare_spec(plain, Some(BrandingProfile::FinCream)).unwrap();
++        assert_eq!(prepared["config"]["background"], Value::Null);
++        assert!(prepared.get("background").is_none());
++
++        let matching_theme = json!({
++            "data": {"values": [{"a": 1}]},
++            "mark": "bar",
++            "config": {"background": "#FBFBF4"}
++        });
++        let prepared_theme = prepare_spec(matching_theme, Some(BrandingProfile::FinCream)).unwrap();
++        assert_eq!(prepared_theme["config"]["background"], Value::Null);
++
++        let custom_bg = json!({
++            "data": {"values": [{"a": 1}]},
++            "mark": "bar",
++            "background": "#123456"
++        });
++        let prepared_custom = prepare_spec(custom_bg, Some(BrandingProfile::FinCream)).unwrap();
++        assert_eq!(prepared_custom["background"], "#123456");
++    }
++
+     #[test]
+     fn validates_scale_bounds() {
+         assert!(validate_scale(2.0).is_ok());
