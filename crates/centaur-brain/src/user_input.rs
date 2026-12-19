@@ -725,16 +725,16 @@ mod tests {
             let tool = Arc::new(questions.tool("sess-1"));
             assert!(!tool.supports_parallel_tool_calls());
 
-            let tool_input = || {
+            let tool_input = |prompt: &str| {
                 ToolInput::Function(
-                    to_raw_value(&json!({"questions": sample_questions()})).unwrap(),
+                    to_raw_value(&json!({"questions": [{"id": "q", "question": prompt}]})).unwrap(),
                 )
             };
 
             // Subagents (different session_id) must be rejected without opening a card.
             let subagent_out = tool
                 .execute(
-                    tool_input(),
+                    tool_input("Choose?"),
                     ToolContext::new("luna", "other-session", "call-sub", &[], usize::MAX),
                 )
                 .await
@@ -746,22 +746,22 @@ mod tests {
             );
 
             // Launch two concurrent tool calls; the gate must ensure only 1 pending card exists at a time.
-            let first = nanocode_executor::spawn({
+            let call_1 = nanocode_executor::spawn({
                 let tool = Arc::clone(&tool);
                 async move {
                     tool.execute(
-                        tool_input(),
+                        tool_input("First?"),
                         ToolContext::new("luna", "sess-1", "call-1", &[], usize::MAX),
                     )
                     .await
                     .unwrap()
                 }
             });
-            let second = nanocode_executor::spawn({
+            let call_2 = nanocode_executor::spawn({
                 let tool = Arc::clone(&tool);
                 async move {
                     tool.execute(
-                        tool_input(),
+                        tool_input("Second?"),
                         ToolContext::new("luna", "sess-1", "call-2", &[], usize::MAX),
                     )
                     .await
@@ -769,12 +769,17 @@ mod tests {
                 }
             });
 
-            let first_id = loop {
+            let (first_id, opened_prompt) = loop {
                 let list = questions.api(Operation::List).await.unwrap();
                 let items = list["requests"].as_array().unwrap();
                 if !items.is_empty() {
                     assert_eq!(items.len(), 1, "gate must serialize concurrent questions");
-                    break items[0]["request_id"].as_str().unwrap().to_owned();
+                    let id = items[0]["request_id"].as_str().unwrap().to_owned();
+                    let prompt = items[0]["questions"][0]["question"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    break (id, prompt);
                 }
                 nanocode_executor::sleep(std::time::Duration::from_millis(5)).await;
             };
@@ -783,9 +788,15 @@ mod tests {
             assert_eq!(parsed_uuid.get_version_num(), 4);
             assert_eq!(first_id.len(), 36);
 
-            // Drop/abort the first parked future: Pending::drop must cancel it and release the gate for the second.
-            first.abort();
-            let _ = first.await;
+            // Either concurrent call may acquire the gate first; abort whichever opened the active card
+            // so Pending::drop cancels it and releases the gate for the waiting call.
+            let (active, waiting, expected_second_prompt) = match opened_prompt.as_str() {
+                "First?" => (call_1, call_2, "Second?"),
+                "Second?" => (call_2, call_1, "First?"),
+                other => panic!("unexpected prompt: {other}"),
+            };
+            active.abort();
+            let _ = active.await;
 
             let second_id = loop {
                 let list = questions.api(Operation::List).await.unwrap();
@@ -794,6 +805,10 @@ mod tests {
                     && item["request_id"].as_str() != Some(first_id.as_str())
                 {
                     assert_eq!(items.len(), 1);
+                    assert_eq!(
+                        item["questions"][0]["question"].as_str(),
+                        Some(expected_second_prompt)
+                    );
                     break item["request_id"].as_str().unwrap().to_owned();
                 }
                 nanocode_executor::sleep(std::time::Duration::from_millis(5)).await;
@@ -824,7 +839,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resolved["status"], "resolved");
-            let out = second.await.unwrap();
+            let out = waiting.await.unwrap();
             assert!(out.success);
         });
     }
