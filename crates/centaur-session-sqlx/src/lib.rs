@@ -1,7 +1,7 @@
 //! SQLx-backed session repository.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     str::FromStr,
     sync::LazyLock,
     time::{Duration, SystemTime},
@@ -111,6 +111,13 @@ pub struct WorkflowOwnedSandbox {
     pub sandbox_id: String,
 }
 
+/// The first insert binds both identities. A concurrent create cannot
+/// substitute a different conversation principal or acquire ownership.
+pub struct SharedAppBinding<'a> {
+    pub conversation: &'a str,
+    pub requester: &'a str,
+}
+
 #[derive(Clone)]
 pub struct PgSessionStore {
     pool: PgPool,
@@ -211,10 +218,12 @@ impl PgSessionStore {
             proxy_labels,
             None,
             false,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_or_get_session_with_as_of(
         &self,
         thread_key: &ThreadKey,
@@ -223,6 +232,7 @@ impl PgSessionStore {
         metadata: Value,
         proxy_labels: BTreeMap<String, String>,
         as_of: Option<&str>,
+        shared: Option<SharedAppBinding<'_>>,
     ) -> Result<Session, SessionStoreError> {
         self.create_or_get_session_inner(
             thread_key,
@@ -232,6 +242,7 @@ impl PgSessionStore {
             proxy_labels,
             as_of,
             false,
+            shared,
         )
         .await
     }
@@ -255,6 +266,7 @@ impl PgSessionStore {
             proxy_labels,
             None,
             true,
+            None,
         )
         .await
     }
@@ -269,12 +281,30 @@ impl PgSessionStore {
         proxy_labels: BTreeMap<String, String>,
         as_of: Option<&str>,
         merge_metadata: bool,
+        shared: Option<SharedAppBinding<'_>>,
     ) -> Result<Session, SessionStoreError> {
+        if thread_key.is_app_shared() != shared.is_some() || metadata.get("app_shared").is_some() {
+            return Err(SessionStoreError::InvalidPersistedValue(
+                "invalid shared app binding".into(),
+            ));
+        }
+        let mut metadata = metadata;
+        if let Some(binding) = &shared {
+            let fields = metadata.as_object_mut().ok_or_else(|| {
+                SessionStoreError::InvalidPersistedValue("expected session metadata object".into())
+            })?;
+            fields.insert(
+                "app_shared".into(),
+                serde_json::json!({
+                    "owner": binding.requester, "participants": [binding.requester]
+                }),
+            );
+        }
         let query = if merge_metadata {
             sqlx::query(
                 r#"
-                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels, as_of)
-                values ($1, $2, $3, $4, $5, $6, $7)
+                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels, as_of, iron_control_principal)
+                values ($1, $2, $3, $4, $5, $6, $7, $8)
                 on conflict (thread_key) do update
                 set metadata = sessions.metadata || excluded.metadata,
                     updated_at = now()
@@ -285,8 +315,8 @@ impl PgSessionStore {
         } else {
             sqlx::query(
                 r#"
-                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels, as_of)
-                values ($1, $2, $3, $4, $5, $6, $7)
+                insert into sessions (thread_key, harness_type, persona_id, status, metadata, proxy_labels, as_of, iron_control_principal)
+                values ($1, $2, $3, $4, $5, $6, $7, $8)
                 on conflict (thread_key) do nothing
                 "#,
             )
@@ -299,6 +329,7 @@ impl PgSessionStore {
             .bind(metadata)
             .bind(Json(proxy_labels.clone()))
             .bind(as_of)
+            .bind(shared.as_ref().map(|b| b.conversation))
             .execute(&self.pool)
             .await?;
 
@@ -317,6 +348,22 @@ impl PgSessionStore {
         }
 
         let session = self.get_session(thread_key).await?;
+        if let Some(binding) = shared {
+            let existing = session
+                .iron_control_principal
+                .as_deref()
+                .ok_or(SessionStoreError::NotParticipant)?;
+            if existing != binding.conversation {
+                return Err(SessionStoreError::PrincipalConflict {
+                    thread_key: thread_key.to_string(),
+                    existing: existing.to_owned(),
+                    requested: binding.conversation.to_owned(),
+                });
+            }
+            self.require_app_participant(thread_key, binding.requester)
+                .await?;
+        }
+
         if session.harness_type != *harness_type {
             return Err(SessionStoreError::HarnessConflict {
                 thread_key: thread_key.as_str().to_owned(),
@@ -392,11 +439,65 @@ impl PgSessionStore {
         Ok(metadata)
     }
 
+    pub async fn require_app_participant(
+        &self,
+        key: &ThreadKey,
+        requester: &str,
+    ) -> Result<(), SessionStoreError> {
+        let allowed = sqlx::query_scalar::<_, bool>(
+            "select exists(select from sessions where thread_key = $1
+             and metadata #> '{app_shared,participants}' @> jsonb_build_array($2::text))",
+        )
+        .bind(key.as_str())
+        .bind(requester)
+        .fetch_one(&self.pool)
+        .await?;
+        if !allowed {
+            return Err(SessionStoreError::NotParticipant);
+        }
+        Ok(())
+    }
+
+    /// Replace the complete set in one owner-conditional write. Preserve other
+    /// metadata, including changes made while the caller resolved identities.
+    pub async fn replace_app_participants(
+        &self,
+        key: &ThreadKey,
+        owner: &str,
+        participants: &BTreeSet<String>,
+    ) -> Result<(), SessionStoreError> {
+        if !key.is_app_shared() || !participants.contains(owner) {
+            return Err(SessionStoreError::NotParticipant);
+        }
+        let result = sqlx::query(
+            r#"
+            update sessions
+            set metadata = jsonb_set(metadata, '{app_shared,participants}', $3::jsonb),
+                updated_at = now()
+            where thread_key = $1 and metadata #>> '{app_shared,owner}' = $2
+            "#,
+        )
+        .bind(key.as_str())
+        .bind(owner)
+        .bind(Json(participants))
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(SessionStoreError::NotParticipant);
+        }
+        Ok(())
+    }
+
     pub async fn merge_session_metadata(
         &self,
         thread_key: &ThreadKey,
         patch: &Value,
     ) -> Result<(), SessionStoreError> {
+        if patch.get("app_shared").is_some() || (thread_key.is_app_shared() && !patch.is_object()) {
+            return Err(SessionStoreError::InvalidPersistedValue(
+                "reserved app metadata".into(),
+            ));
+        }
         sqlx::query(
             r#"
             update sessions
@@ -2162,6 +2263,8 @@ pub struct SessionEventNotification {
 
 #[derive(Debug, Error)]
 pub enum SessionStoreError {
+    #[error("requester is not authorized for this shared app session")]
+    NotParticipant,
     #[error("session not found for thread_key {thread_key}")]
     NotFound { thread_key: String },
     #[error(

@@ -177,6 +177,10 @@ impl SessionRegistrar {
         self.client.get_principal(principal).await
     }
 
+    pub async fn business_principal(&self, ident: &str) -> Result<Option<Principal>> {
+        self.client.business_principal(ident).await
+    }
+
     /// Fold an existing principal's labels under the freshly derived ones so
     /// labels an operator or the console added survive re-registration.
     /// Returns the existing record when one was found.

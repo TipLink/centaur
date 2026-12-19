@@ -361,6 +361,16 @@ impl ThreadKey {
         })
     }
 
+    /// Shared conversations have one opaque, URL-safe ASCII identifier.
+    pub fn is_app_shared(&self) -> bool {
+        self.as_str().strip_prefix("app:shared:").is_some_and(|id| {
+            (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    }
+
     /// The personal owner OID of a well-formed `app:user:<oid>:<thread>` key.
     pub fn app_user_principal(&self) -> Option<&str> {
         let (oid, thread) = self.as_str().strip_prefix("app:user:")?.split_once(':')?;
@@ -927,6 +937,29 @@ mod tests {
             .unwrap()
             .context_line();
         assert!(github_issue.contains("issue 0xSplits/centaur#12"));
+    }
+
+    #[test]
+    fn shared_app_key_requires_one_bounded_opaque_id() {
+        for id in ["a", "aB-9_0", &"X".repeat(128)] {
+            assert!(
+                ThreadKey::parse(format!("app:shared:{id}"))
+                    .unwrap()
+                    .is_app_shared()
+            );
+        }
+        for key in [
+            "app:shared:",
+            "app:shared:a:b",
+            "app:shared:a b",
+            "app:shared:é",
+            "app:shared:a.b",
+            "app:other:x",
+            "app:user:prn_a:x",
+            &format!("app:shared:{}", "x".repeat(129)),
+        ] {
+            assert!(!ThreadKey::parse(key).unwrap().is_app_shared(), "{key}");
+        }
     }
 
     #[test]

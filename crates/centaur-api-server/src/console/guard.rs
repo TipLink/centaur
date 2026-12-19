@@ -474,6 +474,9 @@ async fn finish(
     let route = matched_route(&request);
     let thread_key = crate::routes::session_thread_key_from_request(&request);
 
+    if route.starts_with("/api/session/") && thread_key.is_none() {
+        return ApiError::BadRequest("invalid session thread key".into()).into_response();
+    }
     if let Some(key) = &thread_key
         && let Err(error) = crate::routes::authorize_session_target(key, &caller)
     {

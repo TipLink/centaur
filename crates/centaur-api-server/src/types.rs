@@ -27,8 +27,8 @@ pub struct CreateSessionRequest {
     /// with no conversational memory).
     #[serde(default)]
     pub on_harness_conflict: Option<OnHarnessConflict>,
-    /// API clients only: the principal (OID or foreign ID) a new session runs
-    /// as. It must be attached to the client; omitted, the client's default.
+    /// Conversation principal (OID or foreign ID). Required for shared app
+    /// ingress. API clients may select an attached principal or use their default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
