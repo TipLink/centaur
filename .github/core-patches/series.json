@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "0e43e258d018b92630c6aa25ce5125b5fcb353b1",
+  "result_tree": "d8bc64fa54bf5d0eed58cfca5a93f19f1e04a18c",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -267,6 +267,10 @@
     {
       "file": "0066-brain-hands-reliability-and-hand-runtime.patch",
       "sha256": "1b0522190c6b8d716f5542dd73e60404c115d5ca797e46658c461cc5ae381787"
+    },
+    {
+      "file": "0067-ambient-catalog-budget-compact-and-503-detail.patch",
+      "sha256": "1d79beb371b5cbc520c4871b9099fec35902881ea0fc47dab6a5e0438e132c9c"
     }
   ]
 }

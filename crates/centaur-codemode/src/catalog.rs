@@ -117,10 +117,10 @@ pub struct Catalog {
     pub deployment_policy: Policy,
 }
 
-/// Default byte budget for an ambient TypeScript catalog (~10k tokens), sized so
-/// curated ~30-connector deployments stay in full-signature mode while large
-/// unrestricted catalogs fall back to a compact index.
-pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 40_000;
+/// Default byte budget for an ambient TypeScript catalog (~24k tokens), sized so
+/// curated ~30–35 connector deployments stay in full-signature mode with headroom
+/// while large unrestricted catalogs fall back to a compact index.
+pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 96_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmbientCatalog {
@@ -307,13 +307,10 @@ impl Catalog {
                 .filter(|connector| !connector.mcp_only)
         };
         let complete = ambient_visible().all(|connector| {
-            let title = header(connector);
-            let needed = title.len() + 1 + connector.ambient_declarations.len();
+            let needed = connector.ambient_declarations.len();
             if needed > max_bytes.saturating_sub(ambient.len()) {
                 return false;
             }
-            ambient.push_str(&title);
-            ambient.push('\n');
             ambient.push_str(&connector.ambient_declarations);
             true
         });
@@ -738,7 +735,7 @@ fn compile(source: &str, path: &Path, files: bool) -> Result<Compiled> {
         exported,
         untagged_files,
         declarations,
-        ambient_declarations: ambient_declarations(&mut dts.program),
+        ambient_declarations: ambient_declarations(&allocator, &mut dts.program),
         imports,
     })
 }
@@ -750,15 +747,68 @@ fn single_line_comment_text(text: &str) -> String {
 /// Resolve parameter-type references on the filtered declaration tree using
 /// Oxc's semantic symbol table so generic parameters never collide with
 /// top-level declarations of the same name.
-fn ambient_declarations(program: &mut oxc::ast::ast::Program<'_>) -> String {
+fn ambient_declarations<'a>(
+    allocator: &'a Allocator,
+    program: &mut oxc::ast::ast::Program<'a>,
+) -> String {
     use oxc::{
-        ast::ast::{BindingIdentifier, IdentifierReference},
-        ast_visit::Visit,
+        allocator::TakeIn,
+        ast::ast::{
+            BindingIdentifier, FormalParameter, IdentifierReference, PropertyDefinition,
+            TSIndexSignature, TSMappedType, TSMappedTypeModifierOperator, TSPropertySignature,
+            TSType, TSTypeOperatorOperator,
+        },
+        ast_visit::{Visit, VisitMut, walk_mut},
         codegen::{Context, Gen},
         semantic::Scoping,
         syntax::symbol::SymbolId,
     };
     use std::collections::{BTreeSet, HashMap};
+
+    struct StripReadonly<'a> {
+        allocator: &'a Allocator,
+    }
+
+    impl<'a> VisitMut<'a> for StripReadonly<'a> {
+        fn visit_ts_property_signature(&mut self, sig: &mut TSPropertySignature<'a>) {
+            sig.readonly = false;
+            walk_mut::walk_ts_property_signature(self, sig);
+        }
+
+        fn visit_ts_index_signature(&mut self, sig: &mut TSIndexSignature<'a>) {
+            sig.readonly = false;
+            walk_mut::walk_ts_index_signature(self, sig);
+        }
+
+        fn visit_property_definition(&mut self, prop: &mut PropertyDefinition<'a>) {
+            prop.readonly = false;
+            walk_mut::walk_property_definition(self, prop);
+        }
+
+        fn visit_formal_parameter(&mut self, param: &mut FormalParameter<'a>) {
+            param.readonly = false;
+            walk_mut::walk_formal_parameter(self, param);
+        }
+
+        fn visit_ts_mapped_type(&mut self, mapped: &mut TSMappedType<'a>) {
+            if matches!(
+                mapped.readonly,
+                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus)
+            ) {
+                mapped.readonly = None;
+            }
+            walk_mut::walk_ts_mapped_type(self, mapped);
+        }
+
+        fn visit_ts_type(&mut self, ty: &mut TSType<'a>) {
+            while let TSType::TSTypeOperatorType(op) = ty
+                && op.operator == TSTypeOperatorOperator::Readonly
+            {
+                *ty = op.type_annotation.take_in(&self.allocator);
+            }
+            walk_mut::walk_ts_type(self, ty);
+        }
+    }
 
     struct Inputs {
         scope: Scoping,
@@ -848,10 +898,13 @@ fn ambient_declarations(program: &mut oxc::ast::ast::Program<'_>) -> String {
     }
 
     // Source order, one declaration per line. Oxc minifies whitespace and strips
-    // comments while preserving string literals verbatim.
+    // comments while preserving string literals verbatim. Strip `readonly`
+    // modifiers that carry no JS runtime meaning for callers.
+    let mut strip_readonly = StripReadonly { allocator };
     let mut out = String::new();
     for index in keep {
         let statement = &mut program.body[index];
+        strip_readonly.visit_statement(statement);
         let declaration = match statement {
             Statement::ExportDeclaration(export) => &mut export.declaration,
             _ => statement.to_declaration_mut(),
@@ -1609,9 +1662,17 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
         let render_ambient = |limit| catalog.ambient(Some(&policy), true, limit);
         let full = render_ambient(usize::MAX);
         assert!(!full.truncated);
-        assert!(full.ambient.starts_with("// tools.alpha — Café service\n"));
+        assert!(
+            full.ambient
+                .starts_with("declare module \"tools.alpha\"{\n")
+        );
         assert_eq!(full.ambient.matches("function echo(").count(), 2);
-        assert!(full.ambient.contains("// tools.zulu — Café service\n"));
+        assert!(full.ambient.contains("declare module \"tools.zulu\"{\n"));
+        assert!(
+            !full.ambient.contains("Café service"),
+            "full-signature ambient mode should omit verbose connector descriptions:\n{}",
+            full.ambient
+        );
         assert_eq!(render_ambient(full.ambient.len()), full);
         assert!(
             catalog
@@ -1648,6 +1709,76 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
                     || small.ambient == "// tools.alpha — Café service: echo\n"
             );
         }
+    }
+
+    #[test]
+    fn ambient_strips_readonly_modifiers_while_preserving_parameters_and_literals() {
+        let source = r#"
+            import type { Ctx } from "../centaur";
+            const TAGS = ["readonly", "write"] as const;
+            export type Tag = typeof TAGS[number];
+            export interface Input {
+                readonly id: string;
+                readonly tags?: readonly Tag[];
+                readonly pair: readonly [string, readonly number[]];
+                readonly map: { readonly [key: string]: readonly string[] };
+                readonly: boolean;
+                mode: "readonly" | "rw";
+            }
+            export async function run(args: Input, ctx: Ctx): Promise<{ readonly ok: boolean }> {
+                return { ok: true };
+            }
+        "#;
+        let compiled = compile(source, Path::new("index.ts"), true).unwrap();
+        let text = &compiled.ambient_declarations;
+        // Parameter names, types, properties named `readonly`, and `"readonly"` literals stay intact.
+        for present in [
+            "const TAGS:[",
+            "readonly",
+            "write",
+            "id:string;",
+            "tags?:Tag[];",
+            "pair:[string,number[]];",
+            "[key:string]:string[];",
+            "readonly:boolean;",
+            "mode:",
+            "function run(args:Input);",
+        ] {
+            assert!(text.contains(present), "missing {present:?} in:\n{text}");
+        }
+        assert!(
+            text.contains("mode:\"readonly\"|\"rw\";") || text.contains("mode:`readonly`|`rw`;"),
+            "unexpected mode type in:\n{text}"
+        );
+        assert!(
+            text.contains("const TAGS:[\"readonly\",\"write\"];")
+                || text.contains("const TAGS:[`readonly`,`write`];"),
+            "unexpected TAGS const in:\n{text}"
+        );
+        assert!(
+            !text.contains("readonly "),
+            "ambient declarations should strip readonly modifiers:\n{text}"
+        );
+        // Full `load`/`brief` declarations retain `readonly` modifiers.
+        assert!(
+            compiled.declarations.contains("readonly id: string"),
+            "{}",
+            compiled.declarations
+        );
+        // Still valid `.d.ts` when wrapped in its module scope.
+        let module = format!("declare module \"tools.demo\"{{\n{text}}}\n");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &module, SourceType::d_ts()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "invalid .d.ts:\n{module}\n{}",
+            render(parsed.diagnostics, &module)
+        );
+    }
+
+    #[test]
+    fn default_ambient_max_bytes_is_96kb() {
+        assert_eq!(DEFAULT_AMBIENT_MAX_BYTES, 96_000);
     }
 
     #[test]

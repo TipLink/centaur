@@ -51,6 +51,9 @@ const LEASES_PATH: &str = "/api/hands/leases";
 const UNAVAILABLE: &str = "Hands are not available for this turn.";
 const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
 const AT_CAPACITY: &str = "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand.";
+const NOT_READY: &str = "Hand is not ready yet; do not retry more than once in this turn.";
+const THREAD_BUSY: &str =
+    "Another checkout is already claiming this thread's hand; do not retry immediately.";
 const TRANSIENT_FAILURE: &str =
     "Checking out a hand failed transiently; do not retry more than once in this turn.";
 
@@ -252,7 +255,21 @@ impl ThreadHands {
             Reply::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
                 Err(UNAVAILABLE.to_owned())
             }
-            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, _) => Err(AT_CAPACITY.to_owned()),
+            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message)
+                if message == "all hands are in use" =>
+            {
+                Err(AT_CAPACITY.to_owned())
+            }
+            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message)
+                if message == "hand is not ready yet" =>
+            {
+                Err(NOT_READY.to_owned())
+            }
+            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message)
+                if message == "another checkout is claiming this thread's hand" =>
+            {
+                Err(THREAD_BUSY.to_owned())
+            }
             Reply::Status(status, _) if status.is_server_error() => {
                 Err(TRANSIENT_FAILURE.to_owned())
             }
@@ -626,28 +643,48 @@ pub(crate) mod tests {
             thread.checkout(&token).await.unwrap_err()
         }
 
-        for body in [
-            json!({"ok": false, "error": "all hands are in use", "code": "hand_pool_at_capacity"}),
-            json!({"ok": false, "error": "internal server error"}),
-            json!({}),
-        ] {
-            assert_eq!(
-                checkout_with_status(StatusCode::SERVICE_UNAVAILABLE, body).await,
-                "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand."
-            );
-        }
+        assert_eq!(
+            checkout_with_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok": false, "error": "all hands are in use", "code": "hand_pool_at_capacity"}),
+            )
+            .await,
+            AT_CAPACITY
+        );
+        assert_eq!(
+            checkout_with_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok": false, "error": "hand is not ready yet", "code": "hand_not_ready"}),
+            )
+            .await,
+            NOT_READY
+        );
+        assert_eq!(
+            checkout_with_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "error": "another checkout is claiming this thread's hand",
+                    "code": "hand_thread_busy"
+                }),
+            )
+            .await,
+            THREAD_BUSY
+        );
 
         for (status, body) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok": false, "error": "internal server error"}),
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, json!({})),
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"ok": false, "error": "internal server error"}),
             ),
             (StatusCode::BAD_GATEWAY, json!({})),
         ] {
-            assert_eq!(
-                checkout_with_status(status, body).await,
-                "Checking out a hand failed transiently; do not retry more than once in this turn."
-            );
+            assert_eq!(checkout_with_status(status, body).await, TRANSIENT_FAILURE);
         }
 
         assert_eq!(
