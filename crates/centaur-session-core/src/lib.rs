@@ -543,6 +543,26 @@ pub struct SessionMessageInput {
     pub metadata: Value,
 }
 
+/// The only caller fields that may appear in a replayable session.user_message.
+pub fn public_user_message_metadata(fields: &Value) -> serde_json::Map<String, Value> {
+    [
+        "source",
+        "platform",
+        "principal_id",
+        "slack_user_id",
+        "slack_team_id",
+        "slack_display_name",
+        "user_id",
+        "user_name",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        let value = fields[key].as_str().filter(|s| !s.is_empty())?;
+        Some((key.to_owned(), Value::String(value.to_owned())))
+    })
+    .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessage {
     pub message_id: String,
