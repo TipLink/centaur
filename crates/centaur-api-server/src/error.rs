@@ -32,6 +32,8 @@ pub enum ApiError {
     Unprocessable(String),
     #[error("{0}")]
     ServiceUnavailable(String),
+    #[error("all hands are in use")]
+    HandPoolAtCapacity,
     /// Server-side misconfiguration or invariant failure. The message is
     /// logged but never returned to the client.
     #[error("{0}")]
@@ -51,9 +53,7 @@ impl From<centaur_hands::HandsError> for ApiError {
         match error {
             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
-            centaur_hands::HandsError::Capacity => {
-                Self::ServiceUnavailable("all hands are in use".to_owned())
-            }
+            centaur_hands::HandsError::Capacity => Self::HandPoolAtCapacity,
             centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
             centaur_hands::HandsError::Backend(message) => Self::Internal(message),
             centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(
@@ -80,7 +80,9 @@ impl IntoResponse for ApiError {
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable(_) | Self::HandPoolAtCapacity => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Runtime(SessionRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
             Self::Runtime(SessionRuntimeError::UserInput(UserInputError::NotFound)) => {
                 StatusCode::NOT_FOUND
@@ -129,7 +131,16 @@ impl IntoResponse for ApiError {
         };
         // 5xx error details are server-side faults: log them for operators but
         // never echo internals (SQL text, hostnames, config refs) to clients.
-        let message = if status.is_server_error() {
+        // `HandPoolAtCapacity` carries a fixed, safe operational message so the
+        // brain can distinguish pool saturation from an opaque internal error.
+        let message = if matches!(&self, Self::HandPoolAtCapacity) {
+            tracing::warn!(
+                status = status.as_u16(),
+                error = %self,
+                "Hand pool at capacity"
+            );
+            self.to_string()
+        } else if status.is_server_error() {
             tracing::error!(
                 status = status.as_u16(),
                 error = %error_chain(&self),
@@ -143,6 +154,9 @@ impl IntoResponse for ApiError {
             "ok": false,
             "error": message,
         });
+        if matches!(&self, Self::HandPoolAtCapacity) {
+            body["code"] = json!("hand_pool_at_capacity");
+        }
         if matches!(&self, Self::SlackUploadUnconfirmed) {
             body["code"] = json!("slack_upload_unconfirmed");
         }
@@ -305,5 +319,29 @@ mod tests {
         assert_eq!(body["code"], json!("principal_conflict"));
         assert_eq!(body["existing_principal"], json!("prn_finance"));
         assert_eq!(body["requested_principal"], json!("prn_support"));
+    }
+
+    #[tokio::test]
+    async fn hand_pool_capacity_is_service_unavailable_with_distinct_error() {
+        let response = ApiError::from(centaur_hands::HandsError::Capacity).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
+        assert_eq!(body["code"], json!("hand_pool_at_capacity"));
+        assert_eq!(body["error"], json!("all hands are in use"));
+
+        let backend = ApiError::from(centaur_hands::HandsError::Backend(
+            "secret kube details".to_owned(),
+        ))
+        .into_response();
+        assert_eq!(backend.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(backend.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
+        assert_eq!(body["error"], json!("internal server error"));
+        assert!(body.get("code").is_none());
     }
 }

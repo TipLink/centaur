@@ -50,7 +50,9 @@ const LEASES_PATH: &str = "/api/hands/leases";
 
 const UNAVAILABLE: &str = "Hands are not available for this turn.";
 const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
-const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.";
+const AT_CAPACITY: &str = "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand.";
+const TRANSIENT_FAILURE: &str =
+    "Checking out a hand failed transiently; do not retry more than once in this turn.";
 
 /// The `[Hands]` section of a thread's instructions when hands are on.
 pub const INSTRUCTIONS: &str = r#"[Hands]
@@ -250,8 +252,9 @@ impl ThreadHands {
             Reply::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
                 Err(UNAVAILABLE.to_owned())
             }
-            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message) if message.is_empty() => {
-                Err(NOT_READY.to_owned())
+            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, _) => Err(AT_CAPACITY.to_owned()),
+            Reply::Status(status, _) if status.is_server_error() => {
+                Err(TRANSIENT_FAILURE.to_owned())
             }
             Reply::Status(status, message) if message.is_empty() => Err(format!(
                 "Checking out a hand failed (HTTP {}).",
@@ -597,6 +600,63 @@ pub(crate) mod tests {
                 "touch:hls_a/b?c#d".to_owned(),
                 Some("Bearer tok-prn_a".to_owned())
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_surfaces_distinct_non_retry_errors_for_capacity_and_5xx() {
+        async fn checkout_with_status(status: StatusCode, body: Value) -> String {
+            let app = Router::new().route(
+                LEASES_PATH,
+                post(move || {
+                    let body = body.clone();
+                    async move { (status, Json(body)) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let hands = Arc::new(
+                Hands::new(&format!("http://{addr}"), tokio::runtime::Handle::current()).unwrap(),
+            );
+            let thread = hands.thread("slack:T:C:err", Arc::new(NoTurn));
+            let token = hands_token("prn_a", now_secs() + 600);
+            thread.checkout(&token).await.unwrap_err()
+        }
+
+        for body in [
+            json!({"ok": false, "error": "all hands are in use", "code": "hand_pool_at_capacity"}),
+            json!({"ok": false, "error": "internal server error"}),
+            json!({}),
+        ] {
+            assert_eq!(
+                checkout_with_status(StatusCode::SERVICE_UNAVAILABLE, body).await,
+                "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand."
+            );
+        }
+
+        for (status, body) in [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"ok": false, "error": "internal server error"}),
+            ),
+            (StatusCode::BAD_GATEWAY, json!({})),
+        ] {
+            assert_eq!(
+                checkout_with_status(status, body).await,
+                "Checking out a hand failed transiently; do not retry more than once in this turn."
+            );
+        }
+
+        assert_eq!(
+            checkout_with_status(StatusCode::UNAUTHORIZED, json!({"error": "invalid"})).await,
+            UNAVAILABLE
+        );
+        assert_eq!(
+            checkout_with_status(StatusCode::BAD_REQUEST, json!({"error": "bad thread"})).await,
+            "Checking out a hand failed: bad thread"
         );
     }
 }

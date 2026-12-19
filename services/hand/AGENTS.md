@@ -4,7 +4,7 @@
 - Shell tools include bash, git, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
 - Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
 - Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
-- Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+- Python 3 runs as `python` or `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
 - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
 - When a read-only local repo cache is mounted at `~/github`, use `git-branch owner/repo short-slug` to create a writable local checkout under `~/workspace` offline. Verify its branch and status before reusing it.
 - For non-default branches, PRs, or tags not present in `~/github`, fetch a tarball via `tools.github.download_archive`, send it to the hand with `tools.hand.push_file`, and extract it under `~/workspace`.
