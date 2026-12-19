@@ -1,0 +1,701 @@
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 785b83b73951dab84c1b35514cf5b1d3de055006..00bbcdfb7dac46f639086436baf392f7cec440b3 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -268,6 +268,96 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn transcript_proxies_only_authorized_brain_sessions() {
++        use axum::{
++            Json, Router,
++            extract::{Path, RawQuery},
++            http::HeaderMap,
++            routing::get,
++        };
++        use centaur_codemode_protocol::token::{
++            TurnTokenSigner, TurnTokenVerifier, bearer, testing,
++        };
++        use centaur_session_core::{HarnessType, ThreadKey};
++        use centaur_session_runtime::{BrainClient, SessionRuntime};
++
++        let Some((store, ordinary)) = test_session("transcript").await else {
++            return;
++        };
++        let key = ThreadKey::parse(format!("slack:T:C:{}", uuid::Uuid::new_v4())).unwrap();
++        store
++            .create_or_get_session(
++                &key,
++                &HarnessType::Nanocode,
++                None,
++                json!({}),
++                Default::default(),
++            )
++            .await
++            .unwrap();
++        let (private, public) = testing::pair();
++        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
++        let expected = key.to_string();
++        let brain = Router::new().route("/v1/threads/{key}/transcript", get(
++            move |Path(key): Path<String>, headers: HeaderMap, RawQuery(query): RawQuery| async move {
++                assert_eq!(key, expected);
++                let token = bearer(headers[header::AUTHORIZATION].to_str().unwrap()).unwrap();
++                verifier.verify_brain_request(token, &key).unwrap();
++                assert_eq!(query.as_deref(), Some("limit=2&before_event_id=42"));
++                Json(json!({"messages":[{"role":"assistant","text":"hello"}],"last_event_id":64}))
++            }
++        ));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, brain).await.unwrap() });
++        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
++        let runtime = SessionRuntime::new(
++            store,
++            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
++            TestSessionPrincipalRegistrar,
++        )
++        .with_brain(Some(Arc::new(
++            BrainClient::new(url, Arc::new(signer)).unwrap(),
++        )));
++        let app = super::build_router_with_session_runtime(runtime, test_auth_with_slack());
++        let read = async |key: &str, token: &str| {
++            app.clone()
++                .oneshot(
++                    Request::builder()
++                        .uri(format!(
++                            "/api/session/{key}/transcript?limit=2&before_event_id=42"
++                        ))
++                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++                        .body(Body::empty())
++                        .unwrap(),
++                )
++                .await
++                .unwrap()
++        };
++        assert_eq!(
++            read("app:user:prn_ada:one", "test-slackbot-key")
++                .await
++                .status(),
++            StatusCode::FORBIDDEN
++        );
++        assert_eq!(
++            read(ordinary.as_str(), "test-slackbot-key").await.status(),
++            StatusCode::FORBIDDEN
++        );
++        assert_eq!(
++            read(ordinary.as_str(), ADMIN_KEY).await.status(),
++            StatusCode::NO_CONTENT
++        );
++        let response = read(key.as_str(), "test-slackbot-key").await;
++        assert_eq!(response.status(), StatusCode::OK);
++        let data: Value =
++            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
++                .unwrap();
++        assert_eq!(data["last_event_id"], 64);
++        assert_eq!(data["messages"][0]["text"], "hello");
++    }
++
+     #[tokio::test]
+     async fn app_edge_binds_only_existing_personal_owners_and_preserves_the_speaker() {
+         use centaur_iron_control::{IronControlClient, SessionRegistrar};
+@@ -346,6 +436,18 @@ mod tests {
+                     .iron_control_principal,
+                 Some(owner.id)
+             );
++            for (requester, expected) in [
++                (bob.foreign_id.as_deref().unwrap(), StatusCode::FORBIDDEN),
++                ("", StatusCode::FORBIDDEN),
++                (owner.foreign_id.as_deref().unwrap(), StatusCode::NO_CONTENT),
++            ] {
++                let transcript =
++                    format!("{path}/transcript?requester_principal_foreign_id={requester}");
++                assert_eq!(
++                    edge_request(&app, Method::GET, &transcript, json!({})).await,
++                    expected
++                );
++            }
+             if kind == "console_user" {
+                 let append = json!({"messages":[{"role":"user","metadata":metadata,"parts":[{"type":"text","text":"hi"}]}]});
+                 assert_eq!(
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index b9488490efea689a5c8baab273c5d6943afa8317..79f63af481da87efac9bb271b472369dade95ea4 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -329,6 +329,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+                 (Method::HEAD, Capability::SessionsRead),
+             ],
+         )
++        .methods(
++            "/api/session/{thread_key}/transcript",
++            get(transcript),
++            [
++                (Method::GET, Capability::SessionsRead),
++                (Method::HEAD, Capability::SessionsRead),
++            ],
++        )
+         .methods(
+             "/api/session/{thread_key}/user-input",
+             get(list_user_input_requests),
+@@ -1359,6 +1367,50 @@ async fn release_session_sandbox(
+     })))
+ }
+ 
++#[derive(serde::Deserialize)]
++struct TranscriptQuery {
++    limit: Option<usize>,
++    before_event_id: Option<u64>,
++    requester_principal_foreign_id: Option<String>,
++}
++
++async fn transcript(
++    State(state): State<AppState>,
++    Extension(caller): Extension<AuthenticatedCaller>,
++    Path(raw_thread_key): Path<String>,
++    Query(query): Query<TranscriptQuery>,
++) -> Result<Response, ApiError> {
++    let thread_key = ThreadKey::try_from(raw_thread_key)?;
++    let runtime = state.runtime()?;
++    authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
++    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
++    // The app edge is a shared ingress. Require the individual speaker on
++    // personal threads and keep their foreign ID out of the Brain request.
++    let requester = if is_app_edge(&caller) && thread_key.app_user_principal().is_some() {
++        Some(
++            query
++                .requester_principal_foreign_id
++                .as_deref()
++                .map(str::trim)
++                .filter(|id| !id.is_empty())
++                .ok_or(SessionRuntimeError::ForeignRequester)?,
++        )
++    } else {
++        None
++    };
++    match runtime
++        .brain_transcript(&thread_key, requester, query.limit, query.before_event_id)
++        .await?
++    {
++        Some(snapshot) => Ok((
++            [(axum::http::header::CACHE_CONTROL, "no-store")],
++            Json(snapshot),
++        )
++            .into_response()),
++        None => Ok(StatusCode::NO_CONTENT.into_response()),
++    }
++}
++
+ async fn stream_events(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index 168317d4b20cf0d1c097c642a52cea4439a52d5d..c847e8ff5c83ed6f761c618854cbbeb4804d14d7 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -3,7 +3,7 @@
+ //! app-server notifications), `session.first_token`, and one terminal event
+ //! per turn. The log is the only state, so any replica can serve any cursor.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet, VecDeque};
+ 
+ use centaur_activity_summary::{SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT};
+ use serde_json::{Value, json};
+@@ -269,6 +269,155 @@ impl Projector {
+     }
+ }
+ 
++/// A bounded window in first-appearance order. Keep projecting after the
++/// window boundary: a later delta or completion can update an earlier item.
++pub struct Transcript {
++    limit: usize,
++    before_event_id: Option<u64>,
++    messages: VecDeque<Message>,
++    answered: HashSet<String>,
++    has_more: bool,
++    last_event_id: u64,
++}
++
++#[derive(serde::Serialize)]
++struct Message {
++    event_id: u64,
++    execution_id: String,
++    created_at_ms: u64,
++    text: String,
++    #[serde(flatten)]
++    fields: Value,
++}
++
++impl Transcript {
++    pub fn new(limit: Option<usize>, before_event_id: Option<u64>) -> Self {
++        Self {
++            limit: limit.unwrap_or(50).clamp(1, 200),
++            before_event_id,
++            messages: VecDeque::new(),
++            answered: HashSet::new(),
++            has_more: false,
++            last_event_id: 0,
++        }
++    }
++
++    pub fn apply(&mut self, event: StreamEvent, at_ms: u64) {
++        // The next SSE read must skip every projected event, including tools
++        // and turn boundaries that do not themselves render as messages.
++        self.last_event_id = event.id;
++        if event.terminal && self.answered.remove(&event.execution_id) {
++            return;
++        }
++        let data = || serde_json::from_str::<Value>(&event.data).unwrap_or_default();
++        match event.event_type {
++            "session.user_message" => {
++                let user = data();
++                let time = user["created_at_ms"].as_u64().unwrap_or(at_ms);
++                let text = user["text"].as_str().unwrap_or_default();
++                self.push(event, time, text, public_user_fields(&user));
++            }
++            "session.execution_completed" => {
++                // Some turns only have a result. Never repeat a streamed answer,
++                // even when it has already fallen outside this page.
++                if let Some(text) = data()["result_text"].as_str().filter(|s| !s.is_empty()) {
++                    self.push(event, at_ms, text, json!({"role":"assistant"}));
++                }
++            }
++            "session.output.line" => {
++                let line = data();
++                let params = &line["params"];
++                let item = &params["item"];
++                match line["method"].as_str() {
++                    Some("item/started") if item["type"] == "agentMessage" => {
++                        self.answered.insert(event.execution_id.clone());
++                        let fields =
++                            json!({"role":"assistant","item_id":item["id"],"phase":item["phase"]});
++                        self.push(event, at_ms, "", fields);
++                    }
++                    Some("item/agentMessage/delta") => {
++                        if let Some(message) = self.assistant(&event, &params["itemId"]) {
++                            message
++                                .text
++                                .push_str(params["delta"].as_str().unwrap_or_default());
++                        }
++                    }
++                    Some("item/completed") if item["type"] == "agentMessage" => {
++                        if let Some(message) = self.assistant(&event, &item["id"]) {
++                            message.text = item["text"].as_str().unwrap_or_default().to_owned();
++                            message.fields["phase"] = item["phase"].clone();
++                        }
++                    }
++                    _ => {}
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn assistant(&mut self, event: &StreamEvent, id: &Value) -> Option<&mut Message> {
++        self.messages.iter_mut().rev().find(|message| {
++            message.execution_id == event.execution_id && message.fields["item_id"] == *id
++        })
++    }
++
++    fn push(&mut self, event: StreamEvent, created_at_ms: u64, text: &str, fields: Value) {
++        if self
++            .before_event_id
++            .is_some_and(|before| event.id >= before)
++        {
++            return;
++        }
++        if self.messages.len() == self.limit {
++            self.messages.pop_front();
++            self.has_more = true;
++        }
++        self.messages.push_back(Message {
++            event_id: event.id,
++            execution_id: event.execution_id,
++            created_at_ms,
++            text: text.to_owned(),
++            fields,
++        });
++    }
++
++    pub fn into_json(self) -> Value {
++        let next_cursor = self
++            .messages
++            .front()
++            .filter(|_| self.has_more)
++            .map(|m| m.event_id);
++        json!({"messages":self.messages, "limit":self.limit, "has_more":self.has_more,
++            "next_cursor":next_cursor, "last_event_id":self.last_event_id})
++    }
++}
++
++fn public_user_fields(data: &Value) -> Value {
++    let mut fields = json!({"role":"user","steered":data["steered"] == true});
++    for key in [
++        "source",
++        "platform",
++        "principal_id",
++        "slack_user_id",
++        "slack_team_id",
++        "slack_display_name",
++        "user_id",
++        "user_name",
++        "client_user_message_id",
++    ] {
++        if let Some(value) = data[key].as_str() {
++            fields[key] = json!(value);
++        }
++    }
++    if let Some(id) = data["message_id"]
++        .as_str()
++        .or_else(|| data["client_user_message_id"].as_str())
++    {
++        fields["message_id"] = json!(id);
++    }
++    fields
++}
++
+ struct Out {
+     seq: u64,
+     request_id: String,
+@@ -370,6 +519,41 @@ mod tests {
+             .collect()
+     }
+ 
++    #[test]
++    fn transcript_keeps_partial_text_and_result_only_answers() {
++        let mut projector = Projector::new("s", "t");
++        let mut transcript = Transcript::new(None, None);
++        for (seq, id, body) in [
++            (1, "a", json!({"type":"running"})),
++            (
++                2,
++                "a",
++                agent("assistant.delta", json!({"item_id":"m","text":"Hi"})),
++            ),
++            (
++                3,
++                "a",
++                agent("assistant.delta", json!({"item_id":"m","text":"!"})),
++            ),
++            (4, "a", json!({"type":"result","status":"cancelled"})),
++            (
++                5,
++                "b",
++                json!({"type":"result","status":"completed","ok":{"message":"Done"}}),
++            ),
++            (6, "b", json!({"type":"unprojected"})),
++        ] {
++            for event in projector.project(&entry(seq, id, seq, &body)) {
++                transcript.apply(event, seq);
++            }
++        }
++        let snapshot = transcript.into_json();
++        assert_eq!(snapshot["messages"][0]["text"], "Hi!");
++        assert_eq!(snapshot["messages"][0]["item_id"], "m");
++        assert_eq!(snapshot["messages"][1]["text"], "Done");
++        assert_eq!(snapshot["last_event_id"], 5 * EVENTS_PER_ENTRY);
++    }
++
+     #[test]
+     fn a_completed_turn_projects_the_client_stream() {
+         let mut projector = Projector::new("sess", "slack:T:C:1");
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 4dda10286cf87ffe053730e0eac74af58b04114c..c60c0ae882b85c1c5caa28d7ff7e3ef4d2b79848 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -22,7 +22,7 @@ use tracing::warn;
+ 
+ use crate::{
+     codemode::{HandsToken, TurnToken},
+-    projector::{Entry, Projector, StreamEvent},
++    projector::{Entry, Projector, StreamEvent, Transcript},
+     sessions::SessionIds,
+     worker::{Command, Page, ThreadError, ThreadRef},
+ };
+@@ -91,6 +91,7 @@ pub fn router(state: AppState) -> Router {
+         )
+         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
+         .route("/v1/threads/{thread_key}/events", get(events))
++        .route("/v1/threads/{thread_key}/transcript", get(transcript))
+         // Before any body is read or stream task spawned: every thread route
+         // requires a valid api-rs bearer token scoped to this thread.
+         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+@@ -347,6 +348,56 @@ async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>
+     }
+ }
+ 
++#[derive(Deserialize)]
++struct TranscriptQuery {
++    limit: Option<usize>,
++    before_event_id: Option<u64>,
++}
++
++async fn transcript(
++    State(state): State<AppState>,
++    Path(thread_key): Path<String>,
++    Query(query): Query<TranscriptQuery>,
++) -> Response {
++    let thread = match state.thread(thread_key, None).await {
++        Ok(thread) => thread,
++        Err(response) => return *response,
++    };
++    let mut projector = Projector::new(&thread.session_id, &thread.key);
++    let mut transcript = Transcript::new(query.limit, query.before_event_id);
++    let mut cursor = 0;
++    let mut end = None;
++    loop {
++        let Some(Ok(page)) = page(&state, &thread, cursor).await else {
++            return unavailable();
++        };
++        // Fix the durable high-water mark once, even if a turn keeps appending.
++        let through = *end.get_or_insert_with(|| *page.wake.borrow());
++        for logged in page.events.iter().take_while(|entry| entry.seq <= through) {
++            for event in project_logged(&mut projector, logged) {
++                transcript.apply(event, logged.created_at);
++            }
++        }
++        if !page.has_more || page.next_cursor >= through {
++            return Json(transcript.into_json()).into_response();
++        }
++        cursor = page.next_cursor;
++    }
++}
++
++fn project_logged(
++    projector: &mut Projector,
++    logged: &nanocode::session_host::LoggedEvent,
++) -> Vec<StreamEvent> {
++    let body: Value = serde_json::from_str(logged.event.get()).unwrap_or_default();
++    projector.project(&Entry {
++        seq: logged.seq,
++        request_id: logged.request_id.as_deref(),
++        created_at_ms: logged.created_at,
++        body: &body,
++    })
++}
++
+ #[derive(Deserialize)]
+ struct EventsQuery {
+     after_event_id: Option<u64>,
+@@ -426,14 +477,7 @@ async fn follow(
+         } = page;
+         let projector = projector.get_or_insert_with(|| Projector::new(&session_id, &thread_key));
+         for logged in &events {
+-            let body: Value = serde_json::from_str(logged.event.get()).unwrap_or_default();
+-            let entry = Entry {
+-                seq: logged.seq,
+-                request_id: logged.request_id.as_deref(),
+-                created_at_ms: logged.created_at,
+-                body: &body,
+-            };
+-            for event in projector.project(&entry) {
++            for event in project_logged(projector, logged) {
+                 if event.id <= after_event_id
+                     || execution_id
+                         .as_deref()
+@@ -983,6 +1027,13 @@ mod tests {
+         (url, bodies)
+     }
+ 
++    fn event_ids(s: &str) -> Vec<u64> {
++        s.lines()
++            .filter_map(|line| line.strip_prefix("id: "))
++            .map(|id| id.parse::<u64>().unwrap())
++            .collect::<Vec<_>>()
++    }
++
+     async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
+         events_after(brain, thread, execution_id, 0).await
+     }
+@@ -1037,6 +1088,83 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn transcript_pages_public_messages_and_resumes_at_the_last_sse_id() {
++        let (brain, _, _) = brain_with_cells(None).await;
++        let thread = "app:user:prn_ada:history";
++        let url = format!("{}/v1/threads/{thread}/transcript", brain.url);
++        let read = async |query: &str| {
++            brain
++                .client
++                .get(format!("{url}?{query}"))
++                .header(AUTHORIZATION, brain.auth_header(thread))
++                .send()
++                .await
++                .unwrap()
++                .error_for_status()
++                .unwrap()
++                .json::<Value>()
++                .await
++                .unwrap()
++        };
++        let empty = read("").await;
++        assert_eq!(empty["messages"], json!([]));
++        assert_eq!(empty["last_event_id"], 0);
++
++        let (token, _) = brain.token(thread, now());
++        let turn = json!({
++            "request_id":"exe_1", "tool_token":token,
++            "input_line":{"type":"user","client_user_message_id":"msg_1",
++                          "message":{"content":[{"type":"text","text":"hello"}]}},
++            "metadata":{"source":"app","principal_id":"prn_ada","slack_display_name":"Ada",
++                        "requester_principal_foreign_id":"private","authorization":"private"}
++        });
++        assert_eq!(brain.submit_body(thread, turn).await.1["created"], true);
++        let stream = events(&brain, thread, "exe_1").await;
++        let last = *event_ids(&stream).last().unwrap();
++        let snapshot = read("limit=2").await;
++        assert_eq!(snapshot["last_event_id"], last);
++        assert_eq!(snapshot["has_more"], false);
++        let messages = snapshot["messages"].as_array().unwrap();
++        assert_eq!(messages.len(), 2);
++        assert_eq!(messages[0]["role"], "user");
++        assert_eq!(messages[0]["message_id"], "msg_1");
++        assert_eq!(messages[0]["principal_id"], "prn_ada");
++        assert_eq!(messages[0]["slack_display_name"], "Ada");
++        assert_eq!(messages[0]["text"], "hello");
++        assert_eq!(messages[1]["role"], "assistant");
++        assert_eq!(messages[1]["text"], "The answer is 42.");
++        for message in messages {
++            assert_eq!(message["execution_id"], "exe_1");
++            assert!(message["created_at_ms"].is_u64());
++            assert!(message["event_id"].is_u64());
++        }
++        for forbidden in [
++            "private",
++            "tool_token",
++            "thread/started",
++            "call_cell",
++            "return 42",
++        ] {
++            assert!(!snapshot.to_string().contains(forbidden));
++        }
++        let tail = read("limit=1").await;
++        assert_eq!(tail["messages"], json!([messages[1]]));
++        assert_eq!(tail["limit"], 1);
++        assert_eq!(tail["has_more"], true);
++        let prev = read(&format!("limit=1&before_event_id={}", tail["next_cursor"])).await;
++        assert_eq!(prev["messages"], json!([messages[0]]));
++        assert_eq!(prev["has_more"], false);
++        assert_eq!(prev["last_event_id"], last);
++
++        assert_eq!(brain.submit(thread, "exe_2", None).await.1["created"], true);
++        let resumed = events_after(&brain, thread, "exe_2", last).await;
++        let ids = event_ids(&resumed);
++        assert_eq!(ids, event_ids(&events(&brain, thread, "exe_2").await));
++        assert!(ids.iter().all(|id| *id > last));
++        assert!(resumed.contains("event: session.user_message"));
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn user_message_replays_once_with_only_public_fields() {
+         let (brain, _, _) = brain_with_cells(None).await;
+@@ -1098,12 +1226,6 @@ mod tests {
+                 "principal_id":"prn_ada","slack_user_id":"U1","slack_team_id":"T1","slack_display_name":"Ada"
+             })
+         );
+-        let event_ids = |s: &str| {
+-            s.lines()
+-                .filter_map(|line| line.strip_prefix("id: "))
+-                .map(|id| id.parse::<u64>().unwrap())
+-                .collect::<Vec<_>>()
+-        };
+         let ids = event_ids(&stream);
+         assert_eq!(event_ids(&retried), ids);
+         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+@@ -1731,6 +1853,15 @@ mod tests {
+             .unwrap();
+             assert_eq!(interrupt.status(), StatusCode::UNAUTHORIZED, "{header:?}");
+ 
++            let transcript = apply(
++                brain
++                    .client
++                    .get(format!("{}/v1/threads/{thread}/transcript", brain.url)),
++            )
++            .send()
++            .await
++            .unwrap();
++            assert_eq!(transcript.status(), StatusCode::UNAUTHORIZED);
+             let events = apply(
+                 brain
+                     .client
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 98d7c7bc3e28bbadc3e16e191856f411e320a21c..9046edde02d601521c9a3b8c4e422776b9fd4479 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -229,6 +229,35 @@ impl BrainClient {
+         Ok(response.json().await?)
+     }
+ 
++    pub(crate) async fn transcript(
++        &self,
++        thread_key: &ThreadKey,
++        limit: Option<usize>,
++        before_event_id: Option<u64>,
++    ) -> Result<Value, BrainError> {
++        let mut url = self.thread_url(thread_key, "transcript");
++        if let Some(limit) = limit {
++            url.push_str(&format!("?limit={limit}"));
++        }
++        if let Some(before) = before_event_id {
++            url.push(if limit.is_some() { '&' } else { '?' });
++            url.push_str(&format!("before_event_id={before}"));
++        }
++        let response = self
++            .control
++            .get(url)
++            .header(
++                reqwest::header::AUTHORIZATION,
++                self.auth_header(thread_key)?,
++            )
++            .send()
++            .await?;
++        Ok(ensure_success(response, "read transcript")
++            .await?
++            .json()
++            .await?)
++    }
++
+     /// Open the thread's event stream and return its raw body bytes.
+     pub async fn events_bytes(
+         &self,
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 651e595c59a1d7e401188bd767e22a40bdef6dcb..36ef15acbcb63ad8454f0232f8adc9261ec21a53 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -3865,6 +3865,34 @@ impl SessionRuntime {
+         result
+     }
+ 
++    /// Read a finite history for a Brain session. Other harnesses retain
++    /// their existing message store.
++    pub async fn brain_transcript(
++        &self,
++        thread_key: &ThreadKey,
++        requester: Option<&str>,
++        limit: Option<usize>,
++        before_event_id: Option<u64>,
++    ) -> Result<Option<Value>, SessionRuntimeError> {
++        let session = self.store.get_session(thread_key).await?;
++        if let Some(owner) = thread_key.app_user_principal()
++            && session.iron_control_principal.as_deref() != Some(owner)
++        {
++            return Err(SessionRuntimeError::ForeignRequester);
++        }
++        if let Some(requester) = requester {
++            let speaker = json!({"requester_principal_foreign_id": requester});
++            self.check_personal_owner(&session, std::iter::once(&speaker))
++                .await?;
++        }
++        let Some(brain) = self.nanocode_brain(&session) else {
++            return Ok(None);
++        };
++        Ok(Some(
++            brain.transcript(thread_key, limit, before_event_id).await?,
++        ))
++    }
++
+     /// Open the brain's raw event body for a `nanocode` session so the HTTP
+     /// events route can proxy it byte for byte. `None` means the session is not
+     /// a brain session and its events come from `session_events`.

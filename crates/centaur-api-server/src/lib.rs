@@ -269,6 +269,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transcript_proxies_only_authorized_brain_sessions() {
+        use axum::{
+            Json, Router,
+            extract::{Path, RawQuery},
+            http::HeaderMap,
+            routing::get,
+        };
+        use centaur_codemode_protocol::token::{
+            TurnTokenSigner, TurnTokenVerifier, bearer, testing,
+        };
+        use centaur_session_core::{HarnessType, ThreadKey};
+        use centaur_session_runtime::{BrainClient, SessionRuntime};
+
+        let Some((store, ordinary)) = test_session("transcript").await else {
+            return;
+        };
+        let key = ThreadKey::parse(format!("slack:T:C:{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &key,
+                &HarnessType::Nanocode,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let (private, public) = testing::pair();
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        let expected = key.to_string();
+        let brain = Router::new().route("/v1/threads/{key}/transcript", get(
+            move |Path(key): Path<String>, headers: HeaderMap, RawQuery(query): RawQuery| async move {
+                assert_eq!(key, expected);
+                let token = bearer(headers[header::AUTHORIZATION].to_str().unwrap()).unwrap();
+                verifier.verify_brain_request(token, &key).unwrap();
+                assert_eq!(query.as_deref(), Some("limit=2&before_event_id=42"));
+                Json(json!({"messages":[{"role":"assistant","text":"hello"}],"last_event_id":64}))
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, brain).await.unwrap() });
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+        let runtime = SessionRuntime::new(
+            store,
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            TestSessionPrincipalRegistrar,
+        )
+        .with_brain(Some(Arc::new(
+            BrainClient::new(url, Arc::new(signer)).unwrap(),
+        )));
+        let app = super::build_router_with_session_runtime(runtime, test_auth_with_slack());
+        let read = async |key: &str, token: &str| {
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/session/{key}/transcript?limit=2&before_event_id=42"
+                        ))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            read("app:user:prn_ada:one", "test-slackbot-key")
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            read(ordinary.as_str(), "test-slackbot-key").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            read(ordinary.as_str(), ADMIN_KEY).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let response = read(key.as_str(), "test-slackbot-key").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(data["last_event_id"], 64);
+        assert_eq!(data["messages"][0]["text"], "hello");
+    }
+
+    #[tokio::test]
     async fn app_edge_binds_only_existing_personal_owners_and_preserves_the_speaker() {
         use centaur_iron_control::{IronControlClient, SessionRegistrar};
         use centaur_session_core::ThreadKey;
@@ -346,6 +436,18 @@ mod tests {
                     .iron_control_principal,
                 Some(owner.id)
             );
+            for (requester, expected) in [
+                (bob.foreign_id.as_deref().unwrap(), StatusCode::FORBIDDEN),
+                ("", StatusCode::FORBIDDEN),
+                (owner.foreign_id.as_deref().unwrap(), StatusCode::NO_CONTENT),
+            ] {
+                let transcript =
+                    format!("{path}/transcript?requester_principal_foreign_id={requester}");
+                assert_eq!(
+                    edge_request(&app, Method::GET, &transcript, json!({})).await,
+                    expected
+                );
+            }
             if kind == "console_user" {
                 let append = json!({"messages":[{"role":"user","metadata":metadata,"parts":[{"type":"text","text":"hi"}]}]});
                 assert_eq!(

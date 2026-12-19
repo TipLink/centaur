@@ -22,7 +22,7 @@ use tracing::warn;
 
 use crate::{
     codemode::{HandsToken, TurnToken},
-    projector::{Entry, Projector, StreamEvent},
+    projector::{Entry, Projector, StreamEvent, Transcript},
     sessions::SessionIds,
     worker::{Command, Page, ThreadError, ThreadRef},
 };
@@ -91,6 +91,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
+        .route("/v1/threads/{thread_key}/transcript", get(transcript))
         // Before any body is read or stream task spawned: every thread route
         // requires a valid api-rs bearer token scoped to this thread.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -348,6 +349,56 @@ async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>
 }
 
 #[derive(Deserialize)]
+struct TranscriptQuery {
+    limit: Option<usize>,
+    before_event_id: Option<u64>,
+}
+
+async fn transcript(
+    State(state): State<AppState>,
+    Path(thread_key): Path<String>,
+    Query(query): Query<TranscriptQuery>,
+) -> Response {
+    let thread = match state.thread(thread_key, None).await {
+        Ok(thread) => thread,
+        Err(response) => return *response,
+    };
+    let mut projector = Projector::new(&thread.session_id, &thread.key);
+    let mut transcript = Transcript::new(query.limit, query.before_event_id);
+    let mut cursor = 0;
+    let mut end = None;
+    loop {
+        let Some(Ok(page)) = page(&state, &thread, cursor).await else {
+            return unavailable();
+        };
+        // Fix the durable high-water mark once, even if a turn keeps appending.
+        let through = *end.get_or_insert_with(|| *page.wake.borrow());
+        for logged in page.events.iter().take_while(|entry| entry.seq <= through) {
+            for event in project_logged(&mut projector, logged) {
+                transcript.apply(event, logged.created_at);
+            }
+        }
+        if !page.has_more || page.next_cursor >= through {
+            return Json(transcript.into_json()).into_response();
+        }
+        cursor = page.next_cursor;
+    }
+}
+
+fn project_logged(
+    projector: &mut Projector,
+    logged: &nanocode::session_host::LoggedEvent,
+) -> Vec<StreamEvent> {
+    let body: Value = serde_json::from_str(logged.event.get()).unwrap_or_default();
+    projector.project(&Entry {
+        seq: logged.seq,
+        request_id: logged.request_id.as_deref(),
+        created_at_ms: logged.created_at,
+        body: &body,
+    })
+}
+
+#[derive(Deserialize)]
 struct EventsQuery {
     after_event_id: Option<u64>,
     execution_id: Option<String>,
@@ -426,14 +477,7 @@ async fn follow(
         } = page;
         let projector = projector.get_or_insert_with(|| Projector::new(&session_id, &thread_key));
         for logged in &events {
-            let body: Value = serde_json::from_str(logged.event.get()).unwrap_or_default();
-            let entry = Entry {
-                seq: logged.seq,
-                request_id: logged.request_id.as_deref(),
-                created_at_ms: logged.created_at,
-                body: &body,
-            };
-            for event in projector.project(&entry) {
+            for event in project_logged(projector, logged) {
                 if event.id <= after_event_id
                     || execution_id
                         .as_deref()
@@ -983,6 +1027,13 @@ mod tests {
         (url, bodies)
     }
 
+    fn event_ids(s: &str) -> Vec<u64> {
+        s.lines()
+            .filter_map(|line| line.strip_prefix("id: "))
+            .map(|id| id.parse::<u64>().unwrap())
+            .collect::<Vec<_>>()
+    }
+
     async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
         events_after(brain, thread, execution_id, 0).await
     }
@@ -1035,6 +1086,83 @@ mod tests {
                 .to_string()
                 .contains("input_image")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transcript_pages_public_messages_and_resumes_at_the_last_sse_id() {
+        let (brain, _, _) = brain_with_cells(None).await;
+        let thread = "app:user:prn_ada:history";
+        let url = format!("{}/v1/threads/{thread}/transcript", brain.url);
+        let read = async |query: &str| {
+            brain
+                .client
+                .get(format!("{url}?{query}"))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let empty = read("").await;
+        assert_eq!(empty["messages"], json!([]));
+        assert_eq!(empty["last_event_id"], 0);
+
+        let (token, _) = brain.token(thread, now());
+        let turn = json!({
+            "request_id":"exe_1", "tool_token":token,
+            "input_line":{"type":"user","client_user_message_id":"msg_1",
+                          "message":{"content":[{"type":"text","text":"hello"}]}},
+            "metadata":{"source":"app","principal_id":"prn_ada","slack_display_name":"Ada",
+                        "requester_principal_foreign_id":"private","authorization":"private"}
+        });
+        assert_eq!(brain.submit_body(thread, turn).await.1["created"], true);
+        let stream = events(&brain, thread, "exe_1").await;
+        let last = *event_ids(&stream).last().unwrap();
+        let snapshot = read("limit=2").await;
+        assert_eq!(snapshot["last_event_id"], last);
+        assert_eq!(snapshot["has_more"], false);
+        let messages = snapshot["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["message_id"], "msg_1");
+        assert_eq!(messages[0]["principal_id"], "prn_ada");
+        assert_eq!(messages[0]["slack_display_name"], "Ada");
+        assert_eq!(messages[0]["text"], "hello");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["text"], "The answer is 42.");
+        for message in messages {
+            assert_eq!(message["execution_id"], "exe_1");
+            assert!(message["created_at_ms"].is_u64());
+            assert!(message["event_id"].is_u64());
+        }
+        for forbidden in [
+            "private",
+            "tool_token",
+            "thread/started",
+            "call_cell",
+            "return 42",
+        ] {
+            assert!(!snapshot.to_string().contains(forbidden));
+        }
+        let tail = read("limit=1").await;
+        assert_eq!(tail["messages"], json!([messages[1]]));
+        assert_eq!(tail["limit"], 1);
+        assert_eq!(tail["has_more"], true);
+        let prev = read(&format!("limit=1&before_event_id={}", tail["next_cursor"])).await;
+        assert_eq!(prev["messages"], json!([messages[0]]));
+        assert_eq!(prev["has_more"], false);
+        assert_eq!(prev["last_event_id"], last);
+
+        assert_eq!(brain.submit(thread, "exe_2", None).await.1["created"], true);
+        let resumed = events_after(&brain, thread, "exe_2", last).await;
+        let ids = event_ids(&resumed);
+        assert_eq!(ids, event_ids(&events(&brain, thread, "exe_2").await));
+        assert!(ids.iter().all(|id| *id > last));
+        assert!(resumed.contains("event: session.user_message"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1098,12 +1226,6 @@ mod tests {
                 "principal_id":"prn_ada","slack_user_id":"U1","slack_team_id":"T1","slack_display_name":"Ada"
             })
         );
-        let event_ids = |s: &str| {
-            s.lines()
-                .filter_map(|line| line.strip_prefix("id: "))
-                .map(|id| id.parse::<u64>().unwrap())
-                .collect::<Vec<_>>()
-        };
         let ids = event_ids(&stream);
         assert_eq!(event_ids(&retried), ids);
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
@@ -1731,6 +1853,15 @@ mod tests {
             .unwrap();
             assert_eq!(interrupt.status(), StatusCode::UNAUTHORIZED, "{header:?}");
 
+            let transcript = apply(
+                brain
+                    .client
+                    .get(format!("{}/v1/threads/{thread}/transcript", brain.url)),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(transcript.status(), StatusCode::UNAUTHORIZED);
             let events = apply(
                 brain
                     .client

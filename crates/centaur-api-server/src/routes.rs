@@ -330,6 +330,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             ],
         )
         .methods(
+            "/api/session/{thread_key}/transcript",
+            get(transcript),
+            [
+                (Method::GET, Capability::SessionsRead),
+                (Method::HEAD, Capability::SessionsRead),
+            ],
+        )
+        .methods(
             "/api/session/{thread_key}/user-input",
             get(list_user_input_requests),
             [(Method::GET, Capability::SessionsRead)],
@@ -1357,6 +1365,50 @@ async fn release_session_sandbox(
         "released": sandbox_id.is_some(),
         "sandbox_id": sandbox_id,
     })))
+}
+
+#[derive(serde::Deserialize)]
+struct TranscriptQuery {
+    limit: Option<usize>,
+    before_event_id: Option<u64>,
+    requester_principal_foreign_id: Option<String>,
+}
+
+async fn transcript(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Path(raw_thread_key): Path<String>,
+    Query(query): Query<TranscriptQuery>,
+) -> Result<Response, ApiError> {
+    let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let runtime = state.runtime()?;
+    authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
+    // The app edge is a shared ingress. Require the individual speaker on
+    // personal threads and keep their foreign ID out of the Brain request.
+    let requester = if is_app_edge(&caller) && thread_key.app_user_principal().is_some() {
+        Some(
+            query
+                .requester_principal_foreign_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or(SessionRuntimeError::ForeignRequester)?,
+        )
+    } else {
+        None
+    };
+    match runtime
+        .brain_transcript(&thread_key, requester, query.limit, query.before_event_id)
+        .await?
+    {
+        Some(snapshot) => Ok((
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(snapshot),
+        )
+            .into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn stream_events(
