@@ -13,7 +13,7 @@ index 415c2d21ecd98729ff6c60d55c32595676cc0328..98dbf9adedda470e9bd91c47f5489994
      allowed_slack_channels: Option<String>,
      #[arg(long, env = "GEMINI_BASE_URL")]
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 0ee4251463caa8a7269425b895425c2da0e44795..5b571e08431e3480f0d1f1f1239b6b883ebc944e 100644
+index f6043792cfee3f2914fcae798cf44dcbc86bf893..f9841e42e77f74b85a90baf6d30707ec152602f1 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -115,16 +115,34 @@ async fn require_auth(
@@ -53,7 +53,7 @@ index 0ee4251463caa8a7269425b895425c2da0e44795..5b571e08431e3480f0d1f1f1239b6b88
  fn in_slack_channel(thread_key: &str, channels: &str) -> bool {
      matches!(
          centaur_session_core::ThreadKey::parse(thread_key).ok().and_then(|key| key.chat_destination()),
-@@ -711,6 +729,35 @@ mod tests {
+@@ -718,6 +736,35 @@ mod tests {
          }
      }
  

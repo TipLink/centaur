@@ -21,17 +21,17 @@ index 2e99c8f3be940bd12a542fb27bdb116e3de9855b..eafce25622d3364bb5eacbf3fab3f505
    headers?: Record<string, string | undefined>;
    /** One part, or parts sent in order (for example a multipart body around a `{ file }`). */
 diff --git a/connectors/github/connector.toml b/connectors/github/connector.toml
-index 812f0d0cd5c91f8de16d25bfa7564d220e8a2336..3bcdcc75064df24482b2e20767273c358bf4a49d 100644
+index 5241ec717bb55abf3d0451531e99c6386a27b684..381ef7d737f51c053e8d63527720f7bd90897fe3 100644
 --- a/connectors/github/connector.toml
 +++ b/connectors/github/connector.toml
 @@ -1,4 +1,4 @@
--description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; plus any other GitHub REST API endpoint, without cloning"
-+description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; download repository archives; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; plus any other GitHub REST API endpoint, without cloning"
+-description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; list, filter and manage Dependabot vulnerability alerts, secret scanning alerts and security advisories; plus any other GitHub REST API endpoint, without cloning"
++description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; download repository archives; create, edit, review and merge PRs and issues; commit file changes as signed, verified commits; list, filter and manage Dependabot vulnerability alerts, secret scanning alerts and security advisories; plus any other GitHub REST API endpoint, without cloning"
  
  # No declared secrets. As for git and gh in the sandbox, the credential is the
  # platform GITHUB_TOKEN grant: the connector sends the GITHUB_TOKEN placeholder
 diff --git a/connectors/github/index.ts b/connectors/github/index.ts
-index 3f4499f9fb7a08146cd0d6370cec177673ea3f5b..c441945baed7b6d755cab2ac0f98ab89f5914ddd 100644
+index 5533476394de256d2698254fb00c777f3f3e3eeb..dd97c9b2c197bea16b7564c29a901490e4470a6a 100644
 --- a/connectors/github/index.ts
 +++ b/connectors/github/index.ts
 @@ -1,5 +1,6 @@
@@ -69,7 +69,7 @@ index 3f4499f9fb7a08146cd0d6370cec177673ea3f5b..c441945baed7b6d755cab2ac0f98ab89
  }
  
  /** A repository file path, URL-encoded per segment with the slashes kept. */
-@@ -690,6 +700,150 @@ export async function compare_commits(
+@@ -731,6 +741,150 @@ export async function compare_commits(
    );
  }
  

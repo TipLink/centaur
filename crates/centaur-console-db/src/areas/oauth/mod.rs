@@ -330,6 +330,7 @@ pub struct BrokerCredential {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_key: Option<String>,
+    pub private_key: Option<String>,
     /// Encrypted JSON: the column holds an encrypted JSON document of header
     /// names to values.
     pub token_endpoint_headers: Option<String>,
@@ -355,10 +356,12 @@ pub struct BrokerCredential {
 }
 
 /// The credential list's projection and filter, shared by the console and
-/// bearer indexes. The label filter binds `$1`.
+/// bearer indexes. The label filter binds `$1`, optional search pattern `$2`,
+/// and optional decoded OID row id `$3`.
 pub const CREDENTIAL_LIST_SELECT: &str = "SELECT *";
-pub const CREDENTIAL_LIST_FROM: &str =
-    "FROM broker_credentials WHERE $1::jsonb IS NULL OR labels @> $1::jsonb";
+pub const CREDENTIAL_LIST_FROM: &str = "FROM broker_credentials \
+     WHERE ($1::jsonb IS NULL OR labels @> $1::jsonb) \
+       AND ($2::text IS NULL OR name ILIKE $2 OR foreign_id ILIKE $2 OR provider_email ILIKE $2 OR id = $3)";
 pub const CREDENTIAL_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
 
 /// The credentials of one app: the app id binds `$1` and the label filter `$2`.
@@ -511,6 +514,7 @@ pub struct BrokerCredentialWrite {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_key: Option<String>,
+    pub private_key: Option<String>,
     pub token_endpoint_headers: Option<String>,
     pub refresh_token: Option<String>,
     pub early_refresh_fraction: f64,
@@ -542,6 +546,7 @@ pub async fn insert_broker_credential(
             "username",
             "password",
             "api_key",
+            "private_key",
             "token_endpoint_headers",
             "refresh_token",
             "early_refresh_slack_seconds",
@@ -566,6 +571,7 @@ pub async fn insert_broker_credential(
         .bind(&credential.username)
         .bind(&credential.password)
         .bind(&credential.api_key)
+        .bind(&credential.private_key)
         .bind(&credential.token_endpoint_headers)
         .bind(&credential.refresh_token)
         .bind(credential.early_refresh_slack_seconds)
@@ -604,6 +610,7 @@ pub async fn update_broker_credential(
             "username",
             "password",
             "api_key",
+            "private_key",
             "token_endpoint_headers",
             "refresh_token",
             "early_refresh_fraction",
@@ -625,6 +632,7 @@ pub async fn update_broker_credential(
         .bind(&values.username)
         .bind(&values.password)
         .bind(&values.api_key)
+        .bind(&values.private_key)
         .bind(&values.token_endpoint_headers)
         .bind(&values.refresh_token)
         .bind(values.early_refresh_fraction)
@@ -635,16 +643,27 @@ pub async fn update_broker_credential(
         .execute(&mut *tx)
         .await?;
     if values.reset_refresh_state {
-        // `apply_initial_values` revives the credential: it is no longer dead
-        // and is due for a refresh now.
+        // `apply_initial_values` revives the credential: it is no longer dead,
+        // clears any previously minted token, and is due for a refresh now.
         let sql = write::update_sql(
             BrokerCredentialModel::TABLE,
-            &["dead", "dead_reason", "failure_count", "next_attempt_at"],
+            &[
+                "dead",
+                "dead_reason",
+                "failure_count",
+                "access_token",
+                "expires_at",
+                "last_refresh",
+                "next_attempt_at",
+            ],
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(false)
             .bind(Option::<String>::None)
             .bind(0_i32)
+            .bind(Option::<String>::None)
+            .bind(Option::<PrimitiveDateTime>::None)
+            .bind(Option::<PrimitiveDateTime>::None)
             .bind(timestamp::now())
             .bind(id)
             .execute(&mut *tx)

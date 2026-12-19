@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 41c7da12f2615315585859ea42f343b3252092a7..c614090c367a9e3aa4cfeb64948e61b4e75aaf26 100644
+index ea744313b80b307d2a7b4cefa316ef2757688c25..398efd38aaf1dab4981077a82fceaddba0792940 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -605,6 +605,7 @@ dependencies = [
@@ -11,7 +11,7 @@ index 41c7da12f2615315585859ea42f343b3252092a7..c614090c367a9e3aa4cfeb64948e61b4
   "clap",
   "futures-util",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index d73dc1e03f70c0838f47a65bd3061ba2abb8b9e6..c704dc29fc8b05800332717ec1cfc1518fcc859e 100644
+index 81918f57d917669b721448edba193ec0dcf49ba2..afc37f461c818cf2bd7a2c5004844a72544faaa0 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -11,6 +11,7 @@ axum.workspace = true
@@ -60,7 +60,7 @@ index 96e0bd32359fa97863e5cd076c7e441ee06f10cd..d3565905360bd9ed90461bc76d1c6b12
              hands_verifier: setup.hands_verifier,
          }),
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e744682e914 100644
+index 82c234bd2fa46c0780a95f3594cf9f329018e1aa..64e57aa31ece2deadbbb63174eed198574c265f5 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -36,6 +36,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -96,7 +96,7 @@ index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e74
  #[derive(Deserialize)]
  struct SubmitRequest {
      request_id: String,
-@@ -510,6 +526,7 @@ mod tests {
+@@ -517,6 +533,7 @@ mod tests {
                  thinking: "low".into(),
                  openai_base_url: Some(model_url.into()),
                  anthropic_base_url: Some(model_url.into()),
@@ -104,7 +104,7 @@ index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e74
                  gemini_base_url: Some(model_url.into()),
                  code_mode,
                  activity_events: None,
-@@ -522,6 +539,7 @@ mod tests {
+@@ -529,6 +546,7 @@ mod tests {
          .unwrap();
          let sessions = SessionIds::new(None).unwrap();
          let state = AppState {
@@ -112,7 +112,7 @@ index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e74
              commands,
              sessions: sessions.clone(),
              verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
-@@ -623,6 +641,7 @@ mod tests {
+@@ -630,6 +648,7 @@ mod tests {
          let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
          let (commands, _receiver) = mpsc::unbounded_channel();
          let state = AppState {
@@ -120,7 +120,7 @@ index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e74
              commands,
              sessions: SessionIds::new(None).unwrap(),
              verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
-@@ -664,6 +683,20 @@ mod tests {
+@@ -671,6 +690,20 @@ mod tests {
          (brain_with(&model_url, &executor, None).await, seen, bodies)
      }
  
@@ -142,12 +142,12 @@ index b471d4071d41a2f3ba547448c51b82470c80b64d..6ebf9f75bca6e6305f005955b7311e74
      /// tool calls reach no executor.
      #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f19afaeb07 100644
+index f041f6a27dca421fff3466d0a8b51ff2c034a796..213b3de601d12ad7f8d81892ad6d0c1d252606b8 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -65,6 +65,13 @@ const AS_OF_KEY: &str = "centaur.as_of";
- 
+@@ -68,6 +68,13 @@ const AS_OF_KEY: &str = "centaur.as_of";
  type Error = Box<dyn std::error::Error + Send + Sync>;
+ type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
  
 +#[derive(Clone, Copy, clap::ValueEnum)]
 +#[value(rename_all = "snake_case")]
@@ -159,7 +159,7 @@ index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f1
  #[derive(Clone)]
  pub struct Config {
      pub database_url: Option<String>,
-@@ -72,6 +79,7 @@ pub struct Config {
+@@ -75,6 +82,7 @@ pub struct Config {
      pub thinking: String,
      pub openai_base_url: Option<String>,
      pub anthropic_base_url: Option<String>,
@@ -167,23 +167,23 @@ index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f1
      pub gemini_base_url: Option<String>,
      /// The Code Mode tools every thread gets.
      pub code_mode: Arc<CodeMode>,
-@@ -197,6 +205,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+@@ -209,6 +217,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
          thinking: config.thinking.parse()?,
          openai_base_url: config.openai_base_url,
          anthropic_base_url: config.anthropic_base_url,
 +        anthropic_auth_mode: config.anthropic_auth_mode,
-         gemini_base_url: config.gemini_base_url,
+         google: google(config.gemini_base_url.as_deref()),
          code_mode: config.code_mode,
          hands: config.hands,
-@@ -237,6 +246,7 @@ struct Brain {
+@@ -283,6 +292,7 @@ struct Brain {
      thinking: Thinking,
      openai_base_url: Option<String>,
      anthropic_base_url: Option<String>,
 +    anthropic_auth_mode: AnthropicAuthMode,
-     gemini_base_url: Option<String>,
-     code_mode: Arc<CodeMode>,
-     hands: Option<Arc<hands::Hands>>,
-@@ -579,6 +589,7 @@ impl Brain {
+     /// Shared across sessions so `AntigravityHarness`'s internal `OnceCell`
+     /// caches and single-flights Vertex AI `Endpoint` / ADC discovery, the
+     /// `GoogleAuth` token source, and the HTTP client.
+@@ -719,6 +729,7 @@ impl Brain {
              )?)
              .claude(claude(
                  self.anthropic_base_url.as_deref(),
@@ -191,7 +191,7 @@ index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f1
                  Arc::clone(&instructions),
                  as_of.as_deref(),
              ))
-@@ -1315,6 +1326,25 @@ async fn persisted_as_of(log: &OneLog) -> Option<String> {
+@@ -1453,6 +1464,25 @@ async fn persisted_as_of(log: &SessionLog<dyn Sql>) -> Option<String> {
      })
  }
  
@@ -217,7 +217,7 @@ index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f1
  /// The thread's instructions are the session's project instructions, which
  /// follow the base system prompt. That replaces the environment nanocode
  /// would derive from the process's working directory, which the brain's
-@@ -1323,15 +1353,16 @@ async fn persisted_as_of(log: &OneLog) -> Option<String> {
+@@ -1461,15 +1491,16 @@ async fn persisted_as_of(log: &SessionLog<dyn Sql>) -> Option<String> {
  /// When `as_of` is set, nanocode's built-in `WebSearch` and `WebFetch` tools
  /// are stripped so the session cannot bypass time-bounded connectors, and the
  /// environment date is pinned to the cutoff day.
@@ -240,7 +240,7 @@ index 2bbc033fe1d47fa2a1cf12f7bb15bdd319fedb51..1910fe5fcdb91fef83e0f7494bbee2f1
          .direct_tools_for(|_| true)
          .direct_subagents(true)
          .configure(move |mut builder| {
-@@ -1565,6 +1596,57 @@ impl<F: Resident> Route<F> for NoRoute {
+@@ -1795,6 +1826,57 @@ async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Err
  mod tests {
      use super::*;
  

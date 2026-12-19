@@ -130,12 +130,16 @@ async fn executor() -> Fixture {
 
 async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    for (name, source, as_of) in [("demo", CONNECTOR, true), ("other", OTHER, false)] {
+    for (name, source, as_of, mcp_only) in [
+        ("demo", CONNECTOR, true, false),
+        ("other", OTHER, false, false),
+        ("centaur_subagents", OTHER, true, true),
+    ] {
         let connector = dir.path().join("connectors").join(name);
         std::fs::create_dir_all(&connector).unwrap();
         std::fs::write(
             connector.join("connector.toml"),
-            format!("description = \"{name} connector\"\nas_of = {as_of}\n"),
+            format!("description = \"{name} connector\"\nas_of = {as_of}\nmcp_only = {mcp_only}\n"),
         )
         .unwrap();
         std::fs::write(connector.join("index.ts"), source).unwrap();
@@ -719,4 +723,77 @@ async fn ambient_enforces_turn_policy_deployment_policy_and_as_of() {
     assert!(narrow_resp.ambient.contains("tools.demo"));
     assert!(!narrow_resp.ambient.contains("tools.other"));
     assert!(fx.seen().is_empty());
+}
+
+#[tokio::test]
+async fn ambient_excludes_mcp_only_connectors_from_brain_prompts() {
+    // Unrestricted deployment policy and even an explicit turn-token allowlist
+    // naming `centaur_subagents` (`mcp_only = true`) must never expose it on
+    // `GET /v1/ambient` Brain prompts.
+    let fx = executor().await;
+    for policy in [
+        ToolPolicy::default(),
+        ToolPolicy::from_allowlist(vec!["demo".to_owned(), "centaur_subagents".to_owned()]),
+    ] {
+        let token = fx.token("prn_brain", policy);
+        let (status, raw) = fx.get(AMBIENT_PATH, Some(&token)).await;
+        assert_eq!(status, 200, "{raw}");
+        let resp: AmbientResponse = serde_json::from_value(raw).unwrap();
+        assert!(resp.ambient.contains("tools.demo"), "{}", resp.ambient);
+        assert!(
+            !resp.ambient.contains("centaur_subagents"),
+            "mcp_only centaur_subagents leaked into GET /v1/ambient: {}",
+            resp.ambient
+        );
+    }
+
+    // Defense in depth: even if an Engine is constructed from a catalog loaded
+    // with `include_mcp_only = true`, `GET /v1/ambient` still excludes `mcp_only`.
+    let mcp_catalog =
+        Catalog::load_with_mcp(&[fx.dir.path().join("connectors")], true, true).unwrap();
+    assert!(mcp_catalog.connectors.contains_key("centaur_subagents"));
+    let mcp_engine = Engine::new(Arc::new(mcp_catalog), None, None, None).unwrap();
+    let (private, public) = testing::pair();
+    let app = executor::router(
+        mcp_engine,
+        executor::Config {
+            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            proxy_url: "http://127.0.0.1:1".to_owned(),
+            console_url: None,
+            max_cells: 1,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (token, _) = signer
+        .sign(
+            &TurnGrant {
+                principal: "prn_mcp".to_owned(),
+                fallback_principal: None,
+                requester: None,
+                thread_key: "slack:C1:1".to_owned(),
+                execution_id: "exe_mcp".to_owned(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            },
+            now,
+        )
+        .unwrap();
+    let resp: AmbientResponse = reqwest::Client::new()
+        .get(format!("http://{addr}{AMBIENT_PATH}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(resp.ambient.contains("tools.demo"));
+    assert!(!resp.ambient.contains("centaur_subagents"));
 }

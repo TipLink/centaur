@@ -1,15 +1,18 @@
 diff --git a/crates/centaur-brain/src/astra.rs b/crates/centaur-brain/src/astra.rs
-index 8a18698113005e43199a9db6f7248da783b953b2..fb804ba57137b6a03c61666c779eb380efceb39f 100644
+index 64956b742beeebc7aea8ec3587ab2be87ad02d31..a3804a75b76557bda5ca0c456cc3b0ac4acb8303 100644
 --- a/crates/centaur-brain/src/astra.rs
 +++ b/crates/centaur-brain/src/astra.rs
-@@ -8,9 +8,15 @@ use serde_json::{
- use std::collections::BTreeMap;
- type Error = Box<dyn std::error::Error + Send + Sync>;
+@@ -48,12 +48,19 @@ fn subagent_definitions() -> &'static [nanocode::oai::ToolDefinition] {
  
--fn definitions(with_hand: bool) -> Vec<nanocode::oai::ToolDefinition> {
-+fn definitions(with_hand: bool, images: bool) -> Vec<nanocode::oai::ToolDefinition> {
-     // Match the SDK's direct-tool order in both the Lite inventory and ordinary requests.
-     let mut specs = tools::specs();
+ fn definitions(
+     with_hand: bool,
++    images: bool,
+     credential_selector: bool,
+     with_subagents: bool,
+ ) -> Vec<nanocode::oai::ToolDefinition> {
+     // Match the SDK's direct-tool order and canonicalization in both the Lite
+     // inventory and ordinary requests.
+     let mut specs = tools::specs_for(credential_selector);
 +    if images {
 +        for spec in &mut specs {
 +            crate::images::extend(spec);
@@ -19,7 +22,7 @@ index 8a18698113005e43199a9db6f7248da783b953b2..fb804ba57137b6a03c61666c779eb380
      if with_hand {
          specs.push(crate::hands::checkout_spec());
      }
-@@ -24,7 +30,7 @@ fn definitions(with_hand: bool) -> Vec<nanocode::oai::ToolDefinition> {
+@@ -74,7 +81,7 @@ fn definitions(
  // The pinned SDK has no ordinary-format override for native Astra. Accept only
  // the stateless HTTPS shape with the registered direct tools. Preserve
  // input items as raw JSON, including nested schemas, large numbers and text.
@@ -28,30 +31,23 @@ index 8a18698113005e43199a9db6f7248da783b953b2..fb804ba57137b6a03c61666c779eb380
      let mut fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(body)?;
      let take = |name: &str| fields.get(name).map(|v| v.get());
      if take("model") != Some(r#""gpt-6.3-astra""#)
-@@ -44,14 +50,14 @@ pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-     let input: Vec<&RawValue> = serde_json::from_str(take("input").ok_or("missing input")?)?;
-     let (first, rest) = input.split_first().ok_or("empty input")?;
-     let received: Value = serde_json::from_str(first.get())?;
--    let with_hand = received["tools"][0]["tools"]
--        .as_array()
--        .is_some_and(|items| {
--            items
--                .iter()
--                .any(|tool| tool["name"] == crate::hands::CHECKOUT)
--        });
--    let functions = definitions(with_hand);
-+    let has = |name: &str| {
-+        received["tools"][0]["tools"]
-+            .as_array()
-+            .is_some_and(|items| items.iter().any(|tool| tool["name"] == name))
-+    };
-+    let with_hand = has(crate::hands::CHECKOUT);
+@@ -97,13 +104,14 @@ pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+     let declared = received["tools"][0]["tools"].as_array();
+     let has = |name: &str| declared.is_some_and(|items| items.iter().any(|t| t["name"] == name));
+     let with_hand = has(crate::hands::CHECKOUT);
 +    let saved_images = has(crate::images::GENERATE);
-+    let functions = definitions(with_hand, saved_images);
+     let with_subagents = has("spawn_agent");
+     let credential_selector = declared.is_some_and(|items| {
+         items.iter().any(|t| {
+             t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
+         })
+     });
+-    let functions = definitions(with_hand, credential_selector, with_subagents);
++    let functions = definitions(with_hand, saved_images, credential_selector, with_subagents);
      let inventory = json!({
          "id": received["id"], "type": "additional_tools", "role": "developer",
          "tools": [{"type":"namespace", "name":"functions", "description":"", "tools":functions}]
-@@ -79,6 +85,13 @@ pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+@@ -131,6 +139,13 @@ pub(super) fn ordinary(body: &[u8]) -> Result<Option<Vec<u8>>, Error> {
              _ => {}
          }
      }
@@ -60,73 +56,95 @@ index 8a18698113005e43199a9db6f7248da783b953b2..fb804ba57137b6a03c61666c779eb380
 +    let functions = if saved_images == images {
 +        functions
 +    } else {
-+        definitions(with_hand, images)
++        definitions(with_hand, images, credential_selector, with_subagents)
 +    };
+     let parallel = RawValue::from_string("true".into())?;
      let tools = to_raw_value(&functions)?;
      let input = to_raw_value(rest)?;
-     let reasoning = to_raw_value(&reasoning)?;
-@@ -100,17 +113,18 @@ mod tests {
+@@ -153,15 +168,17 @@ mod tests {
      #[test]
      fn ordinary_preserves_declared_tools_and_parallelism() {
          for with_hand in [false, true] {
--            check_wire(with_hand);
-+            check_wire(with_hand, false);
-+            check_wire(with_hand, true);
+-            for credential_selector in [false, true] {
+-                for with_subagents in [false, true] {
+-                    check_wire(with_hand, credential_selector, with_subagents);
++            for images in [false, true] {
++                for credential_selector in [false, true] {
++                    for with_subagents in [false, true] {
++                        check_wire(with_hand, images, credential_selector, with_subagents);
++                    }
+                 }
+             }
          }
      }
--    fn check_wire(with_hand: bool) {
-+    fn check_wire(with_hand: bool, images: bool) {
+ 
+-    fn check_wire(with_hand: bool, credential_selector: bool, with_subagents: bool) {
++    fn check_wire(with_hand: bool, images: bool, credential_selector: bool, with_subagents: bool) {
          let mut cfg = ModelConfig::for_sim(Model::Astra63);
          cfg.responses_transport = ResponsesTransport::Https;
          cfg.store_responses = false;
-         cfg.service_tier = nanocode::ServiceTier::Fast;
-         cfg.thinking = nanocode::Thinking::High;
+@@ -170,6 +187,7 @@ mod tests {
  
--        let mut inventory = ResponseItem::additional_tools(definitions(with_hand));
-+        let mut inventory = ResponseItem::additional_tools(definitions(with_hand, images));
-         inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
-         let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
-         let template =
-@@ -136,12 +150,23 @@ mod tests {
+         let mut inventory = ResponseItem::additional_tools(definitions(
+             with_hand,
++            images,
+             credential_selector,
+             with_subagents,
+         ));
+@@ -215,16 +233,33 @@ mod tests {
+             .as_object_mut()
              .unwrap()
              .remove("context");
-         assert_eq!(expected["parallel_tool_calls"], json!(true));
 -        let result = ordinary(raw.as_bytes()).unwrap().unwrap();
 +        let result = ordinary(raw.as_bytes(), images).unwrap().unwrap();
          assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), expected);
          assert_eq!(
              expected["tools"].as_array().unwrap().len(),
--            if with_hand { 4 } else { 3 }
-+            3 + usize::from(with_hand) + usize::from(images)
+-            4 + usize::from(with_hand) + if with_subagents { 8 } else { 0 }
++            4 + usize::from(with_hand) + usize::from(images) + if with_subagents { 8 } else { 0 }
          );
+-        let compressed = nanocode_zstd::compress(raw.as_bytes(), 3).unwrap();
+-        let converted_zstd = crate::worker::astra_body(&compressed, true)
 +        // A resumed SDK session can retain the previous release's tool declarations.
 +        // Only the active brain decides whether pictures are available for this request.
 +        let mut view = None;
 +        let mut resumed = expected.clone();
-+        resumed["tools"] = json!(definitions(with_hand, !images));
-+        let (body, converted) =
-+            crate::worker::lite_body(raw.as_bytes(), false, (!images).then_some(&mut view))
++        resumed["tools"] = json!(definitions(
++            with_hand,
++            !images,
++            credential_selector,
++            with_subagents,
++        ));
++        let body = crate::worker::astra_body(raw.as_bytes(), false, (!images).then_some(&mut view))
+             .unwrap()
+             .unwrap();
++        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), resumed);
++
++        let compressed = nanocode_zstd::compress(raw.as_bytes(), 3).unwrap();
++        let mut zstd_view = None;
++        let converted_zstd =
++            crate::worker::astra_body(&compressed, true, images.then_some(&mut zstd_view))
 +                .unwrap()
 +                .unwrap();
-+        assert!(converted);
-+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), resumed);
-         let mut duplicate = inventory.clone();
-         duplicate["tools"][0]["tools"][0] = inventory["tools"][0]["tools"][1].clone();
-         let mut changed = inventory.clone();
-@@ -154,8 +179,10 @@ mod tests {
+         let decompressed = nanocode_zstd::StreamingDecoder::default()
+             .decompress_reuse(&converted_zstd, Default::default(), None)
+             .unwrap();
+@@ -253,8 +288,12 @@ mod tests {
              let mut lite: Value = serde_json::from_str(&raw).unwrap();
              lite["input"] = input;
              let body = serde_json::to_vec(&lite).unwrap();
 -            assert!(ordinary(&body).unwrap().is_none());
--            let (wire, converted) = crate::worker::lite_body(&body, false).unwrap().unwrap();
+-            assert!(crate::worker::astra_body(&body, false).unwrap().is_none());
 +            assert!(ordinary(&body, !images).unwrap().is_none());
-+            let (wire, converted) = crate::worker::lite_body(&body, false, None)
-+                .unwrap()
-+                .unwrap();
-             assert!(!converted);
-             lite["parallel_tool_calls"] = json!(false);
-             assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), lite);
-@@ -170,7 +197,7 @@ mod tests {
++            assert!(
++                crate::worker::astra_body(&body, false, None)
++                    .unwrap()
++                    .is_none()
++            );
+         }
+         for (k, v) in [
+             ("store", json!(true)),
+@@ -266,7 +305,7 @@ mod tests {
          ] {
              let mut invalid: Value = serde_json::from_str(&raw).unwrap();
              invalid[k] = v;
@@ -134,9 +152,58 @@ index 8a18698113005e43199a9db6f7248da783b953b2..fb804ba57137b6a03c61666c779eb380
 +            assert!(ordinary(&serde_json::to_vec(&invalid).unwrap(), images).is_err());
          }
      }
- }
+ 
+@@ -299,7 +338,8 @@ mod tests {
+             }
+         }
+ 
+-        struct CaptureLayer(Arc<Mutex<Vec<(bool, Vec<u8>)>>>);
++        type CapturedRequests = Arc<Mutex<Vec<(bool, Vec<u8>)>>>;
++        struct CaptureLayer(CapturedRequests);
+         impl http::Layer for CaptureLayer {
+             fn send<'a>(
+                 &'a self,
+@@ -374,6 +414,7 @@ mod tests {
+                     .without_defaults()
+                     .exposure(ToolExposure::DirectOnly);
+                 for mut spec in tools::specs_for(true) {
++                    crate::images::extend(&mut spec);
+                     tools =
+                         tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                             spec.name,
+@@ -381,6 +422,12 @@ mod tests {
+                             std::mem::take(&mut spec.input_schema),
+                         )));
+                 }
++                let img = crate::images::spec();
++                tools = tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
++                    img.name,
++                    img.description,
++                    img.input_schema,
++                )));
+                 let checkout = crate::hands::checkout_spec();
+                 tools = tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                     checkout.name,
+@@ -437,7 +484,8 @@ mod tests {
+                     assert_eq!(raw_json["parallel_tool_calls"], json!(false));
+                     assert_eq!(raw_json["service_tier"], json!("priority"));
+ 
+-                    let rewritten = crate::worker::astra_body(body, false)
++                    let mut view = None;
++                    let rewritten = crate::worker::astra_body(body, false, Some(&mut view))
+                         .expect("astra_body must not reject live SDK request")
+                         .expect("astra_body must convert live Astra63 Fast request");
+                     let ordinary_json: Value = serde_json::from_slice(&rewritten).unwrap();
+@@ -451,6 +499,7 @@ mod tests {
+                         .collect();
+                     assert!(tool_names.contains(&"update_up_next"));
+                     assert!(tool_names.contains(&"spawn_agent"));
++                    assert!(tool_names.contains(&"centaur_generate_image"));
+                     assert!(tool_names.contains(&"centaur_hand_checkout"));
+                     converted_tools.push(serde_json::to_vec(&ordinary_json["tools"]).unwrap());
+                     cache_keys.push(ordinary_json["prompt_cache_key"].clone());
 diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
-index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c17c93f12 100644
+index bd51749521d1e12df761596f54a2052e8e17f3dc..ba11e44d48a503a9a093e532a29ab0c2e8fe54ec 100644
 --- a/crates/centaur-brain/src/codemode.rs
 +++ b/crates/centaur-brain/src/codemode.rs
 @@ -22,7 +22,8 @@ use centaur_codemode_protocol::{
@@ -149,7 +216,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
      },
  };
  use nanocode::{
-@@ -40,7 +41,7 @@ use crate::http::{self, Reply};
+@@ -42,7 +43,7 @@ use crate::http::{self, Reply};
  const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
  /// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
  const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
@@ -158,7 +225,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
  const SERVICE: http::Service = http::Service {
      name: "Code Mode",
      max_response_bytes: MAX_RESPONSE_BYTES,
-@@ -133,11 +134,11 @@ impl Kind {
+@@ -155,11 +156,11 @@ pub fn effects() -> Effects {
  
  /// One per Codex thread. Move the guard into the spawned task so a cancelled
  /// wait releases its slot only when the local task has actually stopped.
@@ -172,15 +239,15 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
      match lock {
          Some(lock) => Some(lock.clone().lock_owned().await),
          None => None,
-@@ -188,6 +189,7 @@ impl CodeMode {
+@@ -211,6 +212,7 @@ impl CodeMode {
                  kind,
                  execution: execution.filter(|_| kind == Kind::Execute).cloned(),
-                 spec: kind.spec(),
+                 spec: kind.spec(credential_selector),
 +                images: false,
                  thread_key: thread_key.to_owned(),
                  log: Arc::clone(log),
                  hands: hands.clone(),
-@@ -203,7 +205,7 @@ impl CodeMode {
+@@ -226,7 +228,7 @@ impl CodeMode {
          turn: Turn,
          call_id: &str,
          args: Value,
@@ -189,25 +256,26 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
      ) -> Rendered {
          let this = Arc::clone(self);
          let call_id = call_id.to_owned();
-@@ -305,8 +307,14 @@ impl CodeMode {
-                 #[derive(Deserialize)]
-                 struct Args {
+@@ -351,8 +353,15 @@ impl CodeMode {
                      code: String,
+                     #[serde(default)]
+                     credentials: ExecuteCredentials,
 +                    generated_image: Option<String>,
 +                    preview_image: Option<String>,
                  }
--                let Args { code } = match serde_json::from_value(args) {
+-                let Args { code, credentials } = match serde_json::from_value(args) {
 +                let Args {
 +                    code,
++                    credentials,
 +                    generated_image,
 +                    preview_image,
 +                } = match serde_json::from_value(args) {
                      Ok(args) => args,
                      Err(error) => return invalid(error),
                  };
-@@ -315,7 +323,17 @@ impl CodeMode {
+@@ -367,7 +376,17 @@ impl CodeMode {
                      cell_id: call_id.to_owned(),
-                     hand: turn.hand.clone(),
+                     hand,
                  };
 -                let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
 +                let path = if generated_image.is_some() || preview_image.is_some() {
@@ -224,7 +292,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
                  match http::post_json(
                      &self.client,
                      &SERVICE,
-@@ -360,7 +378,7 @@ impl Reply {
+@@ -412,7 +431,7 @@ impl Reply {
      }
  }
  
@@ -233,7 +301,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
      std::time::SystemTime::now()
          .duration_since(std::time::UNIX_EPOCH)
          .map_or(0, |elapsed| elapsed.as_secs() as i64)
-@@ -389,6 +407,7 @@ pub struct CentaurTool {
+@@ -441,6 +460,7 @@ pub struct CentaurTool {
      kind: Kind,
      execution: Option<ExecutionLock>,
      spec: ToolSpec,
@@ -241,7 +309,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
      thread_key: String,
      log: Arc<dyn Turns>,
      hands: Option<Arc<crate::hands::ThreadHands>>,
-@@ -485,6 +504,13 @@ impl Turns for crate::worker::ThreadLog {
+@@ -572,6 +592,13 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
  }
  
  impl CentaurTool {
@@ -255,7 +323,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
      #[cfg(test)]
      pub const fn kind(&self) -> Kind {
          self.kind
-@@ -547,17 +573,46 @@ impl Tool for CentaurTool {
+@@ -635,17 +662,46 @@ impl Tool for CentaurTool {
                  hand,
                  traceparent,
              };
@@ -311,7 +379,7 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
              Ok(output(rendered))
          })
      }
-@@ -650,7 +705,7 @@ pub(crate) mod tests {
+@@ -739,7 +795,7 @@ pub(crate) mod tests {
      }
  
      /// A thread whose running turn is fixed.
@@ -320,21 +388,21 @@ index e0794b1b7f0977cd62ced544a908491dccaed453..9eb842cf2825d72ce09a556409d4a71c
  
      impl Turns for Fixed {
          fn running(&self) -> RunningFuture<'_> {
-@@ -669,7 +724,7 @@ pub(crate) mod tests {
+@@ -758,7 +814,7 @@ pub(crate) mod tests {
              crate::hands::Hands::new("http://localhost", tokio::runtime::Handle::current())
                  .unwrap(),
          );
 -        let slot = Arc::new(tokio::sync::Mutex::new(()));
 +        let slot = Arc::new(tokio::sync::Mutex::new(None));
          let active = slot.lock().await;
-         let tools = code.tools("one", &turns, None, None, Some(&slot));
+         let tools = code.tools("one", &turns, None, None, false, Some(&slot));
          let checkout = hands
 diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ea4b232297e48a445a3af8d89d70d1a4619033c
+index 0000000000000000000000000000000000000000..3ad7bb5485e6f18fcb97ee5604930767d49af34d
 --- /dev/null
 +++ b/crates/centaur-brain/src/images.rs
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,575 @@
 +//! Images stay in the thread as typed content. A single cell can explicitly
 +//! import a generated PNG or show a file. Neither operation exposes a brain path.
 +use std::{
@@ -783,6 +851,7 @@ index 0000000000000000000000000000000000000000..6ea4b232297e48a445a3af8d89d70d1a
 +            Arc::new(Fixed(Some(Running {
 +                request_id: "run".into(),
 +                token,
++                bot_token: None,
 +                hands_token: None,
 +            })))
 +        };
@@ -863,7 +932,7 @@ index 0000000000000000000000000000000000000000..6ea4b232297e48a445a3af8d89d70d1a
 +
 +    #[test]
 +    fn the_request_replaces_the_view_including_for_empty_or_partial_replays() {
-+        let mut body = json!({"model":"gpt-6.3-astra","store":false,"parallel_tool_calls":true,
++        let mut body = json!({"model":"gpt-6.3-astra","store":false,"parallel_tool_calls":false,
 +            "input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":SAMPLE}]}]});
 +        let mut view = None;
 +        let mut compact = body["input"].clone();
@@ -874,7 +943,7 @@ index 0000000000000000000000000000000000000000..6ea4b232297e48a445a3af8d89d70d1a
 +        assert!(capture(&to_raw_value(&compact).unwrap()).is_none());
 +        for key in ["previous_response_id", "compaction_trigger", "input"] {
 +            let bytes = nanocode_zstd::compress(&serde_json::to_vec(&body).unwrap(), 3).unwrap();
-+            crate::worker::lite_body(&bytes, true, Some(&mut view)).unwrap();
++            crate::worker::astra_body(&bytes, true, Some(&mut view)).unwrap();
 +            assert!(view.is_some());
 +            let mut other = body.clone();
 +            other[key] = if key == "input" {
@@ -882,7 +951,7 @@ index 0000000000000000000000000000000000000000..6ea4b232297e48a445a3af8d89d70d1a
 +            } else {
 +                json!("previous")
 +            };
-+            crate::worker::lite_body(&serde_json::to_vec(&other).unwrap(), false, Some(&mut view))
++            crate::worker::astra_body(&serde_json::to_vec(&other).unwrap(), false, Some(&mut view))
 +                .unwrap();
 +            assert!(view.is_none());
 +        }
@@ -922,10 +991,10 @@ index 38a93845ca1db1be9f81f2a53b4f29a0275678ea..415c2d21ecd98729ff6c60d55c325956
  mod otel;
  mod projector;
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c51f5504eb 100644
+index 938f2db9b70c04b820aa3673e104a6cec41f2a41..ed69743496aba461395f2922287ba212a0b3d0d0 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -74,7 +74,7 @@ pub struct Config {
+@@ -89,7 +89,7 @@ pub struct Config {
      pub default_model: String,
      pub thinking: String,
      pub codex_fast_models: Vec<String>,
@@ -934,7 +1003,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
      pub anthropic_base_url: Option<String>,
      pub anthropic_auth_mode: AnthropicAuthMode,
      pub gemini_base_url: Option<String>,
-@@ -280,7 +280,7 @@ struct Brain {
+@@ -325,7 +325,7 @@ struct Brain {
      default_model: ModelSelection,
      thinking: Thinking,
      codex_fast_models: Vec<String>,
@@ -942,8 +1011,8 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
 +    openai: CodexClients,
      anthropic_base_url: Option<String>,
      anthropic_auth_mode: AnthropicAuthMode,
-     gemini_base_url: Option<String>,
-@@ -321,6 +321,7 @@ struct Thread {
+     /// Shared across sessions so `AntigravityHarness`'s internal `OnceCell`
+@@ -430,6 +430,7 @@ struct Thread {
      inbox: TurnInbox<ThreadLog>,
      wake: watch::Sender<u64>,
      driving: AtomicBool,
@@ -951,16 +1020,16 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
      capture_transcripts: bool,
      /// Kept alive for the inbox's lifetime.
      _runtime: Nanocode,
-@@ -578,7 +579,7 @@ impl Brain {
-             }
-         };
+@@ -731,7 +732,7 @@ impl Brain {
+         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
+         let hands_on = self.hands.is_some() && as_of.is_none();
          if initial.service_tier == ServiceTier::Fast
 -            && self.openai.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
 +            && self.openai.default.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
          {
              return Err("resuming a Fast thread requires Codex subscription auth".into());
          }
-@@ -609,21 +610,41 @@ impl Brain {
+@@ -761,13 +762,18 @@ impl Brain {
          let execution = session_model
              .as_codex()
              .is_some()
@@ -981,7 +1050,8 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
              thread_key,
              &turns,
              hands.clone(),
-             tracer.clone(),
+@@ -775,8 +781,23 @@ impl Brain {
+             bot_credentials,
              execution.as_ref(),
          ) {
 +            if images.is_some() {
@@ -1004,16 +1074,16 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
          if let Some(hands) = &hands {
              tools = tools.tool(hands.tool(execution));
          }
-@@ -631,7 +652,7 @@ impl Brain {
-         let instructions: Arc<str> =
-             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
+@@ -790,7 +811,7 @@ impl Brain {
+         .into();
          let mut builder = Nanocode::builder()
--            .openai(CodexHarness::new(self.openai.clone()).configure({
-+            .openai(CodexHarness::new(model_client).configure({
-                 let instructions = Arc::clone(&instructions);
-                 move |builder| {
-                     Ok(builder
-@@ -684,6 +705,7 @@ impl Brain {
+             .openai(
+-                CodexHarness::new(self.openai.clone())
++                CodexHarness::new(model_client)
+                     .direct_subagents(true)
+                     .configure({
+                         let instructions = Arc::clone(&instructions);
+@@ -869,6 +890,7 @@ impl Brain {
              inbox,
              wake,
              driving: AtomicBool::new(false),
@@ -1021,7 +1091,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
              capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
              _runtime: runtime,
          }))
-@@ -1031,6 +1053,9 @@ impl Thread {
+@@ -1197,6 +1219,9 @@ impl Thread {
                      }
                  }
              }
@@ -1031,7 +1101,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
              thread.driving.store(false, Ordering::Release);
              // A turn submitted between the last check and the flag reset.
              if thread
-@@ -1560,7 +1585,10 @@ async fn check_restart_budget(
+@@ -1695,7 +1720,10 @@ async fn first_settings(
  
  /// Only Iron Proxy may attach the brokered bearer and matching account ID.
  /// Nanocode requires a host transport layer for gateway-managed auth.
@@ -1043,7 +1113,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
  
  impl http::Layer for CodexProxy {
      fn send<'a>(
-@@ -1580,7 +1608,12 @@ impl http::Layer for CodexProxy {
+@@ -1715,7 +1743,12 @@ impl http::Layer for CodexProxy {
              .get("x-openai-internal-codex-responses-lite")
              .is_some_and(|value| value.as_bytes() == b"true")
          {
@@ -1057,19 +1127,20 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
          }
          Box::pin(async move {
              let mut request = request;
-@@ -1594,10 +1627,18 @@ impl http::Layer for CodexProxy {
+@@ -1729,11 +1762,18 @@ impl http::Layer for CodexProxy {
                  _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
              };
              let body = request.body.collect().await?;
--            let fixed = nanocode::platform::spawn_blocking(move || lite_body(&body, compressed))
--                .await
--                .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
--                .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
+-            let converted =
+-                nanocode::platform::spawn_blocking(move || astra_body(&body, compressed))
+-                    .await
+-                    .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
+-                    .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
 +            let capture = self.image_view.is_some();
-+            let (fixed, view) = nanocode::platform::spawn_blocking(move || {
++            let (converted, view) = nanocode::platform::spawn_blocking(move || {
 +                let mut view = None;
-+                let fixed = lite_body(&body, compressed, capture.then_some(&mut view))?;
-+                Ok::<_, Error>((fixed, view))
++                let converted = astra_body(&body, compressed, capture.then_some(&mut view))?;
++                Ok::<_, Error>((converted, view))
 +            })
 +            .await
 +            .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
@@ -1077,25 +1148,23 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
 +            if let Some(slot) = &self.image_view {
 +                *slot.lock().await = view;
 +            }
-             if let Some((body, ordinary)) = fixed {
-                 if ordinary {
-                     request
-@@ -1615,13 +1656,22 @@ impl http::Layer for CodexProxy {
+             if let Some(body) = converted {
+                 request
+                     .headers
+@@ -1749,11 +1789,20 @@ impl http::Layer for CodexProxy {
  
- // The SDK renders nominal Codex models as Lite. The subscription backend
- // accepts concurrent tool declarations only on ordinary Responses.
--pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>, bool)>, Error> {
-+pub(super) fn lite_body(
+ // The SDK renders nominal Codex models as Lite (with parallel_tool_calls=false).
+ // The subscription backend accepts concurrent tool declarations on ordinary Responses.
+-pub(super) fn astra_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>>, Error> {
++pub(super) fn astra_body(
 +    body: &[u8],
 +    compressed: bool,
 +    view: Option<&mut crate::images::View>,
-+) -> Result<Option<(Vec<u8>, bool)>, Error> {
++) -> Result<Option<Vec<u8>>, Error> {
      #[derive(serde::Deserialize)]
      struct Options<'a> {
          model: Option<&'a str>,
          service_tier: Option<&'a str>,
-         #[serde(borrow)]
-         parallel_tool_calls: &'a serde_json::value::RawValue,
 +        #[serde(borrow)]
 +        input: Option<&'a serde_json::value::RawValue>,
 +        previous_response_id: Option<serde::de::IgnoredAny>,
@@ -1103,8 +1172,8 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
 +        store: Option<bool>,
      }
  
-     let mut json = if compressed {
-@@ -1634,13 +1684,25 @@ pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>
+     let json = if compressed {
+@@ -1766,10 +1815,22 @@ pub(super) fn astra_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>
          body.to_vec()
      };
      let options: Options<'_> = serde_json::from_slice(&json)?;
@@ -1120,19 +1189,16 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
 +            })
 +            .and_then(crate::images::capture);
 +    }
-     let flag = options.parallel_tool_calls.get();
-     if flag != "true" {
+     if options.model != Some("gpt-6.3-astra") || options.service_tier != Some("priority") {
          return Ok(None);
      }
-     let converted =
-         if options.model == Some("gpt-6.3-astra") && options.service_tier == Some("priority") {
--            crate::astra::ordinary(&json)?
-+            crate::astra::ordinary(&json, images)?
-         } else {
-             None
-         };
-@@ -1661,7 +1723,34 @@ pub(super) fn lite_body(body: &[u8], compressed: bool) -> Result<Option<(Vec<u8>
-     Ok(Some((json, ordinary)))
+-    let Some(mut converted) = crate::astra::ordinary(&json)? else {
++    let Some(mut converted) = crate::astra::ordinary(&json, images)? else {
+         return Ok(None);
+     };
+     if compressed {
+@@ -1778,7 +1839,34 @@ pub(super) fn astra_body(body: &[u8], compressed: bool) -> Result<Option<Vec<u8>
+     Ok(Some(converted))
  }
  
 -pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<OpenAi, Error> {
@@ -1167,7 +1233,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
      let builder = match mode {
          CodexAuthMode::ApiKey => {
              let key =
-@@ -1676,20 +1765,21 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Open
+@@ -1793,20 +1881,21 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Open
              if base_url.is_some_and(|url| !url.trim().is_empty()) {
                  return Err("CODEX_AUTH_MODE=access_token cannot use OPENAI_BASE_URL".into());
              }
@@ -1199,8 +1265,8 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
 +    })
  }
  
- fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClient {
-@@ -1930,7 +2020,9 @@ mod tests {
+ /// Read `as_of` from any pending turn's persisted metadata as a fallback when
+@@ -2219,7 +2308,9 @@ mod tests {
      fn codex_access_token_uses_the_subscription_transport_only() {
          use nanocode::oai::{OpenAiAuthMode, ResponsesHistory, transport::ResponsesTransport};
  
@@ -1211,7 +1277,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
          let config = client.config();
          assert_eq!(client.auth_mode(), OpenAiAuthMode::ChatGpt);
          assert_eq!(config.api_base_url, "https://chatgpt.com/backend-api/codex");
-@@ -1941,8 +2033,9 @@ mod tests {
+@@ -2230,8 +2321,9 @@ mod tests {
              openai_client(Some("https://other.example/v1"), CodexAuthMode::AccessToken).is_err()
          );
  
@@ -1223,7 +1289,7 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
          assert_eq!(api.auth_mode(), OpenAiAuthMode::ApiKey);
          assert_eq!(api.config().api_base_url, "https://regional.example/v1");
      }
-@@ -1966,7 +2059,7 @@ mod tests {
+@@ -2255,7 +2347,7 @@ mod tests {
              body: Default::default(),
          };
          let send = async |req| {
@@ -1232,21 +1298,11 @@ index 47668a3560b4a757b2affb7785c04d1dde739191..535abfffa1a64f08aaca0d045ac634c5
                  .send(req, http::Next::new(&Reject))
                  .await
                  .err()
-@@ -2038,7 +2131,8 @@ mod tests {
-                     .insert("content-length", encoded.len().to_string().parse().unwrap());
-                 request.body = encoded.clone().into();
-                 let capture = Capture(Mutex::new(None));
--                let _ = runtime.block_on(CodexProxy.send(request, http::Next::new(&capture)));
-+                let _ = runtime
-+                    .block_on(CodexProxy::default().send(request, http::Next::new(&capture)));
-                 let sent = capture.0.into_inner().unwrap().unwrap();
-                 let bytes = sent.body.as_bytes().unwrap();
-                 if body == expected {
 diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
-index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d70ffaa632 100644
+index 4413ecf2d7387a980b01ef0c27e383c46c3c571a..3288b344fde4554567f15004bf487ef6d327d544 100644
 --- a/crates/centaur-codemode-protocol/src/tools.rs
 +++ b/crates/centaur-codemode-protocol/src/tools.rs
-@@ -137,6 +137,8 @@ pub struct Rendered {
+@@ -171,6 +171,8 @@ pub struct Rendered {
      pub text: String,
      pub is_error: bool,
      pub structured: Option<Value>,
@@ -1255,7 +1311,7 @@ index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d7
  }
  
  impl Rendered {
-@@ -145,6 +147,7 @@ impl Rendered {
+@@ -179,6 +181,7 @@ impl Rendered {
          Self {
              text: text.into(),
              is_error: true,
@@ -1263,7 +1319,7 @@ index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d7
              structured: None,
          }
      }
-@@ -210,6 +213,7 @@ pub fn render_search(body: Value) -> Rendered {
+@@ -244,6 +247,7 @@ pub fn render_search(body: Value) -> Rendered {
      Rendered {
          text,
          is_error: false,
@@ -1271,7 +1327,7 @@ index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d7
          structured: (!truncated).then_some(body),
      }
  }
-@@ -228,6 +232,7 @@ pub fn render_load(body: &Value) -> Rendered {
+@@ -262,6 +266,7 @@ pub fn render_load(body: &Value) -> Rendered {
      Rendered {
          text,
          is_error: false,
@@ -1279,7 +1335,7 @@ index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d7
          structured: None,
      }
  }
-@@ -242,7 +247,17 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
+@@ -276,7 +281,17 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
  
  /// A cell response (`{ok, result?, error?, logs}`). A failed cell is an error
  /// result carrying its message, the failing tool, its stack and the logs.
@@ -1298,7 +1354,7 @@ index 372ac4e2543ff59f04e7b7c1af9b5265dd6d548b..4e9304c9896ec091a7450ab95e4787d7
      let response: ExecOutcome = serde_json::from_value(body)?;
      if response.ok {
          let mut raw = match response.result.as_ref() {
-@@ -273,6 +288,7 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
+@@ -307,6 +322,7 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
          return Ok(Rendered {
              text,
              is_error: false,

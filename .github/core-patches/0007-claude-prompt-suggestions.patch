@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 84ac408b86dc00b5c6318c33c0c00148bb86bc9c..8ef77c1e6cd6bbf96107cd16ce74adf0309da861 100644
+index 00c149dabc234231162c21ce0049cf247ab7708c..b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -4,6 +4,7 @@ mod codemode;
@@ -10,7 +10,7 @@ index 84ac408b86dc00b5c6318c33c0c00148bb86bc9c..8ef77c1e6cd6bbf96107cd16ce74adf0
  mod retention;
  mod title_generator;
  mod user_input;
-@@ -2075,6 +2076,11 @@ impl SessionRuntime {
+@@ -2122,6 +2123,11 @@ impl SessionRuntime {
              }
              let requester_metadata = metadata.clone();
              let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
@@ -22,7 +22,7 @@ index 84ac408b86dc00b5c6318c33c0c00148bb86bc9c..8ef77c1e6cd6bbf96107cd16ce74adf0
              let persona_model = self.persona_model(&session);
              let input_lines = match persona_model {
                  Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -10513,6 +10519,31 @@ mod tests {
+@@ -10670,6 +10676,31 @@ mod tests {
          assert_eq!(state.execution_for_line(Some("exe-new"), delta), None);
      }
  
@@ -796,10 +796,10 @@ index 3a42f32fc5a9ab057f76db9015a67b0b1a1bde2e..ef36a8eb4593f36fdd906aaf2e1b22c8
  fn fake_claude_blocks_mode_accepts_user_blocks_by_default() {
      let fake_claude = concat!(
 diff --git a/docs/pages/quickstart.mdx b/docs/pages/quickstart.mdx
-index e87bef6a8ac732ae425e0b4064c63f1abe02bcce..48514480d45a4f753429eb928bf7c6bca83e9ddd 100644
+index 8dfc2c1b2aefb3848f5afacdaf852c72bdf98d48..b2f2a4a9962ce6512870c4f6dfe0be225f74d967 100644
 --- a/docs/pages/quickstart.mdx
 +++ b/docs/pages/quickstart.mdx
-@@ -232,9 +232,13 @@ Streaming progress and titles continue through the existing renderer. With
+@@ -236,9 +236,13 @@ Streaming progress and titles continue through the existing renderer. With
  the running execution, like the mentioned `stop` command. Without that
  subscription, Slack shows a loading indicator without a Stop button.
  
@@ -1593,7 +1593,7 @@ index db369c9f961fb705f9541b268c01a6f20eee8c86..04e5f013e542bbd4672e9c4e5d96e4b8
    /**
     * When enabled, session.activity_summary events update Slack's assistant
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 728e5d03b5859416c4f7bedc5cfb2b0ce09a64f3..4da76387986bb96f34a70c41d8bb2b196e3c6cc8 100644
+index 0096495b46eec85c3bc42a68e6c03b0d5718efaa..cea04a8c95f2866abdf2582bf3d7f80afa1c0947 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -254,6 +254,47 @@ describe('slackbotv2', () => {

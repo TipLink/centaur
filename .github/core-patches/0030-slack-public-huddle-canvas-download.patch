@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/slack_proxy.rs b/crates/centaur-api-server/src/slack_proxy.rs
-index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7cd1bbd5d8 100644
+index 2ec10d9c41c1232fe60ebf659658cdadb870922b..133ce218e66b2329cfdd38a33429f1e9f4d2d12c 100644
 --- a/crates/centaur-api-server/src/slack_proxy.rs
 +++ b/crates/centaur-api-server/src/slack_proxy.rs
 @@ -12,6 +12,8 @@ use axum::{
@@ -21,7 +21,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
  const SLACK_FILE_SHARE_RETRY_DELAYS: [Duration; 4] = [
      Duration::from_millis(250),
      Duration::from_millis(500),
-@@ -429,9 +434,19 @@ async fn download_slack_file(
+@@ -445,9 +450,19 @@ async fn download_slack_file(
          ));
      }
  
@@ -42,7 +42,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
          .send()
          .await
          .map_err(|error| ApiError::Internal(format!("Slack file download failed: {error}")))?;
-@@ -443,22 +458,75 @@ async fn download_slack_file(
+@@ -459,22 +474,75 @@ async fn download_slack_file(
      }
  
      let file_mimetype = file.get("mimetype").and_then(Value::as_str);
@@ -121,7 +121,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
          headers.insert(header::CONTENT_TYPE, value);
      }
      if let Some(value) = upstream_content_length {
-@@ -472,7 +540,7 @@ async fn download_slack_file(
+@@ -488,7 +556,7 @@ async fn download_slack_file(
          .get("name")
          .or_else(|| file.get("title"))
          .and_then(Value::as_str)
@@ -130,7 +130,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
      if let Ok(value) = content_disposition_filename(filename).parse::<HeaderValue>() {
          headers.insert(header::CONTENT_DISPOSITION, value);
      }
-@@ -499,19 +567,32 @@ async fn get_slack_files(
+@@ -515,19 +583,32 @@ async fn get_slack_files(
          .channel_id
          .as_deref()
          .expect("validate_slack_files_list_query requires channel_id");
@@ -167,7 +167,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
      let mut files = Vec::new();
      let mut seen_file_ids = BTreeSet::new();
      let paging = value.get("paging").cloned();
-@@ -522,6 +603,11 @@ async fn get_slack_files(
+@@ -538,6 +619,11 @@ async fn get_slack_files(
          .map(std::mem::take)
          .unwrap_or_default();
      for file in file_values {
@@ -179,7 +179,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
          let Some(file_id) = file.get("id").and_then(Value::as_str).map(str::to_owned) else {
              continue;
          };
-@@ -535,14 +621,14 @@ async fn get_slack_files(
+@@ -551,14 +637,14 @@ async fn get_slack_files(
              .then_with(|| slack_file_id(left).cmp(slack_file_id(right)))
      });
  
@@ -196,7 +196,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
  }
  
  async fn get_slack_file_info(
-@@ -572,23 +658,40 @@ async fn authorized_slack_file_info(
+@@ -588,23 +674,40 @@ async fn authorized_slack_file_info(
      validate_slack_file_id(file_id)?;
  
      let config = slack_proxy_config()?;
@@ -243,7 +243,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
  }
  
  async fn get_slack_channels(
-@@ -1052,20 +1155,271 @@ async fn slack_user_email(
+@@ -1106,20 +1209,271 @@ async fn slack_user_email(
          .map(str::to_owned))
  }
  
@@ -521,7 +521,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
  struct CachedSlackValue<T> {
      fetched_at: Instant,
      value: T,
-@@ -3736,4 +4090,776 @@ mod tests {
+@@ -3839,4 +4193,776 @@ mod tests {
          );
          server.abort();
      }
@@ -1299,7 +1299,7 @@ index ea1732100ef9f87174cc7153b301b4746e65b8a3..8ab07d1d09d96fa2bee2960eb07fed7c
 +    }
  }
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index 93b820b9a7ebb86e4cb966ad4e23fc7031bf3f5c..a354d1229efca2890602a9b8e70a656f800f9efa 100644
+index fd1980b099ddecdf66df6d2c1c8f5b46e86db656..1ab8b37b3d8d759ed932d98b6f4b1a1fa500853e 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -67,6 +67,7 @@ import {
@@ -1321,7 +1321,7 @@ index 93b820b9a7ebb86e4cb966ad4e23fc7031bf3f5c..a354d1229efca2890602a9b8e70a656f
    SCHEDULE_CANCEL_ACTION,
    WORKFLOW_ACTION_PREFIX,
    workflowActionFeedback,
-@@ -5240,6 +5244,7 @@ async function slackApiMessageFromSlack(
+@@ -5484,6 +5488,7 @@ async function slackApiMessageFromSlack(
        options,
        message,
        rawCurrent,
@@ -1329,7 +1329,7 @@ index 93b820b9a7ebb86e4cb966ad4e23fc7031bf3f5c..a354d1229efca2890602a9b8e70a656f
        attachmentsAlreadyProvided
      ),
      author: {
-@@ -5272,9 +5277,13 @@ async function slackApiAttachmentsFromFiles(
+@@ -5516,9 +5521,13 @@ async function slackApiAttachmentsFromFiles(
    options: SlackbotV2Options,
    message: Record<string, unknown>,
    rawCurrent: Record<string, unknown>,
@@ -1344,7 +1344,7 @@ index 93b820b9a7ebb86e4cb966ad4e23fc7031bf3f5c..a354d1229efca2890602a9b8e70a656f
    if (files.length === 0) return []
    const teamId =
      stringField(message.team)
-@@ -5348,6 +5357,9 @@ async function fetchSlackFile(options: SlackbotV2Options, url: string): Promise<
+@@ -5592,6 +5601,9 @@ async function fetchSlackFile(options: SlackbotV2Options, url: string): Promise<
      if (!response.ok) {
        throw new Error(`failed to fetch Slack file: ${response.status} ${response.statusText}`)
      }
@@ -1355,7 +1355,7 @@ index 93b820b9a7ebb86e4cb966ad4e23fc7031bf3f5c..a354d1229efca2890602a9b8e70a656f
        response.arrayBuffer()
      )
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 66616f62feab740ba5a1e810dfd141b9fede91ac..5b5fc8c07ef9613d35df9f45151c55306766ea64 100644
+index b6202afafa070e87ed1e329bfb4d600b32308fa9..6cfc7b7952f8d31cf2d518024ba443b4dd42bd3e 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
 @@ -274,7 +274,7 @@ export async function collectInitialContext(

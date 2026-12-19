@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
-index 9ee2d28..db937a5 100644
+index 9290e59e87d4986a8a221c36cf99b45e6484d0a3..a439ced0cd68b7a627908eb273c1eaa7d86a98f9 100644
 --- a/crates/centaur-api-server/src/error.rs
 +++ b/crates/centaur-api-server/src/error.rs
 @@ -14,6 +14,8 @@ use thiserror::Error;
@@ -19,7 +19,7 @@ index 9ee2d28..db937a5 100644
              Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
              Self::Forbidden(_) | Self::BotAccessDenied(_) => StatusCode::FORBIDDEN,
              Self::NotFound(_) => StatusCode::NOT_FOUND,
-@@ -138,6 +141,9 @@ impl IntoResponse for ApiError {
+@@ -139,6 +142,9 @@ impl IntoResponse for ApiError {
              "ok": false,
              "error": message,
          });
@@ -30,10 +30,10 @@ index 9ee2d28..db937a5 100644
              body["code"] = json!("approval_decision_rejected");
              body["reason"] = json!(reason);
 diff --git a/crates/centaur-api-server/src/slack_proxy.rs b/crates/centaur-api-server/src/slack_proxy.rs
-index 8ab07d1..b36b391 100644
+index 133ce218e66b2329cfdd38a33429f1e9f4d2d12c..03410c44b16d4b531b4bdf96646a7c552f3d65ea 100644
 --- a/crates/centaur-api-server/src/slack_proxy.rs
 +++ b/crates/centaur-api-server/src/slack_proxy.rs
-@@ -1527,9 +1527,11 @@ async fn get_upload_url(
+@@ -1581,9 +1581,11 @@ async fn get_upload_url(
  ) -> Result<SlackUploadTicket, ApiError> {
      let form = slack_get_upload_url_form(filename, length, alt_txt, snippet_type);
      let value = slack_api_post_form(client, config, "files.getUploadURLExternal", &form).await?;
@@ -46,7 +46,7 @@ index 8ab07d1..b36b391 100644
      })
  }
  
-@@ -1567,7 +1569,8 @@ async fn upload_file_bytes(
+@@ -1621,7 +1623,8 @@ async fn upload_file_bytes(
          .send()
          .await
          .map_err(|error| ApiError::Internal(format!("Slack upload failed: {error}")))?;
@@ -56,7 +56,7 @@ index 8ab07d1..b36b391 100644
          return Err(ApiError::BadRequest(format!(
              "Slack upload failed with status {}",
              response.status().as_u16()
-@@ -1593,15 +1596,37 @@ async fn complete_upload(
+@@ -1647,15 +1650,37 @@ async fn complete_upload(
          ("initial_comment", initial_comment.unwrap_or("").to_owned()),
      ];
      form.retain(|(_, value)| !value.is_empty());
@@ -101,7 +101,7 @@ index 8ab07d1..b36b391 100644
  }
  
  async fn slack_file_info(
-@@ -3847,6 +3872,84 @@ mod tests {
+@@ -3950,6 +3975,84 @@ mod tests {
          }
      }
  

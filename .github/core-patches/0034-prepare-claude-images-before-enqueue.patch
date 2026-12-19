@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5c8454d9652c32ef5a8ee946faf482299c69a2fe..4eba1dc47525c64f87b5bd602726ba48046330b3 100644
+index c80c70316806e8b7802b362666cb14a1eff443f0..1288fec13fc47fa3b71df47026376b1f1c95cb54 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -613,6 +613,7 @@ dependencies = [
@@ -7,23 +7,23 @@ index 5c8454d9652c32ef5a8ee946faf482299c69a2fe..4eba1dc47525c64f87b5bd602726ba48
   "nanocode-executor",
   "nanocode-http",
 + "nanocode-image",
-  "nanocode-partitions",
   "nanocode-store-sql",
+  "nanocode-store-sqlite",
   "nanocode-types-core",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index 3ada41ab136a0d4138a591634ae67d580bb5376b..57c0ad68fad5c1274005a6a532887f54eb09ef10 100644
+index 72ce74bc599529a8b059ee5c71ab01524f971e17..a1fc6e8c1d15eb988b6347001a50e681358ee681 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -19,6 +19,7 @@ harness-server = { path = "../harness-server" }
- nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
- nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
-+nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+ nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25", default-features = false, features = ["codex", "antigravity", "subagents-lite"] }
+ nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
++nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
 diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
-index e1e769989c4228be31f20cbda4f98395b6f13ecf..5d5c59eaf9d83bcb9e6ce3ad827e3e573e0c43f6 100644
+index fb633348210ad3a818709164fc78934dfaa3a484..02b039426a0b53cc7bd3072023c9c17d143246dd 100644
 --- a/crates/centaur-brain/src/blocks.rs
 +++ b/crates/centaur-brain/src/blocks.rs
 @@ -1,7 +1,7 @@
@@ -95,7 +95,7 @@ index e1e769989c4228be31f20cbda4f98395b6f13ecf..5d5c59eaf9d83bcb9e6ce3ad827e3e57
  #[derive(Debug)]
  pub enum Input {
      User(UserTurn),
-@@ -399,10 +452,90 @@ fn decode_small_utf8(data_base64: &str) -> Option<String> {
+@@ -414,10 +467,90 @@ fn decode_small_utf8(data_base64: &str) -> Option<String> {
  
  #[cfg(test)]
  mod tests {
@@ -189,10 +189,10 @@ index e1e769989c4228be31f20cbda4f98395b6f13ecf..5d5c59eaf9d83bcb9e6ce3ad827e3e57
      fn parses_a_user_line() {
          let line = r#"{"type":"user","thread_key":"slack:T1:C1:1.2","client_user_message_id":"m1","model":"luna","reasoning":"high","message":{"role":"user","content":[{"type":"text","text":"hi"},{"type":"text","text":"there"}]},"trace_metadata":{"execution_id":"e1"}}"#;
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index d30a921a1913e1c31e4f7fb45764052ffac79654..9ae8e13a4283fd0e737de711af2a341fe5c33cdd 100644
+index e3134a5c6d93e0a837bb1d9d27f3d685a5cbd936..53625fb4de681058722025327f79d0b0c8e5f79e 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -680,6 +680,9 @@ impl Thread {
+@@ -836,6 +836,9 @@ impl Thread {
              )));
          }
          let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());

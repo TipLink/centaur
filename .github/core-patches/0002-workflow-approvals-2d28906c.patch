@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5588ae0238167741a2e5e88e7454265454d8d7b7..8260bc23cac71fa92123553b7dfa890d6eb5e3b4 100644
+index a3b3adca4ceebdb06b79f17eb7ae7b83206fbfbc..7fe1fcae51ab689b7acb77d08653829a1479e18e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1035,6 +1035,7 @@ dependencies = [
+@@ -1037,6 +1037,7 @@ dependencies = [
   "chrono-tz",
   "cron",
   "futures-util",
@@ -10,7 +10,7 @@ index 5588ae0238167741a2e5e88e7454265454d8d7b7..8260bc23cac71fa92123553b7dfa890d
   "hmac",
   "reqwest",
   "serde",
-@@ -6829,6 +6830,7 @@ dependencies = [
+@@ -6827,6 +6828,7 @@ dependencies = [
   "tokio-stream",
   "tracing",
   "url",
@@ -18,7 +18,7 @@ index 5588ae0238167741a2e5e88e7454265454d8d7b7..8260bc23cac71fa92123553b7dfa890d
   "webpki-roots",
  ]
  
-@@ -6897,6 +6899,7 @@ dependencies = [
+@@ -6895,6 +6897,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -26,7 +26,7 @@ index 5588ae0238167741a2e5e88e7454265454d8d7b7..8260bc23cac71fa92123553b7dfa890d
  ]
  
  [[package]]
-@@ -6933,6 +6936,7 @@ dependencies = [
+@@ -6931,6 +6934,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -34,7 +34,7 @@ index 5588ae0238167741a2e5e88e7454265454d8d7b7..8260bc23cac71fa92123553b7dfa890d
   "whoami",
  ]
  
-@@ -6960,6 +6964,7 @@ dependencies = [
+@@ -6958,6 +6962,7 @@ dependencies = [
   "time",
   "tracing",
   "url",
@@ -109,7 +109,7 @@ index f3d0615730d1b92065e08564b6d00bee6cc397cf..33fe613d5877f2201cddc67ad0059d37
          Ok(())
      }
 diff --git a/crates/centaur-api-server/Cargo.toml b/crates/centaur-api-server/Cargo.toml
-index 9522ecf6a075808b21a389eb1f7d7dafd9bad87d..700f170fed1ea316046ab9c1f41563ab1e3c8392 100644
+index 5c76dac46c0313d8d9cec2780c0860927ec467be..7f2473c4c54158f07a9f15db95c055ac8e7dfad3 100644
 --- a/crates/centaur-api-server/Cargo.toml
 +++ b/crates/centaur-api-server/Cargo.toml
 @@ -48,7 +48,7 @@ serde_yaml.workspace = true
@@ -135,21 +135,21 @@ index 0497fd48621f2de6291c515f8a7de5ac0c9078a3..8c7fd78952965451e0593ebd7e15d1cb
  
  `console.admin` implies `console.user`, `console.user` implies
 diff --git a/crates/centaur-api-server/src/console/areas/mod.rs b/crates/centaur-api-server/src/console/areas/mod.rs
-index 9d7323b6c4a76206a25b78343d64c823cd7f8140..1ea89ea930882940fabc0b6f1376964a3b9e48bf 100644
+index e7a893b3f32b3348b5096f5a1af95b9d8372f06a..600daf3113d2ccb177346d7c05506c33abd8a83b 100644
 --- a/crates/centaur-api-server/src/console/areas/mod.rs
 +++ b/crates/centaur-api-server/src/console/areas/mod.rs
-@@ -8,6 +8,7 @@ pub(crate) mod bots;
- pub(crate) mod oauth;
+@@ -9,6 +9,7 @@ pub(crate) mod oauth;
  pub(crate) mod principals;
  pub(crate) mod secrets;
+ pub(crate) mod subagents;
 +pub(crate) mod tool_approvals;
  
  use axum::Router;
  
-@@ -36,6 +37,7 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
-     let routes = bots::sandbox(routes);
+@@ -38,6 +39,7 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
      let routes = oauth::sandbox(routes);
      let routes = automation::sandbox(routes);
+     let routes = subagents::sandbox(routes);
 +    let routes = tool_approvals::sandbox(routes);
      auth_pages::sandbox(routes)
  }
@@ -889,7 +889,7 @@ index a7c69ea33d3c71775106498e47c0c3c246592af4..f46025ada63c487bb259f2ecc8b9ffbc
      fn principal_derivation_errors_are_bad_requests() {
          let response = ApiError::Runtime(SessionRuntimeError::IronControl(
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index ebf85034134ad19e526f24ea3663891689997513..dbd43591a21c2dd39c138ef78f53db89a8c0ca33 100644
+index b51d0bc73a450a25f0b3915316e9b30de90e2187..39449697e525e8e4e4ab9844e47ea1a5ce17f009 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -605,6 +605,36 @@ mod tests {
@@ -930,7 +930,7 @@ index ebf85034134ad19e526f24ea3663891689997513..dbd43591a21c2dd39c138ef78f53db89
      async fn removed_principal_api_jwt_is_rejected() {
          // The old `centaur-api` principal JWT was replaced by the single
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 11100083fac20cf34800943c00a20289027191b1..2cf6a6794500c3c97bd0de60939567578a68aab4 100644
+index fe9f26174271fb125ccdd68489de8d5f8a65540c..f3a0b1070dc5d57ba94a3390cda9d60c4972a60a 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -296,7 +296,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -963,7 +963,7 @@ index 11100083fac20cf34800943c00a20289027191b1..2cf6a6794500c3c97bd0de6093956757
          )
          .methods(
              "/api/workflows/runs/{run_id}/cancel",
-@@ -1544,15 +1541,25 @@ mod session_authorization_tests {
+@@ -1566,15 +1563,25 @@ mod session_authorization_tests {
  
  async fn invoke_workflow_button(
      State(state): State<AppState>,
@@ -1007,7 +1007,7 @@ index a00c185f631b9561e10ba4dcc19492111511d43e..1d7c1ce65f472cc5647d0713961acf7d
          let harness = self.default_harness();
          let base =
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4afc83759f6 100644
+index d1d124cf075547024f0489146a3256f4383ae550..6148c70d5479ed2b88afeff430eca308ae141587 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -182,6 +182,7 @@ impl SessionPrincipalAdmission {
@@ -1068,7 +1068,7 @@ index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4af
      pub fn with_session_title_generator<F, Fut>(mut self, generator: F) -> Self
      where
          F: Fn(String) -> Fut + Send + Sync + 'static,
-@@ -1372,6 +1409,7 @@ impl SessionRuntime {
+@@ -1419,6 +1456,7 @@ impl SessionRuntime {
                  }
              };
              let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
@@ -1076,7 +1076,7 @@ index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4af
              // A session's persona is fixed by the first successful create.
              // Use the stored persona before the requested one so later persona
              // flags cannot change or invalidate an existing thread. Its
-@@ -2002,6 +2040,9 @@ impl SessionRuntime {
+@@ -2049,6 +2087,9 @@ impl SessionRuntime {
              if persisted_execution_id.is_none() {
                  self.admit_harness(&session.harness_type)?;
              }
@@ -1086,7 +1086,7 @@ index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4af
              let harness_label = session.harness_type.to_string();
              validate_input_lines(&input_lines)?;
              let (idle_timeout, max_duration) = duration_options(idle_timeout_ms, max_duration_ms)?;
-@@ -3914,6 +3955,7 @@ impl SessionRuntime {
+@@ -4059,6 +4100,7 @@ impl SessionRuntime {
              return Ok(SessionSandboxCapabilities::default_enabled());
          };
          let principal = self.iron_control.get_principal(principal_id).await?;
@@ -1094,7 +1094,7 @@ index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4af
          Ok(sandbox_capabilities_from_principal(&principal))
      }
  
-@@ -4820,7 +4862,19 @@ impl SandboxRuntime {
+@@ -4965,7 +5007,19 @@ impl SandboxRuntime {
          spec: SandboxSpec,
      ) -> Result<(SandboxId, centaur_sandbox_core::SandboxIoParts), SessionRuntimeError> {
          let handle = self.manager.create_running(spec).await?;
@@ -1115,7 +1115,7 @@ index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4af
          Ok((handle.id, io))
      }
  
-@@ -11510,6 +11564,10 @@ mod adoption_tests {
+@@ -11667,6 +11721,10 @@ mod adoption_tests {
              ))
          }
  
@@ -1126,7 +1126,7 @@ index 6fa2b77ab5fce395e66ff52dd04e318ba3275ef5..64e64026f36086d3fe4da1a5321fe4af
          async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
              self.open_count.fetch_add(1, Ordering::SeqCst);
              self.ios
-@@ -11823,6 +11881,73 @@ mod adoption_tests {
+@@ -11980,6 +12038,73 @@ mod adoption_tests {
          )
      }
  
@@ -4713,10 +4713,10 @@ index 02a554c6553446bed5908ea7ff9a6fdd6819a65b..6dd25538e898c3ee28990e16c1479d9f
    await ensureApiOk(response, action)
    if (workflowAction) {
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 3fe84b0bbaa8d482b125df60783614f3e0682a1b..d9f3e796233fba1e5389a1afd879b037d5c09ad5 100644
+index d0bd9ff0e47c0337195b590eb07b6a0830ac3534..50d5a5d4d594f1c8c8a86e84c08fda73eadea7f0 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-@@ -578,6 +578,8 @@ describe('slackbotv2', () => {
+@@ -601,6 +601,8 @@ describe('slackbotv2', () => {
          ts: '1700000003.000200', text: 'Approve this release?',
          blocks: [
            { type: 'section', text: { type: 'mrkdwn', text: 'Approve this release?' } },
@@ -4725,7 +4725,7 @@ index 3fe84b0bbaa8d482b125df60783614f3e0682a1b..d9f3e796233fba1e5389a1afd879b037
            { type: 'actions', elements: [{ type: 'button', text: { type: 'plain_text', text: 'Approve' },
              action_id: 'centaur.workflow.action:00000000-0000-0000-0000-000000000001:approve',
              value: 'v1.opaque-signed-payload.signature' }] }
-@@ -623,6 +625,69 @@ describe('slackbotv2', () => {
+@@ -646,6 +648,69 @@ describe('slackbotv2', () => {
      expect(codexApi.workflowEvents).toHaveLength(0)
    })
  

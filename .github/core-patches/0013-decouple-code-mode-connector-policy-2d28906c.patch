@@ -231,20 +231,20 @@ index cae412a064cc0afb9d4069702ae22a83d127fedf..9251c40bc86bf5523ae9049e9583ea02
     including work done inside connectors and hand calls.
  7. Hand targets (`ExecRequest.hand`) are accepted only on the authenticated
 diff --git a/crates/centaur-codemode/src/catalog.rs b/crates/centaur-codemode/src/catalog.rs
-index 82d5e6f290942ebc4052439392419df949b8ee32..b60761aa366e0eb262fca4fd4956845a2496e6c7 100644
+index 3de4439a3859dd1e2b9ab0d46b9d6a46134449c0..0512f7ff21e405fff80b6558dfd16079c64eab8b 100644
 --- a/crates/centaur-codemode/src/catalog.rs
 +++ b/crates/centaur-codemode/src/catalog.rs
-@@ -102,6 +102,7 @@ pub struct Catalog {
-     pub files: bool,
+@@ -110,6 +110,7 @@ pub struct Catalog {
+     pub include_mcp_only: bool,
      /// One BM25 document per connector function, built with the catalog.
      search: Index,
 +    pub deployment_policy: Policy,
  }
  
  impl Catalog {
-@@ -218,9 +219,14 @@ impl Catalog {
-             revision,
+@@ -238,9 +239,14 @@ impl Catalog {
              files,
+             include_mcp_only,
              search,
 +            deployment_policy: Policy::default(),
          })
@@ -257,7 +257,7 @@ index 82d5e6f290942ebc4052439392419df949b8ee32..b60761aa366e0eb262fca4fd4956845a
      /// Connectors visible under a policy; no policy means all of them.
      /// When `require_as_of` is true, only connectors declaring `as_of = true`
      /// in their manifest are included.
-@@ -230,8 +236,7 @@ impl Catalog {
+@@ -250,8 +256,7 @@ impl Catalog {
          require_as_of: bool,
      ) -> impl Iterator<Item = &'a Connector> + 'a {
          self.connectors.values().filter(move |connector| {
@@ -267,7 +267,7 @@ index 82d5e6f290942ebc4052439392419df949b8ee32..b60761aa366e0eb262fca4fd4956845a
          })
      }
  
-@@ -276,7 +281,7 @@ impl Catalog {
+@@ -296,7 +301,7 @@ impl Catalog {
                          .connectors
                          .get(&document.connector)
                          .is_some_and(|connector| connector.as_of))
@@ -276,7 +276,7 @@ index 82d5e6f290942ebc4052439392419df949b8ee32..b60761aa366e0eb262fca4fd4956845a
              })
              .take(limit)
              .map(Document::hit)
-@@ -1033,6 +1038,14 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
+@@ -1054,6 +1059,14 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
          let hits = catalog.search("ping", 8, None, true);
          assert_eq!(hits.len(), 1);
          assert_eq!(hits[0].tool, "bounded");
@@ -498,7 +498,7 @@ index a6338b47b752999e388287304d2dac98c5972827..48b919aa021e835ac9ee54a8c84e2fb5
 +    }
 +}
 diff --git a/crates/centaur-codemode/src/main.rs b/crates/centaur-codemode/src/main.rs
-index 91e231fe16bb809ff27e2b8265c7b513b3ff7630..81cde90644cbc2420d3de7aa9cdb4c5a767fad40 100644
+index 29ac7efad8847f0631d89628f1984074aa272f63..ecd124a0ef76b16edb699d96c326a5c26b395851 100644
 --- a/crates/centaur-codemode/src/main.rs
 +++ b/crates/centaur-codemode/src/main.rs
 @@ -11,9 +11,8 @@
@@ -582,12 +582,16 @@ index 91e231fe16bb809ff27e2b8265c7b513b3ff7630..81cde90644cbc2420d3de7aa9cdb4c5a
  #[derive(Subcommand)]
  enum Command {
      /// Run one cell and print the JSON response.
-@@ -220,7 +183,11 @@ async fn run(cli: Cli) -> Result<()> {
-     // gives every cell an ephemeral per-cell scratch directory, and the CLI
+@@ -221,11 +184,11 @@ async fn run(cli: Cli) -> Result<()> {
      // shows the whole catalog (failing with a clear error without `--files-dir`).
      let files = !matches!(command, Command::Serve { .. }) || common.files_dir.is_some();
--    let catalog = Arc::new(Catalog::load(&common.roots, files)?);
-+    let mut catalog = Catalog::load(&common.roots, files)?;
+     let include_mcp_only = matches!(command, Command::Serve { .. });
+-    let catalog = Arc::new(Catalog::load_with_mcp(
+-        &common.roots,
+-        files,
+-        include_mcp_only,
+-    )?);
++    let mut catalog = Catalog::load_with_mcp(&common.roots, files, include_mcp_only)?;
 +    catalog.deployment_policy = Policy::from_env(|name| {
 +        std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 +    });
@@ -595,7 +599,7 @@ index 91e231fe16bb809ff27e2b8265c7b513b3ff7630..81cde90644cbc2420d3de7aa9cdb4c5a
      let require_as_of = common.as_of.is_some();
      match command {
          Command::List => {
-@@ -389,39 +356,3 @@ fn engine(common: &Common, catalog: Arc<Catalog>) -> Result<Engine> {
+@@ -394,39 +357,3 @@ fn engine(common: &Common, catalog: Arc<Catalog>) -> Result<Engine> {
          common.files_dir.as_deref(),
      )
  }
@@ -636,7 +640,7 @@ index 91e231fe16bb809ff27e2b8265c7b513b3ff7630..81cde90644cbc2420d3de7aa9cdb4c5a
 -    }
 -}
 diff --git a/crates/centaur-codemode/src/reload.rs b/crates/centaur-codemode/src/reload.rs
-index 63ee52103a70db05ff229391de39839de1c5a40a..6ab1b58da45363dddc8ae50a152af510d947531e 100644
+index a20b7042a6ffb0e5fb525f8dac5638f9a078fdd7..fe782f620ede55a84d545d290e3a1e2b9c385b5c 100644
 --- a/crates/centaur-codemode/src/reload.rs
 +++ b/crates/centaur-codemode/src/reload.rs
 @@ -5,7 +5,7 @@
@@ -648,7 +652,7 @@ index 63ee52103a70db05ff229391de39839de1c5a40a..6ab1b58da45363dddc8ae50a152af510
  
  use crate::{catalog, engine::Engine};
  
-@@ -48,7 +48,7 @@ impl Reloader {
+@@ -50,7 +50,7 @@ impl Reloader {
                      connectors = catalog.connectors.len(),
                      "catalog reloaded"
                  );
@@ -657,7 +661,7 @@ index 63ee52103a70db05ff229391de39839de1c5a40a..6ab1b58da45363dddc8ae50a152af510
                  true
              }
              Err(error) => {
-@@ -75,7 +75,7 @@ impl Reloader {
+@@ -77,7 +77,7 @@ impl Reloader {
  
  #[cfg(test)]
  mod tests {
@@ -1152,7 +1156,7 @@ index 1d7c1ce65f472cc5647d0713961acf7d95bf1923..b844260847b7096a49844990d218dafa
  
      fn observation(
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c515bb28e0d 100644
+index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f14835ca5b8a 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -603,11 +603,7 @@ pub struct InterruptExecutionOutcome {
@@ -1168,7 +1172,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
  
  #[derive(Clone, Debug, Eq, PartialEq)]
  pub struct ToolHostCallPolicy {
-@@ -2526,6 +2522,10 @@ impl SessionRuntime {
+@@ -2573,6 +2569,10 @@ impl SessionRuntime {
                  session.as_of.as_deref(),
              )
              .await;
@@ -1176,10 +1180,10 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
 +        if session.as_of.is_some() && grant.is_none() {
 +            return Err(BrainError::Auth("missing signed as_of grant".to_owned()).into());
 +        }
-         // Time-bounded sessions do not lease hands: a hand has shell and
-         // network access outside the Code Mode cutoff boundary.
-         let hands_token = if session.as_of.is_some() {
-@@ -2821,7 +2821,7 @@ impl SessionRuntime {
+         // On a 1:1 DM with a named Slack bot, also mint a pure-bot Code Mode
+         // token so the agent can explicitly run a cell with the bot's own
+         // shared credentials when the user's personal credentials conflict.
+@@ -2909,7 +2909,7 @@ impl SessionRuntime {
              requester,
              thread_key: thread_key.as_str().to_owned(),
              execution_id: execution_id.to_owned(),
@@ -1188,7 +1192,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
              as_of: as_of.map(ToOwned::to_owned),
          };
          match signer.sign(&grant, unix_now_secs()) {
-@@ -6752,18 +6752,12 @@ fn tool_host_tool_filter_from_spec(
+@@ -6897,18 +6897,12 @@ fn tool_host_tool_filter_from_spec(
      capabilities: &SessionSandboxCapabilities,
  ) -> ToolHostToolFilter {
      apply_sandbox_capabilities(&mut spec, capabilities);
@@ -1212,7 +1216,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
  }
  
  fn scope_repo_cache_mounts_to_public(spec: &mut SandboxSpec) {
-@@ -7968,24 +7962,6 @@ fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
+@@ -8113,24 +8107,6 @@ fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
      Some(section)
  }
  
@@ -1237,7 +1241,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
  fn unix_now_secs() -> i64 {
      std::time::SystemTime::now()
          .duration_since(std::time::UNIX_EPOCH)
-@@ -8435,6 +8411,10 @@ mod tests {
+@@ -8580,6 +8556,10 @@ mod tests {
      /// A runtime whose store is a lazy pool: it never connects, so tests that
      /// exercise only brain paths work without Postgres.
      fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
@@ -1248,7 +1252,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
          let pool =
              sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
                  .expect("create lazy pool");
-@@ -8445,7 +8425,7 @@ mod tests {
+@@ -8590,7 +8570,7 @@ mod tests {
                      SandboxStatus::Running,
                      Vec::new(),
                  )),
@@ -1257,7 +1261,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
              ),
              crate::adoption_tests::AdmissionProbeRegistrar,
          )
-@@ -8603,9 +8583,13 @@ mod tests {
+@@ -8748,9 +8728,13 @@ mod tests {
          );
  
          let (private, public) = testing::pair();
@@ -1274,7 +1278,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
          let execution = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
-@@ -8618,6 +8602,7 @@ mod tests {
+@@ -8763,6 +8747,7 @@ mod tests {
              .unwrap()
              .verify(token)
              .expect("the token verifies with the public key");
@@ -1282,7 +1286,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
          assert_eq!(claims.sub, "prn_test");
          assert_eq!(claims.thread_key, thread_key.as_str());
          assert_eq!(claims.execution_id, execution.execution_id);
-@@ -9193,23 +9178,6 @@ mod tests {
+@@ -9350,23 +9335,6 @@ mod tests {
          assert_eq!(override_exec.metadata["reasoning"], json!("low"));
      }
  
@@ -1306,7 +1310,7 @@ index 8ef77c1e6cd6bbf96107cd16ce74adf0309da861..e4fd45e23e5a6c23b759196edbff1c51
      #[tokio::test]
      async fn nanocode_execute_rejects_input_that_is_not_one_line() {
          let fake_brain = crate::fake_brain::FakeBrain::start().await;
-@@ -9708,8 +9676,8 @@ mod tests {
+@@ -9865,8 +9833,8 @@ mod tests {
  
          let filter = tool_host_tool_filter_from_spec(spec, &capabilities);
  

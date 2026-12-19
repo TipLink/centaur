@@ -18,7 +18,7 @@ index c2cab8af1c469e6cb1d324d6a0cee2e631a05083..9290e59e87d4986a8a221c36cf99b45e
              body["code"] = json!("bot_access_denied");
          }
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index dbbc2d5a669e12025e41694fac92a020f7d0912e..dad12503292bccab97b1ce01e0709d12367ad10a 100644
+index 9dfcae7579314df4155032d9a53ccb52cd6797c0..d9775abdf16be0d369453cf349461324878f183c 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -163,6 +163,77 @@ mod tests {
@@ -100,10 +100,10 @@ index dbbc2d5a669e12025e41694fac92a020f7d0912e..dad12503292bccab97b1ce01e0709d12
      async fn metrics_endpoint_renders_http_request_metrics() {
          let pool =
 diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
-index 896802bbbda9d6b196d82098f19e987beb3e0141..65a4cfae325b9fc619d59f0eb4890455de546538 100644
+index 3810923f9ffe83792c8db163dd714b8b94a1a0aa..63ee1419cb1b669fac3ff94a31285c281f4d80ef 100644
 --- a/crates/centaur-session-sqlx/src/lib.rs
 +++ b/crates/centaur-session-sqlx/src/lib.rs
-@@ -498,8 +498,7 @@ impl PgSessionStore {
+@@ -539,8 +539,7 @@ impl PgSessionStore {
          request: Value,
      ) -> Result<CreateExecutionResult, SessionStoreError> {
          let execution_id = prefixed_id("exe");
@@ -113,7 +113,7 @@ index 896802bbbda9d6b196d82098f19e987beb3e0141..65a4cfae325b9fc619d59f0eb4890455
              insert into session_executions
                  (execution_id, thread_key, idempotency_key, status, metadata, request)
              values ($1, $2, $3, $4, $5, $6)
-@@ -523,18 +522,38 @@ impl PgSessionStore {
+@@ -564,18 +563,38 @@ impl PgSessionStore {
                  updated_at,
                  started_at,
                  completed_at
@@ -164,7 +164,7 @@ index 896802bbbda9d6b196d82098f19e987beb3e0141..65a4cfae325b9fc619d59f0eb4890455
      }
  
      pub async fn execution_request(&self, execution_id: &str) -> Result<Value, SessionStoreError> {
-@@ -2850,6 +2869,15 @@ mod tests {
+@@ -2891,6 +2910,15 @@ mod tests {
              .await
              .expect("replay idempotent execution request");
  
@@ -819,10 +819,10 @@ index 53077325a1a3e60987c168051aa324c5a8b97e7e..de8bd715680dfa2149fb7831d07790df
     * Called, and awaited, when the execution's events show that the harness in
     * sandbox `sandboxId` took the execute input and completed a turn on it
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 782521faf49eebdf86a03efeb390a0f7ed8e0725..4587f8a3dd5540922cb63070ca3baa02f85336a1 100644
+index c472292576a2b82545d1b48a6ae2d7f6ebc1d63e..7742e5d3bb569f9b5d353fa56a050f622c2cbf70 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-@@ -2718,7 +2718,7 @@ describe('slackbotv2', () => {
+@@ -2741,7 +2741,7 @@ describe('slackbotv2', () => {
      expect(codexApi.appends).toHaveLength(3)
      expect(codexApi.executes).toHaveLength(1)
  
@@ -831,7 +831,7 @@ index 782521faf49eebdf86a03efeb390a0f7ed8e0725..4587f8a3dd5540922cb63070ca3baa02
      await firstMention.finished()
    })
  
-@@ -2971,6 +2971,34 @@ describe('slackbotv2', () => {
+@@ -2994,6 +2994,34 @@ describe('slackbotv2', () => {
      )
    })
  
@@ -866,7 +866,7 @@ index 782521faf49eebdf86a03efeb390a0f7ed8e0725..4587f8a3dd5540922cb63070ca3baa02
    it('finishes the render obligation without a duplicate reply when a failed stop succeeds on cleanup', async () => {
      const sharedState = createMemoryState()
      await sharedState.connect()
-@@ -4298,7 +4326,7 @@ describe('slackbotv2', () => {
+@@ -4321,7 +4349,7 @@ describe('slackbotv2', () => {
      )
      await waitFor(() => codexApi.eventRequests.length === 1)
      await waitFor(() => codexApi.streamCount === 1)
@@ -875,7 +875,7 @@ index 782521faf49eebdf86a03efeb390a0f7ed8e0725..4587f8a3dd5540922cb63070ca3baa02
      await Promise.all(waits)
      expect(
        slackApi.calls
-@@ -5273,6 +5301,189 @@ describe('slackbotv2', () => {
+@@ -5296,6 +5324,189 @@ describe('slackbotv2', () => {
      // Five failing passes with backoff take several seconds.
    }, 15_000)
  

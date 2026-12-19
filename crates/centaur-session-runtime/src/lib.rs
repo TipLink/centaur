@@ -1030,6 +1030,53 @@ impl SessionRuntime {
         Ok(self.store.get_session(thread_key).await?)
     }
 
+    /// Load the persisted JSON metadata for a session.
+    pub async fn session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Value, SessionRuntimeError> {
+        Ok(self.store.get_session_metadata(thread_key).await?)
+    }
+
+    /// Merge top-level fields into a session's persisted JSON metadata.
+    pub async fn merge_session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+        patch: &Value,
+    ) -> Result<(), SessionRuntimeError> {
+        Ok(self.store.merge_session_metadata(thread_key, patch).await?)
+    }
+
+    /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
+    pub async fn brain_thread_status(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<brain::ThreadStatus, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain.thread_status(thread_key).await?)
+    }
+
+    /// Open a `nanocode` thread's event stream from `centaur-brain`.
+    pub async fn brain_events(
+        &self,
+        thread_key: &ThreadKey,
+        after_event_id: i64,
+        execution_id: Option<&str>,
+    ) -> Result<brain::BrainEventStream, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain
+            .events(thread_key, after_event_id, execution_id)
+            .await?)
+    }
+
     /// Whether the named principal still owns this nanocode session and its
     /// brain is running this exact execution.
     pub async fn brain_turn_active(
@@ -2750,6 +2797,21 @@ impl SessionRuntime {
                 input_line = parsed;
             }
         }
+        // On a 1:1 DM with a named Slack bot, also mint a pure-bot Code Mode
+        // token so the agent can explicitly run a cell with the bot's own
+        // shared credentials when the user's personal credentials conflict.
+        let bot_grant = match fallback_principal {
+            Some(bot_principal) => {
+                self.brain_bot_tool_token(
+                    thread_key,
+                    bot_principal,
+                    &request_id,
+                    session.as_of.as_deref(),
+                )
+                .await
+            }
+            None => None,
+        };
         // Time-bounded sessions do not lease hands: a hand has shell and
         // network access outside the Code Mode cutoff boundary.
         let hands_token = if session.as_of.is_some() {
@@ -2778,6 +2840,7 @@ impl SessionRuntime {
                 false,
                 None,
                 grant.as_ref().map(|(token, _)| token.as_str()),
+                bot_grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
                 input.metadata.as_ref(),
@@ -2886,6 +2949,31 @@ impl SessionRuntime {
                 .bot_config(slug)
                 .await
                 .map(|cfg| cfg.map(|c| (c, true)))
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load config for bot {slug:?}: {error}"
+                    ))
+                });
+        }
+        if thread_key.as_str().starts_with("mcp-subagent:")
+            && let Ok(metadata) = self.store.get_session_metadata(thread_key).await
+            && let Some(slug) = metadata
+                .get("bot_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return source
+                .bot_config(slug)
+                .await
+                .map(|cfg| {
+                    cfg.map(|mut c| {
+                        // MCP subagents always run strictly under the caller's
+                        // principal — never layer the bot's own principal.
+                        c.principal_id = None;
+                        (c, true)
+                    })
+                })
                 .map_err(|error| {
                     SessionRuntimeError::SystemPrompt(format!(
                         "failed to load config for bot {slug:?}: {error}"
@@ -3045,6 +3133,62 @@ impl SessionRuntime {
                     thread_key = %thread_key,
                     %error,
                     "signing the Code Mode turn token failed; the turn runs without tools"
+                );
+                None
+            }
+        }
+    }
+
+    /// Mint an alternate Code Mode token bound strictly to a named Slack bot's
+    /// principal (no fallback or requester), for 1:1 DMs where the primary
+    /// token is the user's `slack_dm` principal.
+    async fn brain_bot_tool_token(
+        &self,
+        thread_key: &ThreadKey,
+        bot_principal: &str,
+        execution_id: &str,
+        as_of: Option<&str>,
+    ) -> Option<(String, TurnGrant)> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let bot_principal = bot_principal.trim();
+        if bot_principal.is_empty() {
+            return None;
+        }
+        let policy = match self
+            .resolve_tool_host_call_policy_with_fallback(bot_principal, None)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_bot_tool_policy_failed",
+                    thread_key = %thread_key,
+                    principal_id = bot_principal,
+                    %error,
+                    "resolving the bot Code Mode tool policy failed; bot credential mode unavailable"
+                );
+                return None;
+            }
+        };
+        let grant = TurnGrant {
+            principal: bot_principal.to_owned(),
+            fallback_principal: None,
+            requester: None,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: policy.tool_filter().clone(),
+            as_of: as_of.map(ToOwned::to_owned),
+        };
+        match signer.sign(&grant, unix_now_secs()) {
+            Ok((token, _)) => Some((token, grant)),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_bot_tool_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the bot Code Mode turn token failed; bot credential mode unavailable"
                 );
                 None
             }
@@ -3216,6 +3360,7 @@ impl SessionRuntime {
                     input_line,
                     true,
                     requester.as_deref(),
+                    None,
                     None,
                     None,
                     None,
@@ -9367,12 +9512,23 @@ mod tests {
             .expect("verify dm token");
         assert_eq!(dm_claims.principal(), "prn_user_dm");
         assert_eq!(dm_claims.fallback_principal.as_deref(), Some("prn_bot_ea"));
+        let dm_bot_claims = verifier
+            .verify(
+                turns[0].body["bot_tool_token"]
+                    .as_str()
+                    .expect("dm bot token"),
+            )
+            .expect("verify dm bot token");
+        assert_eq!(dm_bot_claims.principal(), "prn_bot_ea");
+        assert_eq!(dm_bot_claims.fallback_principal, None);
+        assert_eq!(dm_bot_claims.requester, None);
 
         let ch_claims = verifier
             .verify(turns[1].body["tool_token"].as_str().expect("channel token"))
             .expect("verify channel token");
         assert_eq!(ch_claims.principal(), "prn_bot_ea");
         assert_eq!(ch_claims.fallback_principal, None);
+        assert!(turns[1].body.get("bot_tool_token").is_none());
 
         let bot_only_claims = verifier
             .verify(
@@ -9383,6 +9539,7 @@ mod tests {
             .expect("verify bot-only token");
         assert_eq!(bot_only_claims.principal(), "prn_bot_ea");
         assert_eq!(bot_only_claims.fallback_principal, None);
+        assert!(turns[2].body.get("bot_tool_token").is_none());
     }
 
     #[tokio::test]

@@ -241,6 +241,7 @@ mod tests {
                 id: 1,
                 name: "sandbox-verified".to_owned(),
                 principal_id: Some(1),
+                labels: json!({}),
             }),
             claims,
         }

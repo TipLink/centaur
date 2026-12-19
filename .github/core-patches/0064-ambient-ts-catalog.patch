@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
-index 9eb842cf2825d72ce09a556409d4a71c17c93f12..658c132b1795304c2dddbc1d28bc9ce4c65923df 100644
+index ba11e44d48a503a9a093e532a29ab0c2e8fe54ec..3f8c18e0d52a2f5e0e59e5e3321c80e268061a04 100644
 --- a/crates/centaur-brain/src/codemode.rs
 +++ b/crates/centaur-brain/src/codemode.rs
 @@ -22,8 +22,8 @@ use centaur_codemode_protocol::{
@@ -13,7 +13,7 @@ index 9eb842cf2825d72ce09a556409d4a71c17c93f12..658c132b1795304c2dddbc1d28bc9ce4
      },
  };
  use nanocode::{
-@@ -39,6 +39,9 @@ use crate::http::{self, Reply};
+@@ -41,6 +41,9 @@ use crate::http::{self, Reply};
  
  /// Search and load answer from the executor's catalog.
  const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
@@ -23,7 +23,7 @@ index 9eb842cf2825d72ce09a556409d4a71c17c93f12..658c132b1795304c2dddbc1d28bc9ce4
  /// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
  const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
  use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
-@@ -169,6 +172,53 @@ impl CodeMode {
+@@ -191,6 +194,53 @@ impl CodeMode {
          })
      }
  
@@ -77,7 +77,7 @@ index 9eb842cf2825d72ce09a556409d4a71c17c93f12..658c132b1795304c2dddbc1d28bc9ce4
      /// The three tools, bound to one thread. `log` is the thread's session
      /// log: a call reads the running turn from it and uses the token stored
      /// in that turn's own record, never another turn's. When `hands` is
-@@ -676,7 +726,7 @@ pub(crate) mod tests {
+@@ -765,7 +815,7 @@ pub(crate) mod tests {
          format!("http://{address}/")
      }
  
@@ -86,7 +86,7 @@ index 9eb842cf2825d72ce09a556409d4a71c17c93f12..658c132b1795304c2dddbc1d28bc9ce4
          Arc::new(
              CodeMode::new(
                  Endpoints {
-@@ -1164,6 +1214,108 @@ pub(crate) mod tests {
+@@ -1415,6 +1465,108 @@ pub(crate) mod tests {
          );
      }
  
@@ -293,7 +293,7 @@ index 98dbf9adedda470e9bd91c47f5489994f28b36cf..3c96d94e6f0f8437ae6466858d57991d
              sessions,
              allowed_slack_channels: args.allowed_slack_channels,
 diff --git a/crates/centaur-brain/src/prompt.rs b/crates/centaur-brain/src/prompt.rs
-index 50bdbaa2a2dc7e9f6fa4904c968e1914191ac7cd..9038458e74f5efdd2ae04b2374a8bba02a941a17 100644
+index bfa7e25d7775498352cff16b13b21b1145aece36..4d63fc2fcd98383f354a49ec13bf0545d8853a4a 100644
 --- a/crates/centaur-brain/src/prompt.rs
 +++ b/crates/centaur-brain/src/prompt.rs
 @@ -2,10 +2,11 @@
@@ -358,11 +358,11 @@ index 50bdbaa2a2dc7e9f6fa4904c968e1914191ac7cd..9038458e74f5efdd2ae04b2374a8bba0
 +}
 +
  /// The instructions for a thread.
- pub fn compose(custom: Option<&str>, hands: bool, as_of: Option<&str>) -> String {
-     let base = base(hands);
-@@ -132,4 +174,46 @@ mod tests {
+ pub fn compose(
+     custom: Option<&str>,
+@@ -160,4 +202,46 @@ mod tests {
          assert!(composed.contains("2025-06-15T00:00:00Z"));
-         assert!(!compose(None, false, None).contains("[Point-in-time cutoff]"));
+         assert!(!compose(None, false, None, false).contains("[Point-in-time cutoff]"));
      }
 +
 +    #[test]
@@ -386,7 +386,7 @@ index 50bdbaa2a2dc7e9f6fa4904c968e1914191ac7cd..9038458e74f5efdd2ae04b2374a8bba0
 +                false,
 +            )),
 +        );
-+        let composed = compose(full.as_deref(), true, None);
++        let composed = compose(full.as_deref(), true, None, false);
 +        let tools_idx = composed
 +            .find(centaur_codemode_protocol::tools::INSTRUCTIONS)
 +            .unwrap();
@@ -401,14 +401,14 @@ index 50bdbaa2a2dc7e9f6fa4904c968e1914191ac7cd..9038458e74f5efdd2ae04b2374a8bba0
 +            Some("Custom"),
 +            Some(catalog("// tools.demo — Demo: ping\n", true)),
 +        );
-+        let index_composed = compose(index.as_deref(), false, None);
++        let index_composed = compose(index.as_deref(), false, None, false);
 +        assert!(index_composed.contains("[Available connectors]\nFunction index only"));
 +        assert!(index_composed.contains("// tools.demo — Demo: ping"));
 +        assert!(index_composed.ends_with("```\n\n---\n\nCustom"));
 +    }
  }
 diff --git a/crates/centaur-brain/src/prompts/base.md b/crates/centaur-brain/src/prompts/base.md
-index 51d130f8201f97d1d01076e5c88b887d876fc66a..500074d7742ca3ac66c29f76a3a3be80ee76acd3 100644
+index 869466b27d08cf0d4277c052dcbce196e58a8202..0f405c6594b7916bafbb6bfc049848972805ab07 100644
 --- a/crates/centaur-brain/src/prompts/base.md
 +++ b/crates/centaur-brain/src/prompts/base.md
 @@ -32,7 +32,7 @@
@@ -421,7 +421,7 @@ index 51d130f8201f97d1d01076e5c88b887d876fc66a..500074d7742ca3ac66c29f76a3a3be80
  |Credentials are injected outside the cell. Never put keys in a cell. Each cell gets an isolated temporary directory for connector file operations (such as downloads, uploads, and chart rendering); files are deleted when the cell ends, so chain producer and uploader calls in the same cell.
  |Do not post replies with `slack.send_message`, `discord.post_message`, `linear.add_comment`, or similar functions unless explicitly asked. When the chat-surface note says Centaur delivers or posts your reply, it does so itself.
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462faec1c247e2 100644
+index c9f8c7177f928c01705f5c1c7c2c5ae08d4f7c88..4dda10286cf87ffe053730e0eac74af58b04114c 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -34,6 +34,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -467,7 +467,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
          match resolved {
              Ok(resolved) => Ok(ThreadRef {
                  key: thread_key,
-@@ -211,12 +220,10 @@ async fn submit(
+@@ -217,12 +226,10 @@ async fn submit(
      } else {
          verified_hands_token(&state, &thread_key, request.hands_token.as_deref())
      };
@@ -484,7 +484,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
          Ok(thread) => thread,
          Err(response) => return *response,
      };
-@@ -537,15 +544,7 @@ mod tests {
+@@ -544,15 +551,7 @@ mod tests {
      ) -> Brain {
          let (private, public) = keys::pair();
          let (commands, receiver) = mpsc::unbounded_channel();
@@ -501,7 +501,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
          worker::spawn(
              worker::Config {
                  hands,
-@@ -558,7 +557,7 @@ mod tests {
+@@ -565,7 +564,7 @@ mod tests {
                  anthropic_base_url: Some(model_url.into()),
                  anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
                  gemini_base_url: Some(model_url.into()),
@@ -510,7 +510,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
                  activity_events: None,
                  tracer,
                  capture_transcripts: false,
-@@ -570,6 +569,7 @@ mod tests {
+@@ -577,6 +576,7 @@ mod tests {
          let sessions = SessionIds::new(None).unwrap();
          let state = AppState {
              allowed_slack_channels: None,
@@ -518,7 +518,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
              commands,
              sessions: sessions.clone(),
              verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
-@@ -655,8 +655,8 @@ mod tests {
+@@ -662,8 +662,8 @@ mod tests {
  
      /// A hands token is verified for the `centaur-hands` audience and its
      /// claims are kept with the token; an unverifiable one is dropped.
@@ -529,7 +529,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
          let (private, public) = keys::pair();
          let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
          let grant = TurnGrant {
-@@ -672,6 +672,7 @@ mod tests {
+@@ -679,6 +679,7 @@ mod tests {
          let (commands, _receiver) = mpsc::unbounded_channel();
          let state = AppState {
              allowed_slack_channels: None,
@@ -537,7 +537,7 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
              commands,
              sessions: SessionIds::new(None).unwrap(),
              verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
-@@ -2542,4 +2543,180 @@ mod tests {
+@@ -2905,4 +2906,735 @@ mod tests {
              );
          }
      }
@@ -717,6 +717,561 @@ index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462fae
 +        );
 +        assert_eq!(latest_instructions(), rolling_t1);
 +    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn postgres_sqlstore_to_sqlgates_cutover_and_restart_safety() {
++        use nanocode::{
++            backend::Prompt,
++            durability::{Sql, SqlStatement},
++            session_host::{SessionLog, Submission, TurnState},
++        };
++        use nanocode_store_sql::{PgOptions, PgPool, PgSql};
++        use serde_json::value::to_raw_value;
++        use sqlx::{Connection as _, PgConnection};
++
++        let Ok(admin_base_url) = std::env::var("BRAIN_TEST_POSTGRES_ADMIN_URL") else {
++            eprintln!(
++                "skipping: set BRAIN_TEST_POSTGRES_ADMIN_URL to verify Postgres SqlStore -> SqlGates cutover"
++            );
++            return;
++        };
++
++        let db_name = format!("centaur_brain_cutover_{}", uuid::Uuid::now_v7().simple());
++        {
++            let mut admin = PgConnection::connect(&admin_base_url).await.unwrap();
++            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
++                .execute(&mut admin)
++                .await
++                .unwrap();
++            admin.close().await.unwrap();
++        }
++
++        let mut admin_url = url::Url::parse(&admin_base_url).unwrap();
++        admin_url.set_path(&format!("/{db_name}"));
++        admin_url.set_query(None);
++        let mut brain_url = admin_url.clone();
++        brain_url.set_username("centaur_brain").unwrap();
++        brain_url.set_password(Some("cutover-test-pw")).unwrap();
++        let admin_url = admin_url.to_string();
++        let brain_url = brain_url.to_string();
++
++        // 1. Apply centaur-brain's production schema & least-privileged `centaur_brain` role.
++        crate::migrate::run(&admin_url, Some(&brain_url))
++            .await
++            .expect("centaur-brain migrate must succeed on Postgres 16");
++
++        let thread_a = "slack:TPROD:CGREGS:1700000001.000100";
++        let sess_a = uuid::Uuid::now_v7().to_string();
++        let thread_b = "slack:TPROD:CGREGS:1700000002.000200";
++        let sess_b = uuid::Uuid::now_v7().to_string();
++        let thread_c = "slack:TPROD:CGREGS:1700000003.000300";
++        let sess_c = uuid::Uuid::now_v7().to_string();
++
++        // 2. Connect strictly as `centaur_brain` (search_path = nanocode, no public access)
++        // and pre-seed 0044's exact SqlStore tables + SessionLog + legacy nanocode_log +
++        // #gregs-summoning-circle threads.
++        {
++            let mut conn = PgConnection::connect(&brain_url).await.unwrap();
++            for (tkey, sid) in [
++                (thread_a, &sess_a),
++                (thread_b, &sess_b),
++                (thread_c, &sess_c),
++            ] {
++                sqlx::query(
++                    "INSERT INTO nanocode.thread_sessions (thread_key, session_id, system_prompt) \
++                     VALUES ($1, $2, 'Keep answers crisp.')",
++                )
++                .bind(tkey)
++                .bind(sid)
++                .execute(&mut conn)
++                .await
++                .unwrap();
++            }
++            conn.close().await.unwrap();
++        }
++        let seed_brain_url = brain_url.clone();
++        let seed_sess_a = sess_a.clone();
++        let seed_sess_b = sess_b.clone();
++        let seed_sess_c = sess_c.clone();
++        let thread_a_old_seq = tokio::task::spawn_blocking(move || {
++            nanocode_executor::Builder::new_multi_thread()
++                .enable_all()
++                .build()
++                .unwrap()
++                .block_on(async move {
++                    let pool = PgPool::new(PgOptions::parse(&seed_brain_url).unwrap(), 2);
++                    let pg = PgSql::reading(pool.clone(), pool);
++                    let migrated = SessionLog::migrate(&pg).await.unwrap();
++
++                    let ddl = [
++                        "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
++                        "INSERT INTO nanocode_formats (component, version) VALUES ('records', 4) ON CONFLICT (component) DO UPDATE SET version = EXCLUDED.version",
++                        "CREATE TABLE IF NOT EXISTS states (id TEXT PRIMARY KEY, revision TEXT NOT NULL, payload TEXT NOT NULL, ord BIGINT GENERATED BY DEFAULT AS IDENTITY)",
++                        "CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, owner TEXT NOT NULL, fence TEXT NOT NULL, revision TEXT, expires BIGINT)",
++                        "CREATE TABLE IF NOT EXISTS records (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, key TEXT NOT NULL UNIQUE, value TEXT NOT NULL, holder TEXT, orphaned BIGINT)",
++                        "CREATE INDEX IF NOT EXISTS records_holder ON records (holder) WHERE holder IS NOT NULL",
++                        "CREATE INDEX IF NOT EXISTS records_orphaned ON records (orphaned) WHERE orphaned IS NOT NULL",
++                        "CREATE TABLE IF NOT EXISTS state_records (record BIGINT NOT NULL, state_id TEXT NOT NULL, PRIMARY KEY (record, state_id))",
++                        "CREATE INDEX IF NOT EXISTS state_records_state ON state_records (state_id)",
++                        "CREATE TABLE IF NOT EXISTS nanocode_log (scope TEXT NOT NULL, seq BIGINT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (scope, seq))",
++                    ];
++                    let stmts: Vec<SqlStatement<'_>> = ddl
++                        .iter()
++                        .map(|sql| SqlStatement {
++                            sql,
++                            params: Vec::new(),
++                        })
++                        .collect();
++                    pg.transaction("seed_0044_sqlstore_schema", &stmts)
++                        .await
++                        .unwrap();
++
++                    for sid in [&seed_sess_a, &seed_sess_b] {
++                        pg.transaction(
++                            "seed_sqlstore_rows",
++                            &[
++                                SqlStatement {
++                                    sql: "INSERT INTO states (id, revision, payload) VALUES ($1::text, '1', '{\"legacy_sqlstore\":true}')",
++                                    params: vec![sid.as_str()],
++                                },
++                                SqlStatement {
++                                    sql: "INSERT INTO owners (id, owner, fence, revision) VALUES ($1::text, '', '1', '1')",
++                                    params: vec![sid.as_str()],
++                                },
++                            ],
++                        )
++                        .await
++                        .unwrap();
++                    }
++                    pg.transaction(
++                        "seed_records_and_legacy_log",
++                        &[
++                            SqlStatement {
++                                sql: "INSERT INTO records (id, key, value) VALUES (1, 'rec_gregs_1', '{\"turn\":1}')",
++                                params: Vec::new(),
++                            },
++                            SqlStatement {
++                                sql: "INSERT INTO state_records (record, state_id) VALUES (1, $1::text)",
++                                params: vec![seed_sess_a.as_str()],
++                            },
++                            SqlStatement {
++                                sql: "INSERT INTO nanocode_log (scope, seq, entry) VALUES ($1::text, 7, '{\"legacy\":true}')",
++                                params: vec![seed_sess_c.as_str()],
++                            },
++                        ],
++                    )
++                    .await
++                    .unwrap();
++
++                    // Seed Thread A's completed Turn 1 in 0044's SessionLog (gpt-6.3-astra / medium).
++                    let log_a =
++                        SessionLog::new(std::sync::Arc::new(pg), seed_sess_a.as_str(), &migrated);
++                    let sub = Submission {
++                        request_id: "exe_old_a1".into(),
++                        prompt: Prompt::new("old summoning circle message"),
++                        hand: None,
++                        metadata: to_raw_value(&json!({
++                            "thread_key": thread_a,
++                            "session": {
++                                "model": {"backend": "codex", "model": "gpt-6.3-astra"},
++                                "thinking": "medium",
++                                "service_tier": "standard"
++                            }
++                        }))
++                        .unwrap(),
++                    };
++                    log_a.submit(&sub).await.unwrap();
++                    let mut ok = serde_json::Map::new();
++                    ok.insert(
++                        "ok".into(),
++                        json!({"session_id": seed_sess_a, "model": "gpt-6.3-astra", "message": "old reply"}),
++                    );
++                    let (_, done_ev) = log_a
++                        .finish("exe_old_a1", TurnState::Completed, &ok)
++                        .await
++                        .unwrap()
++                        .unwrap();
++                    done_ev.seq
++                })
++        })
++        .await
++        .unwrap();
++
++        let (model_url, openai_bodies, claude_bodies, _) = multi_provider_server().await;
++        let (private_pem, public_pem) = keys::pair();
++
++        struct PgBrain {
++            brain: Brain,
++            server_task: tokio::task::JoinHandle<()>,
++            worker_join: Option<std::thread::JoinHandle<()>>,
++        }
++        impl PgBrain {
++            async fn shutdown(mut self) {
++                self.server_task.abort();
++                drop(self.brain);
++                if let Some(join) = self.worker_join.take() {
++                    let _ = tokio::task::spawn_blocking(move || join.join()).await;
++                }
++            }
++        }
++
++        let boot_brain = |db_url: String, model_url: String, priv_pem: String, pub_pem: String| async move {
++            let (commands, receiver) = mpsc::unbounded_channel();
++            let code_mode = std::sync::Arc::new(
++                crate::codemode::CodeMode::new(
++                    crate::codemode::Endpoints {
++                        executor_url: "http://127.0.0.1:1".into(),
++                    },
++                    tokio::runtime::Handle::current(),
++                )
++                .unwrap(),
++            );
++            let worker_join = worker::spawn(
++                worker::Config {
++                    hands: None,
++                    database_url: Some(db_url.clone()),
++                    default_model: "claude-sonnet-4-6".into(),
++                    thinking: "low".into(),
++                    codex_fast_models: Vec::new(),
++                    openai: worker::openai_client(Some(&model_url), worker::CodexAuthMode::ApiKey)
++                        .unwrap(),
++                    anthropic_base_url: Some(model_url.clone()),
++                    anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
++                    gemini_base_url: Some(model_url),
++                    code_mode: std::sync::Arc::clone(&code_mode),
++                    activity_events: None,
++                    tracer: None,
++                    capture_transcripts: false,
++                    capture_tool_traces: false,
++                },
++                receiver,
++            )
++            .unwrap();
++            let sessions = SessionIds::new(Some(&db_url)).unwrap();
++            let state = AppState {
++                allowed_slack_channels: None,
++                code_mode,
++                commands,
++                sessions: sessions.clone(),
++                verifier: TurnTokenVerifier::from_pem(pub_pem.as_bytes()).unwrap(),
++                hands_verifier: TurnTokenVerifier::from_pem_for(pub_pem.as_bytes(), HANDS_AUDIENCE)
++                    .unwrap(),
++            };
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let addr = listener.local_addr().unwrap();
++            let server_task = tokio::spawn(async move {
++                let _ = axum::serve(listener, router(state)).await;
++            });
++            PgBrain {
++                brain: Brain {
++                    url: format!("http://{addr}"),
++                    signer: TurnTokenSigner::from_pem(priv_pem.as_bytes()).unwrap(),
++                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
++                    sessions,
++                },
++                server_task,
++                worker_join: Some(worker_join),
++            }
++        };
++
++        // 3a. Boot rebased SqlGates centaur-brain against the 0044-seeded Postgres 16 DB.
++        let pg_brain1 = boot_brain(
++            brain_url.clone(),
++            model_url.clone(),
++            private_pem.clone(),
++            public_pem.clone(),
++        )
++        .await;
++
++        // Wait until worker finishes open_storage() migrations by querying a status route.
++        let status_resp = pg_brain1
++            .brain
++            .client
++            .get(format!(
++                "{}/v1/threads/{}",
++                pg_brain1.brain.url,
++                urlencoding::encode(thread_a)
++            ))
++            .header(AUTHORIZATION, pg_brain1.brain.auth_header(thread_a))
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(status_resp.status(), 200);
++
++        {
++            let mut conn = PgConnection::connect(&brain_url).await.unwrap();
++            let tables: Vec<(String,)> = sqlx::query_as(
++                "SELECT relname::text FROM pg_class \
++                 WHERE relnamespace = to_regnamespace('nanocode') AND relkind = 'r'",
++            )
++            .fetch_all(&mut conn)
++            .await
++            .unwrap();
++            let names: std::collections::HashSet<String> =
++                tables.into_iter().map(|(n,)| n).collect();
++            for expected in [
++                "states",
++                "owners",
++                "records",
++                "state_records",
++                "centaur_session_summaries",
++                "centaur_turn_restarts",
++            ] {
++                assert!(
++                    names.contains(expected),
++                    "missing table {expected}: {names:?}"
++                );
++            }
++            assert!(
++                names.iter().any(|n| n.starts_with("mws_log")),
++                "expected SqlGates mws_log* tables in nanocode schema: {names:?}"
++            );
++            let components: Vec<(String,)> =
++                sqlx::query_as("SELECT component FROM nanocode_formats ORDER BY component")
++                    .fetch_all(&mut conn)
++                    .await
++                    .unwrap();
++            let comp_names: Vec<String> = components.into_iter().map(|(c,)| c).collect();
++            assert!(comp_names.contains(&"records".to_owned()), "{comp_names:?}");
++            assert!(
++                comp_names.contains(&"session_log".to_owned()),
++                "{comp_names:?}"
++            );
++            assert!(
++                comp_names.contains(&"gatelog_log".to_owned()),
++                "{comp_names:?}"
++            );
++            conn.close().await.unwrap();
++        }
++
++        // 3b. Reply to all three pre-existing #gregs-summoning-circle threads:
++        // Thread A (0044 SqlStore + SessionLog): recovers gpt-6.3-astra / medium from log_turns.
++        let (tok_a, _) = pg_brain1.brain.token(thread_a, now());
++        let (st_a, body_a) = pg_brain1
++            .brain
++            .submit_body(
++                thread_a,
++                json!({
++                    "request_id": "exe_reply_a2",
++                    "tool_token": tok_a,
++                    "input_line": {
++                        "type": "user",
++                        "message": {"content": [{"type": "text", "text": "reply in old 0044 summoning circle thread"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_a, 200, "{body_a}");
++        assert_eq!(body_a["model"], "gpt-6.3-astra");
++        assert_eq!(body_a["reasoning"], "medium");
++        let sse_a = events(&pg_brain1.brain, thread_a, "exe_reply_a2").await;
++        assert!(sse_a.contains("Deep Astra reply."), "{sse_a}");
++        let min_id_a = sse_a
++            .lines()
++            .filter_map(|l| l.strip_prefix("id: "))
++            .filter_map(|s| s.trim().parse::<u64>().ok())
++            .min()
++            .unwrap();
++        assert!(
++            min_id_a > thread_a_old_seq * crate::projector::EVENTS_PER_ENTRY,
++            "new event id {min_id_a} must exceed 0044 Turn 1 seq {thread_a_old_seq}"
++        );
++
++        // Thread B (0044 SqlStore + thread_sessions only, no log_turns): opens cleanly without crashing.
++        let (tok_b, _) = pg_brain1.brain.token(thread_b, now());
++        let (st_b, body_b) = pg_brain1
++            .brain
++            .submit_body(
++                thread_b,
++                json!({
++                    "request_id": "exe_reply_b1",
++                    "tool_token": tok_b,
++                    "input_line": {
++                        "type": "user",
++                        "message": {"content": [{"type": "text", "text": "reply in sqlstore-only thread"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_b, 200, "{body_b}");
++        assert!(
++            events(&pg_brain1.brain, thread_b, "exe_reply_b1")
++                .await
++                .contains("Quick Claude reply.")
++        );
++
++        // Thread C (pre-0044 nanocode_log thread): seeds CUTOVER_SEQ_FLOOR (1 << 32).
++        let (tok_c, _) = pg_brain1.brain.token(thread_c, now());
++        let (st_c, body_c) = pg_brain1
++            .brain
++            .submit_body(
++                thread_c,
++                json!({
++                    "request_id": "exe_reply_c1",
++                    "tool_token": tok_c,
++                    "input_line": {
++                        "type": "user",
++                        "message": {"content": [{"type": "text", "text": "reply in pre-0044 nanocode_log thread"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_c, 200, "{body_c}");
++        let sse_c = events(&pg_brain1.brain, thread_c, "exe_reply_c1").await;
++        assert!(sse_c.contains("Quick Claude reply."), "{sse_c}");
++        let min_id_c = sse_c
++            .lines()
++            .filter_map(|l| l.strip_prefix("id: "))
++            .filter_map(|s| s.trim().parse::<u64>().ok())
++            .min()
++            .unwrap();
++        assert!(
++            min_id_c >= (1_u64 << 32) * crate::projector::EVENTS_PER_ENTRY,
++            "cutover event id {min_id_c} must exceed CUTOVER_SEQ_FLOOR"
++        );
++
++        // 3c. New thread create, checkpoint, pod restart, resume, cross-provider switch,
++        // second pod restart, and resume in SqlGates.
++        let thread_d = "slack:TPROD:CGREGS:1700000004.000400";
++        let (tok_d, _) = pg_brain1.brain.token(thread_d, now());
++        let (st_d1, body_d1) = pg_brain1
++            .brain
++            .submit_body(
++                thread_d,
++                json!({
++                    "request_id": "exe_d1",
++                    "tool_token": tok_d,
++                    "input_line": {
++                        "type": "user",
++                        "model": "claude-sonnet-4-6",
++                        "reasoning": "low",
++                        "message": {"content": [{"type": "text", "text": "remember codeword cobalt-77"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_d1, 200, "{body_d1}");
++        assert!(
++            events(&pg_brain1.brain, thread_d, "exe_d1")
++                .await
++                .contains("Quick Claude reply.")
++        );
++
++        // Simulate pod restart #1 -> Brain #2 boots against the same Postgres 16 DB.
++        pg_brain1.shutdown().await;
++        let pg_brain2 = boot_brain(
++            brain_url.clone(),
++            model_url.clone(),
++            private_pem.clone(),
++            public_pem.clone(),
++        )
++        .await;
++
++        let (tok_d2, _) = pg_brain2.brain.token(thread_d, now());
++        let (st_d2, body_d2) = pg_brain2
++            .brain
++            .submit_body(
++                thread_d,
++                json!({
++                    "request_id": "exe_d2",
++                    "tool_token": tok_d2,
++                    "input_line": {
++                        "type": "user",
++                        "message": {"content": [{"type": "text", "text": "what was my codeword?"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_d2, 200, "{body_d2}");
++        assert_eq!(body_d2["model"], "claude-sonnet-4-6");
++        assert!(
++            events(&pg_brain2.brain, thread_d, "exe_d2")
++                .await
++                .contains("Quick Claude reply.")
++        );
++        {
++            let claude_seen = claude_bodies.lock().unwrap();
++            let latest_claude = claude_seen.last().unwrap().to_string();
++            assert!(
++                latest_claude.contains("remember codeword cobalt-77")
++                    && latest_claude.contains("Quick Claude reply."),
++                "resumed SqlGates Claude turn after restart must include Turn 1 history: {latest_claude}"
++            );
++        }
++
++        // Cross-provider escalation on Turn 3 -> gpt-6.3-astra / high.
++        let (tok_d3, _) = pg_brain2.brain.token(thread_d, now());
++        let (st_d3, body_d3) = pg_brain2
++            .brain
++            .submit_body(
++                thread_d,
++                json!({
++                    "request_id": "exe_d3",
++                    "tool_token": tok_d3,
++                    "input_line": {
++                        "type": "user",
++                        "model": "gpt-6.3-astra",
++                        "reasoning": "high",
++                        "message": {"content": [{"type": "text", "text": "deep dive on cobalt-77"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_d3, 200, "{body_d3}");
++        assert_eq!(body_d3["model"], "gpt-6.3-astra");
++        assert_eq!(body_d3["reasoning"], "high");
++        assert!(
++            events(&pg_brain2.brain, thread_d, "exe_d3")
++                .await
++                .contains("Deep Astra reply.")
++        );
++
++        // Simulate pod restart #2 -> Brain #3 resumes switched SqlGates Astra session.
++        pg_brain2.shutdown().await;
++        let pg_brain3 = boot_brain(
++            brain_url.clone(),
++            model_url.clone(),
++            private_pem,
++            public_pem,
++        )
++        .await;
++
++        let (tok_d4, _) = pg_brain3.brain.token(thread_d, now());
++        let (st_d4, body_d4) = pg_brain3
++            .brain
++            .submit_body(
++                thread_d,
++                json!({
++                    "request_id": "exe_d4",
++                    "tool_token": tok_d4,
++                    "input_line": {
++                        "type": "user",
++                        "message": {"content": [{"type": "text", "text": "continue after second restart"}]}
++                    }
++                }),
++            )
++            .await;
++        assert_eq!(st_d4, 200, "{body_d4}");
++        assert_eq!(body_d4["model"], "gpt-6.3-astra");
++        assert_eq!(body_d4["reasoning"], "high");
++        assert!(
++            events(&pg_brain3.brain, thread_d, "exe_d4")
++                .await
++                .contains("Deep Astra reply.")
++        );
++        {
++            let oai_seen = openai_bodies.lock().unwrap();
++            let latest_oai = oai_seen.last().unwrap().to_string();
++            assert!(
++                latest_oai.contains("remember codeword cobalt-77")
++                    && latest_oai.contains("deep dive on cobalt-77")
++                    && latest_oai.contains("Deep Astra reply."),
++                "resumed switched SqlGates Astra session after restart must preserve full transcript: {latest_oai}"
++            );
++        }
++
++        pg_brain3.shutdown().await;
++    }
  }
 diff --git a/crates/centaur-brain/src/sessions.rs b/crates/centaur-brain/src/sessions.rs
 index bb2304f87766e5c207c6ac879aece484b9fe190a..d132afdfecd0b75c78af09345fa2213990f192bb 100644
@@ -747,10 +1302,10 @@ index bb2304f87766e5c207c6ac879aece484b9fe190a..d132afdfecd0b75c78af09345fa22139
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct Resolved {
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899492d2912 100644
+index 4e9c5157dbc88c701f6e0fae41a63fa40b3ccb25..1e0814ffe9a16523251de26fae3b354893b2ad3c 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -97,8 +97,8 @@ pub struct Config {
+@@ -112,8 +112,8 @@ pub struct Config {
  pub struct ThreadRef {
      pub key: String,
      pub session_id: String,
@@ -761,7 +1316,7 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
      pub system_prompt: Option<String>,
  }
  
-@@ -365,7 +365,7 @@ impl ActiveSession {
+@@ -475,7 +475,7 @@ impl ActiveSession {
  struct Thread {
      session_id: String,
      thread_key: String,
@@ -770,7 +1325,7 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
      as_of: Option<String>,
      log: Arc<ThreadLog>,
      wake: watch::Sender<u64>,
-@@ -532,20 +532,26 @@ impl Brain {
+@@ -645,20 +645,26 @@ impl Brain {
              .filter(|s| !s.is_empty())
              .and_then(|s| s.parse::<Thinking>().ok());
          let as_of = tool_token.as_ref().and_then(|token| token.as_of.clone());
@@ -808,19 +1363,21 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
          let outcome = thread
              .submit(
                  request_id,
-@@ -600,9 +606,9 @@ impl Brain {
+@@ -715,8 +721,11 @@ impl Brain {
          if let Some(open) = self.open_thread(&session_id) {
              return Ok(Some(open));
          }
 -        let custom = prompt::custom(Some(system_prompt));
+-        let Some(opened) = self.open(&session_id, &thread.key, open, custom).await? else {
 +        let pinned_prompt = prompt::custom(Some(system_prompt));
-         let Some(thread) = self
--            .open(&session_id, &thread_ref.key, open, custom)
-+            .open(&session_id, &thread_ref.key, open, pinned_prompt)
-             .await?
-         else {
++        let Some(opened) = self
++            .open(&session_id, &thread.key, open, pinned_prompt)
++            .await?
++        else {
              return Ok(None);
-@@ -625,14 +631,14 @@ impl Brain {
+         };
+         let opened = Arc::new(opened);
+@@ -737,14 +746,14 @@ impl Brain {
              .cloned()
      }
  
@@ -835,9 +1392,9 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
 -        custom: Option<String>,
 +        pinned_prompt: Option<String>,
      ) -> Result<Option<Thread>, Error> {
-         if self.thread_logs.is_legacy(session_id).await? {
-             return Err(LegacySession.into());
-@@ -692,7 +698,7 @@ impl Brain {
+         let initial_as_of = match &open {
+             Open::Create { as_of, .. } => as_of.clone(),
+@@ -839,7 +848,7 @@ impl Brain {
                  session_model,
                  initial,
                  as_of.as_deref(),
@@ -846,7 +1403,7 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
                  Arc::clone(&log),
                  wake.clone(),
                  Arc::clone(&last_forwarded_seq),
-@@ -702,13 +708,13 @@ impl Brain {
+@@ -858,13 +867,13 @@ impl Brain {
          info!(
              session_id,
              active_session_id = %active.session_id,
@@ -862,7 +1419,7 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
              as_of,
              log,
              wake,
-@@ -729,7 +735,7 @@ impl Brain {
+@@ -885,7 +894,7 @@ impl Brain {
          session_model: ModelSelection,
          initial: InitialSettings,
          as_of: Option<&str>,
@@ -871,16 +1428,16 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
          log: Arc<ThreadLog>,
          wake: watch::Sender<u64>,
          last_forwarded_seq: Arc<AtomicU64>,
-@@ -807,7 +813,7 @@ impl Brain {
-             tools = tools.tool(hands.tool(execution));
+@@ -966,7 +975,7 @@ impl Brain {
          }
          let tools = tools.build()?;
--        let instructions: Arc<str> = prompt::compose(custom, hands_on, as_of).into();
-+        let instructions: Arc<str> = prompt::compose(pinned_prompt, hands_on, as_of).into();
+         let instructions: Arc<str> =
+-            prompt::compose(custom, hands_on, as_of, bot_credentials).into();
++            prompt::compose(pinned_prompt, hands_on, as_of, bot_credentials).into();
          let mut builder = Nanocode::builder()
-             .openai(CodexHarness::new(model_client).configure({
-                 let instructions = Arc::clone(&instructions);
-@@ -999,7 +1005,7 @@ impl Brain {
+             .openai(
+                 CodexHarness::new(model_client)
+@@ -1184,7 +1193,7 @@ impl Brain {
                  target_model.clone(),
                  target_initial,
                  thread.as_of.as_deref(),
@@ -890,7 +1447,7 @@ index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899
                  thread.wake.clone(),
                  Arc::clone(&thread.last_forwarded_seq),
 diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
-index 4e9304c9896ec091a7450ab95e4787d70ffaa632..c17e86496adaf58e902a4b73b9a57e75ec604b9d 100644
+index 3288b344fde4554567f15004bf487ef6d327d544..395182aa6e7d1cc569840fb0eb045b795cb0c62c 100644
 --- a/crates/centaur-codemode-protocol/src/tools.rs
 +++ b/crates/centaur-codemode-protocol/src/tools.rs
 @@ -18,14 +18,14 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
@@ -916,7 +1473,7 @@ index 4e9304c9896ec091a7450ab95e4787d70ffaa632..c17e86496adaf58e902a4b73b9a57e75
      "`await tools.<connector>.<function>(args)`, run independent calls together with ",
      "`Promise.all` or `Promise.allSettled` in one cell instead of several tool calls, ",
      "and `return` the JSON-serializable value you want back. `console.log` output is ",
-@@ -62,11 +62,11 @@ pub fn specs() -> Vec<ToolSpec> {
+@@ -102,11 +102,11 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
          ToolSpec {
              name: SEARCH,
              description: concat!(
@@ -933,7 +1490,7 @@ index 4e9304c9896ec091a7450ab95e4787d70ffaa632..c17e86496adaf58e902a4b73b9a57e75
              ),
              input_schema: json!({
                  "type": "object",
-@@ -86,8 +86,8 @@ pub fn specs() -> Vec<ToolSpec> {
+@@ -126,8 +126,8 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
          ToolSpec {
              name: LOAD,
              description: concat!(
@@ -944,7 +1501,7 @@ index 4e9304c9896ec091a7450ab95e4787d70ffaa632..c17e86496adaf58e902a4b73b9a57e75
              ),
              input_schema: json!({
                  "type": "object",
-@@ -97,7 +97,7 @@ pub fn specs() -> Vec<ToolSpec> {
+@@ -137,7 +137,7 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
                      "tool": {
                          "type": "string",
                          "minLength": 1,
@@ -1006,10 +1563,10 @@ index ac3c0b2bfd59726bdf1392eb814cf9822eb5df66..4b444489f60dfb17611e4ed641b519c7
      }
  }
 diff --git a/crates/centaur-codemode/src/catalog.rs b/crates/centaur-codemode/src/catalog.rs
-index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a211b6f73 100644
+index 0512f7ff21e405fff80b6558dfd16079c64eab8b..e3ab36a01549d5c730e8bae558c30bc9e941a839 100644
 --- a/crates/centaur-codemode/src/catalog.rs
 +++ b/crates/centaur-codemode/src/catalog.rs
-@@ -85,6 +85,10 @@ pub struct Connector {
+@@ -88,6 +88,10 @@ pub struct Connector {
      pub functions: Vec<Function>,
      /// `.d.ts` text for the module, with the `ctx` parameter removed.
      pub declarations: String,
@@ -1020,7 +1577,7 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
      /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
      #[serde(skip)]
      pub as_of: bool,
-@@ -105,6 +109,17 @@ pub struct Catalog {
+@@ -113,6 +117,17 @@ pub struct Catalog {
      pub deployment_policy: Policy,
  }
  
@@ -1036,9 +1593,9 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
 +}
 +
  impl Catalog {
-     /// Load every connector under `roots`. Later roots shadow earlier ones by
-     /// connector name, matching overlay order. `files` is whether the runner
-@@ -252,6 +267,54 @@ impl Catalog {
+     /// Load every non-MCP-only connector under `roots`. Later roots shadow
+     /// earlier ones by connector name, matching overlay order. `files` is
+@@ -272,6 +287,58 @@ impl Catalog {
              .find(|connector| connector.name == requested)
      }
  
@@ -1057,7 +1614,11 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
 +            let description = single_line_comment_text(&connector.description);
 +            format!("// tools.{} — {description}", connector.name)
 +        };
-+        let complete = self.visible(policy, require_as_of).all(|connector| {
++        let ambient_visible = || {
++            self.visible(policy, require_as_of)
++                .filter(|connector| !connector.mcp_only)
++        };
++        let complete = ambient_visible().all(|connector| {
 +            let title = header(connector);
 +            let needed = title.len() + 1 + connector.ambient_declarations.len();
 +            if needed > max_bytes.saturating_sub(ambient.len()) {
@@ -1070,7 +1631,7 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
 +        });
 +        if !complete {
 +            ambient.clear();
-+            for connector in self.visible(policy, require_as_of) {
++            for connector in ambient_visible() {
 +                let names = connector
 +                    .functions
 +                    .iter()
@@ -1093,7 +1654,7 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
      /// The brief an agent reads before writing a cell.
      pub fn brief(&self, policy: Option<&Policy>, require_as_of: bool) -> String {
          let mut out = String::new();
-@@ -439,6 +502,12 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
+@@ -459,6 +526,12 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
              "{name}.{function} always needs the files capability; tag its JSDoc `{REQUIRES_FILES_TAG}`"
          );
      }
@@ -1106,15 +1667,15 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
      let connector = Connector {
          name,
          description: manifest.description.trim().to_owned(),
-@@ -446,6 +515,7 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
+@@ -466,6 +539,7 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
          bytecode: Arc::from([]),
          functions: compiled.functions,
          declarations: compiled.declarations,
 +        ambient_declarations,
          as_of: manifest.as_of,
+         mcp_only: manifest.mcp_only,
      };
-     Ok((connector, compiled.imports, compiled.js))
-@@ -524,6 +594,7 @@ struct Compiled {
+@@ -545,6 +619,7 @@ struct Compiled {
      /// Exports that always call a files helper but lack the tag.
      untagged_files: Vec<String>,
      declarations: String,
@@ -1122,7 +1683,7 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
      imports: Vec<Import>,
  }
  
-@@ -642,10 +713,159 @@ fn compile(source: &str, path: &Path, files: bool) -> Result<Compiled> {
+@@ -663,10 +738,159 @@ fn compile(source: &str, path: &Path, files: bool) -> Result<Compiled> {
          exported,
          untagged_files,
          declarations,
@@ -1282,10 +1843,30 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
  fn exported_functions(program: &oxc::ast::ast::Program<'_>, source: &str) -> Result<Vec<Function>> {
      let mut functions = Vec::new();
      for statement in &program.body {
-@@ -1211,4 +1431,193 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
-         assert!(!policy(Some(&["google-docs"]), &[]).allows("google_docs"));
-         assert!(!policy(Some(&["Slack"]), &[]).allows("slack"));
-     }
+@@ -1267,10 +1491,221 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
+         assert!(default_catalog.connectors.contains_key("regular"));
+         assert!(!default_catalog.connectors.contains_key("mcp_tool"));
+         assert!(default_catalog.search("spawn", 5, None, false).is_empty());
++        assert!(
++            !default_catalog
++                .ambient(None, false, DEFAULT_AMBIENT_MAX_BYTES)
++                .ambient
++                .contains("mcp_tool")
++        );
+ 
+         let mcp_catalog = Catalog::load_with_mcp(&roots, false, true).unwrap();
+         assert!(mcp_catalog.connectors.contains_key("regular"));
+         assert!(mcp_catalog.connectors.contains_key("mcp_tool"));
+         assert!(!mcp_catalog.search("spawn", 5, None, false).is_empty());
++        // Ambient Brain prompts must never expose `mcp_only = true` connectors,
++        // even if rendered from a catalog loaded with `include_mcp_only = true`.
++        let mcp_ambient = mcp_catalog.ambient(None, false, DEFAULT_AMBIENT_MAX_BYTES);
++        assert!(mcp_ambient.ambient.contains("tools.regular"));
++        assert!(!mcp_ambient.ambient.contains("mcp_tool"));
++        let mcp_truncated = mcp_catalog.ambient(None, false, 1);
++        assert!(mcp_truncated.truncated);
++        assert!(!mcp_truncated.ambient.contains("mcp_tool"));
++    }
 +
 +    #[test]
 +    fn ambient_follows_only_input_types_including_typeof_const_and_valid_dts() {
@@ -1467,6 +2048,14 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
 +            "28 stratified connectors should fit in DEFAULT_AMBIENT_MAX_BYTES ({} bytes)",
 +            subset.ambient.len()
 +        );
++        assert!(
++            !catalog.connectors.contains_key("centaur_subagents"),
++            "mcp_only centaur_subagents must not load into Brain executor catalogs"
++        );
++        assert!(
++            !all.ambient.contains("centaur_subagents"),
++            "mcp_only centaur_subagents must be excluded from ambient Brain prompts"
++        );
 +        let allocator = Allocator::default();
 +        let parsed = Parser::new(&allocator, &subset.ambient, SourceType::d_ts()).parse();
 +        assert!(
@@ -1474,7 +2063,7 @@ index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a
 +            "combined .d.ts failed parse:\n{}",
 +            render(parsed.diagnostics, &subset.ambient)
 +        );
-+    }
+     }
  }
 diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
 index c71a567868f085beab79f77f9e34e4ede9b6991f..bada69fa9aa1d112757e290de9b7b19be0bbc3ab 100644
@@ -1539,7 +2128,7 @@ index c71a567868f085beab79f77f9e34e4ede9b6991f..bada69fa9aa1d112757e290de9b7b19b
      /// The turn's egress clients, built once per token.
      fn egress_for(&self, turn: &Turn) -> eyre::Result<Egress> {
 diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
-index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b42460608e9fc 100644
+index cc45495e18adc1b4471eeb144b13214def52c0cb..28a6f8129ab92a56d2fc9bd5b45a34c6a770dd6f 100644
 --- a/crates/centaur-codemode/src/executor_tests.rs
 +++ b/crates/centaur-codemode/src/executor_tests.rs
 @@ -12,8 +12,9 @@ use axum::{
@@ -1554,22 +2143,26 @@ index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b4246
  };
  use serde_json::{Value, json};
  
-@@ -129,12 +130,12 @@ async fn executor() -> Fixture {
+@@ -129,12 +130,16 @@ async fn executor() -> Fixture {
  
  async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
      let dir = tempfile::tempdir().unwrap();
 -    for (name, source) in [("demo", CONNECTOR), ("other", OTHER)] {
-+    for (name, source, as_of) in [("demo", CONNECTOR, true), ("other", OTHER, false)] {
++    for (name, source, as_of, mcp_only) in [
++        ("demo", CONNECTOR, true, false),
++        ("other", OTHER, false, false),
++        ("centaur_subagents", OTHER, true, true),
++    ] {
          let connector = dir.path().join("connectors").join(name);
          std::fs::create_dir_all(&connector).unwrap();
          std::fs::write(
              connector.join("connector.toml"),
 -            format!("description = \"{name} connector\"\n"),
-+            format!("description = \"{name} connector\"\nas_of = {as_of}\n"),
++            format!("description = \"{name} connector\"\nas_of = {as_of}\nmcp_only = {mcp_only}\n"),
          )
          .unwrap();
          std::fs::write(connector.join("index.ts"), source).unwrap();
-@@ -170,12 +171,13 @@ impl Fixture {
+@@ -170,12 +175,13 @@ impl Fixture {
          self.turn_token(principal, None, tools, "exe_1")
      }
  
@@ -1584,7 +2177,7 @@ index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b4246
      ) -> String {
          let now = std::time::SystemTime::now()
              .duration_since(std::time::UNIX_EPOCH)
-@@ -190,7 +192,7 @@ impl Fixture {
+@@ -190,7 +196,7 @@ impl Fixture {
                      thread_key: format!("slack:T1:C1:{principal}"),
                      execution_id: execution.to_owned(),
                      tools,
@@ -1593,7 +2186,7 @@ index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b4246
                  },
                  now,
              )
-@@ -198,6 +200,26 @@ impl Fixture {
+@@ -198,6 +204,26 @@ impl Fixture {
              .0
      }
  
@@ -1620,7 +2213,7 @@ index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b4246
      async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
          let mut request = reqwest::Client::new()
              .post(format!("{}{path}", self.url))
-@@ -259,6 +281,10 @@ async fn nothing_runs_without_a_valid_turn_token() {
+@@ -259,6 +285,10 @@ async fn nothing_runs_without_a_valid_turn_token() {
              assert_eq!(status, 401, "{path} {token:?}");
          }
      }
@@ -1631,7 +2224,7 @@ index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b4246
      assert!(fx.seen().is_empty(), "nothing reached the proxy");
  }
  
-@@ -600,3 +626,97 @@ async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
+@@ -600,3 +630,170 @@ async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
      assert_eq!(reply["ok"], false);
      assert!(reply["preview"].is_null());
  }
@@ -1728,4 +2321,77 @@ index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b4246
 +    assert!(narrow_resp.ambient.contains("tools.demo"));
 +    assert!(!narrow_resp.ambient.contains("tools.other"));
 +    assert!(fx.seen().is_empty());
++}
++
++#[tokio::test]
++async fn ambient_excludes_mcp_only_connectors_from_brain_prompts() {
++    // Unrestricted deployment policy and even an explicit turn-token allowlist
++    // naming `centaur_subagents` (`mcp_only = true`) must never expose it on
++    // `GET /v1/ambient` Brain prompts.
++    let fx = executor().await;
++    for policy in [
++        ToolPolicy::default(),
++        ToolPolicy::from_allowlist(vec!["demo".to_owned(), "centaur_subagents".to_owned()]),
++    ] {
++        let token = fx.token("prn_brain", policy);
++        let (status, raw) = fx.get(AMBIENT_PATH, Some(&token)).await;
++        assert_eq!(status, 200, "{raw}");
++        let resp: AmbientResponse = serde_json::from_value(raw).unwrap();
++        assert!(resp.ambient.contains("tools.demo"), "{}", resp.ambient);
++        assert!(
++            !resp.ambient.contains("centaur_subagents"),
++            "mcp_only centaur_subagents leaked into GET /v1/ambient: {}",
++            resp.ambient
++        );
++    }
++
++    // Defense in depth: even if an Engine is constructed from a catalog loaded
++    // with `include_mcp_only = true`, `GET /v1/ambient` still excludes `mcp_only`.
++    let mcp_catalog =
++        Catalog::load_with_mcp(&[fx.dir.path().join("connectors")], true, true).unwrap();
++    assert!(mcp_catalog.connectors.contains_key("centaur_subagents"));
++    let mcp_engine = Engine::new(Arc::new(mcp_catalog), None, None, None).unwrap();
++    let (private, public) = testing::pair();
++    let app = executor::router(
++        mcp_engine,
++        executor::Config {
++            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
++            proxy_url: "http://127.0.0.1:1".to_owned(),
++            console_url: None,
++            max_cells: 1,
++        },
++    );
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++    let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_secs() as i64;
++    let (token, _) = signer
++        .sign(
++            &TurnGrant {
++                principal: "prn_mcp".to_owned(),
++                fallback_principal: None,
++                requester: None,
++                thread_key: "slack:C1:1".to_owned(),
++                execution_id: "exe_mcp".to_owned(),
++                tools: ToolPolicy::default(),
++                as_of: None,
++            },
++            now,
++        )
++        .unwrap();
++    let resp: AmbientResponse = reqwest::Client::new()
++        .get(format!("http://{addr}{AMBIENT_PATH}"))
++        .bearer_auth(&token)
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert!(resp.ambient.contains("tools.demo"));
++    assert!(!resp.ambient.contains("centaur_subagents"));
 +}

@@ -167,16 +167,40 @@ interface CallOptions {
   accept?: string;
   /** Return the body as text instead of parsing JSON. */
   text?: boolean;
-  /** Return `null` on 404 instead of throwing. */
-  nullable?: boolean;
+  /** Return 404 responses instead of throwing (used for existence/status probes). */
+  allow404?: boolean;
+}
+
+interface RawResult {
+  status: number;
+  headers: Record<string, string>;
+  data: any;
+  text: string;
+}
+
+/** Extract `after` (`next_cursor`) and `before` (`prev_cursor`) from GitHub's `Link` header. */
+function linkCursors(link: string | undefined): { next_cursor?: string; prev_cursor?: string } {
+  if (!link) return {};
+  const result: { next_cursor?: string; prev_cursor?: string } = {};
+  for (const match of link.matchAll(/<([^>]+)>\s*;\s*rel="(next|prev)"/g)) {
+    const url = match[1];
+    const rel = match[2];
+    const param = rel === "next" ? "after" : "before";
+    const found = url.match(new RegExp(`[?&]${param}=([^&]+)`));
+    if (found) {
+      const value = decodeURIComponent(found[1]);
+      if (rel === "next") result.next_cursor = value;
+      else result.prev_cursor = value;
+    }
+  }
+  return result;
 }
 
 /**
- * Call the GitHub API. Returns parsed JSON (`{}` for an empty or 204 body), or the body as a
- * string with `text: true`. Throws `GitHub API error (<status>): <message>` on 4xx/5xx.
+ * Call the GitHub API and return `{ status, headers, data, text }`.
  * Rate limits (429, or 403 with `x-ratelimit-remaining: 0`) are retried twice after a short wait.
  */
-async function gh(ctx: Ctx, method: string, path: string, options: CallOptions = {}): Promise<any> {
+async function ghRaw(ctx: Ctx, method: string, path: string, options: CallOptions = {}): Promise<RawResult> {
   const url = `${base(ctx)}${endpoint(path)}${query(options.params ?? {})}`;
   const init = {
     method: method.toUpperCase(),
@@ -198,11 +222,23 @@ async function gh(ctx: Ctx, method: string, path: string, options: CallOptions =
     res = await ctx.fetch(url, init);
   }
   const text = await res.text();
-  if (res.status === 404 && options.nullable) return null;
-  if (res.status >= 400) throw new Error(`GitHub API error (${res.status}): ${errorMessage(text)}`);
-  if (options.text) return text;
-  if (res.status === 204 || !text) return {};
-  return JSON.parse(text);
+  if (res.status >= 400 && !(options.allow404 && res.status === 404)) {
+    throw new Error(`GitHub API error (${res.status}): ${errorMessage(text)}`);
+  }
+  if (options.text) return { status: res.status, headers: res.headers, data: text, text };
+  if (res.status === 204 || !text || (options.allow404 && res.status === 404)) {
+    return { status: res.status, headers: res.headers, data: {}, text };
+  }
+  return { status: res.status, headers: res.headers, data: JSON.parse(text), text };
+}
+
+/**
+ * Call the GitHub API. Returns parsed JSON (`{}` for an empty or 204 body), or the body as a
+ * string with `text: true`. Throws `GitHub API error (<status>): <message>` on 4xx/5xx.
+ * Rate limits (429, or 403 with `x-ratelimit-remaining: 0`) are retried twice after a short wait.
+ */
+async function gh(ctx: Ctx, method: string, path: string, options: CallOptions = {}): Promise<any> {
+  return (await ghRaw(ctx, method, path, options)).data;
 }
 
 /**
@@ -1021,8 +1057,8 @@ async function writeTree(
 
 /** The commit a branch points to, or `null` when the branch does not exist. */
 async function branchHead(ctx: Ctx, repo: string, branch: string): Promise<string | null> {
-  const ref = await gh(ctx, "GET", `${repo}/git/ref/heads/${filePath(branch)}`, { nullable: true });
-  if (ref === null) return null;
+  const { status, data: ref } = await ghRaw(ctx, "GET", `${repo}/git/ref/heads/${filePath(branch)}`, { allow404: true });
+  if (status === 404) return null;
   if (ref.ref !== `refs/heads/${branch}`) throw new Error(`GitHub returned another ref for ${JSON.stringify(branch)}`);
   return objectId(ref.object?.sha, "GitHub's branch head");
 }
@@ -2175,4 +2211,534 @@ export async function add_comment(
   const path = `${repoPath(args.repo)}/issues/${positive(args.number, "number")}/comments`;
   const comment: Comment = await gh(ctx, "POST", path, { body: { body } });
   return { comment };
+}
+
+// ---- dependabot alerts & security advisories ----
+
+/** A package referenced by a Dependabot alert or security advisory. */
+export interface DependabotPackage {
+  ecosystem: string;
+  name: string;
+  [field: string]: unknown;
+}
+
+/** The vulnerable dependency in a repository manifest. */
+export interface DependabotDependency {
+  package?: DependabotPackage;
+  manifest_path?: string;
+  scope?: "development" | "runtime" | null;
+  relationship?: string | null;
+  [field: string]: unknown;
+}
+
+/** A vulnerable version range and optional patched version within a Dependabot alert. */
+export interface DependabotVulnerability {
+  package?: DependabotPackage;
+  severity?: string;
+  vulnerable_version_range?: string;
+  first_patched_version?: { identifier?: string } | null;
+  [field: string]: unknown;
+}
+
+/** The security advisory embedded in a Dependabot alert. */
+export interface DependabotSecurityAdvisory {
+  ghsa_id: string;
+  cve_id: string | null;
+  summary: string;
+  description?: string;
+  severity: string;
+  cvss?: { score?: number; vector_string?: string | null };
+  cwes?: Array<{ cwe_id: string; name: string }>;
+  identifiers?: Array<{ type: string; value: string }>;
+  references?: Array<{ url: string }>;
+  published_at?: string;
+  updated_at?: string;
+  withdrawn_at?: string | null;
+  vulnerabilities?: DependabotVulnerability[];
+  [field: string]: unknown;
+}
+
+/** A Dependabot alert from `/dependabot/alerts`. */
+export interface DependabotAlert {
+  number: number;
+  state: "auto_dismissed" | "dismissed" | "fixed" | "open" | string;
+  dependency: DependabotDependency;
+  security_advisory: DependabotSecurityAdvisory;
+  security_vulnerability: DependabotVulnerability;
+  url: string;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  dismissed_at: string | null;
+  dismissed_by: GitHubUser | null;
+  dismissed_reason: string | null;
+  dismissed_comment: string | null;
+  fixed_at: string | null;
+  auto_dismissed_at?: string | null;
+  /** Present on org and enterprise Dependabot alert listings. */
+  repository?: Repo;
+  [field: string]: unknown;
+}
+
+/** Cursor-paginated list of Dependabot alerts. */
+export interface DependabotAlertList {
+  alerts: DependabotAlert[];
+  next_cursor?: string;
+  prev_cursor?: string;
+}
+
+/** Whether Dependabot vulnerability alerts are enabled on a repository. */
+export interface VulnerabilityAlertsStatus {
+  enabled: boolean;
+}
+
+/** A global security advisory from `/advisories`. */
+export interface GlobalAdvisory {
+  ghsa_id: string;
+  cve_id: string | null;
+  url: string;
+  html_url: string;
+  type: "reviewed" | "malware" | "unreviewed" | string;
+  summary: string;
+  description: string | null;
+  severity: string;
+  identifiers?: Array<{ type: string; value: string }>;
+  references?: string[];
+  published_at: string;
+  updated_at: string;
+  github_reviewed_at?: string | null;
+  nvd_published_at?: string | null;
+  withdrawn_at?: string | null;
+  vulnerabilities?: Array<{
+    package?: DependabotPackage | null;
+    vulnerable_version_range?: string | null;
+    first_patched_version?: string | null;
+    vulnerable_functions?: string[] | null;
+    [field: string]: unknown;
+  }>;
+  cvss?: { score?: number | null; vector_string?: string | null };
+  cwes?: Array<{ cwe_id: string; name: string }>;
+  [field: string]: unknown;
+}
+
+/** Cursor-paginated list of global security advisories. */
+export interface GlobalAdvisoryList {
+  advisories: GlobalAdvisory[];
+  next_cursor?: string;
+  prev_cursor?: string;
+}
+
+/** Join a string or string array into a comma-separated query parameter. */
+function csvList(value: string | string[] | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const list = Array.isArray(value) ? value : value.split(",");
+  const cleaned = list.map((item) => item.trim()).filter(Boolean);
+  return cleaned.length ? cleaned.join(",") : undefined;
+}
+
+/**
+ * List and filter Dependabot alerts for a repository (`repo`), organization (`org`), or
+ * enterprise (`enterprise`), as `{ alerts, next_cursor?, prev_cursor? }`. Pass exactly one
+ * of `repo`, `org`, or `enterprise`.
+ *
+ * - `state`: `open`, `dismissed`, `fixed`, or `auto_dismissed` (string or array).
+ * - `severity`: `low`, `medium`, `high`, or `critical` (string or array).
+ * - `ecosystem`: e.g. `npm`, `pip`, `rust`, `go`, `maven`, `rubygems`, `nuget`, `composer`
+ *   (string or array).
+ * - `package`: package name(s) (string or array).
+ * - `manifest`: manifest file path(s), e.g. `package-lock.json` (repo scope only).
+ * - `scope`: `runtime` or `development`.
+ * - `sort`: `created` (default), `updated`, `epss_percentage`, or `epss_percentile`;
+ *   `direction`: `desc` (default) or `asc`.
+ * - Cursor pagination: `per_page` (default 30, max 100), `after` (pass previous
+ *   `next_cursor`), `before` (pass previous `prev_cursor`).
+ *
+ * GitHub does not support filtering alerts by CVE or GHSA ID server-side; filter the returned
+ * `alerts` on `security_advisory.cve_id` or `security_advisory.ghsa_id` (or use
+ * `list_security_advisories` to search the public advisory database by CVE/GHSA).
+ */
+export async function list_dependabot_alerts(
+  args: {
+    repo?: string;
+    org?: string;
+    enterprise?: string;
+    state?: string | string[];
+    severity?: string | string[];
+    ecosystem?: string | string[];
+    package?: string | string[];
+    manifest?: string | string[];
+    scope?: "development" | "runtime";
+    sort?: "created" | "updated" | "epss_percentage" | "epss_percentile";
+    direction?: "asc" | "desc";
+    per_page?: number;
+    after?: string;
+    before?: string;
+  },
+  ctx: Ctx,
+): Promise<DependabotAlertList> {
+  const scopes = [args.repo, args.org, args.enterprise].filter((value) => (value || "").trim()).length;
+  if (scopes !== 1) {
+    throw new Error("pass exactly one of repo, org, or enterprise");
+  }
+  if (args.manifest !== undefined && !args.repo) {
+    throw new Error("manifest filter is only supported with repo");
+  }
+  const path = args.repo
+    ? `${repoPath(args.repo)}/dependabot/alerts`
+    : args.org
+      ? `/orgs/${encodeURIComponent(required(args.org, "org"))}/dependabot/alerts`
+      : `/enterprises/${encodeURIComponent(required(args.enterprise, "enterprise"))}/dependabot/alerts`;
+  const params: Params = {
+    state: csvList(args.state),
+    severity: csvList(args.severity),
+    ecosystem: csvList(args.ecosystem),
+    package: csvList(args.package),
+    manifest: csvList(args.manifest),
+    scope: args.scope,
+    sort: args.sort,
+    direction: args.direction,
+    per_page: args.per_page ?? 30,
+    after: args.after,
+    before: args.before,
+  };
+  const { data, headers: resHeaders } = await ghRaw(ctx, "GET", path, { params });
+  return { alerts: data as DependabotAlert[], ...linkCursors(resHeaders.link) };
+}
+
+/**
+ * Read one Dependabot alert by number as `{ alert }`.
+ */
+export async function get_dependabot_alert(
+  args: { repo: string; alert_number: number },
+  ctx: Ctx,
+): Promise<{ alert: DependabotAlert }> {
+  const path = `${repoPath(args.repo)}/dependabot/alerts/${positive(args.alert_number, "alert_number")}`;
+  return { alert: await gh(ctx, "GET", path) };
+}
+
+/**
+ * Dismiss or reopen a Dependabot alert and return the updated `{ alert }`.
+ * `state` is `"dismissed"` or `"open"`. When dismissing, `dismissed_reason` is required
+ * (`fix_started`, `inaccurate`, `no_bandwidth`, `not_used`, or `tolerable_risk`) and
+ * `dismissed_comment` is optional.
+ */
+export async function update_dependabot_alert(
+  args: {
+    repo: string;
+    alert_number: number;
+    state: "dismissed" | "open";
+    dismissed_reason?: "fix_started" | "inaccurate" | "no_bandwidth" | "not_used" | "tolerable_risk";
+    dismissed_comment?: string;
+  },
+  ctx: Ctx,
+): Promise<{ alert: DependabotAlert }> {
+  if (args.state === "dismissed" && !args.dismissed_reason) {
+    throw new Error("dismissed_reason is required when state is \"dismissed\"");
+  }
+  const body = defined({
+    state: args.state,
+    dismissed_reason: args.dismissed_reason,
+    dismissed_comment: args.dismissed_comment,
+  });
+  const path = `${repoPath(args.repo)}/dependabot/alerts/${positive(args.alert_number, "alert_number")}`;
+  return { alert: await gh(ctx, "PATCH", path, { body }) };
+}
+
+/**
+ * Check whether Dependabot vulnerability alerts are enabled on a repository, as `{ enabled }`.
+ */
+export async function get_vulnerability_alerts(
+  args: { repo: string },
+  ctx: Ctx,
+): Promise<VulnerabilityAlertsStatus> {
+  const res = await ghRaw(ctx, "GET", `${repoPath(args.repo)}/vulnerability-alerts`, { allow404: true });
+  if (res.status === 204) return { enabled: true };
+  if (res.status === 404) {
+    const msg = errorMessage(res.text);
+    if (!msg || /disabled/i.test(msg)) return { enabled: false };
+    throw new Error(`GitHub API error (404): ${msg}`);
+  }
+  return { enabled: true };
+}
+
+/**
+ * Enable (`enabled: true`) or disable (`enabled: false`) Dependabot vulnerability alerts
+ * on a repository. Returns `{ enabled }`.
+ */
+export async function set_vulnerability_alerts(
+  args: { repo: string; enabled: boolean },
+  ctx: Ctx,
+): Promise<VulnerabilityAlertsStatus> {
+  const method = args.enabled ? "PUT" : "DELETE";
+  await gh(ctx, method, `${repoPath(args.repo)}/vulnerability-alerts`);
+  return { enabled: args.enabled };
+}
+
+/**
+ * Search and list global security advisories from the GitHub Advisory Database (`GET /advisories`),
+ * as `{ advisories, next_cursor?, prev_cursor? }`.
+ *
+ * - `ghsa_id`: exact GHSA identifier (e.g. `GHSA-xxxx-xxxx-xxxx`).
+ * - `cve_id`: exact CVE identifier (e.g. `CVE-2024-12345`).
+ * - `affects`: package name or `package@version` (string or array).
+ * - `ecosystem`: e.g. `npm`, `pip`, `rust`, `go`, `maven`, `rubygems`, `nuget`, `composer`.
+ * - `severity`: `unknown`, `low`, `medium`, `high`, or `critical`.
+ * - `type`: `reviewed` (default), `malware`, or `unreviewed`.
+ * - `cwes`: CWE ID(s), e.g. `CWE-79` (string or array).
+ * - `is_withdrawn`: filter by withdrawn status.
+ * - `published`, `updated`, `modified`: date range filter (e.g. `>=2024-01-01`).
+ * - `sort`: `published` (default), `updated`, `epss_percentage`, or `epss_percentile`;
+ *   `direction`: `desc` (default) or `asc`.
+ * - Cursor pagination: `per_page` (default 30, max 100), `after`, `before`.
+ */
+export async function list_security_advisories(
+  args: {
+    ghsa_id?: string;
+    cve_id?: string;
+    type?: "reviewed" | "malware" | "unreviewed";
+    ecosystem?: string;
+    severity?: "unknown" | "low" | "medium" | "high" | "critical";
+    cwes?: string | string[];
+    is_withdrawn?: boolean;
+    affects?: string | string[];
+    published?: string;
+    updated?: string;
+    modified?: string;
+    sort?: "updated" | "published" | "epss_percentage" | "epss_percentile";
+    direction?: "asc" | "desc";
+    per_page?: number;
+    after?: string;
+    before?: string;
+  },
+  ctx: Ctx,
+): Promise<GlobalAdvisoryList> {
+  const params: Params = {
+    ghsa_id: args.ghsa_id,
+    cve_id: args.cve_id,
+    type: args.type,
+    ecosystem: args.ecosystem,
+    severity: args.severity,
+    cwes: csvList(args.cwes),
+    is_withdrawn: args.is_withdrawn,
+    affects: csvList(args.affects),
+    published: args.published,
+    updated: args.updated,
+    modified: args.modified,
+    sort: args.sort,
+    direction: args.direction,
+    per_page: args.per_page ?? 30,
+    after: args.after,
+    before: args.before,
+  };
+  const { data, headers: resHeaders } = await ghRaw(ctx, "GET", "/advisories", { params });
+  return { advisories: data as GlobalAdvisory[], ...linkCursors(resHeaders.link) };
+}
+
+/**
+ * Read one global security advisory by GHSA ID (e.g. `GHSA-xxxx-xxxx-xxxx`), as `{ advisory }`.
+ */
+export async function get_security_advisory(
+  args: { ghsa_id: string },
+  ctx: Ctx,
+): Promise<{ advisory: GlobalAdvisory }> {
+  const id = required(args.ghsa_id, "ghsa_id");
+  return { advisory: await gh(ctx, "GET", `/advisories/${encodeURIComponent(id)}`) };
+}
+
+// ---- secret scanning alerts ----
+
+/** Location details for a detected secret (shape varies by location `type`). */
+export interface SecretScanningLocationDetails {
+  path?: string;
+  start_line?: number;
+  end_line?: number;
+  start_column?: number;
+  end_column?: number;
+  blob_sha?: string;
+  blob_url?: string;
+  commit_sha?: string;
+  commit_url?: string;
+  page_url?: string;
+  [field: string]: unknown;
+}
+
+/** A location where a secret scanning alert was detected. */
+export interface SecretScanningLocation {
+  type: string;
+  details: SecretScanningLocationDetails;
+  [field: string]: unknown;
+}
+
+/** List of locations for a secret scanning alert. */
+export interface SecretScanningLocationList {
+  locations: SecretScanningLocation[];
+}
+
+/** A secret scanning alert from `/secret-scanning/alerts`. */
+export interface SecretScanningAlert {
+  number: number;
+  created_at: string;
+  updated_at?: string | null;
+  url: string;
+  html_url: string;
+  locations_url: string;
+  state: "open" | "resolved" | string;
+  resolution:
+    | "false_positive"
+    | "wont_fix"
+    | "revoked"
+    | "pattern_edited"
+    | "pattern_deleted"
+    | "used_in_tests"
+    | string
+    | null;
+  resolved_at: string | null;
+  resolved_by: GitHubUser | null;
+  resolution_comment?: string | null;
+  secret_type?: string;
+  secret_type_display_name?: string;
+  secret?: string;
+  validity?: "active" | "inactive" | "unknown" | string;
+  push_protection_bypassed?: boolean | null;
+  push_protection_bypassed_by?: GitHubUser | null;
+  push_protection_bypassed_at?: string | null;
+  push_protection_bypass_request_reviewer?: GitHubUser | null;
+  push_protection_bypass_request_reviewer_comment?: string | null;
+  push_protection_bypass_request_comment?: string | null;
+  push_protection_bypass_request_html_url?: string | null;
+  publicly_leaked?: boolean | null;
+  multi_repo?: boolean | null;
+  is_base64_encoded?: boolean | null;
+  first_location_detected?: SecretScanningLocationDetails | null;
+  has_more_locations?: boolean;
+  /** Present on org and enterprise secret scanning alert listings. */
+  repository?: Repo;
+  [field: string]: unknown;
+}
+
+/** Cursor-paginated list of secret scanning alerts. */
+export interface SecretScanningAlertList {
+  alerts: SecretScanningAlert[];
+  next_cursor?: string;
+  prev_cursor?: string;
+}
+
+/**
+ * List and filter secret scanning alerts for a repository (`repo`), organization (`org`), or
+ * enterprise (`enterprise`), as `{ alerts, next_cursor?, prev_cursor? }`. Pass exactly one
+ * of `repo`, `org`, or `enterprise`.
+ *
+ * - `state`: `open` or `resolved`.
+ * - `secret_type`: secret type(s), e.g. `github_personal_access_token` (string or array).
+ * - `resolution`: `false_positive`, `wont_fix`, `revoked`, `pattern_edited`, `pattern_deleted`,
+ *   or `used_in_tests` (string or array).
+ * - `validity`: `active`, `inactive`, or `unknown` (string or array).
+ * - `is_publicly_leaked`: filter by whether the secret was publicly leaked.
+ * - `is_multi_repo`: filter by whether the secret was detected in multiple repositories.
+ * - `hide_secret`: when `true`, omits the raw `secret` value from returned alerts.
+ * - `sort`: `created` (default) or `updated`; `direction`: `desc` (default) or `asc`.
+ * - Cursor pagination: `per_page` (default 30, max 100), `after` (pass previous
+ *   `next_cursor`), `before` (pass previous `prev_cursor`).
+ */
+export async function list_secret_scanning_alerts(
+  args: {
+    repo?: string;
+    org?: string;
+    enterprise?: string;
+    state?: "open" | "resolved";
+    secret_type?: string | string[];
+    resolution?: string | string[];
+    validity?: string | string[];
+    is_publicly_leaked?: boolean;
+    is_multi_repo?: boolean;
+    hide_secret?: boolean;
+    sort?: "created" | "updated";
+    direction?: "asc" | "desc";
+    per_page?: number;
+    after?: string;
+    before?: string;
+  },
+  ctx: Ctx,
+): Promise<SecretScanningAlertList> {
+  const scopes = [args.repo, args.org, args.enterprise].filter((value) => (value || "").trim()).length;
+  if (scopes !== 1) {
+    throw new Error("pass exactly one of repo, org, or enterprise");
+  }
+  const path = args.repo
+    ? `${repoPath(args.repo)}/secret-scanning/alerts`
+    : args.org
+      ? `/orgs/${encodeURIComponent(required(args.org, "org"))}/secret-scanning/alerts`
+      : `/enterprises/${encodeURIComponent(required(args.enterprise, "enterprise"))}/secret-scanning/alerts`;
+  const params: Params = {
+    state: args.state,
+    secret_type: csvList(args.secret_type),
+    resolution: csvList(args.resolution),
+    validity: csvList(args.validity),
+    is_publicly_leaked: args.is_publicly_leaked,
+    is_multi_repo: args.is_multi_repo,
+    hide_secret: args.hide_secret,
+    sort: args.sort,
+    direction: args.direction,
+    per_page: args.per_page ?? 30,
+    after: args.after,
+    before: args.before,
+  };
+  const { data, headers: resHeaders } = await ghRaw(ctx, "GET", path, { params });
+  return { alerts: data as SecretScanningAlert[], ...linkCursors(resHeaders.link) };
+}
+
+/**
+ * Read one secret scanning alert by number as `{ alert }`. Pass `hide_secret: true` to omit
+ * the raw `secret` value from the response.
+ */
+export async function get_secret_scanning_alert(
+  args: { repo: string; alert_number: number; hide_secret?: boolean },
+  ctx: Ctx,
+): Promise<{ alert: SecretScanningAlert }> {
+  const path = `${repoPath(args.repo)}/secret-scanning/alerts/${positive(args.alert_number, "alert_number")}`;
+  return { alert: await gh(ctx, "GET", path, { params: { hide_secret: args.hide_secret } }) };
+}
+
+/**
+ * Resolve or reopen a secret scanning alert and return the updated `{ alert }`.
+ * `state` is `"resolved"` or `"open"`. When resolving, `resolution` is required
+ * (`false_positive`, `wont_fix`, `revoked`, or `used_in_tests`) and `resolution_comment`
+ * is optional (up to 280 characters).
+ */
+export async function update_secret_scanning_alert(
+  args: {
+    repo: string;
+    alert_number: number;
+    state: "open" | "resolved";
+    resolution?: "false_positive" | "wont_fix" | "revoked" | "used_in_tests";
+    resolution_comment?: string;
+  },
+  ctx: Ctx,
+): Promise<{ alert: SecretScanningAlert }> {
+  if (args.state === "resolved" && !args.resolution) {
+    throw new Error('resolution is required when state is "resolved"');
+  }
+  const body = defined({
+    state: args.state,
+    resolution: args.resolution,
+    resolution_comment: args.resolution_comment,
+  });
+  const path = `${repoPath(args.repo)}/secret-scanning/alerts/${positive(args.alert_number, "alert_number")}`;
+  return { alert: await gh(ctx, "PATCH", path, { body }) };
+}
+
+/**
+ * List the locations (commits, issues, pull requests, wikis, discussions) where a secret
+ * scanning alert was detected, as `{ locations }`. Page with `per_page` (default 30, max 100)
+ * and `page`.
+ */
+export async function list_secret_scanning_alert_locations(
+  args: { repo: string; alert_number: number; per_page?: number; page?: number },
+  ctx: Ctx,
+): Promise<SecretScanningLocationList> {
+  const path = `${repoPath(args.repo)}/secret-scanning/alerts/${positive(args.alert_number, "alert_number")}/locations`;
+  const locations: SecretScanningLocation[] = await gh(ctx, "GET", path, {
+    params: { per_page: args.per_page ?? 30, page: args.page },
+  });
+  return { locations };
 }

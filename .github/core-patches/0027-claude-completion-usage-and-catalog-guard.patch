@@ -1,17 +1,17 @@
 diff --git a/crates/centaur-api-server/src/slack_proxy/catalog.rs b/crates/centaur-api-server/src/slack_proxy/catalog.rs
-index 9b6d3c33861f4c1f2db73b4c0c54806d5d0a9902..9d837b56709e90129650f569b9fe002bcf3a9c99 100644
+index 6aa8d17c4d550fb6df878db58301341e8a7124b6..6701b8b591dc67ce0b8a224cb47c7d805be17700 100644
 --- a/crates/centaur-api-server/src/slack_proxy/catalog.rs
 +++ b/crates/centaur-api-server/src/slack_proxy/catalog.rs
-@@ -256,7 +256,7 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
+@@ -273,7 +273,7 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
      Some(RemoteChannel {
          id: id.to_owned(),
          name: name.to_owned(),
--        private: channel.get("is_private") == Some(&Value::Bool(true)),
-+        private: channel.get("is_private") != Some(&Value::Bool(false)),
+-        private: channel.get("is_private") == Some(&Value::Bool(true))
++        private: channel.get("is_private") != Some(&Value::Bool(false))
+             || channel.get("is_mpim") == Some(&Value::Bool(true)),
          archived: channel.get("is_archived") == Some(&Value::Bool(true)),
      })
- }
-@@ -305,6 +305,19 @@ mod tests {
+@@ -326,6 +326,26 @@ mod tests {
          assert!(parse_channel(&json!({"id": "C4"})).is_none());
      }
  
@@ -26,21 +26,28 @@ index 9b6d3c33861f4c1f2db73b4c0c54806d5d0a9902..9d837b56709e90129650f569b9fe002b
 +                flag != json!(false)
 +            );
 +        }
++        assert!(
++            parse_channel(&json!({
++                "id": "G5", "name": "mpdm-a--b-1", "is_private": false, "is_mpim": true
++            }))
++            .unwrap()
++            .private
++        );
 +    }
 +
-     /// The calls the fake answered, and whether Slack is having an outage.
-     type FakeSlackState = (Arc<Mutex<usize>>, Arc<Mutex<bool>>);
- 
-@@ -326,7 +339,7 @@ mod tests {
-             "conversations.list" if !form.contains_key("cursor") => json!({
-                 "ok": true,
-                 "channels": [
--                    {"id": "C2", "name": "zeta"},
-+                    {"id": "C2", "name": "zeta", "is_private": false},
-                     {"id": "C4", "name": "malformed"},
-                     {"id": "D9", "name": "direct"}
-                 ],
-@@ -336,7 +349,7 @@ mod tests {
+     /// The calls the fake answered, whether Slack is having an outage, and
+     /// whether the token lacks `mpim:read`.
+     type FakeSlackState = (Arc<Mutex<usize>>, Arc<Mutex<bool>>, Arc<Mutex<bool>>);
+@@ -354,7 +374,7 @@ mod tests {
+             "auth.test" => json!({"ok": true, "team_id": "T1", "user_id": "UBOT"}),
+             "conversations.list" if !form.contains_key("cursor") => {
+                 let mut channels = vec![
+-                    json!({"id": "C2", "name": "zeta"}),
++                    json!({"id": "C2", "name": "zeta", "is_private": false}),
+                     json!({"id": "C4", "name": "malformed"}),
+                     json!({"id": "D9", "name": "direct"}),
+                 ];
+@@ -374,7 +394,7 @@ mod tests {
                  "ok": true,
                  "channels": [
                      {"id": "C1", "name": "Alpha", "is_private": true},
@@ -49,7 +56,7 @@ index 9b6d3c33861f4c1f2db73b4c0c54806d5d0a9902..9d837b56709e90129650f569b9fe002b
                  ]
              }),
              "conversations.members" if form.get("channel").is_some_and(|c| c == "C1") => {
-@@ -439,7 +452,7 @@ mod tests {
+@@ -480,7 +500,7 @@ mod tests {
                  row(
                      "C4",
                      "malformed",
@@ -59,7 +66,7 @@ index 9b6d3c33861f4c1f2db73b4c0c54806d5d0a9902..9d837b56709e90129650f569b9fe002b
                      Some("Slack conversations.members returned no members array")
                  ),
 diff --git a/crates/harness-server/src/otel.rs b/crates/harness-server/src/otel.rs
-index c126a39d4f3ec8987831387e27e8f3e6b1fdbec3..2bb973179c67a2a47c78df5487f88786a142ce16 100644
+index 115256b6671be39b9e7aa37100806beaa5cfa620..799a638ac5add06ca091e5d51910b20c5bcc9e39 100644
 --- a/crates/harness-server/src/otel.rs
 +++ b/crates/harness-server/src/otel.rs
 @@ -414,6 +414,38 @@ impl TurnTelemetry {
@@ -101,7 +108,7 @@ index c126a39d4f3ec8987831387e27e8f3e6b1fdbec3..2bb973179c67a2a47c78df5487f88786
      fn finish_usage_span(&mut self, status: TurnStatus) {
          let (Some(tracer), Some(parent), Some(usage)) = (
              self.tracer.as_ref(),
-@@ -1594,6 +1626,54 @@ mod tests {
+@@ -1604,6 +1636,54 @@ mod tests {
          }
      }
  

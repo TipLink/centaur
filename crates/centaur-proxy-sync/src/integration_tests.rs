@@ -81,6 +81,8 @@ impl Fixture {
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
+            centaur_id_token_key: None,
+            centaur_id_token_targets: vec![],
             codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
             codemode_token_verifier: enabled
                 .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),
@@ -496,6 +498,25 @@ impl Fixture {
             now,
         )
     }
+
+    fn workflow_turn_token(&self, principal: i64, requester: Option<i64>, now: i64) -> String {
+        let (token, _) = self
+            .turn_signer
+            .sign(
+                &TurnGrant {
+                    principal: centaur_console_db::oid("prn", principal),
+                    fallback_principal: None,
+                    requester: requester.map(|id| centaur_console_db::oid("prn", id)),
+                    thread_key: "wf:task123:agent:console_workflow".to_owned(),
+                    execution_id: "exe_workflow".to_owned(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now,
+            )
+            .unwrap();
+        token
+    }
 }
 
 /// Returns a suffix unique across tests sharing one database.
@@ -528,6 +549,10 @@ fn secret_hosts(body: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|secret| {
+            !(secret["inject"]["header"] == "X-Centaur-Id-Token"
+                && secret["rules"][0]["host"] == "*")
+        })
         .map(|secret| secret["rules"][0]["host"].as_str().unwrap_or("").to_owned())
         .collect()
 }
@@ -729,8 +754,14 @@ async fn undeliverable_brokered_secrets_are_dropped_before_deconfliction() {
     .await;
     f.bump(principal).await;
     let body = f.sync(&token).await;
+    let minted = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
+        .unwrap();
     assert_eq!(
-        body["secrets"][0]["source"],
+        minted["source"],
         json!({ "type": "control_plane", "value": "known secret" })
     );
     assert!(transform_names(&body).is_empty());
@@ -909,9 +940,14 @@ async fn sandbox_token_carries_direct_and_role_slack_permissions() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let secrets = body["secrets"].as_array().unwrap();
+    let secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
+        .collect();
     assert_eq!(secrets.len(), 1, "one sandbox token per proxy");
-    let secret = &secrets[0];
+    let secret = secrets[0];
     assert_eq!(secret["rules"], json!([{ "host": "api.internal" }]));
     let claims = decode_sandbox_token(secret);
     assert_eq!(
@@ -937,13 +973,18 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let secrets = body["secrets"].as_array().unwrap();
+    let secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
+        .collect();
     assert_eq!(secrets.len(), 1);
     assert_eq!(
         secrets[0]["rules"],
         json!([{ "host": "api.internal" }, { "host": "console.internal" }])
     );
-    let claims = decode_sandbox_token(&secrets[0]);
+    let claims = decode_sandbox_token(secrets[0]);
     assert_eq!(claims["sandbox_id"], f.name("proxy"));
     for field in ["binding", "thread_key", "execution_id", "requester"] {
         assert!(claims.get(field).is_none(), "{field}");
@@ -1010,7 +1051,13 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let claims = decode_sandbox_token(&body["secrets"][0]);
+    let sandbox_secret = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["inject"]["header"] == "Authorization")
+        .unwrap();
+    let claims = decode_sandbox_token(sandbox_secret);
     assert_eq!(claims["console_delegate"], true);
     assert!(
         claims["capabilities"]
@@ -2165,7 +2212,13 @@ async fn disabled_apps_keep_existing_credentials_available() {
         let proxy = f.proxy(owner, requester, json!({})).await;
         let config = f.sync(&proxy).await;
         assert_eq!(secret_hosts(&config), vec!["api.github.test"]);
-        assert_eq!(config["secrets"][0]["source"]["value"], "known secret");
+        let gh_secret = config["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["rules"][0]["host"] == "api.github.test")
+            .unwrap();
+        assert_eq!(gh_secret["source"]["value"], "known secret");
     }
     let redacted = centaur_console_db::effective_config(&f.pool, principal)
         .await
@@ -2175,18 +2228,21 @@ async fn disabled_apps_keep_existing_credentials_available() {
     assert_eq!(secret_hosts(&redacted), vec!["api.github.test"]);
     assert_eq!(redacted["secrets"][0]["source"]["value"], "[redacted]");
 
-    // The owner-only liveness gate does not change delivery for other apps.
+    // Expired broker credentials are withheld uniformly across all apps.
     sqlx::query(
-        "UPDATE broker_credentials SET expires_at = now() - interval '1 minute' WHERE id = $1",
+        "UPDATE broker_credentials \
+         SET expires_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute' \
+         WHERE id = $1",
     )
     .bind(credential)
     .execute(&f.pool)
     .await
     .unwrap();
     let proxy = f.proxy(Some(principal), None, json!({})).await;
-    assert_eq!(
-        f.sync(&proxy).await["secrets"][0]["source"]["value"],
-        "known secret"
+    let body = f.sync(&proxy).await;
+    assert!(
+        !secret_hosts(&body).contains(&"api.github.test".to_owned()),
+        "expired broker credential should be withheld"
     );
 }
 
@@ -2420,6 +2476,345 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
 }
 
+fn centaur_id_token_for_host<'a>(body: &'a Value, host: &str) -> Option<&'a str> {
+    body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|secret| {
+            secret["inject"]["header"] == "X-Centaur-Id-Token" && secret["rules"][0]["host"] == host
+        })
+        .and_then(|secret| secret["source"]["value"].as_str())
+}
+
+#[tokio::test]
+async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
+    let Some(mut f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let (private_pem, public_pem) = testing::pair();
+    f.state.centaur_id_token_key =
+        crate::tokens::centaur_id_token_signing_key(Some(&private_pem)).unwrap();
+    f.state.centaur_id_token_targets = crate::tokens::parse_centaur_id_token_audiences(
+        Some("https://service.example.com"),
+        &f.state.api_hosts,
+    )
+    .unwrap();
+
+    let email = format!("member-{}@example.com", f.unique);
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, admin, status, created_at, updated_at) \
+         VALUES ($1, false, 'active', now(), now()) RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    // Verified non-Slack SSO identity (e.g. Google OAuth), with no Slack SSO row.
+    sqlx::query(
+        "INSERT INTO user_identities \
+            (user_id, provider, subject, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'google', $2, $3, true, now(), now())",
+    )
+    .bind(user_id)
+    .bind(format!("google-{}", f.unique))
+    .bind(&email)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let home_team = format!("T{}", f.unique[..10].to_uppercase());
+    let external_team = format!("T{}", f.unique[10..20].to_uppercase());
+    let channel_id = format!("C{}", f.unique[..10].to_uppercase());
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U-bot', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(&channel_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let dm_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals \
+            (foreign_id, kind, slack_user_id, slack_team_id, slack_email, console_user_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'slack_dm', $2, $3, $4, $5, $6, now(), now()) RETURNING id",
+    )
+    .bind(f.name("slack-dm"))
+    .bind(format!("U{}", f.unique[..10].to_uppercase()))
+    .bind(&home_team)
+    .bind(&email)
+    .bind(user_id)
+    .bind(f.admin)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let channel_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals \
+            (foreign_id, kind, slack_channel_id, slack_team_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'slack_channel', $2, $3, $4, now(), now()) RETURNING id",
+    )
+    .bind(f.name("slack-channel"))
+    .bind(&channel_id)
+    .bind(&home_team)
+    .bind(f.admin)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+
+    let decoding_key = jsonwebtoken::DecodingKey::from_ed_pem(public_pem.as_bytes()).unwrap();
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+    validation.set_issuer(&[crate::tokens::CENTAUR_ID_TOKEN_ISSUER]);
+    validation.set_audience(&["https://service.example.com"]);
+
+    // 1. Direct Slack DM turn via Code Mode tenant-config.
+    let dm_turn = f.turn_token(dm_principal, None, now());
+    let (status, dm_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dm_body}");
+    let dm_jwt = centaur_id_token_for_host(&dm_body, "service.example.com")
+        .expect("signed X-Centaur-Id-Token for linked home-team Slack DM");
+    let dm_claims = jsonwebtoken::decode::<Value>(dm_jwt, &decoding_key, &validation)
+        .unwrap()
+        .claims;
+    assert_eq!(dm_claims["email"], email);
+    assert_eq!(dm_claims["sub"], email);
+    assert!(dm_claims.get("requester").is_none());
+
+    // 2. Slack channel turn with the linked Slack DM principal as requester.
+    let channel_turn = f.turn_token(channel_principal, Some(dm_principal), now());
+    let (status, channel_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&channel_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{channel_body}");
+    let ch_jwt = centaur_id_token_for_host(&channel_body, "service.example.com")
+        .expect("signed X-Centaur-Id-Token for channel requester");
+    let ch_claims = jsonwebtoken::decode::<Value>(ch_jwt, &decoding_key, &validation)
+        .unwrap()
+        .claims;
+    assert_eq!(ch_claims["email"], email);
+    assert_eq!(ch_claims["sub"], email);
+    assert!(ch_claims["requester"].as_str().unwrap().starts_with("prn_"));
+    assert_eq!(ch_claims["slack_team_id"], home_team);
+    assert_eq!(ch_claims["slack_channel_id"], channel_id);
+
+    // 2b. Interactive Slack channel turn with missing requester (e.g. failed users.info)
+    // must NOT fall back to channel-only identity.
+    let interactive_no_req_turn = f.turn_token(channel_principal, None, now());
+    let (status, interactive_no_req_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&interactive_no_req_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{interactive_no_req_body}");
+    assert!(centaur_id_token_for_host(&interactive_no_req_body, "service.example.com").is_none());
+
+    // 2c. Autonomous workflow run on an active, unarchived home-team Slack channel
+    // (no requester, e.g. channel scheduled task) mints a channel-scoped token.
+    let auto_channel_turn = f.workflow_turn_token(channel_principal, None, now());
+    let (status, auto_channel_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&auto_channel_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{auto_channel_body}");
+    let auto_jwt = centaur_id_token_for_host(&auto_channel_body, "service.example.com")
+        .expect("signed X-Centaur-Id-Token for autonomous home-team Slack channel");
+    let auto_claims = jsonwebtoken::decode::<Value>(auto_jwt, &decoding_key, &validation)
+        .unwrap()
+        .claims;
+    assert_eq!(auto_claims["sub"], auto_claims["principal"]);
+    assert!(auto_claims.get("email").is_none());
+    assert!(auto_claims.get("requester").is_none());
+    assert_eq!(auto_claims["slack_team_id"], home_team);
+    assert_eq!(auto_claims["slack_channel_id"], channel_id);
+
+    // 2d. Archived or inactive channels fail closed for autonomous channel runs.
+    sqlx::query("UPDATE slack_bot_channels SET archived = true WHERE channel_id = $1")
+        .bind(&channel_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, archived_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&auto_channel_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{archived_body}");
+    assert!(centaur_id_token_for_host(&archived_body, "service.example.com").is_none());
+    sqlx::query("UPDATE slack_bot_channels SET archived = false WHERE channel_id = $1")
+        .bind(&channel_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // 3. External Slack workspace (not in slack_bot_channels) fails closed,
+    // including when an external requester triggers a turn in a home-team channel.
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&external_team)
+        .bind(dm_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, ext_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ext_body}");
+    assert!(centaur_id_token_for_host(&ext_body, "service.example.com").is_none());
+
+    let (status, ext_ch_req_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&channel_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ext_ch_req_body}");
+    assert!(centaur_id_token_for_host(&ext_ch_req_body, "service.example.com").is_none());
+
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&external_team)
+        .bind(channel_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, ext_auto_ch_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&auto_channel_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ext_auto_ch_body}");
+    assert!(centaur_id_token_for_host(&ext_auto_ch_body, "service.example.com").is_none());
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&home_team)
+        .bind(channel_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // 4. Unverified SSO email fails closed even on the home workspace.
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&home_team)
+        .bind(dm_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE user_identities SET email_verified = false WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, unverified_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unverified_body}");
+    assert!(centaur_id_token_for_host(&unverified_body, "service.example.com").is_none());
+
+    // Restore verified SSO email for the remaining checks.
+    sqlx::query("UPDATE user_identities SET email_verified = true WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // 5. Inactive channel-catalog rows do not qualify a workspace as home.
+    sqlx::query("UPDATE slack_bot_channels SET active = false WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, inactive_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{inactive_body}");
+    assert!(centaur_id_token_for_host(&inactive_body, "service.example.com").is_none());
+    sqlx::query("UPDATE slack_bot_channels SET active = true WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // 6. Stale console_user_id with a cleared or mismatched slack_email fails closed.
+    for stale_email in [None, Some(format!("other-{}@example.com", f.unique))] {
+        sqlx::query("UPDATE principals SET slack_email = $1 WHERE id = $2")
+            .bind(stale_email)
+            .bind(dm_principal)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let (status, stale_body) = f
+            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{stale_body}");
+        assert!(centaur_id_token_for_host(&stale_body, "service.example.com").is_none());
+    }
+    sqlx::query("UPDATE principals SET slack_email = $1 WHERE id = $2")
+        .bind(&email)
+        .bind(dm_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // 7. A conflicting Slack SSO identity on the linked Console user fails closed.
+    sqlx::query(
+        "INSERT INTO user_identities \
+            (user_id, provider, subject, team_id, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'slack', $2, $3, $4, true, now(), now())",
+    )
+    .bind(user_id)
+    .bind(format!("U{}", f.unique[10..20].to_uppercase()))
+    .bind(&home_team)
+    .bind(&email)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, conflict_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{conflict_body}");
+    assert!(centaur_id_token_for_host(&conflict_body, "service.example.com").is_none());
+
+    // 8. A Slack SSO identity owned by a different Console user fails closed.
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = 'slack'")
+        .bind(user_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let other_email = format!("owner-{}@example.com", f.unique);
+    let other_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, admin, status, created_at, updated_at) \
+         VALUES ($1, false, 'active', now(), now()) RETURNING id",
+    )
+    .bind(&other_email)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities \
+            (user_id, provider, subject, team_id, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'slack', $2, $3, $4, false, now(), now())",
+    )
+    .bind(other_user_id)
+    .bind(format!("U{}", f.unique[..10].to_uppercase()))
+    .bind(&home_team)
+    .bind(&other_email)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, cross_owner_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cross_owner_body}");
+    assert!(centaur_id_token_for_host(&cross_owner_body, "service.example.com").is_none());
+}
+
 #[tokio::test]
 async fn hands_acknowledge_identity_without_sandbox_grants() {
     let Some(mut f) = Fixture::with_jwt(true).await else {
@@ -2508,11 +2903,13 @@ async fn hands_acknowledge_identity_without_sandbox_grants() {
     let legacy = crate::load_proxy(&f.pool, &token).await.unwrap().unwrap();
     let windows = crate::token_windows(&f.state, &legacy, now());
     let stale = full["config_hash"].as_str().unwrap();
-    f.state.sync_cache.store(&legacy, windows, stale.to_owned());
+    f.state
+        .sync_cache
+        .store(&legacy, windows, stale.to_owned(), None);
     assert!(
         f.state
             .sync_cache
-            .matching_hash(&legacy, windows, stale)
+            .matching_hash(&legacy, windows, stale, now())
             .is_some()
     );
     let refresh = f

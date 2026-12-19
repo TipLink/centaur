@@ -1,5 +1,5 @@
 diff --git a/Dockerfile.rust b/Dockerfile.rust
-index ea6dad9..63ddfb1 100644
+index e17b7bebdee558920af9a087715dc440f91688db..432ad4d25e53b0b6b8d0a9450393f0086de6c2aa 100644
 --- a/Dockerfile.rust
 +++ b/Dockerfile.rust
 @@ -259,16 +259,21 @@ RUN printf '%s\n' \
@@ -25,7 +25,7 @@ index ea6dad9..63ddfb1 100644
  from io import BytesIO
  from openpyxl import Workbook, load_workbook
 diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
-index 0d5562d..cbfff9c 100644
+index 0d5562d106732ae320a37dd3be894b09b94f7eb9..cbfff9c6dc89cb4aa5db1b90f4966328b858e9eb 100644
 --- a/services/hand/AGENTS.md
 +++ b/services/hand/AGENTS.md
 @@ -4,6 +4,8 @@
@@ -39,7 +39,7 @@ index 0d5562d..cbfff9c 100644
  
  Images built `FROM centaur-hand` add a section below describing what they install.
 diff --git a/services/hand/README.md b/services/hand/README.md
-index c23f43f..2e57d5e 100644
+index c23f43f2163f01b6a9a069ddab6b53affa25c7ff..2e57d5e25145eb0405eb6ca209e466e31776d364 100644
 --- a/services/hand/README.md
 +++ b/services/hand/README.md
 @@ -44,6 +44,22 @@ private clones, pushes, and `gh`, set `GITHUB_TOKEN` in `hands.extraEnv` to the
@@ -66,7 +66,7 @@ index c23f43f..2e57d5e 100644
  
  Deployments build their own hand image with the toolchains their repositories
 diff --git a/services/sandbox/git-branch.sh b/services/sandbox/git-branch.sh
-index 9f440a4..2247f65 100755
+index 9f440a477c51d62b53c71abb428b071490630e51..2247f6526d58644a1d757763fc13d08178b9f7d7 100755
 --- a/services/sandbox/git-branch.sh
 +++ b/services/sandbox/git-branch.sh
 @@ -4,10 +4,9 @@
@@ -139,7 +139,7 @@ index 9f440a4..2247f65 100755
  mv "$CLONE_DIR" "$DEST"
 diff --git a/services/sandbox/git_commit_verified.py b/services/sandbox/git_commit_verified.py
 new file mode 100644
-index 0000000..96446c3
+index 0000000000000000000000000000000000000000..96446c3c339202484e2ac132ae219748cedf8cb3
 --- /dev/null
 +++ b/services/sandbox/git_commit_verified.py
 @@ -0,0 +1,431 @@
@@ -575,7 +575,7 @@ index 0000000..96446c3
 +if __name__ == "__main__":
 +    raise SystemExit(main())
 diff --git a/services/sandbox/test_git_branch.py b/services/sandbox/test_git_branch.py
-index e6f4e4e..8d74caf 100644
+index e6f4e4e6ec95b35123ccd8d05d711e3259366d0f..8d74caf66dc8481f31a55d9224e84d19dbaea7de 100644
 --- a/services/sandbox/test_git_branch.py
 +++ b/services/sandbox/test_git_branch.py
 @@ -268,6 +268,57 @@ class GitBranchTest(unittest.TestCase):
@@ -638,7 +638,7 @@ index e6f4e4e..8d74caf 100644
          destination = self.home / "branches" / "acme" / "centaur"
 diff --git a/services/sandbox/test_git_commit_verified.py b/services/sandbox/test_git_commit_verified.py
 new file mode 100644
-index 0000000..ccdfbbb
+index 0000000000000000000000000000000000000000..ccdfbbbd2603c2a96347365829f4ffe9cb8f2aa3
 --- /dev/null
 +++ b/services/sandbox/test_git_commit_verified.py
 @@ -0,0 +1,111 @@

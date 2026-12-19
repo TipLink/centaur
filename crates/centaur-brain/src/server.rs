@@ -172,6 +172,11 @@ struct SubmitRequest {
     /// retry of a request, which must not look like a different turn.
     #[serde(default)]
     tool_token: Option<String>,
+    /// Optional alternate Code Mode token minted for a named bot's own
+    /// principal on 1:1 Slack DMs, so `centaur_execute` can opt into bot
+    /// credentials when the user's personal credentials conflict.
+    #[serde(default)]
+    bot_tool_token: Option<String>,
     /// The turn's hands token, a separate token for the lease API. The brain
     /// verifies it with the hands audience before storing it, so only a token
     /// minted for this thread and principal can authorize a hand.
@@ -211,6 +216,7 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
+    let bot_tool_token = verified_token(&state, &thread_key, request.bot_tool_token.as_deref());
     let hands_token = if tool_token
         .as_ref()
         .and_then(|token| token.as_of.as_deref())
@@ -234,6 +240,7 @@ async fn submit(
         steer: request.steer,
         requester: request.requester,
         tool_token: tool_token.map(Box::new),
+        bot_tool_token: bot_tool_token.map(Box::new),
         hands_token,
         metadata: request.metadata,
         traceparent,
@@ -1261,6 +1268,18 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         let last = bodies.last().unwrap();
         assert_eq!(last["model"], "gpt-6.3-astra");
+        // Check the SDK's actual DirectOnly inventory, including built-ins and
+        // subagents, on both the initial request and a continuation after a tool call.
+        for request in bodies.iter() {
+            assert_eq!(request["parallel_tool_calls"], false);
+            let bytes = serde_json::to_vec(request).unwrap();
+            let converted = crate::astra::ordinary(&bytes, false)
+                .unwrap()
+                .expect("current SDK inventory must convert");
+            let ordinary: Value = serde_json::from_slice(&converted).unwrap();
+            assert_eq!(ordinary["tools"], request["input"][0]["tools"][0]["tools"]);
+            assert_eq!(ordinary["parallel_tool_calls"], true);
+        }
         assert_eq!(last["reasoning"]["effort"], "high");
         assert!(last.get("service_tier").is_none());
         let result = last["input"]
@@ -1373,7 +1392,7 @@ mod tests {
                 tool_names.push(tool["name"].as_str().unwrap_or_default().to_owned());
             }
         }
-        // Exactly the Code Mode tools: no nanocode `exec`, no subagents.
+        // Code Mode + nanocode subagent tools: no nanocode `exec`.
         tool_names.sort();
         assert_eq!(
             tool_names,
@@ -1381,6 +1400,14 @@ mod tests {
                 "centaur_catalog_load",
                 "centaur_catalog_search",
                 "centaur_execute",
+                "close_agent",
+                "interrupt_agent",
+                "list_agent_models",
+                "list_agents",
+                "send_agent_message",
+                "spawn_agent",
+                "submit_result",
+                "wait_agent",
             ],
         );
         assert!(
@@ -1794,7 +1821,7 @@ mod tests {
             })
             .unwrap_or_default();
         assert!(tools.contains(&"centaur_execute"), "{tools:?}");
-        assert!(!tools.contains(&"spawn_agent"), "{tools:?}");
+        assert!(tools.contains(&"spawn_agent"), "{tools:?}");
         assert!(
             !request["messages"]
                 .to_string()
@@ -1992,25 +2019,216 @@ mod tests {
             system_text.contains("Always greet cheerfully."),
             "custom system prompt missing from Antigravity systemInstruction"
         );
-        let tool_names: Vec<&str> = req_body["tools"]
+        let declarations: Vec<&Value> = req_body["tools"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t["functionDeclarations"].as_array())
             .flatten()
+            .collect();
+        let tool_names: Vec<&str> = declarations
+            .iter()
             .filter_map(|d| d["name"].as_str())
             .collect();
         let mut expected = vec![
             centaur_codemode_protocol::tools::EXECUTE,
             centaur_codemode_protocol::tools::LOAD,
             centaur_codemode_protocol::tools::SEARCH,
+            "close_agent",
+            "interrupt_agent",
+            "list_agents",
+            "send_agent_message",
+            "spawn_agent",
+            "submit_result",
+            "wait_agent",
         ];
         expected.sort();
         let mut actual = tool_names;
         actual.sort();
         assert_eq!(
             actual, expected,
-            "Antigravity turn must expose only Code Mode tools"
+            "Antigravity turn must expose Code Mode and subagent tools"
+        );
+        let spawn_decl = declarations
+            .iter()
+            .find(|d| d["name"] == "spawn_agent")
+            .expect("spawn_agent declaration present");
+        let spawn_schema = spawn_decl["parametersJsonSchema"].to_string();
+        assert!(
+            !spawn_schema.contains("$defs") && !spawn_schema.contains("$ref"),
+            "Gemini spawn_agent schema must not contain cyclic $defs/$ref: {spawn_schema}"
+        );
+    }
+
+    /// A root turn can spawn a subagent, finish its first pass while the
+    /// subagent runs a Code Mode cell (inheriting the root turn's token) and
+    /// calls `submit_result`, and then synthesize the final answer in a
+    /// continuation pass—producing one `turn/completed` and one
+    /// `session.execution_completed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_can_spawn_a_subagent_that_runs_a_cell_and_completes() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::extract::State;
+
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        type StatePair = (Bodies, std::sync::Arc<tokio::sync::Semaphore>);
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        async fn responses(
+            State((bodies, root_paused)): State<StatePair>,
+            Json(body): Json<Value>,
+        ) -> ([(&'static str, &'static str); 1], String) {
+            bodies.lock().unwrap().push(body.clone());
+            let input_str = body["input"].to_string();
+            let is_subagent = input_str.contains("Act as a specialist subagent.");
+            let outputs: Vec<&Value> = body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "function_call_output")
+                .collect();
+
+            let usage = json!({
+                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15
+            });
+            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let msg_events = |id: &str, text: &str| {
+                let part = json!({"type": "output_text", "text": text, "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            };
+            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
+                let call = json!({
+                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
+                    "name": name, "arguments": args.to_string()
+                });
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
+                ]
+            };
+
+            let events = if is_subagent {
+                if outputs.is_empty() {
+                    // Hold the subagent until the root finishes its first pass,
+                    // exercising the async `subagent-completion:...` continuation.
+                    let _ = root_paused.acquire().await;
+                    call_events(
+                        "fc_sub_1",
+                        "call_sub_cell",
+                        "centaur_execute",
+                        json!({"code": "return 42"}),
+                    )
+                } else if outputs.len() == 1 {
+                    call_events(
+                        "fc_sub_2",
+                        "call_sub_submit",
+                        "submit_result",
+                        json!({"output": {"answer": 42}}),
+                    )
+                } else {
+                    msg_events("msg_sub_done", "Submitted result.")
+                }
+            } else if input_str.contains("Subagent 1") {
+                msg_events("msg_root_final", "Subagent answered 42.")
+            } else if outputs.is_empty() {
+                call_events(
+                    "fc_root_1",
+                    "call_root_spawn",
+                    "spawn_agent",
+                    json!({
+                        "role": "researcher",
+                        "task": "Compute 42 using centaur_execute",
+                        "output_contract": {
+                            "kind": "object",
+                            "fields": [{"name": "answer", "schema": {"kind": "integer"}, "required": true}]
+                        }
+                    }),
+                )
+            } else {
+                let gate = std::sync::Arc::clone(&root_paused);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    gate.add_permits(1);
+                });
+                msg_events("msg_root_wait", "Waiting for researcher.")
+            };
+
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let bodies = Bodies::default();
+        let root_paused = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state((std::sync::Arc::clone(&bodies), root_paused));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:T:C:subagent";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_sub", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+
+        let stream = events(&brain, thread, "exe_sub").await;
+        let lines: Vec<Value> = stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let turn_completed_count = lines
+            .iter()
+            .filter(|line| line["method"] == "turn/completed")
+            .count();
+        assert_eq!(turn_completed_count, 1, "{stream}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["result_text"] == "Subagent answered 42."),
+            "{stream}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "/v1/exec");
+        assert_eq!(seen[0].1, format!("Bearer {token}"));
+        assert_eq!(
+            seen[0].2,
+            json!({"code": "return 42", "cell_id": "call_sub_cell"})
         );
     }
 
@@ -2112,6 +2330,151 @@ mod tests {
         assert_eq!(
             forwarded, expected_tp,
             "forwarded traceparent should parent executor spans to the turn span"
+        );
+    }
+
+    /// A turn submitted with a verified `bot_tool_token` advertises the
+    /// `credentials` selector on `centaur_execute`, includes the credentials
+    /// instructions in the prompt, and forwards `bot_tool_token` to the
+    /// executor when the model calls `centaur_execute` with
+    /// `credentials: "bot"`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bot_tool_token_enables_credentials_selector_and_routes_bot_calls() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::{extract::State as Shared, response::IntoResponse};
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 42, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        async fn responses(
+            Shared(bodies): Shared<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let input = body["input"].as_array().cloned().unwrap_or_default();
+            let last_user = input
+                .iter()
+                .rposition(|item| item["role"] == "user")
+                .unwrap_or(0);
+            let answered = input[last_user..]
+                .iter()
+                .any(|item| item["type"] == "function_call_output");
+            bodies.lock().unwrap().push(body);
+            let usage = json!({
+                "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0
+            });
+            let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let events = if answered {
+                let part = json!({"type": "output_text", "text": "Done with bot creds.", "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Done with bot creds."}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": response("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            } else {
+                let call = json!({
+                    "type": "function_call",
+                    "id": "fc_bot_1",
+                    "call_id": "call_bot_1",
+                    "status": "completed",
+                    "name": "centaur_execute",
+                    "arguments": "{\"code\":\"return 42\",\"credentials\":\"bot\"}"
+                });
+                vec![
+                    json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": response("completed", json!([call]))}),
+                ]
+            };
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        let model_app = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state(bodies.clone());
+        tokio::spawn(async move { axum::serve(model_listener, model_app).await });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:bot:ea:T1:D1:1700.1";
+        let (user_token, _) = brain.token(thread, now());
+        let (bot_token, _) = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_bot_ea".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: thread.into(),
+                    execution_id: "exe_bot_1".into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+            )
+            .unwrap();
+
+        let response = brain
+            .client
+            .post(format!("{}/v1/threads/{thread}/turns", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .json(&json!({
+                "request_id": "exe_bot_1",
+                "input_line": {
+                    "type": "user",
+                    "thread_key": thread,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "check gcal"}]},
+                },
+                "tool_token": user_token,
+                "bot_tool_token": bot_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let stream = events(&brain, thread, "exe_bot_1").await;
+        assert!(stream.contains("Done with bot creds."), "{stream}");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, format!("Bearer {bot_token}"));
+
+        let bodies = bodies.lock().unwrap();
+        let request_text = bodies[0].to_string();
+        assert!(
+            request_text.contains("[Credentials]"),
+            "request should include credentials guidance: {request_text}"
+        );
+        assert!(
+            request_text.contains("\"name\":\"centaur_execute\"")
+                && request_text.contains("\"credentials\""),
+            "centaur_execute tool should expose credentials selector: {request_text}"
         );
     }
 
@@ -2718,5 +3081,560 @@ mod tests {
             "Turn 2 must not re-fetch /ambient after Turn 1 pinned 404 absence"
         );
         assert_eq!(latest_instructions(), rolling_t1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_sqlstore_to_sqlgates_cutover_and_restart_safety() {
+        use nanocode::{
+            backend::Prompt,
+            durability::{Sql, SqlStatement},
+            session_host::{SessionLog, Submission, TurnState},
+        };
+        use nanocode_store_sql::{PgOptions, PgPool, PgSql};
+        use serde_json::value::to_raw_value;
+        use sqlx::{Connection as _, PgConnection};
+
+        let Ok(admin_base_url) = std::env::var("BRAIN_TEST_POSTGRES_ADMIN_URL") else {
+            eprintln!(
+                "skipping: set BRAIN_TEST_POSTGRES_ADMIN_URL to verify Postgres SqlStore -> SqlGates cutover"
+            );
+            return;
+        };
+
+        let db_name = format!("centaur_brain_cutover_{}", uuid::Uuid::now_v7().simple());
+        {
+            let mut admin = PgConnection::connect(&admin_base_url).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+                .execute(&mut admin)
+                .await
+                .unwrap();
+            admin.close().await.unwrap();
+        }
+
+        let mut admin_url = url::Url::parse(&admin_base_url).unwrap();
+        admin_url.set_path(&format!("/{db_name}"));
+        admin_url.set_query(None);
+        let mut brain_url = admin_url.clone();
+        brain_url.set_username("centaur_brain").unwrap();
+        brain_url.set_password(Some("cutover-test-pw")).unwrap();
+        let admin_url = admin_url.to_string();
+        let brain_url = brain_url.to_string();
+
+        // 1. Apply centaur-brain's production schema & least-privileged `centaur_brain` role.
+        crate::migrate::run(&admin_url, Some(&brain_url))
+            .await
+            .expect("centaur-brain migrate must succeed on Postgres 16");
+
+        let thread_a = "slack:TPROD:CGREGS:1700000001.000100";
+        let sess_a = uuid::Uuid::now_v7().to_string();
+        let thread_b = "slack:TPROD:CGREGS:1700000002.000200";
+        let sess_b = uuid::Uuid::now_v7().to_string();
+        let thread_c = "slack:TPROD:CGREGS:1700000003.000300";
+        let sess_c = uuid::Uuid::now_v7().to_string();
+
+        // 2. Connect strictly as `centaur_brain` (search_path = nanocode, no public access)
+        // and pre-seed 0044's exact SqlStore tables + SessionLog + legacy nanocode_log +
+        // #gregs-summoning-circle threads.
+        {
+            let mut conn = PgConnection::connect(&brain_url).await.unwrap();
+            for (tkey, sid) in [
+                (thread_a, &sess_a),
+                (thread_b, &sess_b),
+                (thread_c, &sess_c),
+            ] {
+                sqlx::query(
+                    "INSERT INTO nanocode.thread_sessions (thread_key, session_id, system_prompt) \
+                     VALUES ($1, $2, 'Keep answers crisp.')",
+                )
+                .bind(tkey)
+                .bind(sid)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
+            conn.close().await.unwrap();
+        }
+        let seed_brain_url = brain_url.clone();
+        let seed_sess_a = sess_a.clone();
+        let seed_sess_b = sess_b.clone();
+        let seed_sess_c = sess_c.clone();
+        let thread_a_old_seq = tokio::task::spawn_blocking(move || {
+            nanocode_executor::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let pool = PgPool::new(PgOptions::parse(&seed_brain_url).unwrap(), 2);
+                    let pg = PgSql::reading(pool.clone(), pool);
+                    let migrated = SessionLog::migrate(&pg).await.unwrap();
+
+                    let ddl = [
+                        "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
+                        "INSERT INTO nanocode_formats (component, version) VALUES ('records', 4) ON CONFLICT (component) DO UPDATE SET version = EXCLUDED.version",
+                        "CREATE TABLE IF NOT EXISTS states (id TEXT PRIMARY KEY, revision TEXT NOT NULL, payload TEXT NOT NULL, ord BIGINT GENERATED BY DEFAULT AS IDENTITY)",
+                        "CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, owner TEXT NOT NULL, fence TEXT NOT NULL, revision TEXT, expires BIGINT)",
+                        "CREATE TABLE IF NOT EXISTS records (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, key TEXT NOT NULL UNIQUE, value TEXT NOT NULL, holder TEXT, orphaned BIGINT)",
+                        "CREATE INDEX IF NOT EXISTS records_holder ON records (holder) WHERE holder IS NOT NULL",
+                        "CREATE INDEX IF NOT EXISTS records_orphaned ON records (orphaned) WHERE orphaned IS NOT NULL",
+                        "CREATE TABLE IF NOT EXISTS state_records (record BIGINT NOT NULL, state_id TEXT NOT NULL, PRIMARY KEY (record, state_id))",
+                        "CREATE INDEX IF NOT EXISTS state_records_state ON state_records (state_id)",
+                        "CREATE TABLE IF NOT EXISTS nanocode_log (scope TEXT NOT NULL, seq BIGINT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (scope, seq))",
+                    ];
+                    let stmts: Vec<SqlStatement<'_>> = ddl
+                        .iter()
+                        .map(|sql| SqlStatement {
+                            sql,
+                            params: Vec::new(),
+                        })
+                        .collect();
+                    pg.transaction("seed_0044_sqlstore_schema", &stmts)
+                        .await
+                        .unwrap();
+
+                    for sid in [&seed_sess_a, &seed_sess_b] {
+                        pg.transaction(
+                            "seed_sqlstore_rows",
+                            &[
+                                SqlStatement {
+                                    sql: "INSERT INTO states (id, revision, payload) VALUES ($1::text, '1', '{\"legacy_sqlstore\":true}')",
+                                    params: vec![sid.as_str()],
+                                },
+                                SqlStatement {
+                                    sql: "INSERT INTO owners (id, owner, fence, revision) VALUES ($1::text, '', '1', '1')",
+                                    params: vec![sid.as_str()],
+                                },
+                            ],
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    pg.transaction(
+                        "seed_records_and_legacy_log",
+                        &[
+                            SqlStatement {
+                                sql: "INSERT INTO records (id, key, value) VALUES (1, 'rec_gregs_1', '{\"turn\":1}')",
+                                params: Vec::new(),
+                            },
+                            SqlStatement {
+                                sql: "INSERT INTO state_records (record, state_id) VALUES (1, $1::text)",
+                                params: vec![seed_sess_a.as_str()],
+                            },
+                            SqlStatement {
+                                sql: "INSERT INTO nanocode_log (scope, seq, entry) VALUES ($1::text, 7, '{\"legacy\":true}')",
+                                params: vec![seed_sess_c.as_str()],
+                            },
+                        ],
+                    )
+                    .await
+                    .unwrap();
+
+                    // Seed Thread A's completed Turn 1 in 0044's SessionLog (gpt-6.3-astra / medium).
+                    let log_a =
+                        SessionLog::new(std::sync::Arc::new(pg), seed_sess_a.as_str(), &migrated);
+                    let sub = Submission {
+                        request_id: "exe_old_a1".into(),
+                        prompt: Prompt::new("old summoning circle message"),
+                        hand: None,
+                        metadata: to_raw_value(&json!({
+                            "thread_key": thread_a,
+                            "session": {
+                                "model": {"backend": "codex", "model": "gpt-6.3-astra"},
+                                "thinking": "medium",
+                                "service_tier": "standard"
+                            }
+                        }))
+                        .unwrap(),
+                    };
+                    log_a.submit(&sub).await.unwrap();
+                    let mut ok = serde_json::Map::new();
+                    ok.insert(
+                        "ok".into(),
+                        json!({"session_id": seed_sess_a, "model": "gpt-6.3-astra", "message": "old reply"}),
+                    );
+                    let (_, done_ev) = log_a
+                        .finish("exe_old_a1", TurnState::Completed, &ok)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    done_ev.seq
+                })
+        })
+        .await
+        .unwrap();
+
+        let (model_url, openai_bodies, claude_bodies, _) = multi_provider_server().await;
+        let (private_pem, public_pem) = keys::pair();
+
+        struct PgBrain {
+            brain: Brain,
+            server_task: tokio::task::JoinHandle<()>,
+            worker_join: Option<std::thread::JoinHandle<()>>,
+        }
+        impl PgBrain {
+            async fn shutdown(mut self) {
+                self.server_task.abort();
+                drop(self.brain);
+                if let Some(join) = self.worker_join.take() {
+                    let _ = tokio::task::spawn_blocking(move || join.join()).await;
+                }
+            }
+        }
+
+        let boot_brain = |db_url: String, model_url: String, priv_pem: String, pub_pem: String| async move {
+            let (commands, receiver) = mpsc::unbounded_channel();
+            let code_mode = std::sync::Arc::new(
+                crate::codemode::CodeMode::new(
+                    crate::codemode::Endpoints {
+                        executor_url: "http://127.0.0.1:1".into(),
+                    },
+                    tokio::runtime::Handle::current(),
+                )
+                .unwrap(),
+            );
+            let worker_join = worker::spawn(
+                worker::Config {
+                    hands: None,
+                    database_url: Some(db_url.clone()),
+                    default_model: "claude-sonnet-4-6".into(),
+                    thinking: "low".into(),
+                    codex_fast_models: Vec::new(),
+                    openai: worker::openai_client(Some(&model_url), worker::CodexAuthMode::ApiKey)
+                        .unwrap(),
+                    anthropic_base_url: Some(model_url.clone()),
+                    anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                    gemini_base_url: Some(model_url),
+                    code_mode: std::sync::Arc::clone(&code_mode),
+                    activity_events: None,
+                    tracer: None,
+                    capture_transcripts: false,
+                    capture_tool_traces: false,
+                },
+                receiver,
+            )
+            .unwrap();
+            let sessions = SessionIds::new(Some(&db_url)).unwrap();
+            let state = AppState {
+                allowed_slack_channels: None,
+                code_mode,
+                commands,
+                sessions: sessions.clone(),
+                verifier: TurnTokenVerifier::from_pem(pub_pem.as_bytes()).unwrap(),
+                hands_verifier: TurnTokenVerifier::from_pem_for(pub_pem.as_bytes(), HANDS_AUDIENCE)
+                    .unwrap(),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, router(state)).await;
+            });
+            PgBrain {
+                brain: Brain {
+                    url: format!("http://{addr}"),
+                    signer: TurnTokenSigner::from_pem(priv_pem.as_bytes()).unwrap(),
+                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                    sessions,
+                },
+                server_task,
+                worker_join: Some(worker_join),
+            }
+        };
+
+        // 3a. Boot rebased SqlGates centaur-brain against the 0044-seeded Postgres 16 DB.
+        let pg_brain1 = boot_brain(
+            brain_url.clone(),
+            model_url.clone(),
+            private_pem.clone(),
+            public_pem.clone(),
+        )
+        .await;
+
+        // Wait until worker finishes open_storage() migrations by querying a status route.
+        let status_resp = pg_brain1
+            .brain
+            .client
+            .get(format!(
+                "{}/v1/threads/{}",
+                pg_brain1.brain.url,
+                urlencoding::encode(thread_a)
+            ))
+            .header(AUTHORIZATION, pg_brain1.brain.auth_header(thread_a))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), 200);
+
+        {
+            let mut conn = PgConnection::connect(&brain_url).await.unwrap();
+            let tables: Vec<(String,)> = sqlx::query_as(
+                "SELECT relname::text FROM pg_class \
+                 WHERE relnamespace = to_regnamespace('nanocode') AND relkind = 'r'",
+            )
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let names: std::collections::HashSet<String> =
+                tables.into_iter().map(|(n,)| n).collect();
+            for expected in [
+                "states",
+                "owners",
+                "records",
+                "state_records",
+                "centaur_session_summaries",
+                "centaur_turn_restarts",
+            ] {
+                assert!(
+                    names.contains(expected),
+                    "missing table {expected}: {names:?}"
+                );
+            }
+            assert!(
+                names.iter().any(|n| n.starts_with("mws_log")),
+                "expected SqlGates mws_log* tables in nanocode schema: {names:?}"
+            );
+            let components: Vec<(String,)> =
+                sqlx::query_as("SELECT component FROM nanocode_formats ORDER BY component")
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+            let comp_names: Vec<String> = components.into_iter().map(|(c,)| c).collect();
+            assert!(comp_names.contains(&"records".to_owned()), "{comp_names:?}");
+            assert!(
+                comp_names.contains(&"session_log".to_owned()),
+                "{comp_names:?}"
+            );
+            assert!(
+                comp_names.contains(&"gatelog_log".to_owned()),
+                "{comp_names:?}"
+            );
+            conn.close().await.unwrap();
+        }
+
+        // 3b. Reply to all three pre-existing #gregs-summoning-circle threads:
+        // Thread A (0044 SqlStore + SessionLog): recovers gpt-6.3-astra / medium from log_turns.
+        let (tok_a, _) = pg_brain1.brain.token(thread_a, now());
+        let (st_a, body_a) = pg_brain1
+            .brain
+            .submit_body(
+                thread_a,
+                json!({
+                    "request_id": "exe_reply_a2",
+                    "tool_token": tok_a,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "reply in old 0044 summoning circle thread"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_a, 200, "{body_a}");
+        assert_eq!(body_a["model"], "gpt-6.3-astra");
+        assert_eq!(body_a["reasoning"], "medium");
+        let sse_a = events(&pg_brain1.brain, thread_a, "exe_reply_a2").await;
+        assert!(sse_a.contains("Deep Astra reply."), "{sse_a}");
+        let min_id_a = sse_a
+            .lines()
+            .filter_map(|l| l.strip_prefix("id: "))
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .min()
+            .unwrap();
+        assert!(
+            min_id_a > thread_a_old_seq * crate::projector::EVENTS_PER_ENTRY,
+            "new event id {min_id_a} must exceed 0044 Turn 1 seq {thread_a_old_seq}"
+        );
+
+        // Thread B (0044 SqlStore + thread_sessions only, no log_turns): opens cleanly without crashing.
+        let (tok_b, _) = pg_brain1.brain.token(thread_b, now());
+        let (st_b, body_b) = pg_brain1
+            .brain
+            .submit_body(
+                thread_b,
+                json!({
+                    "request_id": "exe_reply_b1",
+                    "tool_token": tok_b,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "reply in sqlstore-only thread"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_b, 200, "{body_b}");
+        assert!(
+            events(&pg_brain1.brain, thread_b, "exe_reply_b1")
+                .await
+                .contains("Quick Claude reply.")
+        );
+
+        // Thread C (pre-0044 nanocode_log thread): seeds CUTOVER_SEQ_FLOOR (1 << 32).
+        let (tok_c, _) = pg_brain1.brain.token(thread_c, now());
+        let (st_c, body_c) = pg_brain1
+            .brain
+            .submit_body(
+                thread_c,
+                json!({
+                    "request_id": "exe_reply_c1",
+                    "tool_token": tok_c,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "reply in pre-0044 nanocode_log thread"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_c, 200, "{body_c}");
+        let sse_c = events(&pg_brain1.brain, thread_c, "exe_reply_c1").await;
+        assert!(sse_c.contains("Quick Claude reply."), "{sse_c}");
+        let min_id_c = sse_c
+            .lines()
+            .filter_map(|l| l.strip_prefix("id: "))
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .min()
+            .unwrap();
+        assert!(
+            min_id_c >= (1_u64 << 32) * crate::projector::EVENTS_PER_ENTRY,
+            "cutover event id {min_id_c} must exceed CUTOVER_SEQ_FLOOR"
+        );
+
+        // 3c. New thread create, checkpoint, pod restart, resume, cross-provider switch,
+        // second pod restart, and resume in SqlGates.
+        let thread_d = "slack:TPROD:CGREGS:1700000004.000400";
+        let (tok_d, _) = pg_brain1.brain.token(thread_d, now());
+        let (st_d1, body_d1) = pg_brain1
+            .brain
+            .submit_body(
+                thread_d,
+                json!({
+                    "request_id": "exe_d1",
+                    "tool_token": tok_d,
+                    "input_line": {
+                        "type": "user",
+                        "model": "claude-sonnet-4-6",
+                        "reasoning": "low",
+                        "message": {"content": [{"type": "text", "text": "remember codeword cobalt-77"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_d1, 200, "{body_d1}");
+        assert!(
+            events(&pg_brain1.brain, thread_d, "exe_d1")
+                .await
+                .contains("Quick Claude reply.")
+        );
+
+        // Simulate pod restart #1 -> Brain #2 boots against the same Postgres 16 DB.
+        pg_brain1.shutdown().await;
+        let pg_brain2 = boot_brain(
+            brain_url.clone(),
+            model_url.clone(),
+            private_pem.clone(),
+            public_pem.clone(),
+        )
+        .await;
+
+        let (tok_d2, _) = pg_brain2.brain.token(thread_d, now());
+        let (st_d2, body_d2) = pg_brain2
+            .brain
+            .submit_body(
+                thread_d,
+                json!({
+                    "request_id": "exe_d2",
+                    "tool_token": tok_d2,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "what was my codeword?"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_d2, 200, "{body_d2}");
+        assert_eq!(body_d2["model"], "claude-sonnet-4-6");
+        assert!(
+            events(&pg_brain2.brain, thread_d, "exe_d2")
+                .await
+                .contains("Quick Claude reply.")
+        );
+        {
+            let claude_seen = claude_bodies.lock().unwrap();
+            let latest_claude = claude_seen.last().unwrap().to_string();
+            assert!(
+                latest_claude.contains("remember codeword cobalt-77")
+                    && latest_claude.contains("Quick Claude reply."),
+                "resumed SqlGates Claude turn after restart must include Turn 1 history: {latest_claude}"
+            );
+        }
+
+        // Cross-provider escalation on Turn 3 -> gpt-6.3-astra / high.
+        let (tok_d3, _) = pg_brain2.brain.token(thread_d, now());
+        let (st_d3, body_d3) = pg_brain2
+            .brain
+            .submit_body(
+                thread_d,
+                json!({
+                    "request_id": "exe_d3",
+                    "tool_token": tok_d3,
+                    "input_line": {
+                        "type": "user",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": "high",
+                        "message": {"content": [{"type": "text", "text": "deep dive on cobalt-77"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_d3, 200, "{body_d3}");
+        assert_eq!(body_d3["model"], "gpt-6.3-astra");
+        assert_eq!(body_d3["reasoning"], "high");
+        assert!(
+            events(&pg_brain2.brain, thread_d, "exe_d3")
+                .await
+                .contains("Deep Astra reply.")
+        );
+
+        // Simulate pod restart #2 -> Brain #3 resumes switched SqlGates Astra session.
+        pg_brain2.shutdown().await;
+        let pg_brain3 = boot_brain(
+            brain_url.clone(),
+            model_url.clone(),
+            private_pem,
+            public_pem,
+        )
+        .await;
+
+        let (tok_d4, _) = pg_brain3.brain.token(thread_d, now());
+        let (st_d4, body_d4) = pg_brain3
+            .brain
+            .submit_body(
+                thread_d,
+                json!({
+                    "request_id": "exe_d4",
+                    "tool_token": tok_d4,
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "continue after second restart"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st_d4, 200, "{body_d4}");
+        assert_eq!(body_d4["model"], "gpt-6.3-astra");
+        assert_eq!(body_d4["reasoning"], "high");
+        assert!(
+            events(&pg_brain3.brain, thread_d, "exe_d4")
+                .await
+                .contains("Deep Astra reply.")
+        );
+        {
+            let oai_seen = openai_bodies.lock().unwrap();
+            let latest_oai = oai_seen.last().unwrap().to_string();
+            assert!(
+                latest_oai.contains("remember codeword cobalt-77")
+                    && latest_oai.contains("deep dive on cobalt-77")
+                    && latest_oai.contains("Deep Astra reply."),
+                "resumed switched SqlGates Astra session after restart must preserve full transcript: {latest_oai}"
+            );
+        }
+
+        pg_brain3.shutdown().await;
     }
 }

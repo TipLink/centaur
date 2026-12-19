@@ -1,8 +1,8 @@
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index b0e6d3b9..fcf39fad 100644
+index 19eb69eaa7a2a825856a54b497de92bb7e52d1cd..d23b45dd78b9efe21902fa776ae7e4530e248d2b 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
-@@ -2356,7 +2356,7 @@ async function syncThreadMessageToSession(
+@@ -2594,7 +2594,7 @@ async function syncThreadMessageToSession(
      try {
        context = shouldRefreshThreadContext
          ? await withSlackApiTimeout(input.options, 'collect Slack thread context', () =>
@@ -11,7 +11,7 @@ index b0e6d3b9..fcf39fad 100644
            )
          : await withSlackApiTimeout(input.options, 'collect initial thread context', () =>
              collectInitialContext(thread, message, input.options)
-@@ -4977,6 +4977,7 @@ function isSlackThreadReply(message: ChatMessage): boolean {
+@@ -5232,6 +5232,7 @@ function isSlackThreadReply(message: ChatMessage): boolean {
  }
  
  async function collectSlackThreadContext(
@@ -19,7 +19,7 @@ index b0e6d3b9..fcf39fad 100644
    options: SlackbotV2Options,
    currentMessage: ChatMessage
  ): Promise<SlackbotV2ApiMessage[]> {
-@@ -5005,7 +5006,7 @@ async function collectSlackThreadContext(
+@@ -5260,7 +5261,7 @@ async function collectSlackThreadContext(
        const messageTs = stringField(message.ts)
        if (!messageTs || compareSlackTs(messageTs, currentTs) > 0) continue
        if (isSelfSlackBotMessage(options, message)) continue
@@ -28,7 +28,7 @@ index b0e6d3b9..fcf39fad 100644
      }
      cursor = response.nextCursor
    } while (cursor)
-@@ -5021,6 +5022,7 @@ async function collectSlackThreadContext(
+@@ -5276,6 +5277,7 @@ async function collectSlackThreadContext(
  }
  
  async function slackApiMessageFromSlack(
@@ -36,7 +36,7 @@ index b0e6d3b9..fcf39fad 100644
    options: SlackbotV2Options,
    message: Record<string, unknown>,
    currentMessage: ChatMessage
-@@ -5028,17 +5030,18 @@ async function slackApiMessageFromSlack(
+@@ -5283,17 +5285,18 @@ async function slackApiMessageFromSlack(
    const rawCurrent = slackRawRecord(currentMessage)
    const id = stringField(message.ts) || randomUUID()
    const actorId = slackActorId(message)
@@ -58,10 +58,10 @@ index b0e6d3b9..fcf39fad 100644
      displayText: displayText.text,
      displayTextSource: displayText.source,
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index fb90607f..8c9fe303 100644
+index 9b5676e600dc1332bc1629290b1eee691723f3a2..223837a18401e9828a3318997412ccea96cf2da4 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-@@ -2104,6 +2104,52 @@ describe('slackbotv2', () => {
+@@ -2152,6 +2152,52 @@ describe('slackbotv2', () => {
      }
    })
  

@@ -1,5 +1,5 @@
 diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
-index 78f64c43..bb0f875c 100644
+index 78f64c4396f4aca90d4cd8e00f40c1762a450bd1..bb0f875cfbe8934b7011b0ae11c05c079ed8d996 100644
 --- a/crates/harness-server/src/claude.rs
 +++ b/crates/harness-server/src/claude.rs
 @@ -10,6 +10,7 @@ use serde_json::{Value, json};
@@ -179,7 +179,7 @@ index 78f64c43..bb0f875c 100644
      fn claude_codes_own_stream_does_not_take_the_prompt_as_read_for_a_cli_that_does_not_echo_it() {
          for result in [
 diff --git a/crates/harness-server/src/lib.rs b/crates/harness-server/src/lib.rs
-index 48fcf671..2708e81d 100644
+index 48fcf671d8736120905a506634fd793b1c9e9e0b..2708e81d316a28ff8cdee2b89c678d24f45bb017 100644
 --- a/crates/harness-server/src/lib.rs
 +++ b/crates/harness-server/src/lib.rs
 @@ -11,6 +11,7 @@ pub mod protocol;
@@ -191,7 +191,7 @@ index 48fcf671..2708e81d 100644
  mod turn;
  mod turn_trace;
 diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
-index 1c5eca26..42ee9921 100644
+index 1c5eca26879366d05445a9612ef9211766d5bbe4..42ee9921b6b8b6287155ce37a39b13bf500c25d3 100644
 --- a/crates/harness-server/src/server.rs
 +++ b/crates/harness-server/src/server.rs
 @@ -299,7 +299,36 @@ pub(crate) fn run_app_server<H: HarnessServer>(harness: &H) -> Result<()> {
@@ -285,7 +285,7 @@ index 1c5eca26..42ee9921 100644
          terminal,
 diff --git a/crates/harness-server/src/session_store.rs b/crates/harness-server/src/session_store.rs
 new file mode 100644
-index 00000000..bdfcc89d
+index 0000000000000000000000000000000000000000..bdfcc89db56fe3a0830adc63602729246d4152de
 --- /dev/null
 +++ b/crates/harness-server/src/session_store.rs
 @@ -0,0 +1,257 @@
@@ -547,7 +547,7 @@ index 00000000..bdfcc89d
 +    }
 +}
 diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
-index 03f5907a..58cee94e 100644
+index 03f5907a6084d6fe7d13907e91b06d5486f33c2c..58cee94e086d4cb1cd9a9fea85a6ddbd8b2c27f7 100644
 --- a/crates/harness-server/src/traits.rs
 +++ b/crates/harness-server/src/traits.rs
 @@ -1,5 +1,5 @@
@@ -610,7 +610,7 @@ index 03f5907a..58cee94e 100644
              completed_turns: Vec::new(),
              process: None,
 diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
-index 08a33e65..1a49e49a 100644
+index 08a33e657ea34cbaff7e240a99cbefbab769a4da..1a49e49a93b12cc7423092b40eef0286032c5905 100644
 --- a/crates/harness-server/tests/app_server_stdio.rs
 +++ b/crates/harness-server/tests/app_server_stdio.rs
 @@ -1034,6 +1034,341 @@ fn fake_claude_started_as_the_native_cli_must_echo_the_prompt_before_anything_an

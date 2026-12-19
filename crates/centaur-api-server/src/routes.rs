@@ -655,9 +655,13 @@ async fn create_or_get_session(
     let mut bot_model: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
-            if matches!(target, SessionTarget::SlackBot { .. }) {
+            if matches!(
+                target,
+                SessionTarget::SlackBot { .. } | SessionTarget::McpSubagent
+            ) {
                 return Err(ApiError::Forbidden(
-                    "named Slack bot sessions may only be created by Slack ingress".to_owned(),
+                    "named Slack bot and MCP subagent sessions are not accessible to API clients"
+                        .to_owned(),
                 ));
             }
             let bound = match runtime.session(&thread_key).await {
@@ -1066,6 +1070,7 @@ pub(crate) fn authorize_session_target(
 enum SessionTarget<'a> {
     Default,
     SlackBot { slug: &'a str },
+    McpSubagent,
 }
 
 struct AdmittedBotCaller {
@@ -1081,6 +1086,9 @@ impl AdmittedBotCaller {
 
 impl<'a> SessionTarget<'a> {
     fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+        if thread_key.as_str().starts_with("mcp-subagent:") {
+            return Self::McpSubagent;
+        }
         match thread_key.slack_bot_slug() {
             Some(slug) => Self::SlackBot { slug },
             None => Self::Default,
@@ -1088,15 +1096,21 @@ impl<'a> SessionTarget<'a> {
     }
 
     fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::SlackBot { .. } = *self else {
-            return Ok(());
-        };
-        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
-            return Err(ApiError::Forbidden(
-                "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
-            ));
+        match *self {
+            Self::Default => Ok(()),
+            Self::McpSubagent => Err(ApiError::Forbidden(
+                "MCP subagent sessions may only be accessed via /api/v1/sandbox/subagents"
+                    .to_owned(),
+            )),
+            Self::SlackBot { .. } => {
+                if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+                    return Err(ApiError::Forbidden(
+                        "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     async fn admit(
@@ -1106,21 +1120,27 @@ impl<'a> SessionTarget<'a> {
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
     ) -> Result<Option<AdmittedBotCaller>, ApiError> {
-        let Self::SlackBot { slug } = *self else {
-            return Ok(None);
-        };
-        self.admit_ingress_only(caller)?;
-        let admitted = admit_slack_bot(state, slug, thread_key, metadata).await?;
-        Ok(Some(admitted))
+        match *self {
+            Self::Default => Ok(None),
+            Self::McpSubagent => {
+                self.admit_ingress_only(caller)?;
+                Ok(None)
+            }
+            Self::SlackBot { slug } => {
+                self.admit_ingress_only(caller)?;
+                let admitted = admit_slack_bot(state, slug, thread_key, metadata).await?;
+                Ok(Some(admitted))
+            }
+        }
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::SlackBot { .. } = *self else {
-            return Ok(());
-        };
-        if matches!(caller.class(), CallerClass::ApiClient) {
+        if matches!(self, Self::SlackBot { .. } | Self::McpSubagent)
+            && matches!(caller.class(), CallerClass::ApiClient)
+        {
             return Err(ApiError::Forbidden(
-                "named Slack bot sessions are not accessible to API clients".to_owned(),
+                "named Slack bot and MCP subagent sessions are not accessible to API clients"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -1199,10 +1219,12 @@ fn sanitize_requester_metadata(caller: &AuthenticatedCaller, metadata: &mut Valu
 
 async fn interrupt_session_execution(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<InterruptSessionExecutionRequest>,
 ) -> Result<Json<InterruptSessionExecutionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     let reason = request
         .reason
         .as_deref()

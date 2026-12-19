@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index c614090c367a9e3aa4cfeb64948e61b4e75aaf26..5c8454d9652c32ef5a8ee946faf482299c69a2fe 100644
+index 398efd38aaf1dab4981077a82fceaddba0792940..c80c70316806e8b7802b362666cb14a1eff443f0 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -612,6 +612,7 @@ dependencies = [
@@ -7,21 +7,21 @@ index c614090c367a9e3aa4cfeb64948e61b4e75aaf26..5c8454d9652c32ef5a8ee946faf48229
   "nanocode",
   "nanocode-executor",
 + "nanocode-http",
-  "nanocode-partitions",
   "nanocode-store-sql",
+  "nanocode-store-sqlite",
   "nanocode-types-core",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index c704dc29fc8b05800332717ec1cfc1518fcc859e..3ada41ab136a0d4138a591634ae67d580bb5376b 100644
+index afc37f461c818cf2bd7a2c5004844a72544faaa0..72ce74bc599529a8b059ee5c71ab01524f971e17 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -18,6 +18,7 @@ futures-util.workspace = true
  harness-server = { path = "../harness-server" }
- nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
- nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
-+nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
- nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+ nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25", default-features = false, features = ["codex", "antigravity", "subagents-lite"] }
+ nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
++nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
 diff --git a/crates/centaur-brain/src/activity_summary.rs b/crates/centaur-brain/src/activity_summary.rs
 index 85c65081a85f73c8a65c29743087798294a190ed..2eb1df1e9fbb4673dd1ffcc6677555d95158a932 100644
 --- a/crates/centaur-brain/src/activity_summary.rs
@@ -161,10 +161,10 @@ index d3565905360bd9ed90461bc76d1c6b1220de2188..21b5d293e16b12f0fd4dd71bdba2cb8f
              anthropic_auth_mode: args.anthropic_auth_mode,
              gemini_base_url: args.gemini_base_url,
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 6915c924d02e1945c882ac66244d7ccddbbf1fb1..271dc971fbb437075ad43924b13472b6c8ada3a4 100644
+index 0274ef3d3de5d5e1542d764fde3a96868073ef6e..c46325bc063486ec0df0305642cd5836ca703e6a 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -524,7 +524,8 @@ mod tests {
+@@ -531,7 +531,8 @@ mod tests {
                  database_url: None,
                  default_model: "luna".into(),
                  thinking: "low".into(),
@@ -175,18 +175,18 @@ index 6915c924d02e1945c882ac66244d7ccddbbf1fb1..271dc971fbb437075ad43924b13472b6
                  anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
                  gemini_base_url: Some(model_url.into()),
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 1910fe5fcdb91fef83e0f7494bbee2f19afaeb07..d30a921a1913e1c31e4f7fb45764052ffac79654 100644
+index 213b3de601d12ad7f8d81892ad6d0c1d252606b8..b53f82679fea018dcea6ec67b9404ed6f87a8ea6 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -22,6 +22,7 @@ use nanocode::{
-     durability::{
-         Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
+@@ -33,6 +33,7 @@ use nanocode::{
+             SqlGates, ThinkingRetention,
+         },
      },
 +    http,
-     scope::{
-         self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
-         ScopeError, Wiring, Written,
-@@ -72,12 +73,19 @@ pub enum AnthropicAuthMode {
+     session_host::{
+         Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, SessionLog, Submission, Submitted,
+         TurnInbox, TurnState,
+@@ -75,12 +76,19 @@ pub enum AnthropicAuthMode {
      SubscriptionProxy,
  }
  
@@ -207,40 +207,75 @@ index 1910fe5fcdb91fef83e0f7494bbee2f19afaeb07..d30a921a1913e1c31e4f7fb45764052f
      pub anthropic_base_url: Option<String>,
      pub anthropic_auth_mode: AnthropicAuthMode,
      pub gemini_base_url: Option<String>,
-@@ -203,7 +211,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
-         thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+@@ -215,7 +223,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+         storage,
          default_model: parse_model(&config.default_model)?,
          thinking: config.thinking.parse()?,
 -        openai_base_url: config.openai_base_url,
 +        openai: config.openai,
          anthropic_base_url: config.anthropic_base_url,
          anthropic_auth_mode: config.anthropic_auth_mode,
-         gemini_base_url: config.gemini_base_url,
-@@ -244,7 +252,7 @@ struct Brain {
-     thread_logs: Arc<ThreadLogs>,
+         google: google(config.gemini_base_url.as_deref()),
+@@ -290,7 +298,7 @@ struct Brain {
+     storage: Storage,
      default_model: ModelSelection,
      thinking: Thinking,
 -    openai_base_url: Option<String>,
 +    openai: OpenAi,
      anthropic_base_url: Option<String>,
      anthropic_auth_mode: AnthropicAuthMode,
-     gemini_base_url: Option<String>,
-@@ -583,10 +591,10 @@ impl Brain {
-         let instructions: Arc<str> =
-             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
-         let mut builder = Nanocode::builder()
+     /// Shared across sessions so `AntigravityHarness`'s internal `OnceCell`
+@@ -722,24 +730,31 @@ impl Brain {
+             bot_credentials,
+         )
+         .into();
+-        let mut builder = Nanocode::builder()
 -            .openai(openai(
 -                self.openai_base_url.as_deref(),
 -                Arc::clone(&instructions),
 -            )?)
-+            .openai(CodexHarness::new(self.openai.clone()).configure({
-+                let instructions = Arc::clone(&instructions);
-+                move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))
-+            }))
-             .claude(claude(
-                 self.anthropic_base_url.as_deref(),
-                 self.anthropic_auth_mode,
-@@ -1284,20 +1292,56 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
+-            .claude(claude(
+-                self.anthropic_base_url.as_deref(),
+-                self.anthropic_auth_mode,
+-                Arc::clone(&instructions),
+-                as_of.as_deref(),
+-            ))
+-            .google(self.google.clone())
+-            .tools(tools)
+-            .without_cua()
+-            .runner_management(false)
+-            .thinking(session_thinking)
+-            .durability(store.clone())
+-            .gate_turns(facts);
++        let mut builder =
++            Nanocode::builder()
++                .openai(
++                    CodexHarness::new(self.openai.clone())
++                        .direct_subagents(true)
++                        .configure({
++                            let instructions = Arc::clone(&instructions);
++                            move |builder| {
++                                Ok(builder.additional_instructions(Arc::clone(&instructions)))
++                            }
++                        }),
++                )
++                .claude(claude(
++                    self.anthropic_base_url.as_deref(),
++                    self.anthropic_auth_mode,
++                    Arc::clone(&instructions),
++                    as_of.as_deref(),
++                ))
++                .google(self.google.clone())
++                .tools(tools)
++                .without_cua()
++                .runner_management(false)
++                .thinking(session_thinking)
++                .durability(store.clone())
++                .gate_turns(facts);
+         if session_model.backend.as_str() == antigravity::FAMILY {
+             builder = builder.model_instructions(session_model.clone(), instructions);
+         }
+@@ -1431,20 +1446,56 @@ async fn last_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
      }
  }
  
@@ -309,8 +344,8 @@ index 1910fe5fcdb91fef83e0f7494bbee2f19afaeb07..d30a921a1913e1c31e4f7fb45764052f
 +        .build()?)
  }
  
- /// Read `as_of` from the session's durable host field, falling back to any
-@@ -1596,6 +1640,67 @@ impl<F: Resident> Route<F> for NoRoute {
+ /// Read `as_of` from any pending turn's persisted metadata as a fallback when
+@@ -1826,6 +1877,67 @@ async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Err
  mod tests {
      use super::*;
  

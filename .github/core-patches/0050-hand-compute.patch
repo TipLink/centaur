@@ -1,16 +1,26 @@
 diff --git a/Dockerfile.rust b/Dockerfile.rust
-index 63ddfb1..e8ca8b1 100644
+index 432ad4d25e53b0b6b8d0a9450393f0086de6c2aa..b675d39c9c9359681a33d10bd26ff99c1f59a7b1 100644
 --- a/Dockerfile.rust
 +++ b/Dockerfile.rust
-@@ -225,2 +225,3 @@ CMD ["serve"]
+@@ -223,6 +223,7 @@ ENTRYPOINT ["centaur-codemode"]
+ CMD ["serve"]
+ 
  # ── Target: hand ─────────────────────────────────────────────────────────────
 +FROM docker.io/library/node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS hand-node
  FROM ubuntu:24.04 AS hand
-@@ -235,2 +236,3 @@ RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sha
+ ARG TARGETARCH
+ ARG DEBIAN_FRONTEND=noninteractive
+@@ -233,6 +234,7 @@ RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sha
+     && apt-get install -y --no-install-recommends \
+         bash ca-certificates curl git jq less procps ripgrep tini unzip xz-utils \
          python3 python3-defusedxml python3-openpyxl python3-pil \
 +        ffmpeg file fonts-dejavu-core libcairo2 poppler-utils zip \
      && curl --fail --location --silent --show-error \
-@@ -250,2 +252,10 @@ RUN groupadd --gid 1001 agent \
+         --output /usr/share/keyrings/githubcli-archive-keyring.gpg \
+         https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+@@ -248,6 +250,14 @@ RUN groupadd --gid 1001 agent \
+     && install --directory --owner=agent --group=agent \
+         /home/agent/workspace /home/agent/.centaur /etc/centaur-hand
  
 +COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /usr/local/bin/
 +COPY --from=hand-node /usr/local/bin/node /usr/local/bin/
@@ -21,7 +31,11 @@ index 63ddfb1..e8ca8b1 100644
 +    && npm install --global --ignore-scripts --no-fund --no-audit pnpm@10.34.10
 +
  # Git is forced to HTTPS so a clone never tries an SSH key the hand does not
-@@ -274,3 +284,7 @@ WORKDIR /home/agent/workspace
+ # have, and gh delegates GitHub credentials to the sidecar proxy.
+ RUN printf '%s\n' \
+@@ -272,7 +282,11 @@ ENV HOME=/home/agent \
+     PY_COLORS=0
+ WORKDIR /home/agent/workspace
  USER agent
 -RUN git-branch --help >/dev/null 2>&1 \
 +RUN node --version && npm --version && npx --version && pnpm --version \
@@ -30,22 +44,29 @@ index 63ddfb1..e8ca8b1 100644
 +    && pdftoppm -v && pdftotext -v \
 +    && git-branch --help >/dev/null 2>&1 \
      && git-commit-verified --help >/dev/null
+ RUN python3 - <<'PY'
+ from io import BytesIO
 diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
-index cbfff9c..6756166 100644
+index cbfff9c6dc89cb4aa5db1b90f4966328b858e9eb..67561666f3baa6457e5de353b9eb60f158bdbb5e 100644
 --- a/services/hand/AGENTS.md
 +++ b/services/hand/AGENTS.md
-@@ -3,3 +3,5 @@
+@@ -1,7 +1,9 @@
+ # This hand
+ 
  - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
 -- Installed: bash, git, gh, curl, jq, ripgrep, less, procps, tar, unzip, xz-utils.
 +- Shell tools include bash, git, gh, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
 +- Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
 +- Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
  - Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
+ - For edits, `git-branch owner/repo short-slug` prints a writable checkout under the workspace. Verify its branch and status before reusing it.
 diff --git a/services/hand/README.md b/services/hand/README.md
-index 2e57d5e..3a2b49a 100644
+index 2e57d5e25145eb0405eb6ca209e466e31776d364..3a2b49a532ccaffe7f794878d8f1de2f94d55c42 100644
 --- a/services/hand/README.md
 +++ b/services/hand/README.md
-@@ -2,4 +2,5 @@
+@@ -1,7 +1,8 @@
+ # Hand image
  
 -`services/hand` builds the slim image a Centaur hand runs: a Linux box with a
 -shell, Git, GitHub CLI, Python 3, openpyxl, Pillow, and `centaur-hand`.
@@ -53,13 +74,20 @@ index 2e57d5e..3a2b49a 100644
 +It includes Git and GitHub CLI, Python 3 with uv, openpyxl and Pillow, Node.js
 +with npm and pnpm, FFmpeg and Poppler. See [AGENTS.md](AGENTS.md) for usage.
  The daemon serves nanocode's Codex workspace tools (`exec_command`,
-@@ -66,4 +67,3 @@ Deployments build their own hand image with the toolchains their repositories
+ `write_stdin`, `apply_patch`, `job_*`) over HTTP. Code Mode cells call them as
+ `tools.hand.<name>(...)`. The image has no harness, session state, repo cache,
+@@ -64,27 +65,21 @@ turns, so a proxy grant applies to other commands in the hand as well.
+ 
+ Deployments build their own hand image with the toolchains their repositories
  need, and describe them in `~/AGENTS.md`, which the model reads after checkout.
 -The base image's `~/AGENTS.md` describes the base; append a section for what
 -you add:
 +For example, a deployment can add a compiler and describe it to the model.
  
-@@ -74,10 +74,6 @@ USER root
+ ```dockerfile
+ FROM centaur-hand:latest
+ 
+ USER root
  RUN apt-get update \
 -    && apt-get install -y --no-install-recommends python3 python3-venv \
 -    && rm -rf /var/lib/apt/lists/* \
@@ -73,9 +101,11 @@ index 2e57d5e..3a2b49a 100644
 -    >> /home/agent/AGENTS.md
 +RUN printf '%s\n' '' '- Use gcc and make for native builds.' >> /home/agent/AGENTS.md
  ```
-@@ -85,4 +81,3 @@ RUN printf '%s\n' '' '## Python' \
+ 
  Keep the full entrypoint, `["/usr/bin/tini", "--", "/entrypoint.sh"]`, and the
 -`agent` user at uid/gid 1001. Add runtimes, CLIs, and libraries; never
 -per-lease files or secrets.
 +`agent` user at uid/gid 1001. Keep per-lease files and secrets out of the image.
+ 
+ ## Running locally
  

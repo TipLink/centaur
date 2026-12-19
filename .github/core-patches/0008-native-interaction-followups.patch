@@ -1,5 +1,5 @@
 diff --git a/crates/harness-server/src/anthropic.rs b/crates/harness-server/src/anthropic.rs
-index 45865e8d..441912f6 100644
+index 45865e8dc2add71edc9afd654906a84fc45e9b5a..441912f6bc04d5f0d5b7a7980de966cd732d6b2f 100644
 --- a/crates/harness-server/src/anthropic.rs
 +++ b/crates/harness-server/src/anthropic.rs
 @@ -123,6 +123,8 @@ pub struct AnthropicSystemTask {
@@ -12,7 +12,7 @@ index 45865e8d..441912f6 100644
      #[serde(default, deserialize_with = "lenient")]
      pub description: Option<String>,
 diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
-index bf2150ec..de62e631 100644
+index bf2150ec2df573d88ffebad3be2704fcd893f195..de62e63133ba2dc72bbffdb6ad17cbe932183718 100644
 --- a/crates/harness-server/src/claude.rs
 +++ b/crates/harness-server/src/claude.rs
 @@ -4,13 +4,15 @@ use std::fs;
@@ -501,7 +501,7 @@ index bf2150ec..de62e631 100644
      fn failed_result_ends_turn_even_with_background_agents_running() {
          let mut normalizer = ClaudeEventNormalizer::default();
 diff --git a/crates/harness-server/src/codex.rs b/crates/harness-server/src/codex.rs
-index 6ee8aae8..d0b9ff10 100644
+index 6ee8aae88c3930f6ef78a75ea72438234fdc6b2e..d0b9ff10c7f6956bf2df376dcab321a30b6d1999 100644
 --- a/crates/harness-server/src/codex.rs
 +++ b/crates/harness-server/src/codex.rs
 @@ -19,7 +19,9 @@ use crate::server::{
@@ -541,7 +541,7 @@ index 6ee8aae8..d0b9ff10 100644
          "threadId": current_thread_id,
          "input": input,
 diff --git a/crates/harness-server/src/error.rs b/crates/harness-server/src/error.rs
-index 9aa3081e..84676fd5 100644
+index 9aa3081ee256c907e3ecbefdd1914af266111be3..84676fd52974205bbe7f305b6e3697711347dd86 100644
 --- a/crates/harness-server/src/error.rs
 +++ b/crates/harness-server/src/error.rs
 @@ -47,7 +47,7 @@ pub enum HarnessServerError {
@@ -554,7 +554,7 @@ index 9aa3081e..84676fd5 100644
      #[error("{message}")]
      UnknownModel { message: String },
 diff --git a/crates/harness-server/src/server.rs b/crates/harness-server/src/server.rs
-index b6bad3bb..64354b7e 100644
+index b6bad3bb0b9d7de788d44c68f014b58c1e171058..64354b7e1d99adb1b0da579d6db668ed33cad29c 100644
 --- a/crates/harness-server/src/server.rs
 +++ b/crates/harness-server/src/server.rs
 @@ -1441,6 +1441,12 @@ fn run_harness_turn<H: HarnessServer, W: Write>(
@@ -579,7 +579,7 @@ index b6bad3bb..64354b7e 100644
                          };
                      }
 diff --git a/crates/harness-server/src/traits.rs b/crates/harness-server/src/traits.rs
-index c10d62ae..ef513e61 100644
+index c10d62ae1948fbe1be74f8684d5f93aca802481f..ef513e617d9952f1b68761722632ecc49844f812 100644
 --- a/crates/harness-server/src/traits.rs
 +++ b/crates/harness-server/src/traits.rs
 @@ -215,6 +215,9 @@ pub enum TurnHold {
@@ -593,7 +593,7 @@ index c10d62ae..ef513e61 100644
      /// stream stays quiet this long, the follow-up is not coming.
      Idle(Duration),
 diff --git a/crates/harness-server/src/user_input.rs b/crates/harness-server/src/user_input.rs
-index a561ae6c..97d29f3d 100644
+index a561ae6cbcef9fbe2c9097533226573b9ab3ba1c..97d29f3d520f05f6a08cbe93acf5f6ba923962dc 100644
 --- a/crates/harness-server/src/user_input.rs
 +++ b/crates/harness-server/src/user_input.rs
 @@ -8,6 +8,8 @@ use uuid::Uuid;
@@ -606,7 +606,7 @@ index a561ae6c..97d29f3d 100644
  
  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
-index ef36a8eb..a385fcae 100644
+index ef36a8eb4593f36fdd906aaf2e1b22c8c03e06d3..a385fcaea7f08abe6cbe3c91ca6b99cdaa329b3c 100644
 --- a/crates/harness-server/tests/app_server_stdio.rs
 +++ b/crates/harness-server/tests/app_server_stdio.rs
 @@ -248,6 +248,27 @@ fn codex_question_capability_change_resumes_the_same_thread() {
