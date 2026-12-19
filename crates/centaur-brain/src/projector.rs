@@ -3,7 +3,7 @@
 //! app-server notifications), `session.first_token`, and one terminal event
 //! per turn. The log is the only state, so any replica can serve any cursor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use centaur_activity_summary::{SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT};
 use serde_json::{Value, json};
@@ -269,6 +269,155 @@ impl Projector {
     }
 }
 
+/// A bounded window in first-appearance order. Keep projecting after the
+/// window boundary: a later delta or completion can update an earlier item.
+pub struct Transcript {
+    limit: usize,
+    before_event_id: Option<u64>,
+    messages: VecDeque<Message>,
+    answered: HashSet<String>,
+    has_more: bool,
+    last_event_id: u64,
+}
+
+#[derive(serde::Serialize)]
+struct Message {
+    event_id: u64,
+    execution_id: String,
+    created_at_ms: u64,
+    text: String,
+    #[serde(flatten)]
+    fields: Value,
+}
+
+impl Transcript {
+    pub fn new(limit: Option<usize>, before_event_id: Option<u64>) -> Self {
+        Self {
+            limit: limit.unwrap_or(50).clamp(1, 200),
+            before_event_id,
+            messages: VecDeque::new(),
+            answered: HashSet::new(),
+            has_more: false,
+            last_event_id: 0,
+        }
+    }
+
+    pub fn apply(&mut self, event: StreamEvent, at_ms: u64) {
+        // The next SSE read must skip every projected event, including tools
+        // and turn boundaries that do not themselves render as messages.
+        self.last_event_id = event.id;
+        if event.terminal && self.answered.remove(&event.execution_id) {
+            return;
+        }
+        let data = || serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+        match event.event_type {
+            "session.user_message" => {
+                let user = data();
+                let time = user["created_at_ms"].as_u64().unwrap_or(at_ms);
+                let text = user["text"].as_str().unwrap_or_default();
+                self.push(event, time, text, public_user_fields(&user));
+            }
+            "session.execution_completed" => {
+                // Some turns only have a result. Never repeat a streamed answer,
+                // even when it has already fallen outside this page.
+                if let Some(text) = data()["result_text"].as_str().filter(|s| !s.is_empty()) {
+                    self.push(event, at_ms, text, json!({"role":"assistant"}));
+                }
+            }
+            "session.output.line" => {
+                let line = data();
+                let params = &line["params"];
+                let item = &params["item"];
+                match line["method"].as_str() {
+                    Some("item/started") if item["type"] == "agentMessage" => {
+                        self.answered.insert(event.execution_id.clone());
+                        let fields =
+                            json!({"role":"assistant","item_id":item["id"],"phase":item["phase"]});
+                        self.push(event, at_ms, "", fields);
+                    }
+                    Some("item/agentMessage/delta") => {
+                        if let Some(message) = self.assistant(&event, &params["itemId"]) {
+                            message
+                                .text
+                                .push_str(params["delta"].as_str().unwrap_or_default());
+                        }
+                    }
+                    Some("item/completed") if item["type"] == "agentMessage" => {
+                        if let Some(message) = self.assistant(&event, &item["id"]) {
+                            message.text = item["text"].as_str().unwrap_or_default().to_owned();
+                            message.fields["phase"] = item["phase"].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assistant(&mut self, event: &StreamEvent, id: &Value) -> Option<&mut Message> {
+        self.messages.iter_mut().rev().find(|message| {
+            message.execution_id == event.execution_id && message.fields["item_id"] == *id
+        })
+    }
+
+    fn push(&mut self, event: StreamEvent, created_at_ms: u64, text: &str, fields: Value) {
+        if self
+            .before_event_id
+            .is_some_and(|before| event.id >= before)
+        {
+            return;
+        }
+        if self.messages.len() == self.limit {
+            self.messages.pop_front();
+            self.has_more = true;
+        }
+        self.messages.push_back(Message {
+            event_id: event.id,
+            execution_id: event.execution_id,
+            created_at_ms,
+            text: text.to_owned(),
+            fields,
+        });
+    }
+
+    pub fn into_json(self) -> Value {
+        let next_cursor = self
+            .messages
+            .front()
+            .filter(|_| self.has_more)
+            .map(|m| m.event_id);
+        json!({"messages":self.messages, "limit":self.limit, "has_more":self.has_more,
+            "next_cursor":next_cursor, "last_event_id":self.last_event_id})
+    }
+}
+
+fn public_user_fields(data: &Value) -> Value {
+    let mut fields = json!({"role":"user","steered":data["steered"] == true});
+    for key in [
+        "source",
+        "platform",
+        "principal_id",
+        "slack_user_id",
+        "slack_team_id",
+        "slack_display_name",
+        "user_id",
+        "user_name",
+        "client_user_message_id",
+    ] {
+        if let Some(value) = data[key].as_str() {
+            fields[key] = json!(value);
+        }
+    }
+    if let Some(id) = data["message_id"]
+        .as_str()
+        .or_else(|| data["client_user_message_id"].as_str())
+    {
+        fields["message_id"] = json!(id);
+    }
+    fields
+}
+
 struct Out {
     seq: u64,
     request_id: String,
@@ -368,6 +517,41 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn transcript_keeps_partial_text_and_result_only_answers() {
+        let mut projector = Projector::new("s", "t");
+        let mut transcript = Transcript::new(None, None);
+        for (seq, id, body) in [
+            (1, "a", json!({"type":"running"})),
+            (
+                2,
+                "a",
+                agent("assistant.delta", json!({"item_id":"m","text":"Hi"})),
+            ),
+            (
+                3,
+                "a",
+                agent("assistant.delta", json!({"item_id":"m","text":"!"})),
+            ),
+            (4, "a", json!({"type":"result","status":"cancelled"})),
+            (
+                5,
+                "b",
+                json!({"type":"result","status":"completed","ok":{"message":"Done"}}),
+            ),
+            (6, "b", json!({"type":"unprojected"})),
+        ] {
+            for event in projector.project(&entry(seq, id, seq, &body)) {
+                transcript.apply(event, seq);
+            }
+        }
+        let snapshot = transcript.into_json();
+        assert_eq!(snapshot["messages"][0]["text"], "Hi!");
+        assert_eq!(snapshot["messages"][0]["item_id"], "m");
+        assert_eq!(snapshot["messages"][1]["text"], "Done");
+        assert_eq!(snapshot["last_event_id"], 5 * EVENTS_PER_ENTRY);
     }
 
     #[test]

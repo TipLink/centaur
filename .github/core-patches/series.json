@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "26e04d2ccc65a78c0c438728d5658e237a8af17b",
+  "result_tree": "707b9466f2cc1289683fdc3fd58ceab8beeb054c",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -275,6 +275,10 @@
     {
       "file": "0068-hand-prompt-efficiency-and-surrogate-safety.patch",
       "sha256": "e2f04d0df2a482117439917aa1977011b9eaf0a828bd32a64e06a3c533148921"
+    },
+    {
+      "file": "0069-brain-transcript-snapshot.patch",
+      "sha256": "b61749977e41e6e1a636c123381a408f0e9840edcd0f1664a0c986f6add1733f"
     }
   ]
 }

@@ -3865,6 +3865,34 @@ impl SessionRuntime {
         result
     }
 
+    /// Read a finite history for a Brain session. Other harnesses retain
+    /// their existing message store.
+    pub async fn brain_transcript(
+        &self,
+        thread_key: &ThreadKey,
+        requester: Option<&str>,
+        limit: Option<usize>,
+        before_event_id: Option<u64>,
+    ) -> Result<Option<Value>, SessionRuntimeError> {
+        let session = self.store.get_session(thread_key).await?;
+        if let Some(owner) = thread_key.app_user_principal()
+            && session.iron_control_principal.as_deref() != Some(owner)
+        {
+            return Err(SessionRuntimeError::ForeignRequester);
+        }
+        if let Some(requester) = requester {
+            let speaker = json!({"requester_principal_foreign_id": requester});
+            self.check_personal_owner(&session, std::iter::once(&speaker))
+                .await?;
+        }
+        let Some(brain) = self.nanocode_brain(&session) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            brain.transcript(thread_key, limit, before_event_id).await?,
+        ))
+    }
+
     /// Open the brain's raw event body for a `nanocode` session so the HTTP
     /// events route can proxy it byte for byte. `None` means the session is not
     /// a brain session and its events come from `session_events`.

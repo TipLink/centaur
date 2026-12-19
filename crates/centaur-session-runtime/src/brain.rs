@@ -229,6 +229,35 @@ impl BrainClient {
         Ok(response.json().await?)
     }
 
+    pub(crate) async fn transcript(
+        &self,
+        thread_key: &ThreadKey,
+        limit: Option<usize>,
+        before_event_id: Option<u64>,
+    ) -> Result<Value, BrainError> {
+        let mut url = self.thread_url(thread_key, "transcript");
+        if let Some(limit) = limit {
+            url.push_str(&format!("?limit={limit}"));
+        }
+        if let Some(before) = before_event_id {
+            url.push(if limit.is_some() { '&' } else { '?' });
+            url.push_str(&format!("before_event_id={before}"));
+        }
+        let response = self
+            .control
+            .get(url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.auth_header(thread_key)?,
+            )
+            .send()
+            .await?;
+        Ok(ensure_success(response, "read transcript")
+            .await?
+            .json()
+            .await?)
+    }
+
     /// Open the thread's event stream and return its raw body bytes.
     pub async fn events_bytes(
         &self,
