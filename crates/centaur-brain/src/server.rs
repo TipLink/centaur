@@ -128,17 +128,38 @@ async fn require_auth(
     {
         return error(
             StatusCode::FORBIDDEN,
-            "thread outside the allowed Slack channels or API clients",
+            "thread outside the allowed Slack channels, API clients or app namespaces",
         );
     }
     next.run(request).await
 }
 
 fn in_allowed_scope(thread_key: &str, entries: &str) -> bool {
+    if thread_key.starts_with("app:") {
+        return app_namespace(thread_key)
+            .is_some_and(|scope| entries.split(',').any(|entry| entry.trim() == scope));
+    }
     in_slack_channel(thread_key, entries)
         || entries
             .split(',')
             .any(|entry| in_api_client_namespace(thread_key, entry.trim()))
+}
+
+/// Return an exact allowlist entry only for a well-formed app thread.
+fn app_namespace(thread_key: &str) -> Option<&'static str> {
+    let key = centaur_session_core::ThreadKey::parse(thread_key).ok()?;
+    let (prefix, id) = thread_key.rsplit_once(':')?;
+    if matches!(id, "" | "." | "..") {
+        return None;
+    }
+    if key.app_user_principal().is_some() {
+        return Some("app:user:");
+    }
+    (prefix == "app:shared"
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+    .then_some("app:shared:")
 }
 
 /// Whether `entry` is one whole `api:<client_id>:` prefix that owns `thread_key`.
@@ -764,6 +785,62 @@ mod tests {
             );
         }
         assert!(!in_allowed_scope("api::eval-1", "api:,api::"));
+    }
+
+    #[test]
+    fn app_scope_requires_the_exact_namespace_entry() {
+        let user = "app:user:prn_ada:thread.1-A_b";
+        let shared = "app:shared:room.1-A_b";
+        let entries = "C123, api:acl_abc:, app:user: ";
+        assert!(in_allowed_scope(user, entries));
+        assert!(!in_allowed_scope(shared, entries));
+        assert!(in_allowed_scope(shared, "app:shared:"));
+        assert!(!in_allowed_scope(user, "app:shared:"));
+        assert!(in_allowed_scope("slack:T1:C123:10.5", entries));
+        assert!(!in_allowed_scope("slack:T1:C999:10.5", entries));
+        assert!(in_allowed_scope("api:acl_abc:eval-1", entries));
+        assert!(!in_allowed_scope("api:acl_abcd:eval-1", entries));
+
+        for entry in [
+            "C123,api:acl_abc:",
+            "app:",
+            "app:*:",
+            "app:user",
+            "app:user:prn_ada:",
+        ] {
+            assert!(!in_allowed_scope(user, entry), "{entry}");
+            assert!(!in_allowed_scope(shared, entry), "{entry}");
+        }
+    }
+
+    #[test]
+    fn app_scope_rejects_malformed_keys() {
+        for key in [
+            "app:user:",
+            "app:user::thread",
+            "app:user:prn_:thread",
+            "app:user:ada:thread",
+            "app:user:prn_ada:",
+            "app:user:prn_ada:thread:extra",
+            "app:user:prn_ada:..",
+            "app:user:prn_ada:../thread",
+            "app:user:prn_ada:%2F",
+            "app:user:prn_ada:*",
+            "app:users:prn_ada:thread",
+            "app:shared:",
+            "app:shared:room:extra",
+            "app:shared:.",
+            "app:shared:..",
+            "app:shared:../room",
+            "app:shared:*",
+            "app:shared:two words",
+            "app:other:room",
+        ] {
+            assert!(
+                !in_allowed_scope(key, "app:user:,app:shared:,app:other:"),
+                "{key}"
+            );
+        }
     }
 
     /// A token that does not verify is dropped: the turn still runs, and its
