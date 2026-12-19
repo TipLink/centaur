@@ -3,9 +3,12 @@
 //! app-server notifications), `session.first_token`, and one terminal event
 //! per turn. The log is the only state, so any replica can serve any cursor.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use centaur_activity_summary::{SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT};
+use centaur_session_core::user_input::{
+    SESSION_USER_INPUT_REQUESTED_EVENT, SESSION_USER_INPUT_RESOLVED_EVENT,
+};
 use serde_json::{Value, json};
 
 use crate::translate::Turn;
@@ -40,6 +43,8 @@ pub struct Projector {
     active_turn: Option<String>,
     subagent_turns: HashMap<u64, String>,
     pending_steers: HashMap<String, Value>,
+    open_user_inputs: HashMap<String, Vec<String>>,
+    resolved_user_inputs: HashSet<String>,
 }
 
 struct Running {
@@ -58,6 +63,8 @@ impl Projector {
             active_turn: None,
             subagent_turns: HashMap::new(),
             pending_steers: HashMap::new(),
+            open_user_inputs: HashMap::new(),
+            resolved_user_inputs: HashSet::new(),
         }
     }
 
@@ -118,6 +125,46 @@ impl Projector {
                     && let Some(payload) = entry.body.get("payload")
                 {
                     out.push(SESSION_PROGRESS_UPDATE_EVENT, payload.to_string(), false);
+                }
+            }
+            Some(SESSION_USER_INPUT_REQUESTED_EVENT) => {
+                if self.turns.contains_key(request_id)
+                    && let Some(payload) = entry.body.get("payload")
+                    && let Some(question_request_id) =
+                        payload.get("request_id").and_then(Value::as_str)
+                    && !self.resolved_user_inputs.contains(question_request_id)
+                {
+                    let open = self
+                        .open_user_inputs
+                        .entry(request_id.to_owned())
+                        .or_default();
+                    if !open.iter().any(|existing| existing == question_request_id) {
+                        open.push(question_request_id.to_owned());
+                        out.push(
+                            SESSION_USER_INPUT_REQUESTED_EVENT,
+                            payload.to_string(),
+                            false,
+                        );
+                    }
+                }
+            }
+            Some(SESSION_USER_INPUT_RESOLVED_EVENT) => {
+                if self.turns.contains_key(request_id)
+                    && let Some(payload) = entry.body.get("payload")
+                    && let Some(question_request_id) =
+                        payload.get("request_id").and_then(Value::as_str)
+                    && self
+                        .resolved_user_inputs
+                        .insert(question_request_id.to_owned())
+                {
+                    if let Some(open) = self.open_user_inputs.get_mut(request_id) {
+                        open.retain(|existing| existing != question_request_id);
+                    }
+                    out.push(
+                        SESSION_USER_INPUT_RESOLVED_EVENT,
+                        payload.to_string(),
+                        false,
+                    );
                 }
             }
             _ if entry.body["source"] == "agent" => {
@@ -233,6 +280,29 @@ impl Projector {
             self.active_turn = None;
         }
         self.subagent_turns.retain(|_, owner| owner != request_id);
+        // Close any still-open question cards ahead of the terminal event so
+        // scoped SSE clients always dismiss cards even if a turn fails before
+        // drop cleanup writes a resolved entry.
+        if let Some(open) = self.open_user_inputs.remove(request_id) {
+            for question_request_id in open {
+                if self
+                    .resolved_user_inputs
+                    .insert(question_request_id.clone())
+                {
+                    out.push(
+                        SESSION_USER_INPUT_RESOLVED_EVENT,
+                        json!({
+                            "request_id": question_request_id,
+                            "execution_id": request_id,
+                            "status": "cancelled",
+                            "reason": "cancelled",
+                        })
+                        .to_string(),
+                        false,
+                    );
+                }
+            }
+        }
         let base = json!({"execution_id": request_id, "thread_key": self.thread_key});
         match status {
             "completed" => {
@@ -613,5 +683,88 @@ mod tests {
                 .project(&entry(8, "sub_turn_1", 2_100, &sub_call))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn projects_user_input_events_and_cancels_dangling_requests_before_terminal_event() {
+        let mut projector = Projector::new("sess-1", "slack:C1:1");
+        projector.project(&entry(1, "exe_1", 1_000, &json!({"type": "running"})));
+
+        let req_1 = json!({
+            "type": SESSION_USER_INPUT_REQUESTED_EVENT,
+            "request_id": "exe_1",
+            "payload": {
+                "request_id": "11111111-1111-4111-8111-111111111111",
+                "execution_id": "exe_1",
+                "requester_user_id": "U1",
+                "status": "pending",
+                "questions": [{"id": "q1", "question": "Deploy?"}]
+            }
+        });
+        let events = projector.project(&entry(2, "exe_1", 1_100, &req_1));
+        assert_eq!(kinds(&events), [SESSION_USER_INPUT_REQUESTED_EVENT]);
+        assert!(!events[0].terminal);
+        // Duplicate requested entries are suppressed.
+        assert!(
+            projector
+                .project(&entry(3, "exe_1", 1_101, &req_1))
+                .is_empty()
+        );
+
+        let res_1 = json!({
+            "type": SESSION_USER_INPUT_RESOLVED_EVENT,
+            "request_id": "exe_1",
+            "payload": {
+                "request_id": "11111111-1111-4111-8111-111111111111",
+                "execution_id": "exe_1",
+                "status": "resolved",
+                "reason": "answered"
+            }
+        });
+        let resolved = projector.project(&entry(4, "exe_1", 1_200, &res_1));
+        assert_eq!(kinds(&resolved), [SESSION_USER_INPUT_RESOLVED_EVENT]);
+        assert!(
+            projector
+                .project(&entry(5, "exe_1", 1_201, &res_1))
+                .is_empty()
+        );
+
+        // Second request stays pending when the turn fails: finish() synthesizes a
+        // cancelled resolution event ahead of turn/completed + execution_failed.
+        let req_2 = json!({
+            "type": SESSION_USER_INPUT_REQUESTED_EVENT,
+            "request_id": "exe_1",
+            "payload": {
+                "request_id": "22222222-2222-4222-8222-222222222222",
+                "execution_id": "exe_1",
+                "requester_user_id": "U1",
+                "status": "pending",
+                "questions": [{"id": "q2", "question": "Continue?"}]
+            }
+        });
+        assert_eq!(
+            kinds(&projector.project(&entry(6, "exe_1", 1_300, &req_2))),
+            [SESSION_USER_INPUT_REQUESTED_EVENT]
+        );
+
+        let failed =
+            json!({"type": "result", "request_id": "exe_1", "status": "failed", "error": "boom"});
+        let end = projector.project(&entry(7, "exe_1", 1_400, &failed));
+        assert_eq!(
+            kinds(&end),
+            [
+                SESSION_USER_INPUT_RESOLVED_EVENT,
+                "turn/completed",
+                "session.execution_failed"
+            ]
+        );
+        let auto_cancelled: Value = serde_json::from_str(&end[0].data).unwrap();
+        assert_eq!(
+            auto_cancelled["request_id"],
+            "22222222-2222-4222-8222-222222222222"
+        );
+        assert_eq!(auto_cancelled["status"], "cancelled");
+        assert_eq!(auto_cancelled["reason"], "cancelled");
+        assert!(end[0].id < end[1].id && end[1].id < end[2].id);
     }
 }

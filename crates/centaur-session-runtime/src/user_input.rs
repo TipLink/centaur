@@ -15,6 +15,37 @@ pub enum UserInputError {
     Conflict(String),
 }
 
+pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
+    let metadata = metadata?;
+    if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    metadata
+        .get("user_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+fn map_brain_user_input_error(error: BrainError) -> SessionRuntimeError {
+    use reqwest::StatusCode;
+    if let BrainError::Status { status, body, .. } = &error {
+        let message = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| body.clone());
+        match *status {
+            StatusCode::BAD_REQUEST => return SessionRuntimeError::BadRequest(message),
+            StatusCode::FORBIDDEN => return UserInputError::Forbidden.into(),
+            StatusCode::NOT_FOUND => return UserInputError::NotFound.into(),
+            StatusCode::CONFLICT => return UserInputError::Conflict(message).into(),
+            _ => {}
+        }
+    }
+    error.into()
+}
+
 /// Only a caller with a question UI and an identified requester opts in. Override
 /// any embedded flag so replayed input cannot advertise a capability the current
 /// execution's caller did not supply.
@@ -22,13 +53,7 @@ pub(super) fn input_lines_with_user_input_support(
     input_lines: Vec<String>,
     metadata: Option<&Value>,
 ) -> Vec<String> {
-    let enabled = metadata.is_some_and(|metadata| {
-        metadata.get("supports_user_input").and_then(Value::as_bool) == Some(true)
-            && metadata
-                .get("user_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty())
-    });
+    let enabled = user_input_requester(metadata).is_some();
     input_lines
         .into_iter()
         .map(|line| {
@@ -53,7 +78,14 @@ impl SessionRuntime {
         &self,
         thread_key: &ThreadKey,
     ) -> Result<Vec<SessionUserInputRequest>, SessionRuntimeError> {
-        self.store.get_session(thread_key).await?;
+        let session = self.store.get_session(thread_key).await?;
+        self.admit_harness(&session.harness_type)?;
+        if let Some(brain) = self.nanocode_brain(&session) {
+            return brain
+                .list_user_input_requests(thread_key)
+                .await
+                .map_err(map_brain_user_input_error);
+        }
         Ok(self.store.list_user_input_requests(thread_key).await?)
     }
 
@@ -62,6 +94,21 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         request_id: &str,
     ) -> Result<SessionUserInputRequest, SessionRuntimeError> {
+        let session = match self.store.get_session(thread_key).await {
+            Ok(session) => session,
+            Err(SessionStoreError::NotFound { .. }) => return Err(UserInputError::NotFound.into()),
+            Err(error) => return Err(error.into()),
+        };
+        self.admit_harness(&session.harness_type)?;
+        if let Some(brain) = self.nanocode_brain(&session) {
+            if request_id.trim().is_empty() {
+                return Err(UserInputError::NotFound.into());
+            }
+            return brain
+                .get_user_input_request(thread_key, request_id)
+                .await
+                .map_err(map_brain_user_input_error);
+        }
         self.store
             .get_user_input_request(thread_key, request_id)
             .await?
@@ -76,6 +123,27 @@ impl SessionRuntime {
         responder_user_id: &str,
         answers: &UserInputAnswers,
     ) -> Result<SessionUserInputRequest, SessionRuntimeError> {
+        let session = match self.store.get_session(thread_key).await {
+            Ok(session) => session,
+            Err(SessionStoreError::NotFound { .. }) => return Err(UserInputError::NotFound.into()),
+            Err(error) => return Err(error.into()),
+        };
+        self.admit_harness(&session.harness_type)?;
+        if let Some(brain) = self.nanocode_brain(&session) {
+            if request_id.trim().is_empty() {
+                return Err(UserInputError::NotFound.into());
+            }
+            return brain
+                .answer_user_input(
+                    thread_key,
+                    request_id,
+                    execution_id,
+                    responder_user_id,
+                    answers,
+                )
+                .await
+                .map_err(map_brain_user_input_error);
+        }
         let request = match self
             .store
             .claim_user_input_answers(
