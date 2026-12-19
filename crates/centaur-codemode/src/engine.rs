@@ -716,8 +716,94 @@ fn response(cell: &Cell, started: Instant, outcome: Result<Json, ExecError>) -> 
 }
 
 fn parse_result(text: String) -> Result<Json, ExecError> {
-    serde_json::from_str(&text)
-        .map_err(|error| ExecError::new(format!("result is not JSON: {error}")))
+    match serde_json::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if let Some(sanitized) = sanitize_unpaired_surrogates(&text) {
+                serde_json::from_str(&sanitized)
+                    .map_err(|error| ExecError::new(format!("result is not JSON: {error}")))
+            } else {
+                Err(ExecError::new(format!("result is not JSON: {error}")))
+            }
+        }
+    }
+}
+
+/// Replace unpaired UTF-16 surrogate escapes (`\uD800`–`\uDFFF`) inside JSON
+/// strings with `\uFFFD`, preserving valid high+low surrogate pairs and escaped
+/// backslashes (`\\ud83d`). Returns `None` when no replacement is needed.
+fn sanitize_unpaired_surrogates(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut chunk_start = 0;
+    let mut in_string = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if !in_string {
+            if bytes[i] == b'"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                in_string = false;
+                i += 1;
+            }
+            b'\\' => {
+                if let Some(code) = parse_u_escape(bytes, i) {
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && parse_u_escape(bytes, i + 6)
+                            .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low))
+                    {
+                        i += 12;
+                    } else if (0xD800..=0xDFFF).contains(&code) {
+                        if out.is_empty() {
+                            out.reserve(text.len());
+                        }
+                        out.push_str(&text[chunk_start..i]);
+                        out.push_str("\\uFFFD");
+                        i += 6;
+                        chunk_start = i;
+                    } else {
+                        i += 6;
+                    }
+                } else if bytes.get(i + 1).is_some_and(u8::is_ascii) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        out.push_str(&text[chunk_start..]);
+        Some(out)
+    }
+}
+
+fn parse_u_escape(bytes: &[u8], pos: usize) -> Option<u16> {
+    if bytes.get(pos) != Some(&b'\\') || bytes.get(pos + 1) != Some(&b'u') {
+        return None;
+    }
+    let hex = bytes.get(pos + 2..pos + 6)?;
+    let mut value = 0u16;
+    for &byte in hex {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        value = (value << 4) | u16::from(digit);
+    }
+    Some(value)
 }
 
 /// Resolves one second after the deadline: the backstop for a realm that is
@@ -4301,5 +4387,98 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             bounded_resp.result.unwrap(),
             serde_json::json!({ "keys": ["bounded"], "res": { "asOf": cutoff } })
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cell_result_sanitizes_unpaired_utf16_surrogates() {
+        let (_dir, engine) = engine();
+        let exec = |code: &str| {
+            let code = code.to_owned();
+            let engine = &engine;
+            async move {
+                engine
+                    .exec(ExecRequest {
+                        code,
+                        tools: None,
+                        policy: None,
+                        trace: None,
+                        egress: None,
+                        context: None,
+                        hand: None,
+                        files: None,
+                        as_of: None,
+                    })
+                    .await
+            }
+        };
+
+        // Lone high surrogate from slicing an emoji in half.
+        let high = exec(r#"return "hello 😀".slice(0, 7);"#).await;
+        assert!(high.ok, "{high:?}");
+        assert_eq!(high.result.unwrap(), serde_json::json!("hello \u{FFFD}"));
+
+        // Lone low surrogate.
+        let low = exec(r#"return "\ude00";"#).await;
+        assert!(low.ok, "{low:?}");
+        assert_eq!(low.result.unwrap(), serde_json::json!("\u{FFFD}"));
+
+        // Intact emoji (valid surrogate pair) preserved verbatim.
+        let intact = exec(r#"return "😀";"#).await;
+        assert!(intact.ok, "{intact:?}");
+        assert_eq!(intact.result.unwrap(), serde_json::json!("😀"));
+
+        // Literal `\ud83d` (escaped backslash before `ud83d`) preserved verbatim.
+        let literal = exec(r#"return "\\ud83d";"#).await;
+        assert!(literal.ok, "{literal:?}");
+        assert_eq!(literal.result.unwrap(), serde_json::json!("\\ud83d"));
+
+        // Mixed payload exercising all cases together in one JSON object (forces
+        // the sanitizer path for intact emoji and literal backslash too).
+        let mixed = exec(
+            r#"return {
+                sliced: "hello 😀".slice(0, 7),
+                low: "\ude00",
+                intact: "😀",
+                literal: "\\ud83d",
+                escapedBackslashThenSurrogate: "\\" + "\ud83d",
+                doubleHighThenLow: "\ud83d\ud83d\ude00",
+            };"#,
+        )
+        .await;
+        assert!(mixed.ok, "{mixed:?}");
+        assert_eq!(
+            mixed.result.unwrap(),
+            serde_json::json!({
+                "sliced": "hello \u{FFFD}",
+                "low": "\u{FFFD}",
+                "intact": "😀",
+                "literal": "\\ud83d",
+                "escapedBackslashThenSurrogate": "\\\u{FFFD}",
+                "doubleHighThenLow": "\u{FFFD}😀",
+            })
+        );
+    }
+
+    #[test]
+    fn parse_result_preserves_valid_surrogate_pairs_and_escaped_backslashes() {
+        // Escaped valid surrogate pair next to a lone surrogate in the same JSON.
+        let parsed = parse_result(
+            r#"{"pair":"\ud83d\ude00","loneHigh":"\uD83D","loneLow":"\uDE00","literal":"\\ud83d","quote":"\"\ud83d"}"#
+                .to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "pair": "😀",
+                "loneHigh": "\u{FFFD}",
+                "loneLow": "\u{FFFD}",
+                "literal": "\\ud83d",
+                "quote": "\"\u{FFFD}",
+            })
+        );
+
+        // Non-surrogate malformed JSON still fails.
+        assert!(parse_result("{not json".to_owned()).is_err());
     }
 }

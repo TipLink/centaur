@@ -60,6 +60,7 @@ const TRANSIENT_FAILURE: &str =
 /// The `[Hands]` section of a thread's instructions when hands are on.
 pub const INSTRUCTIONS: &str = r#"[Hands]
 |For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
+|Do not check out a hand for JSON/CSV/table joins or math that JS can compute directly in `centaur_execute`; for multi-line scripts on a hand, use a `<<'EOF'` heredoc with `String.raw` to avoid JS template-literal escaping errors.
 |Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
 |- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
@@ -69,8 +70,8 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory into the hand's workspace (returns `{ path, bytes }`).
 |Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
 |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
-|After checking out, read `~/AGENTS.md` on the hand once: it describes this hand's image, such as what is installed and how to use it. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
-|A cell may run for 10 minutes and one hand call for 5. For builds, tests, installs, and anything else that may take more than a minute, pass `yield_time_ms` (at most 30000), then, while the result has a `session_id`, poll it with `write_stdin({ session_id, chars: "", yield_time_ms: 30000 })` in the same or later cells until it reports `exit_code`. Never block one call for minutes.
+|Environment: `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, `ffmpeg`, and common headless libs are available. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
+|A cell may run for 10 minutes and one hand call for 5. For builds, tests, installs, and anything else that may take more than a minute, either use `job_start` + `job_wait` in one cell, or pass `yield_time_ms` (at most 30000) and poll `write_stdin({ session_id, chars: "", yield_time_ms: 30000 })` inside a `while` loop in the same JS cell until `exit_code` is returned—never burn separate LLM turns per 30s tick, and never block one call for minutes.
 |The hand inherits no credentials from this conversation. Use authorized Code Mode connectors for authenticated work. Never put tokens in hand commands or files."#;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -328,7 +329,7 @@ fn checkout_text(lease: &Lease) -> String {
         .map(|expires_at| format!(" (expires: {expires_at})"))
         .unwrap_or_default();
     format!(
-        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`.",
+        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`, `pull_file`, `push_file`. `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, `ffmpeg`, and common headless libs are available.",
         lease.hand_id
     )
 }
@@ -694,6 +695,53 @@ pub(crate) mod tests {
         assert_eq!(
             checkout_with_status(StatusCode::BAD_REQUEST, json!({"error": "bad thread"})).await,
             "Checking out a hand failed: bad thread"
+        );
+    }
+
+    #[test]
+    fn instructions_and_checkout_text_avoid_agents_md_turn_and_guide_in_cell_polling() {
+        assert!(!INSTRUCTIONS.contains("AGENTS.md"), "{INSTRUCTIONS}");
+        assert!(
+            INSTRUCTIONS.contains("/home/agent/github"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(INSTRUCTIONS.contains("repoCache"), "{INSTRUCTIONS}");
+        assert!(
+            INSTRUCTIONS.contains("/home/agent/workspace"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(
+            INSTRUCTIONS.contains("node")
+                && INSTRUCTIONS.contains("pnpm")
+                && INSTRUCTIONS.contains("python")
+                && INSTRUCTIONS.contains("uv")
+                && INSTRUCTIONS.contains("ffmpeg"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(
+            INSTRUCTIONS.contains("while")
+                && INSTRUCTIONS.contains("same JS cell")
+                && INSTRUCTIONS.contains("job_start")
+                && INSTRUCTIONS.contains("job_wait"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(
+            !INSTRUCTIONS.contains("same or later cells"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(
+            INSTRUCTIONS.contains("<<'EOF'") && INSTRUCTIONS.contains("String.raw"),
+            "{INSTRUCTIONS}"
+        );
+
+        let lease: Lease = serde_json::from_value(lease_json("prn_a")).unwrap();
+        let text = checkout_text(&lease);
+        assert!(!text.contains("AGENTS.md"), "{text}");
+        assert!(
+            text.contains("/home/agent/github")
+                && text.contains("repoCache")
+                && text.contains("/home/agent/workspace"),
+            "{text}"
         );
     }
 }
