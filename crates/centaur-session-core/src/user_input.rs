@@ -4,6 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::redaction::redact_sensitive_text;
+
+pub const SESSION_USER_INPUT_REQUESTED_EVENT: &str = "session.user_input.requested";
+pub const SESSION_USER_INPUT_RESOLVED_EVENT: &str = "session.user_input.resolved";
+pub const MAX_USER_INPUT_REQUESTS_PER_TURN: usize = 64;
+pub const QUESTION_GUIDANCE: &str = "When a requester decision is needed to continue, use the native question tool, group related choices, and resume the task after the answers; reuse information already provided.";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputQuestion {
@@ -115,6 +122,18 @@ pub fn validate_user_input_answers(
     Ok(())
 }
 
+pub fn redact_user_input_questions(questions: &mut [UserInputQuestion]) {
+    for question in questions {
+        question.id = redact_sensitive_text(&question.id);
+        question.header = redact_sensitive_text(&question.header);
+        question.question = redact_sensitive_text(&question.question);
+        for option in &mut question.options {
+            option.label = redact_sensitive_text(&option.label);
+            option.description = redact_sensitive_text(&option.description);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +179,33 @@ mod tests {
         questions[0].options.pop();
         questions.push(questions[0].clone());
         assert!(validate_user_input_questions(&questions).is_err());
+    }
+
+    #[test]
+    fn redacts_tokens_in_questions_while_preserving_normal_text() {
+        let sk_token = concat!("sk-", "proj-abcdefghijklmnopqrstuvwxyz123456");
+        let slack_token = concat!("xoxb-", "fake-bot-token");
+        let mut questions: Vec<UserInputQuestion> = serde_json::from_value(json!([{
+            "id": "env",
+            "header": "Auth Bearer sbx1.threadpayload.signature",
+            "question": format!("Rotate {sk_token} for risk-adjusted run?"),
+            "options": [{
+                "label": "staging",
+                "description": format!("Uses SLACK_TOKEN={slack_token}")
+            }]
+        }]))
+        .unwrap();
+
+        redact_user_input_questions(&mut questions);
+        assert_eq!(questions[0].header, "Auth Bearer [REDACTED_TOKEN]");
+        assert_eq!(
+            questions[0].question,
+            "Rotate [REDACTED_TOKEN] for risk-adjusted run?"
+        );
+        assert_eq!(questions[0].options[0].label, "staging");
+        assert_eq!(
+            questions[0].options[0].description,
+            "Uses SLACK_TOKEN=[REDACTED_TOKEN]"
+        );
     }
 }

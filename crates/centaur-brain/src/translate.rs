@@ -106,6 +106,9 @@ impl Turn {
                     error: Some(message),
                 }));
             }
+            // Native questions have their own durable, redacted public events.
+            // A generic tool item would copy raw arguments and answers into chat.
+            "tool.call" | "tool.result" if payload["tool"] == crate::user_input::NAME => {}
             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
             // Do not finish the turn on `run.completed` or `run.failed`: a
@@ -580,6 +583,35 @@ mod tests {
                 "run.error",
                 &json!({"observational": true, "error": "x"}),
                 0
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn user_input_tool_events_do_not_emit_generic_tool_items() {
+        let (mut turn, _) = Turn::start("thread-1", "turn-1", false);
+        assert!(
+            turn.event(
+                "tool.call",
+                &json!({
+                    "call_id": "call-ask",
+                    "tool": crate::user_input::NAME,
+                    "arguments": {"questions": [{"id": "q1", "question": "Proceed?"}]}
+                }),
+                100,
+            )
+            .is_empty()
+        );
+        assert!(
+            turn.event(
+                "tool.result",
+                &json!({
+                    "call_id": "call-ask",
+                    "tool": crate::user_input::NAME,
+                    "result": "{\"answers\":{\"q1\":{\"answers\":[\"yes\"]}}}"
+                }),
+                120,
             )
             .is_empty()
         );

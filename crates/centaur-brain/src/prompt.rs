@@ -75,12 +75,23 @@ pub fn snapshot(
     Some(text)
 }
 
-/// The instructions for a thread.
-pub fn compose(
+#[cfg(test)]
+fn compose(
     custom: Option<&str>,
     hands: bool,
     as_of: Option<&str>,
     bot_credentials: bool,
+) -> String {
+    compose_with_user_input(custom, hands, as_of, bot_credentials, false)
+}
+
+/// The instructions for a thread, optionally including native question guidance.
+pub fn compose_with_user_input(
+    custom: Option<&str>,
+    hands: bool,
+    as_of: Option<&str>,
+    bot_credentials: bool,
+    user_input: bool,
 ) -> String {
     let base = base(hands);
     let cutoff = as_of.map(|as_of| {
@@ -92,6 +103,7 @@ pub fn compose(
              before {as_of}."
         )
     });
+    let user_input_instructions = user_input.then(crate::user_input::instructions);
     let mut parts = vec![
         base.as_str(),
         centaur_codemode_protocol::tools::INSTRUCTIONS,
@@ -101,6 +113,9 @@ pub fn compose(
     }
     if hands {
         parts.push(crate::hands::INSTRUCTIONS);
+    }
+    if let Some(instructions) = user_input_instructions.as_deref() {
+        parts.push(instructions);
     }
     if let Some(cutoff) = cutoff.as_deref() {
         parts.push(cutoff);
@@ -243,5 +258,20 @@ mod tests {
         assert!(index_composed.contains("[Available connectors]\nFunction index only"));
         assert!(index_composed.contains("// tools.demo — Demo: ping"));
         assert!(index_composed.ends_with("```\n\n---\n\nCustom"));
+    }
+
+    #[test]
+    fn user_input_instructions_appear_only_when_enabled() {
+        let with = compose_with_user_input(Some("Be terse."), true, None, false, true);
+        let without = compose_with_user_input(Some("Be terse."), true, None, false, false);
+        assert!(with.contains(centaur_session_core::user_input::QUESTION_GUIDANCE));
+        assert!(with.contains("[Questions]"));
+        assert!(with.contains(crate::user_input::NAME));
+        let hands = with.find(crate::hands::INSTRUCTIONS).unwrap();
+        let questions = with.find("[Questions]").unwrap();
+        let custom = with.find("Be terse.").unwrap();
+        assert!(hands < questions && questions < custom);
+        assert!(!without.contains(centaur_session_core::user_input::QUESTION_GUIDANCE));
+        assert!(!without.contains("[Questions]"));
     }
 }

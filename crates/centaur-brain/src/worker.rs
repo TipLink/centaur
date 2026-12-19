@@ -52,7 +52,7 @@ use crate::{
     activity_summary::ActivityInput,
     blocks::{self, Input},
     codemode::{self, CodeMode, Turns},
-    hands, otel, prompt,
+    hands, otel, prompt, user_input,
 };
 
 const PG_CONNECTIONS: usize = 8;
@@ -135,9 +135,15 @@ pub enum Command {
         hands_token: Option<codemode::HandsToken>,
         /// Optional caller-supplied execution metadata for telemetry attribution.
         metadata: Option<Value>,
+        requester_user_id: Option<String>,
         /// Optional W3C `traceparent` header from the caller.
         traceparent: Option<String>,
         reply: oneshot::Sender<Result<SubmitOutcome, ThreadError>>,
+    },
+    Questions {
+        thread: ThreadRef,
+        op: user_input::Operation,
+        reply: oneshot::Sender<Result<Value, ThreadError>>,
     },
     Interrupt {
         thread: ThreadRef,
@@ -181,6 +187,8 @@ pub struct SubmitOutcome {
 
 #[derive(Debug)]
 pub enum ThreadError {
+    NotFound,
+    Forbidden,
     BadRequest(String),
     Conflict(String),
     Internal(String),
@@ -289,6 +297,17 @@ async fn open_storage(database_url: Option<&str>, effects: Effects) -> Result<St
         bool,
         Option<tempfile::TempDir>,
     ) = match database_url {
+        #[cfg(test)]
+        Some(url) if url.starts_with("sqlite:") => {
+            let path = url.trim_start_matches("sqlite:");
+            let sqlite = Arc::new(Sqlite::open(
+                std::path::Path::new(path),
+                Synchronous::Normal,
+            )?);
+            let migrated = SessionLog::migrate(&*sqlite).await?;
+            let gates: SharedGates = Arc::new(MemoryGates::new());
+            (sqlite, migrated, gates, false, None)
+        }
         Some(url) => {
             let pool = PgPool::new(PgOptions::parse(url)?, PG_CONNECTIONS);
             let pg = Arc::new(PgSql::reading(pool.clone(), pool));
@@ -425,6 +444,7 @@ enum Open {
         model: Option<ModelSelection>,
         thinking: Option<Thinking>,
         as_of: Option<String>,
+        questions_enabled: bool,
     },
 }
 
@@ -432,8 +452,10 @@ enum Open {
 ///
 /// A thread's [`ThreadLog`] stays keyed on `Thread::session_id` for life, while
 /// `ActiveSession` can switch in-place (for thinking changes) or swap to a child
-/// nanocode session carrying the inherited transcript (when switching models).
+/// nanocode session carrying the inherited transcript (when switching models or
+/// native question tool exposure).
 struct ActiveSession {
+    questions_enabled: bool,
     session_id: String,
     model: ModelSelection,
     initial: Mutex<InitialSettings>,
@@ -473,6 +495,7 @@ impl ActiveSession {
 
 /// One Centaur thread: a durable [`ThreadLog`] and its active nanocode session.
 struct Thread {
+    questions: user_input::Questions,
     session_id: String,
     thread_key: String,
     pinned_prompt: Option<String>,
@@ -533,6 +556,7 @@ impl Brain {
                 bot_tool_token,
                 hands_token,
                 metadata,
+                requester_user_id,
                 traceparent,
                 reply,
             } => {
@@ -546,11 +570,23 @@ impl Brain {
                         tool_token.map(|token| *token),
                         bot_tool_token.map(|token| *token),
                         hands_token,
+                        requester_user_id.as_deref(),
                         metadata.as_ref(),
                         traceparent.as_deref(),
                     )
                     .await;
                 let _ = reply.send(outcome);
+            }
+            Command::Questions { thread, op, reply } => {
+                let result = match self.thread(&thread, Open::Existing).await {
+                    Ok(Some(thread)) => thread.questions.api(op).await,
+                    Ok(None) if matches!(op, user_input::Operation::List) => {
+                        Ok(json!({ "requests": [] }))
+                    }
+                    Ok(None) => Err(ThreadError::NotFound),
+                    Err(e) => Err(e.into()),
+                };
+                let _ = reply.send(result);
             }
             Command::Interrupt { thread, reply } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
@@ -621,6 +657,7 @@ impl Brain {
         tool_token: Option<codemode::TurnToken>,
         bot_tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        requester_user_id: Option<&str>,
         caller_metadata: Option<&Value>,
         traceparent: Option<&str>,
     ) -> Result<SubmitOutcome, ThreadError> {
@@ -652,6 +689,7 @@ impl Brain {
                 model: model.clone(),
                 thinking,
                 as_of,
+                questions_enabled: requester_user_id.is_some(),
             }
         };
         let Some(thread) = self
@@ -676,6 +714,7 @@ impl Brain {
                 tool_token,
                 bot_tool_token,
                 hands_token,
+                requester_user_id,
                 caller_metadata,
                 turn.model.as_deref(),
                 model,
@@ -755,6 +794,13 @@ impl Brain {
         open: Open,
         pinned_prompt: Option<String>,
     ) -> Result<Option<Thread>, Error> {
+        let new_questions_enabled = matches!(
+            &open,
+            Open::Create {
+                questions_enabled: true,
+                ..
+            }
+        );
         let initial_as_of = match &open {
             Open::Create { as_of, .. } => as_of.clone(),
             Open::Existing => None,
@@ -805,6 +851,7 @@ impl Brain {
                         model,
                         thinking,
                         as_of,
+                        ..
                     } => {
                         let model = model.unwrap_or_else(|| self.default_model.clone());
                         let settings = InitialSettings {
@@ -824,7 +871,7 @@ impl Brain {
                 }
             }
         };
-        let mut durable = last_seq(&log).await?;
+        let (history, mut durable) = user_input::History::load(&log).await?;
         if durable == 0
             && self.storage.has_legacy_log
             && has_legacy_session(self.storage.sql.as_ref(), session_id).await?
@@ -840,6 +887,7 @@ impl Brain {
         // visible only once the host has committed them.
         let (wake, _) = watch::channel(durable);
         let last_forwarded_seq = Arc::new(AtomicU64::new(durable));
+        let questions = user_input::Questions::start(log.clone(), wake.clone(), history).await?;
         let active = self
             .build_session(
                 session_id,
@@ -852,6 +900,8 @@ impl Brain {
                 Arc::clone(&log),
                 wake.clone(),
                 Arc::clone(&last_forwarded_seq),
+                &questions,
+                new_questions_enabled,
                 None,
             )
             .await?;
@@ -871,6 +921,7 @@ impl Brain {
             "opened session"
         );
         Ok(Some(Thread {
+            questions,
             session_id: session_id.to_owned(),
             thread_key: thread_key.to_owned(),
             pinned_prompt,
@@ -898,6 +949,8 @@ impl Brain {
         log: Arc<ThreadLog>,
         wake: watch::Sender<u64>,
         last_forwarded_seq: Arc<AtomicU64>,
+        questions: &user_input::Questions,
+        questions_enabled: bool,
         override_record: Option<SessionRecord>,
     ) -> Result<ActiveSession, Error> {
         if initial.service_tier == ServiceTier::Fast
@@ -905,6 +958,14 @@ impl Brain {
         {
             return Err("resuming a Fast thread requires Codex subscription auth".into());
         }
+        let existing = load_record(self.storage.sql.as_ref(), nanocode_session_id).await?;
+        let questions_enabled = existing.as_ref().map_or(questions_enabled, |record| {
+            record
+                .metadata
+                .get("centaur.supports_user_input")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
         let (facts, store) = self.storage.open_session_store(&session_model)?;
         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
         let hands_on = self.hands.is_some() && as_of.is_none();
@@ -973,9 +1034,18 @@ impl Brain {
         if let Some(hands) = &hands {
             tools = tools.tool(hands.tool(execution));
         }
+        if questions_enabled {
+            tools = tools.tool(questions.tool(nanocode_session_id));
+        }
         let tools = tools.build()?;
-        let instructions: Arc<str> =
-            prompt::compose(pinned_prompt, hands_on, as_of, bot_credentials).into();
+        let instructions: Arc<str> = prompt::compose_with_user_input(
+            pinned_prompt,
+            hands_on,
+            as_of,
+            bot_credentials,
+            questions_enabled,
+        )
+        .into();
         let mut builder = Nanocode::builder()
             .openai(
                 CodexHarness::new(model_client)
@@ -1008,13 +1078,13 @@ impl Brain {
         let runtime = builder.build_async().await?;
         let host = Arc::new(Host {
             log: Arc::clone(&log),
+            questions: questions.clone(),
             wake,
             last_forwarded_seq,
             session_id: thread_session_id.to_owned(),
             activity_events: self.activity_events.clone(),
             tracer: tracer.clone(),
         });
-        let existing = load_record(self.storage.sql.as_ref(), nanocode_session_id).await?;
         let has_override = override_record.is_some();
         let mut record = match (override_record, existing.clone()) {
             (Some(record), _) => record,
@@ -1031,6 +1101,11 @@ impl Brain {
                 record
             }
         };
+        if questions_enabled {
+            record
+                .metadata
+                .insert("centaur.supports_user_input".into(), json!(true));
+        }
         if let Some(as_of) = as_of {
             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
         }
@@ -1045,6 +1120,7 @@ impl Brain {
             TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
         nanocode_executor::spawn(pump);
         Ok(ActiveSession {
+            questions_enabled,
             session_id: nanocode_session_id.to_owned(),
             model: session_model,
             initial: Mutex::new(initial),
@@ -1090,7 +1166,8 @@ impl Brain {
         };
         let active = thread.active_session();
         let active_initial = active.initial_settings();
-        if target_model == active.model {
+        let questions_enabled = user_input::requester(next.metadata.get()).is_some();
+        if target_model == active.model && active.questions_enabled == questions_enabled {
             if target_initial.thinking != active_initial.thinking {
                 match active
                     .inbox
@@ -1141,9 +1218,33 @@ impl Brain {
             return NextTurn::Run(next_id);
         }
         if let Err(error) = self
-            .switch_session(thread, &active, &next_id, &target_model, target_initial)
+            .switch_session(
+                thread,
+                &active,
+                &next_id,
+                &target_model,
+                target_initial,
+                questions_enabled,
+            )
             .await
         {
+            if questions_enabled != active.questions_enabled {
+                // Running on the prior runtime would offer the wrong tools.
+                let fields = Map::from_iter([(
+                    "error".into(),
+                    json!("could not configure this turn's question tool"),
+                )]);
+                match thread
+                    .log
+                    .finish(&next_id, TurnState::Failed, &fields)
+                    .await
+                {
+                    Ok(Some((_, event))) => thread.wake(event.seq),
+                    Ok(None) => {}
+                    Err(failure) => warn!(%failure, "could not finish unconfigured turn"),
+                }
+                return NextTurn::Idle;
+            }
             warn!(
                 session_id = %thread.session_id,
                 from_model = %active.model,
@@ -1162,8 +1263,11 @@ impl Brain {
         request_id: &str,
         target_model: &ModelSelection,
         target_initial: InitialSettings,
+        questions_enabled: bool,
     ) -> Result<(), Error> {
         let sql = self.storage.sql.as_ref();
+        // Nanocode checkpoints retain tool definitions. A capability change
+        // needs the same fresh tool catalog and inherited transcript as a model switch.
         let next_session_id = switched_session_id(&thread.session_id, request_id);
         let override_record = if load_record(sql, &next_session_id).await?.is_some() {
             None
@@ -1197,6 +1301,8 @@ impl Brain {
                 Arc::clone(&thread.log),
                 thread.wake.clone(),
                 Arc::clone(&thread.last_forwarded_seq),
+                &thread.questions,
+                questions_enabled,
                 override_record,
             )
             .await?;
@@ -1231,6 +1337,7 @@ impl Thread {
         tool_token: Option<codemode::TurnToken>,
         bot_tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        requester_user_id: Option<&str>,
         caller_metadata: Option<&Value>,
         requested_model_raw: Option<&str>,
         requested_model: Option<ModelSelection>,
@@ -1309,6 +1416,9 @@ impl Thread {
                 "service_tier": turn_initial.service_tier,
             },
         });
+        if let Some(id) = requester_user_id {
+            metadata["requester_user_id"] = json!(id);
+        }
         if let Some(token) = tool_token {
             metadata["tool_token"] = json!(token);
         }
@@ -1418,6 +1528,21 @@ impl Thread {
                     .map_err(|error| internal(&error))?,
                 MovedQueued::Moved
             );
+            if steered
+                && let Err(error) = self
+                    .questions
+                    .cancel_turn(
+                        &running,
+                        "question cancelled because the requester sent a follow-up message",
+                    )
+                    .await
+            {
+                warn!(
+                    %error,
+                    execution_id = %running,
+                    "could not cancel pending questions after steer"
+                );
+            }
         }
         // A move is decided after acceptance. Show it immediately when possible.
         // If this marker is lost, the SDK lifecycle still settles the outcome.
@@ -1475,6 +1600,9 @@ impl Thread {
         let Some(running) = self.running().await? else {
             return Ok(None);
         };
+        self.questions
+            .cancel_turn(&running, "turn interrupted")
+            .await?;
         self.active_session()
             .inbox
             .cancel(&running, &Map::new())
@@ -1611,6 +1739,22 @@ impl Thread {
                         }
                         return;
                     }
+                    Ok(Driven::Finished(record)) => {
+                        if let Err(error) = thread
+                            .questions
+                            .cancel_turn(
+                                &record.request_id,
+                                "the turn ended before the question was answered",
+                            )
+                            .await
+                        {
+                            warn!(
+                                %error,
+                                execution_id = %record.request_id,
+                                "could not close terminal turn's questions"
+                            );
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         warn!(session_id = %thread.session_id, %error, "drive failed");
@@ -1639,6 +1783,7 @@ impl Thread {
 /// sequence number, then forwards telemetry and activity-summary inputs.
 struct Host {
     log: Arc<SessionLog<dyn Sql>>,
+    questions: user_input::Questions,
     /// The highest committed seq.
     wake: watch::Sender<u64>,
     /// The highest seq already forwarded to `activity_events`, tracked
@@ -1658,6 +1803,36 @@ impl InboxHost for Host {
             };
             if seq > *self.wake.borrow() {
                 self.log.flush().await.map_err(|error| error.to_string())?;
+                // Cancel any still-pending questions for a terminal turn before
+                // waking SSE streams so an immediate `GET /user-input/{id}`
+                // sees `status: "cancelled"` and dismisses the Slack card.
+                for event in &events {
+                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
+                        continue;
+                    }
+                    if let Ok(expanded) = event.expanded(&self.session_id)
+                        && let Ok(body) = serde_json::from_str::<Value>(expanded.event.get())
+                        && body["type"] == "result"
+                        && !(body["status"] == "cancelled" && body["steered"] == true)
+                        && let Some(request_id) = expanded
+                            .request_id
+                            .as_deref()
+                            .or_else(|| body["request_id"].as_str())
+                        && let Err(error) = self
+                            .questions
+                            .cancel_turn(
+                                request_id,
+                                "the turn ended before the question was answered",
+                            )
+                            .await
+                    {
+                        warn!(
+                            %error,
+                            execution_id = request_id,
+                            "could not close terminal turn's questions"
+                        );
+                    }
+                }
                 self.wake.send_if_modified(|latest| {
                     let newer = seq > *latest;
                     *latest = (*latest).max(seq);
@@ -1989,18 +2164,6 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
                 error,
                 "nanocode model attempt failed"
             );
-        }
-    }
-}
-
-/// The last seq in a session log.
-async fn last_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
-    let mut cursor = 0;
-    loop {
-        let page = log.page(cursor, PAGE_LIMIT).await?;
-        cursor = page.next_cursor;
-        if !page.has_more {
-            return Ok(cursor);
         }
     }
 }
@@ -3164,6 +3327,75 @@ mod tests {
     }
 
     #[test]
+    fn reopening_question_log_cancels_lost_waiters_once_and_keeps_answers() {
+        use crate::user_input::{History, Operation, Questions};
+        use centaur_session_core::user_input::{
+            SESSION_USER_INPUT_REQUESTED_EVENT, SESSION_USER_INPUT_RESOLVED_EVENT,
+        };
+        run_on_executor(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = test_storage(&dir.path().join("questions.sqlite")).await;
+            let log = Arc::new(ThreadLog::new(
+                storage.sql.clone(),
+                "questions",
+                &storage.session_log_migrated,
+            ));
+            let mut entries = Vec::new();
+            for id in ["open", "done"] {
+                let request = json!({
+                    "request_id": id,
+                    "execution_id": "exe",
+                    "status": "pending",
+                    "requester_user_id": "U1",
+                    "questions": [{"id": "scope", "question": "Choose"}]
+                });
+                entries.push(LogEntry {
+                    request_id: Some("exe".into()),
+                    event: to_raw_value(&json!({
+                        "type": SESSION_USER_INPUT_REQUESTED_EVENT,
+                        "payload": request
+                    }))
+                    .unwrap(),
+                });
+            }
+            entries.push(LogEntry {
+                request_id: Some("exe".into()),
+                event: to_raw_value(&json!({
+                    "type": SESSION_USER_INPUT_RESOLVED_EVENT,
+                    "payload": {
+                        "request_id": "done",
+                        "execution_id": "exe",
+                        "status": "resolved",
+                        "reason": "answered"
+                    },
+                    "answers": {"scope": {"answers": ["UI"]}}
+                }))
+                .unwrap(),
+            });
+            log.append(&entries).await.unwrap();
+            for _ in 0..2 {
+                let (history, seq) = History::load(&log).await.unwrap();
+                let q = Questions::start(log.clone(), watch::channel(seq).0, history)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    q.api(Operation::List).await.unwrap(),
+                    json!({"requests": []})
+                );
+                assert_eq!(
+                    q.api(Operation::Get("open".into())).await.unwrap()["status"],
+                    "cancelled"
+                );
+                assert_eq!(
+                    q.api(Operation::Get("done".into())).await.unwrap()["answers"],
+                    json!({"scope": {"answers": ["UI"]}})
+                );
+                assert_eq!(log.page(0, PAGE_LIMIT).await.unwrap().events.len(), 4);
+            }
+        });
+    }
+
+    #[test]
     fn committed_input_survives_reopen_without_a_second_append() {
         run_on_executor(async {
             let dir = tempfile::tempdir().unwrap();
@@ -3263,7 +3495,10 @@ mod tests {
             );
 
             assert_eq!(seed_cutover_seq(&log).await.unwrap(), CUTOVER_SEQ_FLOOR);
-            assert_eq!(last_seq(&log).await.unwrap(), CUTOVER_SEQ_FLOOR);
+            assert_eq!(
+                user_input::History::load(&log).await.unwrap().1,
+                CUTOVER_SEQ_FLOOR
+            );
 
             let appended = log
                 .append(&[LogEntry {
