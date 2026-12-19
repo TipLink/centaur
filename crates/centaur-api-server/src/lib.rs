@@ -249,7 +249,21 @@ mod tests {
             edge_request(&app, Method::GET, "/api/session/slack:T:C:1", json!({})).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        assert_eq!(
+            edge_request(
+                &app,
+                Method::GET,
+                "/api/session/app:shared:a_B-3/events",
+                json!({})
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         for key in [
+            "app:shared:",
+            "app:shared:x%3Ay",
+            "app:shared:x%20",
+            "app:shared:a.b",
             "app:other:prn_a:t",
             "app:user:a:t",
             "app:user:prn_:t",
@@ -268,39 +282,50 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn app_edge_binds_only_existing_personal_owners_and_preserves_the_speaker() {
+    async fn app_test_context() -> Option<(PgSessionStore, axum::Router, PgPool)> {
         use centaur_iron_control::{IronControlClient, SessionRegistrar};
-        use centaur_session_core::ThreadKey;
-        let Some((store, _)) = test_session("app").await else {
-            return;
-        };
-        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
-            return;
-        };
+        let (store, _) = test_session("app").await?;
+        let url = std::env::var("CONSOLE_DB_TEST_DATABASE_URL").ok()?;
         let console = PgPool::connect(&url).await.unwrap();
-        let user = centaur_console_db::system_user_id(&console).await.unwrap();
-        let registrar = SessionRegistrar::new(IronControlClient::new(console.clone()));
         let app = build_router_with_iron_control(
             store.clone(),
             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
-            registrar.clone(),
+            SessionRegistrar::new(IronControlClient::new(console.clone())),
             test_auth().with_test_ingress("fin-app-edge", "test-app-edge"),
         );
-        let principal = async |kind: &str| {
-            let foreign = format!("app-{}", uuid::Uuid::new_v4());
-            sqlx::query(
-                "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
-                         VALUES ($1, $2, $3, now(), now())",
-            )
-            .bind(kind)
-            .bind(&foreign)
-            .bind(user)
-            .execute(&console)
+        Some((store, app, console))
+    }
+
+    async fn app_principal(
+        console: &PgPool,
+        kind: &str,
+        labels: Value,
+    ) -> centaur_iron_control::Principal {
+        let foreign = format!("app-{}", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO principals (kind, foreign_id, labels, created_by_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, now(), now())",
+        )
+        .bind(kind)
+        .bind(&foreign)
+        .bind(labels)
+        .bind(centaur_console_db::system_user_id(console).await.unwrap())
+        .execute(console)
+        .await
+        .unwrap();
+        centaur_iron_control::IronControlClient::new(console.clone())
+            .get_principal(&foreign)
             .await
-            .unwrap();
-            registrar.get_principal(&foreign).await.unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn app_edge_binds_only_existing_personal_owners_and_preserves_the_speaker() {
+        use centaur_session_core::ThreadKey;
+        let Some((store, app, console)) = app_test_context().await else {
+            return;
         };
+        let principal = async |kind: &str| app_principal(&console, kind, json!({})).await;
         let bob = principal("console_user").await;
         let post =
             async |path: &str, body: Value| edge_request(&app, Method::POST, path, body).await;
@@ -347,6 +372,31 @@ mod tests {
                 Some(owner.id)
             );
             if kind == "console_user" {
+                let foreign = json!({"requester_principal_foreign_id":bob.foreign_id});
+                assert_eq!(
+                    post(
+                        &format!("{path}/messages"),
+                        json!({"messages":[{"role":"user","metadata":foreign,"parts":[]}]})
+                    )
+                    .await,
+                    StatusCode::FORBIDDEN
+                );
+                assert_eq!(
+                    post(
+                        &format!("{path}/execute"),
+                        json!({"metadata":foreign,"input_lines":["{}"]})
+                    )
+                    .await,
+                    StatusCode::FORBIDDEN
+                );
+                assert!(store.list_messages(&key).await.unwrap().is_empty());
+                assert!(
+                    store
+                        .latest_execution_for_thread(&key)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
                 let append = json!({"messages":[{"role":"user","metadata":metadata,"parts":[{"type":"text","text":"hi"}]}]});
                 assert_eq!(
                     post(&format!("{path}/messages"), append).await,
@@ -395,6 +445,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shared_app_admission_and_owner_only_participant_replacement() {
+        use centaur_session_core::ThreadKey;
+        let Some((store, app, console)) = app_test_context().await else {
+            return;
+        };
+        let principal = async |kind: &str| app_principal(&console, kind, json!({})).await;
+        let alice = principal("user").await;
+        let bob = principal("console_user").await;
+        let key = ThreadKey::parse(format!("app:shared:{}", uuid::Uuid::new_v4())).unwrap();
+        let path = format!("/api/session/{key}");
+        let post =
+            async |path: &str, body: Value| edge_request(&app, Method::POST, path, body).await;
+        let metadata = json!({"requester_principal_foreign_id":alice.foreign_id,"keep":true});
+        let create = |id: &str| json!({"principal":id,"metadata":metadata});
+        assert_eq!(
+            post(&path, json!({"metadata":metadata})).await,
+            StatusCode::BAD_REQUEST
+        );
+        for kind in ["user", "console_user", "slack_dm", "workflow", "bot"] {
+            assert_eq!(
+                post(&path, create(&principal(kind).await.id)).await,
+                StatusCode::FORBIDDEN,
+                "{kind}"
+            );
+        }
+        let approved =
+            async || app_principal(&console, "bot", json!({"app_scope":"business-shared"})).await;
+        let user = centaur_console_db::system_user_id(&console).await.unwrap();
+        let conversation = approved().await;
+        let restricted = approved().await;
+        sqlx::query("WITH role AS (INSERT INTO roles (name, created_by_id, created_at, updated_at)
+                     VALUES ('Compliance', $1, now(), now()) RETURNING id)
+                     INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at)
+                     SELECT principals.id, role.id, now(), now() FROM principals, role WHERE foreign_id = $2")
+            .bind(user).bind(&restricted.foreign_id).execute(&console).await.unwrap();
+        assert_eq!(
+            post(&path, create(&restricted.id)).await,
+            StatusCode::FORBIDDEN
+        );
+        let mut forged = create(&conversation.id);
+        forged["metadata"]["app_shared"] = json!({"owner":bob.id,"participants":[bob.id]});
+        assert_eq!(post(&path, forged).await, StatusCode::BAD_REQUEST);
+        assert!(store.get_session(&key).await.is_err());
+        assert_eq!(post(&path, create(&conversation.id)).await, StatusCode::OK);
+        let mut conflict = create(&approved().await.id);
+        conflict["harness_type"] = json!("claudecode");
+        conflict["on_harness_conflict"] = json!("restart");
+        assert_eq!(post(&path, conflict).await, StatusCode::CONFLICT);
+        let session = store.get_session(&key).await.unwrap();
+        assert_eq!(
+            session.iron_control_principal.as_ref(),
+            Some(&conversation.id)
+        );
+        assert_eq!(
+            session.harness_type,
+            centaur_session_core::HarnessType::Codex
+        );
+        let update = |actor: &Option<String>, ids: Value| json!({"requester_principal_foreign_id":actor,"participant_principal_ids":ids});
+        let add = update(&alice.foreign_id, json!([bob.id, bob.id]));
+        let participants = format!("{path}/participants");
+        let append = json!({"messages":[{"role":"user","metadata":{"requester_principal_foreign_id":bob.foreign_id},"parts":[{"type":"text","text":"hi"}]}]});
+        let messages = format!("{path}/messages");
+        assert_eq!(post(&messages, append.clone()).await, StatusCode::FORBIDDEN);
+        let mut other = create(&conversation.id);
+        other["metadata"]["requester_principal_foreign_id"] = json!(bob.foreign_id);
+        assert_eq!(post(&path, other.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post(&format!("{path}/execute"), json!({"input_lines":["{}"]})).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(
+                &format!("/api/session/app:user:{}:x/participants", alice.id),
+                add.clone()
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&participants)
+                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(add.to_string()))
+                        .unwrap()
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&participants, update(&bob.foreign_id, json!([bob.id]))).await,
+            StatusCode::FORBIDDEN
+        );
+        let patch = json!({"concurrent":true});
+        let (status, merged) = tokio::join!(
+            post(&participants, add),
+            store.merge_session_metadata(&key, &patch)
+        );
+        assert_eq!(status, StatusCode::OK);
+        merged.unwrap();
+        assert_eq!(post(&path, other).await, StatusCode::OK);
+        assert_eq!(post(&messages, append.clone()).await, StatusCode::OK);
+        let saved = store.get_session_metadata(&key).await.unwrap();
+        assert_eq!(saved["keep"], true);
+        assert_eq!(saved["concurrent"], true);
+        assert_eq!(saved["app_shared"]["owner"], alice.id);
+        assert_eq!(
+            saved["app_shared"]["participants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .merge_session_metadata(&key, &json!({"app_shared":{}}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            post(
+                &participants,
+                update(&alice.foreign_id, json!([conversation.id]))
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(store.get_session_metadata(&key).await.unwrap(), saved);
+        assert_eq!(
+            post(&participants, update(&alice.foreign_id, json!([]))).await,
+            StatusCode::OK
+        );
+        assert_eq!(post(&messages, append).await, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

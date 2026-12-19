@@ -307,6 +307,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             ],
         )
         .methods(
+            "/api/session/{thread_key}/participants",
+            post(replace_app_participants),
+            [(Method::POST, Capability::SessionsWrite)],
+        )
+        .methods(
             "/api/session/{thread_key}/messages",
             post(append_messages).layer(DefaultBodyLimit::disable()),
             [(Method::POST, Capability::SessionsWrite)],
@@ -684,16 +689,23 @@ async fn create_or_get_session(
                 )
                 .await?
         }
-        None if request.principal.is_some() => {
+        None if request.principal.is_some() && !thread_key.is_app_shared() => {
             return Err(ApiError::BadRequest(
-                "principal is accepted only from API clients".to_owned(),
+                "principal requires an API client or shared app session".to_owned(),
             ));
         }
-        None if thread_key.app_user_principal().is_some() => {
-            let foreign_id =
+        None if thread_key.is_app_shared() || thread_key.app_user_principal().is_some() => {
+            let principal = if thread_key.is_app_shared() {
+                request.principal.ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "shared app sessions require a conversation principal".into(),
+                    )
+                })?
+            } else {
                 metadata_str(request.metadata.as_ref(), "requester_principal_foreign_id")
                     .ok_or_else(|| ApiError::BadRequest("app sessions require a requester".into()))?
-                    .to_owned();
+                    .to_owned()
+            };
             runtime
                 .create_or_get_session_with_principal_and_as_of(
                     &thread_key,
@@ -701,7 +713,7 @@ async fn create_or_get_session(
                     request.persona_id.as_deref(),
                     request.metadata,
                     on_harness_conflict,
-                    Some(&foreign_id),
+                    Some(&principal),
                     as_of.as_deref(),
                 )
                 .await?
@@ -926,6 +938,35 @@ async fn get_session_context(
     }))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceAppParticipants {
+    requester_principal_foreign_id: String,
+    participant_principal_ids: BTreeSet<String>,
+}
+
+async fn replace_app_participants(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Path(raw_thread_key): Path<String>,
+    Json(request): Json<ReplaceAppParticipants>,
+) -> Result<StatusCode, ApiError> {
+    if !is_app_edge(&caller) {
+        return Err(ApiError::Forbidden(
+            "only app ingress can manage participants".into(),
+        ));
+    }
+    state
+        .runtime()?
+        .replace_app_participants(
+            &ThreadKey::try_from(raw_thread_key)?,
+            &request.requester_principal_foreign_id,
+            request.participant_principal_ids,
+        )
+        .await?;
+    Ok(StatusCode::OK)
+}
+
 async fn append_messages(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1050,11 +1091,12 @@ pub(crate) fn authorize_session_target(
     caller: &AuthenticatedCaller,
 ) -> Result<(), ApiError> {
     if key.as_str().starts_with("app:") {
-        if key.app_user_principal().is_none() {
-            return Err(ApiError::BadRequest("invalid app user thread key".into()));
+        if key.app_user_principal().is_none() && !key.is_app_shared() {
+            return Err(ApiError::BadRequest("invalid app thread key".into()));
         }
         if !is_app_edge(caller)
-            && !matches!(caller.class(), CallerClass::Console | CallerClass::Admin)
+            && (key.is_app_shared()
+                || !matches!(caller.class(), CallerClass::Console | CallerClass::Admin))
         {
             return Err(ApiError::Forbidden(
                 "caller is not authorized for this session".into(),

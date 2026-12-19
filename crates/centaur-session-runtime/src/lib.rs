@@ -142,6 +142,14 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
     ) -> Result<Option<Principal>, IronControlError>;
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
+
+    /// Registrars without Business scope checks cannot admit shared sessions.
+    async fn business_principal(
+        &self,
+        _ident: &str,
+    ) -> Result<Option<Principal>, IronControlError> {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -166,6 +174,10 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
         SessionRegistrar::get_principal(self, principal).await
+    }
+
+    async fn business_principal(&self, ident: &str) -> Result<Option<Principal>, IronControlError> {
+        SessionRegistrar::business_principal(self, ident).await
     }
 }
 
@@ -882,6 +894,106 @@ impl SessionRuntime {
         Ok(())
     }
 
+    async fn shared_conversation(
+        &self,
+        ident: Option<&str>,
+    ) -> Result<Principal, SessionRuntimeError> {
+        let ident = ident.ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "shared app sessions require a conversation principal".into(),
+            )
+        })?;
+        let principal = self
+            .iron_control
+            .business_principal(ident)
+            .await?
+            .filter(|p| {
+                p.kind == "bot"
+                    && p.console_user_id.is_none()
+                    && p.slack_user_id.is_none()
+                    && p.labels
+                        .get("app_scope")
+                        .is_some_and(|scope| scope == "business-shared")
+            })
+            .ok_or(SessionRuntimeError::ForeignRequester)?;
+        self.ensure_unreserved_record(&principal)?;
+        Ok(principal)
+    }
+
+    async fn app_participant(&self, ident: &str) -> Result<String, SessionRuntimeError> {
+        let principal = self
+            .iron_control
+            .business_principal(ident)
+            .await?
+            .filter(|p| matches!(p.kind.as_str(), "user" | "console_user" | "slack_dm"))
+            .ok_or(SessionRuntimeError::ForeignRequester)?;
+        self.ensure_unreserved_record(&principal)?;
+        Ok(principal.id)
+    }
+
+    async fn app_requester(&self, metadata: &Value) -> Result<String, SessionRuntimeError> {
+        let ident = speaker_field(metadata, "requester_principal_foreign_id")
+            .ok_or(SessionRuntimeError::ForeignRequester)?;
+        let id = self.app_participant(ident).await?;
+        if metadata
+            .get("requester_principal_id")
+            .is_some_and(|value| value != &id)
+        {
+            return Err(SessionRuntimeError::ForeignRequester);
+        }
+        Ok(id)
+    }
+
+    pub async fn replace_app_participants(
+        &self,
+        key: &ThreadKey,
+        requester: &str,
+        mut participants: BTreeSet<String>,
+    ) -> Result<(), SessionRuntimeError> {
+        if !key.is_app_shared() {
+            return Err(SessionRuntimeError::BadRequest(
+                "participants require a shared app session".into(),
+            ));
+        }
+        let owner = self.app_participant(requester).await?;
+        let session = self.store.get_session(key).await?;
+        self.shared_conversation(session.iron_control_principal.as_deref())
+            .await?;
+        for id in &participants {
+            if self.app_participant(id).await? != *id {
+                return Err(SessionRuntimeError::ForeignRequester);
+            }
+        }
+        participants.insert(owner.clone());
+        self.store
+            .replace_app_participants(key, &owner, &participants)
+            .await?;
+        Ok(())
+    }
+
+    /// Pin the requester OID before enqueue. Recheck membership on recovery
+    /// and refuse a foreign ID that has since been reassigned.
+    async fn admit_execution_requester(
+        &self,
+        session: &Session,
+        metadata: &mut Option<Value>,
+    ) -> Result<(), SessionRuntimeError> {
+        if !session.thread_key.is_app_shared() {
+            return self.check_personal_owner(session, metadata.iter()).await;
+        }
+        self.shared_conversation(session.iron_control_principal.as_deref())
+            .await?;
+        let fields = metadata
+            .as_mut()
+            .ok_or(SessionRuntimeError::ForeignRequester)?;
+        let id = self.app_requester(fields).await?;
+        self.store
+            .require_app_participant(&session.thread_key, &id)
+            .await?;
+        fields["requester_principal_id"] = json!(id);
+        Ok(())
+    }
+
     /// Personal threads carry the owner's direct grants, even when this
     /// speaker would get no supplemental requester credentials.
     async fn check_personal_owner<'a>(
@@ -1539,10 +1651,26 @@ impl SessionRuntime {
             );
             let mut harness_switched = false;
             let mut session_metadata = default_metadata(metadata);
+            if session_metadata.get("app_shared").is_some() {
+                return Err(SessionRuntimeError::BadRequest(
+                    "app_shared metadata is server-managed".into(),
+                ));
+            }
             let proxy_labels = proxy_labels_from_session_metadata(thread_key, &session_metadata);
             // Check the very record we bind. Never derive or provision an app owner.
             let app_owner = thread_key.app_user_principal();
+            let mut shared_requester = None;
             let registered_principal = match (app_owner, principal_foreign_id) {
+                (None, principal) if thread_key.is_app_shared() => {
+                    let conversation = self.shared_conversation(principal).await?;
+                    shared_requester = Some(self.app_requester(&session_metadata).await?);
+                    conversation
+                }
+                (None, _) if thread_key.as_str().starts_with("app:") => {
+                    return Err(SessionRuntimeError::BadRequest(
+                        "invalid app thread key".into(),
+                    ));
+                }
                 (Some(_), None) => return Err(SessionRuntimeError::ForeignRequester),
                 (Some(oid), Some(foreign_id)) => {
                     let principal = match self.iron_control.get_principal(foreign_id).await {
@@ -1661,6 +1789,12 @@ impl SessionRuntime {
                     session_metadata.clone(),
                     proxy_labels.clone(),
                     as_of,
+                    shared_requester.as_deref().map(|requester| {
+                        centaur_session_sqlx::SharedAppBinding {
+                            conversation: &registered_principal.id,
+                            requester,
+                        }
+                    }),
                 )
                 .await
             {
@@ -1830,7 +1964,16 @@ impl SessionRuntime {
                 message_count = messages.len(),
                 "appending session messages"
             );
-            let session = if messages.iter().any(|m| m.role == MessageRole::User) {
+            let session = if thread_key.is_app_shared() {
+                let session = self.store.get_session(thread_key).await?;
+                self.shared_conversation(session.iron_control_principal.as_deref())
+                    .await?;
+                for message in messages {
+                    let id = self.app_requester(&message.metadata).await?;
+                    self.store.require_app_participant(thread_key, &id).await?;
+                }
+                Some(session)
+            } else if messages.iter().any(|m| m.role == MessageRole::User) {
                 let session = self.store.get_session(thread_key).await?;
                 self.check_personal_owner(&session, user_metadata(messages))
                     .await?;
@@ -2216,12 +2359,18 @@ impl SessionRuntime {
     async fn execute_session_impl(
         &self,
         thread_key: &ThreadKey,
-        input: ExecuteSessionInput,
+        mut input: ExecuteSessionInput,
         persisted_execution_id: Option<&str>,
     ) -> Result<SessionExecution, SessionRuntimeError> {
         let admission = self.execution_admission.read().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
+        }
+        let session = self.store.get_session(thread_key).await?;
+        if persisted_execution_id.is_none() {
+            self.admit_harness(&session.harness_type)?;
+            self.admit_execution_requester(&session, &mut input.metadata)
+                .await?;
         }
         let persisted_request = persisted_execution_id
             .is_none()
@@ -2258,14 +2407,6 @@ impl SessionRuntime {
                 idempotency_key_present,
                 "starting session execution"
             );
-            let session = self.store.get_session(thread_key).await?;
-            // A fresh execution must be admitted before its execution row is
-            // created. Replayed (already-persisted) executions are checked by
-            // `ensure_session_sandbox` so they fail durably instead of looping.
-            if persisted_execution_id.is_none() {
-                self.admit_harness(&session.harness_type)?;
-                self.check_personal_owner(&session, metadata.iter()).await?;
-            }
             if let Some(principal) = session.iron_control_principal.as_deref() {
                 self.ensure_unreserved_principal_reference(principal).await?;
             }
@@ -2298,7 +2439,7 @@ impl SessionRuntime {
                     "as_of is only supported for nanocode sessions".to_owned(),
                 ));
             }
-            let requester_metadata = metadata.clone();
+            let mut requester_metadata = metadata.clone();
             let input_lines = user_input::input_lines_with_user_input_support(input_lines, metadata.as_ref());
             let input_lines = prompt_suggestions::input_lines_with_prompt_suggestions_support(
                 input_lines,
@@ -2399,7 +2540,7 @@ impl SessionRuntime {
             // A replay already owns a durable row. Fail it here so a refused
             // request cannot stay queued for the next recovery pass.
             if persisted_execution_id.is_some()
-                && let Err(error) = self.check_personal_owner(&session, requester_metadata.iter()).await
+                && let Err(error) = self.admit_execution_requester(&session, &mut requester_metadata).await
             {
                 self.record_execution_failure(thread_key, &execution.execution_id, &error).await;
                 return Err(error);
@@ -2610,13 +2751,13 @@ impl SessionRuntime {
     pub async fn enqueue_session_execution_request(
         &self,
         thread_key: &ThreadKey,
-        input: ExecuteSessionInput,
+        mut input: ExecuteSessionInput,
     ) -> Result<EnqueuedSessionExecution, SessionRuntimeError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
         }
         let session = self.store.get_session(thread_key).await?;
-        self.check_personal_owner(&session, input.metadata.iter())
+        self.admit_execution_requester(&session, &mut input.metadata)
             .await?;
         // Fail the HTTP request before persisting an execution row: without a
         // configured brain this harness cannot run anywhere.
@@ -2768,6 +2909,11 @@ impl SessionRuntime {
                         session.as_of.as_deref(),
                     )
                     .await;
+                if thread_key.is_app_shared() && grant.is_none() {
+                    return Err(SessionRuntimeError::from(BrainError::Auth(
+                        "missing signed shared app grant".into(),
+                    )));
+                }
                 // A missing grant would silently open a session without its cutoff.
                 if session.as_of.is_some() && grant.is_none() {
                     return Err(SessionRuntimeError::from(BrainError::Auth(
@@ -3271,6 +3417,9 @@ impl SessionRuntime {
                 .any(|key| first.get(key) != other.get(key))
         }) {
             return Err(());
+        }
+        if thread_key.is_app_shared() {
+            return self.app_requester(first).await.map(Some).map_err(|_| ());
         }
         self.iron_control
             .register_requester(thread_key.as_str(), Some(first), false)
@@ -4309,6 +4458,9 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
     ) -> Option<String> {
+        if thread_key.is_app_shared() {
+            return speaker_field(metadata?, "requester_principal_id").map(str::to_owned);
+        }
         match self
             .iron_control
             .register_requester(
@@ -8384,6 +8536,10 @@ fn proxy_labels_from_session_metadata(
     metadata: &Value,
 ) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
+    // Shared sessions must not retain the first speaker's Slack identity.
+    if thread_key.is_app_shared() {
+        return labels;
+    }
     insert_metadata_string_label(
         &mut labels,
         "centaur.slack_user_id",
@@ -8785,7 +8941,7 @@ pub enum SessionRuntimeError {
     SystemPrompt(String),
     #[error(transparent)]
     UserInput(#[from] UserInputError),
-    #[error("requester does not own this personal session")]
+    #[error("requester is not authorized for this session")]
     ForeignRequester,
     #[error("control plane is shutting down")]
     ShuttingDown,
@@ -14204,6 +14360,118 @@ mod adoption_tests {
             "U12345678"
         );
         store.complete_execution(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_app_turns_bind_each_requester_without_cross_user_steering() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, console)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let user = centaur_console_db::system_user_id(&console).await.unwrap();
+        let principal = async |kind: &str| {
+            let foreign = format!("app-{}", uuid::Uuid::new_v4());
+            sqlx::query("INSERT INTO principals (kind,foreign_id,labels,created_by_id,created_at,updated_at)
+                VALUES ($1,$2,$3,$4,now(),now())")
+                .bind(kind).bind(&foreign).bind(json!({"app_scope":"business-shared"})).bind(user)
+                .execute(&console).await.unwrap();
+            registrar.get_principal(&foreign).await.unwrap()
+        };
+        let alice = principal("user").await;
+        let bob = principal("console_user").await;
+        let bot = principal("bot").await;
+        let key = ThreadKey::parse(format!("app:shared:{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
+        let (io, _stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with_registrar(&store, backend.clone(), registrar);
+        let message = |actor: &Principal| SessionMessageInput {
+            role: MessageRole::User,
+            client_message_id: None,
+            parts: vec![json!({"type":"text","text":"hi"})],
+            metadata: json!({"requester_principal_foreign_id":actor.foreign_id}),
+        };
+        let create = async |id: &str| {
+            runtime
+                .create_or_get_session_with_principal(
+                    &key,
+                    &HarnessType::Codex,
+                    None,
+                    Some(message(&alice).metadata),
+                    HarnessConflictPolicy::Reject,
+                    Some(id),
+                )
+                .await
+        };
+        assert!(matches!(
+            create(&alice.id).await,
+            Err(SessionRuntimeError::ForeignRequester)
+        ));
+        create(&bot.id).await.unwrap();
+        runtime
+            .replace_app_participants(
+                &key,
+                alice.foreign_id.as_deref().unwrap(),
+                BTreeSet::from([bob.id.clone()]),
+            )
+            .await
+            .unwrap();
+        runtime
+            .append_messages(&key, &[message(&alice)])
+            .await
+            .unwrap();
+        let a = execute_with_metadata(&runtime, &key, message(&alice).metadata).await;
+        assert_eq!(
+            backend.created_specs()[0]
+                .iron_control_requester_principal
+                .as_ref(),
+            Some(&alice.id)
+        );
+        let steer = runtime
+            .append_messages_with_steering(&key, &[message(&bob)])
+            .await
+            .unwrap()
+            .steering
+            .unwrap();
+        assert_eq!(steer.status, SteeringStatus::NotDelivered);
+        assert_eq!(steer.execution_id.as_ref(), Some(&a.execution_id));
+        assert_eq!(store.list_messages(&key).await.unwrap().len(), 2);
+        store.complete_execution(&a.execution_id).await.unwrap();
+        let (io, _stdout2, _stdin2) = mock_io();
+        backend.push_io(io).await;
+        let b = execute_with_metadata(&runtime, &key, message(&bob).metadata).await;
+        let (_, conversation, requester, _) = backend.proxy_ensures().pop().unwrap();
+        assert_eq!(conversation, bot.id);
+        assert_eq!(requester.as_ref(), Some(&bob.id));
+        store.complete_execution(&b.execution_id).await.unwrap();
+
+        // Brain derives its requester from the signed grant, not from message text.
+        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let (private, public) = testing::pair();
+        let runtime = runtime
+            .with_brain(Some(Arc::new(brain)))
+            .with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )));
+        store
+            .switch_session_harness(&key, &HarnessType::Nanocode)
+            .await
+            .unwrap();
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        for actor in [&alice, &bob] {
+            execute_with_metadata(&runtime, &key, message(actor).metadata).await;
+            let turn = fake.recorded_turns().pop().unwrap();
+            let claims = verifier
+                .verify(turn.body["tool_token"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(claims.sub, bot.id);
+            assert_eq!(claims.requester.as_ref(), Some(&actor.id));
+        }
     }
 
     #[tokio::test]

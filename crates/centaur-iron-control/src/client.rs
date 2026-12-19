@@ -124,6 +124,37 @@ impl IronControlClient {
         principal_from_db(row)
     }
 
+    /// Resolve an existing Business identity without provisioning. A Compliance
+    /// role restricts its principal even when the principal itself is unmarked.
+    pub(crate) async fn business_principal(&self, ident: &str) -> Result<Option<Principal>> {
+        let Some(row) = find_principal_ident(&self.pool, ident).await? else {
+            return Ok(None);
+        };
+        let restricted = |name: Option<&str>, foreign: Option<&str>, labels: &Value| {
+            [name, foreign]
+                .into_iter()
+                .flatten()
+                .any(|s| s.to_ascii_lowercase().contains("compliance"))
+                || labels
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("compliance")
+        };
+        if restricted(row.name.as_deref(), row.foreign_id.as_deref(), &row.labels) {
+            return Ok(None);
+        }
+        let roles = centaur_console_db::areas::principals::principal_roles(&self.pool, row.id)
+            .await
+            .map_err(|error| principal_error("read principal roles", error))?;
+        if roles
+            .iter()
+            .any(|r| restricted(r.name.as_deref(), r.foreign_id.as_deref(), &r.labels))
+        {
+            return Ok(None);
+        }
+        principal_from_db(row).map(Some)
+    }
+
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
         let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)
