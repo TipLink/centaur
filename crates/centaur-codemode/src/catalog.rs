@@ -88,8 +88,8 @@ pub struct Connector {
     pub functions: Vec<Function>,
     /// `.d.ts` text for the module, with the `ctx` parameter removed.
     pub declarations: String,
-    /// Comment-free signatures and parameter-referenced local types scoped to
-    /// `declare module "tools.<name>"`.
+    /// Comment-free signatures, parameter-referenced local types, and shallow
+    /// 1-hop return-type wrappers scoped to `declare module "tools.<name>"`.
     #[serde(skip)]
     pub ambient_declarations: String,
     /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
@@ -288,9 +288,9 @@ impl Catalog {
     }
 
     /// Compact, policy-filtered TypeScript catalog for ambient system-prompt
-    /// injection. Prefers complete input-typed signatures; if they exceed
-    /// `max_bytes`, falls back to a whole-line connector + function-name index
-    /// capped at `max_bytes` (`truncated: true`).
+    /// injection. Prefers complete input-typed signatures with shallow 1-hop
+    /// return wrappers; if they exceed `max_bytes`, falls back to a whole-line
+    /// connector + function-name index capped at `max_bytes` (`truncated: true`).
     pub fn ambient(
         &self,
         policy: Option<&Policy>,
@@ -744,26 +744,123 @@ fn single_line_comment_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Resolve parameter-type references on the filtered declaration tree using
-/// Oxc's semantic symbol table so generic parameters never collide with
-/// top-level declarations of the same name.
+/// Resolve parameter-type references and 1-hop return-type wrappers on the
+/// filtered declaration tree using Oxc's semantic symbol table so generic
+/// parameters never collide with top-level declarations of the same name.
 fn ambient_declarations<'a>(
     allocator: &'a Allocator,
     program: &mut oxc::ast::ast::Program<'a>,
 ) -> String {
     use oxc::{
-        allocator::TakeIn,
+        allocator::{Dummy, TakeIn},
         ast::ast::{
             BindingIdentifier, FormalParameter, IdentifierReference, PropertyDefinition,
             TSIndexSignature, TSMappedType, TSMappedTypeModifierOperator, TSPropertySignature,
-            TSType, TSTypeOperatorOperator,
+            TSType, TSTypeName, TSTypeOperatorOperator, TSTypeQueryExprName,
         },
         ast_visit::{Visit, VisitMut, walk_mut},
         codegen::{Context, Gen},
         semantic::Scoping,
         syntax::symbol::SymbolId,
     };
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    fn root_type_name_ident<'a>(name: &'a TSTypeName<'a>) -> Option<&'a IdentifierReference<'a>> {
+        match name {
+            TSTypeName::IdentifierReference(id) => Some(id),
+            TSTypeName::QualifiedName(q) => root_type_name_ident(&q.left),
+            TSTypeName::ThisExpression(_) => None,
+        }
+    }
+
+    fn root_query_expr_ident<'a>(
+        name: &'a TSTypeQueryExprName<'a>,
+    ) -> Option<&'a IdentifierReference<'a>> {
+        match name {
+            TSTypeQueryExprName::IdentifierReference(id) => Some(id),
+            TSTypeQueryExprName::QualifiedName(q) => root_type_name_ident(&q.left),
+            TSTypeQueryExprName::ThisExpression(_) | TSTypeQueryExprName::TSImportType(_) => None,
+        }
+    }
+
+    fn resolve_symbol(scope: &Scoping, id: &IdentifierReference<'_>) -> Option<SymbolId> {
+        id.reference_id
+            .get()
+            .and_then(|reference| scope.get_reference(reference).symbol_id())
+    }
+
+    fn unwrap_promise<'a>(ty: &'a TSType<'a>, scope: &Scoping) -> &'a TSType<'a> {
+        if let TSType::TSTypeReference(ref_ty) = ty
+            && let TSTypeName::IdentifierReference(id) = &ref_ty.type_name
+            && id.name == "Promise"
+            && resolve_symbol(scope, id).is_none()
+            && let Some(args) = &ref_ty.type_arguments
+            && args.params.len() == 1
+        {
+            return &args.params[0];
+        }
+        ty
+    }
+
+    /// Collect local declaration symbols referenced directly at the top level
+    /// of a function's unwrapped return type (1-hop wrappers only: generic type
+    /// arguments and properties inside inline object literals are not expanded).
+    /// When `unwrap_arrays` is true (at the direct function return site), top-level
+    /// array returns like `Promise<Item[]>` also keep `Item`.
+    fn collect_return_wrappers(
+        ty: &TSType<'_>,
+        scope: &Scoping,
+        decls: &HashMap<SymbolId, Vec<usize>>,
+        unwrap_arrays: bool,
+        pending: &mut Vec<SymbolId>,
+    ) {
+        match ty {
+            TSType::TSParenthesizedType(paren) => {
+                collect_return_wrappers(
+                    &paren.type_annotation,
+                    scope,
+                    decls,
+                    unwrap_arrays,
+                    pending,
+                );
+            }
+            TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => {
+                collect_return_wrappers(&op.type_annotation, scope, decls, unwrap_arrays, pending);
+            }
+            TSType::TSUnionType(union) => {
+                for member in &union.types {
+                    collect_return_wrappers(member, scope, decls, unwrap_arrays, pending);
+                }
+            }
+            TSType::TSIntersectionType(inter) => {
+                for member in &inter.types {
+                    collect_return_wrappers(member, scope, decls, unwrap_arrays, pending);
+                }
+            }
+            TSType::TSArrayType(array) if unwrap_arrays => {
+                collect_return_wrappers(&array.element_type, scope, decls, true, pending);
+            }
+            TSType::TSTypeReference(ref_ty) => {
+                let Some(id) = root_type_name_ident(&ref_ty.type_name) else {
+                    return;
+                };
+                if let Some(symbol) = resolve_symbol(scope, id) {
+                    if decls.contains_key(&symbol) {
+                        pending.push(symbol);
+                    }
+                    return;
+                }
+                if unwrap_arrays
+                    && matches!(id.name.as_str(), "Array" | "ReadonlyArray" | "Promise")
+                    && let Some(args) = &ref_ty.type_arguments
+                    && let Some(first) = args.params.first()
+                {
+                    collect_return_wrappers(first, scope, decls, true, pending);
+                }
+            }
+            _ => {}
+        }
+    }
 
     struct StripReadonly<'a> {
         allocator: &'a Allocator,
@@ -810,16 +907,94 @@ fn ambient_declarations<'a>(
         }
     }
 
-    struct Inputs {
-        scope: Scoping,
+    /// Collapse references to dropped (non-kept) local declarations inside
+    /// return types and 1-hop return wrapper bodies to `unknown` so nested
+    /// entity payload types stay compact without dangling identifiers.
+    struct CollapseUnkeptTypes<'a, 's> {
+        allocator: &'a Allocator,
+        scope: &'s Scoping,
+        dropped: &'s HashSet<SymbolId>,
+    }
+
+    impl<'a, 's> CollapseUnkeptTypes<'a, 's> {
+        fn unknown(&self) -> TSType<'a> {
+            TSType::TSUnknownKeyword(Dummy::dummy(self.allocator))
+        }
+    }
+
+    impl<'a, 's> VisitMut<'a> for CollapseUnkeptTypes<'a, 's> {
+        fn visit_ts_type(&mut self, ty: &mut TSType<'a>) {
+            match ty {
+                TSType::TSTypeReference(ref_ty) => {
+                    if let Some(id) = root_type_name_ident(&ref_ty.type_name)
+                        && let Some(symbol) = resolve_symbol(self.scope, id)
+                        && self.dropped.contains(&symbol)
+                    {
+                        *ty = self.unknown();
+                        return;
+                    }
+                    walk_mut::walk_ts_type_reference(self, ref_ty);
+                    if let TSTypeName::IdentifierReference(id) = &ref_ty.type_name
+                        && resolve_symbol(self.scope, id).is_none()
+                        && matches!(
+                            id.name.as_str(),
+                            "Pick" | "Omit" | "Partial" | "Required" | "Readonly"
+                        )
+                        && let Some(args) = &ref_ty.type_arguments
+                        && matches!(args.params.first(), Some(TSType::TSUnknownKeyword(_)))
+                    {
+                        *ty = self.unknown();
+                    }
+                }
+                TSType::TSIndexedAccessType(idx) => {
+                    walk_mut::walk_ts_indexed_access_type(self, idx);
+                    if matches!(idx.object_type, TSType::TSUnknownKeyword(_))
+                        || matches!(idx.index_type, TSType::TSUnknownKeyword(_))
+                    {
+                        *ty = self.unknown();
+                    }
+                }
+                TSType::TSTypeQuery(query) => {
+                    if let Some(id) = root_query_expr_ident(&query.expr_name)
+                        && let Some(symbol) = resolve_symbol(self.scope, id)
+                        && self.dropped.contains(&symbol)
+                    {
+                        *ty = self.unknown();
+                    }
+                }
+                TSType::TSTypeOperatorType(op) => {
+                    walk_mut::walk_ts_type_operator(self, op);
+                    if op.operator == TSTypeOperatorOperator::Keyof
+                        && matches!(op.type_annotation, TSType::TSUnknownKeyword(_))
+                    {
+                        *ty = self.unknown();
+                    }
+                }
+                TSType::TSParenthesizedType(paren) => {
+                    walk_mut::walk_ts_parenthesized_type(self, paren);
+                    if matches!(paren.type_annotation, TSType::TSUnknownKeyword(_)) {
+                        *ty = self.unknown();
+                    }
+                }
+                TSType::TSMappedType(mapped) => {
+                    walk_mut::walk_ts_mapped_type(self, mapped);
+                    if matches!(mapped.constraint, TSType::TSUnknownKeyword(_)) {
+                        *ty = self.unknown();
+                    }
+                }
+                _ => walk_mut::walk_ts_type(self, ty),
+            }
+        }
+    }
+
+    struct Inputs<'s> {
+        scope: &'s Scoping,
         pending: Vec<SymbolId>,
     }
 
-    impl<'a> Visit<'a> for Inputs {
+    impl<'a, 's> Visit<'a> for Inputs<'s> {
         fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-            if let Some(reference) = id.reference_id.get()
-                && let Some(symbol) = self.scope.get_reference(reference).symbol_id()
-            {
+            if let Some(symbol) = resolve_symbol(self.scope, id) {
                 self.pending.push(symbol);
             }
         }
@@ -834,32 +1009,36 @@ fn ambient_declarations<'a>(
         }
     }
 
-    // Full declarations have already been rendered for `load`. Every connector
-    // function returns a promise; strip return annotations here so inline output
-    // shapes and return-only types never enter the ambient closure.
     for statement in &mut program.body {
         if let Statement::ExportDeclaration(export) = statement
             && let Declaration::FunctionDeclaration(function) = &mut export.declaration
         {
-            function.return_type = None;
             function.declare = false;
         }
     }
+    let scope = SemanticBuilder::new()
+        .build(program)
+        .semantic
+        .into_scoping();
     let mut inputs = Inputs {
-        scope: SemanticBuilder::new()
-            .build(program)
-            .semantic
-            .into_scoping(),
+        scope: &scope,
         pending: Vec::new(),
     };
     let mut decls = HashMap::<SymbolId, Vec<usize>>::new();
     let mut keep = BTreeSet::new();
+    let mut input_keep = HashSet::new();
+    let mut function_indices = Vec::new();
     for (index, statement) in program.body.iter().enumerate() {
         let declaration = match statement {
             Statement::ExportDeclaration(export) => {
-                if matches!(export.declaration, Declaration::FunctionDeclaration(_)) {
+                if let Declaration::FunctionDeclaration(function) = &export.declaration {
                     keep.insert(index);
-                    inputs.visit_statement(statement);
+                    input_keep.insert(index);
+                    function_indices.push(index);
+                    if let Some(type_params) = &function.type_parameters {
+                        inputs.visit_ts_type_parameter_declaration(type_params);
+                    }
+                    inputs.visit_formal_parameters(&function.params);
                     continue;
                 }
                 Some(&export.declaration)
@@ -886,24 +1065,104 @@ fn ambient_declarations<'a>(
             decls.entry(symbol).or_default().push(index);
         }
     }
+    let mut kept_symbols = HashSet::new();
     while let Some(symbol) = inputs.pending.pop() {
-        // Removing a symbol handles recursive types and merged interfaces.
-        if let Some(indices) = decls.remove(&symbol) {
-            for index in indices {
-                if keep.insert(index) {
+        if !kept_symbols.insert(symbol) {
+            continue;
+        }
+        if let Some(indices) = decls.get(&symbol) {
+            for &index in indices {
+                if input_keep.insert(index) {
+                    keep.insert(index);
                     inputs.visit_statement(&program.body[index]);
                 }
             }
         }
     }
 
+    // Preserve 1-hop return-type wrappers (e.g. `Page<T>`, `ProjectsResult`,
+    // `SearchResult`), their direct `extends` bases, and pure alias targets,
+    // without pulling in deep nested entity payload types referenced inside
+    // their fields or generic type arguments.
+    let mut pending_return = Vec::new();
+    for &index in &function_indices {
+        if let Statement::ExportDeclaration(export) = &program.body[index]
+            && let Declaration::FunctionDeclaration(function) = &export.declaration
+            && let Some(ret) = &function.return_type
+        {
+            let unwrapped = unwrap_promise(&ret.type_annotation, &scope);
+            collect_return_wrappers(unwrapped, &scope, &decls, true, &mut pending_return);
+        }
+    }
+    let mut return_only_keep = HashSet::new();
+    while let Some(symbol) = pending_return.pop() {
+        if !kept_symbols.insert(symbol) {
+            continue;
+        }
+        if let Some(indices) = decls.get(&symbol) {
+            for &index in indices {
+                if !input_keep.contains(&index) && return_only_keep.insert(index) {
+                    keep.insert(index);
+                    let decl = match &program.body[index] {
+                        Statement::ExportDeclaration(export) => Some(&export.declaration),
+                        stmt => stmt.as_declaration(),
+                    };
+                    match decl {
+                        Some(Declaration::TSInterfaceDeclaration(interface)) => {
+                            for heritage in &interface.extends {
+                                if let Some(id) = root_type_name_ident(&heritage.type_name)
+                                    && let Some(base) = resolve_symbol(&scope, id)
+                                    && decls.contains_key(&base)
+                                {
+                                    pending_return.push(base);
+                                }
+                            }
+                        }
+                        Some(Declaration::TSTypeAliasDeclaration(alias)) => {
+                            collect_return_wrappers(
+                                &alias.type_annotation,
+                                &scope,
+                                &decls,
+                                false,
+                                &mut pending_return,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let dropped_symbols: HashSet<SymbolId> = decls
+        .keys()
+        .copied()
+        .filter(|symbol| !kept_symbols.contains(symbol))
+        .collect();
+
     // Source order, one declaration per line. Oxc minifies whitespace and strips
-    // comments while preserving string literals verbatim. Strip `readonly`
-    // modifiers that carry no JS runtime meaning for callers.
+    // comments while preserving string literals verbatim. Collapse nested
+    // dropped types in return annotations / return-only wrappers to `unknown`,
+    // and strip `readonly` modifiers that carry no JS runtime meaning.
+    let mut collapse_unkept = CollapseUnkeptTypes {
+        allocator,
+        scope: &scope,
+        dropped: &dropped_symbols,
+    };
     let mut strip_readonly = StripReadonly { allocator };
     let mut out = String::new();
     for index in keep {
         let statement = &mut program.body[index];
+        if !dropped_symbols.is_empty() {
+            if return_only_keep.contains(&index) {
+                collapse_unkept.visit_statement(statement);
+            } else if let Statement::ExportDeclaration(export) = statement
+                && let Declaration::FunctionDeclaration(function) = &mut export.declaration
+                && let Some(ret) = &mut function.return_type
+            {
+                collapse_unkept.visit_ts_type_annotation(ret);
+            }
+        }
         strip_readonly.visit_statement(statement);
         let declaration = match statement {
             Statement::ExportDeclaration(export) => &mut export.declaration,
@@ -1595,8 +1854,9 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
             "two  spaces",
             "interface Node",
             "type Args",
-            "function lookup<T extends Args>",
-            "function ping(",
+            "type Output=unknown[];",
+            "function lookup<T extends Args>(args:T):Promise<Output>;",
+            "function ping():Promise<boolean>;",
         ] {
             assert!(text.contains(present), "missing {present:?} in:\n{text}");
         }
@@ -1605,15 +1865,14 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
             "Lookup docs",
             "Input leaf",
             "interface Result",
-            "type Output",
-            "Promise<Output>",
+            "secretOutput",
             "save",
             "FileOnly",
             "unrelated",
         ] {
             assert!(!text.contains(absent), "unexpected {absent:?} in:\n{text}");
         }
-        assert_eq!(text.lines().count(), 8, "{text}");
+        assert_eq!(text.lines().count(), 9, "{text}");
 
         // Valid `.d.ts` when wrapped in its module scope.
         let module = format!("declare module \"tools.demo\"{{\n{text}}}\n");
@@ -1742,7 +2001,7 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
             "[key:string]:string[];",
             "readonly:boolean;",
             "mode:",
-            "function run(args:Input);",
+            "function run(args:Input):Promise<{ok:boolean;}>;",
         ] {
             assert!(text.contains(present), "missing {present:?} in:\n{text}");
         }
@@ -1837,6 +2096,132 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
             parsed.diagnostics.is_empty(),
             "combined .d.ts failed parse:\n{}",
             render(parsed.diagnostics, &subset.ambient)
+        );
+    }
+
+    #[test]
+    fn ambient_preserves_one_hop_return_wrappers_and_collapses_deep_entities() {
+        let source = r#"
+            import type { Ctx } from "../centaur";
+
+            const INTERNAL_STATES = ["a", "b"] as const;
+            interface DeepEntity { id: string; secretDeepField: string; nested: { hidden: boolean } }
+            interface Issue extends DeepEntity { identifier: string; title: string }
+            interface Branch { name: string; commitSha: string }
+            interface SearchMessage { ts: string; body: string }
+            interface SheetRange { range?: string; values?: string[][] }
+            export type T = { shadowCollision: string };
+
+            export interface SharedInput { id: string; tag: "x" | "y" }
+            export interface Page<T> { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } }
+            export interface BaseResult { ok: true; [field: string]: unknown }
+            export interface SearchResult extends BaseResult {
+                results: { messages: SearchMessage[] };
+                next_cursor?: string;
+            }
+            export interface ProjectsResult {
+                projects: (DeepEntity & { classification: typeof INTERNAL_STATES[number] })[];
+                pageInfo: Page<DeepEntity>["pageInfo"];
+                picked?: Pick<DeepEntity, "id">;
+                mapped?: { [K in keyof DeepEntity]: string };
+                droppedIdx?: Branch["name"];
+            }
+            export interface IssuesBatchResult { issues: Issue[] }
+            export interface SheetsValuesResult { spreadsheetId?: string; valueRanges?: SheetRange[] }
+            export interface FastResult { fast: DeepEntity }
+            export interface SlowResult { slow: Issue[] }
+            export type UnionResult = FastResult | SlowResult;
+
+            export async function search_issues(args: { query: string }, ctx: Ctx): Promise<Page<Issue>> {
+                return { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+            }
+            export async function live_projects(args: {}, ctx: Ctx): Promise<ProjectsResult> {
+                return { projects: [], pageInfo: { hasNextPage: false, endCursor: null } };
+            }
+            export async function issues_batch(args: { ids: string[] }, ctx: Ctx): Promise<IssuesBatchResult> {
+                return { issues: [] };
+            }
+            export async function get_pr(args: { number: number }, ctx: Ctx): Promise<{ pull_request: DeepEntity }> {
+                return { pull_request: { id: "1", secretDeepField: "x", nested: { hidden: true } } };
+            }
+            export async function list_branches(args: { repo: string }, ctx: Ctx): Promise<{ branches: Branch[] }> {
+                return { branches: [] };
+            }
+            export async function search_public(args: { query: string }, ctx: Ctx): Promise<SearchResult> {
+                return { ok: true, results: { messages: [] } };
+            }
+            export async function sheets_read(args: { id: string }, ctx: Ctx): Promise<SheetsValuesResult> {
+                return {};
+            }
+            export async function union_call(args: {}, ctx: Ctx): Promise<UnionResult> {
+                return { slow: [] };
+            }
+            export async function echo_input(args: SharedInput, ctx: Ctx): Promise<SharedInput> {
+                return args;
+            }
+            export async function identity<T extends SharedInput>(args: T, ctx: Ctx): Promise<T> {
+                return args;
+            }
+        "#;
+        let compiled = compile(source, Path::new("index.ts"), true).unwrap();
+        let text = &compiled.ambient_declarations;
+
+        // 1-hop return wrapper shapes and generic wrappers are directly visible.
+        for present in [
+            "interface Page<T>{nodes:T[];pageInfo:{hasNextPage:boolean;endCursor:string|null;};}",
+            "interface BaseResult{ok:true;[field:string]:unknown;}",
+            "interface SearchResult extends BaseResult{results:{messages:unknown[];};next_cursor?:string;}",
+            "interface ProjectsResult{projects:(unknown&{classification:unknown;})[];pageInfo:Page<unknown>[",
+            "picked?:unknown;",
+            "mapped?:unknown;",
+            "droppedIdx?:unknown;",
+            "interface IssuesBatchResult{issues:unknown[];}",
+            "interface SheetsValuesResult{spreadsheetId?:string;valueRanges?:unknown[];}",
+            "interface FastResult{fast:unknown;}",
+            "interface SlowResult{slow:unknown[];}",
+            "type UnionResult=FastResult|SlowResult;",
+            "function search_issues(args:{query:string;}):Promise<Page<unknown>>;",
+            "function live_projects(args:{}):Promise<ProjectsResult>;",
+            "function issues_batch(args:{ids:string[];}):Promise<IssuesBatchResult>;",
+            "function get_pr(args:{number:number;}):Promise<{pull_request:unknown;}>;",
+            "function list_branches(args:{repo:string;}):Promise<{branches:unknown[];}>;",
+            "function search_public(args:{query:string;}):Promise<SearchResult>;",
+            "function sheets_read(args:{id:string;}):Promise<SheetsValuesResult>;",
+            "function union_call(args:{}):Promise<UnionResult>;",
+            // Input types shared with return positions keep full fidelity.
+            "interface SharedInput{id:string;tag:",
+            "function echo_input(args:SharedInput):Promise<SharedInput>;",
+            // Generic return parameter `T` does not collide with top-level `type T`.
+            "function identity<T extends SharedInput>(args:T):Promise<T>;",
+        ] {
+            assert!(text.contains(present), "missing {present:?} in:\n{text}");
+        }
+
+        // Deep nested entity declarations and shadowed unused types stay excluded.
+        for absent in [
+            "INTERNAL_STATES",
+            "DeepEntity",
+            "secretDeepField",
+            "interface Issue ",
+            "interface Issue{",
+            "identifier",
+            "interface Branch",
+            "commitSha",
+            "SearchMessage",
+            "SheetRange",
+            "shadowCollision",
+        ] {
+            assert!(!text.contains(absent), "unexpected {absent:?} in:\n{text}");
+        }
+
+        // Output is valid `.d.ts` with zero diagnostics.
+        let module = format!("declare module \"tools.demo\"{{\n{text}}}\n");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &module, SourceType::d_ts()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "invalid .d.ts:\n{module}\n{}",
+            render(parsed.diagnostics, &module)
         );
     }
 }
