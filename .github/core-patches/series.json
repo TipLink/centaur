@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "bc2b7b8f2e9d510993c9787bc7ef46cd0f3037cc",
+  "result_tree": "0e43e258d018b92630c6aa25ce5125b5fcb353b1",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -263,6 +263,10 @@
     {
       "file": "0065-chart-renderer-branding.patch",
       "sha256": "e9e8e641be8cef6fe17e729470d1b1c05755406b66bfe95aee7b450226e46427"
+    },
+    {
+      "file": "0066-brain-hands-reliability-and-hand-runtime.patch",
+      "sha256": "1b0522190c6b8d716f5542dd73e60404c115d5ca797e46658c461cc5ae381787"
     }
   ]
 }

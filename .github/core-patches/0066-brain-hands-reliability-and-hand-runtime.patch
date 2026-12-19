@@ -1,0 +1,221 @@
+diff --git a/Dockerfile.rust b/Dockerfile.rust
+index 19c617b65363813430575a7b6ab210c8a5659014..43ef76aa7b57ef06092ded36cb202288fa1ad2ff 100644
+--- a/Dockerfile.rust
++++ b/Dockerfile.rust
+@@ -235,6 +235,14 @@ RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sha
+         bash ca-certificates curl git jq less procps ripgrep tini unzip xz-utils \
+         python3 python3-defusedxml python3-openpyxl python3-pil \
+         ffmpeg file fonts-dejavu-core libcairo2 poppler-utils zip \
++    && ln -sf /usr/bin/python3 /usr/local/bin/python \
++    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
++        apt-get install -y --no-install-recommends \
++            libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 \
++            libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
++            libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libgtk-3-0t64 \
++            fonts-noto-color-emoji fonts-noto-cjk fonts-freefont-ttf; \
++       fi \
+     && curl --fail --location --silent --show-error \
+         --output /usr/share/keyrings/githubcli-archive-keyring.gpg \
+         https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+@@ -285,6 +293,7 @@ ENV HOME=/home/agent \
+ WORKDIR /home/agent/workspace
+ USER agent
+ RUN node --version && npm --version && npx --version && pnpm --version \
++    && python --version && python3 --version \
+     && uv --version && uvx --version \
+     && ffmpeg -version >/dev/null && ffprobe -version >/dev/null \
+     && pdftoppm -v && pdftotext -v \
+diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
+index 44d24f13bea5cb31d05660f584cd8fd4b3b862ad..32f7595020b0d3eaf497c99442a5efcc11c9de15 100644
+--- a/crates/centaur-api-server/src/error.rs
++++ b/crates/centaur-api-server/src/error.rs
+@@ -32,6 +32,8 @@ pub enum ApiError {
+     Unprocessable(String),
+     #[error("{0}")]
+     ServiceUnavailable(String),
++    #[error("all hands are in use")]
++    HandPoolAtCapacity,
+     /// Server-side misconfiguration or invariant failure. The message is
+     /// logged but never returned to the client.
+     #[error("{0}")]
+@@ -51,9 +53,7 @@ impl From<centaur_hands::HandsError> for ApiError {
+         match error {
+             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
+             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
+-            centaur_hands::HandsError::Capacity => {
+-                Self::ServiceUnavailable("all hands are in use".to_owned())
+-            }
++            centaur_hands::HandsError::Capacity => Self::HandPoolAtCapacity,
+             centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
+             centaur_hands::HandsError::Backend(message) => Self::Internal(message),
+             centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(
+@@ -80,7 +80,9 @@ impl IntoResponse for ApiError {
+             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
+             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
++            Self::ServiceUnavailable(_) | Self::HandPoolAtCapacity => {
++                StatusCode::SERVICE_UNAVAILABLE
++            }
+             Self::Runtime(SessionRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
+             Self::Runtime(SessionRuntimeError::UserInput(UserInputError::NotFound)) => {
+                 StatusCode::NOT_FOUND
+@@ -129,7 +131,16 @@ impl IntoResponse for ApiError {
+         };
+         // 5xx error details are server-side faults: log them for operators but
+         // never echo internals (SQL text, hostnames, config refs) to clients.
+-        let message = if status.is_server_error() {
++        // `HandPoolAtCapacity` carries a fixed, safe operational message so the
++        // brain can distinguish pool saturation from an opaque internal error.
++        let message = if matches!(&self, Self::HandPoolAtCapacity) {
++            tracing::warn!(
++                status = status.as_u16(),
++                error = %self,
++                "Hand pool at capacity"
++            );
++            self.to_string()
++        } else if status.is_server_error() {
+             tracing::error!(
+                 status = status.as_u16(),
+                 error = %error_chain(&self),
+@@ -143,6 +154,9 @@ impl IntoResponse for ApiError {
+             "ok": false,
+             "error": message,
+         });
++        if matches!(&self, Self::HandPoolAtCapacity) {
++            body["code"] = json!("hand_pool_at_capacity");
++        }
+         if matches!(&self, Self::SlackUploadUnconfirmed) {
+             body["code"] = json!("slack_upload_unconfirmed");
+         }
+@@ -306,4 +320,28 @@ mod tests {
+         assert_eq!(body["existing_principal"], json!("prn_finance"));
+         assert_eq!(body["requested_principal"], json!("prn_support"));
+     }
++
++    #[tokio::test]
++    async fn hand_pool_capacity_is_service_unavailable_with_distinct_error() {
++        let response = ApiError::from(centaur_hands::HandsError::Capacity).into_response();
++        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
++        let body = to_bytes(response.into_body(), usize::MAX)
++            .await
++            .expect("read response body");
++        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
++        assert_eq!(body["code"], json!("hand_pool_at_capacity"));
++        assert_eq!(body["error"], json!("all hands are in use"));
++
++        let backend = ApiError::from(centaur_hands::HandsError::Backend(
++            "secret kube details".to_owned(),
++        ))
++        .into_response();
++        assert_eq!(backend.status(), StatusCode::INTERNAL_SERVER_ERROR);
++        let body = to_bytes(backend.into_body(), usize::MAX)
++            .await
++            .expect("read response body");
++        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
++        assert_eq!(body["error"], json!("internal server error"));
++        assert!(body.get("code").is_none());
++    }
+ }
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index 7c5c77983540ae9cce91b72241efa5176de9a8b1..fc9d9b752e19444e339ddbfdafd2d5a34732b5e8 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -50,7 +50,9 @@ const LEASES_PATH: &str = "/api/hands/leases";
+ 
+ const UNAVAILABLE: &str = "Hands are not available for this turn.";
+ const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
+-const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.";
++const AT_CAPACITY: &str = "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand.";
++const TRANSIENT_FAILURE: &str =
++    "Checking out a hand failed transiently; do not retry more than once in this turn.";
+ 
+ /// The `[Hands]` section of a thread's instructions when hands are on.
+ pub const INSTRUCTIONS: &str = r#"[Hands]
+@@ -250,8 +252,9 @@ impl ThreadHands {
+             Reply::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
+                 Err(UNAVAILABLE.to_owned())
+             }
+-            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message) if message.is_empty() => {
+-                Err(NOT_READY.to_owned())
++            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, _) => Err(AT_CAPACITY.to_owned()),
++            Reply::Status(status, _) if status.is_server_error() => {
++                Err(TRANSIENT_FAILURE.to_owned())
+             }
+             Reply::Status(status, message) if message.is_empty() => Err(format!(
+                 "Checking out a hand failed (HTTP {}).",
+@@ -599,4 +602,61 @@ pub(crate) mod tests {
+             )]
+         );
+     }
++
++    #[tokio::test]
++    async fn checkout_surfaces_distinct_non_retry_errors_for_capacity_and_5xx() {
++        async fn checkout_with_status(status: StatusCode, body: Value) -> String {
++            let app = Router::new().route(
++                LEASES_PATH,
++                post(move || {
++                    let body = body.clone();
++                    async move { (status, Json(body)) }
++                }),
++            );
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let addr = listener.local_addr().unwrap();
++            tokio::spawn(async move {
++                let _ = axum::serve(listener, app).await;
++            });
++            let hands = Arc::new(
++                Hands::new(&format!("http://{addr}"), tokio::runtime::Handle::current()).unwrap(),
++            );
++            let thread = hands.thread("slack:T:C:err", Arc::new(NoTurn));
++            let token = hands_token("prn_a", now_secs() + 600);
++            thread.checkout(&token).await.unwrap_err()
++        }
++
++        for body in [
++            json!({"ok": false, "error": "all hands are in use", "code": "hand_pool_at_capacity"}),
++            json!({"ok": false, "error": "internal server error"}),
++            json!({}),
++        ] {
++            assert_eq!(
++                checkout_with_status(StatusCode::SERVICE_UNAVAILABLE, body).await,
++                "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand."
++            );
++        }
++
++        for (status, body) in [
++            (
++                StatusCode::INTERNAL_SERVER_ERROR,
++                json!({"ok": false, "error": "internal server error"}),
++            ),
++            (StatusCode::BAD_GATEWAY, json!({})),
++        ] {
++            assert_eq!(
++                checkout_with_status(status, body).await,
++                "Checking out a hand failed transiently; do not retry more than once in this turn."
++            );
++        }
++
++        assert_eq!(
++            checkout_with_status(StatusCode::UNAUTHORIZED, json!({"error": "invalid"})).await,
++            UNAVAILABLE
++        );
++        assert_eq!(
++            checkout_with_status(StatusCode::BAD_REQUEST, json!({"error": "bad thread"})).await,
++            "Checking out a hand failed: bad thread"
++        );
++    }
+ }
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index b0e593a245f55839ed16d05bd45c43de24f785d3..6970a2536af1665abfb3d34a5b5f11a2e39832cd 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -4,7 +4,7 @@
+ - Shell tools include bash, git, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
+ - Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
+ - Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
+-- Python 3 runs as `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
++- Python 3 runs as `python` or `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.
+ - When a read-only local repo cache is mounted at `~/github`, use `git-branch owner/repo short-slug` to create a writable local checkout under `~/workspace` offline. Verify its branch and status before reusing it.
+ - For non-default branches, PRs, or tags not present in `~/github`, fetch a tarball via `tools.github.download_archive`, send it to the hand with `tools.hand.push_file`, and extract it under `~/workspace`.
