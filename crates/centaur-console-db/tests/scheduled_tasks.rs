@@ -14,7 +14,7 @@ use std::{
 };
 
 use centaur_console_db::{
-    areas::automation::{SlackCancellation, cancel_from_slack},
+    areas::automation::{SlackCancellation, cancel_from_slack, slack_policy_for_user},
     oid,
     scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError, console_user_foreign_id},
 };
@@ -88,7 +88,7 @@ impl Fixture {
     async fn author_principal(&self) {
         sqlx::query(
             "INSERT INTO principals (foreign_id, name, kind, console_user_id, labels, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Author', 'console_user', $2, '{}', $2, now(), now())",
+             VALUES ($1, 'Author', 'user', $2, '{}', $2, now(), now())",
         )
         .bind(console_user_foreign_id(&self.author_email))
         .bind(self.author)
@@ -994,7 +994,7 @@ async fn only_a_currently_linked_active_author_cancels_from_slack() {
     // current link on its own.
     sqlx::query(
         "INSERT INTO principals (foreign_id, name, kind, console_user_id, slack_user_id, slack_team_id, labels, created_by_id, created_at, updated_at) \
-         VALUES ($1, 'Author', 'console_user', $2, $3, $4, '{}', $2, now(), now())",
+         VALUES ($1, 'Author', 'user', $2, $3, $4, '{}', $2, now(), now())",
     )
     .bind(console_user_foreign_id(&fixture.author_email))
     .bind(fixture.author)
@@ -1003,6 +1003,11 @@ async fn only_a_currently_linked_active_author_cancels_from_slack() {
     .execute(&fixture.admin_pool)
     .await
     .unwrap();
+    let policy = slack_policy_for_user(&fixture.pool, fixture.author)
+        .await
+        .unwrap();
+    assert_eq!(policy.slack_user_id.as_ref(), Some(&user));
+    assert_eq!(policy.slack_team_id.as_ref(), Some(&team));
     assert!(denied(&fixture).await);
 
     // A disconnected Slack credential does not link the author either.
@@ -1021,6 +1026,20 @@ async fn only_a_currently_linked_active_author_cancels_from_slack() {
     assert!(denied(&fixture).await);
     sqlx::query("DELETE FROM broker_credentials WHERE provider_subject = $1")
         .bind(&live_user)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+
+    // Even a current sign-in cannot override a conflicting personal principal.
+    sqlx::query("UPDATE principals SET slack_team_id = 'T999999999' WHERE console_user_id = $1")
+        .bind(fixture.author)
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    assert!(denied(&fixture).await);
+    sqlx::query("UPDATE principals SET slack_team_id = $2 WHERE console_user_id = $1")
+        .bind(fixture.author)
+        .bind(&team)
         .execute(&fixture.admin_pool)
         .await
         .unwrap();

@@ -819,8 +819,7 @@ async fn channel_requester(
     let Some(requester) = context.requester(pool).await? else {
         return Ok(None);
     };
-    if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
-    {
+    if requester.kind != "user" || requester.slack_user_id.as_deref().is_none_or(str::is_empty) {
         return Ok(None);
     }
     let Some(team_id) = requester
@@ -2996,6 +2995,7 @@ async fn ssh_key_validate(
 
 #[derive(serde::Serialize)]
 struct PrincipalPayload<'a> {
+    slack_team_id: Option<&'a str>,
     id: String,
     foreign_id: Option<&'a str>,
     name: Option<&'a str>,
@@ -3077,6 +3077,7 @@ async fn sandbox_permissions_show(
         proxy_id: context.claims.proxy_id.clone(),
         principal_id: model::Principal::oid(record.id),
         principal: PrincipalPayload {
+            slack_team_id: record.slack_team_id.as_deref(),
             id: model::Principal::oid(record.id),
             foreign_id: record.foreign_id.as_deref(),
             name: record.name.as_deref(),
