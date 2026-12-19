@@ -1,0 +1,124 @@
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 3c96d94e6f0f8437ae6466858d57991d130b0a30..d4c67c08933726a6c78061f5d27acdcccc40c4a9 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -77,8 +77,8 @@ struct ServeArgs {
+         default_value = "api_key"
+     )]
+     anthropic_auth_mode: worker::AnthropicAuthMode,
+-    /// Comma-separated Slack channel IDs and `api:<client_id>:` thread key
+-    /// prefixes allowed on signed thread requests, when set.
++    /// Comma-separated Slack channel IDs and exact `api:<client_id>:`,
++    /// `app:user:` or `app:shared:` prefixes allowed on signed thread requests.
+     #[arg(long, env = "BRAIN_ALLOWED_SLACK_CHANNELS")]
+     allowed_slack_channels: Option<String>,
+     #[arg(long, env = "GEMINI_BASE_URL")]
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 4dda10286cf87ffe053730e0eac74af58b04114c..2edf380aa95fd33d48811d2a9191970e0716b1a7 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -128,19 +128,40 @@ async fn require_auth(
+     {
+         return error(
+             StatusCode::FORBIDDEN,
+-            "thread outside the allowed Slack channels or API clients",
++            "thread outside the allowed Slack channels, API clients or app namespaces",
+         );
+     }
+     next.run(request).await
+ }
+ 
+ fn in_allowed_scope(thread_key: &str, entries: &str) -> bool {
++    if thread_key.starts_with("app:") {
++        return app_namespace(thread_key)
++            .is_some_and(|scope| entries.split(',').any(|entry| entry.trim() == scope));
++    }
+     in_slack_channel(thread_key, entries)
+         || entries
+             .split(',')
+             .any(|entry| in_api_client_namespace(thread_key, entry.trim()))
+ }
+ 
++/// Return an exact allowlist entry only for a well-formed app thread.
++fn app_namespace(thread_key: &str) -> Option<&'static str> {
++    let key = centaur_session_core::ThreadKey::parse(thread_key).ok()?;
++    let (prefix, id) = thread_key.rsplit_once(':')?;
++    if matches!(id, "" | "." | "..") {
++        return None;
++    }
++    if key.app_user_principal().is_some() {
++        return Some("app:user:");
++    }
++    (prefix == "app:shared"
++        && id
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
++    .then_some("app:shared:")
++}
++
+ /// Whether `entry` is one whole `api:<client_id>:` prefix that owns `thread_key`.
+ fn in_api_client_namespace(thread_key: &str, entry: &str) -> bool {
+     entry
+@@ -766,6 +787,62 @@ mod tests {
+         assert!(!in_allowed_scope("api::eval-1", "api:,api::"));
+     }
+ 
++    #[test]
++    fn app_scope_requires_the_exact_namespace_entry() {
++        let user = "app:user:prn_ada:thread.1-A_b";
++        let shared = "app:shared:room.1-A_b";
++        let entries = "C123, api:acl_abc:, app:user: ";
++        assert!(in_allowed_scope(user, entries));
++        assert!(!in_allowed_scope(shared, entries));
++        assert!(in_allowed_scope(shared, "app:shared:"));
++        assert!(!in_allowed_scope(user, "app:shared:"));
++        assert!(in_allowed_scope("slack:T1:C123:10.5", entries));
++        assert!(!in_allowed_scope("slack:T1:C999:10.5", entries));
++        assert!(in_allowed_scope("api:acl_abc:eval-1", entries));
++        assert!(!in_allowed_scope("api:acl_abcd:eval-1", entries));
++
++        for entry in [
++            "C123,api:acl_abc:",
++            "app:",
++            "app:*:",
++            "app:user",
++            "app:user:prn_ada:",
++        ] {
++            assert!(!in_allowed_scope(user, entry), "{entry}");
++            assert!(!in_allowed_scope(shared, entry), "{entry}");
++        }
++    }
++
++    #[test]
++    fn app_scope_rejects_malformed_keys() {
++        for key in [
++            "app:user:",
++            "app:user::thread",
++            "app:user:prn_:thread",
++            "app:user:ada:thread",
++            "app:user:prn_ada:",
++            "app:user:prn_ada:thread:extra",
++            "app:user:prn_ada:..",
++            "app:user:prn_ada:../thread",
++            "app:user:prn_ada:%2F",
++            "app:user:prn_ada:*",
++            "app:users:prn_ada:thread",
++            "app:shared:",
++            "app:shared:room:extra",
++            "app:shared:.",
++            "app:shared:..",
++            "app:shared:../room",
++            "app:shared:*",
++            "app:shared:two words",
++            "app:other:room",
++        ] {
++            assert!(
++                !in_allowed_scope(key, "app:user:,app:shared:,app:other:"),
++                "{key}"
++            );
++        }
++    }
++
+     /// A token that does not verify is dropped: the turn still runs, and its
+     /// tool calls reach no executor.
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
