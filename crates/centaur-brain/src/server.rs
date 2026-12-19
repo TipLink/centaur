@@ -1148,6 +1148,9 @@ mod tests {
             let steer = |speaker: Option<&str>| {
                 json!({
                     "request_id": "exe_2", "steer": true, "requester": speaker,
+                    "metadata": {"principal_id":speaker,"slack_user_id":"U1","slack_team_id":"T1",
+                        "slack_display_name":"Ada","slack_user_email":"private",
+                        "requester_principal_foreign_id":"private","unknown":"private"},
                     "input_line": input
                 })
             };
@@ -1196,7 +1199,17 @@ mod tests {
                 .find(|frame| frame.contains("exe_2"))
                 .unwrap();
             assert!(steer.contains("event: session.user_message"));
-            assert!(steer.contains(r#""steered":true"#));
+            let data = steer
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let payload: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(payload["steered"], true);
+            assert_eq!(payload["principal_id"], json!(requester));
+            assert_eq!(payload["slack_user_id"], "U1");
+            assert_eq!(payload["slack_team_id"], "T1");
+            assert_eq!(payload["slack_display_name"], "Ada");
+            assert!(!steer.contains("private"));
         }
     }
 
