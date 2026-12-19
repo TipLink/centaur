@@ -1,0 +1,95 @@
+name: Setup Rust CI toolchain and sticky disks
+description: Install stable Rust, sccache, mold, optional nextest, and mount Blacksmith sticky disks
+inputs:
+  cache-scope:
+    description: Unique target-directory cache scope for this job (e.g. rust-checks, rust-api)
+    required: true
+  components:
+    description: Comma-separated rustup components to install (e.g. rustfmt, clippy)
+    required: false
+    default: ""
+  lockfile:
+    description: Path to Cargo.lock relative to workspace root
+    required: false
+    default: Cargo.lock
+  target-dir:
+    description: Cargo target directory relative to workspace root
+    required: false
+    default: target
+  tools:
+    description: Comma-separated tools for taiki-e/install-action
+    required: false
+    default: sccache,mold,nextest
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      with:
+        toolchain: stable
+        components: ${{ inputs.components }}
+
+    - name: Install Rust CI tools (${{ inputs.tools }})
+      uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+      with:
+        tool: ${{ inputs.tools }}
+
+    - name: Compute sticky disk keys
+      id: keys
+      shell: bash
+      env:
+        LOCKFILE: ${{ inputs.lockfile }}
+      run: |
+        set -euo pipefail
+        rustc_hash="$(rustc -Vv | sha256sum | cut -c1-16)"
+        target_hash="$( (rustc -Vv && sha256sum "$LOCKFILE") | sha256sum | cut -c1-16 )"
+        echo "rustc_hash=${rustc_hash}" >> "$GITHUB_OUTPUT"
+        echo "target_hash=${target_hash}" >> "$GITHUB_OUTPUT"
+
+    # Blacksmith's transparent Actions cache rejects Swatinem/rust-cache restores
+    # with HTTP 400 on default-branch lookup. Mount Blacksmith sticky disks
+    # directly on local NVMe (degrading to plain dirs outside Blacksmith), and
+    # only commit snapshots on trusted push runs to protected branches.
+    - name: Mount Cargo registry sticky disk
+      uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1.8.0
+      with:
+        key: centaur-cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}
+        path: ~/.cargo/registry
+        commit: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/release/aws-core' || github.ref == 'refs/heads/main')) && 'on-change' || 'false' }}
+
+    - name: Mount Cargo git sticky disk
+      uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1.8.0
+      with:
+        key: centaur-cargo-git-v1-${{ runner.os }}-${{ runner.arch }}
+        path: ~/.cargo/git
+        commit: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/release/aws-core' || github.ref == 'refs/heads/main')) && 'on-change' || 'false' }}
+
+    - name: Mount sccache sticky disk
+      uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1.8.0
+      with:
+        key: centaur-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.rustc_hash }}
+        path: ~/.cache/sccache
+        commit: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/release/aws-core' || github.ref == 'refs/heads/main')) && 'on-change' || 'false' }}
+
+    - name: Mount Cargo target sticky disk
+      uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1.8.0
+      with:
+        key: centaur-target-v1-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.target_hash }}
+        path: ${{ github.workspace }}/${{ inputs.target-dir }}
+        commit: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/release/aws-core' || github.ref == 'refs/heads/main')) && 'on-change' || 'false' }}
+
+    - name: Configure sccache and mold linker
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Store sccache data in a subdirectory so ext4's root-only lost+found
+        # directory on the mount point is never walked during cache eviction.
+        mkdir -p "${HOME}/.cache/sccache/data"
+        {
+          echo "CARGO_INCREMENTAL=0"
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_DIR=${HOME}/.cache/sccache/data"
+          echo "SCCACHE_CACHE_SIZE=20G"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+        } >> "$GITHUB_ENV"

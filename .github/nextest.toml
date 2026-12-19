@@ -1,0 +1,59 @@
+[profile.default]
+# Surface slow tests after 30s and terminate wedged tests after 60s instead of
+# burning an entire job timeout.
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[test-groups]
+# centaur-session-sqlx migrations create and drop cluster-global PostgreSQL
+# roles, and DB tests across these crates either run those migrations or share
+# mutable tables in their test databases.
+session-sqlx-cluster = { max-threads = 1 }
+# absurd-sdk tests share a single database.
+absurd-db = { max-threads = 1 }
+# centaur-workflows tool-approval tests bootstrap the shared absurd schema on
+# TOOL_APPROVAL_TEST_DATABASE_URL.
+tool-approvals-db = { max-threads = 1 }
+# centaur-company-context tests create cluster-global PostgreSQL roles on the
+# shared test database, which races on pg_authid_rolname_index when run in
+# parallel across nextest processes.
+company-context-db = { max-threads = 1 }
+# centaur-console-db integration tests that clean and assert on shared tables.
+console-db-provisioning = { max-threads = 1 }
+console-db-scheduled-tasks = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = """
+  package(centaur-session-sqlx)
+  | (package(centaur-session-runtime) & test(/^(adoption_tests|retention)::/))
+  | (package(centaur-hands) & test(/^store::tests::/))
+  | (package(centaur-sandbox-manager) & test(/^(warm_pool|reaper)::tests::/))
+  | (package(centaur-api-server) & test(/^(tests|console::tests_db)::/))
+  | (package(centaur-workflows) & test(/^slack_button_feedback::/))
+"""
+test-group = 'session-sqlx-cluster'
+
+[[profile.default.overrides]]
+filter = 'package(absurd-sdk)'
+test-group = 'absurd-db'
+
+[[profile.default.overrides]]
+filter = 'package(centaur-workflows) & test(/^approvals::/)'
+test-group = 'tool-approvals-db'
+
+[[profile.default.overrides]]
+filter = 'package(centaur-company-context)'
+test-group = 'company-context-db'
+
+[[profile.default.overrides]]
+filter = 'package(centaur-console-db) & binary(principal_provisioning)'
+test-group = 'console-db-provisioning'
+
+[[profile.default.overrides]]
+filter = 'package(centaur-console-db) & binary(scheduled_tasks)'
+test-group = 'console-db-scheduled-tasks'
+
+# centaur-hand has tight 250ms login probe and 750ms concurrency tests; give
+# each test exclusive runner threads so parallel tests cannot starve it.
+[[profile.default.overrides]]
+filter = 'package(centaur-hand)'
+threads-required = 'num-cpus'

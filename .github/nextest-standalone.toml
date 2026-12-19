@@ -1,0 +1,6 @@
+[profile.default]
+# Surface slow tests after 30s and terminate wedged tests after 60s instead of
+# burning an entire job timeout. Standalone Cargo workspaces (excluded from the
+# root Cargo.toml) use this file because .github/nextest.toml references
+# root-workspace package filters.
+slow-timeout = { period = "30s", terminate-after = 2 }
