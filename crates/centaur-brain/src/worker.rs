@@ -97,8 +97,8 @@ pub struct Config {
 pub struct ThreadRef {
     pub key: String,
     pub session_id: String,
-    /// The custom system prompt pinned by the thread's first turn, empty for
-    /// none. `None` until then: such a thread has never had a turn.
+    /// The connector snapshot and custom prompt pinned by the first turn.
+    /// Empty for neither, `None` until the first turn.
     pub system_prompt: Option<String>,
 }
 
@@ -365,7 +365,7 @@ impl ActiveSession {
 struct Thread {
     session_id: String,
     thread_key: String,
-    custom_system_prompt: Option<String>,
+    pinned_prompt: Option<String>,
     as_of: Option<String>,
     log: Arc<ThreadLog>,
     wake: watch::Sender<u64>,
@@ -532,20 +532,26 @@ impl Brain {
             .filter(|s| !s.is_empty())
             .and_then(|s| s.parse::<Thinking>().ok());
         let as_of = tool_token.as_ref().and_then(|token| token.as_of.clone());
-        let thread = self
-            .thread(
-                thread_ref,
-                Open::Create {
-                    model: model.clone(),
-                    thinking,
-                    as_of,
-                },
-            )
+        let open = if steer {
+            Open::Existing
+        } else {
+            Open::Create {
+                model: model.clone(),
+                thinking,
+                as_of,
+            }
+        };
+        let Some(thread) = self
+            .thread(thread_ref, open)
             .await
             .map_err(ThreadError::from)?
-            .ok_or_else(|| {
+        else {
+            return Err(if steer {
+                ThreadError::Conflict("no running turn to steer".into())
+            } else {
                 ThreadError::Internal("the thread's system prompt is not pinned".into())
-            })?;
+            });
+        };
         let outcome = thread
             .submit(
                 request_id,
@@ -600,9 +606,9 @@ impl Brain {
         if let Some(open) = self.open_thread(&session_id) {
             return Ok(Some(open));
         }
-        let custom = prompt::custom(Some(system_prompt));
+        let pinned_prompt = prompt::custom(Some(system_prompt));
         let Some(thread) = self
-            .open(&session_id, &thread_ref.key, open, custom)
+            .open(&session_id, &thread_ref.key, open, pinned_prompt)
             .await?
         else {
             return Ok(None);
@@ -625,14 +631,14 @@ impl Brain {
             .cloned()
     }
 
-    /// Open a thread's session with its pinned custom system prompt, or
+    /// Open a thread's session with its pinned system prompt, or
     /// `None` for [`Open::Existing`] when the session does not exist.
     async fn open(
         &self,
         session_id: &str,
         thread_key: &str,
         open: Open,
-        custom: Option<String>,
+        pinned_prompt: Option<String>,
     ) -> Result<Option<Thread>, Error> {
         if self.thread_logs.is_legacy(session_id).await? {
             return Err(LegacySession.into());
@@ -692,7 +698,7 @@ impl Brain {
                 session_model,
                 initial,
                 as_of.as_deref(),
-                custom.as_deref(),
+                pinned_prompt.as_deref(),
                 Arc::clone(&log),
                 wake.clone(),
                 Arc::clone(&last_forwarded_seq),
@@ -702,13 +708,13 @@ impl Brain {
         info!(
             session_id,
             active_session_id = %active.session_id,
-            custom_system_prompt = custom.is_some(),
+            pinned_prompt = pinned_prompt.is_some(),
             "opened session"
         );
         Ok(Some(Thread {
             session_id: session_id.to_owned(),
             thread_key: thread_key.to_owned(),
-            custom_system_prompt: custom,
+            pinned_prompt,
             as_of,
             log,
             wake,
@@ -729,7 +735,7 @@ impl Brain {
         session_model: ModelSelection,
         initial: InitialSettings,
         as_of: Option<&str>,
-        custom: Option<&str>,
+        pinned_prompt: Option<&str>,
         log: Arc<ThreadLog>,
         wake: watch::Sender<u64>,
         last_forwarded_seq: Arc<AtomicU64>,
@@ -807,7 +813,7 @@ impl Brain {
             tools = tools.tool(hands.tool(execution));
         }
         let tools = tools.build()?;
-        let instructions: Arc<str> = prompt::compose(custom, hands_on, as_of).into();
+        let instructions: Arc<str> = prompt::compose(pinned_prompt, hands_on, as_of).into();
         let mut builder = Nanocode::builder()
             .openai(CodexHarness::new(model_client).configure({
                 let instructions = Arc::clone(&instructions);
@@ -999,7 +1005,7 @@ impl Brain {
                 target_model.clone(),
                 target_initial,
                 thread.as_of.as_deref(),
-                thread.custom_system_prompt.as_deref(),
+                thread.pinned_prompt.as_deref(),
                 Arc::clone(&thread.log),
                 thread.wake.clone(),
                 Arc::clone(&thread.last_forwarded_seq),

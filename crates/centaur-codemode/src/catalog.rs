@@ -85,6 +85,10 @@ pub struct Connector {
     pub functions: Vec<Function>,
     /// `.d.ts` text for the module, with the `ctx` parameter removed.
     pub declarations: String,
+    /// Comment-free signatures and parameter-referenced local types scoped to
+    /// `declare module "tools.<name>"`.
+    #[serde(skip)]
+    pub ambient_declarations: String,
     /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
     #[serde(skip)]
     pub as_of: bool,
@@ -103,6 +107,17 @@ pub struct Catalog {
     /// One BM25 document per connector function, built with the catalog.
     search: Index,
     pub deployment_policy: Policy,
+}
+
+/// Default byte budget for an ambient TypeScript catalog (~10k tokens), sized so
+/// curated ~30-connector deployments stay in full-signature mode while large
+/// unrestricted catalogs fall back to a compact index.
+pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 40_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AmbientCatalog {
+    pub ambient: String,
+    pub truncated: bool,
 }
 
 impl Catalog {
@@ -250,6 +265,54 @@ impl Catalog {
     ) -> Option<&'a Connector> {
         self.visible(policy, require_as_of)
             .find(|connector| connector.name == requested)
+    }
+
+    /// Compact, policy-filtered TypeScript catalog for ambient system-prompt
+    /// injection. Prefers complete input-typed signatures; if they exceed
+    /// `max_bytes`, falls back to a whole-line connector + function-name index
+    /// capped at `max_bytes` (`truncated: true`).
+    pub fn ambient(
+        &self,
+        policy: Option<&Policy>,
+        require_as_of: bool,
+        max_bytes: usize,
+    ) -> AmbientCatalog {
+        let mut ambient = String::new();
+        let header = |connector: &Connector| {
+            let description = single_line_comment_text(&connector.description);
+            format!("// tools.{} — {description}", connector.name)
+        };
+        let complete = self.visible(policy, require_as_of).all(|connector| {
+            let title = header(connector);
+            let needed = title.len() + 1 + connector.ambient_declarations.len();
+            if needed > max_bytes.saturating_sub(ambient.len()) {
+                return false;
+            }
+            ambient.push_str(&title);
+            ambient.push('\n');
+            ambient.push_str(&connector.ambient_declarations);
+            true
+        });
+        if !complete {
+            ambient.clear();
+            for connector in self.visible(policy, require_as_of) {
+                let names = connector
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let line = format!("{}: {names}\n", header(connector));
+                if line.len() > max_bytes.saturating_sub(ambient.len()) {
+                    break;
+                }
+                ambient.push_str(&line);
+            }
+        }
+        AmbientCatalog {
+            ambient,
+            truncated: !complete,
+        }
     }
 
     /// The brief an agent reads before writing a cell.
@@ -439,6 +502,12 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
             "{name}.{function} always needs the files capability; tag its JSDoc `{REQUIRES_FILES_TAG}`"
         );
     }
+    // Scope each connector's local types independently, including connectors
+    // whose names start with digits and cannot be namespace identifiers.
+    let ambient_declarations = format!(
+        "declare module \"tools.{name}\"{{\n{}}}\n",
+        compiled.ambient_declarations
+    );
     let connector = Connector {
         name,
         description: manifest.description.trim().to_owned(),
@@ -446,6 +515,7 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
         bytecode: Arc::from([]),
         functions: compiled.functions,
         declarations: compiled.declarations,
+        ambient_declarations,
         as_of: manifest.as_of,
     };
     Ok((connector, compiled.imports, compiled.js))
@@ -524,6 +594,7 @@ struct Compiled {
     /// Exports that always call a files helper but lack the tag.
     untagged_files: Vec<String>,
     declarations: String,
+    ambient_declarations: String,
     imports: Vec<Import>,
 }
 
@@ -642,8 +713,157 @@ fn compile(source: &str, path: &Path, files: bool) -> Result<Compiled> {
         exported,
         untagged_files,
         declarations,
+        ambient_declarations: ambient_declarations(&mut dts.program),
         imports,
     })
+}
+
+fn single_line_comment_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Resolve parameter-type references on the filtered declaration tree using
+/// Oxc's semantic symbol table so generic parameters never collide with
+/// top-level declarations of the same name.
+fn ambient_declarations(program: &mut oxc::ast::ast::Program<'_>) -> String {
+    use oxc::{
+        ast::ast::{BindingIdentifier, IdentifierReference},
+        ast_visit::Visit,
+        codegen::{Context, Gen},
+        semantic::Scoping,
+        syntax::symbol::SymbolId,
+    };
+    use std::collections::{BTreeSet, HashMap};
+
+    struct Inputs {
+        scope: Scoping,
+        pending: Vec<SymbolId>,
+    }
+
+    impl<'a> Visit<'a> for Inputs {
+        fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+            if let Some(reference) = id.reference_id.get()
+                && let Some(symbol) = self.scope.get_reference(reference).symbol_id()
+            {
+                self.pending.push(symbol);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct BindingSymbols(Vec<SymbolId>);
+
+    impl<'a> Visit<'a> for BindingSymbols {
+        fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
+            self.0.push(id.symbol_id());
+        }
+    }
+
+    // Full declarations have already been rendered for `load`. Every connector
+    // function returns a promise; strip return annotations here so inline output
+    // shapes and return-only types never enter the ambient closure.
+    for statement in &mut program.body {
+        if let Statement::ExportDeclaration(export) = statement
+            && let Declaration::FunctionDeclaration(function) = &mut export.declaration
+        {
+            function.return_type = None;
+            function.declare = false;
+        }
+    }
+    let mut inputs = Inputs {
+        scope: SemanticBuilder::new()
+            .build(program)
+            .semantic
+            .into_scoping(),
+        pending: Vec::new(),
+    };
+    let mut decls = HashMap::<SymbolId, Vec<usize>>::new();
+    let mut keep = BTreeSet::new();
+    for (index, statement) in program.body.iter().enumerate() {
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => {
+                if matches!(export.declaration, Declaration::FunctionDeclaration(_)) {
+                    keep.insert(index);
+                    inputs.visit_statement(statement);
+                    continue;
+                }
+                Some(&export.declaration)
+            }
+            _ => statement.as_declaration(),
+        };
+        let symbols: Vec<SymbolId> = match declaration {
+            Some(Declaration::TSTypeAliasDeclaration(alias)) => vec![alias.id.symbol_id()],
+            Some(Declaration::TSInterfaceDeclaration(interface)) => vec![interface.id.symbol_id()],
+            Some(Declaration::TSEnumDeclaration(enm)) => vec![enm.id.symbol_id()],
+            Some(Declaration::ClassDeclaration(class)) => {
+                class.id.iter().map(BindingIdentifier::symbol_id).collect()
+            }
+            Some(Declaration::VariableDeclaration(vars)) => {
+                let mut found = BindingSymbols::default();
+                for declarator in &vars.declarations {
+                    found.visit_binding_pattern(&declarator.id);
+                }
+                found.0
+            }
+            _ => continue,
+        };
+        for symbol in symbols {
+            decls.entry(symbol).or_default().push(index);
+        }
+    }
+    while let Some(symbol) = inputs.pending.pop() {
+        // Removing a symbol handles recursive types and merged interfaces.
+        if let Some(indices) = decls.remove(&symbol) {
+            for index in indices {
+                if keep.insert(index) {
+                    inputs.visit_statement(&program.body[index]);
+                }
+            }
+        }
+    }
+
+    // Source order, one declaration per line. Oxc minifies whitespace and strips
+    // comments while preserving string literals verbatim.
+    let mut out = String::new();
+    for index in keep {
+        let statement = &mut program.body[index];
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => &mut export.declaration,
+            _ => statement.to_declaration_mut(),
+        };
+        let mut generator = Codegen::new().with_options(CodegenOptions::minify());
+        match declaration {
+            Declaration::FunctionDeclaration(function) => {
+                function.print(&mut generator, Context::default());
+            }
+            Declaration::TSTypeAliasDeclaration(alias) => {
+                alias.declare = false;
+                alias.print(&mut generator, Context::default());
+                generator.print_str(";");
+            }
+            Declaration::TSInterfaceDeclaration(interface) => {
+                interface.declare = false;
+                interface.print(&mut generator, Context::default());
+            }
+            Declaration::TSEnumDeclaration(enm) => {
+                enm.declare = false;
+                enm.print(&mut generator, Context::default());
+            }
+            Declaration::ClassDeclaration(class) => {
+                class.declare = false;
+                class.print(&mut generator, Context::default());
+            }
+            Declaration::VariableDeclaration(vars) => {
+                vars.declare = false;
+                vars.print(&mut generator, Context::default());
+                generator.print_str(";");
+            }
+            _ => unreachable!(),
+        }
+        out.push_str(&generator.into_source_text());
+        out.push('\n');
+    }
+    out
 }
 
 fn exported_functions(program: &oxc::ast::ast::Program<'_>, source: &str) -> Result<Vec<Function>> {
@@ -1210,5 +1430,194 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
         );
         assert!(!policy(Some(&["google-docs"]), &[]).allows("google_docs"));
         assert!(!policy(Some(&["Slack"]), &[]).allows("slack"));
+    }
+
+    #[test]
+    fn ambient_follows_only_input_types_including_typeof_const_and_valid_dts() {
+        let source = r#"
+            import type { Ctx } from "../centaur";
+            const MODES = ["fast", "deep"] as const;
+            /** Input leaf type. */
+            export type Mode = typeof MODES[number];
+            interface Base { id: string; mode?: Mode }
+            type Leaf = "two  spaces" | "x";
+            interface Node extends Base { child?: Node; tags: Array<Leaf> }
+            export type T = { unrelated: string };
+            export type Args = { root: Node };
+            export interface Result { secretOutput: string }
+            export type Output = Result[];
+            type FileOnly = { path: string };
+            /** Lookup docs */
+            export async function lookup<T extends Args>(args: T, ctx: Ctx): Promise<Output> { return []; }
+            export async function ping(): Promise<boolean> { return true; }
+            /** @requires files */
+            export async function save(args: FileOnly, ctx: Ctx): Promise<void> {}
+        "#;
+        let without = compile(source, Path::new("index.ts"), false).unwrap();
+        let text = &without.ambient_declarations;
+        for present in [
+            "const MODES",
+            "type Mode=typeof MODES[number];",
+            "interface Base",
+            "two  spaces",
+            "interface Node",
+            "type Args",
+            "function lookup<T extends Args>",
+            "function ping(",
+        ] {
+            assert!(text.contains(present), "missing {present:?} in:\n{text}");
+        }
+        for absent in [
+            "ctx",
+            "Lookup docs",
+            "Input leaf",
+            "interface Result",
+            "type Output",
+            "Promise<Output>",
+            "save",
+            "FileOnly",
+            "unrelated",
+        ] {
+            assert!(!text.contains(absent), "unexpected {absent:?} in:\n{text}");
+        }
+        assert_eq!(text.lines().count(), 8, "{text}");
+
+        // Valid `.d.ts` when wrapped in its module scope.
+        let module = format!("declare module \"tools.demo\"{{\n{text}}}\n");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &module, SourceType::d_ts()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "invalid .d.ts:\n{module}\n{}",
+            render(parsed.diagnostics, &module)
+        );
+        assert!(without.declarations.contains("secretOutput"));
+        assert!(without.declarations.contains("Promise<Output>"));
+
+        let with = compile(source, Path::new("index.ts"), true).unwrap();
+        assert!(with.ambient_declarations.contains("function save("));
+        assert!(with.ambient_declarations.contains("type FileOnly"));
+        assert!(!with.ambient_declarations.contains("interface Result"));
+    }
+
+    #[test]
+    fn ambient_filters_before_budgeting_and_indexes_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["zulu", "live", "denied", "blocked", "unlisted", "alpha"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join(MANIFEST),
+                format!(
+                    "description = \"Café\\n  service\"\nas_of = {}\n",
+                    name != "live"
+                ),
+            )
+            .unwrap();
+            std::fs::write(path.join(ENTRY), ECHO).unwrap();
+        }
+        let mut catalog = Catalog::load(&[dir.path().to_owned()], true).unwrap();
+        catalog.deployment_policy.blocklist = Some(vec!["denied".into()]);
+        let policy = Policy {
+            allowlist: Some(
+                ["alpha", "zulu", "live", "denied", "blocked"]
+                    .map(String::from)
+                    .into(),
+            ),
+            blocklist: Some(vec!["blocked".into()]),
+        };
+        let render_ambient = |limit| catalog.ambient(Some(&policy), true, limit);
+        let full = render_ambient(usize::MAX);
+        assert!(!full.truncated);
+        assert!(full.ambient.starts_with("// tools.alpha — Café service\n"));
+        assert_eq!(full.ambient.matches("function echo(").count(), 2);
+        assert!(full.ambient.contains("// tools.zulu — Café service\n"));
+        assert_eq!(render_ambient(full.ambient.len()), full);
+        assert!(
+            catalog
+                .ambient(Some(&policy), false, usize::MAX)
+                .ambient
+                .contains("tools.live")
+        );
+
+        // Empty intersection yields empty non-truncated output.
+        let empty = catalog.ambient(
+            Some(&Policy::from_allowlist(vec!["denied".into()])),
+            false,
+            DEFAULT_AMBIENT_MAX_BYTES,
+        );
+        assert_eq!(
+            empty,
+            AmbientCatalog {
+                ambient: String::new(),
+                truncated: false,
+            }
+        );
+
+        let index = render_ambient(full.ambient.len() - 1);
+        assert!(index.truncated);
+        assert_eq!(
+            index.ambient,
+            "// tools.alpha — Café service: echo\n// tools.zulu — Café service: echo\n"
+        );
+        for limit in 0..index.ambient.len() {
+            let small = render_ambient(limit);
+            assert!(small.truncated && small.ambient.len() <= limit);
+            assert!(
+                small.ambient.is_empty()
+                    || small.ambient == "// tools.alpha — Café service: echo\n"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_connectors_emit_valid_dts_and_respect_default_budget() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
+        let catalog = Catalog::load(&[root], true).unwrap();
+        for connector in catalog.connectors.values() {
+            let text = &connector.ambient_declarations;
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, text, SourceType::d_ts()).parse();
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{} failed .d.ts parse:\n{}\n{}",
+                connector.name,
+                text,
+                render(parsed.diagnostics, text)
+            );
+        }
+
+        // Full unrestricted repository catalog (~97 connectors) falls back to compact index.
+        let all = catalog.ambient(None, false, DEFAULT_AMBIENT_MAX_BYTES);
+        assert!(
+            all.truncated,
+            "unrestricted catalog should truncate to index"
+        );
+        assert!(all.ambient.len() <= DEFAULT_AMBIENT_MAX_BYTES);
+
+        // Stratified 28-connector subset fits in full-signature mode and parses as one `.d.ts`.
+        let mut by_fns: Vec<&Connector> = catalog.connectors.values().collect();
+        by_fns.sort_by_key(|c| (c.functions.len(), &c.name));
+        let sample: Vec<String> = by_fns[1..]
+            .iter()
+            .step_by(3)
+            .take(28)
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(sample.len(), 28);
+        let policy = Policy::from_allowlist(sample);
+        let subset = catalog.ambient(Some(&policy), false, DEFAULT_AMBIENT_MAX_BYTES);
+        assert!(
+            !subset.truncated,
+            "28 stratified connectors should fit in DEFAULT_AMBIENT_MAX_BYTES ({} bytes)",
+            subset.ambient.len()
+        );
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &subset.ambient, SourceType::d_ts()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "combined .d.ts failed parse:\n{}",
+            render(parsed.diagnostics, &subset.ambient)
+        );
     }
 }

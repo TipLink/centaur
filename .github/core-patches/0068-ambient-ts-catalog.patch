@@ -1,0 +1,1731 @@
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 9eb842cf2825d72ce09a556409d4a71c17c93f12..658c132b1795304c2dddbc1d28bc9ce4c65923df 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -22,8 +22,8 @@ use centaur_codemode_protocol::{
+     token::{HANDS_AUDIENCE, TurnTokenVerifier},
+     tools::{self, Rendered, ToolSpec},
+     wire::{
+-        EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
+-        SEARCH_PATH, SearchRequest,
++        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH,
++        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+     },
+ };
+ use nanocode::{
+@@ -39,6 +39,9 @@ use crate::http::{self, Reply};
+ 
+ /// Search and load answer from the executor's catalog.
+ const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
++/// Best-effort Turn-1 ambient catalog fetch; bounded short so rolling deploys
++/// or unreachable executors never stall turn startup.
++const AMBIENT_TIMEOUT: Duration = Duration::from_secs(3);
+ /// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
+ const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
+ use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+@@ -169,6 +172,53 @@ impl CodeMode {
+         })
+     }
+ 
++    /// Fetch the turn's policy-filtered ambient TypeScript catalog from the
++    /// executor. Returns `None` on expired tokens, `404` (rolling deploy
++    /// against an older executor), timeout, NUL bytes (rejected by Postgres
++    /// `text`), or any transport/decode error so ambient discovery never fails
++    /// a turn.
++    pub async fn ambient(
++        &self,
++        token: &TurnToken,
++        traceparent: Option<&str>,
++    ) -> Option<AmbientResponse> {
++        if token.expires_at <= now_secs() {
++            return None;
++        }
++        let url = format!("{}{AMBIENT_PATH}", self.endpoints.executor_url);
++        match http::get_json(
++            &self.client,
++            &SERVICE,
++            &url,
++            &token.token,
++            AMBIENT_TIMEOUT,
++            traceparent,
++        )
++        .await
++        {
++            Ok(Reply::Ok(body)) => match serde_json::from_value::<AmbientResponse>(body) {
++                Ok(snapshot) if !snapshot.ambient.contains('\0') => Some(snapshot),
++                Ok(_) => {
++                    warn!("executor returned NUL byte in /ambient payload");
++                    None
++                }
++                Err(error) => {
++                    warn!(%error, "executor returned unreadable /ambient JSON");
++                    None
++                }
++            },
++            Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => None,
++            Ok(Reply::Status(status, message)) => {
++                warn!(status = status.as_u16(), %message, "ambient catalog fetch refused");
++                None
++            }
++            Err(error) => {
++                warn!(%error, "ambient catalog fetch failed");
++                None
++            }
++        }
++    }
++
+     /// The three tools, bound to one thread. `log` is the thread's session
+     /// log: a call reads the running turn from it and uses the token stored
+     /// in that turn's own record, never another turn's. When `hands` is
+@@ -676,7 +726,7 @@ pub(crate) mod tests {
+         format!("http://{address}/")
+     }
+ 
+-    fn code_mode(executor_url: &str) -> Arc<CodeMode> {
++    pub(crate) fn code_mode(executor_url: &str) -> Arc<CodeMode> {
+         Arc::new(
+             CodeMode::new(
+                 Endpoints {
+@@ -1164,6 +1214,108 @@ pub(crate) mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn ambient_fetches_snapshot_and_degrades_gracefully_on_failures() {
++        use axum::routing::get;
++
++        type SeenHeaders = Arc<Mutex<Vec<(String, Option<String>)>>>;
++        let seen: SeenHeaders = Arc::default();
++        let seen_ok = Arc::clone(&seen);
++        let ok_app = Router::new().route(
++            AMBIENT_PATH,
++            get(move |headers: HeaderMap| {
++                let seen_ok = Arc::clone(&seen_ok);
++                async move {
++                    let auth = headers
++                        .get("authorization")
++                        .and_then(|v| v.to_str().ok())
++                        .unwrap_or_default()
++                        .to_owned();
++                    let tp = headers
++                        .get("traceparent")
++                        .and_then(|v| v.to_str().ok())
++                        .map(str::to_owned);
++                    seen_ok.lock().unwrap().push((auth, tp));
++                    Json(json!({
++                        "catalog_revision": "rev_ok",
++                        "ambient": "// tools.slack — Slack\ndeclare module \"tools.slack\"{\nfunction post(args:{text:string;});\n}\n",
++                        "truncated": false
++                    }))
++                }
++            }),
++        );
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let ok_url = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, ok_app).await });
++
++        let cm = code_mode(&ok_url);
++        let valid_token = TurnToken {
++            requester: None,
++            token: "tok-ambient".into(),
++            expires_at: now_secs() + 600,
++            as_of: None,
++        };
++        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
++        let got = cm
++            .ambient(&valid_token, Some(traceparent))
++            .await
++            .expect("200 ambient response");
++        assert_eq!(got.catalog_revision, "rev_ok");
++        assert!(!got.truncated);
++        assert!(got.ambient.contains("tools.slack"));
++        assert_eq!(
++            *seen.lock().unwrap(),
++            vec![(
++                "Bearer tok-ambient".to_owned(),
++                Some(traceparent.to_owned())
++            )]
++        );
++
++        // Expired token never hits the network.
++        let expired = TurnToken {
++            expires_at: now_secs() - 1,
++            ..valid_token.clone()
++        };
++        assert_eq!(cm.ambient(&expired, None).await, None);
++        assert_eq!(seen.lock().unwrap().len(), 1);
++
++        // NUL bytes in payload are rejected for Postgres `text` safety.
++        let nul_app = Router::new().route(
++            AMBIENT_PATH,
++            get(|| async {
++                Json(json!({
++                    "catalog_revision": "rev_nul",
++                    "ambient": "bad\0payload",
++                    "truncated": false
++                }))
++            }),
++        );
++        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let u = format!("http://{}", l.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(l, nul_app).await });
++        assert_eq!(code_mode(&u).ambient(&valid_token, None).await, None);
++
++        // 404 (older executor during rolling deploy) and 500 degrade to None.
++        for status in [AxumStatus::NOT_FOUND, AxumStatus::INTERNAL_SERVER_ERROR] {
++            let app = Router::new().route(
++                AMBIENT_PATH,
++                get(move || async move { (status, Json(json!({"error": "nope"}))) }),
++            );
++            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let u = format!("http://{}", l.local_addr().unwrap());
++            tokio::spawn(async move { axum::serve(l, app).await });
++            assert_eq!(code_mode(&u).ambient(&valid_token, None).await, None);
++        }
++
++        // Unreachable executor degrades to None.
++        assert_eq!(
++            code_mode("http://127.0.0.1:1")
++                .ambient(&valid_token, None)
++                .await,
++            None
++        );
++    }
++
+     /// Ed25519 test keys, as PEM.
+     pub(crate) mod keys {
+         use aws_lc_rs::{
+diff --git a/crates/centaur-brain/src/http.rs b/crates/centaur-brain/src/http.rs
+index fcb33c064ec1a38b2848992e0f410189729fee7b..092ae4dcff8d205a0bff2a869489ceb00598e0a7 100644
+--- a/crates/centaur-brain/src/http.rs
++++ b/crates/centaur-brain/src/http.rs
+@@ -1,6 +1,5 @@
+-//! The brain's one HTTP call shape: a bearer-authenticated JSON `POST` to an
+-//! in-cluster service, with a bounded answer. Code Mode and the hand lease API
+-//! both use it.
++//! Bearer-authenticated JSON HTTP helpers to in-cluster services with bounded
++//! responses, shared by Code Mode and the hand lease API.
+ 
+ use std::time::Duration;
+ 
+@@ -25,6 +24,24 @@ pub(crate) struct Service {
+     pub too_large: &'static str,
+ }
+ 
++/// `GET` JSON with `token` as the bearer. Transport failures, a too-large
++/// answer, and unreadable JSON are `Err` with a model-readable message; any
++/// HTTP status is a [`Reply`].
++pub(crate) async fn get_json(
++    client: &reqwest::Client,
++    service: &Service,
++    url: &str,
++    token: &str,
++    timeout: Duration,
++    traceparent: Option<&str>,
++) -> Result<Reply, String> {
++    let mut request = client.get(url).bearer_auth(token);
++    if let Some(traceparent) = traceparent {
++        request = request.header("traceparent", traceparent);
++    }
++    send_json(request, service, timeout).await
++}
++
+ /// `POST` `body` as JSON with `token` as the bearer. Transport failures, a
+ /// too-large answer, and unreadable JSON are `Err` with a model-readable
+ /// message; any HTTP status is a [`Reply`].
+@@ -36,6 +53,20 @@ pub(crate) async fn post_json(
+     body: &impl Serialize,
+     timeout: Duration,
+     traceparent: Option<&str>,
++) -> Result<Reply, String> {
++    let mut request = client.post(url).bearer_auth(token).json(body);
++    if let Some(traceparent) = traceparent {
++        request = request.header("traceparent", traceparent);
++    }
++    send_json(request, service, timeout).await
++}
++
++/// Send a bearer-authenticated JSON request and bound its response body, even
++/// when the service uses chunked transfer encoding.
++pub(crate) async fn send_json(
++    request: reqwest::RequestBuilder,
++    service: &Service,
++    timeout: Duration,
+ ) -> Result<Reply, String> {
+     let unreachable = |error: reqwest::Error| {
+         if error.is_timeout() {
+@@ -48,15 +79,7 @@ pub(crate) async fn post_json(
+             format!("{} is unreachable: {}", service.name, without_url(&error))
+         }
+     };
+-    let mut request = client
+-        .post(url)
+-        .bearer_auth(token)
+-        .json(body)
+-        .timeout(timeout);
+-    if let Some(traceparent) = traceparent {
+-        request = request.header("traceparent", traceparent);
+-    }
+-    let mut response = request.send().await.map_err(unreachable)?;
++    let mut response = request.timeout(timeout).send().await.map_err(unreachable)?;
+     let status = response.status();
+     let max = service.max_response_bytes;
+     if response
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 98dbf9adedda470e9bd91c47f5489994f28b36cf..3c96d94e6f0f8437ae6466858d57991d130b0a30 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -148,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+             anthropic_base_url: args.anthropic_base_url,
+             anthropic_auth_mode: args.anthropic_auth_mode,
+             gemini_base_url: args.gemini_base_url,
+-            code_mode,
++            code_mode: code_mode.clone(),
+             hands,
+             activity_events,
+             tracer: telemetry.tracer("centaur-brain"),
+@@ -162,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     axum::serve(
+         listener,
+         server::router(server::AppState {
++            code_mode,
+             commands,
+             sessions,
+             allowed_slack_channels: args.allowed_slack_channels,
+diff --git a/crates/centaur-brain/src/prompt.rs b/crates/centaur-brain/src/prompt.rs
+index 50bdbaa2a2dc7e9f6fa4904c968e1914191ac7cd..9038458e74f5efdd2ae04b2374a8bba02a941a17 100644
+--- a/crates/centaur-brain/src/prompt.rs
++++ b/crates/centaur-brain/src/prompt.rs
+@@ -2,10 +2,11 @@
+ //!
+ //! They are, in order: the brain's base prompt (whose workspace line depends
+ //! on whether hands are on), the Code Mode tool instructions, the hand
+-//! instructions when hands are on, and the
+-//! deployment's custom system prompt, set in the Console, when it is not
+-//! empty. The custom prompt is last because it is the most specific. Each part
+-//! is separated by a horizontal rule, as the sandbox composes its prompt.
++//! instructions when hands are on, any point-in-time cutoff notice, the
++//! optional pinned connector snapshot, and the deployment's custom system
++//! prompt, set in the Console, when it is not empty. The custom prompt is last
++//! because it is the most specific. Each part is separated by a horizontal
++//! rule, as the sandbox composes its prompt.
+ 
+ /// The brain's built-in prompt, with a `{workspace}` line [`base`] fills in.
+ const BASE: &str = include_str!("prompts/base.md");
+@@ -33,6 +34,47 @@ pub fn custom(prompt: Option<&str>) -> Option<String> {
+         .map(str::to_owned)
+ }
+ 
++/// Persist the pinned ambient catalog and Console custom prompt together as
++/// plain text. Existing pins remain valid, and reopening a thread after a
++/// restart or cross-provider switch never needs the executor.
++pub fn snapshot(
++    prompt: Option<&str>,
++    ambient: Option<centaur_codemode_protocol::wire::AmbientResponse>,
++) -> Option<String> {
++    let custom = custom(prompt);
++    let Some(catalog) = ambient.filter(|response| !response.ambient.trim().is_empty()) else {
++        return custom;
++    };
++    let body = catalog.ambient.trim_end();
++    let mut text = if catalog.truncated {
++        format!(
++            "[Available connectors]\n\
++             Function index only (declarations omitted for size). Call `centaur_catalog_load` for \
++             a listed connector's input types or `centaur_catalog_search` for unlisted tools \
++             before calling `centaur_execute`:\n\
++             ```ts\n\
++             {body}\n\
++             ```"
++        )
++    } else {
++        format!(
++            "[Available connectors]\n\
++             Call listed functions directly via `centaur_execute` \
++             (`await tools.<connector>.<function>(args)`) without calling \
++             `centaur_catalog_search` first. Call `centaur_catalog_load` only when you need \
++             full JSDoc or return shapes:\n\
++             ```ts\n\
++             {body}\n\
++             ```"
++        )
++    };
++    if let Some(custom) = custom {
++        text.push_str(SEPARATOR);
++        text.push_str(&custom);
++    }
++    Some(text)
++}
++
+ /// The instructions for a thread.
+ pub fn compose(custom: Option<&str>, hands: bool, as_of: Option<&str>) -> String {
+     let base = base(hands);
+@@ -132,4 +174,46 @@ mod tests {
+         assert!(composed.contains("2025-06-15T00:00:00Z"));
+         assert!(!compose(None, false, None).contains("[Point-in-time cutoff]"));
+     }
++
++    #[test]
++    fn snapshot_formats_full_and_truncated_ambient_before_custom_prompt() {
++        let catalog =
++            |text: &str, truncated: bool| centaur_codemode_protocol::wire::AmbientResponse {
++                catalog_revision: "rev".into(),
++                truncated,
++                ambient: text.into(),
++            };
++        assert_eq!(snapshot(None, Some(catalog("  ", false))), None);
++        assert_eq!(
++            snapshot(Some("  Custom  "), None).as_deref(),
++            Some("Custom")
++        );
++
++        let full = snapshot(
++            Some(" Be terse. "),
++            Some(catalog(
++                "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction ping();\n}\n",
++                false,
++            )),
++        );
++        let composed = compose(full.as_deref(), true, None);
++        let tools_idx = composed
++            .find(centaur_codemode_protocol::tools::INSTRUCTIONS)
++            .unwrap();
++        let hands_idx = composed.find(crate::hands::INSTRUCTIONS).unwrap();
++        let ambient_idx = composed.find("---\n\n[Available connectors]\n").unwrap();
++        let custom_idx = composed.find("---\n\nBe terse.").unwrap();
++        assert!(tools_idx < hands_idx && hands_idx < ambient_idx && ambient_idx < custom_idx);
++        assert!(composed.contains("without calling `centaur_catalog_search` first"));
++        assert!(composed.ends_with("---\n\nBe terse."));
++
++        let index = snapshot(
++            Some("Custom"),
++            Some(catalog("// tools.demo — Demo: ping\n", true)),
++        );
++        let index_composed = compose(index.as_deref(), false, None);
++        assert!(index_composed.contains("[Available connectors]\nFunction index only"));
++        assert!(index_composed.contains("// tools.demo — Demo: ping"));
++        assert!(index_composed.ends_with("```\n\n---\n\nCustom"));
++    }
+ }
+diff --git a/crates/centaur-brain/src/prompts/base.md b/crates/centaur-brain/src/prompts/base.md
+index 51d130f8201f97d1d01076e5c88b887d876fc66a..500074d7742ca3ac66c29f76a3a3be80ee76acd3 100644
+--- a/crates/centaur-brain/src/prompts/base.md
++++ b/crates/centaur-brain/src/prompts/base.md
+@@ -32,7 +32,7 @@
+ 
+ [Connectors]
+ |Centaur connectors are typed wrappers over external services such as web search, company context, Slack, Linear, Google Workspace, logs, and metrics. They are your only way to reach external services. Use them even for a single lookup.
+-|Never guess connector or function names. Search the catalog first, and load a connector's declarations when the signature is not enough; the declarations and their JSDoc are the contract. For questions about what this deployment can do, prefer catalog search to memory.
++|Never guess connector or function names. When [Available connectors] lists a function and its input signature, call `centaur_execute` directly as your first tool call without calling `centaur_catalog_search`. Use `centaur_catalog_search` when [Available connectors] is absent, truncated to an index, or missing the needed tool, and call `centaur_catalog_load` when you need full JSDoc or return shapes; the declarations and their JSDoc are the contract. For questions about what this deployment can do, check [Available connectors] or search the catalog rather than relying on memory.
+ |Put independent lookups in one cell with `Promise.all` or `Promise.allSettled`. Run them one after another only when one result shapes the next query.
+ |Credentials are injected outside the cell. Never put keys in a cell. Each cell gets an isolated temporary directory for connector file operations (such as downloads, uploads, and chart rendering); files are deleted when the cell ends, so chain producer and uploader calls in the same cell.
+ |Do not post replies with `slack.send_message`, `discord.post_message`, `linear.add_comment`, or similar functions unless explicitly asked. When the chat-surface note says Centaur delivers or posts your reply, it does so itself.
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 6d872f88079d1bcd18830f0e36e6d3e340d4df40..a9ce89e068e60eb6d78f202608462faec1c247e2 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -34,6 +34,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
+ 
+ #[derive(Clone)]
+ pub struct AppState {
++    pub code_mode: std::sync::Arc<crate::codemode::CodeMode>,
+     pub commands: mpsc::UnboundedSender<Command>,
+     pub sessions: SessionIds,
+     pub allowed_slack_channels: Option<String>,
+@@ -44,18 +45,26 @@ pub struct AppState {
+ }
+ 
+ impl AppState {
+-    /// The thread with its nanocode session, assigning one if it is new. With
+-    /// `pin`, a thread with no pinned system prompt pins this one (`None` pins
+-    /// none); see [`SessionIds::pin`].
++    /// Read the durable pin before contacting the executor, including on a
++    /// cold process. Concurrent first submits converge on the single winner
++    /// returned by [`SessionIds::pin`].
+     async fn thread(
+         &self,
+         thread_key: String,
+-        pin: Option<Option<&str>>,
++        submit: Option<(&SubmitRequest, Option<&TurnToken>, Option<&str>)>,
+     ) -> Result<ThreadRef, Box<Response>> {
+-        let resolved = match pin {
+-            Some(system_prompt) => self.sessions.pin(&thread_key, system_prompt).await,
+-            None => self.sessions.resolve(&thread_key).await,
+-        };
++        let mut resolved = self.sessions.resolve(&thread_key).await;
++        if let Ok(thread) = &resolved
++            && thread.system_prompt.is_none()
++            && let Some((request, token, traceparent)) = submit
++        {
++            let ambient = match token {
++                Some(token) => self.code_mode.ambient(token, traceparent).await,
++                None => None,
++            };
++            let prompt = crate::prompt::snapshot(request.system_prompt.as_deref(), ambient);
++            resolved = self.sessions.pin(&thread_key, prompt.as_deref()).await;
++        }
+         match resolved {
+             Ok(resolved) => Ok(ThreadRef {
+                 key: thread_key,
+@@ -211,12 +220,10 @@ async fn submit(
+     } else {
+         verified_hands_token(&state, &thread_key, request.hands_token.as_deref())
+     };
+-    // The thread's first turn pins its custom system prompt for life.
+-    let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
+-    let thread = match state
+-        .thread(thread_key, Some(system_prompt.as_deref()))
+-        .await
+-    {
++    // The thread's first non-steer turn pins its ambient catalog and custom
++    // system prompt for life.
++    let pin = (!request.steer).then_some((&request, tool_token.as_ref(), traceparent.as_deref()));
++    let thread = match state.thread(thread_key, pin).await {
+         Ok(thread) => thread,
+         Err(response) => return *response,
+     };
+@@ -537,15 +544,7 @@ mod tests {
+     ) -> Brain {
+         let (private, public) = keys::pair();
+         let (commands, receiver) = mpsc::unbounded_channel();
+-        let code_mode = std::sync::Arc::new(
+-            crate::codemode::CodeMode::new(
+-                crate::codemode::Endpoints {
+-                    executor_url: code_mode_url.trim_end_matches('/').to_owned(),
+-                },
+-                tokio::runtime::Handle::current(),
+-            )
+-            .unwrap(),
+-        );
++        let code_mode = crate::codemode::tests::code_mode(code_mode_url);
+         worker::spawn(
+             worker::Config {
+                 hands,
+@@ -558,7 +557,7 @@ mod tests {
+                 anthropic_base_url: Some(model_url.into()),
+                 anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                 gemini_base_url: Some(model_url.into()),
+-                code_mode,
++                code_mode: code_mode.clone(),
+                 activity_events: None,
+                 tracer,
+                 capture_transcripts: false,
+@@ -570,6 +569,7 @@ mod tests {
+         let sessions = SessionIds::new(None).unwrap();
+         let state = AppState {
+             allowed_slack_channels: None,
++            code_mode,
+             commands,
+             sessions: sessions.clone(),
+             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+@@ -655,8 +655,8 @@ mod tests {
+ 
+     /// A hands token is verified for the `centaur-hands` audience and its
+     /// claims are kept with the token; an unverifiable one is dropped.
+-    #[test]
+-    fn a_hands_token_is_verified_and_keeps_its_claims() {
++    #[tokio::test]
++    async fn a_hands_token_is_verified_and_keeps_its_claims() {
+         let (private, public) = keys::pair();
+         let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+         let grant = TurnGrant {
+@@ -672,6 +672,7 @@ mod tests {
+         let (commands, _receiver) = mpsc::unbounded_channel();
+         let state = AppState {
+             allowed_slack_channels: None,
++            code_mode: crate::codemode::tests::code_mode("http://localhost"),
+             commands,
+             sessions: SessionIds::new(None).unwrap(),
+             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+@@ -2542,4 +2543,180 @@ mod tests {
+             );
+         }
+     }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn ambient_pins_on_turn_1_skips_turn_2_steer_tokenless_and_404_upgrades() {
++        use centaur_codemode_protocol::wire::AMBIENT_PATH;
++        use std::sync::{Arc, Mutex};
++
++        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
++        let current_ambient = Arc::new(Mutex::new(Some(json!({
++            "catalog_revision": "rev_v1",
++            "ambient": "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction v1(args:{text:string;});\n}\n",
++            "truncated": false
++        }))));
++        let calls_for_route = Arc::clone(&calls);
++        let payload_for_route = Arc::clone(&current_ambient);
++
++        let app = Router::new()
++            .route(
++                AMBIENT_PATH,
++                get(move |headers: HeaderMap| {
++                    let calls = Arc::clone(&calls_for_route);
++                    let payload = Arc::clone(&payload_for_route);
++                    async move {
++                        let auth = headers
++                            .get(AUTHORIZATION)
++                            .and_then(|v| v.to_str().ok())
++                            .unwrap_or_default()
++                            .to_owned();
++                        calls.lock().unwrap().push(auth);
++                        match payload.lock().unwrap().clone() {
++                            Some(body) => Json(body).into_response(),
++                            None => StatusCode::NOT_FOUND.into_response(),
++                        }
++                    }
++                }),
++            )
++            .route(
++                "/v1/exec",
++                post(|| async { Json(json!({"ok": true, "result": 42, "logs": []})) }),
++            );
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let executor_url = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, app).await });
++
++        let (model_url, bodies) = model_server(None).await;
++        let brain = brain_with(&model_url, &executor_url, None).await;
++
++        let latest_instructions = || {
++            let bodies = bodies.lock().unwrap();
++            developer_texts(bodies.last().unwrap())
++                .into_iter()
++                .find(|text| text.contains(&crate::prompt::base(false)))
++                .expect("developer instructions")
++        };
++
++        // 1. A steer on a brand-new thread returns 409, makes zero /ambient calls,
++        //    and leaves the thread unpinned so Turn 1 still fetches /ambient.
++        let thread = "slack:T:C:ambient-lifecycle";
++        let (tok1, _) = brain.token(thread, now() - 30);
++        let (status, _) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_steer_empty",
++                    "steer": true,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "steer"}]}},
++                    "tool_token": tok1,
++                }),
++            )
++            .await;
++        assert_eq!(status, 409);
++        assert!(
++            calls.lock().unwrap().is_empty(),
++            "steer=true must not fetch /ambient"
++        );
++        assert_eq!(
++            brain.sessions.resolve(thread).await.unwrap().system_prompt,
++            None,
++            "rejected steer must not pin system_prompt"
++        );
++
++        // 2. Turn 1 fetches /ambient once with the turn token and pins it.
++        let (status, body) = brain.submit(thread, "exe_1", Some(&tok1)).await;
++        assert_eq!(status, 200, "{body}");
++        assert!(
++            events(&brain, thread, "exe_1")
++                .await
++                .contains("The answer is 42.")
++        );
++        assert_eq!(*calls.lock().unwrap(), vec![format!("Bearer {tok1}")]);
++        let turn1_instructions = latest_instructions();
++        assert!(turn1_instructions.contains("---\n\n[Available connectors]\n"));
++        assert!(turn1_instructions.contains("function v1(args:{text:string;});"));
++        let pinned_in_store = brain
++            .sessions
++            .resolve(thread)
++            .await
++            .unwrap()
++            .system_prompt
++            .expect("pinned in SessionIds");
++        assert!(pinned_in_store.contains("function v1(args:{text:string;});"));
++
++        // 3. Simulate executor catalog hot-reload; Turn 2 makes zero /ambient calls
++        //    and sends 100% identical system instructions (KV cache stability).
++        *current_ambient.lock().unwrap() = Some(json!({
++            "catalog_revision": "rev_v2",
++            "ambient": "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction v2_reloaded(args:{});\n}\n",
++            "truncated": false
++        }));
++        let (tok2, _) = brain.token(thread, now());
++        let (status, body) = brain.submit(thread, "exe_2", Some(&tok2)).await;
++        assert_eq!(status, 200, "{body}");
++        assert!(
++            events(&brain, thread, "exe_2")
++                .await
++                .contains("The answer is 42.")
++        );
++        assert_eq!(calls.lock().unwrap().len(), 1);
++        let turn2_instructions = latest_instructions();
++        assert_eq!(turn2_instructions, turn1_instructions);
++        assert!(!turn2_instructions.contains("v2_reloaded"));
++
++        // 4. tool_token: None makes zero /ambient calls and injects no catalog.
++        let tokenless = "slack:T:C:ambient-tokenless";
++        let (status, body) = brain.submit(tokenless, "exe_nt1", None).await;
++        assert_eq!(status, 200, "{body}");
++        assert!(
++            events(&brain, tokenless, "exe_nt1")
++                .await
++                .contains("The answer is 42.")
++        );
++        assert_eq!(calls.lock().unwrap().len(), 1);
++        assert!(
++            !latest_instructions().contains("---\n\n[Available connectors]\n"),
++            "{}",
++            latest_instructions()
++        );
++
++        // 5. Rolling deploy 404 on Turn 1 degrades gracefully and pins absence so
++        //    Turn 2 keeps Turn 1's prompt even after executor upgrades to 200 OK.
++        *current_ambient.lock().unwrap() = None;
++        let rolling = "slack:T:C:ambient-rolling";
++        let (tok_r1, _) = brain.token(rolling, now());
++        let (status, body) = brain.submit(rolling, "exe_r1", Some(&tok_r1)).await;
++        assert_eq!(status, 200, "{body}");
++        assert!(
++            events(&brain, rolling, "exe_r1")
++                .await
++                .contains("The answer is 42.")
++        );
++        assert_eq!(calls.lock().unwrap().len(), 2);
++        let rolling_t1 = latest_instructions();
++        assert!(
++            !rolling_t1.contains("---\n\n[Available connectors]\n"),
++            "{rolling_t1}"
++        );
++
++        *current_ambient.lock().unwrap() = Some(json!({
++            "catalog_revision": "rev_v3",
++            "ambient": "// tools.late — Late\ndeclare module \"tools.late\"{\nfunction late();\n}\n",
++            "truncated": false
++        }));
++        let (tok_r2, _) = brain.token(rolling, now());
++        let (status, body) = brain.submit(rolling, "exe_r2", Some(&tok_r2)).await;
++        assert_eq!(status, 200, "{body}");
++        assert!(
++            events(&brain, rolling, "exe_r2")
++                .await
++                .contains("The answer is 42.")
++        );
++        assert_eq!(
++            calls.lock().unwrap().len(),
++            2,
++            "Turn 2 must not re-fetch /ambient after Turn 1 pinned 404 absence"
++        );
++        assert_eq!(latest_instructions(), rolling_t1);
++    }
+ }
+diff --git a/crates/centaur-brain/src/sessions.rs b/crates/centaur-brain/src/sessions.rs
+index bb2304f87766e5c207c6ac879aece484b9fe190a..d132afdfecd0b75c78af09345fa2213990f192bb 100644
+--- a/crates/centaur-brain/src/sessions.rs
++++ b/crates/centaur-brain/src/sessions.rs
+@@ -1,10 +1,10 @@
+-//! Which nanocode session holds each Centaur thread, and the custom system
++//! Which nanocode session holds each Centaur thread, and the pinned system
+ //! prompt the thread runs with.
+ //!
+ //! A thread gets a fresh UUIDv7 session id the first time it appears. Its
+-//! first turn pins the custom system prompt it was submitted with (empty for
+-//! none), and the thread keeps that prompt for life: a Console edit applies to
+-//! new threads. With a database both live in `nanocode.thread_sessions`, so
++//! first turn pins the connector snapshot and Console prompt together (empty
++//! for neither). Catalog reloads and Console edits apply only to new threads.
++//! With a database both live in `nanocode.thread_sessions`, so
+ //! every brain process and restart resolves a thread to the same session and
+ //! prompt; without one they live in memory. Neither changes once set, so
+ //! lookups are cached.
+@@ -16,7 +16,7 @@ use std::{
+ 
+ use sqlx::PgPool;
+ 
+-/// A thread's session id and its pinned custom system prompt, `None` until
++/// A thread's session id and its pinned system prompt, `None` until
+ /// its first turn pins one.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Resolved {
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index ed55f3ee876392720ad00b65de9ea6c8da79057f..f688d86ed55952c302c4997a83802899492d2912 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -97,8 +97,8 @@ pub struct Config {
+ pub struct ThreadRef {
+     pub key: String,
+     pub session_id: String,
+-    /// The custom system prompt pinned by the thread's first turn, empty for
+-    /// none. `None` until then: such a thread has never had a turn.
++    /// The connector snapshot and custom prompt pinned by the first turn.
++    /// Empty for neither, `None` until the first turn.
+     pub system_prompt: Option<String>,
+ }
+ 
+@@ -365,7 +365,7 @@ impl ActiveSession {
+ struct Thread {
+     session_id: String,
+     thread_key: String,
+-    custom_system_prompt: Option<String>,
++    pinned_prompt: Option<String>,
+     as_of: Option<String>,
+     log: Arc<ThreadLog>,
+     wake: watch::Sender<u64>,
+@@ -532,20 +532,26 @@ impl Brain {
+             .filter(|s| !s.is_empty())
+             .and_then(|s| s.parse::<Thinking>().ok());
+         let as_of = tool_token.as_ref().and_then(|token| token.as_of.clone());
+-        let thread = self
+-            .thread(
+-                thread_ref,
+-                Open::Create {
+-                    model: model.clone(),
+-                    thinking,
+-                    as_of,
+-                },
+-            )
++        let open = if steer {
++            Open::Existing
++        } else {
++            Open::Create {
++                model: model.clone(),
++                thinking,
++                as_of,
++            }
++        };
++        let Some(thread) = self
++            .thread(thread_ref, open)
+             .await
+             .map_err(ThreadError::from)?
+-            .ok_or_else(|| {
++        else {
++            return Err(if steer {
++                ThreadError::Conflict("no running turn to steer".into())
++            } else {
+                 ThreadError::Internal("the thread's system prompt is not pinned".into())
+-            })?;
++            });
++        };
+         let outcome = thread
+             .submit(
+                 request_id,
+@@ -600,9 +606,9 @@ impl Brain {
+         if let Some(open) = self.open_thread(&session_id) {
+             return Ok(Some(open));
+         }
+-        let custom = prompt::custom(Some(system_prompt));
++        let pinned_prompt = prompt::custom(Some(system_prompt));
+         let Some(thread) = self
+-            .open(&session_id, &thread_ref.key, open, custom)
++            .open(&session_id, &thread_ref.key, open, pinned_prompt)
+             .await?
+         else {
+             return Ok(None);
+@@ -625,14 +631,14 @@ impl Brain {
+             .cloned()
+     }
+ 
+-    /// Open a thread's session with its pinned custom system prompt, or
++    /// Open a thread's session with its pinned system prompt, or
+     /// `None` for [`Open::Existing`] when the session does not exist.
+     async fn open(
+         &self,
+         session_id: &str,
+         thread_key: &str,
+         open: Open,
+-        custom: Option<String>,
++        pinned_prompt: Option<String>,
+     ) -> Result<Option<Thread>, Error> {
+         if self.thread_logs.is_legacy(session_id).await? {
+             return Err(LegacySession.into());
+@@ -692,7 +698,7 @@ impl Brain {
+                 session_model,
+                 initial,
+                 as_of.as_deref(),
+-                custom.as_deref(),
++                pinned_prompt.as_deref(),
+                 Arc::clone(&log),
+                 wake.clone(),
+                 Arc::clone(&last_forwarded_seq),
+@@ -702,13 +708,13 @@ impl Brain {
+         info!(
+             session_id,
+             active_session_id = %active.session_id,
+-            custom_system_prompt = custom.is_some(),
++            pinned_prompt = pinned_prompt.is_some(),
+             "opened session"
+         );
+         Ok(Some(Thread {
+             session_id: session_id.to_owned(),
+             thread_key: thread_key.to_owned(),
+-            custom_system_prompt: custom,
++            pinned_prompt,
+             as_of,
+             log,
+             wake,
+@@ -729,7 +735,7 @@ impl Brain {
+         session_model: ModelSelection,
+         initial: InitialSettings,
+         as_of: Option<&str>,
+-        custom: Option<&str>,
++        pinned_prompt: Option<&str>,
+         log: Arc<ThreadLog>,
+         wake: watch::Sender<u64>,
+         last_forwarded_seq: Arc<AtomicU64>,
+@@ -807,7 +813,7 @@ impl Brain {
+             tools = tools.tool(hands.tool(execution));
+         }
+         let tools = tools.build()?;
+-        let instructions: Arc<str> = prompt::compose(custom, hands_on, as_of).into();
++        let instructions: Arc<str> = prompt::compose(pinned_prompt, hands_on, as_of).into();
+         let mut builder = Nanocode::builder()
+             .openai(CodexHarness::new(model_client).configure({
+                 let instructions = Arc::clone(&instructions);
+@@ -999,7 +1005,7 @@ impl Brain {
+                 target_model.clone(),
+                 target_initial,
+                 thread.as_of.as_deref(),
+-                thread.custom_system_prompt.as_deref(),
++                thread.pinned_prompt.as_deref(),
+                 Arc::clone(&thread.log),
+                 thread.wake.clone(),
+                 Arc::clone(&thread.last_forwarded_seq),
+diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
+index 4e9304c9896ec091a7450ab95e4787d70ffaa632..c17e86496adaf58e902a4b73b9a57e75ec604b9d 100644
+--- a/crates/centaur-codemode-protocol/src/tools.rs
++++ b/crates/centaur-codemode-protocol/src/tools.rs
+@@ -18,14 +18,14 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
+ /// Guidance for the model, given as MCP server instructions or as developer
+ /// instructions in the brain.
+ pub const INSTRUCTIONS: &str = concat!(
+-    "Centaur Code Mode exposes a large, dynamic connector catalog through a few tools. ",
+-    "Whenever a task involves an external service, private or current data, an external ",
+-    "action, or a service URL, first call `centaur_catalog_search` with the relevant ",
+-    "service names, URLs, domains and action; results include each function's ",
+-    "signature. Load a connector's full TypeScript declarations with ",
+-    "`centaur_catalog_load` when the one-line signature is not enough. Then call ",
+-    "connectors by writing JavaScript for `centaur_execute`: `code` is the body of an ",
+-    "async function, call connectors as ",
++    "Centaur Code Mode exposes a dynamic connector catalog through three tools. ",
++    "If `[Available connectors]` lists the function and its input signature, call ",
++    "`centaur_execute` directly on your first call without calling `centaur_catalog_search`. ",
++    "Use `centaur_catalog_search` when `[Available connectors]` is absent, truncated to an ",
++    "index, or missing a needed service, including service names, URLs, domains and the ",
++    "requested action. Use `centaur_catalog_load` for full TypeScript declarations, JSDoc, ",
++    "or return shapes when needed. Write JavaScript for `centaur_execute`: `code` is the ",
++    "body of an async function; all connectors return promises; call them as ",
+     "`await tools.<connector>.<function>(args)`, run independent calls together with ",
+     "`Promise.all` or `Promise.allSettled` in one cell instead of several tool calls, ",
+     "and `return` the JSON-serializable value you want back. `console.log` output is ",
+@@ -62,11 +62,11 @@ pub fn specs() -> Vec<ToolSpec> {
+         ToolSpec {
+             name: SEARCH,
+             description: concat!(
+-                "Search Centaur's live connector catalog. The catalog is large and dynamic, so ",
+-                "search whenever a task involves an external service, private or current data, an ",
+-                "external action, or a service URL; include service names, URLs, domains and the ",
+-                "requested action as terms. Results include each function's signature. Load a ",
+-                "connector's full TypeScript declarations with `centaur_catalog_load` when needed."
++                "Search Centaur's live connector catalog for functions or input signatures missing ",
++                "from `[Available connectors]`, or when `[Available connectors]` is absent or ",
++                "truncated to an index. Skip this when the needed signature is already listed and ",
++                "call `centaur_execute` directly. Include service names, URLs, domains and the ",
++                "requested action as terms. Results include each function's signature."
+             ),
+             input_schema: json!({
+                 "type": "object",
+@@ -86,8 +86,8 @@ pub fn specs() -> Vec<ToolSpec> {
+         ToolSpec {
+             name: LOAD,
+             description: concat!(
+-                "Load a connector's full TypeScript declarations and JSDoc when ",
+-                "a `centaur_catalog_search` signature is insufficient."
++                "Load a connector's full TypeScript declarations, JSDoc and return shapes when ",
++                "`[Available connectors]` or a `centaur_catalog_search` signature is insufficient."
+             ),
+             input_schema: json!({
+                 "type": "object",
+@@ -97,7 +97,7 @@ pub fn specs() -> Vec<ToolSpec> {
+                     "tool": {
+                         "type": "string",
+                         "minLength": 1,
+-                        "description": "Copy the search result's `tool` field verbatim (connector name only).",
++                        "description": "Connector name only, from `[Available connectors]` (`tools.<name>`) or a search result's `tool` field.",
+                     },
+                 },
+             }),
+diff --git a/crates/centaur-codemode-protocol/src/wire.rs b/crates/centaur-codemode-protocol/src/wire.rs
+index ac3c0b2bfd59726bdf1392eb814cf9822eb5df66..4b444489f60dfb17611e4ed641b519c787f71a64 100644
+--- a/crates/centaur-codemode-protocol/src/wire.rs
++++ b/crates/centaur-codemode-protocol/src/wire.rs
+@@ -10,6 +10,7 @@
+ //! | `POST /v1/exec/images` | [`ImageCell`] | the cell response with an optional base64 preview |
+ //! | `POST /v1/search` | [`SearchRequest`] | `{results, catalog_revision}` |
+ //! | `POST /v1/load` | [`LoadRequest`] | `{tool, description, brief}`, or `404` |
++//! | `GET /ambient` | — | [`AmbientResponse`]: `{catalog_revision, ambient, truncated}` |
+ //!
+ //! `401` means a missing, invalid or expired turn token; `503 {"error":
+ //! "busy", "retryable": true}` means the executor is at capacity.
+@@ -27,6 +28,7 @@ pub const EXEC_PATH: &str = "/v1/exec";
+ pub const IMAGE_EXEC_PATH: &str = "/v1/exec/images";
+ pub const SEARCH_PATH: &str = "/v1/search";
+ pub const LOAD_PATH: &str = "/v1/load";
++pub const AMBIENT_PATH: &str = "/ambient";
+ 
+ /// A leased hand attached to one cell.
+ ///
+@@ -84,6 +86,14 @@ pub struct LoadRequest {
+     pub tool: String,
+ }
+ 
++/// The visible connector signatures or, when truncated, a function index.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct AmbientResponse {
++    pub catalog_revision: String,
++    pub ambient: String,
++    pub truncated: bool,
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -114,5 +124,16 @@ mod tests {
+         let encoded = serde_json::to_string(&with).unwrap();
+         let decoded: ExecRequest = serde_json::from_str(&encoded).unwrap();
+         assert_eq!(decoded, with);
++
++        let ambient = AmbientResponse {
++            catalog_revision: "abcdef0123456789".to_owned(),
++            ambient:
++                "// tools.demo — Demo\ndeclare module \"tools.demo\"{\nfunction ping(args:{});\n}\n"
++                    .to_owned(),
++            truncated: false,
++        };
++        let encoded_ambient = serde_json::to_string(&ambient).unwrap();
++        let decoded_ambient: AmbientResponse = serde_json::from_str(&encoded_ambient).unwrap();
++        assert_eq!(decoded_ambient, ambient);
+     }
+ }
+diff --git a/crates/centaur-codemode/src/catalog.rs b/crates/centaur-codemode/src/catalog.rs
+index b60761aa366e0eb262fca4fd4956845a2496e6c7..72f2c9724d3970a1550172a2d96f732a211b6f73 100644
+--- a/crates/centaur-codemode/src/catalog.rs
++++ b/crates/centaur-codemode/src/catalog.rs
+@@ -85,6 +85,10 @@ pub struct Connector {
+     pub functions: Vec<Function>,
+     /// `.d.ts` text for the module, with the `ctx` parameter removed.
+     pub declarations: String,
++    /// Comment-free signatures and parameter-referenced local types scoped to
++    /// `declare module "tools.<name>"`.
++    #[serde(skip)]
++    pub ambient_declarations: String,
+     /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
+     #[serde(skip)]
+     pub as_of: bool,
+@@ -105,6 +109,17 @@ pub struct Catalog {
+     pub deployment_policy: Policy,
+ }
+ 
++/// Default byte budget for an ambient TypeScript catalog (~10k tokens), sized so
++/// curated ~30-connector deployments stay in full-signature mode while large
++/// unrestricted catalogs fall back to a compact index.
++pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 40_000;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct AmbientCatalog {
++    pub ambient: String,
++    pub truncated: bool,
++}
++
+ impl Catalog {
+     /// Load every connector under `roots`. Later roots shadow earlier ones by
+     /// connector name, matching overlay order. `files` is whether the runner
+@@ -252,6 +267,54 @@ impl Catalog {
+             .find(|connector| connector.name == requested)
+     }
+ 
++    /// Compact, policy-filtered TypeScript catalog for ambient system-prompt
++    /// injection. Prefers complete input-typed signatures; if they exceed
++    /// `max_bytes`, falls back to a whole-line connector + function-name index
++    /// capped at `max_bytes` (`truncated: true`).
++    pub fn ambient(
++        &self,
++        policy: Option<&Policy>,
++        require_as_of: bool,
++        max_bytes: usize,
++    ) -> AmbientCatalog {
++        let mut ambient = String::new();
++        let header = |connector: &Connector| {
++            let description = single_line_comment_text(&connector.description);
++            format!("// tools.{} — {description}", connector.name)
++        };
++        let complete = self.visible(policy, require_as_of).all(|connector| {
++            let title = header(connector);
++            let needed = title.len() + 1 + connector.ambient_declarations.len();
++            if needed > max_bytes.saturating_sub(ambient.len()) {
++                return false;
++            }
++            ambient.push_str(&title);
++            ambient.push('\n');
++            ambient.push_str(&connector.ambient_declarations);
++            true
++        });
++        if !complete {
++            ambient.clear();
++            for connector in self.visible(policy, require_as_of) {
++                let names = connector
++                    .functions
++                    .iter()
++                    .map(|f| f.name.as_str())
++                    .collect::<Vec<_>>()
++                    .join(", ");
++                let line = format!("{}: {names}\n", header(connector));
++                if line.len() > max_bytes.saturating_sub(ambient.len()) {
++                    break;
++                }
++                ambient.push_str(&line);
++            }
++        }
++        AmbientCatalog {
++            ambient,
++            truncated: !complete,
++        }
++    }
++
+     /// The brief an agent reads before writing a cell.
+     pub fn brief(&self, policy: Option<&Policy>, require_as_of: bool) -> String {
+         let mut out = String::new();
+@@ -439,6 +502,12 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
+             "{name}.{function} always needs the files capability; tag its JSDoc `{REQUIRES_FILES_TAG}`"
+         );
+     }
++    // Scope each connector's local types independently, including connectors
++    // whose names start with digits and cannot be namespace identifiers.
++    let ambient_declarations = format!(
++        "declare module \"tools.{name}\"{{\n{}}}\n",
++        compiled.ambient_declarations
++    );
+     let connector = Connector {
+         name,
+         description: manifest.description.trim().to_owned(),
+@@ -446,6 +515,7 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
+         bytecode: Arc::from([]),
+         functions: compiled.functions,
+         declarations: compiled.declarations,
++        ambient_declarations,
+         as_of: manifest.as_of,
+     };
+     Ok((connector, compiled.imports, compiled.js))
+@@ -524,6 +594,7 @@ struct Compiled {
+     /// Exports that always call a files helper but lack the tag.
+     untagged_files: Vec<String>,
+     declarations: String,
++    ambient_declarations: String,
+     imports: Vec<Import>,
+ }
+ 
+@@ -642,10 +713,159 @@ fn compile(source: &str, path: &Path, files: bool) -> Result<Compiled> {
+         exported,
+         untagged_files,
+         declarations,
++        ambient_declarations: ambient_declarations(&mut dts.program),
+         imports,
+     })
+ }
+ 
++fn single_line_comment_text(text: &str) -> String {
++    text.split_whitespace().collect::<Vec<_>>().join(" ")
++}
++
++/// Resolve parameter-type references on the filtered declaration tree using
++/// Oxc's semantic symbol table so generic parameters never collide with
++/// top-level declarations of the same name.
++fn ambient_declarations(program: &mut oxc::ast::ast::Program<'_>) -> String {
++    use oxc::{
++        ast::ast::{BindingIdentifier, IdentifierReference},
++        ast_visit::Visit,
++        codegen::{Context, Gen},
++        semantic::Scoping,
++        syntax::symbol::SymbolId,
++    };
++    use std::collections::{BTreeSet, HashMap};
++
++    struct Inputs {
++        scope: Scoping,
++        pending: Vec<SymbolId>,
++    }
++
++    impl<'a> Visit<'a> for Inputs {
++        fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
++            if let Some(reference) = id.reference_id.get()
++                && let Some(symbol) = self.scope.get_reference(reference).symbol_id()
++            {
++                self.pending.push(symbol);
++            }
++        }
++    }
++
++    #[derive(Default)]
++    struct BindingSymbols(Vec<SymbolId>);
++
++    impl<'a> Visit<'a> for BindingSymbols {
++        fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
++            self.0.push(id.symbol_id());
++        }
++    }
++
++    // Full declarations have already been rendered for `load`. Every connector
++    // function returns a promise; strip return annotations here so inline output
++    // shapes and return-only types never enter the ambient closure.
++    for statement in &mut program.body {
++        if let Statement::ExportDeclaration(export) = statement
++            && let Declaration::FunctionDeclaration(function) = &mut export.declaration
++        {
++            function.return_type = None;
++            function.declare = false;
++        }
++    }
++    let mut inputs = Inputs {
++        scope: SemanticBuilder::new()
++            .build(program)
++            .semantic
++            .into_scoping(),
++        pending: Vec::new(),
++    };
++    let mut decls = HashMap::<SymbolId, Vec<usize>>::new();
++    let mut keep = BTreeSet::new();
++    for (index, statement) in program.body.iter().enumerate() {
++        let declaration = match statement {
++            Statement::ExportDeclaration(export) => {
++                if matches!(export.declaration, Declaration::FunctionDeclaration(_)) {
++                    keep.insert(index);
++                    inputs.visit_statement(statement);
++                    continue;
++                }
++                Some(&export.declaration)
++            }
++            _ => statement.as_declaration(),
++        };
++        let symbols: Vec<SymbolId> = match declaration {
++            Some(Declaration::TSTypeAliasDeclaration(alias)) => vec![alias.id.symbol_id()],
++            Some(Declaration::TSInterfaceDeclaration(interface)) => vec![interface.id.symbol_id()],
++            Some(Declaration::TSEnumDeclaration(enm)) => vec![enm.id.symbol_id()],
++            Some(Declaration::ClassDeclaration(class)) => {
++                class.id.iter().map(BindingIdentifier::symbol_id).collect()
++            }
++            Some(Declaration::VariableDeclaration(vars)) => {
++                let mut found = BindingSymbols::default();
++                for declarator in &vars.declarations {
++                    found.visit_binding_pattern(&declarator.id);
++                }
++                found.0
++            }
++            _ => continue,
++        };
++        for symbol in symbols {
++            decls.entry(symbol).or_default().push(index);
++        }
++    }
++    while let Some(symbol) = inputs.pending.pop() {
++        // Removing a symbol handles recursive types and merged interfaces.
++        if let Some(indices) = decls.remove(&symbol) {
++            for index in indices {
++                if keep.insert(index) {
++                    inputs.visit_statement(&program.body[index]);
++                }
++            }
++        }
++    }
++
++    // Source order, one declaration per line. Oxc minifies whitespace and strips
++    // comments while preserving string literals verbatim.
++    let mut out = String::new();
++    for index in keep {
++        let statement = &mut program.body[index];
++        let declaration = match statement {
++            Statement::ExportDeclaration(export) => &mut export.declaration,
++            _ => statement.to_declaration_mut(),
++        };
++        let mut generator = Codegen::new().with_options(CodegenOptions::minify());
++        match declaration {
++            Declaration::FunctionDeclaration(function) => {
++                function.print(&mut generator, Context::default());
++            }
++            Declaration::TSTypeAliasDeclaration(alias) => {
++                alias.declare = false;
++                alias.print(&mut generator, Context::default());
++                generator.print_str(";");
++            }
++            Declaration::TSInterfaceDeclaration(interface) => {
++                interface.declare = false;
++                interface.print(&mut generator, Context::default());
++            }
++            Declaration::TSEnumDeclaration(enm) => {
++                enm.declare = false;
++                enm.print(&mut generator, Context::default());
++            }
++            Declaration::ClassDeclaration(class) => {
++                class.declare = false;
++                class.print(&mut generator, Context::default());
++            }
++            Declaration::VariableDeclaration(vars) => {
++                vars.declare = false;
++                vars.print(&mut generator, Context::default());
++                generator.print_str(";");
++            }
++            _ => unreachable!(),
++        }
++        out.push_str(&generator.into_source_text());
++        out.push('\n');
++    }
++    out
++}
++
+ fn exported_functions(program: &oxc::ast::ast::Program<'_>, source: &str) -> Result<Vec<Function>> {
+     let mut functions = Vec::new();
+     for statement in &program.body {
+@@ -1211,4 +1431,193 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
+         assert!(!policy(Some(&["google-docs"]), &[]).allows("google_docs"));
+         assert!(!policy(Some(&["Slack"]), &[]).allows("slack"));
+     }
++
++    #[test]
++    fn ambient_follows_only_input_types_including_typeof_const_and_valid_dts() {
++        let source = r#"
++            import type { Ctx } from "../centaur";
++            const MODES = ["fast", "deep"] as const;
++            /** Input leaf type. */
++            export type Mode = typeof MODES[number];
++            interface Base { id: string; mode?: Mode }
++            type Leaf = "two  spaces" | "x";
++            interface Node extends Base { child?: Node; tags: Array<Leaf> }
++            export type T = { unrelated: string };
++            export type Args = { root: Node };
++            export interface Result { secretOutput: string }
++            export type Output = Result[];
++            type FileOnly = { path: string };
++            /** Lookup docs */
++            export async function lookup<T extends Args>(args: T, ctx: Ctx): Promise<Output> { return []; }
++            export async function ping(): Promise<boolean> { return true; }
++            /** @requires files */
++            export async function save(args: FileOnly, ctx: Ctx): Promise<void> {}
++        "#;
++        let without = compile(source, Path::new("index.ts"), false).unwrap();
++        let text = &without.ambient_declarations;
++        for present in [
++            "const MODES",
++            "type Mode=typeof MODES[number];",
++            "interface Base",
++            "two  spaces",
++            "interface Node",
++            "type Args",
++            "function lookup<T extends Args>",
++            "function ping(",
++        ] {
++            assert!(text.contains(present), "missing {present:?} in:\n{text}");
++        }
++        for absent in [
++            "ctx",
++            "Lookup docs",
++            "Input leaf",
++            "interface Result",
++            "type Output",
++            "Promise<Output>",
++            "save",
++            "FileOnly",
++            "unrelated",
++        ] {
++            assert!(!text.contains(absent), "unexpected {absent:?} in:\n{text}");
++        }
++        assert_eq!(text.lines().count(), 8, "{text}");
++
++        // Valid `.d.ts` when wrapped in its module scope.
++        let module = format!("declare module \"tools.demo\"{{\n{text}}}\n");
++        let allocator = Allocator::default();
++        let parsed = Parser::new(&allocator, &module, SourceType::d_ts()).parse();
++        assert!(
++            parsed.diagnostics.is_empty(),
++            "invalid .d.ts:\n{module}\n{}",
++            render(parsed.diagnostics, &module)
++        );
++        assert!(without.declarations.contains("secretOutput"));
++        assert!(without.declarations.contains("Promise<Output>"));
++
++        let with = compile(source, Path::new("index.ts"), true).unwrap();
++        assert!(with.ambient_declarations.contains("function save("));
++        assert!(with.ambient_declarations.contains("type FileOnly"));
++        assert!(!with.ambient_declarations.contains("interface Result"));
++    }
++
++    #[test]
++    fn ambient_filters_before_budgeting_and_indexes_whole_lines() {
++        let dir = tempfile::tempdir().unwrap();
++        for name in ["zulu", "live", "denied", "blocked", "unlisted", "alpha"] {
++            let path = dir.path().join(name);
++            std::fs::create_dir_all(&path).unwrap();
++            std::fs::write(
++                path.join(MANIFEST),
++                format!(
++                    "description = \"Café\\n  service\"\nas_of = {}\n",
++                    name != "live"
++                ),
++            )
++            .unwrap();
++            std::fs::write(path.join(ENTRY), ECHO).unwrap();
++        }
++        let mut catalog = Catalog::load(&[dir.path().to_owned()], true).unwrap();
++        catalog.deployment_policy.blocklist = Some(vec!["denied".into()]);
++        let policy = Policy {
++            allowlist: Some(
++                ["alpha", "zulu", "live", "denied", "blocked"]
++                    .map(String::from)
++                    .into(),
++            ),
++            blocklist: Some(vec!["blocked".into()]),
++        };
++        let render_ambient = |limit| catalog.ambient(Some(&policy), true, limit);
++        let full = render_ambient(usize::MAX);
++        assert!(!full.truncated);
++        assert!(full.ambient.starts_with("// tools.alpha — Café service\n"));
++        assert_eq!(full.ambient.matches("function echo(").count(), 2);
++        assert!(full.ambient.contains("// tools.zulu — Café service\n"));
++        assert_eq!(render_ambient(full.ambient.len()), full);
++        assert!(
++            catalog
++                .ambient(Some(&policy), false, usize::MAX)
++                .ambient
++                .contains("tools.live")
++        );
++
++        // Empty intersection yields empty non-truncated output.
++        let empty = catalog.ambient(
++            Some(&Policy::from_allowlist(vec!["denied".into()])),
++            false,
++            DEFAULT_AMBIENT_MAX_BYTES,
++        );
++        assert_eq!(
++            empty,
++            AmbientCatalog {
++                ambient: String::new(),
++                truncated: false,
++            }
++        );
++
++        let index = render_ambient(full.ambient.len() - 1);
++        assert!(index.truncated);
++        assert_eq!(
++            index.ambient,
++            "// tools.alpha — Café service: echo\n// tools.zulu — Café service: echo\n"
++        );
++        for limit in 0..index.ambient.len() {
++            let small = render_ambient(limit);
++            assert!(small.truncated && small.ambient.len() <= limit);
++            assert!(
++                small.ambient.is_empty()
++                    || small.ambient == "// tools.alpha — Café service: echo\n"
++            );
++        }
++    }
++
++    #[test]
++    fn repository_connectors_emit_valid_dts_and_respect_default_budget() {
++        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
++        let catalog = Catalog::load(&[root], true).unwrap();
++        for connector in catalog.connectors.values() {
++            let text = &connector.ambient_declarations;
++            let allocator = Allocator::default();
++            let parsed = Parser::new(&allocator, text, SourceType::d_ts()).parse();
++            assert!(
++                parsed.diagnostics.is_empty(),
++                "{} failed .d.ts parse:\n{}\n{}",
++                connector.name,
++                text,
++                render(parsed.diagnostics, text)
++            );
++        }
++
++        // Full unrestricted repository catalog (~97 connectors) falls back to compact index.
++        let all = catalog.ambient(None, false, DEFAULT_AMBIENT_MAX_BYTES);
++        assert!(
++            all.truncated,
++            "unrestricted catalog should truncate to index"
++        );
++        assert!(all.ambient.len() <= DEFAULT_AMBIENT_MAX_BYTES);
++
++        // Stratified 28-connector subset fits in full-signature mode and parses as one `.d.ts`.
++        let mut by_fns: Vec<&Connector> = catalog.connectors.values().collect();
++        by_fns.sort_by_key(|c| (c.functions.len(), &c.name));
++        let sample: Vec<String> = by_fns[1..]
++            .iter()
++            .step_by(3)
++            .take(28)
++            .map(|c| c.name.clone())
++            .collect();
++        assert_eq!(sample.len(), 28);
++        let policy = Policy::from_allowlist(sample);
++        let subset = catalog.ambient(Some(&policy), false, DEFAULT_AMBIENT_MAX_BYTES);
++        assert!(
++            !subset.truncated,
++            "28 stratified connectors should fit in DEFAULT_AMBIENT_MAX_BYTES ({} bytes)",
++            subset.ambient.len()
++        );
++        let allocator = Allocator::default();
++        let parsed = Parser::new(&allocator, &subset.ambient, SourceType::d_ts()).parse();
++        assert!(
++            parsed.diagnostics.is_empty(),
++            "combined .d.ts failed parse:\n{}",
++            render(parsed.diagnostics, &subset.ambient)
++        );
++    }
+ }
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index c71a567868f085beab79f77f9e34e4ede9b6991f..bada69fa9aa1d112757e290de9b7b19be0bbc3ab 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -30,8 +30,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
+ use centaur_codemode_protocol::{
+     token::{TurnClaims, TurnTokenVerifier, bearer},
+     wire::{
+-        EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
+-        SEARCH_PATH, SearchRequest,
++        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH,
++        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+     },
+ };
+ use serde_json::{Value, json};
+@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
+ use tokio::sync::Semaphore;
+ 
+ use crate::{
+-    catalog::{Policy, connector_brief},
++    catalog::{DEFAULT_AMBIENT_MAX_BYTES, Policy, connector_brief},
+     engine::{Egress, Engine, ExecRequest, permissions_data, turn_context},
+     files::Files,
+     search,
+@@ -112,6 +112,7 @@ pub fn router(engine: Engine, config: Config) -> Router {
+         )
+         .route(SEARCH_PATH, post(search_tools))
+         .route(LOAD_PATH, post(load))
++        .route(AMBIENT_PATH, get(ambient))
+         // Before any body is read: nothing runs without a valid turn token.
+         .route_layer(middleware::from_fn_with_state(state.clone(), require_turn))
+         .route("/healthz", get(healthz))
+@@ -428,6 +429,29 @@ async fn load(
+     .into_response()
+ }
+ 
++async fn ambient(State(state): State<AppState>, Extension(turn): Extension<Turn>) -> Response {
++    let policy = policy(&turn.claims);
++    let catalog = state.engine.catalog();
++    let snapshot = catalog.ambient(
++        Some(&policy),
++        turn.claims.as_of.is_some(),
++        DEFAULT_AMBIENT_MAX_BYTES,
++    );
++    tracing::info!(
++        route = AMBIENT_PATH,
++        principal = %turn.claims.sub,
++        bytes = snapshot.ambient.len(),
++        truncated = snapshot.truncated,
++        "request"
++    );
++    Json(AmbientResponse {
++        catalog_revision: catalog.revision.clone(),
++        ambient: snapshot.ambient,
++        truncated: snapshot.truncated,
++    })
++    .into_response()
++}
++
+ impl AppState {
+     /// The turn's egress clients, built once per token.
+     fn egress_for(&self, turn: &Turn) -> eyre::Result<Egress> {
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index cc45495e18adc1b4471eeb144b13214def52c0cb..26e302248a086486b9a1ad16fe7b42460608e9fc 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -12,8 +12,9 @@ use axum::{
+     http::{Method, StatusCode},
+     response::IntoResponse,
+ };
+-use centaur_codemode_protocol::token::{
+-    ToolPolicy, TurnGrant, TurnTokenSigner, TurnTokenVerifier, testing,
++use centaur_codemode_protocol::{
++    token::{ToolPolicy, TurnGrant, TurnTokenSigner, TurnTokenVerifier, testing},
++    wire::{AMBIENT_PATH, AmbientResponse},
+ };
+ use serde_json::{Value, json};
+ 
+@@ -129,12 +130,12 @@ async fn executor() -> Fixture {
+ 
+ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
+     let dir = tempfile::tempdir().unwrap();
+-    for (name, source) in [("demo", CONNECTOR), ("other", OTHER)] {
++    for (name, source, as_of) in [("demo", CONNECTOR, true), ("other", OTHER, false)] {
+         let connector = dir.path().join("connectors").join(name);
+         std::fs::create_dir_all(&connector).unwrap();
+         std::fs::write(
+             connector.join("connector.toml"),
+-            format!("description = \"{name} connector\"\n"),
++            format!("description = \"{name} connector\"\nas_of = {as_of}\n"),
+         )
+         .unwrap();
+         std::fs::write(connector.join("index.ts"), source).unwrap();
+@@ -170,12 +171,13 @@ impl Fixture {
+         self.turn_token(principal, None, tools, "exe_1")
+     }
+ 
+-    fn turn_token(
++    fn turn_token_with_as_of(
+         &self,
+         principal: &str,
+         requester: Option<&str>,
+         tools: ToolPolicy,
+         execution: &str,
++        as_of: Option<&str>,
+     ) -> String {
+         let now = std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+@@ -190,7 +192,7 @@ impl Fixture {
+                     thread_key: format!("slack:T1:C1:{principal}"),
+                     execution_id: execution.to_owned(),
+                     tools,
+-                    as_of: None,
++                    as_of: as_of.map(str::to_owned),
+                 },
+                 now,
+             )
+@@ -198,6 +200,26 @@ impl Fixture {
+             .0
+     }
+ 
++    fn turn_token(
++        &self,
++        principal: &str,
++        requester: Option<&str>,
++        tools: ToolPolicy,
++        execution: &str,
++    ) -> String {
++        self.turn_token_with_as_of(principal, requester, tools, execution, None)
++    }
++
++    async fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
++        let mut request = reqwest::Client::new().get(format!("{}{path}", self.url));
++        if let Some(token) = token {
++            request = request.bearer_auth(token);
++        }
++        let response = request.send().await.unwrap();
++        let status = response.status().as_u16();
++        (status, response.json().await.unwrap_or(Value::Null))
++    }
++
+     async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (u16, Value) {
+         let mut request = reqwest::Client::new()
+             .post(format!("{}{path}", self.url))
+@@ -259,6 +281,10 @@ async fn nothing_runs_without_a_valid_turn_token() {
+             assert_eq!(status, 401, "{path} {token:?}");
+         }
+     }
++    for token in [None, Some("not-a-token"), Some(forged.as_str())] {
++        let (status, _) = fx.get(AMBIENT_PATH, token).await;
++        assert_eq!(status, 401, "{AMBIENT_PATH} {token:?}");
++    }
+     assert!(fx.seen().is_empty(), "nothing reached the proxy");
+ }
+ 
+@@ -600,3 +626,97 @@ async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
+     assert_eq!(reply["ok"], false);
+     assert!(reply["preview"].is_null());
+ }
++
++#[tokio::test]
++async fn ambient_enforces_turn_policy_deployment_policy_and_as_of() {
++    let fx = executor_with_policy(ToolPolicy {
++        allowlist: Some(vec!["demo".to_owned(), "other".to_owned()]),
++        blocklist: None,
++    })
++    .await;
++
++    let all_token = fx.token("prn_all", ToolPolicy::default());
++    let (status, raw) = fx.get(AMBIENT_PATH, Some(&all_token)).await;
++    assert_eq!(status, 200, "{raw}");
++    let all: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert!(!all.truncated);
++    assert_eq!(all.catalog_revision, fx.engine.catalog().revision);
++    let demo_idx = all.ambient.find("// tools.demo — demo connector").unwrap();
++    let other_idx = all
++        .ambient
++        .find("// tools.other — other connector")
++        .unwrap();
++    assert!(demo_idx < other_idx, "{}", all.ambient);
++    assert!(
++        all.ambient.contains("function get(args:{url:string;})"),
++        "{}",
++        all.ambient
++    );
++    assert!(
++        all.ambient.contains("function ping(args:{})"),
++        "{}",
++        all.ambient
++    );
++
++    let block_other = fx.token(
++        "prn_block",
++        ToolPolicy {
++            allowlist: None,
++            blocklist: Some(vec!["other".to_owned()]),
++        },
++    );
++    let (status, raw) = fx.get(AMBIENT_PATH, Some(&block_other)).await;
++    assert_eq!(status, 200);
++    let filtered: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert!(filtered.ambient.contains("tools.demo"));
++    assert!(!filtered.ambient.contains("tools.other"));
++
++    let only_other = fx.token(
++        "prn_only_other",
++        ToolPolicy::from_allowlist(vec!["other".to_owned()]),
++    );
++    let (status, raw) = fx.get(AMBIENT_PATH, Some(&only_other)).await;
++    assert_eq!(status, 200);
++    let only_other_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert!(!only_other_resp.ambient.contains("tools.demo"));
++    assert!(only_other_resp.ambient.contains("tools.other"));
++
++    let cutoff_token = fx.turn_token_with_as_of(
++        "prn_cutoff",
++        None,
++        ToolPolicy::default(),
++        "exe_cutoff",
++        Some("2025-06-15T00:00:00Z"),
++    );
++    let (status, raw) = fx.get(AMBIENT_PATH, Some(&cutoff_token)).await;
++    assert_eq!(status, 200);
++    let cutoff_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert!(cutoff_resp.ambient.contains("tools.demo"));
++    assert!(!cutoff_resp.ambient.contains("tools.other"));
++
++    let disjoint_cutoff = fx.turn_token_with_as_of(
++        "prn_empty",
++        None,
++        ToolPolicy::from_allowlist(vec!["other".to_owned()]),
++        "exe_empty",
++        Some("2025-06-15T00:00:00Z"),
++    );
++    let (status, raw) = fx.get(AMBIENT_PATH, Some(&disjoint_cutoff)).await;
++    assert_eq!(status, 200);
++    let empty_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert_eq!(empty_resp.ambient, "");
++    assert!(!empty_resp.truncated);
++
++    // Deployment policy cannot be widened by turn token.
++    let narrow_fx = executor_with_policy(ToolPolicy::from_allowlist(vec!["demo".to_owned()])).await;
++    let widen_attempt = narrow_fx.token(
++        "prn_widen",
++        ToolPolicy::from_allowlist(vec!["demo".to_owned(), "other".to_owned()]),
++    );
++    let (status, raw) = narrow_fx.get(AMBIENT_PATH, Some(&widen_attempt)).await;
++    assert_eq!(status, 200);
++    let narrow_resp: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert!(narrow_resp.ambient.contains("tools.demo"));
++    assert!(!narrow_resp.ambient.contains("tools.other"));
++    assert!(fx.seen().is_empty());
++}

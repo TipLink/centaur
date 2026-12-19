@@ -148,7 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             anthropic_base_url: args.anthropic_base_url,
             anthropic_auth_mode: args.anthropic_auth_mode,
             gemini_base_url: args.gemini_base_url,
-            code_mode,
+            code_mode: code_mode.clone(),
             hands,
             activity_events,
             tracer: telemetry.tracer("centaur-brain"),
@@ -162,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     axum::serve(
         listener,
         server::router(server::AppState {
+            code_mode,
             commands,
             sessions,
             allowed_slack_channels: args.allowed_slack_channels,
