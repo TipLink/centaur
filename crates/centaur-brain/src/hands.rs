@@ -50,7 +50,7 @@ const LEASES_PATH: &str = "/api/hands/leases";
 
 const UNAVAILABLE: &str = "Hands are not available for this turn.";
 const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
-const AT_CAPACITY: &str = "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand.";
+const AT_CAPACITY: &str = "Hand pool is currently at capacity; do not retry in this turn—inform the user or continue without a hand.";
 const NOT_READY: &str = "Hand is not ready yet; do not retry more than once in this turn.";
 const THREAD_BUSY: &str =
     "Another checkout is already claiming this thread's hand; do not retry immediately.";
@@ -70,7 +70,7 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory into the hand's workspace (returns `{ path, bytes }`).
 |Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
 |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
-|Environment: `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, `ffmpeg`, and common headless libs are available. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
+|Environment: `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, python3-pil (no ImageMagick/convert), `ffmpeg`, and common headless libs are available. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
 |A cell may run for 10 minutes and one hand call for 5. For builds, tests, installs, and anything else that may take more than a minute, either use `job_start` + `job_wait` in one cell, or pass `yield_time_ms` (at most 30000) and poll `write_stdin({ session_id, chars: "", yield_time_ms: 30000 })` inside a `while` loop in the same JS cell until `exit_code` is returned—never burn separate LLM turns per 30s tick, and never block one call for minutes.
 |The hand inherits no credentials from this conversation. Use authorized Code Mode connectors for authenticated work. Never put tokens in hand commands or files."#;
 
@@ -329,7 +329,7 @@ fn checkout_text(lease: &Lease) -> String {
         .map(|expires_at| format!(" (expires: {expires_at})"))
         .unwrap_or_default();
     format!(
-        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`, `pull_file`, `push_file`. `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, `ffmpeg`, and common headless libs are available.",
+        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`, `pull_file`, `push_file`. `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, python3-pil (no ImageMagick/convert), `ffmpeg`, and common headless libs are available.",
         lease.hand_id
     )
 }
@@ -652,6 +652,14 @@ pub(crate) mod tests {
             .await,
             AT_CAPACITY
         );
+        assert!(
+            AT_CAPACITY.contains("do not retry in this turn"),
+            "{AT_CAPACITY}"
+        );
+        assert!(
+            !AT_CAPACITY.contains("do not retry immediately"),
+            "{AT_CAPACITY}"
+        );
         assert_eq!(
             checkout_with_status(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -715,6 +723,7 @@ pub(crate) mod tests {
                 && INSTRUCTIONS.contains("pnpm")
                 && INSTRUCTIONS.contains("python")
                 && INSTRUCTIONS.contains("uv")
+                && INSTRUCTIONS.contains("python3-pil (no ImageMagick/convert)")
                 && INSTRUCTIONS.contains("ffmpeg"),
             "{INSTRUCTIONS}"
         );
@@ -740,7 +749,8 @@ pub(crate) mod tests {
         assert!(
             text.contains("/home/agent/github")
                 && text.contains("repoCache")
-                && text.contains("/home/agent/workspace"),
+                && text.contains("/home/agent/workspace")
+                && text.contains("python3-pil (no ImageMagick/convert)"),
             "{text}"
         );
     }
