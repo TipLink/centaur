@@ -51,6 +51,7 @@ fn definitions(
     images: bool,
     credential_selector: bool,
     with_subagents: bool,
+    with_user_input: bool,
 ) -> Vec<nanocode::oai::ToolDefinition> {
     // Match the SDK's direct-tool order and canonicalization in both the Lite
     // inventory and ordinary requests.
@@ -63,6 +64,9 @@ fn definitions(
     }
     if with_hand {
         specs.push(crate::hands::checkout_spec());
+    }
+    if with_user_input {
+        specs.push(crate::user_input::spec());
     }
     let mut defs: Vec<nanocode::oai::ToolDefinition> = specs
         .into_iter()
@@ -106,12 +110,19 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     let with_hand = has(crate::hands::CHECKOUT);
     let saved_images = has(crate::images::GENERATE);
     let with_subagents = has("spawn_agent");
+    let with_user_input = has(crate::user_input::NAME);
     let credential_selector = declared.is_some_and(|items| {
         items.iter().any(|t| {
             t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
         })
     });
-    let functions = definitions(with_hand, saved_images, credential_selector, with_subagents);
+    let functions = definitions(
+        with_hand,
+        saved_images,
+        credential_selector,
+        with_subagents,
+        with_user_input,
+    );
     let inventory = json!({
         "id": received["id"], "type": "additional_tools", "role": "developer",
         "tools": [{"type":"namespace", "name":"functions", "description":"", "tools":functions}]
@@ -144,7 +155,13 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     let functions = if saved_images == images {
         functions
     } else {
-        definitions(with_hand, images, credential_selector, with_subagents)
+        definitions(
+            with_hand,
+            images,
+            credential_selector,
+            with_subagents,
+            with_user_input,
+        )
     };
     let parallel = RawValue::from_string("true".into())?;
     let tools = to_raw_value(&functions)?;
@@ -171,14 +188,28 @@ mod tests {
             for images in [false, true] {
                 for credential_selector in [false, true] {
                     for with_subagents in [false, true] {
-                        check_wire(with_hand, images, credential_selector, with_subagents);
+                        for with_user_input in [false, true] {
+                            check_wire(
+                                with_hand,
+                                images,
+                                credential_selector,
+                                with_subagents,
+                                with_user_input,
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    fn check_wire(with_hand: bool, images: bool, credential_selector: bool, with_subagents: bool) {
+    fn check_wire(
+        with_hand: bool,
+        images: bool,
+        credential_selector: bool,
+        with_subagents: bool,
+        with_user_input: bool,
+    ) {
         let mut cfg = ModelConfig::for_sim(Model::Astra63);
         cfg.responses_transport = ResponsesTransport::Https;
         cfg.store_responses = false;
@@ -190,6 +221,7 @@ mod tests {
             images,
             credential_selector,
             with_subagents,
+            with_user_input,
         ));
         inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
         let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
@@ -237,7 +269,10 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), expected);
         assert_eq!(
             expected["tools"].as_array().unwrap().len(),
-            4 + usize::from(with_hand) + usize::from(images) + if with_subagents { 8 } else { 0 }
+            4 + usize::from(with_hand)
+                + usize::from(images)
+                + usize::from(with_user_input)
+                + if with_subagents { 8 } else { 0 }
         );
         // A resumed SDK session can retain the previous release's tool declarations.
         // Only the active brain decides whether pictures are available for this request.
@@ -248,6 +283,7 @@ mod tests {
             !images,
             credential_selector,
             with_subagents,
+            with_user_input,
         ));
         let body = crate::worker::astra_body(raw.as_bytes(), false, (!images).then_some(&mut view))
             .unwrap()
@@ -434,6 +470,12 @@ mod tests {
                     checkout.description,
                     checkout.input_schema,
                 )));
+                let ask = crate::user_input::spec();
+                tools = tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                    ask.name,
+                    ask.description,
+                    ask.input_schema,
+                )));
                 let model: ModelSelection = "gpt-6.3-astra".parse().unwrap();
                 let runtime = Nanocode::builder()
                     .openai(
@@ -501,6 +543,7 @@ mod tests {
                     assert!(tool_names.contains(&"spawn_agent"));
                     assert!(tool_names.contains(&"centaur_generate_image"));
                     assert!(tool_names.contains(&"centaur_hand_checkout"));
+                    assert!(tool_names.contains(&crate::user_input::NAME));
                     converted_tools.push(serde_json::to_vec(&ordinary_json["tools"]).unwrap());
                     cache_keys.push(ordinary_json["prompt_cache_key"].clone());
                 }

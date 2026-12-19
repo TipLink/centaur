@@ -634,6 +634,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nanocode_question_routes_proxy_to_the_signed_thread_and_preserve_statuses() {
+        use axum::{
+            Json,
+            extract::{Path, Request as AxumRequest},
+            middleware::{self, Next},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use centaur_codemode_protocol::token::{
+            TurnTokenSigner, TurnTokenVerifier, bearer, testing::pair,
+        };
+        use centaur_session_runtime::{BrainClient, SessionRuntime};
+        let Some((store, _)) = test_session("question-proxy").await else {
+            return;
+        };
+        let key =
+            centaur_session_core::ThreadKey::parse(format!("slack:C123:{}", uuid::Uuid::new_v4()))
+                .unwrap();
+        store
+            .create_or_get_session(
+                &key,
+                &centaur_session_core::HarnessType::Nanocode,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let (pem, public) = pair();
+        let verifier = Arc::new(TurnTokenVerifier::from_pem(public.as_bytes()).unwrap());
+        let request = json!({
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "execution_id": "exe",
+            "requester_user_id": "U1",
+            "questions": [{
+                "id": "x",
+                "question": "Choose",
+                "header": "",
+                "options": [],
+                "multiSelect": false,
+                "allowOther": true
+            }],
+            "status": "pending"
+        });
+        let one = request.clone();
+        let many = json!({"requests": [request]});
+        let answer = json!({"execution_id": "exe", "responder_user_id": "U1", "answers": {"x": {"answers": ["yes"]}}});
+        let expected_answer = answer.clone();
+        let resolved = {
+            let mut q = request.clone();
+            q["status"] = json!("resolved");
+            q["answers"] = answer["answers"].clone();
+            q
+        };
+        let expected_key = key.to_string();
+        let brain_router = axum::Router::new()
+            .route(
+                "/v1/threads/{key}/user-input",
+                get(|| async move { Json(many) }),
+            )
+            .route(
+                "/v1/threads/{key}/user-input/{id}",
+                get(|| async move { Json(one) }),
+            )
+            .route(
+                "/v1/threads/{key}/user-input/{id}/answers",
+                post(
+                    move |Path((_key, id)): Path<(String, String)>, Json(body): Json<Value>| async move {
+                        assert_eq!(body, expected_answer);
+                        if id == "11111111-1111-4111-8111-111111111111" {
+                            return Json(resolved).into_response();
+                        }
+                        (
+                            StatusCode::from_u16(id.parse().unwrap()).unwrap(),
+                            Json(json!({"error": "rejected"})),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route_layer(middleware::from_fn(move |req: AxumRequest, next: Next| {
+                let token = req.headers()[header::AUTHORIZATION].to_str().unwrap();
+                verifier
+                    .verify_brain_request(bearer(token).unwrap(), &expected_key)
+                    .unwrap();
+                async move { next.run(req).await }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server =
+            tokio::spawn(async move { axum::serve(listener, brain_router).await.unwrap() });
+        let client = BrainClient::new(
+            url,
+            Arc::new(TurnTokenSigner::from_pem(pem.as_bytes()).unwrap()),
+        )
+        .unwrap();
+        let runtime = SessionRuntime::new(
+            store,
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            TestSessionPrincipalRegistrar,
+        )
+        .with_brain(Some(Arc::new(client)));
+        let app = super::build_router_with_session_runtime(runtime, test_auth_with_slack());
+        let call = async |method: Method, suffix: &str| {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(format!("/api/session/{key}/user-input{suffix}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, "Bearer test-slackbot-key")
+                        .body(Body::from(answer.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            (status, body)
+        };
+        assert_eq!(
+            call(Method::GET, "").await,
+            (StatusCode::OK, json!({"requests": [request]}))
+        );
+        assert_eq!(
+            call(Method::GET, "/11111111-1111-4111-8111-111111111111").await,
+            (StatusCode::OK, request)
+        );
+        assert_eq!(
+            call(Method::POST, "/11111111-1111-4111-8111-111111111111").await,
+            (StatusCode::OK, json!({"ok": true, "status": "resolved"}))
+        );
+        for status in [400, 403, 404, 409] {
+            assert_eq!(
+                call(Method::POST, &format!("/{status}")).await.0.as_u16(),
+                status
+            );
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn user_input_api_errors_preserve_exact_http_statuses() {
+        use axum::response::IntoResponse;
+        use centaur_session_runtime::{BrainError, SessionRuntimeError, UserInputError};
+
+        let cases = [
+            (
+                SessionRuntimeError::BadRequest("missing answer".into()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                SessionRuntimeError::UserInput(UserInputError::Forbidden),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                SessionRuntimeError::UserInput(UserInputError::NotFound),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                SessionRuntimeError::UserInput(UserInputError::Conflict("stale".into())),
+                StatusCode::CONFLICT,
+            ),
+            (
+                SessionRuntimeError::Brain(BrainError::Status {
+                    context: "user input",
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    body: "brain down".into(),
+                }),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ];
+        for (err, expected) in cases {
+            let response = crate::ApiError::from(err).into_response();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn user_input_routes_require_auth_and_preserve_ingress_platform_scope() {
         let body = json!({"execution_id":"exe-test","responder_user_id":"U1",
             "answers":{"project":{"answers":["A"]}}})

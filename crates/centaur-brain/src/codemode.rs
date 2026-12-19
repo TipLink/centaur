@@ -150,6 +150,7 @@ pub fn effects() -> Effects {
         .declare(tools::SEARCH, EffectClass::None)
         .declare(tools::LOAD, EffectClass::None)
         .declare(tools::EXECUTE, EffectClass::External)
+        .declare(crate::user_input::NAME, EffectClass::External)
         .declare("list_agents", EffectClass::None)
         .declare("list_agent_models", EffectClass::None)
         .declare("wait_agent", EffectClass::None)

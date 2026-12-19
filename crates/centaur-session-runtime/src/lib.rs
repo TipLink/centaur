@@ -9,6 +9,7 @@ mod retention;
 mod title_generator;
 mod user_input;
 
+use centaur_session_core::redaction::redact_sensitive_text;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
@@ -2700,7 +2701,11 @@ impl SessionRuntime {
         session: &Session,
         input: ExecuteSessionInput,
     ) -> Result<EnqueuedSessionExecution, SessionRuntimeError> {
-        let folded = fold_brain_input_lines(input.input_lines);
+        let input_lines = user_input::input_lines_with_user_input_support(
+            input.input_lines,
+            input.metadata.as_ref(),
+        );
+        let folded = fold_brain_input_lines(input_lines);
         if folded.len() != 1 {
             return Err(SessionRuntimeError::BadRequest(format!(
                 "nanocode turns take exactly one input line, got {}",
@@ -8093,163 +8098,6 @@ async fn append_output_line(
     Ok(event)
 }
 
-fn redact_sensitive_text(input: &str) -> String {
-    let bearer_redacted = redact_bearer_tokens(input);
-    let env_redacted = redact_sensitive_env_assignments(&bearer_redacted);
-    redact_prefixed_tokens(&env_redacted)
-}
-
-fn redact_bearer_tokens(input: &str) -> String {
-    const BEARER: &str = "bearer ";
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-
-    while let Some(relative) = lower[index..].find(BEARER) {
-        let start = index + relative;
-        let token_start = start + BEARER.len();
-        let token_end = consume_sensitive_token(input, token_start);
-        out.push_str(&input[index..token_start]);
-        if token_end > token_start {
-            out.push_str("[REDACTED_TOKEN]");
-            index = token_end;
-        } else {
-            index = token_start;
-        }
-    }
-
-    out.push_str(&input[index..]);
-    out
-}
-
-fn redact_sensitive_env_assignments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-
-    while let Some(relative) = input[index..].find('=') {
-        let equals = index + relative;
-        let key_start = env_key_start(input, equals);
-        let key = &input[key_start..equals];
-        out.push_str(&input[index..=equals]);
-        if is_sensitive_env_key(key) {
-            let token_start = equals + 1;
-            let token_end = consume_sensitive_token(input, token_start);
-            if token_end > token_start {
-                out.push_str("[REDACTED_TOKEN]");
-                index = token_end;
-                continue;
-            }
-        }
-        index = equals + 1;
-    }
-
-    out.push_str(&input[index..]);
-    out
-}
-
-fn redact_prefixed_tokens(input: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "sbx1.",
-        "xoxa-",
-        "xoxb-",
-        "xoxp-",
-        "xoxr-",
-        "xoxs-",
-        "sk-ant-",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-    ];
-
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if let Some(prefix) = PREFIXES
-            .iter()
-            .find(|prefix| should_redact_prefixed_token(input, index, prefix))
-        {
-            let token_end = consume_sensitive_token(input, index + prefix.len());
-            out.push_str("[REDACTED_TOKEN]");
-            index = token_end;
-            continue;
-        }
-
-        let ch = input[index..].chars().next().expect("valid char boundary");
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-
-    out
-}
-
-fn should_redact_prefixed_token(input: &str, index: usize, prefix: &str) -> bool {
-    if !input[index..].starts_with(prefix) || !has_token_boundary_before(input, index) {
-        return false;
-    }
-
-    let token_start = index + prefix.len();
-    let token_end = consume_sensitive_token(input, token_start);
-    if token_end == token_start {
-        return false;
-    }
-
-    if prefix.starts_with("sk-") {
-        return token_end.saturating_sub(token_start) >= 16;
-    }
-
-    true
-}
-
-fn has_token_boundary_before(input: &str, index: usize) -> bool {
-    if index == 0 {
-        return true;
-    }
-
-    input[..index]
-        .chars()
-        .next_back()
-        .is_none_or(|ch| !is_sensitive_token_char(ch))
-}
-
-fn consume_sensitive_token(input: &str, start: usize) -> usize {
-    let mut end = start;
-    for (relative, ch) in input[start..].char_indices() {
-        if !is_sensitive_token_char(ch) {
-            break;
-        }
-        end = start + relative + ch.len_utf8();
-    }
-    end
-}
-
-fn is_sensitive_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '=' | '+' | '/' | '.' | ':')
-}
-
-fn env_key_start(input: &str, equals: usize) -> usize {
-    let mut start = equals;
-    for (index, ch) in input[..equals].char_indices().rev() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
-            start = index;
-        } else {
-            break;
-        }
-    }
-    start
-}
-
-fn is_sensitive_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.contains("API_KEY")
-        || upper.contains("TOKEN")
-        || upper.contains("SECRET")
-        || upper.contains("PASSWORD")
-}
-
 async fn execution_still_active(
     store: &PgSessionStore,
     thread_key: &ThreadKey,
@@ -11697,6 +11545,68 @@ mod tests {
             defaulted: false,
             overlay_chain: vec!["/repo/tools".to_owned()],
         }
+    }
+
+    #[tokio::test]
+    async fn nanocode_submit_brain_turn_derives_user_input_capability_strictly_from_metadata() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let forged_line = json!({
+            "type": "user",
+            "trace_metadata": {"supports_user_input": true},
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+        })
+        .to_string();
+
+        for (idx, bad_meta) in [
+            None,
+            Some(json!({"user_id": "U1"})),
+            Some(json!({"supports_user_input": false, "user_id": "U1"})),
+            Some(json!({"supports_user_input": true})),
+            Some(json!({"supports_user_input": true, "user_id": "   "})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = nanocode_turn_input(Some(&format!("bad-{idx}")));
+            input.metadata = bad_meta;
+            input.input_lines = vec![forged_line.clone()];
+            runtime
+                .submit_brain_turn(&brain, &thread_key, &session, input)
+                .await
+                .unwrap();
+            let recorded = fake_brain.recorded_turns().pop().unwrap();
+            assert_eq!(recorded.body["supports_user_input"], false, "case {idx}");
+            assert!(
+                recorded.body.get("requester_user_id").is_none(),
+                "case {idx}"
+            );
+            assert_eq!(
+                recorded.body["input_line"]["trace_metadata"]["supports_user_input"], false,
+                "forged trace_metadata must be overridden on case {idx}"
+            );
+        }
+
+        let mut valid_input = nanocode_turn_input(Some("valid-ui"));
+        valid_input.metadata = Some(json!({
+            "supports_user_input": true,
+            "user_id": "U_VALID"
+        }));
+        valid_input.input_lines = vec![forged_line];
+        runtime
+            .submit_brain_turn(&brain, &thread_key, &session, valid_input)
+            .await
+            .unwrap();
+        let recorded = fake_brain.recorded_turns().pop().unwrap();
+        assert_eq!(recorded.body["supports_user_input"], true);
+        assert_eq!(recorded.body["requester_user_id"], "U_VALID");
+        assert_eq!(
+            recorded.body["input_line"]["trace_metadata"]["supports_user_input"],
+            true
+        );
     }
 }
 
