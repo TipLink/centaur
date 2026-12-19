@@ -119,11 +119,13 @@ jobs:
             '^Cargo\.(toml|lock)$' \
             '^\.config/nextest\.toml$' \
             '^\.github/nextest\.toml$' \
+            '^\.github/nextest-standalone\.toml$' \
             '^crates/harness-server/' \
             '^crates/harness-server-conformance/' \
             '^\.github/actions/setup-rust-ci/' \
             '^\.github/workflows/ci\.yml$'
           set_output chart_renderer_checks \
+            '^\.github/nextest-standalone\.toml$' \
             '^crates/centaur-chart-renderer/' \
             '^services/chart-renderer/'
           set_output company_context_checks \
@@ -343,7 +345,7 @@ jobs:
 
       - name: Test
         working-directory: crates/harness-server-conformance
-        run: cargo nextest run --config-file "${{ github.workspace }}/.github/nextest.toml" --locked
+        run: cargo nextest run --config-file "${{ github.workspace }}/.github/nextest-standalone.toml" --locked
 
       - name: Stop sccache and show stats
         if: ${{ always() }}
@@ -381,7 +383,7 @@ jobs:
 
       - name: Test
         working-directory: crates/centaur-chart-renderer
-        run: cargo nextest run --config-file "${{ github.workspace }}/.github/nextest.toml" --locked
+        run: cargo nextest run --config-file "${{ github.workspace }}/.github/nextest-standalone.toml" --locked
 
       - name: Stop sccache and show stats
         if: ${{ always() }}
