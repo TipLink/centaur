@@ -34,6 +34,10 @@ pub enum ApiError {
     ServiceUnavailable(String),
     #[error("all hands are in use")]
     HandPoolAtCapacity,
+    #[error("hand is not ready yet: {0}")]
+    HandNotReady(String),
+    #[error("another checkout is claiming this thread's hand")]
+    HandThreadBusy,
     /// Server-side misconfiguration or invariant failure. The message is
     /// logged but never returned to the client.
     #[error("{0}")]
@@ -54,11 +58,9 @@ impl From<centaur_hands::HandsError> for ApiError {
             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
             centaur_hands::HandsError::Capacity => Self::HandPoolAtCapacity,
-            centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
+            centaur_hands::HandsError::NotReady(message) => Self::HandNotReady(message),
             centaur_hands::HandsError::Backend(message) => Self::Internal(message),
-            centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(
-                "another checkout is claiming this thread's hand".to_owned(),
-            ),
+            centaur_hands::HandsError::ThreadBusy => Self::HandThreadBusy,
         }
     }
 }
@@ -80,9 +82,10 @@ impl IntoResponse for ApiError {
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::ServiceUnavailable(_) | Self::HandPoolAtCapacity => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::ServiceUnavailable(_)
+            | Self::HandPoolAtCapacity
+            | Self::HandNotReady(_)
+            | Self::HandThreadBusy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Runtime(SessionRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
             Self::Runtime(SessionRuntimeError::UserInput(UserInputError::NotFound)) => {
                 StatusCode::NOT_FOUND
@@ -131,31 +134,53 @@ impl IntoResponse for ApiError {
         };
         // 5xx error details are server-side faults: log them for operators but
         // never echo internals (SQL text, hostnames, config refs) to clients.
-        // `HandPoolAtCapacity` carries a fixed, safe operational message so the
-        // brain can distinguish pool saturation from an opaque internal error.
-        let message = if matches!(&self, Self::HandPoolAtCapacity) {
-            tracing::warn!(
-                status = status.as_u16(),
-                error = %self,
-                "Hand pool at capacity"
-            );
-            self.to_string()
-        } else if status.is_server_error() {
-            tracing::error!(
-                status = status.as_u16(),
-                error = %error_chain(&self),
-                "API request failed"
-            );
-            "internal server error".to_owned()
-        } else {
-            self.to_string()
+        // Hand-lease 503 states carry fixed, safe operational messages so the
+        // brain can distinguish capacity exhaustion, startup readiness, and
+        // concurrent thread checkouts from an opaque internal error.
+        let message = match &self {
+            Self::HandPoolAtCapacity => {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    error = %self,
+                    "Hand pool at capacity"
+                );
+                "all hands are in use".to_owned()
+            }
+            Self::HandNotReady(_) => {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    error = %self,
+                    "Hand is not ready"
+                );
+                "hand is not ready yet".to_owned()
+            }
+            Self::HandThreadBusy => {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    error = %self,
+                    "Hand checkout already in progress for thread"
+                );
+                "another checkout is claiming this thread's hand".to_owned()
+            }
+            _ if status.is_server_error() => {
+                tracing::error!(
+                    status = status.as_u16(),
+                    error = %error_chain(&self),
+                    "API request failed"
+                );
+                "internal server error".to_owned()
+            }
+            _ => self.to_string(),
         };
         let mut body = json!({
             "ok": false,
             "error": message,
         });
-        if matches!(&self, Self::HandPoolAtCapacity) {
-            body["code"] = json!("hand_pool_at_capacity");
+        match &self {
+            Self::HandPoolAtCapacity => body["code"] = json!("hand_pool_at_capacity"),
+            Self::HandNotReady(_) => body["code"] = json!("hand_not_ready"),
+            Self::HandThreadBusy => body["code"] = json!("hand_thread_busy"),
+            _ => {}
         }
         if matches!(&self, Self::SlackUploadUnconfirmed) {
             body["code"] = json!("slack_upload_unconfirmed");
@@ -323,24 +348,51 @@ mod tests {
 
     #[tokio::test]
     async fn hand_pool_capacity_is_service_unavailable_with_distinct_error() {
-        let response = ApiError::from(centaur_hands::HandsError::Capacity).into_response();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("read response body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
+        async fn decode(error: ApiError) -> (StatusCode, serde_json::Value) {
+            let response = error.into_response();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read response body");
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).expect("decode response body");
+            (status, body)
+        }
+
+        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::Capacity)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["code"], json!("hand_pool_at_capacity"));
         assert_eq!(body["error"], json!("all hands are in use"));
 
-        let backend = ApiError::from(centaur_hands::HandsError::Backend(
-            "secret kube details".to_owned(),
+        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::NotReady(
+            "secret pod kube error".to_owned(),
+        )))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], json!("hand_not_ready"));
+        assert_eq!(body["error"], json!("hand is not ready yet"));
+
+        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::ThreadBusy)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], json!("hand_thread_busy"));
+        assert_eq!(
+            body["error"],
+            json!("another checkout is claiming this thread's hand")
+        );
+
+        let (status, body) = decode(ApiError::ServiceUnavailable(
+            "CENTAUR_JWT_SIGNING_SECRET is not configured".to_owned(),
         ))
-        .into_response();
-        assert_eq!(backend.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body = to_bytes(backend.into_body(), usize::MAX)
-            .await
-            .expect("read response body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], json!("internal server error"));
+        assert!(body.get("code").is_none());
+
+        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::Backend(
+            "secret kube details".to_owned(),
+        )))
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["error"], json!("internal server error"));
         assert!(body.get("code").is_none());
     }

@@ -18,7 +18,11 @@ use centaur_codemode_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::{catalog::Catalog, engine::Engine, executor};
+use crate::{
+    catalog::{Catalog, DEFAULT_AMBIENT_MAX_BYTES},
+    engine::Engine,
+    executor,
+};
 
 const CONNECTOR: &str = r#"
 import type { Ctx } from "../centaur";
@@ -129,6 +133,13 @@ async fn executor() -> Fixture {
 }
 
 async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
+    executor_with_policy_and_ambient_cap(policy, DEFAULT_AMBIENT_MAX_BYTES).await
+}
+
+async fn executor_with_policy_and_ambient_cap(
+    policy: ToolPolicy,
+    ambient_max_bytes: usize,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     for (name, source, as_of, mcp_only) in [
         ("demo", CONNECTOR, true, false),
@@ -156,6 +167,7 @@ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
             proxy_url: proxy,
             console_url: Some("http://console.test".to_owned()),
             max_cells: 4,
+            ambient_max_bytes,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -645,12 +657,14 @@ async fn ambient_enforces_turn_policy_deployment_policy_and_as_of() {
     let all: AmbientResponse = serde_json::from_value(raw).unwrap();
     assert!(!all.truncated);
     assert_eq!(all.catalog_revision, fx.engine.catalog().revision);
-    let demo_idx = all.ambient.find("// tools.demo — demo connector").unwrap();
-    let other_idx = all
-        .ambient
-        .find("// tools.other — other connector")
-        .unwrap();
+    let demo_idx = all.ambient.find("declare module \"tools.demo\"").unwrap();
+    let other_idx = all.ambient.find("declare module \"tools.other\"").unwrap();
     assert!(demo_idx < other_idx, "{}", all.ambient);
+    assert!(
+        !all.ambient.contains("demo connector"),
+        "full-signature ambient output should omit verbose connector descriptions: {}",
+        all.ambient
+    );
     assert!(
         all.ambient.contains("function get(args:{url:string;})"),
         "{}",
@@ -761,6 +775,7 @@ async fn ambient_excludes_mcp_only_connectors_from_brain_prompts() {
             proxy_url: "http://127.0.0.1:1".to_owned(),
             console_url: None,
             max_cells: 1,
+            ambient_max_bytes: DEFAULT_AMBIENT_MAX_BYTES,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -796,4 +811,24 @@ async fn ambient_excludes_mcp_only_connectors_from_brain_prompts() {
         .unwrap();
     assert!(resp.ambient.contains("tools.demo"));
     assert!(!resp.ambient.contains("centaur_subagents"));
+}
+
+#[tokio::test]
+async fn ambient_respects_configured_max_bytes_override() {
+    // Cap large enough for the compact index lines, smaller than full signatures.
+    let fx = executor_with_policy_and_ambient_cap(ToolPolicy::default(), 160).await;
+    let token = fx.token("prn_small_cap", ToolPolicy::default());
+    let (status, raw) = fx.get(AMBIENT_PATH, Some(&token)).await;
+    assert_eq!(status, 200, "{raw}");
+    let resp: AmbientResponse = serde_json::from_value(raw).unwrap();
+    assert!(
+        resp.truncated,
+        "small cap must trigger truncated index mode"
+    );
+    assert!(resp.ambient.len() <= 160, "{}", resp.ambient);
+    assert!(
+        resp.ambient.contains("// tools.demo — demo connector:"),
+        "truncated index mode must preserve connector descriptions: {}",
+        resp.ambient
+    );
 }

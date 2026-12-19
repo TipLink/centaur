@@ -139,6 +139,9 @@ enum Command {
         /// The tenancy iron-proxy's tunnel URL (`http://host:port`).
         #[arg(long, env = "CENTAUR_CODEMODE_EGRESS_PROXY")]
         egress_proxy: String,
+        /// Maximum byte budget for the ambient TypeScript catalog.
+        #[arg(long, env = executor::AMBIENT_MAX_BYTES_ENV)]
+        ambient_max_bytes: Option<String>,
     },
     /// Serve the HTTP API.
     Serve {
@@ -261,7 +264,17 @@ async fn run(cli: Cli) -> Result<()> {
         Command::ServeExecutor {
             listen,
             egress_proxy,
-        } => serve_executor(&common, catalog, listen, egress_proxy).await,
+            ambient_max_bytes,
+        } => {
+            serve_executor(
+                &common,
+                catalog,
+                listen,
+                egress_proxy,
+                executor::parse_ambient_max_bytes(ambient_max_bytes.as_deref()),
+            )
+            .await
+        }
         Command::Serve { listen } => {
             if common.tools.is_some() {
                 tracing::warn!("--tools applies to exec and brief; serve uses the request policy");
@@ -290,6 +303,7 @@ async fn serve_executor(
     catalog: Arc<Catalog>,
     listen: SocketAddr,
     egress_proxy: String,
+    ambient_max_bytes: usize,
 ) -> Result<()> {
     // From the environment only: never a flag, never logged.
     let public_key = std::env::var(centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV)
@@ -318,7 +332,12 @@ async fn serve_executor(
     let reloader = tokio::spawn(
         Reloader::new(common.roots.clone(), server::RELOAD_INTERVAL).run(engine.clone()),
     );
-    tracing::info!(%listen, %egress_proxy, "centaur-codemode executor serving");
+    tracing::info!(
+        %listen,
+        %egress_proxy,
+        ambient_max_bytes,
+        "centaur-codemode executor serving"
+    );
     let served = executor::serve(
         listener,
         engine,
@@ -327,6 +346,7 @@ async fn serve_executor(
             proxy_url: egress_proxy,
             console_url,
             max_cells: executor::MAX_CELLS,
+            ambient_max_bytes,
         },
     )
     .await;

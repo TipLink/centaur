@@ -1,0 +1,759 @@
+diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
+index 32f7595020b0d3eaf497c99442a5efcc11c9de15..1a088ea99fb0d9f86d6ea11ec7d72506cdfe2802 100644
+--- a/crates/centaur-api-server/src/error.rs
++++ b/crates/centaur-api-server/src/error.rs
+@@ -34,6 +34,10 @@ pub enum ApiError {
+     ServiceUnavailable(String),
+     #[error("all hands are in use")]
+     HandPoolAtCapacity,
++    #[error("hand is not ready yet: {0}")]
++    HandNotReady(String),
++    #[error("another checkout is claiming this thread's hand")]
++    HandThreadBusy,
+     /// Server-side misconfiguration or invariant failure. The message is
+     /// logged but never returned to the client.
+     #[error("{0}")]
+@@ -54,11 +58,9 @@ impl From<centaur_hands::HandsError> for ApiError {
+             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
+             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
+             centaur_hands::HandsError::Capacity => Self::HandPoolAtCapacity,
+-            centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
++            centaur_hands::HandsError::NotReady(message) => Self::HandNotReady(message),
+             centaur_hands::HandsError::Backend(message) => Self::Internal(message),
+-            centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(
+-                "another checkout is claiming this thread's hand".to_owned(),
+-            ),
++            centaur_hands::HandsError::ThreadBusy => Self::HandThreadBusy,
+         }
+     }
+ }
+@@ -80,9 +82,10 @@ impl IntoResponse for ApiError {
+             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
+             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+-            Self::ServiceUnavailable(_) | Self::HandPoolAtCapacity => {
+-                StatusCode::SERVICE_UNAVAILABLE
+-            }
++            Self::ServiceUnavailable(_)
++            | Self::HandPoolAtCapacity
++            | Self::HandNotReady(_)
++            | Self::HandThreadBusy => StatusCode::SERVICE_UNAVAILABLE,
+             Self::Runtime(SessionRuntimeError::BadRequest(_)) => StatusCode::BAD_REQUEST,
+             Self::Runtime(SessionRuntimeError::UserInput(UserInputError::NotFound)) => {
+                 StatusCode::NOT_FOUND
+@@ -131,31 +134,53 @@ impl IntoResponse for ApiError {
+         };
+         // 5xx error details are server-side faults: log them for operators but
+         // never echo internals (SQL text, hostnames, config refs) to clients.
+-        // `HandPoolAtCapacity` carries a fixed, safe operational message so the
+-        // brain can distinguish pool saturation from an opaque internal error.
+-        let message = if matches!(&self, Self::HandPoolAtCapacity) {
+-            tracing::warn!(
+-                status = status.as_u16(),
+-                error = %self,
+-                "Hand pool at capacity"
+-            );
+-            self.to_string()
+-        } else if status.is_server_error() {
+-            tracing::error!(
+-                status = status.as_u16(),
+-                error = %error_chain(&self),
+-                "API request failed"
+-            );
+-            "internal server error".to_owned()
+-        } else {
+-            self.to_string()
++        // Hand-lease 503 states carry fixed, safe operational messages so the
++        // brain can distinguish capacity exhaustion, startup readiness, and
++        // concurrent thread checkouts from an opaque internal error.
++        let message = match &self {
++            Self::HandPoolAtCapacity => {
++                tracing::warn!(
++                    status = status.as_u16(),
++                    error = %self,
++                    "Hand pool at capacity"
++                );
++                "all hands are in use".to_owned()
++            }
++            Self::HandNotReady(_) => {
++                tracing::warn!(
++                    status = status.as_u16(),
++                    error = %self,
++                    "Hand is not ready"
++                );
++                "hand is not ready yet".to_owned()
++            }
++            Self::HandThreadBusy => {
++                tracing::warn!(
++                    status = status.as_u16(),
++                    error = %self,
++                    "Hand checkout already in progress for thread"
++                );
++                "another checkout is claiming this thread's hand".to_owned()
++            }
++            _ if status.is_server_error() => {
++                tracing::error!(
++                    status = status.as_u16(),
++                    error = %error_chain(&self),
++                    "API request failed"
++                );
++                "internal server error".to_owned()
++            }
++            _ => self.to_string(),
+         };
+         let mut body = json!({
+             "ok": false,
+             "error": message,
+         });
+-        if matches!(&self, Self::HandPoolAtCapacity) {
+-            body["code"] = json!("hand_pool_at_capacity");
++        match &self {
++            Self::HandPoolAtCapacity => body["code"] = json!("hand_pool_at_capacity"),
++            Self::HandNotReady(_) => body["code"] = json!("hand_not_ready"),
++            Self::HandThreadBusy => body["code"] = json!("hand_thread_busy"),
++            _ => {}
+         }
+         if matches!(&self, Self::SlackUploadUnconfirmed) {
+             body["code"] = json!("slack_upload_unconfirmed");
+@@ -323,24 +348,51 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn hand_pool_capacity_is_service_unavailable_with_distinct_error() {
+-        let response = ApiError::from(centaur_hands::HandsError::Capacity).into_response();
+-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+-        let body = to_bytes(response.into_body(), usize::MAX)
+-            .await
+-            .expect("read response body");
+-        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
++        async fn decode(error: ApiError) -> (StatusCode, serde_json::Value) {
++            let response = error.into_response();
++            let status = response.status();
++            let body = to_bytes(response.into_body(), usize::MAX)
++                .await
++                .expect("read response body");
++            let body: serde_json::Value =
++                serde_json::from_slice(&body).expect("decode response body");
++            (status, body)
++        }
++
++        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::Capacity)).await;
++        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+         assert_eq!(body["code"], json!("hand_pool_at_capacity"));
+         assert_eq!(body["error"], json!("all hands are in use"));
+ 
+-        let backend = ApiError::from(centaur_hands::HandsError::Backend(
+-            "secret kube details".to_owned(),
++        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::NotReady(
++            "secret pod kube error".to_owned(),
++        )))
++        .await;
++        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
++        assert_eq!(body["code"], json!("hand_not_ready"));
++        assert_eq!(body["error"], json!("hand is not ready yet"));
++
++        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::ThreadBusy)).await;
++        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
++        assert_eq!(body["code"], json!("hand_thread_busy"));
++        assert_eq!(
++            body["error"],
++            json!("another checkout is claiming this thread's hand")
++        );
++
++        let (status, body) = decode(ApiError::ServiceUnavailable(
++            "CENTAUR_JWT_SIGNING_SECRET is not configured".to_owned(),
+         ))
+-        .into_response();
+-        assert_eq!(backend.status(), StatusCode::INTERNAL_SERVER_ERROR);
+-        let body = to_bytes(backend.into_body(), usize::MAX)
+-            .await
+-            .expect("read response body");
+-        let body: serde_json::Value = serde_json::from_slice(&body).expect("decode response body");
++        .await;
++        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
++        assert_eq!(body["error"], json!("internal server error"));
++        assert!(body.get("code").is_none());
++
++        let (status, body) = decode(ApiError::from(centaur_hands::HandsError::Backend(
++            "secret kube details".to_owned(),
++        )))
++        .await;
++        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+         assert_eq!(body["error"], json!("internal server error"));
+         assert!(body.get("code").is_none());
+     }
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index fc9d9b752e19444e339ddbfdafd2d5a34732b5e8..131d28adc4d77bfdd65d0766779c28c71a7d9eca 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -51,6 +51,9 @@ const LEASES_PATH: &str = "/api/hands/leases";
+ const UNAVAILABLE: &str = "Hands are not available for this turn.";
+ const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
+ const AT_CAPACITY: &str = "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand.";
++const NOT_READY: &str = "Hand is not ready yet; do not retry more than once in this turn.";
++const THREAD_BUSY: &str =
++    "Another checkout is already claiming this thread's hand; do not retry immediately.";
+ const TRANSIENT_FAILURE: &str =
+     "Checking out a hand failed transiently; do not retry more than once in this turn.";
+ 
+@@ -252,7 +255,21 @@ impl ThreadHands {
+             Reply::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
+                 Err(UNAVAILABLE.to_owned())
+             }
+-            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, _) => Err(AT_CAPACITY.to_owned()),
++            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message)
++                if message == "all hands are in use" =>
++            {
++                Err(AT_CAPACITY.to_owned())
++            }
++            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message)
++                if message == "hand is not ready yet" =>
++            {
++                Err(NOT_READY.to_owned())
++            }
++            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message)
++                if message == "another checkout is claiming this thread's hand" =>
++            {
++                Err(THREAD_BUSY.to_owned())
++            }
+             Reply::Status(status, _) if status.is_server_error() => {
+                 Err(TRANSIENT_FAILURE.to_owned())
+             }
+@@ -626,28 +643,48 @@ pub(crate) mod tests {
+             thread.checkout(&token).await.unwrap_err()
+         }
+ 
+-        for body in [
+-            json!({"ok": false, "error": "all hands are in use", "code": "hand_pool_at_capacity"}),
+-            json!({"ok": false, "error": "internal server error"}),
+-            json!({}),
+-        ] {
+-            assert_eq!(
+-                checkout_with_status(StatusCode::SERVICE_UNAVAILABLE, body).await,
+-                "Hand pool is currently at capacity; do not retry immediately—inform the user or continue without a hand."
+-            );
+-        }
++        assert_eq!(
++            checkout_with_status(
++                StatusCode::SERVICE_UNAVAILABLE,
++                json!({"ok": false, "error": "all hands are in use", "code": "hand_pool_at_capacity"}),
++            )
++            .await,
++            AT_CAPACITY
++        );
++        assert_eq!(
++            checkout_with_status(
++                StatusCode::SERVICE_UNAVAILABLE,
++                json!({"ok": false, "error": "hand is not ready yet", "code": "hand_not_ready"}),
++            )
++            .await,
++            NOT_READY
++        );
++        assert_eq!(
++            checkout_with_status(
++                StatusCode::SERVICE_UNAVAILABLE,
++                json!({
++                    "ok": false,
++                    "error": "another checkout is claiming this thread's hand",
++                    "code": "hand_thread_busy"
++                }),
++            )
++            .await,
++            THREAD_BUSY
++        );
+ 
+         for (status, body) in [
++            (
++                StatusCode::SERVICE_UNAVAILABLE,
++                json!({"ok": false, "error": "internal server error"}),
++            ),
++            (StatusCode::SERVICE_UNAVAILABLE, json!({})),
+             (
+                 StatusCode::INTERNAL_SERVER_ERROR,
+                 json!({"ok": false, "error": "internal server error"}),
+             ),
+             (StatusCode::BAD_GATEWAY, json!({})),
+         ] {
+-            assert_eq!(
+-                checkout_with_status(status, body).await,
+-                "Checking out a hand failed transiently; do not retry more than once in this turn."
+-            );
++            assert_eq!(checkout_with_status(status, body).await, TRANSIENT_FAILURE);
+         }
+ 
+         assert_eq!(
+diff --git a/crates/centaur-codemode/src/catalog.rs b/crates/centaur-codemode/src/catalog.rs
+index e3ab36a01549d5c730e8bae558c30bc9e941a839..c5a6950e905a70b5de14b1929d1259920dee670e 100644
+--- a/crates/centaur-codemode/src/catalog.rs
++++ b/crates/centaur-codemode/src/catalog.rs
+@@ -117,10 +117,10 @@ pub struct Catalog {
+     pub deployment_policy: Policy,
+ }
+ 
+-/// Default byte budget for an ambient TypeScript catalog (~10k tokens), sized so
+-/// curated ~30-connector deployments stay in full-signature mode while large
+-/// unrestricted catalogs fall back to a compact index.
+-pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 40_000;
++/// Default byte budget for an ambient TypeScript catalog (~24k tokens), sized so
++/// curated ~30–35 connector deployments stay in full-signature mode with headroom
++/// while large unrestricted catalogs fall back to a compact index.
++pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 96_000;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct AmbientCatalog {
+@@ -307,13 +307,10 @@ impl Catalog {
+                 .filter(|connector| !connector.mcp_only)
+         };
+         let complete = ambient_visible().all(|connector| {
+-            let title = header(connector);
+-            let needed = title.len() + 1 + connector.ambient_declarations.len();
++            let needed = connector.ambient_declarations.len();
+             if needed > max_bytes.saturating_sub(ambient.len()) {
+                 return false;
+             }
+-            ambient.push_str(&title);
+-            ambient.push('\n');
+             ambient.push_str(&connector.ambient_declarations);
+             true
+         });
+@@ -738,7 +735,7 @@ fn compile(source: &str, path: &Path, files: bool) -> Result<Compiled> {
+         exported,
+         untagged_files,
+         declarations,
+-        ambient_declarations: ambient_declarations(&mut dts.program),
++        ambient_declarations: ambient_declarations(&allocator, &mut dts.program),
+         imports,
+     })
+ }
+@@ -750,16 +747,69 @@ fn single_line_comment_text(text: &str) -> String {
+ /// Resolve parameter-type references on the filtered declaration tree using
+ /// Oxc's semantic symbol table so generic parameters never collide with
+ /// top-level declarations of the same name.
+-fn ambient_declarations(program: &mut oxc::ast::ast::Program<'_>) -> String {
++fn ambient_declarations<'a>(
++    allocator: &'a Allocator,
++    program: &mut oxc::ast::ast::Program<'a>,
++) -> String {
+     use oxc::{
+-        ast::ast::{BindingIdentifier, IdentifierReference},
+-        ast_visit::Visit,
++        allocator::TakeIn,
++        ast::ast::{
++            BindingIdentifier, FormalParameter, IdentifierReference, PropertyDefinition,
++            TSIndexSignature, TSMappedType, TSMappedTypeModifierOperator, TSPropertySignature,
++            TSType, TSTypeOperatorOperator,
++        },
++        ast_visit::{Visit, VisitMut, walk_mut},
+         codegen::{Context, Gen},
+         semantic::Scoping,
+         syntax::symbol::SymbolId,
+     };
+     use std::collections::{BTreeSet, HashMap};
+ 
++    struct StripReadonly<'a> {
++        allocator: &'a Allocator,
++    }
++
++    impl<'a> VisitMut<'a> for StripReadonly<'a> {
++        fn visit_ts_property_signature(&mut self, sig: &mut TSPropertySignature<'a>) {
++            sig.readonly = false;
++            walk_mut::walk_ts_property_signature(self, sig);
++        }
++
++        fn visit_ts_index_signature(&mut self, sig: &mut TSIndexSignature<'a>) {
++            sig.readonly = false;
++            walk_mut::walk_ts_index_signature(self, sig);
++        }
++
++        fn visit_property_definition(&mut self, prop: &mut PropertyDefinition<'a>) {
++            prop.readonly = false;
++            walk_mut::walk_property_definition(self, prop);
++        }
++
++        fn visit_formal_parameter(&mut self, param: &mut FormalParameter<'a>) {
++            param.readonly = false;
++            walk_mut::walk_formal_parameter(self, param);
++        }
++
++        fn visit_ts_mapped_type(&mut self, mapped: &mut TSMappedType<'a>) {
++            if matches!(
++                mapped.readonly,
++                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus)
++            ) {
++                mapped.readonly = None;
++            }
++            walk_mut::walk_ts_mapped_type(self, mapped);
++        }
++
++        fn visit_ts_type(&mut self, ty: &mut TSType<'a>) {
++            while let TSType::TSTypeOperatorType(op) = ty
++                && op.operator == TSTypeOperatorOperator::Readonly
++            {
++                *ty = op.type_annotation.take_in(&self.allocator);
++            }
++            walk_mut::walk_ts_type(self, ty);
++        }
++    }
++
+     struct Inputs {
+         scope: Scoping,
+         pending: Vec<SymbolId>,
+@@ -848,10 +898,13 @@ fn ambient_declarations(program: &mut oxc::ast::ast::Program<'_>) -> String {
+     }
+ 
+     // Source order, one declaration per line. Oxc minifies whitespace and strips
+-    // comments while preserving string literals verbatim.
++    // comments while preserving string literals verbatim. Strip `readonly`
++    // modifiers that carry no JS runtime meaning for callers.
++    let mut strip_readonly = StripReadonly { allocator };
+     let mut out = String::new();
+     for index in keep {
+         let statement = &mut program.body[index];
++        strip_readonly.visit_statement(statement);
+         let declaration = match statement {
+             Statement::ExportDeclaration(export) => &mut export.declaration,
+             _ => statement.to_declaration_mut(),
+@@ -1609,9 +1662,17 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
+         let render_ambient = |limit| catalog.ambient(Some(&policy), true, limit);
+         let full = render_ambient(usize::MAX);
+         assert!(!full.truncated);
+-        assert!(full.ambient.starts_with("// tools.alpha — Café service\n"));
++        assert!(
++            full.ambient
++                .starts_with("declare module \"tools.alpha\"{\n")
++        );
+         assert_eq!(full.ambient.matches("function echo(").count(), 2);
+-        assert!(full.ambient.contains("// tools.zulu — Café service\n"));
++        assert!(full.ambient.contains("declare module \"tools.zulu\"{\n"));
++        assert!(
++            !full.ambient.contains("Café service"),
++            "full-signature ambient mode should omit verbose connector descriptions:\n{}",
++            full.ambient
++        );
+         assert_eq!(render_ambient(full.ambient.len()), full);
+         assert!(
+             catalog
+@@ -1650,6 +1711,76 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
+         }
+     }
+ 
++    #[test]
++    fn ambient_strips_readonly_modifiers_while_preserving_parameters_and_literals() {
++        let source = r#"
++            import type { Ctx } from "../centaur";
++            const TAGS = ["readonly", "write"] as const;
++            export type Tag = typeof TAGS[number];
++            export interface Input {
++                readonly id: string;
++                readonly tags?: readonly Tag[];
++                readonly pair: readonly [string, readonly number[]];
++                readonly map: { readonly [key: string]: readonly string[] };
++                readonly: boolean;
++                mode: "readonly" | "rw";
++            }
++            export async function run(args: Input, ctx: Ctx): Promise<{ readonly ok: boolean }> {
++                return { ok: true };
++            }
++        "#;
++        let compiled = compile(source, Path::new("index.ts"), true).unwrap();
++        let text = &compiled.ambient_declarations;
++        // Parameter names, types, properties named `readonly`, and `"readonly"` literals stay intact.
++        for present in [
++            "const TAGS:[",
++            "readonly",
++            "write",
++            "id:string;",
++            "tags?:Tag[];",
++            "pair:[string,number[]];",
++            "[key:string]:string[];",
++            "readonly:boolean;",
++            "mode:",
++            "function run(args:Input);",
++        ] {
++            assert!(text.contains(present), "missing {present:?} in:\n{text}");
++        }
++        assert!(
++            text.contains("mode:\"readonly\"|\"rw\";") || text.contains("mode:`readonly`|`rw`;"),
++            "unexpected mode type in:\n{text}"
++        );
++        assert!(
++            text.contains("const TAGS:[\"readonly\",\"write\"];")
++                || text.contains("const TAGS:[`readonly`,`write`];"),
++            "unexpected TAGS const in:\n{text}"
++        );
++        assert!(
++            !text.contains("readonly "),
++            "ambient declarations should strip readonly modifiers:\n{text}"
++        );
++        // Full `load`/`brief` declarations retain `readonly` modifiers.
++        assert!(
++            compiled.declarations.contains("readonly id: string"),
++            "{}",
++            compiled.declarations
++        );
++        // Still valid `.d.ts` when wrapped in its module scope.
++        let module = format!("declare module \"tools.demo\"{{\n{text}}}\n");
++        let allocator = Allocator::default();
++        let parsed = Parser::new(&allocator, &module, SourceType::d_ts()).parse();
++        assert!(
++            parsed.diagnostics.is_empty(),
++            "invalid .d.ts:\n{module}\n{}",
++            render(parsed.diagnostics, &module)
++        );
++    }
++
++    #[test]
++    fn default_ambient_max_bytes_is_96kb() {
++        assert_eq!(DEFAULT_AMBIENT_MAX_BYTES, 96_000);
++    }
++
+     #[test]
+     fn repository_connectors_emit_valid_dts_and_respect_default_budget() {
+         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../connectors");
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index bada69fa9aa1d112757e290de9b7b19be0bbc3ab..65740a6e0109b99e377905256461930109f3c418 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -48,6 +48,28 @@ use crate::{
+ 
+ /// Concurrent cells per executor process.
+ pub const MAX_CELLS: usize = 64;
++/// Environment variable overriding the ambient TypeScript catalog byte cap.
++pub const AMBIENT_MAX_BYTES_ENV: &str = "CENTAUR_CODEMODE_AMBIENT_MAX_BYTES";
++
++/// Parse an optional ambient catalog byte cap, falling back to
++/// [`DEFAULT_AMBIENT_MAX_BYTES`] when unset, blank, or invalid.
++pub fn parse_ambient_max_bytes(raw: Option<&str>) -> usize {
++    match raw.map(str::trim).filter(|value| !value.is_empty()) {
++        None => DEFAULT_AMBIENT_MAX_BYTES,
++        Some(value) => match value.parse::<usize>() {
++            Ok(bytes) => bytes,
++            Err(_) => {
++                tracing::warn!(
++                    env = AMBIENT_MAX_BYTES_ENV,
++                    value,
++                    default = DEFAULT_AMBIENT_MAX_BYTES,
++                    "invalid ambient max bytes; falling back to default"
++                );
++                DEFAULT_AMBIENT_MAX_BYTES
++            }
++        },
++    }
++}
+ /// Prefix for per-cell scratch directories under the temp dir.
+ const SCRATCH_PREFIX: &str = "codemode-cell-";
+ /// Process-wide in-memory buffer budget (in MiB) for `files.read` / `files.write`.
+@@ -68,6 +90,7 @@ pub struct Config {
+     /// context's `sandbox` empty.
+     pub console_url: Option<String>,
+     pub max_cells: usize,
++    pub ambient_max_bytes: usize,
+ }
+ 
+ /// The verified turn token, as raw text and claims.
+@@ -89,6 +112,7 @@ struct AppState {
+     contexts: Arc<Mutex<Contexts>>,
+     permits: Arc<Semaphore>,
+     buffer_budget: Arc<Semaphore>,
++    ambient_max_bytes: usize,
+ }
+ 
+ pub fn router(engine: Engine, config: Config) -> Router {
+@@ -101,6 +125,7 @@ pub fn router(engine: Engine, config: Config) -> Router {
+         contexts: Arc::default(),
+         permits: Arc::new(Semaphore::new(config.max_cells.max(1))),
+         buffer_budget: Arc::new(Semaphore::new(EXECUTOR_BUFFER_BUDGET_MIB)),
++        ambient_max_bytes: config.ambient_max_bytes,
+     };
+     Router::new()
+         .route(EXEC_PATH, post(exec))
+@@ -435,7 +460,7 @@ async fn ambient(State(state): State<AppState>, Extension(turn): Extension<Turn>
+     let snapshot = catalog.ambient(
+         Some(&policy),
+         turn.claims.as_of.is_some(),
+-        DEFAULT_AMBIENT_MAX_BYTES,
++        state.ambient_max_bytes,
+     );
+     tracing::info!(
+         route = AMBIENT_PATH,
+@@ -549,6 +574,27 @@ impl AppState {
+ mod preview_tests {
+     use super::*;
+ 
++    #[test]
++    fn parse_ambient_max_bytes_supports_override_and_safe_fallback() {
++        assert_eq!(parse_ambient_max_bytes(None), DEFAULT_AMBIENT_MAX_BYTES);
++        assert_eq!(parse_ambient_max_bytes(Some("")), DEFAULT_AMBIENT_MAX_BYTES);
++        assert_eq!(
++            parse_ambient_max_bytes(Some("   ")),
++            DEFAULT_AMBIENT_MAX_BYTES
++        );
++        assert_eq!(
++            parse_ambient_max_bytes(Some("not-a-number")),
++            DEFAULT_AMBIENT_MAX_BYTES
++        );
++        assert_eq!(
++            parse_ambient_max_bytes(Some("-10")),
++            DEFAULT_AMBIENT_MAX_BYTES
++        );
++        assert_eq!(parse_ambient_max_bytes(Some("65536")), 65_536);
++        assert_eq!(parse_ambient_max_bytes(Some(" 128000 ")), 128_000);
++        assert_eq!(parse_ambient_max_bytes(Some("0")), 0);
++    }
++
+     #[tokio::test]
+     async fn an_optional_preview_cannot_push_a_successful_receipt_over_the_brain_budget() {
+         use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index 28a6f8129ab92a56d2fc9bd5b45a34c6a770dd6f..0512da5956aa00b5c4cd2dfd6182ac4d453f3ca8 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -18,7 +18,11 @@ use centaur_codemode_protocol::{
+ };
+ use serde_json::{Value, json};
+ 
+-use crate::{catalog::Catalog, engine::Engine, executor};
++use crate::{
++    catalog::{Catalog, DEFAULT_AMBIENT_MAX_BYTES},
++    engine::Engine,
++    executor,
++};
+ 
+ const CONNECTOR: &str = r#"
+ import type { Ctx } from "../centaur";
+@@ -129,6 +133,13 @@ async fn executor() -> Fixture {
+ }
+ 
+ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
++    executor_with_policy_and_ambient_cap(policy, DEFAULT_AMBIENT_MAX_BYTES).await
++}
++
++async fn executor_with_policy_and_ambient_cap(
++    policy: ToolPolicy,
++    ambient_max_bytes: usize,
++) -> Fixture {
+     let dir = tempfile::tempdir().unwrap();
+     for (name, source, as_of, mcp_only) in [
+         ("demo", CONNECTOR, true, false),
+@@ -156,6 +167,7 @@ async fn executor_with_policy(policy: ToolPolicy) -> Fixture {
+             proxy_url: proxy,
+             console_url: Some("http://console.test".to_owned()),
+             max_cells: 4,
++            ambient_max_bytes,
+         },
+     );
+     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -645,12 +657,14 @@ async fn ambient_enforces_turn_policy_deployment_policy_and_as_of() {
+     let all: AmbientResponse = serde_json::from_value(raw).unwrap();
+     assert!(!all.truncated);
+     assert_eq!(all.catalog_revision, fx.engine.catalog().revision);
+-    let demo_idx = all.ambient.find("// tools.demo — demo connector").unwrap();
+-    let other_idx = all
+-        .ambient
+-        .find("// tools.other — other connector")
+-        .unwrap();
++    let demo_idx = all.ambient.find("declare module \"tools.demo\"").unwrap();
++    let other_idx = all.ambient.find("declare module \"tools.other\"").unwrap();
+     assert!(demo_idx < other_idx, "{}", all.ambient);
++    assert!(
++        !all.ambient.contains("demo connector"),
++        "full-signature ambient output should omit verbose connector descriptions: {}",
++        all.ambient
++    );
+     assert!(
+         all.ambient.contains("function get(args:{url:string;})"),
+         "{}",
+@@ -761,6 +775,7 @@ async fn ambient_excludes_mcp_only_connectors_from_brain_prompts() {
+             proxy_url: "http://127.0.0.1:1".to_owned(),
+             console_url: None,
+             max_cells: 1,
++            ambient_max_bytes: DEFAULT_AMBIENT_MAX_BYTES,
+         },
+     );
+     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -797,3 +812,23 @@ async fn ambient_excludes_mcp_only_connectors_from_brain_prompts() {
+     assert!(resp.ambient.contains("tools.demo"));
+     assert!(!resp.ambient.contains("centaur_subagents"));
+ }
++
++#[tokio::test]
++async fn ambient_respects_configured_max_bytes_override() {
++    // Cap large enough for the compact index lines, smaller than full signatures.
++    let fx = executor_with_policy_and_ambient_cap(ToolPolicy::default(), 160).await;
++    let token = fx.token("prn_small_cap", ToolPolicy::default());
++    let (status, raw) = fx.get(AMBIENT_PATH, Some(&token)).await;
++    assert_eq!(status, 200, "{raw}");
++    let resp: AmbientResponse = serde_json::from_value(raw).unwrap();
++    assert!(
++        resp.truncated,
++        "small cap must trigger truncated index mode"
++    );
++    assert!(resp.ambient.len() <= 160, "{}", resp.ambient);
++    assert!(
++        resp.ambient.contains("// tools.demo — demo connector:"),
++        "truncated index mode must preserve connector descriptions: {}",
++        resp.ambient
++    );
++}
+diff --git a/crates/centaur-codemode/src/main.rs b/crates/centaur-codemode/src/main.rs
+index ecd124a0ef76b16edb699d96c326a5c26b395851..c14dd813fb582c2c19ef711ae1f14581e44226c7 100644
+--- a/crates/centaur-codemode/src/main.rs
++++ b/crates/centaur-codemode/src/main.rs
+@@ -139,6 +139,9 @@ enum Command {
+         /// The tenancy iron-proxy's tunnel URL (`http://host:port`).
+         #[arg(long, env = "CENTAUR_CODEMODE_EGRESS_PROXY")]
+         egress_proxy: String,
++        /// Maximum byte budget for the ambient TypeScript catalog.
++        #[arg(long, env = executor::AMBIENT_MAX_BYTES_ENV)]
++        ambient_max_bytes: Option<String>,
+     },
+     /// Serve the HTTP API.
+     Serve {
+@@ -261,7 +264,17 @@ async fn run(cli: Cli) -> Result<()> {
+         Command::ServeExecutor {
+             listen,
+             egress_proxy,
+-        } => serve_executor(&common, catalog, listen, egress_proxy).await,
++            ambient_max_bytes,
++        } => {
++            serve_executor(
++                &common,
++                catalog,
++                listen,
++                egress_proxy,
++                executor::parse_ambient_max_bytes(ambient_max_bytes.as_deref()),
++            )
++            .await
++        }
+         Command::Serve { listen } => {
+             if common.tools.is_some() {
+                 tracing::warn!("--tools applies to exec and brief; serve uses the request policy");
+@@ -290,6 +303,7 @@ async fn serve_executor(
+     catalog: Arc<Catalog>,
+     listen: SocketAddr,
+     egress_proxy: String,
++    ambient_max_bytes: usize,
+ ) -> Result<()> {
+     // From the environment only: never a flag, never logged.
+     let public_key = std::env::var(centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV)
+@@ -318,7 +332,12 @@ async fn serve_executor(
+     let reloader = tokio::spawn(
+         Reloader::new(common.roots.clone(), server::RELOAD_INTERVAL).run(engine.clone()),
+     );
+-    tracing::info!(%listen, %egress_proxy, "centaur-codemode executor serving");
++    tracing::info!(
++        %listen,
++        %egress_proxy,
++        ambient_max_bytes,
++        "centaur-codemode executor serving"
++    );
+     let served = executor::serve(
+         listener,
+         engine,
+@@ -327,6 +346,7 @@ async fn serve_executor(
+             proxy_url: egress_proxy,
+             console_url,
+             max_cells: executor::MAX_CELLS,
++            ambient_max_bytes,
+         },
+     )
+     .await;

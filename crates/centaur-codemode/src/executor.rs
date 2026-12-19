@@ -48,6 +48,28 @@ use crate::{
 
 /// Concurrent cells per executor process.
 pub const MAX_CELLS: usize = 64;
+/// Environment variable overriding the ambient TypeScript catalog byte cap.
+pub const AMBIENT_MAX_BYTES_ENV: &str = "CENTAUR_CODEMODE_AMBIENT_MAX_BYTES";
+
+/// Parse an optional ambient catalog byte cap, falling back to
+/// [`DEFAULT_AMBIENT_MAX_BYTES`] when unset, blank, or invalid.
+pub fn parse_ambient_max_bytes(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => DEFAULT_AMBIENT_MAX_BYTES,
+        Some(value) => match value.parse::<usize>() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                tracing::warn!(
+                    env = AMBIENT_MAX_BYTES_ENV,
+                    value,
+                    default = DEFAULT_AMBIENT_MAX_BYTES,
+                    "invalid ambient max bytes; falling back to default"
+                );
+                DEFAULT_AMBIENT_MAX_BYTES
+            }
+        },
+    }
+}
 /// Prefix for per-cell scratch directories under the temp dir.
 const SCRATCH_PREFIX: &str = "codemode-cell-";
 /// Process-wide in-memory buffer budget (in MiB) for `files.read` / `files.write`.
@@ -68,6 +90,7 @@ pub struct Config {
     /// context's `sandbox` empty.
     pub console_url: Option<String>,
     pub max_cells: usize,
+    pub ambient_max_bytes: usize,
 }
 
 /// The verified turn token, as raw text and claims.
@@ -89,6 +112,7 @@ struct AppState {
     contexts: Arc<Mutex<Contexts>>,
     permits: Arc<Semaphore>,
     buffer_budget: Arc<Semaphore>,
+    ambient_max_bytes: usize,
 }
 
 pub fn router(engine: Engine, config: Config) -> Router {
@@ -101,6 +125,7 @@ pub fn router(engine: Engine, config: Config) -> Router {
         contexts: Arc::default(),
         permits: Arc::new(Semaphore::new(config.max_cells.max(1))),
         buffer_budget: Arc::new(Semaphore::new(EXECUTOR_BUFFER_BUDGET_MIB)),
+        ambient_max_bytes: config.ambient_max_bytes,
     };
     Router::new()
         .route(EXEC_PATH, post(exec))
@@ -435,7 +460,7 @@ async fn ambient(State(state): State<AppState>, Extension(turn): Extension<Turn>
     let snapshot = catalog.ambient(
         Some(&policy),
         turn.claims.as_of.is_some(),
-        DEFAULT_AMBIENT_MAX_BYTES,
+        state.ambient_max_bytes,
     );
     tracing::info!(
         route = AMBIENT_PATH,
@@ -548,6 +573,27 @@ impl AppState {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn parse_ambient_max_bytes_supports_override_and_safe_fallback() {
+        assert_eq!(parse_ambient_max_bytes(None), DEFAULT_AMBIENT_MAX_BYTES);
+        assert_eq!(parse_ambient_max_bytes(Some("")), DEFAULT_AMBIENT_MAX_BYTES);
+        assert_eq!(
+            parse_ambient_max_bytes(Some("   ")),
+            DEFAULT_AMBIENT_MAX_BYTES
+        );
+        assert_eq!(
+            parse_ambient_max_bytes(Some("not-a-number")),
+            DEFAULT_AMBIENT_MAX_BYTES
+        );
+        assert_eq!(
+            parse_ambient_max_bytes(Some("-10")),
+            DEFAULT_AMBIENT_MAX_BYTES
+        );
+        assert_eq!(parse_ambient_max_bytes(Some("65536")), 65_536);
+        assert_eq!(parse_ambient_max_bytes(Some(" 128000 ")), 128_000);
+        assert_eq!(parse_ambient_max_bytes(Some("0")), 0);
+    }
 
     #[tokio::test]
     async fn an_optional_preview_cannot_push_a_successful_receipt_over_the_brain_budget() {
