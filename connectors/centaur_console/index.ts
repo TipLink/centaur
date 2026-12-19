@@ -206,7 +206,13 @@ export interface SandboxPermissions {
   sandbox_id: string;
   proxy_id: string;
   principal_id: string;
-  principal: { id: string; foreign_id: string; name: string };
+  principal: {
+    id: string;
+    foreign_id: string | null;
+    name: string | null;
+    kind: string;
+    slack_team_id: string | null;
+  };
   capabilities: Record<string, boolean>;
   slack_channel_permissions: SlackChannelPermission[];
   oauth_credentials: OAuthCredential[];
@@ -570,7 +576,7 @@ export async function admin_create_principal(
 ): Promise<{ principal: Principal }> {
   const identities: [kind: string, key: string, value: string | undefined][] = [
     ["slack_channel", "slack_channel_id", args.slack_channel_id],
-    ["slack_dm", "slack_user_id", args.slack_user_id],
+    ["user", "slack_user_id", args.slack_user_id],
     ["workflow", "workflow_name", args.workflow_name],
   ];
   const given = identities.filter(([, , value]) => value !== undefined);
@@ -595,13 +601,15 @@ export async function admin_create_principal(
         history_enabled: true,
       },
     ];
-  } else if (kind === "slack_dm") {
+  } else if (kind === "user") {
     const user = String(value).trim().toUpperCase();
     const current = dataObject(await request(ctx, PERMISSIONS_PATH, { label: sandbox }), sandbox);
     const foreignId = String(current.principal?.foreign_id || "");
     const match = /^slack-user-([^-]+)-/.exec(foreignId);
-    if (!match) throw new Error("the current sandbox has no Slack team to create a DM principal in");
-    const team = match[1].toUpperCase();
+    const team = String(current.principal?.slack_team_id || match?.[1] || "")
+      .trim()
+      .toUpperCase();
+    if (!team) throw new Error("the current sandbox has no Slack team to create a user principal in");
     data.foreign_id = `slack-user-${team.toLowerCase()}-${user.toLowerCase()}`;
     data.name = `Slack User ${user} (team ${team})`;
     data.slack_user_id = user;

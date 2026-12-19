@@ -1,0 +1,3976 @@
+diff --git a/.agents/skills/centaur-console-permissions/SKILL.md b/.agents/skills/centaur-console-permissions/SKILL.md
+index 625857f8cabcd9a384875aa147529a7369549518..897e3e8750e6d290c344af4b43900a7abed929c3 100644
+--- a/.agents/skills/centaur-console-permissions/SKILL.md
++++ b/.agents/skills/centaur-console-permissions/SKILL.md
+@@ -75,7 +75,7 @@ Principals and roles accept an OID (`prn_…`, `role_…`) or a foreign ID. A se
+ Create a principal only when the admin asks for one, such as "set up #launch for Centaur" or "preapprove @alice". The connector derives the foreign ID, kind, and Slack identity fields from the ID you pass, using the same rules as a session that starts there, so later sessions reuse the principal.
+ 
+ - **Slack channel:** call `admin_create_principal({ slack_channel_id })` with the ID from the `<#C…|name>` mention. This creates `slack-channel-<channel>` (kind `slack_channel`) with full Slack access to its own channel. DM IDs (`D…`) are refused. A user's DM is reached through their user principal.
+-- **Slack user:** call `admin_create_principal({ slack_user_id })` with the ID from the `<@U…>` mention. This creates `slack-user-<team>-<user>` (kind `slack_dm`) in the admin's own workspace. You cannot create a principal for a user in another workspace.
++- **Slack user:** call `admin_create_principal({ slack_user_id })` with the ID from the `<@U…>` mention. This creates `slack-user-<team>-<user>` (kind `user`) in the admin's own workspace. You cannot create a principal for a user in another workspace.
+ - **Workflow:** call `admin_create_principal({ workflow_name })` with the workflow's exact `WORKFLOW_NAME`. This creates `workflow-<slugged name>` (kind `workflow`), the principal api-rs uses for `WORKFLOW_PRINCIPAL = True`. A workflow can also select it with `WORKFLOW_PRINCIPAL = "workflow-<slugged name>"`. Edit it with the same role, grant, and sandbox-access functions as any principal.
+ - Other kinds, such as Discord, Teams, Linear, GitHub, and Console-user principals, cannot be created here. Send the admin to the Console UI.
+ - A `422` with `foreign_id` "has already been taken" means the principal already exists. Look it up with `admin_principal({ principal: "<foreign-id>" })` and do not retry.
+diff --git a/connectors/centaur.d.ts b/connectors/centaur.d.ts
+index eafce25622d3364bb5eacbf3fab3f505e9884145..d7d99c704157493b71f17a11d88a33cc1ab04ab3 100644
+--- a/connectors/centaur.d.ts
++++ b/connectors/centaur.d.ts
+@@ -143,7 +143,7 @@ export interface OAuthCredential {
+ /** Console's `GET /api/v1/sandbox/permissions` data for the calling principal. */
+ export interface SandboxPermissions {
+   principal_id: string;
+-  /** `kind` is Console's principal kind, such as `slack_channel`, `slack_dm` or `console_user` (MCP). */
++  /** `kind` is Console's principal kind, such as `slack_channel` or `user`. */
+   principal: { id: string; foreign_id: string; name: string; kind?: string };
+   capabilities: Record<string, boolean>;
+   oauth_credentials: OAuthCredential[];
+diff --git a/connectors/centaur_console/index.ts b/connectors/centaur_console/index.ts
+index 41778487c4981b92f701d99719a820964c195ad3..98a1f3ca395b6aafd5d774f7c9c34280d0317f95 100644
+--- a/connectors/centaur_console/index.ts
++++ b/connectors/centaur_console/index.ts
+@@ -206,7 +206,13 @@ export interface SandboxPermissions {
+   sandbox_id: string;
+   proxy_id: string;
+   principal_id: string;
+-  principal: { id: string; foreign_id: string; name: string };
++  principal: {
++    id: string;
++    foreign_id: string | null;
++    name: string | null;
++    kind: string;
++    slack_team_id: string | null;
++  };
+   capabilities: Record<string, boolean>;
+   slack_channel_permissions: SlackChannelPermission[];
+   oauth_credentials: OAuthCredential[];
+@@ -570,7 +576,7 @@ export async function admin_create_principal(
+ ): Promise<{ principal: Principal }> {
+   const identities: [kind: string, key: string, value: string | undefined][] = [
+     ["slack_channel", "slack_channel_id", args.slack_channel_id],
+-    ["slack_dm", "slack_user_id", args.slack_user_id],
++    ["user", "slack_user_id", args.slack_user_id],
+     ["workflow", "workflow_name", args.workflow_name],
+   ];
+   const given = identities.filter(([, , value]) => value !== undefined);
+@@ -595,13 +601,15 @@ export async function admin_create_principal(
+         history_enabled: true,
+       },
+     ];
+-  } else if (kind === "slack_dm") {
++  } else if (kind === "user") {
+     const user = String(value).trim().toUpperCase();
+     const current = dataObject(await request(ctx, PERMISSIONS_PATH, { label: sandbox }), sandbox);
+     const foreignId = String(current.principal?.foreign_id || "");
+     const match = /^slack-user-([^-]+)-/.exec(foreignId);
+-    if (!match) throw new Error("the current sandbox has no Slack team to create a DM principal in");
+-    const team = match[1].toUpperCase();
++    const team = String(current.principal?.slack_team_id || match?.[1] || "")
++      .trim()
++      .toUpperCase();
++    if (!team) throw new Error("the current sandbox has no Slack team to create a user principal in");
+     data.foreign_id = `slack-user-${team.toLowerCase()}-${user.toLowerCase()}`;
+     data.name = `Slack User ${user} (team ${team})`;
+     data.slack_user_id = user;
+diff --git a/connectors/slack/index.ts b/connectors/slack/index.ts
+index d8bf22fcfbe8fd6376c988cb160e519d096cdacf..b40d37e1323b5587416b9f59e327e0271eadd425 100644
+--- a/connectors/slack/index.ts
++++ b/connectors/slack/index.ts
+@@ -174,8 +174,8 @@ function access(ctx: Ctx): Access {
+   return credentials.some((c) => c.provider === "slack" && c.status === "live") ? "direct" : "centaur";
+ }
+ 
+-// Principals that act for one person: a Slack DM's user and a Console (MCP) user.
+-const PERSONAL_PRINCIPAL_KINDS = ["slack_dm", "console_user"];
++// Principals that act for one person (Slack DM, Console, MCP, scheduled tasks).
++const PERSONAL_PRINCIPAL_KINDS = ["user"];
+ 
+ // Routing only: the company-context service scopes results to the principal either way.
+ function searchBackend(ctx: Ctx): SearchBackend | null {
+diff --git a/crates/centaur-api-server/src/console/areas/auth_pages/mcp_oauth.rs b/crates/centaur-api-server/src/console/areas/auth_pages/mcp_oauth.rs
+index 778630402cc7dad44af539dd589ee62eb5f92526..ac676b3a9226874115c09ad0d53d3738e66c6184 100644
+--- a/crates/centaur-api-server/src/console/areas/auth_pages/mcp_oauth.rs
++++ b/crates/centaur-api-server/src/console/areas/auth_pages/mcp_oauth.rs
+@@ -587,6 +587,20 @@ async fn exchange_refresh_token(
+         }
+         return invalid_grant("User account is not active.");
+     }
++    // Defense in depth: verify the refresh token's principal still belongs to
++    // this Console user before issuing a new access token.
++    let principal_owner: Option<Option<i64>> =
++        match sqlx::query_scalar("SELECT console_user_id FROM principals WHERE id = $1")
++            .bind(refresh.principal_id)
++            .fetch_optional(&pool)
++            .await
++        {
++            Ok(owner) => owner,
++            Err(error) => return ConsoleError::internal(error).into_response(),
++        };
++    if principal_owner != Some(Some(user.id)) {
++        return invalid_grant("Refresh token principal no longer matches user.");
++    }
+     let rotated = match rotate_refresh_token(
+         &pool,
+         refresh.id,
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 6513c27483391ec9f395ab98dd8f602658a3ceba..a664a604ff93326d44bb3f3d9a9a655b23eda8ca 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -819,8 +819,7 @@ async fn channel_requester(
+     let Some(requester) = context.requester(pool).await? else {
+         return Ok(None);
+     };
+-    if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
+-    {
++    if requester.kind != "user" || requester.slack_user_id.as_deref().is_none_or(str::is_empty) {
+         return Ok(None);
+     }
+     let Some(team_id) = requester
+@@ -2996,6 +2995,7 @@ async fn ssh_key_validate(
+ 
+ #[derive(serde::Serialize)]
+ struct PrincipalPayload<'a> {
++    slack_team_id: Option<&'a str>,
+     id: String,
+     foreign_id: Option<&'a str>,
+     name: Option<&'a str>,
+@@ -3077,6 +3077,7 @@ async fn sandbox_permissions_show(
+         proxy_id: context.claims.proxy_id.clone(),
+         principal_id: model::Principal::oid(record.id),
+         principal: PrincipalPayload {
++            slack_team_id: record.slack_team_id.as_deref(),
+             id: model::Principal::oid(record.id),
+             foreign_id: record.foreign_id.as_deref(),
+             name: record.name.as_deref(),
+diff --git a/crates/centaur-api-server/src/console/areas/tool_approvals.rs b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
+index 55b66768e3ccec7d28cc86fa7dd0f017a279ee28..929565daaaa419495bce12df21315ac5ac238553 100644
+--- a/crates/centaur-api-server/src/console/areas/tool_approvals.rs
++++ b/crates/centaur-api-server/src/console/areas/tool_approvals.rs
+@@ -241,7 +241,7 @@ mod tests {
+                 id: 1,
+                 name: "sandbox-verified".to_owned(),
+                 principal_id: Some(1),
+-                labels: json!({}),
++                labels: json!({"centaur.slack_dm": "true"}),
+             }),
+             claims,
+         }
+diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
+index bd4350d1c4629bfd9b27feacba80fe46224b6714..d429d029fb39357a43b329625d0dca3d67a5a2d6 100644
+--- a/crates/centaur-api-server/src/console/sandbox.rs
++++ b/crates/centaur-api-server/src/console/sandbox.rs
+@@ -353,15 +353,16 @@ pub(crate) async fn authenticate_sandbox(
+         None,
+         Some(claims.sub.clone()),
+     );
++    let dm_provenance = proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
+     caller.attach_sandbox(SandboxBinding {
+         proxy,
+         requester,
+         claims: claims.clone(),
+     });
+ 
+-    if claims.console_delegate {
++    if claims.console_delegate && dm_provenance {
+         // api-rs never trusts the token's delegate claim alone: re-check the
+-        // linked user and the DM/home-team rule on every request.
++        // linked user, DM provenance, and home-team rule on every request.
+         if let Some(user) = delegated_admin(&pool, principal_id).await? {
+             caller.grant([
+                 Capability::ConsoleDelegate,
+@@ -401,7 +402,8 @@ pub(crate) async fn sandbox_actor(
+     else {
+         return Ok(None);
+     };
+-    let acting_admin = if context.claims.console_delegate && user.admin {
++    let dm_provenance = context.proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
++    let acting_admin = if context.claims.console_delegate && dm_provenance && user.admin {
+         let home_team = match principal.slack_team_id.as_deref() {
+             Some(team_id) => slack_bot_home_team(pool, team_id)
+                 .await
+@@ -533,7 +535,7 @@ fn sandbox_admin_allowed(
+     home_slack_team: bool,
+     user: Option<&ConsoleUser>,
+ ) -> bool {
+-    principal.kind == "slack_dm"
++    principal.kind == "user"
+         && home_slack_team
+         && user.is_some_and(|user| user.status == ConsoleUserStatus::Active && user.admin)
+ }
+@@ -651,8 +653,8 @@ mod tests {
+         ConsoleProxy {
+             id: 9,
+             name: "sandbox-name".to_owned(),
+-            labels: serde_json::json!({}),
+             principal_id,
++            labels: serde_json::json!({ "centaur.slack_dm": "true" }),
+         }
+     }
+ 
+@@ -759,10 +761,10 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn sandbox_admin_requires_slack_dm_home_team_and_active_admin() {
++    fn sandbox_admin_requires_user_home_team_and_active_admin() {
+         let active_admin = user(ConsoleUserStatus::Active, true);
+         assert!(sandbox_admin_allowed(
+-            &principal("slack_dm"),
++            &principal("user"),
+             true,
+             Some(&active_admin)
+         ));
+@@ -772,21 +774,21 @@ mod tests {
+             Some(&active_admin)
+         ));
+         assert!(!sandbox_admin_allowed(
+-            &principal("slack_dm"),
++            &principal("user"),
+             false,
+             Some(&active_admin)
+         ));
+         assert!(!sandbox_admin_allowed(
+-            &principal("slack_dm"),
++            &principal("user"),
+             true,
+             Some(&user(ConsoleUserStatus::Pending, true))
+         ));
+         assert!(!sandbox_admin_allowed(
+-            &principal("slack_dm"),
++            &principal("user"),
+             true,
+             Some(&user(ConsoleUserStatus::Active, false))
+         ));
+-        assert!(!sandbox_admin_allowed(&principal("slack_dm"), true, None));
++        assert!(!sandbox_admin_allowed(&principal("user"), true, None));
+     }
+ 
+     #[test]
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index 17bd9d8efec7fe026b3f4532552cd0e4c040213d..f0836ae184d93448b3246673b6b7ef5d6949e05b 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -118,15 +118,18 @@ impl Fixture {
+     }
+ 
+     async fn principal(&self, kind: &str, team_id: Option<&str>, console_user_id: i64) -> i64 {
++        let token = unique();
++        let slack_user_id = format!("U{}", token.replace('-', "").to_uppercase());
+         sqlx::query_scalar(
+             "INSERT INTO principals \
+                 (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
+                  created_by_id, created_at, updated_at) \
+-             VALUES ($1, 'Example', $2, '{}', 'U12345678', $3, $4, $5, now(), now()) \
++             VALUES ($1, 'Example', $2, '{}', $3, $4, $5, $6, now(), now()) \
+              RETURNING id",
+         )
+-        .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
++        .bind(format!("{}-{kind}-{token}", self.name("principal")))
+         .bind(kind)
++        .bind(&slack_user_id)
+         .bind(team_id)
+         .bind(console_user_id)
+         .bind(self.admin)
+@@ -139,8 +142,8 @@ impl Fixture {
+         let name = format!("{}-{}", self.name("sandbox"), unique());
+         let id = sqlx::query_scalar(
+             "INSERT INTO proxies \
+-                (name, bearer_token_hash, principal_id, principal_assigned_at, created_at, updated_at) \
+-             VALUES ($1, $2, $3, now(), now(), now()) RETURNING id",
++                (name, bearer_token_hash, principal_id, principal_assigned_at, labels, created_at, updated_at) \
++             VALUES ($1, $2, $3, now(), jsonb_build_object('centaur.slack_dm', 'true'), now(), now()) RETURNING id",
+         )
+         .bind(&name)
+         .bind(hex::encode(Sha256::digest(name.as_bytes())))
+@@ -1060,7 +1063,7 @@ async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
+         return;
+     };
+     let principal = fixture
+-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
++        .principal("user", Some("T-console-home"), fixture.admin)
+         .await;
+     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+     sqlx::query(
+@@ -1180,7 +1183,7 @@ async fn console_session_db_tool_approvals_need_a_live_sandbox_binding() {
+     let Some(fixture) = Fixture::new().await else {
+         return;
+     };
+-    let principal = fixture.principal("slack_dm", None, fixture.admin).await;
++    let principal = fixture.principal("user", None, fixture.admin).await;
+     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+     let app = app(&fixture);
+     let now = time::OffsetDateTime::now_utc().unix_timestamp();
+@@ -1296,7 +1299,7 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
+         return;
+     };
+     let principal = fixture
+-        .principal("slack_dm", Some("T-codemode-home"), fixture.admin)
++        .principal("user", Some("T-codemode-home"), fixture.admin)
+         .await;
+     sqlx::query(
+         "INSERT INTO slack_bot_channels \
+@@ -1435,13 +1438,34 @@ async fn sandbox_permissions(app: &Router, claims: &Value) -> (StatusCode, Value
+     (response.status(), json_body(response).await)
+ }
+ 
++#[tokio::test]
++async fn sandbox_permissions_include_the_console_first_users_slack_team() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let principal = f.principal("user", Some("T12345678"), f.admin).await;
++    let foreign_id = f.name("console-user");
++    sqlx::query("UPDATE principals SET foreign_id = $1 WHERE id = $2")
++        .bind(&foreign_id)
++        .bind(principal)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    let claims = codemode_permission_claims(&oid("prn", principal));
++    let (status, body) = sandbox_permissions(&app(&f), &claims).await;
++    assert_eq!(status, StatusCode::OK);
++    let identity = &body["data"]["principal"];
++    assert_eq!(identity["foreign_id"], foreign_id);
++    assert_eq!(identity["slack_team_id"], "T12345678");
++}
++
+ #[tokio::test]
+ async fn sandbox_permissions_check_turn_claims_before_attesting() {
+     let Some(f) = Fixture::new().await else {
+         return;
+     };
+     let app = app(&f);
+-    let subject = f.principal("slack_dm", None, f.admin).await;
++    let subject = f.principal("user", None, f.admin).await;
+     let subject_oid = oid("prn", subject);
+     let legacy = codemode_permission_claims(&subject_oid);
+     let (status, body) = sandbox_permissions(&app, &legacy).await;
+@@ -1560,7 +1584,7 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+ 
+     let team = "T98765432";
+     let channel = format!("C{}", f.unique.to_ascii_uppercase());
+-    let channel_id = f.linked_principal("slack_channel", None).await;
++    let channel_id = f.unlinked_principal("slack_channel").await;
+     sqlx::query("UPDATE principals SET slack_team_id = $1, slack_channel_id = $2 WHERE id = $3")
+         .bind(team)
+         .bind(&channel)
+@@ -1571,9 +1595,15 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
+                  VALUES ($1, $2, 'team', 'U12345678', false, true, false, now(), now())")
+         .bind(team).bind(&channel).execute(&f.pool).await.unwrap();
+-    f.principal("console_user", Some(team), f.admin).await;
+     let primary = oid("prn", channel_id);
+-    let requester = oid("prn", f.principal("slack_dm", Some(team), f.admin).await);
++    let requester_id = f.principal("user", Some(team), f.admin).await;
++    let requester = oid("prn", requester_id);
++    let requester_slack_id: String =
++        sqlx::query_scalar("SELECT slack_user_id FROM principals WHERE id = $1")
++            .bind(requester_id)
++            .fetch_one(&f.pool)
++            .await
++            .unwrap();
+     let key = ThreadKey::parse(format!("slack:bot:B1:{team}:{channel}:1")).unwrap();
+     let execution = "request-42";
+     let state = test_state(&f, false, None);
+@@ -1637,7 +1667,7 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+         body["data"]["turn"],
+         json!({
+             "thread_key": key, "execution_id": execution, "active": true,
+-            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T98765432"}
++            "requester": {"principal_id": requester, "slack_user_id": requester_slack_id, "slack_team_id": team}
+         })
+     );
+ 
+@@ -1721,7 +1751,7 @@ async fn check_brain_automation(
+     let mut missing = claims.clone();
+     missing.as_object_mut().unwrap().remove("requester");
+     let mut guest = claims.clone();
+-    guest["requester"] = json!(oid("prn", f.linked_principal("slack_dm", None).await));
++    guest["requester"] = json!(oid("prn", f.unlinked_principal("user").await));
+     for denied in [auth(&missing), auth(&guest)] {
+         assert_eq!(
+             call(app, M::GET, tasks, &denied, None).await.0,
+@@ -1814,11 +1844,10 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+         .principal("slack_channel", Some("T01CRONHOME"), fixture.admin)
+         .await;
+     let home_requester = fixture
+-        .principal("slack_dm", Some("T01CRONHOME"), fixture.admin)
+-        .await;
+-    let guest_requester = fixture
+-        .principal("slack_dm", Some("T02EXTERNAL"), fixture.admin)
++        .principal("user", Some("T01CRONHOME"), fixture.admin)
+         .await;
++    let (guest, _) = fixture.user("external", "active", false).await;
++    let guest_requester = fixture.principal("user", Some("T02EXTERNAL"), guest).await;
+     let channel_id = format!(
+         "C{}",
+         unique()
+@@ -1974,7 +2003,7 @@ async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation()
+         return;
+     };
+     let principal = fixture
+-        .principal("slack_dm", Some("T12345678"), fixture.admin)
++        .principal("user", Some("T12345678"), fixture.admin)
+         .await;
+     let channel = format!("C{}", fixture.unique.to_ascii_uppercase());
+     sqlx::query(
+@@ -2048,7 +2077,7 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
+         return;
+     };
+     let principal = fixture
+-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
++        .principal("user", Some("T-console-home"), fixture.admin)
+         .await;
+     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+     sqlx::query(
+@@ -2303,9 +2332,17 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
+         );
+     }
+ 
+-    // A valid sandbox token for a non-DM principal is not a console credential.
++    // A valid sandbox token for a non-user principal is not a console credential.
++    let channel_admin = insert_user(
++        &fixture.pool,
++        &format!("channel-admin-{}@example.com", unique()),
++        "active",
++        true,
++        None,
++    )
++    .await;
+     let channel_principal = fixture
+-        .principal("slack_channel", Some("T-console-home"), fixture.admin)
++        .principal("slack_channel", Some("T-console-home"), channel_admin)
+         .await;
+     let (channel_proxy, channel_sandbox) = fixture.proxy(channel_principal).await;
+     let channel_token = sandbox_token(
+@@ -2378,7 +2415,7 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
+         return;
+     };
+     let principal = fixture
+-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
++        .principal("user", Some("T-console-home"), fixture.admin)
+         .await;
+     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+     sqlx::query(
+@@ -2455,8 +2492,16 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
+         .execute(&fixture.pool)
+         .await
+         .unwrap();
++    let other_admin = insert_user(
++        &fixture.pool,
++        &format!("other-admin-{}@example.com", unique()),
++        "active",
++        true,
++        None,
++    )
++    .await;
+     let other = fixture
+-        .principal("other_dm", Some("T-console-home"), fixture.admin)
++        .principal("user", Some("T-console-home"), other_admin)
+         .await;
+     sqlx::query("UPDATE proxies SET principal_id = $1 WHERE id = $2")
+         .bind(other)
+@@ -2808,7 +2853,7 @@ async fn console_session_db_responses_have_exactly_one_data_envelope() {
+     .await
+     .unwrap();
+     let principal = fixture
+-        .principal("slack_dm", Some("T-envelope"), fixture.admin)
++        .principal("user", Some("T-envelope"), fixture.admin)
+         .await;
+     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+ 
+@@ -2949,7 +2994,7 @@ async fn console_can_delete_oauth_token_secret() {
+ 
+     // Sandbox-delegated admin callers cannot delete oauth_token secrets.
+     let principal = fixture
+-        .principal("slack_dm", Some("T-delete-oauth"), fixture.admin)
++        .principal("user", Some("T-delete-oauth"), fixture.admin)
+         .await;
+     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+     let now = time::OffsetDateTime::now_utc().unix_timestamp();
+@@ -3140,7 +3185,8 @@ impl Fixture {
+         let email = format!("{label}-{}@example.com", self.unique);
+         let password = hash(PASSWORD, 4).unwrap();
+         let id = insert_user(&self.pool, &email, "active", false, Some(&password)).await;
+-        let principal = self.principal("slack_dm", None, id).await;
++        let team = format!("T{}", self.unique[..10].to_ascii_uppercase());
++        let principal = self.principal("user", Some(&team), id).await;
+         let (proxy, name) = self.proxy(principal).await;
+         let now = time::OffsetDateTime::now_utc().unix_timestamp();
+         let token = sandbox_token(
+@@ -3333,20 +3379,18 @@ struct ChannelSandbox {
+ }
+ 
+ impl Fixture {
+-    /// A principal linked to `console_user` (or to nobody).
+-    async fn linked_principal(&self, kind: &str, console_user: Option<i64>) -> i64 {
++    async fn unlinked_principal(&self, kind: &str) -> i64 {
+         sqlx::query_scalar(
+             "INSERT INTO principals \
+-                (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
++                (foreign_id, name, kind, labels, slack_user_id, slack_team_id, \
+                  created_by_id, created_at, updated_at) \
+-             VALUES ($1, 'Example', $2, '{}', $5, $6, $3, $4, now(), now()) \
++             VALUES ($1, 'Example', $2, '{}', $4, $5, $3, now(), now()) \
+              RETURNING id",
+         )
+         .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
+         .bind(kind)
+-        .bind(console_user)
+         .bind(self.admin)
+-        .bind(format!("U{:09}", console_user.unwrap_or_default()))
++        .bind(format!("U{}", unique().to_uppercase()))
+         .bind(format!("T{}", self.unique[..10].to_ascii_uppercase()))
+         .fetch_one(&self.pool)
+         .await
+@@ -3354,7 +3398,7 @@ impl Fixture {
+     }
+ 
+     async fn channel_sandbox(&self) -> ChannelSandbox {
+-        let principal = self.linked_principal("slack_channel", None).await;
++        let principal = self.unlinked_principal("slack_channel").await;
+         let (proxy, name) = self.proxy(principal).await;
+         let now = time::OffsetDateTime::now_utc().unix_timestamp();
+         let token = sandbox_token(
+@@ -3369,7 +3413,16 @@ impl Fixture {
+ 
+     /// Bind the Slack user whose message started the proxy's current turn.
+     async fn set_requester(&self, proxy: i64, console_user: Option<i64>) {
+-        let requester = self.linked_principal("slack_dm", console_user).await;
++        let requester = match console_user {
++            Some(id) => sqlx::query_scalar(
++                "SELECT id FROM principals WHERE kind = 'user' AND console_user_id = $1",
++            )
++            .bind(id)
++            .fetch_one(&self.pool)
++            .await
++            .unwrap(),
++            None => self.unlinked_principal("user").await,
++        };
+         sqlx::query(
+             "UPDATE proxies SET requester_principal_id = $2, \
+                 requester_principal_assigned_at = now() WHERE id = $1",
+@@ -3424,9 +3477,6 @@ async fn console_session_db_shared_channel_turn_authors_skills_as_its_linked_req
+     .execute(&fixture.pool)
+     .await
+     .unwrap();
+-    for id in [member.id, other.id] {
+-        fixture.linked_principal("console_user", Some(id)).await;
+-    }
+ 
+     // Without a requester the unowned channel principal cannot author.
+     let (status, body) = call(
+@@ -3766,7 +3816,7 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+     .await
+     .unwrap();
+     let author_dm = fixture
+-        .principal("slack_dm", Some(&home_team), author_user)
++        .principal("user", Some(&home_team), author_user)
+         .await;
+     sqlx::query("UPDATE principals SET slack_user_id = $1 WHERE id = $2")
+         .bind(&author_slack_user)
+@@ -3776,7 +3826,7 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+         .unwrap();
+     let (guest_user, _) = fixture.user("channel-guest", "active", false).await;
+     let guest_dm = fixture
+-        .principal("slack_dm", Some(&guest_team), guest_user)
++        .principal("user", Some(&guest_team), guest_user)
+         .await;
+ 
+     // Seed a private skill owned by author_user to verify channel turns never
+diff --git a/crates/centaur-console-db/migrations/0013_unify_user_principals.sql b/crates/centaur-console-db/migrations/0013_unify_user_principals.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..409c82f7b0a4f7226a54b3b96c780fa21b39efc7
+--- /dev/null
++++ b/crates/centaur-console-db/migrations/0013_unify_user_principals.sql
+@@ -0,0 +1,436 @@
++-- Unify `console_user` and `slack_dm` principals into a single `user` principal
++-- 1:1 with `users` (for home-workspace humans) and `(slack_team_id, slack_user_id)`.
++
++-- Merges `loser_id` into `winner_id` across every table referencing
++-- `principals(id)`, then deletes `loser_id`. Shared by this migration and
++-- runtime identity convergence so both paths stay identical.
++CREATE OR REPLACE FUNCTION public.merge_user_principal(winner_id bigint, loser_id bigint)
++RETURNS void
++LANGUAGE plpgsql
++AS $$
++DECLARE
++    w record;
++    l record;
++    merged_repo_cache text;
++BEGIN
++    IF winner_id = loser_id THEN
++        RETURN;
++    END IF;
++
++    -- Lock both rows in deterministic ID order so concurrent writes or merges
++    -- cannot deadlock or race with the final DELETE.
++    PERFORM 1
++    FROM public.principals
++    WHERE id IN (winner_id, loser_id)
++    ORDER BY id
++    FOR UPDATE;
++
++    SELECT * INTO w FROM public.principals WHERE id = winner_id;
++    SELECT * INTO l FROM public.principals WHERE id = loser_id;
++    IF NOT FOUND OR w.id IS NULL THEN
++        RETURN;
++    END IF;
++
++    IF w.kind NOT IN ('console_user', 'slack_dm', 'user')
++       OR l.kind NOT IN ('console_user', 'slack_dm', 'user') THEN
++        RAISE EXCEPTION 'cannot merge non-personal principals';
++    END IF;
++    IF w.console_user_id <> l.console_user_id THEN
++        RAISE EXCEPTION 'cannot merge principals with conflicting console_user_id values';
++    END IF;
++
++    -- 1. principal_roles: union
++    DELETE FROM public.principal_roles lr
++    USING public.principal_roles wr
++    WHERE wr.principal_id = winner_id
++      AND lr.principal_id = loser_id
++      AND wr.role_id = lr.role_id;
++    UPDATE public.principal_roles
++    SET principal_id = winner_id, updated_at = now()
++    WHERE principal_id = loser_id;
++
++    -- 2. grants: raise priority on duplicates, delete duplicates, move remainder
++    UPDATE public.grants wg
++    SET priority = GREATEST(wg.priority, lg.priority), updated_at = now()
++    FROM public.grants lg
++    WHERE wg.principal_id = winner_id
++      AND lg.principal_id = loser_id
++      AND (
++          (wg.static_secret_id IS NOT NULL AND wg.static_secret_id = lg.static_secret_id) OR
++          (wg.gcp_auth_secret_id IS NOT NULL AND wg.gcp_auth_secret_id = lg.gcp_auth_secret_id) OR
++          (wg.gcp_id_token_secret_id IS NOT NULL AND wg.gcp_id_token_secret_id = lg.gcp_id_token_secret_id) OR
++          (wg.aws_auth_secret_id IS NOT NULL AND wg.aws_auth_secret_id = lg.aws_auth_secret_id) OR
++          (wg.oauth_token_secret_id IS NOT NULL AND wg.oauth_token_secret_id = lg.oauth_token_secret_id) OR
++          (wg.pg_dsn_secret_id IS NOT NULL AND wg.pg_dsn_secret_id = lg.pg_dsn_secret_id) OR
++          (wg.hmac_secret_id IS NOT NULL AND wg.hmac_secret_id = lg.hmac_secret_id) OR
++          (wg.ssh_key_secret_id IS NOT NULL AND wg.ssh_key_secret_id = lg.ssh_key_secret_id)
++      );
++    DELETE FROM public.grants lg
++    USING public.grants wg
++    WHERE wg.principal_id = winner_id
++      AND lg.principal_id = loser_id
++      AND (
++          (wg.static_secret_id IS NOT NULL AND wg.static_secret_id = lg.static_secret_id) OR
++          (wg.gcp_auth_secret_id IS NOT NULL AND wg.gcp_auth_secret_id = lg.gcp_auth_secret_id) OR
++          (wg.gcp_id_token_secret_id IS NOT NULL AND wg.gcp_id_token_secret_id = lg.gcp_id_token_secret_id) OR
++          (wg.aws_auth_secret_id IS NOT NULL AND wg.aws_auth_secret_id = lg.aws_auth_secret_id) OR
++          (wg.oauth_token_secret_id IS NOT NULL AND wg.oauth_token_secret_id = lg.oauth_token_secret_id) OR
++          (wg.pg_dsn_secret_id IS NOT NULL AND wg.pg_dsn_secret_id = lg.pg_dsn_secret_id) OR
++          (wg.hmac_secret_id IS NOT NULL AND wg.hmac_secret_id = lg.hmac_secret_id) OR
++          (wg.ssh_key_secret_id IS NOT NULL AND wg.ssh_key_secret_id = lg.ssh_key_secret_id)
++      );
++    UPDATE public.grants
++    SET principal_id = winner_id, updated_at = now()
++    WHERE principal_id = loser_id;
++
++    -- 3. slack_channel_permissions: OR booleans on duplicates, delete duplicates, move remainder
++    UPDATE public.slack_channel_permissions wp
++    SET upload_enabled = wp.upload_enabled OR lp.upload_enabled,
++        download_enabled = wp.download_enabled OR lp.download_enabled,
++        history_enabled = wp.history_enabled OR lp.history_enabled,
++        updated_at = now()
++    FROM public.slack_channel_permissions lp
++    WHERE wp.principal_id = winner_id
++      AND lp.principal_id = loser_id
++      AND wp.channel_id = lp.channel_id;
++    DELETE FROM public.slack_channel_permissions lp
++    USING public.slack_channel_permissions wp
++    WHERE wp.principal_id = winner_id
++      AND lp.principal_id = loser_id
++      AND wp.channel_id = lp.channel_id;
++    UPDATE public.slack_channel_permissions
++    SET principal_id = winner_id, updated_at = now()
++    WHERE principal_id = loser_id;
++
++    -- 4. api_client_principals: preserve default flag without colliding on partial unique index
++    WITH loser_defaults AS (
++        DELETE FROM public.api_client_principals la
++        USING public.api_client_principals wa
++        WHERE wa.principal_id = winner_id
++          AND la.principal_id = loser_id
++          AND wa.api_client_id = la.api_client_id
++        RETURNING la.api_client_id, la."default" AS was_default
++    )
++    UPDATE public.api_client_principals wa
++    SET "default" = wa."default" OR ld.was_default,
++        updated_at = now()
++    FROM loser_defaults ld
++    WHERE wa.principal_id = winner_id
++      AND wa.api_client_id = ld.api_client_id;
++    UPDATE public.api_client_principals
++    SET principal_id = winner_id, updated_at = now()
++    WHERE principal_id = loser_id;
++
++    -- 5. Direct FK references (disambiguate colliding scheduled_tasks names first)
++    UPDATE public.scheduled_tasks lt
++    SET name = lt.name || ' (merged ' || lt.id || ')',
++        updated_at = now()
++    WHERE lt.principal_id = loser_id
++      AND EXISTS (
++          SELECT 1 FROM public.scheduled_tasks wt
++          WHERE wt.principal_id = winner_id AND wt.name = lt.name
++      );
++    UPDATE public.scheduled_tasks
++    SET principal_id = winner_id
++    WHERE principal_id = loser_id;
++
++    UPDATE public.mcp_oauth_authorization_codes
++    SET principal_id = winner_id
++    WHERE principal_id = loser_id;
++
++    UPDATE public.mcp_oauth_refresh_tokens
++    SET principal_id = winner_id
++    WHERE principal_id = loser_id;
++
++    UPDATE public.proxies
++    SET principal_id = winner_id
++    WHERE principal_id = loser_id;
++
++    UPDATE public.proxies
++    SET requester_principal_id = winner_id
++    WHERE requester_principal_id = loser_id;
++
++    -- 6. Merge attributes onto winner
++    merged_repo_cache := CASE
++        WHEN w.sandbox_repo_cache = 'all' OR l.sandbox_repo_cache = 'all' THEN 'all'
++        WHEN w.sandbox_repo_cache = 'public' OR l.sandbox_repo_cache = 'public' THEN 'public'
++        ELSE 'none'
++    END;
++
++    -- Delete loser first so any unique index on console_user_id / slack identity
++    -- cannot collide when updating winner.
++    DELETE FROM public.principals WHERE id = loser_id;
++
++    UPDATE public.principals
++    SET kind = 'user',
++        console_user_id = COALESCE(w.console_user_id, l.console_user_id),
++        slack_user_id = COALESCE(NULLIF(btrim(w.slack_user_id), ''), NULLIF(btrim(l.slack_user_id), '')),
++        slack_team_id = COALESCE(NULLIF(btrim(w.slack_team_id), ''), NULLIF(btrim(l.slack_team_id), '')),
++        slack_email = COALESCE(NULLIF(btrim(w.slack_email), ''), NULLIF(btrim(l.slack_email), '')),
++        labels = (l.labels || w.labels) || jsonb_build_object('centaur.sandbox_repo_cache', merged_repo_cache),
++        sandbox_repo_cache = merged_repo_cache,
++        sandbox_api_server_enabled = w.sandbox_api_server_enabled OR l.sandbox_api_server_enabled,
++        sandbox_observability_enabled = w.sandbox_observability_enabled OR l.sandbox_observability_enabled,
++        sandbox_sessions_read_enabled = w.sandbox_sessions_read_enabled OR l.sandbox_sessions_read_enabled,
++        sandbox_workflows_read_enabled = w.sandbox_workflows_read_enabled OR l.sandbox_workflows_read_enabled,
++        sandbox_workflows_write_enabled = w.sandbox_workflows_write_enabled OR l.sandbox_workflows_write_enabled,
++        default_bot_id = COALESCE(w.default_bot_id, l.default_bot_id),
++        sync_config_cache_version = sync_config_cache_version + 1,
++        updated_at = now()
++    WHERE id = winner_id;
++END;
++$$;
++
++-- 1. Unlink console_user_id on non-home-team slack_dm principals when the
++--    home-team catalog is populated (external Slack Connect users must never
++--    share a Console user identity).
++DO $$
++BEGIN
++    IF EXISTS (SELECT 1 FROM public.slack_bot_channels) THEN
++        UPDATE public.principals p
++        SET console_user_id = NULL,
++            updated_at = now()
++        WHERE p.kind = 'slack_dm'
++          AND p.console_user_id IS NOT NULL
++          AND (
++              p.slack_team_id IS NULL
++              OR NOT EXISTS (
++                  SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = p.slack_team_id
++              )
++          );
++    END IF;
++END;
++$$;
++
++-- Check before any merge can discard an identity. Include the verified
++-- owner an unlinked home-team DM would acquire from user_identities.
++DO $$
++BEGIN
++    IF EXISTS (
++        WITH owners AS (
++            SELECT slack_team_id, slack_user_id, console_user_id
++            FROM public.principals
++            WHERE kind IN ('console_user', 'slack_dm', 'user')
++              AND console_user_id IS NOT NULL
++            UNION ALL
++            SELECT p.slack_team_id, p.slack_user_id, ui.user_id
++            FROM public.principals p
++            JOIN public.user_identities ui
++              ON ui.provider = 'slack'
++             AND lower(btrim(ui.subject)) = lower(btrim(p.slack_user_id))
++             AND (ui.team_id IS NULL OR lower(btrim(ui.team_id)) = lower(btrim(p.slack_team_id)))
++            WHERE p.kind = 'slack_dm'
++              AND EXISTS (SELECT 1 FROM public.slack_bot_channels ch WHERE ch.team_id = p.slack_team_id)
++        )
++        SELECT 1 FROM owners
++        WHERE btrim(slack_team_id) <> '' AND btrim(slack_user_id) <> ''
++        GROUP BY slack_team_id, slack_user_id
++        HAVING count(DISTINCT console_user_id) > 1
++    ) THEN
++        RAISE EXCEPTION 'cannot migrate: Slack identity has conflicting console_user_id values';
++    END IF;
++END;
++$$;
++
++-- 2. Merge existing (slack_dm, console_user) pairs that share console_user_id,
++--    keeping the slack_dm row as winner so existing Slack session OIDs remain valid.
++DO $$
++DECLARE
++    pair record;
++BEGIN
++    FOR pair IN
++        SELECT s.id AS winner_id, c.id AS loser_id
++        FROM public.principals s
++        JOIN public.principals c
++          ON c.console_user_id = s.console_user_id
++         AND c.id <> s.id
++        WHERE s.kind = 'slack_dm'
++          AND c.kind = 'console_user'
++          AND (
++              c.slack_user_id IS NULL OR btrim(c.slack_user_id) = ''
++              OR (c.slack_team_id = s.slack_team_id AND c.slack_user_id = s.slack_user_id)
++          )
++        ORDER BY s.id, c.id
++    LOOP
++        PERFORM public.merge_user_principal(pair.winner_id, pair.loser_id);
++    END LOOP;
++END;
++$$;
++
++-- 3. Merge existing home-team (slack_dm, console_user) pairs linked via
++--    user_identities where the slack_dm row did not yet have console_user_id.
++DO $$
++DECLARE
++    pair record;
++BEGIN
++    FOR pair IN
++        SELECT s.id AS winner_id, c.id AS loser_id
++        FROM public.principals s
++        JOIN public.user_identities ui
++          ON ui.provider = 'slack'
++         AND lower(btrim(ui.subject)) = lower(btrim(s.slack_user_id))
++         AND lower(btrim(ui.team_id)) = lower(btrim(s.slack_team_id))
++        JOIN public.principals c
++          ON c.kind = 'console_user'
++         AND c.console_user_id = ui.user_id
++         AND c.id <> s.id
++        WHERE s.kind = 'slack_dm'
++          AND s.console_user_id IS NULL
++          AND EXISTS (
++              SELECT 1 FROM public.slack_bot_channels ch WHERE ch.team_id = s.slack_team_id
++          )
++        ORDER BY s.id, c.id
++    LOOP
++        PERFORM public.merge_user_principal(pair.winner_id, pair.loser_id);
++    END LOOP;
++END;
++$$;
++
++-- 4. Resolve remaining rows sharing console_user_id or (slack_team_id, slack_user_id)
++--    without deleting distinct Slack identities or merging distinct Console users.
++DO $$
++DECLARE
++    dup record;
++BEGIN
++    -- Rows sharing console_user_id: only merge when loser has no distinct Slack
++    -- identity; otherwise unlink console_user_id on the secondary row so live
++    -- Slack sessions bound to its OID are not stranded.
++    FOR dup IN
++        SELECT first_value(id) OVER (
++                   PARTITION BY console_user_id
++                   ORDER BY (kind = 'slack_dm') DESC, id ASC
++               ) AS winner_id,
++               first_value(slack_team_id) OVER (
++                   PARTITION BY console_user_id
++                   ORDER BY (kind = 'slack_dm') DESC, id ASC
++               ) AS winner_team,
++               first_value(slack_user_id) OVER (
++                   PARTITION BY console_user_id
++                   ORDER BY (kind = 'slack_dm') DESC, id ASC
++               ) AS winner_user,
++               id AS loser_id,
++               slack_team_id AS loser_team,
++               slack_user_id AS loser_user
++        FROM public.principals
++        WHERE kind IN ('console_user', 'slack_dm', 'user')
++          AND console_user_id IS NOT NULL
++    LOOP
++        IF dup.winner_id <> dup.loser_id THEN
++            IF dup.loser_user IS NULL OR btrim(dup.loser_user) = ''
++               OR (dup.loser_team = dup.winner_team AND dup.loser_user = dup.winner_user)
++            THEN
++                PERFORM public.merge_user_principal(dup.winner_id, dup.loser_id);
++            ELSE
++                UPDATE public.principals
++                SET console_user_id = NULL,
++                    updated_at = now()
++                WHERE id = dup.loser_id;
++            END IF;
++        END IF;
++    END LOOP;
++
++    -- Rows sharing the exact same (slack_team_id, slack_user_id) without
++    -- conflicting console_user_id values are safe to merge.
++    FOR dup IN
++        SELECT first_value(id) OVER (
++                   PARTITION BY slack_team_id, slack_user_id
++                   ORDER BY (console_user_id IS NOT NULL) DESC, (kind = 'slack_dm') DESC, id ASC
++               ) AS winner_id,
++               id AS loser_id
++        FROM public.principals
++        WHERE kind IN ('console_user', 'slack_dm', 'user')
++          AND slack_team_id IS NOT NULL
++          AND btrim(slack_team_id) <> ''
++          AND slack_user_id IS NOT NULL
++          AND btrim(slack_user_id) <> ''
++    LOOP
++        IF dup.winner_id <> dup.loser_id THEN
++            PERFORM public.merge_user_principal(dup.winner_id, dup.loser_id);
++        END IF;
++    END LOOP;
++END;
++$$;
++
++-- 5. Link home-team DMs to existing accounts only. The deployment's
++--    SSO email-domain policy is available to runtime provisioning, not SQL.
++DO $$
++DECLARE
++    p record;
++    matched_user_id bigint;
++    existing_holder record;
++    clean_email text;
++BEGIN
++    FOR p IN
++        SELECT id, slack_user_id, slack_team_id, slack_email
++        FROM public.principals
++        WHERE kind = 'slack_dm'
++          AND console_user_id IS NULL
++          AND slack_team_id IS NOT NULL
++          AND EXISTS (
++              SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = slack_team_id
++          )
++        ORDER BY id
++    LOOP
++        matched_user_id := NULL;
++        clean_email := NULLIF(lower(btrim(COALESCE(p.slack_email, ''))), '');
++
++        -- Check verified Slack user_identity first.
++        IF p.slack_user_id IS NOT NULL AND btrim(p.slack_user_id) <> '' THEN
++            SELECT ui.user_id INTO matched_user_id
++            FROM public.user_identities ui
++            WHERE ui.provider = 'slack'
++              AND ui.subject = btrim(p.slack_user_id)
++              AND (ui.team_id IS NULL OR ui.team_id = btrim(p.slack_team_id))
++            LIMIT 1;
++        END IF;
++
++        -- Otherwise match an existing users row by home-team slack_email.
++        IF matched_user_id IS NULL
++           AND clean_email IS NOT NULL
++           AND clean_email <> 'system@centaur.invalid'
++           AND position('@' IN clean_email) > 1
++        THEN
++            SELECT id INTO matched_user_id
++            FROM public.users
++            WHERE lower(email) = clean_email
++            LIMIT 1;
++        END IF;
++
++        IF matched_user_id IS NOT NULL THEN
++            SELECT id, slack_user_id INTO existing_holder
++            FROM public.principals
++            WHERE kind IN ('console_user', 'slack_dm', 'user')
++              AND console_user_id = matched_user_id;
++
++            IF FOUND AND existing_holder.id <> p.id THEN
++                -- Only merge if the existing holder has no Slack identity of its own.
++                IF existing_holder.slack_user_id IS NULL OR btrim(existing_holder.slack_user_id) = '' THEN
++                    PERFORM public.merge_user_principal(p.id, existing_holder.id);
++                END IF;
++            ELSE
++                UPDATE public.principals
++                SET console_user_id = matched_user_id,
++                    updated_at = now()
++                WHERE id = p.id;
++            END IF;
++        END IF;
++    END LOOP;
++END;
++$$;
++
++-- 6. Normalize principal kind to `user`.
++UPDATE public.principals
++SET kind = 'user',
++    updated_at = now()
++WHERE kind IN ('console_user', 'slack_dm');
++
++-- 7. Enforce 1:1 uniqueness on console_user_id and (slack_team_id, slack_user_id).
++DROP INDEX IF EXISTS public.index_principals_on_console_user_id;
++CREATE UNIQUE INDEX index_principals_on_console_user_id_unique
++    ON public.principals USING btree (console_user_id)
++    WHERE kind = 'user' AND console_user_id IS NOT NULL;
++
++CREATE UNIQUE INDEX index_principals_on_slack_team_and_user_unique
++    ON public.principals USING btree (slack_team_id, slack_user_id)
++    WHERE kind = 'user' AND slack_team_id IS NOT NULL AND btrim(slack_team_id) <> ''
++      AND slack_user_id IS NOT NULL AND btrim(slack_user_id) <> '';
+diff --git a/crates/centaur-console-db/sql/effective_credentials.sql b/crates/centaur-console-db/sql/effective_credentials.sql
+index 147e392708a00ac4b965de2a7fdd147701623e02..a66f82e6c78944bf5426ecac4c3472f057c71057 100644
+--- a/crates/centaur-console-db/sql/effective_credentials.sql
++++ b/crates/centaur-console-db/sql/effective_credentials.sql
+@@ -42,11 +42,9 @@ WITH candidate_grants AS (
+ ),
+ -- An owner-only app's token serves only its owner, through the owner's own
+ -- direct grant, whichever principal the turn runs as. The owner is the
+--- requester (or the principal itself when there is none): a Console-user
+--- principal of the connecting user, or a Slack principal whose user id and
+--- team match the connecting user's single verified Slack identity. Keep in
+--- step with PrincipalCredentialReconciliation#connection_owner? and
+--- UserIdentity.unambiguous_slack_identity in Console.
++-- requester (or the principal itself when there is none): a unified `user`
++-- principal linked to the connecting Console user (`console_user_id`). Keep in
++-- step with `reconciliation::connection_owner_for`.
+ effective_grants AS (
+     SELECT g.* FROM candidate_grants g
+     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
+@@ -54,27 +52,9 @@ effective_grants AS (
+     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
+     LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
+     WHERE oa.owner_only IS NOT TRUE OR (
+-        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
+-            (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
+-            (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
+-                SELECT 1 FROM user_identities ui
+-                WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'
+-                  AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$'
+-                  AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
+-                  AND NULLIF(trim(actor.slack_user_id), '') IS NOT NULL
+-                  AND NULLIF(trim(actor.slack_team_id), '') IS NOT NULL
+-                  AND lower(trim(ui.subject)) = lower(trim(actor.slack_user_id))
+-                  AND lower(trim(ui.team_id)) = lower(trim(actor.slack_team_id))
+-                  -- Identities missing a subject or team are ignored, as in
+-                  -- Console; any other distinct pair makes the owner ambiguous.
+-                  AND NOT EXISTS (
+-                      SELECT 1 FROM user_identities other
+-                      WHERE other.user_id = ui.user_id AND other.provider = 'slack'
+-                        AND other.subject !~ '^\s*$' AND other.team_id !~ '^\s*$'
+-                        AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id)
+-                  )
+-            ))
+-        )
++        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id
++        AND actor.kind = 'user'
++        AND actor.console_user_id = bc.created_by_id
+     )
+ ),
+ credential_refs AS (
+diff --git a/crates/centaur-console-db/src/areas/auth_pages.rs b/crates/centaur-console-db/src/areas/auth_pages.rs
+index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..dbc5fb2e9f16749bbe50b693216606eda9f54eed 100644
+--- a/crates/centaur-console-db/src/areas/auth_pages.rs
++++ b/crates/centaur-console-db/src/areas/auth_pages.rs
+@@ -239,8 +239,7 @@ pub async fn link_or_provision_user(
+     .await?;
+     if slack_identity_changed {
+         // `UserIdentity` after-commit hooks re-run credential reconciliation for
+-        // every OAuth credential the user owns. The principals area implements
+-        // the matching; until then the hook is a no-op.
++        // every OAuth credential the user owns.
+         let credential_ids: Vec<i64> = sqlx::query_scalar(
+             "SELECT id FROM broker_credentials \
+              WHERE created_by_id = $1 AND oauth_app_id IS NOT NULL ORDER BY id",
+@@ -253,9 +252,17 @@ pub async fn link_or_provision_user(
+         }
+     }
+     tx.commit().await?;
+-    Ok(find_console_user(pool, user_id)
++    let user = find_console_user(pool, user_id)
+         .await?
+-        .expect("the provisioned user exists"))
++        .expect("the provisioned user exists");
++    // Ensure active/pending users have their unified `user` principal
++    // (retrying on unique/deadlock races against a concurrent Slack turn).
++    // Disabled users are rejected by the SSO handler and must not provision or
++    // merge principals.
++    if user.status != crate::ConsoleUserStatus::Disabled {
++        provision_user_principal(pool, &user).await?;
++    }
++    Ok(user)
+ }
+ 
+ const MCP_CLIENT_SELECT: &str = "SELECT id, COALESCE(name, '') AS name, redirect_uris, \
+@@ -538,8 +545,7 @@ pub struct UserPrincipal {
+ /// The provisioning retry budget.
+ const PROVISION_MAX_ATTEMPTS: u32 = 3;
+ 
+-/// Find or create the console-user principal for `user`, and seed the
+-/// `user-mcp` role on first creation.
++/// Find or create the personal principal for `user` and ensure it has `user-mcp`.
+ ///
+ /// Concurrent callers for one user race to insert the same `foreign_id`, so
+ /// this retries Postgres' `unique_violation` and finds the winner's row on the
+@@ -574,11 +580,12 @@ pub(crate) async fn provision_console_user_principal(
+     provision_user_principal(pool, &user).await.map(Some)
+ }
+ 
+-/// Postgres' `unique_violation`.
++/// Postgres' `unique_violation` (23505) or `deadlock_detected` (40P01).
+ fn is_unique_violation(error: &sqlx::Error) -> bool {
+     matches!(
+         error,
+-        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505")
++        sqlx::Error::Database(database)
++            if matches!(database.code().as_deref(), Some("23505" | "40P01"))
+     )
+ }
+ 
+@@ -590,12 +597,13 @@ async fn provision_user_principal_once(pool: &PgPool, user: &ConsoleUser) -> Res
+ }
+ 
+ /// The provisioner's transaction body. Shared by every path that provisions a
+-/// console-user principal so they cannot drift.
++/// unified `user` principal so Console SSO, MCP consent, scheduled tasks, and
++/// Slack DMs all converge onto one principal row.
+ async fn provision_principal_in_tx(
+     tx: &mut PgConnection,
+     user: &ConsoleUser,
+ ) -> Result<UserPrincipal> {
+-    let foreign_id = console_user_foreign_id(&user.email);
++    let default_foreign_id = console_user_foreign_id(&user.email);
+     let name = user
+         .name
+         .as_deref()
+@@ -603,15 +611,112 @@ async fn provision_principal_in_tx(
+         .filter(|name| !name.is_empty())
+         .unwrap_or(&user.email);
+ 
+-    let existing =
+-        model::find_by_foreign_id::<Principal, ProvisionedPrincipalRow, _>(&mut *tx, &foreign_id)
++    let (raw_slack_user_id, raw_slack_team_id) =
++        unambiguous_slack_identity(&mut *tx, user.id).await?;
++    // Only bind/merge Slack identities belonging to a home workspace; external
++    // Slack Connect identities must remain isolated from Console user principals.
++    let (mut slack_user_id, mut slack_team_id) = match (raw_slack_user_id, raw_slack_team_id) {
++        (Some(su), Some(st)) => {
++            let is_home: bool = sqlx::query_scalar(
++                "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)",
++            )
++            .bind(&st)
++            .fetch_one(&mut *tx)
++            .await?;
++            if is_home {
++                (Some(su), Some(st))
++            } else {
++                (None, None)
++            }
++        }
++        _ => (None, None),
++    };
++
++    let by_user: Option<ProvisionedPrincipalRow> = sqlx::query_as(
++        "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
++                slack_user_id, slack_team_id, labels, sandbox_repo_cache \
++         FROM principals WHERE kind = 'user' AND console_user_id = $1",
++    )
++    .bind(user.id)
++    .fetch_optional(&mut *tx)
++    .await?;
++
++    let by_slack: Option<ProvisionedPrincipalRow> =
++        if let (Some(su), Some(st)) = (&slack_user_id, &slack_team_id) {
++            sqlx::query_as(
++                "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
++                        slack_user_id, slack_team_id, labels, sandbox_repo_cache \
++                 FROM principals WHERE kind = 'user' AND slack_team_id = $1 AND slack_user_id = $2",
++            )
++            .bind(st)
++            .bind(su)
++            .fetch_optional(&mut *tx)
++            .await?
++        } else {
++            None
++        };
++
++    // If `by_slack` is already linked to a different Console user, do not copy
++    // that Slack pair onto this user's principal (would collide on the unique index).
++    if let Some(ref s_row) = by_slack
++        && s_row.console_user_id.is_some()
++        && s_row.console_user_id != Some(user.id)
++    {
++        slack_user_id = None;
++        slack_team_id = None;
++    }
++
++    // If a Console-first principal and a separate unlinked home-team Slack
++    // principal both exist for this user, merge the Console principal into the
++    // Slack principal so live Slack sessions keep their `prn_...` OID.
++    let existing = match (by_user, by_slack) {
++        (Some(u_row), Some(s_row)) if u_row.id != s_row.id && s_row.console_user_id.is_none() => {
++            crate::areas::principals::merge_user_principals(&mut *tx, s_row.id, u_row.id)
++                .await
++                .map_err(|error| crate::Error::InvalidData(format!("{error:?}")))?;
++            sqlx::query_as(
++                "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
++                        slack_user_id, slack_team_id, labels, sandbox_repo_cache \
++                 FROM principals WHERE id = $1",
++            )
++            .bind(s_row.id)
++            .fetch_optional(&mut *tx)
++            .await?
++        }
++        (Some(u_row), _) => Some(u_row),
++        (None, Some(s_row)) if s_row.console_user_id.is_none() => Some(s_row),
++        (None, _) => {
++            let by_fid = model::find_by_foreign_id::<Principal, ProvisionedPrincipalRow, _>(
++                &mut *tx,
++                &default_foreign_id,
++            )
+             .await?;
++            if by_fid.is_some() {
++                by_fid
++            } else {
++                // Claim a home-team unlinked Slack principal with matching email.
++                let mut candidates: Vec<ProvisionedPrincipalRow> = sqlx::query_as(
++                    "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
++                            slack_user_id, slack_team_id, labels, sandbox_repo_cache \
++                     FROM principals \
++                     WHERE kind = 'user' AND console_user_id IS NULL \
++                       AND lower(btrim(slack_email)) = lower($1) \
++                       AND slack_team_id IS NOT NULL \
++                       AND EXISTS (SELECT 1 FROM slack_bot_channels c WHERE c.team_id = slack_team_id) \
++                     LIMIT 2",
++                )
++                .bind(&user.email)
++                .fetch_all(&mut *tx)
++                .await?;
++                (candidates.len() == 1).then(|| candidates.remove(0))
++            }
++        }
++    };
++
+     let (principal_id, foreign_id, newly_created) = match existing {
+         Some(row) => {
+             let id = row.id;
+             let saved_foreign_id = row.foreign_id;
+-            let (slack_user_id, slack_team_id) =
+-                unambiguous_slack_identity(&mut *tx, user.id).await?;
+             // Only the identity fields that were found are merged, so an absent
+             // identity leaves a stored link alone, and the repo-cache label is
+             // re-derived from the row's own capability value.
+@@ -619,19 +724,16 @@ async fn provision_principal_in_tx(
+             let next_slack_team_id = slack_team_id.as_deref().or(row.slack_team_id.as_deref());
+             let labels = principal_labels(&row.labels, &row.sandbox_repo_cache);
+             let changed = row.name.as_deref() != Some(name)
+-                || row.kind != "console_user"
++                || row.kind != "user"
+                 || row.console_user_id != Some(user.id)
+                 || row.created_by_id.is_none()
+                 || row.slack_user_id.as_deref() != next_slack_user_id
+                 || row.slack_team_id.as_deref() != next_slack_team_id
+                 || row.labels != labels;
+             if changed {
+-                // `created_by_id` is only filled in when it is still empty;
+-                // every other assignment is a plain literal now that the label
+-                // set is computed in Rust.
+                 sqlx::query(
+                     "UPDATE principals SET \
+-                     created_by_id = COALESCE(created_by_id, $2), name = $3, kind = 'console_user', \
++                     created_by_id = COALESCE(created_by_id, $2), name = $3, kind = 'user', \
+                      console_user_id = $2, slack_user_id = $4, slack_team_id = $5, labels = $6, \
+                      updated_at = now() WHERE id = $1",
+                 )
+@@ -647,8 +749,6 @@ async fn provision_principal_in_tx(
+             (id, saved_foreign_id, false)
+         }
+         None => {
+-            let (slack_user_id, slack_team_id) =
+-                unambiguous_slack_identity(&mut *tx, user.id).await?;
+             let sql = write::insert_returning_sql(
+                 Principal::TABLE,
+                 &[
+@@ -664,26 +764,21 @@ async fn provision_principal_in_tx(
+                 "id",
+             );
+             let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+-                .bind(&foreign_id)
++                .bind(&default_foreign_id)
+                 .bind(name)
+-                .bind("console_user")
++                .bind("user")
+                 .bind(user.id)
+                 .bind(user.id)
+-                // A new `principals` row takes the schema's `sandbox_repo_cache`
+-                // default ("all"), which `apply_sandbox_repo_cache_label` copies
+-                // into the labels before the insert.
+                 .bind(principal_labels(&json!({}), "all"))
+                 .bind(slack_user_id)
+                 .bind(slack_team_id)
+                 .fetch_one(&mut *tx)
+                 .await?;
+-            (id, foreign_id, true)
++            (id, default_foreign_id, true)
+         }
+     };
+ 
+     if newly_created {
+-        // Assigning the default roles is a set-style insert, so it produces no
+-        // per-record sync-config invalidation.
+         sqlx::query(
+             "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
+              SELECT $1, id, now(), now() FROM roles WHERE assign_by_default = true \
+@@ -692,9 +787,9 @@ async fn provision_principal_in_tx(
+         .bind(principal_id)
+         .execute(&mut *tx)
+         .await?;
+-        seed_user_mcp_role(&mut *tx, user.id, principal_id).await?;
+     }
+-    // `Principal`'s after-commit hook reconciles matching OAuth credentials.
++    // A Slack-first principal may already be linked before its first Console login.
++    seed_user_mcp_role(&mut *tx, user.id, principal_id).await?;
+     crate::areas::reconciliation::apply_for_principal(&mut *tx, principal_id).await?;
+     Ok(UserPrincipal {
+         id: principal_id,
+diff --git a/crates/centaur-console-db/src/areas/automation.rs b/crates/centaur-console-db/src/areas/automation.rs
+index 27eb8eff8f09450c5da3c3b57048e12fe81f3dad..87e7f942a8363db0a100b35af3b753822a6a5db6 100644
+--- a/crates/centaur-console-db/src/areas/automation.rs
++++ b/crates/centaur-console-db/src/areas/automation.rs
+@@ -915,7 +915,7 @@ async fn slack_identity_candidates(
+     let principals_start = candidates.len();
+     let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+         "SELECT slack_user_id, slack_team_id FROM principals \
+-         WHERE kind = 'console_user' AND console_user_id = $1",
++         WHERE kind = 'user' AND console_user_id = $1",
+     )
+     .bind(user_id)
+     .fetch_all(&mut *connection)
+@@ -3391,28 +3391,13 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
+     let Some(key_id) = key_id else {
+         return Ok(0);
+     };
+-    // `owned_principals`: one OR relation over the caller's Console principal
+-    // and the Slack DM that provably is the caller.
+-    let principal_ids: Vec<i64> =
+-        if let Some((subject, team_id)) = unambiguous_slack_identity(&mut tx, user_id).await? {
+-            sqlx::query_scalar(
+-                "SELECT id FROM principals WHERE \
+-                 (kind = 'console_user' AND console_user_id = $1) OR \
+-                 (kind = 'slack_dm' AND slack_user_id = $2 AND slack_team_id = $3)",
+-            )
+-            .bind(user_id)
+-            .bind(&subject)
+-            .bind(&team_id)
+-            .fetch_all(&mut *tx)
+-            .await?
+-        } else {
+-            sqlx::query_scalar(
+-                "SELECT id FROM principals WHERE kind = 'console_user' AND console_user_id = $1",
+-            )
+-            .bind(user_id)
+-            .fetch_all(&mut *tx)
+-            .await?
+-        };
++    // One unified `user` principal per Console user.
++    let principal_ids: Vec<i64> = sqlx::query_scalar(
++        "SELECT id FROM principals WHERE kind = 'user' AND console_user_id = $1",
++    )
++    .bind(user_id)
++    .fetch_all(&mut *tx)
++    .await?;
+     let mut granted = 0;
+     for principal_id in principal_ids {
+         let inserted = sqlx::query(
+@@ -3436,42 +3421,6 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
+     Ok(granted)
+ }
+ 
+-/// `UserIdentity.unambiguous_slack_identity`: the user's one verified Slack
+-/// identity, when it looks like a Slack user/team pair.
+-async fn unambiguous_slack_identity(
+-    executor: &mut PgConnection,
+-    user_id: i64,
+-) -> Result<Option<(String, String)>> {
+-    let pairs: Vec<(String, String)> = sqlx::query_as(
+-        "SELECT DISTINCT subject, team_id FROM user_identities \
+-         WHERE user_id = $1 AND provider = 'slack' \
+-           AND subject <> '' AND team_id IS NOT NULL AND team_id <> '' \
+-         ORDER BY subject, team_id",
+-    )
+-    .bind(user_id)
+-    .fetch_all(&mut *executor)
+-    .await?;
+-    if pairs.len() != 1 {
+-        return Ok(None);
+-    }
+-    let (subject, team_id) = pairs.into_iter().next().unwrap_or_default();
+-    if !slack_id(&subject, "UW") || !slack_id(&team_id, "TE") {
+-        return Ok(None);
+-    }
+-    Ok(Some((subject, team_id)))
+-}
+-
+-/// The user-id and team-id formats.
+-fn slack_id(value: &str, prefixes: &str) -> bool {
+-    let mut characters = value.chars();
+-    let Some(first) = characters.next() else {
+-        return false;
+-    };
+-    prefixes.contains(first)
+-        && value.len() >= 9
+-        && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+-}
+-
+ // ---------------------------------------------------------------------------
+ // Sandbox permissions
+ // ---------------------------------------------------------------------------
+@@ -3480,6 +3429,7 @@ fn slack_id(value: &str, prefixes: &str) -> bool {
+ /// permissions payload reports them.
+ #[derive(Debug, Clone, sqlx::FromRow)]
+ pub struct SandboxPrincipal {
++    pub slack_team_id: Option<String>,
+     pub id: i64,
+     pub foreign_id: Option<String>,
+     pub name: Option<String>,
+@@ -3543,7 +3493,7 @@ pub async fn sandbox_permissions(
+     principal_id: i64,
+ ) -> Result<Option<SandboxPermissions>> {
+     let Some(principal) = sqlx::query_as(
+-        "SELECT id, foreign_id, name, kind, sandbox_repo_cache, \
++        "SELECT id, foreign_id, name, kind, slack_team_id, sandbox_repo_cache, \
+                 sandbox_observability_enabled, sandbox_sessions_read_enabled, \
+                 sandbox_workflows_read_enabled, sandbox_workflows_write_enabled \
+          FROM principals WHERE id = $1",
+diff --git a/crates/centaur-console-db/src/areas/bots.rs b/crates/centaur-console-db/src/areas/bots.rs
+index de4f7a70f9593b03a32458422132f3782b255dc7..6b1b5650a8fabeab204990da7140516af31e3901 100644
+--- a/crates/centaur-console-db/src/areas/bots.rs
++++ b/crates/centaur-console-db/src/areas/bots.rs
+@@ -919,7 +919,7 @@ pub async fn find_default_bot_for_principal(
+     }
+ }
+ 
+-/// Resolve the Console roles held by the Slack acting user's `slack_dm` principal
++/// Resolve the Console roles held by the Slack acting user's `user` principal
+ /// and the Slack channel's `slack_channel` principal.
+ ///
+ /// Requires `slack_team_id` so user/channel lookups never match principals from
+@@ -941,7 +941,7 @@ pub async fn resolve_slack_caller_roles(
+              FROM public.principals p
+              JOIN public.principal_roles pr ON pr.principal_id = p.id
+              JOIN public.roles r ON r.id = pr.role_id
+-             WHERE p.kind = 'slack_dm'
++             WHERE p.kind = 'user'
+                AND p.slack_user_id = $1
+                AND p.slack_team_id = $2
+              ORDER BY r.id ASC",
+diff --git a/crates/centaur-console-db/src/areas/principals/mod.rs b/crates/centaur-console-db/src/areas/principals/mod.rs
+index 448e7e9b67ce0ed17a0a9a0449c5066c66ebdc97..3e92573ffaf59ceec4433cec894466d7e4cf18be 100644
+--- a/crates/centaur-console-db/src/areas/principals/mod.rs
++++ b/crates/centaur-console-db/src/areas/principals/mod.rs
+@@ -38,7 +38,7 @@ pub use write::{
+     replace_slack_channel_permissions, upsert_principal, upsert_role,
+     upsert_slack_channel_permission,
+ };
+-pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
++pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx, merge_user_principals};
+ 
+ use std::collections::BTreeMap;
+ 
+@@ -113,10 +113,8 @@ pub const GRANT_COLUMNS: &str = "id, principal_id, role_id, static_secret_id, \
+ pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
+     "unknown",
+     "user",
+-    "console_user",
+     "workflow",
+     "slack_channel",
+-    "slack_dm",
+     "discord_channel",
+     "linear_issue",
+     "github_user",
+diff --git a/crates/centaur-console-db/src/areas/principals/write.rs b/crates/centaur-console-db/src/areas/principals/write.rs
+index 1dc585de90e0e0a89efef8460f95b044cca69d64..3839e56dd5bf39c0d8bf7b81cae571686386d9d8 100644
+--- a/crates/centaur-console-db/src/areas/principals/write.rs
++++ b/crates/centaur-console-db/src/areas/principals/write.rs
+@@ -181,29 +181,185 @@ impl PrincipalDraft {
+         Ok(())
+     }
+ 
+-    /// Links the console user by Slack email, called only when the body carried
+-    /// a `slack_email` key.
++    /// Links (or auto-provisions) the Console user for a home-workspace `user`
++    /// principal, called when Slack identity fields are present and the caller
++    /// did not explicitly set `console_user_id`.
++    ///
++    /// Non-home-team (external Slack Connect) principals are never linked to a
++    /// Console user. Does NOT manufacture `user_identities` rows from Slack
++    /// profile metadata; `user_identities` is reserved for verified OIDC SSO
++    /// sign-ins.
+     async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
+-        if self.kind.as_deref() != Some("slack_dm") {
++        if self.kind.as_deref() != Some("user") {
+             return Ok(());
+         }
+-        let Some(email) = self
+-            .slack_email
++        let Some(team_id) = self
++            .slack_team_id
+             .as_deref()
+             .map(str::trim)
+-            .filter(|email| !email.is_empty())
++            .filter(|team| !team.is_empty())
++            .map(str::to_owned)
+         else {
+             return Ok(());
+         };
+-        self.console_user_id =
+-            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 AND email <> $2")
+-                .bind(email.to_lowercase())
+-                .bind(crate::SYSTEM_USER_EMAIL)
+-                .fetch_optional(conn)
++        let is_home_team: bool = sqlx::query_scalar(
++            "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)",
++        )
++        .bind(&team_id)
++        .fetch_one(&mut *conn)
++        .await?;
++        if !is_home_team {
++            return Ok(());
++        }
++
++        let slack_user_id = self
++            .slack_user_id
++            .as_deref()
++            .map(str::trim)
++            .filter(|id| !id.is_empty())
++            .map(str::to_owned);
++        let slack_email = self
++            .slack_email
++            .as_deref()
++            .map(str::trim)
++            .filter(|email| !email.is_empty())
++            .map(str::to_lowercase);
++
++        // 1. Check verified Slack OIDC identity in user_identities first.
++        let verified_user_id: Option<i64> = if let Some(ref uid) = slack_user_id {
++            sqlx::query_scalar(
++                "SELECT user_id FROM user_identities \
++                 WHERE provider = 'slack' AND subject = $1 AND (team_id IS NULL OR team_id = $2) \
++                 LIMIT 1",
++            )
++            .bind(uid)
++            .bind(&team_id)
++            .fetch_optional(&mut *conn)
++            .await?
++        } else {
++            None
++        };
++
++        // 2. Otherwise match or auto-provision a `users` row by home-team Slack
++        //    email, respecting `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` so Slack
++        //    guests outside allowed domains do not become active Console users.
++        let mut user_id = verified_user_id;
++        if user_id.is_none()
++            && let Some(ref email) = slack_email
++            && email != crate::SYSTEM_USER_EMAIL
++            && crate::validation::rules::matches(super::rules::EMAIL_PATTERN, email)
++            && slack_auto_provision_email_allowed(email)
++        {
++            user_id = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1 LIMIT 1")
++                .bind(email)
++                .fetch_optional(&mut *conn)
++                .await?;
++            if user_id.is_none() {
++                let clean_name = self
++                    .name
++                    .as_deref()
++                    .map(|n| n.trim().strip_prefix("Slack DM @").unwrap_or(n.trim()))
++                    .map(str::trim)
++                    .filter(|n| !n.is_empty() && !n.starts_with("Slack User "));
++                sqlx::query(
++                    "INSERT INTO users (email, name, status, admin, created_at, updated_at) \
++                     VALUES ($1, $2, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
++                     ON CONFLICT (email) DO NOTHING",
++                )
++                .bind(email)
++                .bind(clean_name)
++                .execute(&mut *conn)
+                 .await?;
++                user_id =
++                    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1 LIMIT 1")
++                        .bind(email)
++                        .fetch_optional(&mut *conn)
++                        .await?;
++            }
++        }
++
++        let Some(user_id) = user_id else {
++            if self.provided.contains("slack_email") && slack_email.is_some() {
++                self.console_user_id = None;
++            }
++            return Ok(());
++        };
++
++        // If another principal already holds `console_user_id = user_id`, merge
++        // it into this principal when updating an existing row (only when the
++        // other row has no distinct Slack identity of its own).
++        let existing_holder: Option<(i64, Option<String>)> = sqlx::query_as(
++            "SELECT id, slack_user_id FROM principals WHERE kind = 'user' AND console_user_id = $1",
++        )
++        .bind(user_id)
++        .fetch_optional(&mut *conn)
++        .await?;
++        match existing_holder {
++            Some((other_id, _)) if Some(other_id) == self.id => {
++                self.console_user_id = Some(user_id);
++            }
++            Some((other_id, other_slack_user)) => {
++                let other_has_slack = other_slack_user
++                    .as_deref()
++                    .is_some_and(|s| !s.trim().is_empty());
++                if let Some(my_id) = self.id
++                    && !other_has_slack
++                {
++                    merge_user_principals(conn, my_id, other_id).await?;
++                    if let Some(merged) =
++                        model::find_by_id::<model::Principal, PrincipalRow, _>(&mut *conn, my_id)
++                            .await?
++                    {
++                        self.merge_reloaded_winner(&merged);
++                    }
++                    self.console_user_id = Some(user_id);
++                }
++            }
++            None => {
++                self.console_user_id = Some(user_id);
++            }
++        }
+         Ok(())
+     }
+ 
++    /// Fold merged winner columns from Postgres back into this draft so a
++    /// subsequent `persist_principal_row` does not clobber merged attributes
++    /// with stale pre-merge values.
++    fn merge_reloaded_winner(&mut self, merged: &PrincipalRow) {
++        if let Some(merged_labels) = merged.labels.as_object() {
++            let mut combined = merged_labels.clone();
++            if self.provided.contains("labels")
++                && let Some(provided_labels) = self.labels.as_object()
++            {
++                for (k, v) in provided_labels {
++                    combined.insert(k.clone(), v.clone());
++                }
++            }
++            self.labels = Value::Object(combined);
++        }
++        if !self.provided.contains("sandbox_repo_cache") {
++            self.sandbox_repo_cache = Some(merged.sandbox_repo_cache.clone());
++        }
++        if !self.provided.contains("sandbox_observability_enabled") {
++            self.sandbox_observability_enabled = Some(merged.sandbox_observability_enabled);
++        }
++        if !self.provided.contains("sandbox_sessions_read_enabled") {
++            self.sandbox_sessions_read_enabled = Some(merged.sandbox_sessions_read_enabled);
++        }
++        if !self.provided.contains("sandbox_workflows_read_enabled") {
++            self.sandbox_workflows_read_enabled = Some(merged.sandbox_workflows_read_enabled);
++        }
++        if !self.provided.contains("sandbox_workflows_write_enabled") {
++            self.sandbox_workflows_write_enabled = Some(merged.sandbox_workflows_write_enabled);
++        }
++        if !self.provided.contains("default_bot_id") {
++            self.default_bot_id = merged.default_bot_id;
++        }
++        if !self.provided.contains("slack_email") {
++            self.slack_email = merged.slack_email.clone();
++        }
++    }
++
+     fn apply_sandbox_repo_cache_label(&mut self) {
+         let mut labels = self.labels.as_object().cloned().unwrap_or_default();
+         labels.insert(
+@@ -366,6 +522,49 @@ async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft)
+         }
+     }
+ 
++    if draft.kind.as_deref() == Some("user")
++        && let Some(console_user_id) = draft.console_user_id
++    {
++        let taken: bool = sqlx::query_scalar(
++            "SELECT EXISTS(SELECT 1 FROM principals WHERE kind = 'user' AND console_user_id = $1 AND id <> $2)",
++        )
++        .bind(console_user_id)
++        .bind(draft.id.unwrap_or(0))
++        .fetch_one(&mut *conn)
++        .await?;
++        if taken {
++            validation.add("console_user_id", "has already been taken");
++        }
++    }
++
++    if draft.kind.as_deref() == Some("user")
++        && let (Some(team_id), Some(user_id)) = (
++            draft
++                .slack_team_id
++                .as_deref()
++                .map(str::trim)
++                .filter(|s| !s.is_empty()),
++            draft
++                .slack_user_id
++                .as_deref()
++                .map(str::trim)
++                .filter(|s| !s.is_empty()),
++        )
++    {
++        let taken: bool = sqlx::query_scalar(
++            "SELECT EXISTS(SELECT 1 FROM principals \
++             WHERE kind = 'user' AND slack_team_id = $1 AND slack_user_id = $2 AND id <> $3)",
++        )
++        .bind(team_id)
++        .bind(user_id)
++        .bind(draft.id.unwrap_or(0))
++        .fetch_one(&mut *conn)
++        .await?;
++        if taken {
++            validation.add("slack_user_id", "has already been taken");
++        }
++    }
++
+     validation.check(&draft.validation_write());
+     validation.into_result()?;
+     Ok(())
+@@ -453,7 +652,11 @@ async fn persist_principal(
+ ) -> Result<PrincipalRow> {
+     draft.apply(write);
+     draft.apply_defaults(conn).await?;
+-    if write.slack_email.is_some() {
++    if write.console_user_id.is_none()
++        && (write.slack_email.is_some()
++            || write.slack_user_id.is_some()
++            || write.slack_team_id.is_some())
++    {
+         draft.link_console_user(conn).await?;
+     }
+     draft.apply_sandbox_repo_cache_label();
+@@ -530,29 +733,183 @@ async fn upsert_principal_once(
+     created_by: i64,
+ ) -> Result<(PrincipalRow, bool)> {
+     let mut tx = pool.begin().await?;
+-    let (draft, was_new) = if identifier.starts_with(PRINCIPAL_RESERVED_PREFIX) {
++    let (draft, was_new, effective_write) = if identifier.starts_with(PRINCIPAL_RESERVED_PREFIX) {
+         let row = model::find_by_oid::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
+             .await?
+             .ok_or_else(model::Principal::not_found)?;
+-        (PrincipalDraft::from_row(&row), false)
++        (PrincipalDraft::from_row(&row), false, write.clone())
+     } else {
+-        match model::find_by_foreign_id::<model::Principal, PrincipalRow, _>(&mut *tx, identifier)
+-            .await?
++        let mut found = None;
++        let mut claimed_console_principal = false;
++
++        // 1. For Slack user upserts, look up by `(slack_team_id, slack_user_id)` first.
++        let slack_team = write
++            .slack_team_id
++            .as_ref()
++            .and_then(|v| v.as_deref())
++            .map(str::trim)
++            .filter(|s| !s.is_empty());
++        let slack_user = write
++            .slack_user_id
++            .as_ref()
++            .and_then(|v| v.as_deref())
++            .map(str::trim)
++            .filter(|s| !s.is_empty());
++        if write.kind.as_ref().and_then(|v| v.as_deref()) == Some("user")
++            && let (Some(team_id), Some(user_id)) = (slack_team, slack_user)
+         {
+-            Some(row) => (PrincipalDraft::from_row(&row), false),
++            found = sqlx::query_as::<_, PrincipalRow>(sqlx::AssertSqlSafe(format!(
++                "SELECT {PRINCIPAL_COLUMNS} FROM principals \
++                 WHERE kind = 'user' AND slack_team_id = $1 AND slack_user_id = $2"
++            )))
++            .bind(team_id)
++            .bind(user_id)
++            .fetch_optional(&mut *tx)
++            .await?;
++        }
++
++        // 2. Look up by `foreign_id`.
++        if found.is_none() {
++            found = model::find_by_foreign_id::<model::Principal, PrincipalRow, _>(
++                &mut *tx, identifier,
++            )
++            .await?;
++        }
++
++        // 3. If still not found for a home-team `user` principal, check whether a
++        //    Console-first `user` principal already exists for this human so we
++        //    attach the Slack identity to it instead of creating a duplicate.
++        if found.is_none()
++            && write.kind.as_ref().and_then(|v| v.as_deref()) == Some("user")
++            && let Some(team_id) = slack_team
++        {
++            let is_home_team: bool = sqlx::query_scalar(
++                "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)",
++            )
++            .bind(team_id)
++            .fetch_one(&mut *tx)
++            .await?;
++            if is_home_team {
++                let mut user_id: Option<i64> = if let Some(uid) = slack_user {
++                    sqlx::query_scalar(
++                        "SELECT user_id FROM user_identities \
++                         WHERE provider = 'slack' AND subject = $1 \
++                           AND (team_id IS NULL OR team_id = $2) \
++                         LIMIT 1",
++                    )
++                    .bind(uid)
++                    .bind(team_id)
++                    .fetch_optional(&mut *tx)
++                    .await?
++                } else {
++                    None
++                };
++                if user_id.is_none()
++                    && let Some(email) = write
++                        .slack_email
++                        .as_ref()
++                        .and_then(|v| v.as_deref())
++                        .map(str::trim)
++                        .filter(|s| !s.is_empty())
++                        .map(str::to_lowercase)
++                        .filter(|e| e != crate::SYSTEM_USER_EMAIL)
++                {
++                    user_id = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
++                        .bind(&email)
++                        .fetch_optional(&mut *tx)
++                        .await?;
++                }
++                if let Some(uid) = user_id {
++                    found = sqlx::query_as::<_, PrincipalRow>(sqlx::AssertSqlSafe(format!(
++                        "SELECT {PRINCIPAL_COLUMNS} FROM principals \
++                         WHERE kind = 'user' AND console_user_id = $1 \
++                           AND (slack_user_id IS NULL OR btrim(slack_user_id) = '')"
++                    )))
++                    .bind(uid)
++                    .fetch_optional(&mut *tx)
++                    .await?;
++                    claimed_console_principal = found.is_some();
++                }
++            }
++        }
++
++        match found {
++            Some(row) => {
++                let mut effective = write.clone();
++                // Preserve a Console-linked user principal's display name when
++                // Slack attaches or refreshes it with a synthetic Slack label.
++                let incoming_is_synthetic = write
++                    .name
++                    .as_ref()
++                    .and_then(|v| v.as_deref())
++                    .is_some_and(|n| {
++                        let t = n.trim();
++                        t.starts_with("Slack DM @") || t.starts_with("Slack User ")
++                    });
++                let existing_is_console_name = row.name.as_deref().is_some_and(|n| {
++                    let t = n.trim();
++                    !t.is_empty() && !t.starts_with("Slack DM @") && !t.starts_with("Slack User ")
++                });
++                if (claimed_console_principal
++                    || (row.kind == "user"
++                        && row.console_user_id.is_some()
++                        && incoming_is_synthetic))
++                    && existing_is_console_name
++                {
++                    effective.name = None;
++                }
++                (PrincipalDraft::from_row(&row), false, effective)
++            }
+             None => {
+                 let mut draft = PrincipalDraft::new(Some(identifier.to_owned()), created_by);
+                 draft.id = None;
+-                (draft, true)
++                (draft, true, write.clone())
+             }
+         }
+     };
+ 
+-    let row = persist_principal(&mut tx, draft, write, was_new).await?;
++    let row = persist_principal(&mut tx, draft, &effective_write, was_new).await?;
+     tx.commit().await?;
+     Ok((row, was_new))
+ }
+ 
++/// Whether `email` is allowed by `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` (empty or
++/// unset means any domain is allowed, matching `sso::sso_email_allowed`).
++fn slack_auto_provision_email_allowed(email: &str) -> bool {
++    let domains: Vec<String> = std::env::var("CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS")
++        .unwrap_or_default()
++        .split(|c: char| c == ',' || c.is_whitespace())
++        .map(|s| s.trim().to_ascii_lowercase())
++        .filter(|s| !s.is_empty())
++        .collect();
++    if domains.is_empty() {
++        return true;
++    }
++    let lower = email.trim().to_ascii_lowercase();
++    let domain = lower.split_once('@').map_or(lower.as_str(), |(_, d)| d);
++    domains.iter().any(|allowed| allowed == domain)
++}
++
++/// Merge `loser_id` into `winner_id` inside an open transaction via
++/// `public.merge_user_principal` (defined in migration 0013), locking both rows
++/// in deterministic ID order, moving all dependent records, merging attributes,
++/// bumping `sync_config_cache_version`, and deleting `loser_id`.
++pub(crate) async fn merge_user_principals(
++    conn: &mut PgConnection,
++    winner_id: i64,
++    loser_id: i64,
++) -> Result<()> {
++    if winner_id == loser_id {
++        return Ok(());
++    }
++    sqlx::query("SELECT public.merge_user_principal($1, $2)")
++        .bind(winner_id)
++        .bind(loser_id)
++        .execute(&mut *conn)
++        .await?;
++    Ok(())
++}
++
+ pub async fn delete_principal(pool: &PgPool, view: &super::PrincipalView) -> Result<()> {
+     let mut tx = pool.begin().await?;
+     delete_principal_in_tx(&mut tx, view.row.id).await?;
+diff --git a/crates/centaur-console-db/src/areas/reconciliation.rs b/crates/centaur-console-db/src/areas/reconciliation.rs
+index 65ab779ed479d435b37f288fc3b0647bcdb2a147..197670346ede1f7f42c0c53ecb213e6ace43775f 100644
+--- a/crates/centaur-console-db/src/areas/reconciliation.rs
++++ b/crates/centaur-console-db/src/areas/reconciliation.rs
+@@ -15,7 +15,6 @@ use crate::Result;
+ use crate::validation::rules::matches;
+ 
+ const USER_KIND: &str = "user";
+-const CONSOLE_USER_KIND: &str = "console_user";
+ const SLACK_PROVIDER: &str = "slack";
+ const GOOGLE_PROVIDER: &str = "google";
+ const GITHUB_PROVIDER: &str = "github";
+@@ -90,12 +89,8 @@ struct Principal {
+ }
+ 
+ impl Principal {
+-    fn console_user(&self) -> bool {
+-        self.kind == CONSOLE_USER_KIND
+-    }
+-
+     fn user_principal(&self) -> bool {
+-        if self.kind == USER_KIND || self.kind == CONSOLE_USER_KIND {
++        if self.kind == USER_KIND {
+             return true;
+         }
+         if self
+@@ -115,20 +110,7 @@ impl Principal {
+             .any(|key| label(&self.labels, key).is_some())
+     }
+ 
+-    fn slack_identity(&self) -> Option<(String, String)> {
+-        if self.console_user() {
+-            return None;
+-        }
+-        Some((
+-            normalize(self.slack_user_id.as_deref())?,
+-            normalize(self.slack_team_id.as_deref())?,
+-        ))
+-    }
+-
+     fn subjects(&self, provider: &str) -> Vec<String> {
+-        if self.console_user() {
+-            return Vec::new();
+-        }
+         if provider == SLACK_PROVIDER {
+             return normalize(self.slack_user_id.as_deref())
+                 .into_iter()
+@@ -195,10 +177,14 @@ async fn load_principal(conn: &mut PgConnection, id: i64) -> Result<Option<Princ
+ }
+ 
+ async fn principal_emails(conn: &mut PgConnection, principal: &Principal) -> Result<Vec<String>> {
+-    if principal.console_user() {
+-        let Some(user_id) = principal.console_user_id else {
+-            return Ok(Vec::new());
+-        };
++    let mut emails: Vec<String> = EMAIL_LABELS
++        .iter()
++        .filter_map(|key| normalize(label(&principal.labels, key)))
++        .collect();
++    if let Some(email) = normalize(principal.slack_email.as_deref()) {
++        emails.push(email);
++    }
++    if let Some(user_id) = principal.console_user_id {
+         let rows: Vec<(Option<String>,)> = sqlx::query_as(
+             "SELECT email FROM (SELECT email FROM users WHERE id = $1 \
+              UNION SELECT email FROM user_identities WHERE user_id = $1 AND email_verified) emails",
+@@ -206,75 +192,20 @@ async fn principal_emails(conn: &mut PgConnection, principal: &Principal) -> Res
+         .bind(user_id)
+         .fetch_all(&mut *conn)
+         .await?;
+-        return Ok(rows
+-            .into_iter()
+-            .filter_map(|(email,)| normalize(email.as_deref()))
+-            .collect::<Vec<_>>());
+-    }
+-    let mut emails: Vec<String> = EMAIL_LABELS
+-        .iter()
+-        .filter_map(|key| normalize(label(&principal.labels, key)))
+-        .collect();
+-    if let Some(email) = normalize(principal.slack_email.as_deref()) {
+-        emails.push(email);
++        emails.extend(
++            rows.into_iter()
++                .filter_map(|(email,)| normalize(email.as_deref())),
++        );
+     }
+     emails.sort();
+     emails.dedup();
+     Ok(emails)
+ }
+ 
+-/// `UserIdentity.unambiguous_slack_identity` for one owner.
+-async fn owner_slack_identity(
+-    conn: &mut PgConnection,
+-    user_id: i64,
+-) -> Result<Option<(String, String)>> {
+-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+-        "SELECT subject, team_id FROM user_identities WHERE provider = 'slack' AND user_id = $1",
+-    )
+-    .bind(user_id)
+-    .fetch_all(&mut *conn)
+-    .await?;
+-    let mut pairs: Vec<(String, String)> = Vec::new();
+-    for (subject, team_id) in rows {
+-        let (Some(subject), Some(team_id)) = (subject, team_id) else {
+-            continue;
+-        };
+-        if subject.trim().is_empty() || team_id.trim().is_empty() {
+-            continue;
+-        }
+-        let pair = (subject, team_id);
+-        if !pairs.contains(&pair) {
+-            pairs.push(pair);
+-        }
+-    }
+-    if pairs.len() != 1 {
+-        return Ok(None);
+-    }
+-    let (subject, team_id) = pairs.remove(0);
+-    if !matches(SLACK_USER_ID, &subject) || !matches(SLACK_TEAM_ID, &team_id) {
+-        return Ok(None);
+-    }
+-    Ok(Some((subject.to_lowercase(), team_id.to_lowercase())))
+-}
+-
+-async fn owner_matches(
+-    conn: &mut PgConnection,
+-    principal: &Principal,
+-    credential: &Credential,
+-) -> Result<bool> {
+-    let Some(identity) = principal.slack_identity() else {
+-        return Ok(false);
+-    };
+-    let Some(owner_id) = credential.created_by_id else {
+-        return Ok(false);
+-    };
+-    Ok(owner_slack_identity(conn, owner_id).await?.as_ref() == Some(&identity))
+-}
+-
+ fn slack_team_matches(principal: &Principal, credential: &Credential) -> bool {
+     let principal_team = normalize(principal.slack_team_id.as_deref());
+     let credential_team = credential.team();
+-    if principal.console_user() && principal_team.is_none() {
++    if principal.console_user_id.is_some() && principal_team.is_none() {
+         return true;
+     }
+     if principal_team.is_none() && credential_team.is_none() {
+@@ -297,20 +228,16 @@ async fn matching_credential(
+     if credential.provider == SLACK_PROVIDER && !slack_team_matches(principal, credential) {
+         return Ok(false);
+     }
+-    let emails = principal_emails(conn, principal).await?;
+-    if principal.console_user() {
+-        return Ok(credential.created_by_id == principal.console_user_id
+-            || normalize(credential.provider_email.as_deref())
+-                .is_some_and(|email| emails.contains(&email)));
++    if principal.console_user_id.is_some() && credential.created_by_id == principal.console_user_id
++    {
++        return Ok(true);
+     }
+     let subjects = principal.subjects(&credential.provider);
+     if !subjects.is_empty() {
+         return Ok(normalize(credential.provider_subject.as_deref())
+             .is_some_and(|subject| subjects.contains(&subject)));
+     }
+-    if owner_matches(conn, principal, credential).await? {
+-        return Ok(true);
+-    }
++    let emails = principal_emails(conn, principal).await?;
+     Ok(
+         normalize(credential.provider_email.as_deref())
+             .is_some_and(|email| emails.contains(&email)),
+@@ -325,18 +252,15 @@ async fn connection_owner_for(
+     let Some(owner_id) = credential.created_by_id else {
+         return Ok(false);
+     };
++    if principal.kind != USER_KIND || principal.console_user_id != Some(owner_id) {
++        return Ok(false);
++    }
+     let active: Option<bool> =
+         sqlx::query_scalar("SELECT status = 'active' FROM users WHERE id = $1")
+             .bind(owner_id)
+             .fetch_optional(&mut *conn)
+             .await?;
+-    if active != Some(true) {
+-        return Ok(false);
+-    }
+-    if principal.console_user() {
+-        return Ok(principal.console_user_id == Some(owner_id));
+-    }
+-    owner_matches(conn, principal, credential).await
++    Ok(active == Some(true))
+ }
+ 
+ async fn grant_credential(
+@@ -393,45 +317,49 @@ async fn sync_provider_labels(
+     principal: &mut Principal,
+     credentials: &[Credential],
+ ) -> Result<()> {
+-    if principal.console_user() {
++    if principal.kind == USER_KIND
++        && (principal.slack_user_id.is_none() || principal.slack_team_id.is_none())
++    {
+         let slack: Vec<&Credential> = credentials
+             .iter()
+             .filter(|credential| credential.provider == SLACK_PROVIDER)
+             .collect();
+-        if slack.is_empty() {
+-            return Ok(());
+-        }
+-        let Some(subject) = unique_present(
+-            slack
+-                .iter()
+-                .map(|credential| credential.provider_subject.clone()),
+-        ) else {
+-            return Ok(());
+-        };
+-        let Some(team) = unique_present(slack.iter().map(|credential| credential.team())) else {
+-            return Ok(());
+-        };
+-        if !matches(SLACK_USER_ID, &subject) || !matches(SLACK_TEAM_ID, &team) {
+-            return Ok(());
+-        }
+-        if principal.slack_user_id.as_deref() == Some(subject.as_str())
+-            && principal.slack_team_id.as_deref() == Some(team.as_str())
++        if let (Some(subject), Some(team)) = (
++            unique_present(
++                slack
++                    .iter()
++                    .map(|credential| credential.provider_subject.clone()),
++            ),
++            unique_present(slack.iter().map(|credential| credential.team())),
++        ) && matches(SLACK_USER_ID, &subject)
++            && matches(SLACK_TEAM_ID, &team)
++            && (principal.slack_user_id.as_deref() != Some(subject.as_str())
++                || principal.slack_team_id.as_deref() != Some(team.as_str()))
+         {
+-            return Ok(());
++            let taken: bool = sqlx::query_scalar(
++                "SELECT EXISTS(SELECT 1 FROM principals \
++                 WHERE kind = 'user' AND slack_team_id = $1 AND slack_user_id = $2 AND id <> $3)",
++            )
++            .bind(&team)
++            .bind(&subject)
++            .bind(principal.id)
++            .fetch_one(&mut *conn)
++            .await?;
++            if !taken {
++                sqlx::query(
++                    "UPDATE principals SET slack_user_id = $1, slack_team_id = $2, updated_at = $3 \
++                     WHERE id = $4",
++                )
++                .bind(&subject)
++                .bind(&team)
++                .bind(now())
++                .bind(principal.id)
++                .execute(&mut *conn)
++                .await?;
++                principal.slack_user_id = Some(subject);
++                principal.slack_team_id = Some(team);
++            }
+         }
+-        sqlx::query(
+-            "UPDATE principals SET slack_user_id = $1, slack_team_id = $2, updated_at = $3 \
+-             WHERE id = $4",
+-        )
+-        .bind(&subject)
+-        .bind(&team)
+-        .bind(now())
+-        .bind(principal.id)
+-        .execute(&mut *conn)
+-        .await?;
+-        principal.slack_user_id = Some(subject);
+-        principal.slack_team_id = Some(team);
+-        return Ok(());
+     }
+ 
+     let google: Vec<&Credential> = credentials
+@@ -491,17 +419,6 @@ async fn credentials_for_principal(
+         .fetch_all(&mut *conn)
+         .await?;
+ 
+-        if principal.console_user() {
+-            let mut selected = Vec::new();
+-            for credential in &credentials {
+-                if matching_credential(conn, principal, credential).await? {
+-                    selected.push(credential.clone());
+-                }
+-            }
+-            matched.extend(selected);
+-            continue;
+-        }
+-
+         let subjects = principal.subjects(provider);
+         let mut native: Vec<Credential> = Vec::new();
+         if !subjects.is_empty() {
+diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
+index 101da641b7add5259a63de107029fb6264b3a843..0efe794bf0fa786c6c843669efcd96280ea976e1 100644
+--- a/crates/centaur-console-db/src/lib.rs
++++ b/crates/centaur-console-db/src/lib.rs
+@@ -40,7 +40,11 @@ pub use error::{Error, Result};
+ pub use errors::FieldErrors;
+ pub use migrations::{migrate, rails_versions};
+ pub use oid::{decode_oid, oid};
+-pub use principals::{Principal, effective_config, find_principal, find_principal_by_foreign_id};
++pub use principals::{
++    Principal, effective_config, find_principal, find_principal_by_console_user_id,
++    find_principal_by_foreign_id, find_principal_by_slack_identity, find_user_id_by_email,
++    find_user_id_by_slack_identity,
++};
+ pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
+ pub use setup_error::SetupError;
+ pub use ssh_keys::{SshKey, ssh_keys};
+diff --git a/crates/centaur-console-db/src/principals.rs b/crates/centaur-console-db/src/principals.rs
+index 3ea87d8aca47d9a999080049989c93b158423df2..2aebb650bdbc62b67f008d1dfa250c63dbc117c2 100644
+--- a/crates/centaur-console-db/src/principals.rs
++++ b/crates/centaur-console-db/src/principals.rs
+@@ -46,6 +46,56 @@ pub async fn find_principal_by_foreign_id(
+     .await?)
+ }
+ 
++/// The principal linked to Slack workspace `team_id` and user `user_id`.
++pub async fn find_principal_by_slack_identity(
++    pool: &PgPool,
++    team_id: &str,
++    user_id: &str,
++) -> Result<Option<Principal>> {
++    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
++        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE kind = 'user' AND slack_team_id = $1 AND slack_user_id = $2"
++    )))
++    .bind(team_id)
++    .bind(user_id)
++    .fetch_optional(pool)
++    .await?)
++}
++
++/// The principal linked to Console user `console_user_id`.
++pub async fn find_principal_by_console_user_id(
++    pool: &PgPool,
++    console_user_id: i64,
++) -> Result<Option<Principal>> {
++    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
++        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE kind = 'user' AND console_user_id = $1"
++    )))
++    .bind(console_user_id)
++    .fetch_optional(pool)
++    .await?)
++}
++
++/// The Console user whose email is exactly `email`.
++pub async fn find_user_id_by_email(pool: &PgPool, email: &str) -> Result<Option<i64>> {
++    Ok(sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
++        .bind(email)
++        .fetch_optional(pool)
++        .await?)
++}
++
++/// The Console user linked to Slack identity `(team_id, user_id)` in `user_identities`.
++pub async fn find_user_id_by_slack_identity(
++    pool: &PgPool,
++    team_id: &str,
++    user_id: &str,
++) -> Result<Option<i64>> {
++    Ok(sqlx::query_scalar(
++        "SELECT user_id FROM user_identities          WHERE provider = 'slack' AND subject = $1 AND (team_id IS NULL OR team_id = $2)          LIMIT 1",
++    )
++    .bind(user_id)
++    .bind(team_id)
++    .fetch_optional(pool)
++    .await?)
++}
+ /// The principal's own configuration with every secret value redacted: what
+ /// its proxy is served, before requester credentials and minted tokens.
+ /// `None` when the principal does not exist.
+diff --git a/crates/centaur-console-db/src/sandbox.rs b/crates/centaur-console-db/src/sandbox.rs
+index 7dd1828b0573ea424022e7148202d109bfd25917..dfbd53e7ce91445b410fecfb7be1552704126e08 100644
+--- a/crates/centaur-console-db/src/sandbox.rs
++++ b/crates/centaur-console-db/src/sandbox.rs
+@@ -1,3 +1,4 @@
++use serde_json::Value;
+ use sqlx::PgPool;
+ 
+ use crate::{Result, decode_oid};
+@@ -7,8 +8,8 @@ use crate::{Result, decode_oid};
+ pub struct ConsoleProxy {
+     pub id: i64,
+     pub name: String,
+-    pub labels: serde_json::Value,
+     pub principal_id: Option<i64>,
++    pub labels: Value,
+ }
+ 
+ impl ConsoleProxy {
+@@ -26,9 +27,14 @@ impl ConsoleProxy {
+     pub fn is_mcp_codemode(&self) -> bool {
+         self.labels
+             .get(Self::MCP_CODEMODE_WORKLOAD_LABEL)
+-            .and_then(serde_json::Value::as_str)
++            .and_then(Value::as_str)
+             == Some(Self::MCP_CODEMODE_WORKLOAD_VALUE)
+     }
++
++    /// Whether this proxy was registered for a default-bot Slack DM turn.
++    pub fn is_slack_dm(&self) -> bool {
++        self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")
++    }
+ }
+ 
+ /// The proxy named by `oid`, when it exists.
+diff --git a/crates/centaur-console-db/src/scheduled_tasks.rs b/crates/centaur-console-db/src/scheduled_tasks.rs
+index cd641b64ed69296b9444040c935d65177ea3d2ec..b9bd19a1abbc328624d7d6930414a2e8f623f1d1 100644
+--- a/crates/centaur-console-db/src/scheduled_tasks.rs
++++ b/crates/centaur-console-db/src/scheduled_tasks.rs
+@@ -308,30 +308,34 @@ async fn run_input(
+         }
+         input.insert("principal".to_owned(), json!(foreign_id));
+     } else if let Some(author_id) = task.author_id {
+-        let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+-            .bind(author_id)
+-            .fetch_optional(&mut *connection)
+-            .await?;
+-        let Some(email) = email else {
+-            return Ok(Err("the task's author no longer exists".to_owned()));
+-        };
+-        let foreign_id = console_user_foreign_id(&email);
+-        let exists: bool =
+-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM principals WHERE foreign_id = $1)")
+-                .bind(&foreign_id)
++        let user_exists: bool =
++            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
++                .bind(author_id)
+                 .fetch_one(&mut *connection)
+                 .await?;
+-        if !exists {
++        if !user_exists {
++            return Ok(Err("the task's author no longer exists".to_owned()));
++        }
++        let principal_row: Option<(i64, Option<String>)> = sqlx::query_as(
++            "SELECT id, foreign_id FROM principals WHERE kind = 'user' AND console_user_id = $1",
++        )
++        .bind(author_id)
++        .fetch_optional(&mut *connection)
++        .await?;
++        let Some((principal_id, foreign_id)) = principal_row else {
+             return Ok(Err(
+                 "the task's author has no Console principal; save the task to create one"
+                     .to_owned(),
+             ));
+-        }
++        };
++        let principal_ident = foreign_id
++            .filter(|id| !id.trim().is_empty())
++            .unwrap_or_else(|| oid("prn", principal_id));
+         let identity = slack_policy(connection, author_id).await?;
+         if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
+             return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+         }
+-        input.insert("principal".to_owned(), json!(foreign_id));
++        input.insert("principal".to_owned(), json!(principal_ident));
+         if let Some(slack_user_id) = identity.slack_user_id {
+             input.insert("slack_user_id".to_owned(), json!(slack_user_id));
+         }
+diff --git a/crates/centaur-console-db/tests/migrations.rs b/crates/centaur-console-db/tests/migrations.rs
+index e0c79dc54317574a9b2e4ef4c2909ed57655b266..dae6d016543369f132f35ff07fd951b9ce0e26fb 100644
+--- a/crates/centaur-console-db/tests/migrations.rs
++++ b/crates/centaur-console-db/tests/migrations.rs
+@@ -296,3 +296,345 @@ async fn the_system_user_is_created_once_and_does_not_block_bootstrap() {
+     assert!(system_user_id(&db.pool).await.is_err());
+     db.drop().await;
+ }
++
++const UNIFY: &str = include_str!("../migrations/0013_unify_user_principals.sql");
++
++async fn before_unification(db: &Scratch) {
++    // Apply migrations 0001..=0012 manually so we can seed pre-0013 data.
++    for sql in [
++        include_str!("../migrations/0001_baseline.sql"),
++        include_str!("../migrations/0002_system_settings_system_prompt.sql"),
++        include_str!("../migrations/0003_bots.sql"),
++        include_str!("../migrations/0004_skills_listed_in_prompt.sql"),
++        include_str!("../migrations/0005_bots_model_thinking.sql"),
++        include_str!("../migrations/0006_skill_readers.sql"),
++        include_str!("../migrations/0007_scheduled_task_agent_overrides.sql"),
++        include_str!("../migrations/0008_optional_slack_and_principal_default_bot.sql"),
++        include_str!("../migrations/0009_bot_editors.sql"),
++        include_str!("../migrations/0010_sync_config_cache_triggers.sql"),
++        include_str!("../migrations/0011_system_settings_model_routing.sql"),
++        include_str!("../migrations/0012_broker_credential_private_key.sql"),
++    ] {
++        sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
++    }
++
++    // Seed home Slack team.
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ('THOME0001', 'CHOME0001', 'general', 'UBOT00001', now(), now())",
++    )
++    .execute(&db.pool)
++    .await
++    .unwrap();
++}
++
++#[tokio::test]
++async fn migration_0013_unifies_console_user_and_slack_dm_principals() {
++    let Some(db) = Scratch::new().await else {
++        return;
++    };
++    before_unification(&db).await;
++    // Seed Alice (has BOTH a console_user and a slack_dm principal).
++    let alice_id: i64 = sqlx::query_scalar(
++        "INSERT INTO users (email, name, status, admin, created_at, updated_at)          VALUES ('alice@example.com', 'Alice', 'active', true, now(), now()) RETURNING id",
++    )
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++    let alice_slack_p: i64 = sqlx::query_scalar(
++        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, console_user_id, created_by_id, created_at, updated_at)          VALUES ('slack-user-thome0001-ualice001', 'Slack DM @Alice', 'slack_dm', 'THOME0001', 'UALICE001', 'alice@example.com', $1, $1, now(), now()) RETURNING id",
++    )
++    .bind(alice_id)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++    let alice_console_p: i64 = sqlx::query_scalar(
++        "INSERT INTO principals (foreign_id, name, kind, console_user_id, created_by_id, created_at, updated_at)          VALUES ('console-user-alice', 'Alice', 'console_user', $1, $1, now(), now()) RETURNING id",
++    )
++    .bind(alice_id)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++    let role_slack: i64 = sqlx::query_scalar(
++        "INSERT INTO roles (foreign_id, name, created_by_id, created_at, updated_at)          VALUES ('role-slack', 'Slack Role', $1, now(), now()) RETURNING id",
++    )
++    .bind(alice_id)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++    let role_mcp: i64 = sqlx::query_scalar(
++        "INSERT INTO roles (foreign_id, name, created_by_id, created_at, updated_at)          VALUES ('role-mcp', 'MCP Role', $1, now(), now()) RETURNING id",
++    )
++    .bind(alice_id)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at)          VALUES ($1, $2, now(), now()), ($3, $4, now(), now())",
++    )
++    .bind(alice_slack_p)
++    .bind(role_slack)
++    .bind(alice_console_p)
++    .bind(role_mcp)
++    .execute(&db.pool)
++    .await
++    .unwrap();
++
++    // Exercise both directions: either owner can have the stronger grant.
++    for (slack_priority, console_priority) in [(10, 30), (40, 20)] {
++        sqlx::query(
++            "WITH secret AS (
++                 INSERT INTO static_secrets (created_at, updated_at) VALUES (now(), now()) RETURNING id
++             )
++             INSERT INTO grants (principal_id, static_secret_id, priority, created_by_id, created_at, updated_at)
++             SELECT owner, secret.id, priority, $3, now(), now() FROM secret
++             CROSS JOIN (VALUES ($1::bigint, $4::integer), ($2::bigint, $5::integer)) AS g(owner, priority)",
++        )
++        .bind(alice_slack_p)
++        .bind(alice_console_p)
++        .bind(alice_id)
++        .bind(slack_priority)
++        .bind(console_priority)
++        .execute(&db.pool)
++        .await
++        .unwrap();
++    }
++    for owner in [alice_slack_p, alice_console_p] {
++        sqlx::query(
++            "INSERT INTO scheduled_tasks (principal_id, name, prompt, delivery_channel, created_at, updated_at)
++             VALUES ($1, 'Digest', 'Summary', 'CHOME0001', now(), now())",
++        )
++        .bind(owner)
++        .execute(&db.pool)
++        .await
++        .unwrap();
++    }
++    sqlx::query(
++        "INSERT INTO proxies (name, bearer_token_hash, principal_id, requester_principal_id, created_at, updated_at)
++         VALUES ('test', 'unused', $1, $1, now(), now())",
++    )
++    .bind(alice_console_p)
++    .execute(&db.pool)
++    .await
++    .unwrap();
++
++    // Bob has a Console account but no personal principal yet.
++    sqlx::query(
++        "INSERT INTO users (email, name, status, created_at, updated_at)
++         VALUES ('bob@example.com', 'Bob', 'active', now(), now())",
++    )
++    .execute(&db.pool)
++    .await
++    .unwrap();
++    let bob_p: i64 = sqlx::query_scalar(
++        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, created_by_id, created_at, updated_at)          VALUES ('slack-user-thome0001-ubob00001', 'Slack DM @Bob', 'slack_dm', 'THOME0001', 'UBOB00001', 'bob@example.com', $1, now(), now()) RETURNING id",
++    )
++    .bind(alice_id)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++
++    // Seed Eve (external Slack Connect user who had console_user_id linked before 0013).
++    let eve_p: i64 = sqlx::query_scalar(
++        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, console_user_id, created_by_id, created_at, updated_at)          VALUES ('slack-user-text00001-ueve00001', 'Slack DM @Eve', 'slack_dm', 'TEXT00001', 'UEVE00001', 'alice@example.com', $1, $1, now(), now()) RETURNING id",
++    )
++    .bind(alice_id)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++
++    // Apply migration 0013.
++    sqlx::raw_sql(UNIFY).execute(&db.pool).await.unwrap();
++
++    // Alice's pair merged into alice_slack_p with kind = 'user' and both roles.
++    let alice_exists: bool =
++        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE id = $1)")
++            .bind(alice_console_p)
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert!(!alice_exists);
++    let (alice_kind, alice_uid): (String, Option<i64>) =
++        sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
++            .bind(alice_slack_p)
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(alice_kind, "user");
++    assert_eq!(alice_uid, Some(alice_id));
++    let alice_roles: Vec<i64> = sqlx::query_scalar(
++        "SELECT role_id FROM principal_roles WHERE principal_id = $1 ORDER BY role_id",
++    )
++    .bind(alice_slack_p)
++    .fetch_all(&db.pool)
++    .await
++    .unwrap();
++    assert_eq!(alice_roles, vec![role_slack, role_mcp]);
++
++    let grants: Vec<(i64, i32)> =
++        sqlx::query_as("SELECT principal_id, priority FROM grants ORDER BY static_secret_id")
++            .fetch_all(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(grants, vec![(alice_slack_p, 30), (alice_slack_p, 40)]);
++    let tasks: Vec<(i64, String, i64)> =
++        sqlx::query_as("SELECT principal_id, name, id FROM scheduled_tasks ORDER BY id")
++            .fetch_all(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(tasks.len(), 2);
++    assert!(tasks.iter().all(|task| task.0 == alice_slack_p));
++    assert_eq!(tasks[0].1, "Digest");
++    assert_eq!(tasks[1].1, format!("Digest (merged {})", tasks[1].2));
++    let proxy: (i64, i64) =
++        sqlx::query_as("SELECT principal_id, requester_principal_id FROM proxies")
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(proxy, (alice_slack_p, alice_slack_p));
++
++    // Bob was linked to his existing account.
++    let (bob_kind, bob_uid): (String, Option<i64>) =
++        sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
++            .bind(bob_p)
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(bob_kind, "user");
++    let bob_uid = bob_uid.expect("Bob already had a users row");
++    let (bob_email, bob_name, bob_status, bob_admin): (String, Option<String>, String, bool) =
++        sqlx::query_as("SELECT email, name, status, admin FROM users WHERE id = $1")
++            .bind(bob_uid)
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(bob_email, "bob@example.com");
++    assert_eq!(bob_name.as_deref(), Some("Bob"));
++    assert_eq!(bob_status, "active");
++    assert!(!bob_admin);
++    // Migration must NOT manufacture verified SSO user_identities from Slack profile email.
++    let bob_identity_exists: bool = sqlx::query_scalar(
++        "SELECT EXISTS(SELECT 1 FROM user_identities WHERE user_id = $1 AND provider = 'slack')",
++    )
++    .bind(bob_uid)
++    .fetch_one(&db.pool)
++    .await
++    .unwrap();
++    assert!(!bob_identity_exists);
++
++    // Eve (external Slack Connect) was unlinked from Alice and has no users row.
++    let (eve_kind, eve_uid): (String, Option<i64>) =
++        sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
++            .bind(eve_p)
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(eve_kind, "user");
++    assert_eq!(eve_uid, None);
++
++    db.drop().await;
++}
++
++#[tokio::test]
++async fn migration_0013_defers_slack_only_email_provisioning_to_runtime() {
++    let Some(db) = Scratch::new().await else {
++        return;
++    };
++    before_unification(&db).await;
++    sqlx::raw_sql(
++        "INSERT INTO users (email, created_at, updated_at) VALUES ('admin@example.com', now(), now());
++         INSERT INTO principals (kind, slack_team_id, slack_user_id, slack_email, created_by_id, created_at, updated_at)
++         SELECT 'slack_dm', 'THOME0001', 'UGUEST001', 'guest@outside.example', id, now(), now() FROM users;"
++    )
++    .execute(&db.pool)
++    .await
++    .unwrap();
++    sqlx::raw_sql(UNIFY).execute(&db.pool).await.unwrap();
++    let guest: (String, Option<i64>) =
++        sqlx::query_as("SELECT kind, console_user_id FROM principals")
++            .fetch_one(&db.pool)
++            .await
++            .unwrap();
++    assert_eq!(guest, ("user".to_owned(), None));
++    assert_eq!(
++        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users")
++            .fetch_one(&db.pool)
++            .await
++            .unwrap(),
++        1
++    );
++    db.drop().await;
++}
++
++#[tokio::test]
++async fn migration_0013_rejects_conflicting_owners_before_identity_merge() {
++    let Some(db) = Scratch::new().await else {
++        return;
++    };
++    before_unification(&db).await;
++    // Merging the Console row into the unlinked DM first would erase its
++    // original Slack pair, hiding the ownership conflict with the other user.
++    sqlx::raw_sql(
++        "INSERT INTO users (id, email, created_at, updated_at)
++         VALUES (1, 'one@example.com', now(), now()), (2, 'two@example.com', now(), now());
++         INSERT INTO principals (kind, slack_team_id, slack_user_id, console_user_id, created_by_id, created_at, updated_at)
++         VALUES ('console_user', 'THOME0001', 'USHARED01', 1, 1, now(), now()),
++                ('user', 'THOME0001', 'USHARED01', 2, 2, now(), now()),
++                ('slack_dm', 'THOME0001', 'UOTHER001', NULL, 1, now(), now());
++         INSERT INTO user_identities (provider, subject, team_id, user_id, created_at, updated_at)
++         VALUES ('slack', 'UOTHER001', 'THOME0001', 1, now(), now());"
++    )
++    .execute(&db.pool)
++    .await
++    .unwrap();
++    let err = sqlx::raw_sql(UNIFY).execute(&db.pool).await.unwrap_err();
++    assert!(
++        err.to_string().contains("conflicting console_user_id"),
++        "{err}"
++    );
++    db.drop().await;
++}
++
++#[tokio::test]
++async fn migration_0013_preserves_non_personal_principals_with_identity_fields() {
++    let Some(db) = Scratch::new().await else {
++        return;
++    };
++    before_unification(&db).await;
++    sqlx::raw_sql(
++        "INSERT INTO users (id, email, created_at, updated_at) VALUES (1, 'one@example.com', now(), now());
++         INSERT INTO principals (kind, slack_team_id, slack_user_id, console_user_id, created_by_id, created_at, updated_at)
++         VALUES ('slack_channel', 'THOME0001', 'UOWNER001', 1, 1, now(), now()),
++                ('workflow', 'THOME0001', 'UOWNER001', NULL, 1, now(), now()),
++                ('slack_dm', 'THOME0001', 'UOWNER001', 1, 1, now(), now());"
++    )
++    .execute(&db.pool)
++    .await
++    .unwrap();
++    sqlx::raw_sql(UNIFY).execute(&db.pool).await.unwrap();
++    let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
++        "SELECT kind, console_user_id FROM principals WHERE slack_user_id = 'UOWNER001' ORDER BY id"
++    )
++    .fetch_all(&db.pool)
++    .await
++    .unwrap();
++    assert_eq!(
++        rows,
++        vec![
++            ("slack_channel".into(), Some(1)),
++            ("workflow".into(), None),
++            ("user".into(), Some(1))
++        ]
++    );
++    let by_user = centaur_console_db::find_principal_by_console_user_id(&db.pool, 1)
++        .await
++        .unwrap()
++        .unwrap();
++    let by_slack =
++        centaur_console_db::find_principal_by_slack_identity(&db.pool, "THOME0001", "UOWNER001")
++            .await
++            .unwrap()
++            .unwrap();
++    assert_eq!(by_user.kind, "user");
++    assert_eq!(by_slack.id, by_user.id);
++    db.drop().await;
++}
+diff --git a/crates/centaur-console-db/tests/principal_provisioning.rs b/crates/centaur-console-db/tests/principal_provisioning.rs
+index e4041e6fb6ea69c5c1c808aede7f338be270edb6..a4b559c689ea1e02a529268a593eb07d825ba1ae 100644
+--- a/crates/centaur-console-db/tests/principal_provisioning.rs
++++ b/crates/centaur-console-db/tests/principal_provisioning.rs
+@@ -13,7 +13,11 @@
+ //! sync-config cache version the write produces) so neither path can drift.
+ 
+ use centaur_console_db::{
+-    ConsoleUser, ConsoleUserStatus, areas::auth_pages::provision_user_principal,
++    ConsoleUser, ConsoleUserStatus,
++    areas::{
++        auth_pages::{SsoIdentity, link_or_provision_user, provision_user_principal},
++        principals::{PrincipalWrite, upsert_principal},
++    },
+ };
+ use serde_json::{Value, json};
+ use sqlx::{PgPool, Row};
+@@ -178,7 +182,7 @@ async fn provisions_the_rails_row_and_assignments() {
+ 
+     let (labels, kind, console_user_id, created_by_id, version) =
+         fixture.principal(principal.id).await;
+-    assert_eq!(kind, "console_user");
++    assert_eq!(kind, "user");
+     assert_eq!(console_user_id, Some(fixture.user_id));
+     assert_eq!(created_by_id, Some(fixture.user_id));
+     assert_eq!(
+@@ -233,8 +237,7 @@ async fn reprovisioning_is_idempotent_and_updates_like_rails() {
+         labels,
+         json!({ "managed-by": "centaur", "centaur.sandbox_repo_cache": "all" })
+     );
+-    // Role assignments survive the update unchanged; the `user-mcp` assignment
+-    // only runs for a newly created principal.
++    // Re-seeding `user-mcp` leaves existing role assignments unchanged.
+     assert_eq!(fixture.role_ids(first.id).await, roles);
+     fixture.cleanup(&[first.id]).await;
+ }
+@@ -258,3 +261,307 @@ async fn a_blank_name_falls_back_to_the_email() {
+     );
+     fixture.cleanup(&[principal.id]).await;
+ }
++
++#[tokio::test]
++async fn console_first_and_slack_dm_converge_to_one_user_principal() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let home_team = format!(
++        "T{:08}",
++        (fixture.user_id.unsigned_abs() % 80_000_000) + 10_000_000
++    );
++    let slack_user = format!(
++        "U{:08}",
++        (fixture.user_id.unsigned_abs() % 80_000_000) + 10_000_000
++    );
++    let email = format!("provisioner-{}@example.com", fixture.unique);
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
++    )
++    .bind(&home_team)
++    .bind(format!("C{}", fixture.unique))
++    .execute(&fixture.pool)
++    .await
++    .unwrap();
++
++    // 1. Console-first principal provisioning.
++    let console_principal =
++        provision_user_principal(&fixture.pool, &fixture.user(Some("Ada Console")))
++            .await
++            .unwrap();
++
++    // 2. Later, a Slack DM upsert arrives for the same person.
++    let slack_fid = format!(
++        "slack-user-{}-{}",
++        home_team.to_lowercase(),
++        slack_user.to_lowercase()
++    );
++    let (slack_view, was_new) = upsert_principal(
++        &fixture.pool,
++        &slack_fid,
++        &PrincipalWrite {
++            kind: Some(Some("user".to_owned())),
++            name: Some(Some("Slack DM @Ada".to_owned())),
++            slack_team_id: Some(Some(home_team.clone())),
++            slack_user_id: Some(Some(slack_user.clone())),
++            slack_email: Some(Some(email.clone())),
++            ..PrincipalWrite::default()
++        },
++        fixture.user_id,
++    )
++    .await
++    .unwrap();
++
++    assert!(!was_new);
++    assert_eq!(slack_view.row.id, console_principal.id);
++    assert_eq!(
++        slack_view.row.foreign_id.as_deref(),
++        Some(console_principal.foreign_id.as_str())
++    );
++    assert_eq!(slack_view.row.name.as_deref(), Some("Ada Console"));
++    assert_eq!(slack_view.row.console_user_id, Some(fixture.user_id));
++    assert_eq!(
++        slack_view.row.slack_user_id.as_deref(),
++        Some(slack_user.as_str())
++    );
++    assert_eq!(
++        slack_view.row.slack_team_id.as_deref(),
++        Some(home_team.as_str())
++    );
++
++    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
++        .bind(fixture.user_id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
++        .bind(&home_team)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    fixture.cleanup(&[console_principal.id]).await;
++}
++
++#[tokio::test]
++async fn slack_first_user_and_google_sso_converge_to_one_user_and_principal() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let home_team = format!(
++        "T{:08}",
++        (fixture.user_id.unsigned_abs() % 80_000_000) + 11_000_000
++    );
++    let slack_user = format!(
++        "U{:08}",
++        (fixture.user_id.unsigned_abs() % 80_000_000) + 11_000_000
++    );
++    let email = format!("slack-first-{}@example.com", fixture.unique);
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
++    )
++    .bind(&home_team)
++    .bind(format!("C{}", fixture.unique))
++    .execute(&fixture.pool)
++    .await
++    .unwrap();
++
++    // 1. User starts on Slack before ever logging into Console.
++    let slack_fid = format!(
++        "slack-user-{}-{}",
++        home_team.to_lowercase(),
++        slack_user.to_lowercase()
++    );
++    let (slack_view, was_new) = upsert_principal(
++        &fixture.pool,
++        &slack_fid,
++        &PrincipalWrite {
++            kind: Some(Some("user".to_owned())),
++            name: Some(Some("Slack DM @Grace".to_owned())),
++            slack_team_id: Some(Some(home_team.clone())),
++            slack_user_id: Some(Some(slack_user.clone())),
++            slack_email: Some(Some(email.clone())),
++            ..PrincipalWrite::default()
++        },
++        fixture.user_id,
++    )
++    .await
++    .unwrap();
++    assert!(was_new);
++    let auto_user_id = slack_view
++        .row
++        .console_user_id
++        .expect("auto-provisioned user");
++
++    // 2. Later, the user signs into Console via Google SSO with the same email.
++    let sso_user = link_or_provision_user(
++        &fixture.pool,
++        "google",
++        &SsoIdentity {
++            subject: format!("google-sub-{}", fixture.unique),
++            email: Some(email.clone()),
++            email_verified: true,
++            name: Some("Grace Hopper".to_owned()),
++            team_id: None,
++        },
++        false,
++    )
++    .await
++    .unwrap();
++    assert_eq!(sso_user.id, auto_user_id);
++    let roles = fixture.role_ids(slack_view.row.id).await;
++    assert!(roles.iter().any(|role| role == "user-mcp"));
++    provision_user_principal(&fixture.pool, &sso_user)
++        .await
++        .unwrap();
++    assert_eq!(fixture.role_ids(slack_view.row.id).await, roles);
++
++    let principal_ids: Vec<i64> =
++        sqlx::query_scalar("SELECT id FROM principals WHERE console_user_id = $1")
++            .bind(sso_user.id)
++            .fetch_all(&fixture.pool)
++            .await
++            .unwrap();
++    assert_eq!(principal_ids, vec![slack_view.row.id]);
++
++    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
++        .bind(sso_user.id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
++        .bind(&home_team)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    fixture.cleanup(&[slack_view.row.id]).await;
++}
++
++#[tokio::test]
++async fn slack_sso_merges_preapproved_slack_principal_with_console_principal() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let home_team = format!(
++        "T{:08}",
++        (fixture.user_id.unsigned_abs() % 80_000_000) + 12_000_000
++    );
++    let slack_user = format!(
++        "U{:08}",
++        (fixture.user_id.unsigned_abs() % 80_000_000) + 12_000_000
++    );
++    let email = format!("provisioner-{}@example.com", fixture.unique);
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
++    )
++    .bind(&home_team)
++    .bind(format!("C{}", fixture.unique))
++    .execute(&fixture.pool)
++    .await
++    .unwrap();
++
++    // 1. Preapproved Slack principal with no email yet (e.g. admin_create_principal)
++    //    and a Console-first principal for the same person.
++    let slack_fid = format!(
++        "slack-user-{}-{}",
++        home_team.to_lowercase(),
++        slack_user.to_lowercase()
++    );
++    let (preapproved, _) = upsert_principal(
++        &fixture.pool,
++        &slack_fid,
++        &PrincipalWrite {
++            kind: Some(Some("user".to_owned())),
++            name: Some(Some("Preapproved Slack".to_owned())),
++            slack_team_id: Some(Some(home_team.clone())),
++            slack_user_id: Some(Some(slack_user.clone())),
++            ..PrincipalWrite::default()
++        },
++        fixture.user_id,
++    )
++    .await
++    .unwrap();
++    assert_eq!(preapproved.row.console_user_id, None);
++
++    let console_p = provision_user_principal(&fixture.pool, &fixture.user(Some("Ada")))
++        .await
++        .unwrap();
++    assert_ne!(preapproved.row.id, console_p.id);
++
++    // Give each principal a distinct role to verify the merge unions them.
++    let role_a: i64 = sqlx::query_scalar(
++        "INSERT INTO roles (foreign_id, name, created_by_id, created_at, updated_at)          VALUES ($1, 'Role A', $2, now(), now()) RETURNING id",
++    )
++    .bind(format!("role-a-{}", fixture.unique))
++    .bind(fixture.user_id)
++    .fetch_one(&fixture.pool)
++    .await
++    .unwrap();
++    let role_b: i64 = sqlx::query_scalar(
++        "INSERT INTO roles (foreign_id, name, created_by_id, created_at, updated_at)          VALUES ($1, 'Role B', $2, now(), now()) RETURNING id",
++    )
++    .bind(format!("role-b-{}", fixture.unique))
++    .bind(fixture.user_id)
++    .fetch_one(&fixture.pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at)          VALUES ($1, $2, now(), now()), ($3, $4, now(), now())",
++    )
++    .bind(preapproved.row.id)
++    .bind(role_a)
++    .bind(console_p.id)
++    .bind(role_b)
++    .execute(&fixture.pool)
++    .await
++    .unwrap();
++
++    // 2. User signs into Console with Slack SSO -> merges console_p into preapproved.
++    let sso_user = link_or_provision_user(
++        &fixture.pool,
++        "slack",
++        &SsoIdentity {
++            subject: slack_user.clone(),
++            email: Some(email),
++            email_verified: true,
++            name: Some("Ada".to_owned()),
++            team_id: Some(home_team.clone()),
++        },
++        false,
++    )
++    .await
++    .unwrap();
++    assert_eq!(sso_user.id, fixture.user_id);
++
++    // Winner is the preapproved Slack principal; console_p is gone.
++    let remaining: Vec<i64> =
++        sqlx::query_scalar("SELECT id FROM principals WHERE id IN ($1, $2) ORDER BY id")
++            .bind(preapproved.row.id)
++            .bind(console_p.id)
++            .fetch_all(&fixture.pool)
++            .await
++            .unwrap();
++    assert_eq!(remaining, vec![preapproved.row.id]);
++
++    let merged_roles = fixture.role_ids(preapproved.row.id).await;
++    assert!(merged_roles.contains(&format!("role-a-{}", fixture.unique)));
++    assert!(merged_roles.contains(&format!("role-b-{}", fixture.unique)));
++
++    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
++        .bind(fixture.user_id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
++        .bind(&home_team)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    fixture.cleanup(&[preapproved.row.id]).await;
++    sqlx::query("DELETE FROM roles WHERE id IN ($1, $2)")
++        .bind(role_a)
++        .bind(role_b)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++}
+diff --git a/crates/centaur-console-db/tests/principals_validation.rs b/crates/centaur-console-db/tests/principals_validation.rs
+index 0635df304b00dfa5b42e2bb8150e205329e7151f..78fe6b387c2f5a2b4079daada060bc141ed5878f 100644
+--- a/crates/centaur-console-db/tests/principals_validation.rs
++++ b/crates/centaur-console-db/tests/principals_validation.rs
+@@ -250,62 +250,69 @@ async fn an_update_only_revalidates_the_fields_it_changes() {
+ /// matches a Console user, an explicit non-matching email clears the link, and
+ /// an omitted (or blank) email leaves the stored link alone.
+ #[tokio::test]
+-async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
++async fn a_user_upsert_links_console_user_only_for_home_team() {
+     let Some(fixture) = Fixture::new().await else {
+         return;
+     };
+     let admin_email = format!("validation-{}@example.com", fixture.unique);
+-    let unmatched_email = format!("unmatched-{}@example.com", fixture.unique);
+-    let foreign_id = fixture.name("dm-link");
++    let slack_only_email = format!("slack-only-{}@example.com", fixture.unique);
++    let home_team = format!(
++        "T{:08}",
++        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
++    );
++    let ext_team = format!(
++        "T{:08}",
++        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
++    );
++    let slack_user = format!(
++        "U{:08}",
++        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
++    );
++    let slack_only_user = format!(
++        "U{:08}",
++        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
++    );
++    let ext_user = format!(
++        "U{:08}",
++        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_002
++    );
+ 
+-    let (view, was_new) = upsert_principal(
+-        &fixture.pool,
+-        &foreign_id,
+-        &PrincipalWrite {
+-            kind: Some(Some("slack_dm".to_owned())),
+-            slack_email: Some(Some(admin_email.clone())),
+-            ..PrincipalWrite::default()
+-        },
+-        fixture.user_id,
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+     )
++    .bind(&home_team)
++    .bind(fixture.name("ch"))
++    .execute(&fixture.pool)
+     .await
+     .unwrap();
+-    assert!(was_new);
+-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+ 
+-    // An omitted email never re-runs the lookup, so the link survives.
+-    let (view, _) = upsert_principal(
++    // External (non-home-team) Slack Connect user must NEVER link to a Console user.
++    let (ext_view, was_new) = upsert_principal(
+         &fixture.pool,
+-        &foreign_id,
++        &fixture.name("ext-link"),
+         &PrincipalWrite {
+-            name: Some(Some("Renamed".to_owned())),
+-            ..PrincipalWrite::default()
+-        },
+-        fixture.user_id,
+-    )
+-    .await
+-    .unwrap();
+-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+-
+-    // A supplied email with no matching Console user clears the previous link.
+-    let (view, _) = upsert_principal(
+-        &fixture.pool,
+-        &foreign_id,
+-        &PrincipalWrite {
+-            slack_email: Some(Some(unmatched_email.clone())),
++            kind: Some(Some("user".to_owned())),
++            slack_team_id: Some(Some(ext_team)),
++            slack_user_id: Some(Some(ext_user)),
++            slack_email: Some(Some(admin_email.clone())),
+             ..PrincipalWrite::default()
+         },
+         fixture.user_id,
+     )
+     .await
+     .unwrap();
+-    assert_eq!(view.row.console_user_id, None);
++    assert!(was_new);
++    assert_eq!(ext_view.row.console_user_id, None);
+ 
+-    // A supplied matching email links again.
+-    let (view, _) = upsert_principal(
++    // Home-team user upsert links to the matching Console user and records user_identities.
++    let foreign_id = fixture.name("dm-link");
++    let (view, was_new) = upsert_principal(
+         &fixture.pool,
+         &foreign_id,
+         &PrincipalWrite {
++            kind: Some(Some("user".to_owned())),
++            slack_team_id: Some(Some(home_team.clone())),
++            slack_user_id: Some(Some(slack_user.clone())),
+             slack_email: Some(Some(admin_email.clone())),
+             ..PrincipalWrite::default()
+         },
+@@ -313,24 +320,43 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+     )
+     .await
+     .unwrap();
++    assert!(was_new);
+     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+ 
+-    // An explicit null (or blank) email is blank, so it keeps the link.
+-    let (view, _) = upsert_principal(
++    // A Slack-only home-team user with no existing Console account gets an
++    // active users row + user_identities row auto-provisioned.
++    let (slack_only_view, was_new) = upsert_principal(
+         &fixture.pool,
+-        &foreign_id,
++        &fixture.name("slack-only"),
+         &PrincipalWrite {
+-            slack_email: Some(None),
++            kind: Some(Some("user".to_owned())),
++            name: Some(Some("Slack DM @Ada".to_owned())),
++            slack_team_id: Some(Some(home_team.clone())),
++            slack_user_id: Some(Some(slack_only_user.clone())),
++            slack_email: Some(Some(slack_only_email.clone())),
+             ..PrincipalWrite::default()
+         },
+         fixture.user_id,
+     )
+     .await
+     .unwrap();
+-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
++    assert!(was_new);
++    let auto_user_id = slack_only_view
++        .row
++        .console_user_id
++        .expect("home-team Slack-only user should auto-provision a users row");
++    let (email, name, status, admin): (String, Option<String>, String, bool) =
++        sqlx::query_as("SELECT email, name, status, admin FROM users WHERE id = $1")
++            .bind(auto_user_id)
++            .fetch_one(&fixture.pool)
++            .await
++            .unwrap();
++    assert_eq!(email, slack_only_email);
++    assert_eq!(name.as_deref(), Some("Ada"));
++    assert_eq!(status, "active");
++    assert!(!admin);
+ 
+-    // A direct console_user_id still sets and clears the link when no email is
+-    // supplied; the email lookup never runs in that case.
++    // A direct console_user_id still sets and clears the link when supplied.
+     let (view, _) = upsert_principal(
+         &fixture.pool,
+         &foreign_id,
+@@ -356,12 +382,13 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+     .unwrap();
+     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+ 
+-    // Only a `slack_dm` principal has the Slack email bridge.
+-    let (view, was_new) = upsert_principal(
++    // Only a `user` principal has the Slack email bridge.
++    let (ch_view, was_new) = upsert_principal(
+         &fixture.pool,
+         &fixture.name("channel-link"),
+         &PrincipalWrite {
+             kind: Some(Some("slack_channel".to_owned())),
++            slack_team_id: Some(Some(home_team.clone())),
+             slack_email: Some(Some(admin_email)),
+             ..PrincipalWrite::default()
+         },
+@@ -370,9 +397,26 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+     .await
+     .unwrap();
+     assert!(was_new);
+-    assert_eq!(view.row.console_user_id, None);
++    assert_eq!(ch_view.row.console_user_id, None);
+ 
++    // Clean up extra rows created by this test.
++    sqlx::query("DELETE FROM user_identities WHERE user_id IN ($1, $2)")
++        .bind(fixture.user_id)
++        .bind(auto_user_id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
++        .bind(&home_team)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
+     fixture.cleanup().await;
++    sqlx::query("DELETE FROM users WHERE id = $1")
++        .bind(auto_user_id)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
+ }
+ 
+ #[tokio::test]
+diff --git a/crates/centaur-console-db/tests/scheduled_tasks.rs b/crates/centaur-console-db/tests/scheduled_tasks.rs
+index 59fa2b269eb3c607804f782909e53d2d5dc4f81b..2d1c1bfdb5c95785c3306aa516aa91b9bea66ef6 100644
+--- a/crates/centaur-console-db/tests/scheduled_tasks.rs
++++ b/crates/centaur-console-db/tests/scheduled_tasks.rs
+@@ -14,7 +14,7 @@ use std::{
+ };
+ 
+ use centaur_console_db::{
+-    areas::automation::{SlackCancellation, cancel_from_slack},
++    areas::automation::{SlackCancellation, cancel_from_slack, slack_policy_for_user},
+     oid,
+     scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError, console_user_foreign_id},
+ };
+@@ -88,7 +88,7 @@ impl Fixture {
+     async fn author_principal(&self) {
+         sqlx::query(
+             "INSERT INTO principals (foreign_id, name, kind, console_user_id, labels, created_by_id, created_at, updated_at) \
+-             VALUES ($1, 'Author', 'console_user', $2, '{}', $2, now(), now())",
++             VALUES ($1, 'Author', 'user', $2, '{}', $2, now(), now())",
+         )
+         .bind(console_user_foreign_id(&self.author_email))
+         .bind(self.author)
+@@ -994,7 +994,7 @@ async fn only_a_currently_linked_active_author_cancels_from_slack() {
+     // current link on its own.
+     sqlx::query(
+         "INSERT INTO principals (foreign_id, name, kind, console_user_id, slack_user_id, slack_team_id, labels, created_by_id, created_at, updated_at) \
+-         VALUES ($1, 'Author', 'console_user', $2, $3, $4, '{}', $2, now(), now())",
++         VALUES ($1, 'Author', 'user', $2, $3, $4, '{}', $2, now(), now())",
+     )
+     .bind(console_user_foreign_id(&fixture.author_email))
+     .bind(fixture.author)
+@@ -1003,6 +1003,11 @@ async fn only_a_currently_linked_active_author_cancels_from_slack() {
+     .execute(&fixture.admin_pool)
+     .await
+     .unwrap();
++    let policy = slack_policy_for_user(&fixture.pool, fixture.author)
++        .await
++        .unwrap();
++    assert_eq!(policy.slack_user_id.as_ref(), Some(&user));
++    assert_eq!(policy.slack_team_id.as_ref(), Some(&team));
+     assert!(denied(&fixture).await);
+ 
+     // A disconnected Slack credential does not link the author either.
+@@ -1025,6 +1030,20 @@ async fn only_a_currently_linked_active_author_cancels_from_slack() {
+         .await
+         .unwrap();
+ 
++    // Even a current sign-in cannot override a conflicting personal principal.
++    sqlx::query("UPDATE principals SET slack_team_id = 'T999999999' WHERE console_user_id = $1")
++        .bind(fixture.author)
++        .execute(&fixture.admin_pool)
++        .await
++        .unwrap();
++    assert!(denied(&fixture).await);
++    sqlx::query("UPDATE principals SET slack_team_id = $2 WHERE console_user_id = $1")
++        .bind(fixture.author)
++        .bind(&team)
++        .execute(&fixture.admin_pool)
++        .await
++        .unwrap();
++
+     // A disabled author cannot cancel; reactivated, the sign-in is enough.
+     sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+         .bind(fixture.author)
+diff --git a/crates/centaur-iron-control/src/client.rs b/crates/centaur-iron-control/src/client.rs
+index bc8aaad10a47e13662a8a4304f26b6d248e5a661..507eacb7fb5e71a18058c3e0bd07675159af8ab5 100644
+--- a/crates/centaur-iron-control/src/client.rs
++++ b/crates/centaur-iron-control/src/client.rs
+@@ -25,7 +25,11 @@ use centaur_console_db::areas::secrets::{
+     AwsAuthRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload, SecretKind, SecretRow,
+     WriteDocument, WriteOptions, WriteTarget, write_secret as db_write_secret,
+ };
+-use centaur_console_db::{find_principal, find_principal_by_foreign_id};
++use centaur_console_db::{
++    find_principal, find_principal_by_console_user_id, find_principal_by_foreign_id,
++    find_principal_by_slack_identity, find_user_id_by_email, find_user_id_by_slack_identity,
++    slack_bot_home_team,
++};
+ use serde::Serialize;
+ use serde::de::DeserializeOwned;
+ use serde_json::{Map, Value, json};
+@@ -46,6 +50,7 @@ const ROLE_OID_PREFIX: &str = "role_";
+ const PROXY_OID_PREFIX: &str = "prx_";
+ const TOKEN_PREFIX: &str = "iprx_";
+ const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
++const USER_KIND: &str = "user";
+ 
+ /// Registers Centaur's Console model directly through the Console database.
+ #[derive(Clone, Debug)]
+@@ -124,6 +129,24 @@ impl IronControlClient {
+         principal_from_db(row)
+     }
+ 
++    /// Look up an existing principal by natural identity (`(slack_team_id,
++    /// slack_user_id)`, `foreign_id`, or—when `allow_email_match` is true—an
++    /// unlinked home-team Console user principal). Never creates it.
++    ///
++    /// Preapproved-only admission passes `allow_email_match = false` so a Console
++    /// SSO login never implicitly preapproves a Slack DM without an explicit Slack
++    /// principal binding.
++    pub async fn find_principal_for_input(
++        &self,
++        input: &PrincipalInput,
++        allow_email_match: bool,
++    ) -> Result<Option<Principal>> {
++        find_row_for_input(&self.pool, input, allow_email_match)
++            .await?
++            .map(principal_from_db)
++            .transpose()
++    }
++
+     /// Assign a role (by OID) to a principal (by OID).
+     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
+         let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)
+@@ -439,6 +462,64 @@ impl RoleSecretWriter for IronControlClient {
+     }
+ }
+ 
++async fn find_row_for_input(
++    pool: &PgPool,
++    input: &PrincipalInput,
++    allow_email_match: bool,
++) -> Result<Option<centaur_console_db::Principal>> {
++    let team_id = input
++        .slack_team_id
++        .as_deref()
++        .map(str::trim)
++        .filter(|s| !s.is_empty());
++    let user_id = input
++        .slack_user_id
++        .as_deref()
++        .map(str::trim)
++        .filter(|s| !s.is_empty());
++
++    if input.kind.as_deref() == Some(USER_KIND)
++        && let (Some(team), Some(user)) = (team_id, user_id)
++        && let Some(row) = find_principal_by_slack_identity(pool, team, user).await?
++    {
++        return Ok(Some(row));
++    }
++    if let Some(row) = find_principal_by_foreign_id(pool, &input.foreign_id).await? {
++        return Ok(Some(row));
++    }
++    if allow_email_match
++        && input.kind.as_deref() == Some(USER_KIND)
++        && let Some(team) = team_id
++        && slack_bot_home_team(pool, team).await?
++    {
++        let mut console_user_id = match user_id {
++            Some(uid) => find_user_id_by_slack_identity(pool, team, uid).await?,
++            None => None,
++        };
++        if console_user_id.is_none()
++            && let Some(email) = input
++                .slack_email
++                .as_deref()
++                .map(str::trim)
++                .filter(|s| !s.is_empty())
++                .map(str::to_lowercase)
++                .filter(|e| e != centaur_console_db::SYSTEM_USER_EMAIL)
++        {
++            console_user_id = find_user_id_by_email(pool, &email).await?;
++        }
++        if let Some(uid) = console_user_id
++            && let Some(row) = find_principal_by_console_user_id(pool, uid).await?
++            && row
++                .slack_user_id
++                .as_deref()
++                .is_none_or(|s| s.trim().is_empty())
++        {
++            return Ok(Some(row));
++        }
++    }
++    Ok(None)
++}
++
+ async fn find_principal_ident(
+     pool: &PgPool,
+     ident: &str,
+diff --git a/crates/centaur-iron-control/src/principal.rs b/crates/centaur-iron-control/src/principal.rs
+index a9852c79788bc2430a1d960d63ff35a057f1a66e..50f1fc29bb4ec491c117ff0c9cb6b9ab29448697 100644
+--- a/crates/centaur-iron-control/src/principal.rs
++++ b/crates/centaur-iron-control/src/principal.rs
+@@ -28,7 +28,7 @@ use thiserror::Error;
+ use crate::models::PrincipalInput;
+ use crate::util::{managed_labels, slugify};
+ 
+-const SLACK_DM_KIND: &str = "slack_dm";
++const USER_KIND: &str = "user";
+ const SLACK_CHANNEL_KIND: &str = "slack_channel";
+ const DISCORD_CHANNEL_KIND: &str = "discord_channel";
+ const GITHUB_USER_KIND: &str = "github_user";
+@@ -347,7 +347,7 @@ fn slack_user_principal(user: &str, team: &str, display_name: Option<&str>) -> P
+         name: display_name
+             .map(|name| format!("Slack DM @{name}"))
+             .unwrap_or_else(|| format!("Slack User {user} (team {team})")),
+-        kind: Some(SLACK_DM_KIND.to_owned()),
++        kind: Some(USER_KIND.to_owned()),
+         slack_user_id: Some(user.to_owned()),
+         slack_channel_id: None,
+         slack_team_id: Some(team.to_owned()),
+@@ -489,7 +489,7 @@ mod tests {
+         assert_eq!(principal.name, "Slack User U07ABC (team T123)");
+         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
+         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
+-        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
++        assert_eq!(principal.kind.as_deref(), Some("user"));
+         assert!(principal.labels.is_empty());
+     }
+ 
+@@ -505,7 +505,7 @@ mod tests {
+         assert_eq!(principal.name, "Slack DM @Alice");
+         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
+         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
+-        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
++        assert_eq!(principal.kind.as_deref(), Some("user"));
+     }
+ 
+     #[test]
+@@ -796,7 +796,7 @@ mod tests {
+         .unwrap();
+         assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
+         assert_eq!(principal.name, "Slack DM @Ada Lovelace");
+-        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
++        assert_eq!(principal.kind.as_deref(), Some("user"));
+         assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
+         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
+         assert!(principal.labels.is_empty());
+diff --git a/crates/centaur-iron-control/src/session.rs b/crates/centaur-iron-control/src/session.rs
+index 34bbaee2621456de482cdf82de075bae1fb5987a..52c7e04edae4fad1d053609b814a4f44e7da348a 100644
+--- a/crates/centaur-iron-control/src/session.rs
++++ b/crates/centaur-iron-control/src/session.rs
+@@ -99,7 +99,9 @@ impl SessionRegistrar {
+         )?;
+         let mut input = principal.to_principal_input();
+         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
+-        let existing = self.merge_existing_labels(&mut input).await?;
++        let existing = self
++            .merge_existing_labels(&mut input, create_if_missing)
++            .await?;
+         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
+         let record = match principal_write(existing, create_if_missing) {
+             PrincipalWrite::UseExisting(record) => record,
+@@ -163,7 +165,9 @@ impl SessionRegistrar {
+                     &mut input,
+                     metadata.get("slack_user_email").and_then(Value::as_str),
+                 );
+-                let existing = self.merge_existing_labels(&mut input).await?;
++                let existing = self
++                    .merge_existing_labels(&mut input, create_if_missing)
++                    .await?;
+                 match principal_write(existing, create_if_missing) {
+                     PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
+                     PrincipalWrite::Upsert => Ok(Some(self.client.upsert_principal(&input).await?)),
+@@ -180,11 +184,17 @@ impl SessionRegistrar {
+     /// Fold an existing principal's labels under the freshly derived ones so
+     /// labels an operator or the console added survive re-registration.
+     /// Returns the existing record when one was found.
+-    async fn merge_existing_labels(&self, input: &mut PrincipalInput) -> Result<Option<Principal>> {
+-        let existing = match self.client.get_principal(&input.foreign_id).await {
+-            Ok(existing) => existing,
+-            Err(error) if error.is_not_found() => return Ok(None),
+-            Err(error) => return Err(error),
++    async fn merge_existing_labels(
++        &self,
++        input: &mut PrincipalInput,
++        allow_email_match: bool,
++    ) -> Result<Option<Principal>> {
++        let Some(existing) = self
++            .client
++            .find_principal_for_input(input, allow_email_match)
++            .await?
++        else {
++            return Ok(None);
+         };
+         merge_labels(&existing.labels, input);
+         Ok(Some(existing))
+diff --git a/crates/centaur-iron-control/tests/in_process.rs b/crates/centaur-iron-control/tests/in_process.rs
+index a1c32df12a0719a231d4e5779ea2553e74ae7f7e..1ce71e8f88b79764ec955c16601ef49d62a5b9d4 100644
+--- a/crates/centaur-iron-control/tests/in_process.rs
++++ b/crates/centaur-iron-control/tests/in_process.rs
+@@ -425,7 +425,7 @@ async fn existing_dm_principal_refreshes_its_permission() {
+             foreign_id: foreign_id.clone(),
+             name: "Existing DM user".to_owned(),
+             labels: BTreeMap::new(),
+-            kind: Some("slack_dm".to_owned()),
++            kind: Some("user".to_owned()),
+             slack_user_id: Some(user.clone()),
+             slack_channel_id: None,
+             slack_team_id: Some(team.clone()),
+@@ -486,7 +486,7 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
+             foreign_id: foreign_id.clone(),
+             name: "Existing requester".to_owned(),
+             labels: BTreeMap::from([("team".to_owned(), "finance".to_owned())]),
+-            kind: Some("slack_dm".to_owned()),
++            kind: Some("user".to_owned()),
+             slack_user_id: Some(user.clone()),
+             slack_channel_id: None,
+             slack_team_id: Some(team.clone()),
+diff --git a/crates/centaur-proxy-sync/src/codemode.rs b/crates/centaur-proxy-sync/src/codemode.rs
+index 70cad05f409429101bcd66bd4304979cdd7a54e7..e92cc6f4bf3eeea14cc2bba2a94efcd6552b0984 100644
+--- a/crates/centaur-proxy-sync/src/codemode.rs
++++ b/crates/centaur-proxy-sync/src/codemode.rs
+@@ -44,7 +44,9 @@ pub(crate) async fn tenant_config(
+         ),
+         None => None,
+     };
+-    let suppress_console_delegate = claims.thread_key.starts_with("slack:bot:");
++    // Only default-bot 1:1 Slack DM turns may receive `console.delegate`;
++    // MCP tool-host, scheduled-task, channel, and named-bot turns never do.
++    let suppress_console_delegate = !is_default_bot_slack_dm_thread(&claims.thread_key);
+     let autonomous_channel_turn = claims.thread_key.starts_with("wf:");
+     let Some(record) = load_principal_record(
+         &state.pool,
+@@ -80,6 +82,24 @@ pub(crate) async fn tenant_config(
+     })))
+ }
+ 
++/// Whether `thread_key` identifies a default-bot 1:1 Slack DM conversation
++/// (`slack:[<team>:]D<id>[:<ts>]` or legacy `chat:[<team>:]D<id>[:<ts>]`).
++fn is_default_bot_slack_dm_thread(thread_key: &str) -> bool {
++    if thread_key.starts_with("slack:bot:") {
++        return false;
++    }
++    let Some(rest) = thread_key
++        .strip_prefix("slack:")
++        .or_else(|| thread_key.strip_prefix("chat:"))
++    else {
++        return false;
++    };
++    rest.split(':').any(|segment| {
++        let mut chars = segment.chars();
++        chars.next() == Some('D') && segment.len() >= 2 && chars.all(|c| c.is_ascii_alphanumeric())
++    })
++}
++
+ /// The route exists only when the control-plane token is configured, and then
+ /// accepts exactly that bearer token.
+ fn authenticate_proxy(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+diff --git a/crates/centaur-proxy-sync/src/database.rs b/crates/centaur-proxy-sync/src/database.rs
+index 7dd6b5b023346ec26264d915ef6c44885e9b4df1..9c0eec2d136e9e0467bdacd8e457be38289fd5ed 100644
+--- a/crates/centaur-proxy-sync/src/database.rs
++++ b/crates/centaur-proxy-sync/src/database.rs
+@@ -54,9 +54,9 @@ fn actor_email_expr(actor_id: &str) -> String {
+             JOIN users au ON au.status = 'active' AND ( \
+                 ( \
+                     ( \
+-                        ap.kind = 'console_user' \
++                        (ap.kind = 'user' AND ap.slack_user_id IS NULL AND ap.slack_team_id IS NULL) \
+                         OR ( \
+-                            ap.kind = 'slack_dm' \
++                            ap.kind = 'user' \
+                             AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
+                             AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
+                             AND NULLIF(lower(trim(ap.slack_email)), '') = NULLIF(lower(trim(au.email)), '') \
+@@ -92,7 +92,7 @@ fn actor_email_expr(actor_id: &str) -> String {
+                      ) \
+                  ) \
+                  OR ( \
+-                     ap.kind IS DISTINCT FROM 'console_user' \
++                     ap.kind = 'user' AND (ap.console_user_id IS NULL OR ap.console_user_id = au.id) \
+                      AND EXISTS ( \
+                          SELECT 1 FROM user_identities ui \
+                          WHERE ui.user_id = au.id AND ui.provider = 'slack' \
+diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
+index 718e42feb038cb8143fa25c5aae0046395002198..f88c0b80f3b304ee2e6d6c1f98cb3d3c826de8a1 100644
+--- a/crates/centaur-proxy-sync/src/integration_tests.rs
++++ b/crates/centaur-proxy-sync/src/integration_tests.rs
+@@ -1031,7 +1031,7 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
+     let principal: i64 = sqlx::query_scalar(
+         "INSERT INTO principals \
+             (foreign_id, kind, slack_team_id, console_user_id, created_by_id, created_at, updated_at) \
+-         VALUES ($1, 'slack_dm', 'T-delegate', $2, $3, now(), now()) RETURNING id",
++         VALUES ($1, 'user', 'T-delegate', $2, $3, now(), now()) RETURNING id",
+     )
+     .bind(f.name("delegate"))
+     .bind(user)
+@@ -1048,7 +1048,16 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
+     .execute(&f.pool)
+     .await
+     .unwrap();
+-    let token = f.proxy(Some(principal), None, json!({})).await;
++    // Non-DM sandbox proxies (e.g. scheduled tasks / workflows) never get console_delegate.
++    let non_dm_token = f.proxy(Some(principal), None, json!({})).await;
++    let non_dm_body = f.sync(&non_dm_token).await;
++    let non_dm_claims = decode_sandbox_token(&non_dm_body["secrets"][0]);
++    assert_eq!(non_dm_claims["console_delegate"], false);
++
++    // Default-bot Slack DM proxies do get console_delegate.
++    let token = f
++        .proxy(Some(principal), None, json!({ "centaur.slack_dm": "true" }))
++        .await;
+ 
+     let body = f.sync(&token).await;
+     let sandbox_secret = body["secrets"]
+@@ -1066,15 +1075,37 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
+             .contains(&json!("console.delegate"))
+     );
+ 
+-    // The tenant variant carries the same capability set and the same
+-    // delegate rule, only bound to `codemode` instead of a proxy.
+-    let (status, codemode) = f
++    // Non-DM codemode turns (channel / MCP / scheduled tasks) never get console_delegate.
++    let (status, non_dm_cm) = f
+         .codemode(
+             Some(CODEMODE_SYNC_TOKEN),
+             Some(&f.turn_token(principal, None, now())),
+             json!({}),
+         )
+         .await;
++    assert_eq!(status, StatusCode::OK, "{non_dm_cm}");
++    let non_dm_claims = decode_sandbox_token(codemode_sandbox_secret(&non_dm_cm));
++    assert_eq!(non_dm_claims["console_delegate"], false);
++
++    // Default-bot Slack DM codemode turns do get console_delegate.
++    let (dm_turn_token, _) = f
++        .turn_signer
++        .sign(
++            &TurnGrant {
++                principal: centaur_console_db::oid("prn", principal),
++                fallback_principal: None,
++                requester: None,
++                thread_key: "slack:T-delegate:D01234567:1.2".to_owned(),
++                execution_id: "exe_integration".to_owned(),
++                tools: ToolPolicy::default(),
++                as_of: None,
++            },
++            now(),
++        )
++        .unwrap();
++    let (status, codemode) = f
++        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn_token), json!({}))
++        .await;
+     assert_eq!(status, StatusCode::OK, "{codemode}");
+     let claims = decode_sandbox_token(codemode_sandbox_secret(&codemode));
+     assert_eq!(claims["console_delegate"], true);
+@@ -2263,14 +2294,12 @@ async fn owner_only_credentials_follow_the_owner_and_stop_after_revocation() {
+     let alice = f.principal("alice").await;
+     let bob = f.principal("bob").await;
+     for (actor, owner) in [(alice, f.admin), (bob, bob_owner)] {
+-        sqlx::query(
+-            "UPDATE principals SET kind = 'console_user', console_user_id = $1 WHERE id = $2",
+-        )
+-        .bind(owner)
+-        .bind(actor)
+-        .execute(&f.pool)
+-        .await
+-        .unwrap();
++        sqlx::query("UPDATE principals SET kind = 'user', console_user_id = $1 WHERE id = $2")
++            .bind(owner)
++            .bind(actor)
++            .execute(&f.pool)
++            .await
++            .unwrap();
+     }
+     let app = f.oauth_app("personal-mcp", true).await;
+     sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+@@ -2387,7 +2416,7 @@ async fn owner_only_credentials_follow_the_owner_and_stop_after_revocation() {
+ }
+ 
+ #[tokio::test]
+-async fn owner_only_requires_the_owners_verified_slack_team_and_active_account() {
++async fn owner_only_requires_linked_user_principal_and_active_account() {
+     let Some(f) = Fixture::new().await else {
+         return;
+     };
+@@ -2398,17 +2427,12 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
+         .unwrap();
+     let channel = f.principal("channel").await;
+     let actor = f.principal("slack-user").await;
+-    let subject = format!("U{}", f.unique.to_uppercase());
+-    sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, 'T000000001', now(), now())")
+-        .bind(f.admin).bind(&subject).execute(&f.pool).await.unwrap();
+-    sqlx::query(
+-        "UPDATE principals SET slack_user_id = $1, slack_team_id = 'T000000001' WHERE id = $2",
+-    )
+-    .bind(&subject)
+-    .bind(actor)
+-    .execute(&f.pool)
+-    .await
+-    .unwrap();
++    sqlx::query("UPDATE principals SET kind = 'user', console_user_id = $1 WHERE id = $2")
++        .bind(f.admin)
++        .bind(actor)
++        .execute(&f.pool)
++        .await
++        .unwrap();
+     let app = f.oauth_app("personal-mcp-slack", true).await;
+     sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+         .bind(app)
+@@ -2429,17 +2453,7 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
+     let token = f.proxy(Some(channel), Some(actor), json!({})).await;
+     assert_eq!(secret_hosts(&f.sync(&token).await), vec!["tenant.mcp.test"]);
+ 
+-    sqlx::query("UPDATE principals SET slack_team_id = 'T000000002' WHERE id = $1")
+-        .bind(actor)
+-        .execute(&f.pool)
+-        .await
+-        .unwrap();
+-    assert!(secret_hosts(&f.sync(&token).await).is_empty());
+-    sqlx::query("UPDATE principals SET slack_team_id = 'T000000001' WHERE id = $1")
+-        .bind(actor)
+-        .execute(&f.pool)
+-        .await
+-        .unwrap();
++    // Disabling the owner stops delivery immediately.
+     sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+         .bind(f.admin)
+         .execute(&f.pool)
+@@ -2452,27 +2466,19 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
+         .await
+         .unwrap();
+ 
+-    // A Console principal cannot borrow another owner's Slack identity.
+-    sqlx::query(
+-        "UPDATE principals SET kind = 'console_user', console_user_id = NULL WHERE id = $1",
+-    )
+-    .bind(actor)
+-    .execute(&f.pool)
+-    .await
+-    .unwrap();
++    // Unlinking console_user_id or using a non-user principal blocks delivery.
++    sqlx::query("UPDATE principals SET console_user_id = NULL WHERE id = $1")
++        .bind(actor)
++        .execute(&f.pool)
++        .await
++        .unwrap();
+     assert!(secret_hosts(&f.sync(&token).await).is_empty());
+-    sqlx::query("UPDATE principals SET kind = 'user' WHERE id = $1")
++    sqlx::query("UPDATE principals SET kind = 'slack_channel', console_user_id = $1 WHERE id = $2")
++        .bind(f.admin)
+         .bind(actor)
+         .execute(&f.pool)
+         .await
+         .unwrap();
+-    // Console ignores identities without a team when resolving the owner's
+-    // Slack identity, so they must not make the owner ambiguous here either.
+-    sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, NULL, now(), now())")
+-        .bind(f.admin).bind(format!("UNOTEAM{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
+-    assert_eq!(secret_hosts(&f.sync(&token).await), vec!["tenant.mcp.test"]);
+-    sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, 'T000000002', now(), now())")
+-        .bind(f.admin).bind(format!("W{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
+     assert!(secret_hosts(&f.sync(&token).await).is_empty());
+ }
+ 
+@@ -2540,7 +2546,7 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
+     let dm_principal: i64 = sqlx::query_scalar(
+         "INSERT INTO principals \
+             (foreign_id, kind, slack_user_id, slack_team_id, slack_email, console_user_id, created_by_id, created_at, updated_at) \
+-         VALUES ($1, 'slack_dm', $2, $3, $4, $5, $6, now(), now()) RETURNING id",
++         VALUES ($1, 'user', $2, $3, $4, $5, $6, now(), now()) RETURNING id",
+     )
+     .bind(f.name("slack-dm"))
+     .bind(format!("U{}", f.unique[..10].to_uppercase()))
+@@ -2813,6 +2819,37 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
+         .await;
+     assert_eq!(status, StatusCode::OK, "{cross_owner_body}");
+     assert!(centaur_id_token_for_host(&cross_owner_body, "service.example.com").is_none());
++
++    // A verified Slack identity cannot override a different linked Console owner.
++    sqlx::query("UPDATE user_identities SET email_verified = true WHERE user_id = $1")
++        .bind(other_user_id)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    let (status, conflict) = f
++        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&channel_turn), json!({}))
++        .await;
++    assert_eq!(status, StatusCode::OK);
++    assert!(centaur_id_token_for_host(&conflict, "service.example.com").is_none());
++
++    // Only a Console-only user can rely on verified SSO alone. A partial Slack
++    // binding must not fall through to that path.
++    for team in [Some(&home_team), None] {
++        sqlx::query("UPDATE principals SET slack_user_id = NULL, slack_email = NULL, slack_team_id = $1 WHERE id = $2")
++            .bind(team)
++            .bind(dm_principal)
++            .execute(&f.pool)
++            .await
++            .unwrap();
++        let (status, body) = f
++            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
++            .await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(
++            centaur_id_token_for_host(&body, "service.example.com").is_some(),
++            team.is_none()
++        );
++    }
+ }
+ 
+ #[tokio::test]
+diff --git a/crates/centaur-proxy-sync/src/models.rs b/crates/centaur-proxy-sync/src/models.rs
+index 1bee68db980b696ddbec7c2055af2df9a4b869b6..73c042e7a5ca3cb5f1af0a97c18da2a286501efe 100644
+--- a/crates/centaur-proxy-sync/src/models.rs
++++ b/crates/centaur-proxy-sync/src/models.rs
+@@ -44,7 +44,7 @@ pub(crate) struct ProxyRecord {
+     pub(crate) fallback_principal_id: Option<i64>,
+     pub(crate) requester_principal_id: Option<i64>,
+     /// Named Slack bot turns never receive `console.delegate` even when the
+-    /// primary principal is a linked Console admin's `slack_dm`.
++    /// primary principal is a linked Console admin's `user`.
+     pub(crate) suppress_console_delegate: bool,
+     /// True only when the verified Code Mode turn token came from a workflow-
+     /// owned execution (`wf:` thread key), so interactive Slack turns with a
+@@ -120,13 +120,17 @@ impl ProxyRecord {
+             == Some("codemode")
+     }
+ 
+-    /// The same rule api-rs re-checks live: a Slack DM in the bot's home
+-    /// workspace linked to an active Console admin may act as that admin on the
+-    /// Console API. Named Slack bots never receive `console.delegate`.
++    /// The same rule api-rs re-checks live: a default-bot Slack DM in the bot's
++    /// home workspace linked to an active Console admin may act as that admin on
++    /// the Console API. MCP, scheduled-task, channel, and named-bot turns never
++    /// receive `console.delegate`.
+     pub(crate) fn console_delegate(&self) -> bool {
++        let dm_provenance = self.id == 0
++            || self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true");
+         !self.suppress_console_delegate
++            && dm_provenance
+             && self.fallback_principal_id.is_none()
+-            && self.principal_field("kind").as_str() == Some("slack_dm")
++            && self.principal_field("kind").as_str() == Some("user")
+             && self.slack_bot_home_team
+             && self.console_user_admin
+             && self.console_user_status.as_deref() == Some("active")
+@@ -152,7 +156,7 @@ mod tests {
+             principal_assigned_at: None,
+             requester_principal_assigned_at: None,
+             principal_cache_version: None,
+-            principal: Some(json!({ "id": 11, "kind": "slack_dm" })),
++            principal: Some(json!({ "id": 11, "kind": "user" })),
+             console_user_email: Some("admin@example.com".to_owned()),
+             actor_email: Some("admin@example.com".to_owned()),
+             console_user_id: Some(1),
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 651e595c59a1d7e401188bd767e22a40bdef6dcb..d411e939cc671bea5083920ab56d1f15eb435d15 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -8404,6 +8404,9 @@ fn proxy_labels_from_session_metadata(
+     {
+         labels.insert("centaur.slack_channel_id".to_owned(), channel_id.to_owned());
+     }
++    if thread_key.is_slack_dm() && !thread_key.as_str().starts_with("slack:bot:") {
++        labels.insert("centaur.slack_dm".to_owned(), "true".to_owned());
++    }
+     labels
+ }
+ 
+diff --git a/e2e/tests/context.test.ts b/e2e/tests/context.test.ts
+index a856c4fd81df70ab06cfdf2c4952aa515fa129da..a8627433d3c07614fd2ba69d7b9708b8ec6f0038 100644
+--- a/e2e/tests/context.test.ts
++++ b/e2e/tests/context.test.ts
+@@ -64,7 +64,7 @@ test.concurrent('a DM is one conversation that acts for its user', async () => {
+   expect(second.sandbox.id).toBe(first.sandbox.id)
+   expect(second.request?.assistantTurns).toContain('Hi.')
+   const proxy = await ironControl.proxy(second.sandbox.id)
+-  expect(proxy.principal).toMatchObject({ kind: 'slack_dm', slackUserId: USER.id, slackTeamId: TEAM.id, slackEmail: USER.email })
++  expect(proxy.principal).toMatchObject({ kind: 'user', slackUserId: USER.id, slackTeamId: TEAM.id, slackEmail: USER.email })
+   expect(proxy.requester).toBeNull()
+ }, 3 * turnTimeoutMs)
+ 
+@@ -74,5 +74,5 @@ test.concurrent("a Slack Connect partner's DM keeps their email out of iron-cont
+ 
+   expect(turn.reply).toBe('Hello, partner.')
+   const proxy = await ironControl.proxy(turn.sandbox.id)
+-  expect(proxy.principal).toMatchObject({ kind: 'slack_dm', slackUserId: EXTERNAL_USER.id, slackTeamId: EXTERNAL_TEAM.id, slackEmail: null })
++  expect(proxy.principal).toMatchObject({ kind: 'user', slackUserId: EXTERNAL_USER.id, slackTeamId: EXTERNAL_TEAM.id, slackEmail: null })
+ }, 2 * turnTimeoutMs)
