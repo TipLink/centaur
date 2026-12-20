@@ -44,8 +44,8 @@ use tracing::Span;
 use crate::{
     ApiError,
     api_clients::{
-        ApiClientContext, api_client_metadata, api_client_read_access_ended, end_events_when,
-        issue_api_client_token, select_principal,
+        ApiClientContext, ChannelPrincipal, api_client_metadata, api_client_read_access_ended,
+        end_events_when, issue_api_client_token, select_principal,
     },
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
@@ -557,15 +557,28 @@ async fn metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// API clients reach only session routes, and only for thread keys in their
-/// own `api:<client id>:` namespace.
-pub(crate) fn api_client_may_touch(
+/// Channel grants do not delegate sandbox management or user-input routes.
+pub(crate) async fn authorize_api_client_session(
+    state: &AppState,
     client: &ApiClientContext,
+    method: &Method,
     route: &str,
-    thread_key: Option<ThreadKey>,
-) -> bool {
-    route.starts_with("/api/session/")
-        && thread_key.is_some_and(|thread_key| client.owns_thread_key(&thread_key))
+    thread_key: Option<&ThreadKey>,
+) -> Result<Option<ChannelPrincipal>, ApiError> {
+    let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
+    let key = thread_key.ok_or_else(denied)?;
+    if route.starts_with("/api/session/") && client.owns_thread_key(key) {
+        return Ok(None);
+    }
+    let create = match route {
+        "/api/session/{thread_key}" => method == Method::POST,
+        "/api/session/{thread_key}/messages"
+        | "/api/session/{thread_key}/execute"
+        | "/api/session/{thread_key}/interrupt"
+        | "/api/session/{thread_key}/events" => false,
+        _ => return Err(denied()),
+    };
+    client.channel_principal(state, key, create).await.map(Some)
 }
 
 async fn http_metrics(req: Request, next: Next) -> Response {
@@ -619,6 +632,7 @@ async fn create_or_get_session(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
     Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
@@ -664,14 +678,22 @@ async fn create_or_get_session(
                         .to_owned(),
                 ));
             }
-            let bound = match runtime.session(&thread_key).await {
-                Ok(session) => session.iron_control_principal,
-                Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
-                Err(error) => return Err(error.into()),
+            let principal = if let Some(Extension(ChannelPrincipal(principal))) = channel {
+                if request.principal.is_some() {
+                    return Err(ApiError::Forbidden(
+                        "Slack channels have a fixed principal".into(),
+                    ));
+                }
+                principal
+            } else {
+                let bound = match runtime.session(&thread_key).await {
+                    Ok(session) => session.iron_control_principal,
+                    Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let attached = client.principals(&state.console_db()?).await?;
+                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?
             };
-            let attached = client.principals(&state.console_db()?).await?;
-            let principal =
-                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
             runtime
                 .create_or_get_session_with_principal_and_as_of(
                     &thread_key,
@@ -918,7 +940,12 @@ async fn append_messages(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     for message in &mut request.messages {
-        sanitize_requester_metadata(caller.class(), &mut message.metadata);
+        if caller.class() == CallerClass::ApiClient && thread_key.as_str().starts_with("slack:") {
+            message.metadata =
+                api_client_metadata(caller.identity(), Some(message.metadata.take()));
+        } else {
+            sanitize_requester_metadata(caller.class(), &mut message.metadata);
+        }
     }
     let outcome = state
         .runtime()?
@@ -945,7 +972,9 @@ async fn execute_session(
         sanitize_requester_metadata(caller.class(), fields);
     }
     if let Some(Extension(client)) = api_client {
-        admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
+        if client.owns_thread_key(&thread_key) {
+            admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
+        }
         metadata = Some(api_client_metadata(client.client_id(), metadata));
     }
     SessionTarget::from_thread_key(&thread_key)
@@ -1328,6 +1357,8 @@ async fn stream_events(
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
     SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let after_event_id = query.after_event_id.unwrap_or(0);
+    let access_ended = (caller.class() == CallerClass::ApiClient)
+        .then(|| api_client_read_access_ended(state, caller, thread_key.clone()));
     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
     // byte: the framing is already the api-rs framing.
     if let Some(body) = runtime
@@ -1335,8 +1366,7 @@ async fn stream_events(
         .await?
     {
         let body = body.map(|chunk| chunk.map_err(std::io::Error::other));
-        let body = if caller.class() == CallerClass::ApiClient {
-            let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
+        let body = if let Some(ended) = access_ended {
             end_body_when(body, ended).boxed()
         } else {
             body.boxed()
@@ -1372,8 +1402,7 @@ async fn stream_events(
     });
     // An API client's access is checked per request; an open stream re-checks
     // it so revocation and token expiry also end long-lived streams.
-    let stream = if caller.class() == CallerClass::ApiClient {
-        let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
+    let stream = if let Some(ended) = access_ended {
         end_events_when(stream, ended).boxed()
     } else {
         stream.boxed()

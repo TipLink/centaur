@@ -12,7 +12,8 @@ use crate::model::{
 };
 use crate::write;
 
-const CLIENT_COLUMNS: &str = "id, name, scopes, disabled_at, created_at, updated_at";
+const CLIENT_COLUMNS: &str =
+    "id, name, scopes, allowed_thread_prefixes, disabled_at, created_at, updated_at";
 
 /// An API client row without its principal links.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -21,6 +22,7 @@ pub struct ApiClientRow {
     pub name: String,
     #[sqlx(json)]
     pub scopes: Vec<String>,
+    pub allowed_thread_prefixes: Vec<String>,
     pub disabled_at: Option<PrimitiveDateTime>,
     pub created_at: PrimitiveDateTime,
     pub updated_at: PrimitiveDateTime,
@@ -128,19 +130,28 @@ pub async fn create_api_client(
     pool: &PgPool,
     name: &str,
     scopes: &[String],
+    allowed_thread_prefixes: &[String],
     created_by: i64,
     secret_digest: &str,
     principal_id: Option<i64>,
 ) -> Result<i64> {
+    crate::validate_thread_prefixes(allowed_thread_prefixes)?;
     let mut transaction = pool.begin().await?;
     let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(write::insert_returning_sql(
         ApiClientModel::TABLE,
-        &["name", "secret_digest", "scopes", "created_by_id"],
+        &[
+            "name",
+            "secret_digest",
+            "scopes",
+            "allowed_thread_prefixes",
+            "created_by_id",
+        ],
         "id",
     )))
     .bind(name)
     .bind(secret_digest)
     .bind(Json(scopes))
+    .bind(allowed_thread_prefixes)
     .bind(created_by)
     .fetch_one(&mut *transaction)
     .await?;
@@ -164,13 +175,21 @@ pub async fn create_api_client(
 pub async fn update_api_client(
     pool: &PgPool,
     id: i64,
-    name: &str,
-    scopes: &[String],
+    name: Option<&str>,
+    scopes: Option<&[String]>,
+    allowed_thread_prefixes: Option<&[String]>,
 ) -> Result<()> {
-    let sql = write::update_sql(ApiClientModel::TABLE, &["name", "scopes"]);
-    sqlx::query(sqlx::AssertSqlSafe(sql))
+    if let Some(prefixes) = allowed_thread_prefixes {
+        crate::validate_thread_prefixes(prefixes)?;
+    }
+    // An unrelated PATCH must not restore a concurrently revoked grant.
+    sqlx::query(
+        "UPDATE api_clients SET name = COALESCE($1, name), scopes = COALESCE($2, scopes), \
+         allowed_thread_prefixes = COALESCE($3, allowed_thread_prefixes), updated_at = now() WHERE id = $4",
+    )
         .bind(name)
-        .bind(Json(scopes))
+        .bind(scopes.map(Json))
+        .bind(allowed_thread_prefixes)
         .bind(id)
         .execute(pool)
         .await?;

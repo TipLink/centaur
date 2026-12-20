@@ -394,9 +394,19 @@ async fn reads_api_clients_and_their_principals() {
             name: fixture.name("client"),
             secret_digest: fixture.name("digest"),
             scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
+            allowed_thread_prefixes: vec![],
             disabled: true,
         })
     );
+    sqlx::query("UPDATE api_clients SET allowed_thread_prefixes = ARRAY['slack:'] WHERE id = $1")
+        .bind(client)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        find_api_client(&fixture.pool, client).await,
+        Err(centaur_console_db::Error::InvalidData(_))
+    ));
     assert_eq!(
         find_api_client(&fixture.pool, i64::MAX).await.unwrap(),
         None

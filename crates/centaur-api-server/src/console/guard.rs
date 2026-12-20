@@ -300,7 +300,7 @@ async fn authorize_bearer(
                 )
                 .into_response();
             }
-            return finish(request, next, required, *caller).await;
+            return finish(&guard.state, request, next, required, *caller).await;
         }
         Ok(SandboxAuthentication::Invalid) => {
             record_outcome("principal", "unauthorized");
@@ -337,7 +337,7 @@ async fn authorize_bearer(
                         None,
                     );
                     caller.attach_bearer_api_key(key_id, owner);
-                    return finish(request, next, required, caller).await;
+                    return finish(&guard.state, request, next, required, caller).await;
                 }
                 Ok(None) => {}
                 Err(error) => return ApiError::Internal(error.to_string()).into_response(),
@@ -363,7 +363,7 @@ async fn authorize_bearer(
                     }
                 }
             }
-            finish(request, next, required, caller).await
+            finish(&guard.state, request, next, required, caller).await
         }
         Err(ApiError::Internal(message)) => ApiError::Internal(message).into_response(),
         Err(_) => {
@@ -461,6 +461,7 @@ pub(crate) fn console_capabilities(user: &ConsoleUser) -> Vec<Capability> {
 /// Runs the caller-specific restrictions that are not a route capability, then
 /// enforces the route's capability.
 async fn finish(
+    state: &AppState,
     mut request: Request,
     next: Next,
     required: Capability,
@@ -474,6 +475,29 @@ async fn finish(
     let route = matched_route(&request);
     let thread_key = crate::routes::session_thread_key_from_request(&request);
 
+    if let Some(client) = request
+        .extensions()
+        .get::<crate::api_clients::ApiClientContext>()
+    {
+        match crate::routes::authorize_api_client_session(
+            state,
+            client,
+            request.method(),
+            &route,
+            thread_key.as_ref(),
+        )
+        .await
+        {
+            Ok(Some(principal)) => {
+                request.extensions_mut().insert(principal);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                record_outcome("api_client", "forbidden");
+                return error.into_response();
+            }
+        }
+    }
     if let Some(prefixes) = caller.platform_prefixes()
         && route.starts_with("/api/session/")
         && let Some(thread_key) = thread_key.clone()
@@ -483,17 +507,6 @@ async fn finish(
         return ApiError::Forbidden("caller is not authorized for this session".to_owned())
             .into_response();
     }
-    if caller.class() == CallerClass::ApiClient
-        && let Some(client) = request
-            .extensions()
-            .get::<crate::api_clients::ApiClientContext>()
-        && !crate::routes::api_client_may_touch(client, &route, thread_key)
-    {
-        record_outcome("api_client", "forbidden");
-        return ApiError::Forbidden("caller is not authorized for this session".to_owned())
-            .into_response();
-    }
-
     record_outcome(caller.class().as_str(), "authorized");
     if let Some(user) = caller.console_user().cloned() {
         request.extensions_mut().insert(user);

@@ -4,7 +4,7 @@
 //! may run sessions as. api-rs exchanges the client id and secret for a
 //! short-lived access token (OAuth 2.0 `client_credentials`), re-reads the
 //! client on every request so disabling it takes effect immediately, and
-//! confines it to the `api:<client id>:` thread-key namespace.
+//! limits it to its own namespace and explicitly granted Slack channels.
 
 use std::{
     convert::Infallible,
@@ -25,6 +25,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_console_db::{ApiClient, ApiClientPrincipal, decode_oid, oid};
 use centaur_session_core::ThreadKey;
+use centaur_session_runtime::SessionRuntimeError;
+use centaur_session_sqlx::SessionStoreError;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,7 +43,11 @@ use crate::{
 
 const API_CLIENT_OID_PREFIX: &str = "acl";
 /// How often an open event stream re-checks the API client reading it.
-const EVENT_STREAM_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+const EVENT_STREAM_RECHECK_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(30)
+};
 const PRINCIPAL_OID_PREFIX: &str = "prn";
 
 /// The client a request authenticated as, after its live record was checked.
@@ -49,10 +55,16 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
 pub(crate) struct ApiClientContext {
     id: i64,
     client_id: String,
+    allowed_thread_prefixes: Vec<String>,
 }
 
+/// A channel grant fixes the session principal independently of the client's
+/// attached principals.
+#[derive(Clone)]
+pub(crate) struct ChannelPrincipal(pub String);
+
 impl ApiClientContext {
-    /// Every thread key this client may touch starts with this prefix.
+    /// The client's own namespace.
     pub(crate) fn thread_key_prefix(&self) -> String {
         thread_key_prefix(&self.client_id)
     }
@@ -63,6 +75,46 @@ impl ApiClientContext {
             .as_str()
             .strip_prefix(self.thread_key_prefix().as_str())
             .is_some_and(|rest| !rest.is_empty())
+    }
+
+    fn allows_channel(&self, key: &ThreadKey) -> bool {
+        self.allowed_thread_prefixes.iter().any(|prefix| {
+            key.as_str().strip_prefix(prefix).is_some_and(|ts| {
+                centaur_console_db::validation::rules::matches(r"\A[0-9]+\.[0-9]+\z", ts)
+            })
+        })
+    }
+
+    /// Recheck the public channel and the immutable stored binding on every
+    /// route. Only a create may proceed without an existing session.
+    pub(crate) async fn channel_principal(
+        &self,
+        state: &AppState,
+        key: &ThreadKey,
+        create: bool,
+    ) -> Result<ChannelPrincipal, ApiError> {
+        let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
+        if !self.allows_channel(key) {
+            return Err(denied());
+        }
+        let channel = centaur_iron_control::derive_principal(key.as_str(), None, None)
+            .map_err(|_| denied())?;
+        let id = centaur_console_db::api_client_channel_principal(
+            &state.console_db()?,
+            channel.slack_team_id.as_deref().ok_or_else(denied)?,
+            channel.slack_channel_id.as_deref().ok_or_else(denied)?,
+            &channel.foreign_id,
+        )
+        .await?
+        .ok_or_else(denied)?;
+        let principal = oid(PRINCIPAL_OID_PREFIX, id);
+        match state.runtime()?.session(key).await {
+            Ok(session) if session.iron_control_principal.as_deref() == Some(&principal) => {}
+            Ok(_) => return Err(denied()),
+            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(ChannelPrincipal(principal))
     }
 
     pub(crate) fn client_id(&self) -> &str {
@@ -114,14 +166,19 @@ pub(crate) async fn refresh_api_client(
     Ok(ApiClientContext {
         id: client.id,
         client_id: caller.identity().to_owned(),
+        allowed_thread_prefixes: client.allowed_thread_prefixes,
     })
 }
 
 /// Resolves once the API client behind `caller` may no longer read session
 /// events: its token expired, or the client was disabled, deleted, or lost
-/// `sessions:read`, or its secret was rotated. A failed lookup leaves access
-/// as it was until the next check.
-pub(crate) async fn api_client_read_access_ended(pool: PgPool, caller: AuthenticatedCaller) {
+/// `sessions:read`, its channel grant ended, or its secret was rotated.
+pub(crate) async fn api_client_read_access_ended(
+    state: AppState,
+    caller: AuthenticatedCaller,
+    key: ThreadKey,
+) {
+    let Ok(pool) = state.console_db() else { return };
     let Some(expires_at) = caller.api_client_token().map(|token| token.expires_at) else {
         return;
     };
@@ -133,10 +190,19 @@ pub(crate) async fn api_client_read_access_ended(pool: PgPool, caller: Authentic
         tokio::time::sleep(EVENT_STREAM_RECHECK_INTERVAL.min(Duration::from_secs(remaining))).await;
         let mut refreshed = caller.clone();
         match refresh_api_client(&pool, &mut refreshed).await {
-            Ok(_) if refreshed.has_capability(Capability::SessionsRead) => {}
+            Ok(client) if refreshed.has_capability(Capability::SessionsRead) => {
+                if !client.owns_thread_key(&key)
+                    && client.channel_principal(&state, &key, false).await.is_err()
+                {
+                    return;
+                }
+            }
             Ok(_) | Err(ApiError::Unauthorized(_)) => return,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to re-check API client on an event stream");
+                if key.as_str().starts_with("slack:") {
+                    return;
+                }
             }
         }
     }
@@ -525,6 +591,7 @@ mod tests {
         let client = ApiClientContext {
             id: 1,
             client_id: "acl_abc".to_owned(),
+            allowed_thread_prefixes: vec!["slack:T1:C1:".to_owned()],
         };
         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
 
@@ -540,23 +607,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clients_release_only_sandboxes_of_their_own_sessions() {
+    #[tokio::test]
+    async fn clients_release_only_sandboxes_of_their_own_sessions() {
         let client = ApiClientContext {
             id: 1,
             client_id: "acl_abc".to_owned(),
+            allowed_thread_prefixes: vec!["slack:T1:C1:".to_owned()],
         };
-        let may_release = |key: &str| {
-            crate::routes::api_client_may_touch(
+        let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
+        let may_release = async |key: &str| {
+            crate::routes::authorize_api_client_session(
+                &state,
                 &client,
+                &axum::http::Method::DELETE,
                 "/api/session/{thread_key}/sandbox",
-                Some(ThreadKey::parse(key).unwrap()),
+                Some(&ThreadKey::parse(key).unwrap()),
             )
+            .await
+            .is_ok()
         };
 
-        assert!(may_release("api:acl_abc:eval-1"));
-        assert!(!may_release("api:acl_other:eval-1"));
-        assert!(!may_release("slack:T1:C1:1.2"));
+        assert!(may_release("api:acl_abc:eval-1").await);
+        assert!(!may_release("api:acl_other:eval-1").await);
+        assert!(!may_release("slack:T1:C1:1.2").await);
     }
 
     #[test]

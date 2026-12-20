@@ -162,6 +162,7 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
         &fixture.pool,
         &fixture.name("client"),
         &["sessions:read".to_owned()],
+        &["slack:T123:C_GENERAL:".to_owned()],
         fixture.admin,
         &digest,
         Some(principal),
@@ -172,20 +173,40 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
     let client = api_client(&fixture.pool, id).await.unwrap().unwrap();
     assert_eq!(client.client.name, fixture.name("client"));
     assert_eq!(client.client.scopes, ["sessions:read"]);
+    assert_eq!(
+        client.client.allowed_thread_prefixes,
+        ["slack:T123:C_GENERAL:"]
+    );
     assert_eq!(client.links.len(), 1);
     assert!(client.links[0].default);
 
     update_api_client(
         &fixture.pool,
         id,
-        &fixture.name("renamed"),
-        &["sessions:read".to_owned(), "sessions:write".to_owned()],
+        Some(&fixture.name("renamed")),
+        Some(&["sessions:read".to_owned(), "sessions:write".to_owned()]),
+        None,
     )
     .await
     .unwrap();
     let renamed = api_client(&fixture.pool, id).await.unwrap().unwrap();
     assert_eq!(renamed.client.name, fixture.name("renamed"));
     assert_eq!(renamed.client.scopes.len(), 2);
+    assert_eq!(
+        renamed.client.allowed_thread_prefixes,
+        client.client.allowed_thread_prefixes
+    );
+    update_api_client(&fixture.pool, id, None, None, Some(&[]))
+        .await
+        .unwrap();
+    assert!(
+        centaur_console_db::find_api_client(&fixture.pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed_thread_prefixes
+            .is_empty()
+    );
 
     let rotated = format!("{:064x}", rand::random::<u128>());
     rotate_api_client_secret(&fixture.pool, id, &rotated)
