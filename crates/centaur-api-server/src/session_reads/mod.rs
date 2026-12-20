@@ -52,7 +52,9 @@ fn author(fields: &Value) -> Value {
     let display = fields
         .get("slack_display_name")
         .or_else(|| fields.get("user_name"));
-    let user = fields.get("slack_user_id");
+    let user = fields
+        .get("slack_user_id")
+        .or_else(|| fields.get("user_id"));
     let principal = fields.get("principal_id");
     if display.is_none() && user.is_none() && principal.is_none() {
         return Value::Null;
@@ -90,6 +92,7 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
         "participants": participants,
         "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
         "active_turn_owner": author(&fields("active_turn_owner")?),
+        "last_event_id": row.try_get::<i64, _>("last_event_id")?,
         "last_activity_at": timestamp(&row,"last_activity_at")?,
         "created_at": timestamp(&row,"created_at")?,
         "message_count": row.try_get::<i64, _>("message_count")?,
@@ -102,7 +105,11 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
     }))
 }
 
-async fn reader(state: &AppState, email: Option<&str>) -> Result<SessionReader, ApiError> {
+async fn reader(
+    state: &AppState,
+    email: Option<&str>,
+    channels: &[ChannelPrincipal],
+) -> Result<SessionReader, ApiError> {
     let Some(email) = email.map(str::trim) else {
         return Ok(SessionReader::default());
     };
@@ -112,12 +119,50 @@ async fn reader(state: &AppState, email: Option<&str>) -> Result<SessionReader, 
     ) {
         return Err(invalid());
     }
-    Ok(session_reader(&state.console_db()?, email).await?)
+    let mut user = session_reader(&state.console_db()?, email).await?;
+    if !user.has_slack_identity
+        && let Some(email) = user.email.as_deref()
+        && let Some(team) = channels.first().and_then(|c| c.channel["team_id"].as_str())
+        && channels.iter().all(|c| c.channel["team_id"] == team)
+        && let Some(id) = crate::slack_proxy::slack_reader_id(team, email).await
+    {
+        user.team_id = Some(team.to_owned());
+        user.subject = Some(id);
+    }
+    Ok(user)
+}
+
+fn resolved_user(user: &SessionReader) -> Value {
+    let principal = user.principal_id.map(|id| oid("prn", id));
+    if user.subject.is_none() && principal.is_none() {
+        return Value::Null;
+    }
+    json!({"slack_team_id":user.team_id,"slack_user_id":user.subject,"principal_id":principal})
+}
+
+// PostgreSQL resolves relation names before planning even unreachable branches.
+async fn has_brain(conn: &mut PgConnection) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_regclass('nanocode.log_turns') IS NOT NULL
+            AND to_regclass('nanocode.thread_sessions') IS NOT NULL",
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+macro_rules! with_brain {
+    ($available:expr, $($sql:expr),+) => {
+        if $available {
+            concat!(include_str!("brain.sql"), $($sql),+)
+        } else {
+            concat!(include_str!("no_brain.sql"), $($sql),+)
+        }
+    };
 }
 
 async fn summaries(
     conn: &mut PgConnection,
-    user: SessionReader,
+    user: &SessionReader,
     client: &ApiClientContext,
     channels: &[ChannelPrincipal],
     key: Option<&str>,
@@ -128,12 +173,17 @@ async fn summaries(
         .principal_id
         .map(|id| oid("prn", id))
         .into_iter()
-        .chain(user.foreign_id)
+        .chain(user.foreign_id.clone())
         .collect();
     let grants = Value::Object(
         channels
             .iter()
-            .map(|c| (c.principal.clone(), c.channel.clone()))
+            .map(|c| {
+                (
+                    c.principal.clone(),
+                    json!({"channel":c.channel,"teamless":c.teamless}),
+                )
+            })
             .collect(),
     );
     let cursor = query
@@ -150,18 +200,20 @@ async fn summaries(
         })
         .transpose()?;
     let (date, after) = cursor.unzip();
-    sqlx::query(concat!(
+    sqlx::query(with_brain!(
+        has_brain(conn).await?,
+        include_str!("summaries.sql"),
         include_str!("public_messages.sql"),
-        include_str!("summaries.sql")
+        include_str!("page.sql")
     ))
     .bind(grants)
     .bind(client.thread_key_prefix())
     .bind(key)
     .bind(&query.view)
-    .bind(user.team_id)
-    .bind(user.subject)
+    .bind(&user.team_id)
+    .bind(&user.subject)
     .bind(principals)
-    .bind(user.email)
+    .bind(&user.email)
     .bind(query.active_within_hours.unwrap_or(168))
     .bind(date)
     .bind(after)
@@ -187,11 +239,11 @@ pub(crate) async fn list(
     {
         return Err(invalid());
     }
-    let user = reader(&state, query.user_email.as_deref()).await?;
     let channels = client.channels(&state.console_db()?, None).await?;
+    let user = reader(&state, query.user_email.as_deref(), &channels).await?;
     let mut rows = summaries(
         &mut *state.pool()?.acquire().await?,
-        user,
+        &user,
         &client,
         &channels,
         None,
@@ -210,6 +262,7 @@ pub(crate) async fn list(
         None
     };
     Ok(Json(json!({
+        "resolved_user":resolved_user(&user),
         "view": query.view,
         "eligible_channel_count": channels.len(),
         "sessions": rows,
@@ -229,8 +282,8 @@ pub(crate) async fn transcript(
     if !(1..=200).contains(&limit) {
         return Err(invalid());
     }
-    let user = reader(&state, query.user_email.as_deref()).await?;
     let channels = channel.map(|Extension(c)| c);
+    let user = reader(&state, query.user_email.as_deref(), channels.as_slice()).await?;
     let filter = ListQuery {
         view: "single".into(),
         user_email: None,
@@ -244,7 +297,7 @@ pub(crate) async fn transcript(
         .await?;
     let session = summaries(
         &mut tx,
-        user,
+        &user,
         &client,
         channels.as_slice(),
         Some(&key),
@@ -254,13 +307,9 @@ pub(crate) async fn transcript(
     .await?
     .pop()
     .ok_or_else(|| ApiError::NotFound("session not found".into()))?;
-    let watermark: i64 = sqlx::query_scalar(
-        "SELECT coalesce(max(event_id),0) FROM session_events WHERE thread_key=$1",
-    )
-    .bind(&key)
-    .fetch_one(&mut *tx)
-    .await?;
-    let mut rows = sqlx::query(concat!(
+    let mut rows = sqlx::query(with_brain!(
+        has_brain(&mut tx).await?,
+        "page AS (SELECT thread_key,harness_type,updated_at FROM sessions WHERE thread_key=$1),",
         include_str!("public_messages.sql"),
         include_str!("transcript.sql")
     ))
@@ -294,7 +343,8 @@ pub(crate) async fn transcript(
     Ok(Json(json!({
         "session": session,
         "messages": messages,
-        "last_event_id": watermark,
+        "resolved_user":resolved_user(&user),
+        "last_event_id": session["last_event_id"],
         "has_more": more,
         "next_cursor": next,
     })))

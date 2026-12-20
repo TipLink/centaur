@@ -278,7 +278,11 @@ mod tests {
         let mut keys = vec![];
         for n in 1..=4 {
             let cid = format!("C00{n}");
-            let key = format!("slack:T12345678:{cid}:1.2");
+            let key = if n == 1 {
+                format!("slack:{cid}:1.2")
+            } else {
+                format!("slack:T12345678:{cid}:1.2")
+            };
             let pid: i64 = sqlx::query_scalar(
                 "INSERT INTO principals(kind,foreign_id,slack_team_id,slack_channel_id,
                                         created_by_id,created_at,updated_at)
@@ -315,7 +319,7 @@ mod tests {
             )
             .bind(&key)
             .bind(json!([
-                {"type":"text","text":"# Requester Context\n\nPRIVATE <@U12345678>"},
+                {"type":"text","text":if n==3 {"Slack requester identity PRIVATE"} else {"# Requester Context\n\nPRIVATE <@U12345678>"}},
                 {"type":"text","text":if n == 3 { "hello <@U12345678>" } else { "hello" }},
                 {"type":"tool_result","text":"PRIVATE"}
             ]))
@@ -529,11 +533,125 @@ mod tests {
         let (user, keys) = discovery_channels(&pool, db, admin).await;
         let my = "view=my&user_email=Reader%40example.org";
         assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
+        let short = "slack:C002:1700000000.000123";
+        sqlx::query(
+            "INSERT INTO sessions(thread_key,harness_type,status,iron_control_principal)
+            SELECT $1,'claudecode','idle',iron_control_principal FROM sessions WHERE thread_key=$2",
+        )
+        .bind(short)
+        .bind(&keys[1])
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE principals SET foreign_id='slack-channel-c002' WHERE foreign_id='slack-channel-t12345678-c002'")
+            .execute(&pool).await.unwrap();
+        let scoped = ["slack:T12345678:C002:".to_owned()];
+        sqlx::query("UPDATE api_clients SET allowed_thread_prefixes=$1 WHERE id=$2")
+            .bind(&scoped)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for k in [short, keys[1].as_str()] {
+            call(&read, k, "", None, ok).await;
+            call(&read, k, "/transcript", None, ok).await;
+        }
+        assert_eq!(
+            list(&read, all, ok).await["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // An active Console reader without an identity can use the bot's
+        // workspace lookup. Both endpoints expose the same verified IDs.
+        sqlx::query(
+            "INSERT INTO users(email,status,created_at,updated_at)
+                    VALUES ('lookup@example.org','active',now(),now())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lookup = axum::Router::new().route(
+            "/users.lookupByEmail",
+            axum::routing::post(|| async {
+                axum::Json(
+                    json!({"ok":true,"user":{"id":"U12345678","team_id":"T12345678",
+                "deleted":false,"is_bot":false,"is_restricted":false,"is_ultra_restricted":false}}),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move { axum::serve(listener, lookup).await.unwrap() });
+        crate::slack_proxy::READER_TEST_URL
+            .scope(url, async {
+                let found = list(&read, "view=my&user_email=lookup%40example.org", ok).await;
+                assert_eq!(found["sessions"][0]["thread_key"], keys[1]);
+                assert_eq!(found["resolved_user"]["slack_user_id"], "U12345678");
+                let resp = call(
+                    &read,
+                    &keys[1],
+                    "/transcript?user_email=lookup%40example.org",
+                    None,
+                    ok,
+                )
+                .await;
+                let transcript: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                        .unwrap();
+                assert_eq!(transcript["resolved_user"], found["resolved_user"]);
+                assert!(!transcript.to_string().contains("lookup@example.org"));
+            })
+            .await;
+        mock.abort();
+        call(&read, "slack:C0020:1.2", "", None, forbidden).await;
+        sqlx::query("INSERT INTO slack_bot_channels(team_id,channel_id,name,bot_user_id,private,active,archived,is_member,ext_shared,created_at,updated_at,last_seen_at)
+            VALUES ('TOTHER','C002','other','UBOT',false,true,false,true,false,now(),now(),now())").execute(&pool).await.unwrap();
+        // A team-qualified grant disambiguates the short key. Broaden
+        // discovery while streaming and the same key must fail closed.
+        let mut stream = call(&read, short, "/events", None, ok)
+            .await
+            .into_body()
+            .into_data_stream();
         sqlx::query("UPDATE api_clients SET allow_joined_public_slack_channels=true WHERE id=$1")
             .bind(id)
             .execute(&pool)
             .await
             .unwrap();
+        call(&read, short, "", None, forbidden).await;
+        call(&read, &keys[1], "", None, ok).await;
+        assert!(
+            !list(&read, all, ok).await["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["thread_key"] == short)
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&end).contains("session.stream_error"));
+        sqlx::query("DELETE FROM slack_bot_channels WHERE team_id='TOTHER' AND channel_id='C002'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET iron_control_principal=$1 WHERE thread_key=$2")
+            .bind(&channel)
+            .bind(short)
+            .execute(db)
+            .await
+            .unwrap();
+        call(&read, short, "/transcript", None, forbidden).await;
+        sqlx::query("UPDATE api_clients SET allowed_thread_prefixes=$1 WHERE id=$2")
+            .bind(&prefixes)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
         for denied in [
             "slack:T12345678:D001:1.2",
             "slack:T12345678:G001:1.2",
@@ -551,6 +669,154 @@ mod tests {
                 .bind(denied).bind(&channel).bind(&keys[0]).execute(db).await.unwrap();
             call(&read, denied, "/transcript", None, forbidden).await;
         }
+        let history_for = async |key: &str| {
+            let resp = call(
+                &read,
+                key,
+                "/transcript?user_email=reader%40example.org",
+                None,
+                ok,
+            )
+            .await;
+            serde_json::from_slice::<Value>(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap()
+        };
+        let nano = &keys[0];
+        let sandbox = &keys[1];
+        sqlx::query("UPDATE sessions SET harness_type=CASE WHEN thread_key=$1 THEN 'nanocode' ELSE 'claudecode' END WHERE thread_key IN ($1,$2)")
+            .bind(nano).bind(sandbox).execute(db).await.unwrap();
+        sqlx::raw_sql(r#"
+            CREATE SCHEMA nanocode;
+            CREATE TABLE nanocode.thread_sessions(thread_key text PRIMARY KEY,session_id text UNIQUE);
+            CREATE TABLE nanocode.log_turns(scope text,request_id text,status text,metadata text,
+                result text,first_seq bigint,last_seq bigint,tail text,tail_last bigint,PRIMARY KEY(scope,request_id));
+            INSERT INTO nanocode.log_turns VALUES
+              ('scope','done','completed','{}','{"ok":{"message":"Brain answer"}}',1,7,'[7,1893456000000,"done",{}]',7),
+              ('scope','live','running','{"public_input":{"payload":{"slack_user_id":"U12345678"}},"tool_token":"PRIVATE"}',
+               NULL,8,NULL,E'[8,1893456001000,"live",{}]\n[9,1893456002000,"live",{}]\n',9);
+        "#).execute(db).await.unwrap();
+        sqlx::query("INSERT INTO nanocode.thread_sessions VALUES ($1,'scope')")
+            .bind(nano)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_executions(execution_id,thread_key,status) VALUES ('old',$1,'completed')")
+            .bind(sandbox).execute(db).await.unwrap();
+        sqlx::query(
+            r#"INSERT INTO session_events(thread_key,execution_id,event_type,payload)
+            VALUES ($1,'old','session.execution_completed','{"result_text":"Sandbox answer"}')"#,
+        )
+        .bind(sandbox)
+        .execute(db)
+        .await
+        .unwrap();
+        let found = list(&read, my, ok).await;
+        let by_key = |key: &str| {
+            found["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["thread_key"] == key)
+                .unwrap()
+        };
+        let brain = history_for(nano).await;
+        let claude = history_for(sandbox).await;
+        let header = history_for(&keys[2]).await;
+        assert_eq!(brain["session"]["status"], "running");
+        assert_eq!(brain["last_event_id"], 9 * 64 + 63);
+        assert_eq!(brain["messages"][1]["text"], "Brain answer");
+        assert_eq!(by_key(sandbox)["preview"], "Sandbox answer");
+        assert_eq!(header["messages"][0]["text"], "hello <@U12345678>");
+        assert_eq!(found["resolved_user"]["slack_user_id"], "U12345678");
+        assert_eq!(brain["session"], *by_key(nano));
+        assert_eq!(brain["session"]["active_execution_id"], "live");
+        assert_eq!(
+            brain["session"]["active_turn_owner"]["slack_user_id"],
+            "U12345678"
+        );
+        assert_eq!(brain["session"]["last_activity_at"], "2030-01-01T00:00:02Z");
+        assert_eq!(brain["session"]["preview"], "Brain answer");
+        assert_eq!(
+            brain["resolved_user"],
+            json!({"slack_team_id":"T12345678","slack_user_id":"U12345678","principal_id":null})
+        );
+        assert_eq!(claude["messages"][1]["text"], "Sandbox answer");
+        assert_eq!(claude["last_event_id"], by_key(sandbox)["last_event_id"]);
+        assert_eq!(by_key(&keys[2])["preview"], "hello <@U12345678>");
+        assert!(!found.to_string().contains("PRIVATE"));
+        assert!(!brain.to_string().contains("PRIVATE"));
+        sqlx::query(r#"UPDATE nanocode.log_turns SET metadata='{"caller":{"Slack":{"user":"U22345678","team":"T12345678"}}}'
+                      WHERE request_id='live'"#).execute(db).await.unwrap();
+        assert_eq!(
+            history_for(nano).await["session"]["active_turn_owner"]["slack_user_id"],
+            "U22345678"
+        );
+        for (key, body) in [(nano, "Brain answer"), (sandbox, "Sandbox answer")] {
+            sqlx::query(
+                "INSERT INTO session_messages(message_id,thread_key,role,parts)
+                VALUES ('reply-'||$1,$1,'assistant',$2)",
+            )
+            .bind(key)
+            .bind(json!([{"type":"text","text":body}]))
+            .execute(db)
+            .await
+            .unwrap();
+            assert_eq!(
+                history_for(key).await["messages"].as_array().unwrap().len(),
+                2
+            );
+            if key == nano {
+                // The backfill covers the first reply only, even when the
+                // next turn happens to return exactly the same text.
+                sqlx::query(
+                    r#"UPDATE nanocode.log_turns SET status='completed',last_seq=10,
+                              result='{"ok":{"message":"Brain answer"}}' WHERE request_id='live'"#,
+                )
+                .execute(db)
+                .await
+                .unwrap();
+                let repeated = history_for(nano).await;
+                assert_eq!(repeated["messages"].as_array().unwrap().len(), 3);
+                assert_eq!(repeated["messages"][2]["execution_id"], "live");
+                assert_eq!(repeated["last_event_id"], 10 * 64 + 63);
+            }
+            sqlx::query("DELETE FROM session_messages WHERE thread_key=$1 AND role='assistant'")
+                .bind(key)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "DROP TABLE nanocode.log_turns,nanocode.thread_sessions; DROP SCHEMA nanocode",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM session_executions WHERE execution_id='old' AND thread_key=$1")
+            .bind(sandbox)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM session_events WHERE thread_key=$1")
+            .bind(sandbox)
+            .execute(db)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan=off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan:Vec<String>=sqlx::query_scalar("EXPLAIN SELECT thread_key FROM session_messages
+            WHERE starts_with(thread_key,'slack:') AND public.extract_slack_actor_ids(metadata,parts) && ARRAY['U12345678']")
+            .fetch_all(&mut *tx).await.unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line
+                    .contains("Bitmap Index Scan on idx_session_messages_slack_actors_gin")),
+            "{plan:?}"
+        );
+        tx.rollback().await.unwrap();
         let mine = list(&read, my, ok).await;
         assert_eq!(mine["eligible_channel_count"], 5);
         assert!(!mine.to_string().contains("PRIVATE"));
@@ -692,21 +958,21 @@ mod tests {
                 .len(),
             5
         );
-        let mut watermark = 0i64;
+
         for (kind, phase, text) in [
             ("agentMessage", "commentary", "PRIVATE"),
             ("reasoning", "final_answer", "PRIVATE"),
-            ("agentMessage", "final_answer", "public answer"),
+            ("agentMessage", "final_answer", "PRIVATE"),
             ("commandExecution", "final_answer", "PRIVATE"),
         ] {
             let line = json!({"method":"item/completed","params":{"item":{"type":kind,"phase":phase,"text":text}}});
-            watermark = sqlx::query_scalar(
+            sqlx::query(
                 "INSERT INTO session_events(thread_key,execution_id,event_type,payload)
-                 VALUES ($1,'exe_demo','session.output.line',$2) RETURNING event_id",
+                 VALUES ($1,'exe_demo','session.output.line',$2)",
             )
             .bind(thread)
             .bind(json!(line.to_string()))
-            .fetch_one(db)
+            .execute(db)
             .await
             .unwrap();
         }
@@ -715,6 +981,9 @@ mod tests {
             serde_json::from_slice::<Value>(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
                 .unwrap()
         };
+        let watermark: i64 = sqlx::query_scalar(r#"INSERT INTO session_events(thread_key,execution_id,event_type,payload)
+             VALUES ($1,'exe_demo','session.execution_completed','{"result_text":"public answer"}') RETURNING event_id"#)
+             .bind(thread).fetch_one(db).await.unwrap();
         let transcript = history("/transcript").await;
         assert_eq!(transcript["last_event_id"], watermark);
         assert_eq!(transcript["session"]["status"], "waiting_input");
@@ -769,9 +1038,11 @@ mod tests {
             2
         );
         // The terminal result survives retention of raw output lines.
+        sqlx::query("INSERT INTO session_executions(execution_id,thread_key,status) VALUES ('exe_last',$1,'completed')")
+            .bind(thread).execute(db).await.unwrap();
         sqlx::query(
-            "INSERT INTO session_events(thread_key,event_type,payload)
-                     VALUES ($1,'session.execution_completed',$2)",
+            "INSERT INTO session_events(thread_key,execution_id,event_type,payload)
+                     VALUES ($1,'exe_last','session.execution_completed',$2)",
         )
         .bind(thread)
         .bind(json!({"result_text":"terminal answer","tool_output":"PRIVATE"}))

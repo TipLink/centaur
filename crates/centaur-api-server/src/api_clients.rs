@@ -63,6 +63,7 @@ pub(crate) struct ApiClientContext {
 pub(crate) struct ChannelPrincipal {
     pub principal: String,
     pub channel: Value,
+    pub teamless: bool,
 }
 
 impl ApiClientContext {
@@ -82,7 +83,7 @@ impl ApiClientContext {
     pub(crate) async fn channels(
         &self,
         pool: &PgPool,
-        only: Option<(&str, &str)>,
+        only: Option<(Option<&str>, &str)>,
     ) -> Result<Vec<ChannelPrincipal>, ApiError> {
         let rows = centaur_console_db::api_client_channels(pool, self.id, only).await?;
         Ok(rows
@@ -93,14 +94,18 @@ impl ApiClientContext {
                 // Use the same derivation as ingress, including legacy channel IDs.
                 let key = format!("{prefix}0.0");
                 let canonical = centaur_iron_control::derive_principal(&key, None, None).ok()?;
-                (canonical.foreign_id == row.foreign_id).then(|| ChannelPrincipal {
-                    principal: oid(PRINCIPAL_OID_PREFIX, row.principal_id),
-                    channel: json!({
-                        "team_id": row.team_id,
-                        "channel_id": row.channel_id,
-                        "channel_name": row.name,
-                    }),
-                })
+                let short = format!("slack:{}:0.0", row.channel_id);
+                let legacy = centaur_iron_control::derive_principal(&short, None, None).ok()?;
+                (canonical.foreign_id == row.foreign_id || legacy.foreign_id == row.foreign_id)
+                    .then(|| ChannelPrincipal {
+                        teamless: row.teamless,
+                        principal: oid(PRINCIPAL_OID_PREFIX, row.principal_id),
+                        channel: json!({
+                            "team_id": row.team_id,
+                            "channel_id": row.channel_id,
+                            "channel_name": row.name,
+                        }),
+                    })
             })
             .collect())
     }
@@ -115,24 +120,41 @@ impl ApiClientContext {
     ) -> Result<ChannelPrincipal, ApiError> {
         let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
         let parts: Vec<_> = key.as_str().split(':').collect();
-        let ["slack", team, channel, ts] = parts.as_slice() else {
-            return Err(denied());
+        let (team, channel, ts) = match parts.as_slice() {
+            ["slack", team, channel, ts] => (Some(*team), *channel, *ts),
+            ["slack", channel, ts]
+                if centaur_console_db::validation::rules::matches(r"\AC[A-Z0-9]+\z", channel) =>
+            {
+                (None, *channel, *ts)
+            }
+            _ => return Err(denied()),
         };
         if !centaur_console_db::validation::rules::matches(r"\A[0-9]+\.[0-9]+\z", ts) {
             return Err(denied());
         }
-        let grant = self
+        let mut grants = self
             .channels(&state.console_db()?, Some((team, channel)))
-            .await?
-            .pop()
-            .ok_or_else(denied)?;
-        match state.runtime()?.session(key).await {
-            Ok(session) if session.iron_control_principal.as_deref() == Some(&grant.principal) => {}
-            Ok(_) => return Err(denied()),
-            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {}
-            Err(error) => return Err(error.into()),
+            .await?;
+        if team.is_none() {
+            grants.retain(|grant| grant.teamless);
         }
-        Ok(grant)
+        if grants.is_empty() {
+            return Err(denied());
+        }
+        match state.runtime()?.session(key).await {
+            // A channel may have both the legacy and workspace-qualified
+            // principal. The immutable session binding chooses between them.
+            Ok(session) => grants
+                .into_iter()
+                .find(|grant| session.iron_control_principal.as_deref() == Some(&grant.principal))
+                .ok_or_else(denied),
+            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. }))
+                if create && team.is_some() && grants.len() == 1 =>
+            {
+                Ok(grants.remove(0))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn client_id(&self) -> &str {

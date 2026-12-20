@@ -288,6 +288,9 @@ fn parse_channel(channel: &Value, team: &str) -> Option<RemoteChannel> {
         ]
         .iter()
         .all(|field| channel.get(field).is_none_or(|v| v == false))
+        && channel
+            .get("pending_shared")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
         && channel.get("context_team_id").is_none_or(|v| v == team)
         && ["shared_team_ids", "internal_team_ids"]
             .iter()
@@ -360,6 +363,7 @@ mod tests {
         for (field, value) in [
             ("id", json!("G1")),
             ("is_channel", json!(false)),
+            ("pending_shared", json!(["T2"])),
             ("context_team_id", json!("T2")),
             ("shared_team_ids", json!(["T1", "T2"])),
             ("internal_team_ids", json!(["T2"])),

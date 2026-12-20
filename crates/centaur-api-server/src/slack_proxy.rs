@@ -1538,6 +1538,69 @@ struct SlackFileProxyConfig {
     max_upload_bytes: u64,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static READER_TEST_URL: String;
+}
+
+pub(crate) async fn slack_reader_id(team: &str, email: &str) -> Option<String> {
+    #[cfg(test)]
+    let config = &SlackFileProxyConfig {
+        api_url: READER_TEST_URL.try_with(Clone::clone).ok()?,
+        bot_token: "test-token".into(),
+        max_upload_bytes: 1,
+    };
+    #[cfg(not(test))]
+    let config = slack_proxy_config().ok()?;
+    lookup_reader(config, team, email).await
+}
+
+async fn lookup_reader(config: &SlackFileProxyConfig, team: &str, email: &str) -> Option<String> {
+    type ReaderCache = tokio::sync::Mutex<BTreeMap<(String, String), CachedSlackValue<String>>>;
+    static CACHE: OnceLock<ReaderCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (team.to_owned(), email.to_owned());
+    if let Some(id) = cache
+        .lock()
+        .await
+        .get(&key)
+        .and_then(|v| v.get_if_fresh(Instant::now()))
+    {
+        return Some(id);
+    }
+    let response = slack_api_post_form(
+        http_client(),
+        config,
+        "users.lookupByEmail",
+        &[("email", email.to_owned())],
+    )
+    .await
+    .ok()?;
+    let user = &response["user"];
+    if user["team_id"] != team
+        || ["deleted", "is_restricted", "is_ultra_restricted", "is_bot"]
+            .iter()
+            .any(|field| user[*field] != false)
+    {
+        return None;
+    }
+    let id = user["id"].as_str()?;
+    validate_slack_user_id(id).ok()?;
+    let mut entries = cache.lock().await;
+    let now = Instant::now();
+    entries.retain(|_, entry| now.duration_since(entry.fetched_at) < SLACK_CHANNEL_CACHE_TTL);
+    if entries.len() >= 1024
+        && let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, v)| v.fetched_at)
+            .map(|(k, _)| k.clone())
+    {
+        entries.remove(&oldest);
+    }
+    entries.insert(key, CachedSlackValue::new(now, id.to_owned()));
+    Some(id.to_owned())
+}
+
 fn slack_proxy_config() -> Result<&'static SlackFileProxyConfig, ApiError> {
     static CELL: OnceLock<SlackFileProxyConfig> = OnceLock::new();
     if let Some(config) = CELL.get() {
@@ -2872,6 +2935,65 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lookup_reader_requires_a_local_active_member_and_caches_success() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        #[derive(serde::Deserialize)]
+        struct Lookup {
+            email: String,
+        }
+        let app = axum::Router::new().route(
+            "/users.lookupByEmail",
+            axum::routing::post(move |axum::Form(fields): axum::Form<Lookup>| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let mut user = json!({
+                        "id":"U12345678","team_id":"T12345678","deleted":false,
+                        "is_bot":false,"is_restricted":false,"is_ultra_restricted":false
+                    });
+                    let name = fields.email.split('@').next().unwrap();
+                    if name == "other" {
+                        user["team_id"] = json!("TOTHER");
+                    } else if name != "member" {
+                        user[name] = json!(true);
+                    }
+                    axum::Json(json!({"ok":true,"user":user}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = SlackFileProxyConfig {
+            api_url: format!("http://{address}"),
+            bot_token: "test-token".into(),
+            max_upload_bytes: 1,
+        };
+        for name in [
+            "deleted",
+            "is_bot",
+            "is_restricted",
+            "is_ultra_restricted",
+            "other",
+        ] {
+            assert_eq!(
+                super::lookup_reader(&config, "T12345678", &format!("{name}@example.org")).await,
+                None
+            );
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                super::lookup_reader(&config, "T12345678", "member@example.org")
+                    .await
+                    .as_deref(),
+                Some("U12345678")
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 6);
         server.abort();
     }
 

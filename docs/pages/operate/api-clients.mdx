@@ -44,7 +44,10 @@ An admin can set `allowed_thread_prefixes` when creating a client or send
 
 Each entry grants access to every thread in one channel, including past events.
 Use the exact workspace and channel IDs with a trailing colon. Send `[]` to
-clear explicit grants. Omitting a field leaves it unchanged.
+clear explicit grants. Omitting a field leaves it unchanged. A workspace-qualified
+grant covers both `slack:T01234567:C01234567:1700000000.000100` and existing
+`slack:C01234567:1700000000.000100` sessions bound to that channel principal.
+A key without a workspace must resolve to one active workspace under the policy.
 
 Set `allow_joined_public_slack_channels` to `true` to include every eligible
 channel. Both grant types honor `excluded_channel_ids` (Slack channel IDs)
@@ -76,10 +79,17 @@ Pass `next_cursor` as `cursor` for another page (default 50, maximum 100).
 
 `GET /api/session/{thread_key}/transcript` returns public text in chronological
 order. Pass `next_cursor` as `before` for older messages (default 100, maximum
-200). Supply `user_email` to populate the user relationship. For sessions
-backed by `session_events`, resume events with `after_event_id` set to the
-initial page's `last_event_id`. History and execution state cover the session
-database. Brain-only turns have a separate event log and cursor.
+200). Resume events with `after_event_id` set to the initial page's
+`last_event_id`. Nanocode uses the Brain turn log and projected event IDs.
+Other harnesses use session executions and completion events. Without Brain
+tables, Nanocode sessions show stored messages and a zero cursor.
+
+Both reads accept `user_email` and return a nullable `resolved_user` containing
+`slack_team_id`, `slack_user_id` and `principal_id`. Use these IDs to identify
+the reader. For active Console users with no Slack identity, api-rs can use
+`users.lookupByEmail` with the configured bot and a single eligible workspace.
+Only active, non-guest human accounts qualify. Successful lookups are cached
+for five minutes.
 
 ## Get an access token
 
