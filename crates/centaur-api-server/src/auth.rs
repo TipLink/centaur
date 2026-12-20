@@ -619,12 +619,6 @@ pub enum ApiAuthConfigError {
 /// out of its own sessions.
 const INGRESS_SPECS: &[IngressSpec] = &[
     IngressSpec {
-        env_var: "FIN_APP_EDGE_API_KEY",
-        identity: "fin-app-edge",
-        platform_prefixes: &["app:", "slack:"],
-        workflow_events: false,
-    },
-    IngressSpec {
         env_var: "SLACKBOT_API_KEY",
         identity: "slackbot",
         platform_prefixes: &["slack:"],
@@ -907,22 +901,6 @@ mod tests {
                 "{thread_key}"
             );
         }
-    }
-
-    #[test]
-    fn app_edge_only_has_session_read_and_write() {
-        let spec = INGRESS_SPECS
-            .iter()
-            .find(|s| s.env_var == "FIN_APP_EDGE_API_KEY")
-            .unwrap();
-        let caller = spec.caller("test".into()).caller;
-        assert_eq!(caller.class(), CallerClass::Ingress);
-        assert_eq!(caller.identity(), "fin-app-edge");
-        assert_eq!(
-            caller.capabilities,
-            BTreeSet::from([Capability::SessionsRead, Capability::SessionsWrite])
-        );
-        assert_eq!(spec.platform_prefixes, ["app:", "slack:"]);
     }
 
     #[test]

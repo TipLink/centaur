@@ -362,18 +362,6 @@ impl ThreadKey {
         })
     }
 
-    /// The personal owner OID of a well-formed `app:user:<oid>:<thread>` key.
-    pub fn app_user_principal(&self) -> Option<&str> {
-        let (oid, thread) = self.as_str().strip_prefix("app:user:")?.split_once(':')?;
-        let suffix = oid.strip_prefix("prn_")?;
-        let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
-        (!suffix.is_empty()
-            && suffix.bytes().all(valid)
-            && !thread.is_empty()
-            && thread.bytes().all(|b| valid(b) || b == b'.'))
-        .then_some(oid)
-    }
-
     /// The named Slack bot slug when this thread key uses the `slack:bot:<slug>:...`
     /// namespace.
     pub fn slack_bot_slug(&self) -> Option<&str> {

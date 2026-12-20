@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/auth.rs b/crates/centaur-api-server/src/auth.rs
-index b26b871f4e9816ef90bf61df0e1995eed8b45f16..28bf3f00316bf130f37295e0c5e665e16486bee8 100644
+index b26b871f4e9816ef90bf61df0e1995eed8b45f16..85995f9d340381ef28debcbb1f08e9003bdbf779 100644
 --- a/crates/centaur-api-server/src/auth.rs
 +++ b/crates/centaur-api-server/src/auth.rs
 @@ -407,22 +407,7 @@ impl ApiAuthConfig {
@@ -63,20 +63,7 @@ index b26b871f4e9816ef90bf61df0e1995eed8b45f16..28bf3f00316bf130f37295e0c5e665e1
      }
  
      /// Enables or disables API clients, overriding the environment.
-@@ -641,6 +618,12 @@ pub enum ApiAuthConfigError {
- /// `/api/session/*` call outside them, so a family missing here locks a bot
- /// out of its own sessions.
- const INGRESS_SPECS: &[IngressSpec] = &[
-+    IngressSpec {
-+        env_var: "FIN_APP_EDGE_API_KEY",
-+        identity: "fin-app-edge",
-+        platform_prefixes: &["app:", "slack:"],
-+        workflow_events: false,
-+    },
-     IngressSpec {
-         env_var: "SLACKBOT_API_KEY",
-         identity: "slackbot",
-@@ -686,6 +669,27 @@ struct IngressSpec {
+@@ -686,6 +663,27 @@ struct IngressSpec {
      workflow_events: bool,
  }
  
@@ -104,262 +91,8 @@ index b26b871f4e9816ef90bf61df0e1995eed8b45f16..28bf3f00316bf130f37295e0c5e665e1
  fn static_caller(
      identity: &str,
      class: CallerClass,
-@@ -905,6 +909,22 @@ mod tests {
-         }
-     }
- 
-+    #[test]
-+    fn app_edge_only_has_session_read_and_write() {
-+        let spec = INGRESS_SPECS
-+            .iter()
-+            .find(|s| s.env_var == "FIN_APP_EDGE_API_KEY")
-+            .unwrap();
-+        let caller = spec.caller("test".into()).caller;
-+        assert_eq!(caller.class(), CallerClass::Ingress);
-+        assert_eq!(caller.identity(), "fin-app-edge");
-+        assert_eq!(
-+            caller.capabilities,
-+            BTreeSet::from([Capability::SessionsRead, Capability::SessionsWrite])
-+        );
-+        assert_eq!(spec.platform_prefixes, ["app:", "slack:"]);
-+    }
-+
-     #[test]
-     fn every_ingress_scopes_itself_to_at_least_one_prefix() {
-         for spec in INGRESS_SPECS {
-diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
-index d0a29c97f703c1a2e69ef17fc0f6ab624f24b12b..5a27ad709391ddc15ceb4131b5dc6910aff01ceb 100644
---- a/crates/centaur-api-server/src/console/guard.rs
-+++ b/crates/centaur-api-server/src/console/guard.rs
-@@ -474,6 +474,12 @@ async fn finish(
-     let route = matched_route(&request);
-     let thread_key = crate::routes::session_thread_key_from_request(&request);
- 
-+    if let Some(key) = &thread_key
-+        && let Err(error) = crate::routes::authorize_session_target(key, &caller)
-+    {
-+        record_outcome(caller.class().as_str(), "forbidden");
-+        return error.into_response();
-+    }
-     if let Some(prefixes) = caller.platform_prefixes()
-         && route.starts_with("/api/session/")
-         && let Some(thread_key) = thread_key.clone()
-diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index e9fac9561afbf4d67d61298c47cb4f376bd9a146..785b83b73951dab84c1b35514cf5b1d3de055006 100644
---- a/crates/centaur-api-server/src/lib.rs
-+++ b/crates/centaur-api-server/src/lib.rs
-@@ -194,6 +194,209 @@ mod tests {
-         Some((store, key))
-     }
- 
-+    async fn edge_request(
-+        app: &axum::Router,
-+        method: Method,
-+        path: &str,
-+        body: Value,
-+    ) -> StatusCode {
-+        app.clone()
-+            .oneshot(
-+                Request::builder()
-+                    .method(method)
-+                    .uri(path)
-+                    .header(header::AUTHORIZATION, "Bearer test-app-edge")
-+                    .header(header::CONTENT_TYPE, "application/json")
-+                    .body(Body::from(body.to_string()))
-+                    .unwrap(),
-+            )
-+            .await
-+            .unwrap()
-+            .status()
-+    }
-+
-+    #[tokio::test]
-+    async fn app_edge_rejects_other_platforms_named_bots_and_privileged_routes() {
-+        let auth = test_auth().with_test_ingress("fin-app-edge", "test-app-edge");
-+        let app = build_router_with_app_state(AppState::unready(auth));
-+        for (method, path) in [
-+            (Method::GET, "/api/session/discord:1:2"),
-+            (Method::GET, "/api/session/github:repo:1"),
-+            (Method::GET, "/api/session/linear:1"),
-+            (Method::GET, "/api/session/teams:1"),
-+            (
-+                Method::GET,
-+                "/api/session/slack%3Abot%3Ahelper%3AT%3AC%3A1/events",
-+            ),
-+            (Method::POST, "/api/session/slack:bot:helper:T:C:1/messages"),
-+            (
-+                Method::POST,
-+                "/api/session/slack:bot:helper:T:C:1/interrupt",
-+            ),
-+            (Method::DELETE, "/api/session/slack:T:C:1/sandbox"),
-+            (Method::POST, "/api/sandboxes/drain"),
-+            (Method::GET, "/api/slack/bots"),
-+            (Method::POST, "/api/workflows/events"),
-+            (Method::GET, "/api/workflows/runs"),
-+        ] {
-+            assert_eq!(
-+                edge_request(&app, method, path, json!({})).await,
-+                StatusCode::FORBIDDEN,
-+                "{path}"
-+            );
-+        }
-+        assert_eq!(
-+            edge_request(&app, Method::GET, "/api/session/slack:T:C:1", json!({})).await,
-+            StatusCode::SERVICE_UNAVAILABLE
-+        );
-+        for key in [
-+            "app:other:prn_a:t",
-+            "app:user:a:t",
-+            "app:user:prn_:t",
-+            "app:user:prn_a.b:t",
-+            "app:user:prn_a:",
-+            "app:user:prn_a:t:x",
-+            "app:user:prn_a:t%2Fx",
-+            "app:user:prn_a:%C3%A9",
-+        ] {
-+            let path = format!("/api/session/{key}/events");
-+            assert_eq!(
-+                edge_request(&app, Method::GET, &path, json!({})).await,
-+                StatusCode::BAD_REQUEST,
-+                "{key}"
-+            );
-+        }
-+    }
-+
-+    #[tokio::test]
-+    async fn app_edge_binds_only_existing_personal_owners_and_preserves_the_speaker() {
-+        use centaur_iron_control::{IronControlClient, SessionRegistrar};
-+        use centaur_session_core::ThreadKey;
-+        let Some((store, _)) = test_session("app").await else {
-+            return;
-+        };
-+        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
-+            return;
-+        };
-+        let console = PgPool::connect(&url).await.unwrap();
-+        let user = centaur_console_db::system_user_id(&console).await.unwrap();
-+        let registrar = SessionRegistrar::new(IronControlClient::new(console.clone()));
-+        let app = build_router_with_iron_control(
-+            store.clone(),
-+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
-+            registrar.clone(),
-+            test_auth().with_test_ingress("fin-app-edge", "test-app-edge"),
-+        );
-+        let principal = async |kind: &str| {
-+            let foreign = format!("app-{}", uuid::Uuid::new_v4());
-+            sqlx::query(
-+                "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
-+                         VALUES ($1, $2, $3, now(), now())",
-+            )
-+            .bind(kind)
-+            .bind(&foreign)
-+            .bind(user)
-+            .execute(&console)
-+            .await
-+            .unwrap();
-+            registrar.get_principal(&foreign).await.unwrap()
-+        };
-+        let bob = principal("console_user").await;
-+        let post =
-+            async |path: &str, body: Value| edge_request(&app, Method::POST, path, body).await;
-+        for kind in [
-+            "console_user",
-+            "user",
-+            "slack_dm",
-+            "slack_channel",
-+            "workflow",
-+        ] {
-+            let owner = principal(kind).await;
-+            let key = ThreadKey::parse(format!("app:user:{}:thread.1-A_b", owner.id)).unwrap();
-+            let path = format!("/api/session/{key}");
-+            let metadata = json!({"requester_principal_foreign_id":owner.foreign_id});
-+            let create = json!({"metadata":metadata});
-+            if matches!(kind, "slack_channel" | "workflow") {
-+                assert_eq!(post(&path, create).await, StatusCode::FORBIDDEN);
-+                assert!(store.get_session(&key).await.is_err());
-+                continue;
-+            }
-+            for (id, expected) in [
-+                (Value::Null, StatusCode::BAD_REQUEST),
-+                (json!(" "), StatusCode::BAD_REQUEST),
-+                (json!("missing"), StatusCode::FORBIDDEN),
-+                (json!(bob.foreign_id), StatusCode::FORBIDDEN),
-+            ] {
-+                assert_eq!(
-+                    post(
-+                        &path,
-+                        json!({"metadata":{"requester_principal_foreign_id":id}})
-+                    )
-+                    .await,
-+                    expected
-+                );
-+            }
-+            assert!(store.get_session(&key).await.is_err());
-+            assert_eq!(post(&path, create.clone()).await, StatusCode::OK);
-+            assert_eq!(
-+                store
-+                    .get_session(&key)
-+                    .await
-+                    .unwrap()
-+                    .iron_control_principal,
-+                Some(owner.id)
-+            );
-+            if kind == "console_user" {
-+                let append = json!({"messages":[{"role":"user","metadata":metadata,"parts":[{"type":"text","text":"hi"}]}]});
-+                assert_eq!(
-+                    post(&format!("{path}/messages"), append).await,
-+                    StatusCode::OK
-+                );
-+                assert_eq!(
-+                    store.list_messages(&key).await.unwrap()[0].metadata,
-+                    metadata
-+                );
-+                assert_eq!(
-+                    post(
-+                        &format!("{path}/execute"),
-+                        json!({"metadata":metadata,"input_lines":["{}"]})
-+                    )
-+                    .await,
-+                    StatusCode::OK
-+                );
-+                assert_eq!(
-+                    store
-+                        .latest_execution_for_thread(&key)
-+                        .await
-+                        .unwrap()
-+                        .unwrap()
-+                        .metadata,
-+                    metadata
-+                );
-+            } else {
-+                store
-+                    .set_iron_control_principal(&key, Some(&bob.id))
-+                    .await
-+                    .unwrap();
-+                let restart = json!({"metadata":metadata,"harness_type":"claudecode","on_harness_conflict":"restart"});
-+                assert_eq!(post(&path, restart).await, StatusCode::CONFLICT);
-+                assert_eq!(
-+                    store.get_session(&key).await.unwrap().harness_type,
-+                    centaur_session_core::HarnessType::Codex
-+                );
-+                assert_eq!(
-+                    store
-+                        .get_session(&key)
-+                        .await
-+                        .unwrap()
-+                        .iron_control_principal
-+                        .as_ref(),
-+                    Some(&bob.id)
-+                );
-+            }
-+        }
-+    }
-+
-     #[tokio::test]
-     async fn append_messages_strips_forged_requester_before_persistence() {
-         let Some((store, key)) = test_session("append").await else {
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d6943afa8317 100644
+index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..4ac0553152dd6f3c406fb84cce7587f6919a0083 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -384,6 +384,8 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -371,44 +104,18 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
          .methods(
              "/api/workflows/runs",
              post(create_workflow_run).get(list_workflow_runs),
-@@ -621,10 +623,8 @@ async fn create_or_get_session(
+@@ -621,9 +623,7 @@ async fn create_or_get_session(
      Json(mut request): Json<CreateSessionRequest>,
  ) -> Result<Json<CreateSessionResponse>, ApiError> {
      let thread_key = ThreadKey::try_from(raw_thread_key)?;
 -    if api_client.is_none()
 -        && let Some(metadata) = &mut request.metadata
 -    {
--        sanitize_requester_metadata(caller.class(), metadata);
 +    if let Some(metadata) = &mut request.metadata {
-+        sanitize_requester_metadata(&caller, metadata);
+         sanitize_requester_metadata(caller.class(), metadata);
      }
      let harness =
-         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
-@@ -689,6 +689,23 @@ async fn create_or_get_session(
-                 "principal is accepted only from API clients".to_owned(),
-             ));
-         }
-+        None if thread_key.app_user_principal().is_some() => {
-+            let foreign_id =
-+                metadata_str(request.metadata.as_ref(), "requester_principal_foreign_id")
-+                    .ok_or_else(|| ApiError::BadRequest("app sessions require a requester".into()))?
-+                    .to_owned();
-+            runtime
-+                .create_or_get_session_with_principal_and_as_of(
-+                    &thread_key,
-+                    harness,
-+                    request.persona_id.as_deref(),
-+                    request.metadata,
-+                    on_harness_conflict,
-+                    Some(&foreign_id),
-+                    as_of.as_deref(),
-+                )
-+                .await?
-+        }
-         None => match target
-             .admit(&state, &caller, &thread_key, request.metadata.as_ref())
-             .await?
-@@ -712,7 +729,7 @@ async fn create_or_get_session(
+@@ -712,7 +712,7 @@ async fn create_or_get_session(
                      };
                      if let Some(bound) = existing_principal.as_deref() {
                          runtime
@@ -417,7 +124,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                                  &thread_key,
                                  HarnessSelection::Explicit(
                                      centaur_session_core::HarnessType::Nanocode,
-@@ -721,6 +738,7 @@ async fn create_or_get_session(
+@@ -721,6 +721,7 @@ async fn create_or_get_session(
                                  request.metadata,
                                  on_harness_conflict,
                                  Some(bound),
@@ -425,7 +132,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                              )
                              .await?
                      } else {
-@@ -732,7 +750,7 @@ async fn create_or_get_session(
+@@ -732,7 +733,7 @@ async fn create_or_get_session(
                          // unapproved DM principal or when DM identity metadata
                          // is unavailable (e.g. Slack Connect / unverified team).
                          match runtime
@@ -434,7 +141,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                                  &thread_key,
                                  HarnessSelection::Explicit(
                                      centaur_session_core::HarnessType::Nanocode,
-@@ -740,6 +758,7 @@ async fn create_or_get_session(
+@@ -740,6 +741,7 @@ async fn create_or_get_session(
                                  None,
                                  request.metadata.clone(),
                                  on_harness_conflict,
@@ -442,7 +149,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                              )
                              .await
                          {
-@@ -749,7 +768,7 @@ async fn create_or_get_session(
+@@ -749,7 +751,7 @@ async fn create_or_get_session(
                                  | centaur_iron_control::IronControlError::PrincipalDerivation(_),
                              )) => {
                                  runtime
@@ -451,7 +158,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                                          &thread_key,
                                          HarnessSelection::Explicit(
                                              centaur_session_core::HarnessType::Nanocode,
-@@ -758,6 +777,7 @@ async fn create_or_get_session(
+@@ -758,6 +760,7 @@ async fn create_or_get_session(
                                          request.metadata,
                                          on_harness_conflict,
                                          Some(admitted.principal_foreign_id()),
@@ -459,7 +166,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                                      )
                                      .await?
                              }
-@@ -766,13 +786,14 @@ async fn create_or_get_session(
+@@ -766,13 +769,14 @@ async fn create_or_get_session(
                      }
                  } else {
                      runtime
@@ -475,16 +182,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
                          )
                          .await?
                  }
-@@ -914,7 +935,7 @@ async fn append_messages(
-     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
-     for message in &mut request.messages {
--        sanitize_requester_metadata(caller.class(), &mut message.metadata);
-+        sanitize_requester_metadata(&caller, &mut message.metadata);
-     }
-     let outcome = state
-         .runtime()?
-@@ -936,16 +957,14 @@ async fn execute_session(
+@@ -936,16 +940,14 @@ async fn execute_session(
  ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
      let thread_key = ThreadKey::try_from(raw_thread_key)?;
      let runtime = state.runtime()?;
@@ -500,7 +198,7 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
 -    };
 +    let mut metadata = request.metadata;
 +    if let Some(fields) = &mut metadata {
-+        sanitize_requester_metadata(&caller, fields);
++        sanitize_requester_metadata(caller.class(), fields);
 +    }
 +    if let Some(Extension(client)) = api_client {
 +        admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
@@ -509,109 +207,14 @@ index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..b9488490efea689a5c8baab273c5d694
      SessionTarget::from_thread_key(&thread_key)
          .admit(&state, &caller, &thread_key, metadata.as_ref())
          .await?;
-@@ -1021,6 +1040,33 @@ async fn get_active_slack_bots(
-     Ok(Json(serde_json::json!({ "bots": bots })))
- }
- 
-+fn is_app_edge(caller: &AuthenticatedCaller) -> bool {
-+    caller.class() == CallerClass::Ingress && caller.identity() == "fin-app-edge"
-+}
-+
-+/// Apply namespace restrictions to every session route, including reads and interrupts.
-+pub(crate) fn authorize_session_target(
-+    key: &ThreadKey,
-+    caller: &AuthenticatedCaller,
-+) -> Result<(), ApiError> {
-+    if key.as_str().starts_with("app:") {
-+        if key.app_user_principal().is_none() {
-+            return Err(ApiError::BadRequest("invalid app user thread key".into()));
-+        }
-+        if !is_app_edge(caller)
-+            && !matches!(caller.class(), CallerClass::Console | CallerClass::Admin)
-+        {
-+            return Err(ApiError::Forbidden(
-+                "caller is not authorized for this session".into(),
-+            ));
-+        }
-+    }
-+    if is_app_edge(caller) {
-+        SessionTarget::from_thread_key(key).admit_ingress_only(caller)?;
-+    }
-+    Ok(())
-+}
-+
- enum SessionTarget<'a> {
-     Default,
-     SlackBot { slug: &'a str },
-@@ -1161,12 +1207,10 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
-         .filter(|v| !v.is_empty())
- }
- 
--/// `requester_principal_foreign_id` is an identity assertion made by the
--/// authenticated Console service, not ordinary caller-controlled metadata.
--/// Strip it from every other caller class before persisting metadata so
--/// the runtime can safely honor Console requesters on any thread namespace.
--fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
--    if caller_class != CallerClass::Console
-+/// Only Console and the authenticated app ingress can assert requester identity.
-+fn sanitize_requester_metadata(caller: &AuthenticatedCaller, metadata: &mut Value) {
-+    if caller.class() != CallerClass::Console
-+        && !is_app_edge(caller)
-         && let Value::Object(fields) = metadata
-     {
-         fields.remove("requester_principal_foreign_id");
-@@ -1629,23 +1673,40 @@ mod session_authorization_tests {
-     }
- 
-     #[test]
--    fn only_console_callers_may_assert_a_requester_principal_foreign_id() {
-+    fn only_console_and_app_edge_may_assert_a_requester_principal_foreign_id() {
-         let metadata = json!({
-             "source": "console",
-             "requester_principal_foreign_id": "console-user-ada"
-         });
- 
--        let mut console = metadata.clone();
--        sanitize_requester_metadata(CallerClass::Console, &mut console);
--        assert_eq!(console, metadata);
--        for caller_class in [
--            CallerClass::Admin,
--            CallerClass::Ingress,
--            CallerClass::Principal,
-+        let key = super::ThreadKey::parse("app:user:prn_ada:thread").unwrap();
-+        for (class, identity, trusted, allowed) in [
-+            (CallerClass::Console, "console", true, true),
-+            (CallerClass::Ingress, "fin-app-edge", true, true),
-+            (CallerClass::Admin, "fin-app-edge", false, true),
-+            (CallerClass::ApiClient, "fin-app-edge", false, false),
-+            (CallerClass::Principal, "fin-app-edge", false, false),
-+            (CallerClass::Ingress, "slackbot", false, false),
-+            (CallerClass::Ingress, "discordbot", false, false),
-+            (CallerClass::Ingress, "githubbot", false, false),
-+            (CallerClass::Ingress, "linearbot", false, false),
-+            (CallerClass::Ingress, "teamsbot", false, false),
+@@ -1640,6 +1642,7 @@ mod session_authorization_tests {
+         assert_eq!(console, metadata);
+         for caller_class in [
+             CallerClass::Admin,
++            CallerClass::ApiClient,
+             CallerClass::Ingress,
+             CallerClass::Principal,
          ] {
--            let mut other = metadata.clone();
--            sanitize_requester_metadata(caller_class, &mut other);
--            assert_eq!(other, json!({ "source": "console" }));
-+            let caller = super::AuthenticatedCaller::new(class, identity, [], None, None);
-+            let mut fields = metadata.clone();
-+            sanitize_requester_metadata(&caller, &mut fields);
-+            assert_eq!(
-+                fields,
-+                if trusted {
-+                    metadata.clone()
-+                } else {
-+                    json!({"source":"console"})
-+                }
-+            );
-+            assert_eq!(
-+                super::authorize_session_target(&key, &caller).is_ok(),
-+                allowed
-+            );
-         }
-     }
- }
 diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
 index ff2640f6bcdee74be6d08663ee5858f4b9f8f6ad..0cdd71ffeb7e88717ce32ebf9d54cbedf08db2be 100644
 --- a/crates/centaur-brain/src/blocks.rs
@@ -655,7 +258,7 @@ index 7e3548d042c6e420583d2d61f47cc6dec51620dc..d5d048dfa93e69dbaff1d29318b26ee8
              Some("result") => self.finish(&mut out, request_id, entry.body),
              Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index d46225c5cb8784e0280c9d390a64512f15b414ab..3dd0a632d3fb59fab4b05720c42dd817b348e24b 100644
+index d46225c5cb8784e0280c9d390a64512f15b414ab..f1b7ec5121c0f38c38c5179686f9de5fd9e23d3f 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -24,7 +24,7 @@ use crate::{
@@ -740,7 +343,7 @@ index d46225c5cb8784e0280c9d390a64512f15b414ab..3dd0a632d3fb59fab4b05720c42dd817
 +    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +    async fn user_message_replays_once_with_only_public_fields() {
 +        let (brain, _, _) = brain_with_cells(None).await;
-+        let thread = "app:user:prn_ada:one";
++        let thread = "api:acl_abc:one";
 +        let (token, _) = brain.token(thread, now());
 +        let turn = json!({
 +            "request_id":"exe_1", "tool_token":token,
@@ -1067,29 +670,6 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
      }
  
      async fn page(&self, after: u64) -> Result<Page, String> {
-diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
-index c39b1c59ffc6e343b662fa16460ec50198ca10a3..c93a916a2e21541f3291e37d784337d699ba94df 100644
---- a/crates/centaur-session-core/src/lib.rs
-+++ b/crates/centaur-session-core/src/lib.rs
-@@ -361,6 +361,18 @@ impl ThreadKey {
-         })
-     }
- 
-+    /// The personal owner OID of a well-formed `app:user:<oid>:<thread>` key.
-+    pub fn app_user_principal(&self) -> Option<&str> {
-+        let (oid, thread) = self.as_str().strip_prefix("app:user:")?.split_once(':')?;
-+        let suffix = oid.strip_prefix("prn_")?;
-+        let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
-+        (!suffix.is_empty()
-+            && suffix.bytes().all(valid)
-+            && !thread.is_empty()
-+            && thread.bytes().all(|b| valid(b) || b == b'.'))
-+        .then_some(oid)
-+    }
-+
-     /// The named Slack bot slug when this thread key uses the `slack:bot:<slug>:...`
-     /// namespace.
-     pub fn slack_bot_slug(&self) -> Option<&str> {
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
 index 213fe7c8598c918bdbda9a8ba621593c7d30785b..3258a9518d0accadb97df5ee038028455931a0d0 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
@@ -1132,7 +712,7 @@ index 213fe7c8598c918bdbda9a8ba621593c7d30785b..3258a9518d0accadb97df5ee03802845
          let requests = brain.recorded_event_requests();
          assert_eq!(requests[0].thread_key, thread_key().as_str());
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 22e4d536ddd3f1b77768a3db8266fc7792838f3d..92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d 100644
+index 22e4d536ddd3f1b77768a3db8266fc7792838f3d..08b8202851db1c217e740a1ce95aaeb904b4dfb9 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -919,16 +919,19 @@ impl SessionRuntime {
@@ -1159,67 +739,10 @@ index 22e4d536ddd3f1b77768a3db8266fc7792838f3d..92ee6d0b031ad6b76cc5812bf14ccb9c
                  return Ok(());
              }
          }
-@@ -1540,9 +1543,29 @@ impl SessionRuntime {
-             let mut harness_switched = false;
-             let mut session_metadata = default_metadata(metadata);
-             let proxy_labels = proxy_labels_from_session_metadata(thread_key, &session_metadata);
--            let registered_principal = match principal_foreign_id {
--                Some(foreign_id) => self.iron_control.get_principal(foreign_id).await?,
--                None => {
-+            // Check the very record we bind. Never derive or provision an app owner.
-+            let app_owner = thread_key.app_user_principal();
-+            let registered_principal = match (app_owner, principal_foreign_id) {
-+                (Some(_), None) => return Err(SessionRuntimeError::ForeignRequester),
-+                (Some(oid), Some(foreign_id)) => {
-+                    let principal = match self.iron_control.get_principal(foreign_id).await {
-+                        Err(error) if error.is_not_found() => {
-+                            return Err(SessionRuntimeError::ForeignRequester);
-+                        }
-+                        result => result?,
-+                    };
-+                    if principal.id != oid
-+                        || !matches!(
-+                            principal.kind.as_str(),
-+                            "slack_dm" | "console_user" | "user"
-+                        )
-+                    {
-+                        return Err(SessionRuntimeError::ForeignRequester);
-+                    }
-+                    principal
-+                }
-+                (None, Some(foreign_id)) => self.iron_control.get_principal(foreign_id).await?,
-+                (None, None) => {
-                     self.iron_control
-                         .register_session(
-                             thread_key.as_str(),
-@@ -1563,7 +1586,21 @@ impl SessionRuntime {
-             // flags cannot change or invalidate an existing thread. Its
-             // context is resolved once from the post-create session below.
-             let existing = match self.store.get_session(thread_key).await {
--                Ok(session) => Some((session.persona_id, session.harness_type, session.as_of)),
-+                Ok(session) => {
-+                    // Reject a conflicting app binding before a harness restart can mutate it.
-+                    if let (Some(requested), Some(existing)) =
-+                        (app_owner, session.iron_control_principal)
-+                        && existing != requested
-+                    {
-+                        return Err(SessionStoreError::PrincipalConflict {
-+                            thread_key: thread_key.to_string(),
-+                            existing,
-+                            requested: requested.to_owned(),
-+                        }
-+                        .into());
-+                    }
-+                    Some((session.persona_id, session.harness_type, session.as_of))
-+                }
-                 Err(SessionStoreError::NotFound { .. }) => None,
-                 Err(error) => return Err(error.into()),
-             };
-@@ -14216,6 +14253,41 @@ mod adoption_tests {
+@@ -14216,6 +14219,40 @@ mod adoption_tests {
                       VALUES ('console_user', $1, $2, $2, now(), now())")
              .bind(&console_id).bind(user).execute(&console).await.unwrap();
          let mut owner = registrar.get_principal(&console_id).await.unwrap();
-+        let app = ThreadKey::parse(format!("app:user:{}:thread", owner.id)).unwrap();
 +        let alice = json!({"requester_principal_foreign_id": console_id,
 +                           "slack_user_id":"U12345678", "slack_team_id":"T12345678"});
 +        let mut bob = alice.clone();
@@ -1228,13 +751,13 @@ index 22e4d536ddd3f1b77768a3db8266fc7792838f3d..92ee6d0b031ad6b76cc5812bf14ccb9c
 +            .await
 +            .unwrap();
 +        bob["requester_principal_foreign_id"] = json!(other.foreign_id.unwrap());
-+        runtime.check_speaker(&app, &owner, &alice).await.unwrap();
++        runtime.check_speaker(&key, &owner, &alice).await.unwrap();
 +        for foreign in [
 +            bob,
 +            json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"}),
 +        ] {
 +            assert!(matches!(
-+                runtime.check_speaker(&app, &owner, &foreign).await,
++                runtime.check_speaker(&key, &owner, &foreign).await,
 +                Err(SessionRuntimeError::ForeignRequester)
 +            ));
 +        }
@@ -1243,12 +766,12 @@ index 22e4d536ddd3f1b77768a3db8266fc7792838f3d..92ee6d0b031ad6b76cc5812bf14ccb9c
 +        slack.slack_team_id = Some("T12345678".into());
 +        for kind in ["slack_dm", "user"] {
 +            slack.kind = kind.into();
-+            runtime.check_speaker(&app, &slack, &alice).await.unwrap();
++            runtime.check_speaker(&key, &slack, &alice).await.unwrap();
 +            for field in ["slack_team_id", "slack_user_id"] {
 +                let mut wrong = alice.clone();
 +                wrong[field] = json!("other");
 +                assert!(matches!(
-+                    runtime.check_speaker(&app, &slack, &wrong).await,
++                    runtime.check_speaker(&key, &slack, &wrong).await,
 +                    Err(SessionRuntimeError::ForeignRequester)
 +                ));
 +            }
