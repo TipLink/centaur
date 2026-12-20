@@ -3,7 +3,13 @@ import { isBotAuthoredSlackEvent } from './slack-user'
 import { fetchSlackExternalTeamIds, withSlackApiTimeout } from './session-api'
 import type { JsonValue, SlackbotV2Options } from './types'
 import { errorMessage, isJsonObject, nowMs, stringValue } from './utils'
-import { channelWebhookAllowed, channelUserAllowed } from './channel-user-policy'
+import {
+  channelWebhookAllowed,
+  channelUserAllowed,
+  complianceActorAllowed,
+  complianceIngressEnabled,
+  slackWebhookIdentityAllowed
+} from './channel-user-policy'
 
 type RawSlackBotProfile = {
   app_id?: JsonValue
@@ -81,8 +87,17 @@ export async function isAllowedSlackWebhookBody(
   logger: Logger
 ): Promise<boolean> {
   const payload = parseSlackWebhookPayload(rawBody)
+  if (complianceIngressEnabled(options)) {
+    // Runs after signature verification. The url_verification challenge
+    // names no workspace, app, channel or user, and only echoes its token.
+    if (payload?.type === 'url_verification') return true
+    if (!payload || !slackWebhookIdentityAllowed(payload, options)) {
+      logger.warn('slackbotv2_webhook_identity_denied', { type: payload?.type })
+      return false
+    }
+  }
   if (!payload) return true
-  if (!channelWebhookAllowed(payload, options.channelUserPolicy)) {
+  if (!channelWebhookAllowed(payload, options.channelUserPolicy, options.failClosedChannels === true)) {
     logger.warn('slackbotv2_channel_user_denied', { type: payload.type })
     return false
   }
@@ -155,8 +170,14 @@ export async function isAllowedSlackMessage(
 ): Promise<boolean> {
   const channel = message.threadId.match(/(?:^|:)([CGD][A-Z0-9]+)(?::|$)/)?.[1]
   const messageRaw = isJsonObject(message.raw) ? message.raw : {}
-  if (!channelUserAllowed(options.channelUserPolicy, channel,
-    messageRaw.team_id ?? messageRaw.team ?? options.slackHomeTeamId, message.author.userId)) {
+  const team = messageRaw.team_id ?? messageRaw.team ?? options.slackHomeTeamId
+  if (!channelUserAllowed(options.channelUserPolicy, channel, team, message.author.userId)
+    || !complianceActorAllowed(options, {
+      channel,
+      channelType: messageRaw.channel_type,
+      team,
+      user: message.author.userId
+    })) {
     logger.warn('slackbotv2_channel_user_denied', { channel_id: channel, user_id: message.author.userId })
     return false
   }

@@ -2322,7 +2322,22 @@ async fn ensure_slack_channel_allowed(
 }
 
 fn slack_channel_has_default_access(channel: &SlackChannel) -> bool {
-    !channel.is_private && channel.is_member
+    slack_channel_default_access(
+        channel,
+        compliance_zdr_enclave_enabled(std::env::var("COMPLIANCE_ZDR_ENCLAVE").ok().as_deref()),
+    )
+}
+
+/// In a ZDR enclave only explicit permission grants open a channel.
+fn slack_channel_default_access(channel: &SlackChannel, zdr_enclave: bool) -> bool {
+    !zdr_enclave && !channel.is_private && channel.is_member
+}
+
+fn compliance_zdr_enclave_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
 }
 
 fn slack_channel_ids_from_claims(claims: &SlackFileProxyClaims) -> Result<Vec<String>, ApiError> {
@@ -2859,6 +2874,31 @@ mod tests {
             test_channel(json!({"id": "D123456789", "is_member": true})),
         ] {
             assert!(!slack_channel_has_default_access(&inaccessible));
+        }
+    }
+
+    #[test]
+    fn compliance_zdr_enclave_disables_public_channel_defaults() {
+        let public_member = test_channel(json!({
+            "id": "C123456789",
+            "is_private": false,
+            "is_member": true
+        }));
+        assert!(slack_channel_default_access(&public_member, false));
+        assert!(!slack_channel_default_access(&public_member, true));
+
+        for enabled in ["true", "TRUE", "True", "1", " true "] {
+            assert!(compliance_zdr_enclave_enabled(Some(enabled)), "{enabled}");
+        }
+        for disabled in [
+            None,
+            Some(""),
+            Some("false"),
+            Some("0"),
+            Some("yes"),
+            Some("on"),
+        ] {
+            assert!(!compliance_zdr_enclave_enabled(disabled), "{disabled:?}");
         }
     }
 

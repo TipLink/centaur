@@ -47,6 +47,7 @@ const BOT_USER_ID = 'U000000001'
 const USER_ID = 'USLACKBOTV2USER'
 const USER_B_ID = 'USLACKBOTV2USERB'
 const TEAM_ID = 'T000000001'
+const APP_ID = 'A000000001'
 const CHANNEL_ID = 'C000000001'
 /** How real Slack renders a streamed message whose stream broke or was never stopped. */
 const BROKEN_STREAM_TEXT = ':warning: Something went wrong'
@@ -7700,6 +7701,291 @@ describe('generative UI cards', () => {
   })
 })
 
+describe('opt-in Compliance ingress controls', () => {
+  const policy = { [CHANNEL_ID]: { team_id: TEAM_ID, allowed_user_ids: [USER_ID] } }
+  const compliance = {
+    ackReactionEnabled: true,
+    channelUserPolicy: policy,
+    expectedAppId: APP_ID,
+    expectedTeamId: TEAM_ID,
+    failClosedChannels: true,
+    slackHomeTeamId: TEAM_ID
+  }
+  let interrupts = 0
+  const countingFetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    if (url.pathname.endsWith('/interrupt')) {
+      interrupts++
+      return Promise.resolve(Response.json({ ok: true, interrupted: true }))
+    }
+    return fetch(url.hostname === 'files.slack.com' ? new URL(url.pathname, slackApi.url) : input, init)
+  }
+
+  beforeEach(() => {
+    interrupts = 0
+  })
+
+  function sideEffects() {
+    return {
+      appends: codexApi.appends.length,
+      creates: codexApi.creates.length,
+      executes: codexApi.executes.length,
+      interrupts,
+      slackCalls: slackApi.calls.length,
+      workflowEvents: codexApi.workflowEvents.length
+    }
+  }
+
+  /** The webhook acknowledges with 200 and leaves no Brain, session or Slack side effect. */
+  async function expectDenied(
+    deliver: () => Promise<Delivery | Response> | Response,
+    sdkSlackCalls: StreamCall['method'][] = []
+  ) {
+    const before = sideEffects()
+    const delivery = await deliver()
+    const response = delivery instanceof Response ? delivery : delivery.response
+    expect(response.status).toBe(200)
+    if (!(delivery instanceof Response)) await delivery.finished()
+    await sleep(50)
+    expect(slackApi.calls.slice(before.slackCalls).map(call => call.method)).toEqual(sdkSlackCalls)
+    expect({ ...sideEffects(), slackCalls: before.slackCalls }).toEqual(before)
+  }
+
+  function mentionEvent(ts: string, overrides: Record<string, unknown> = {}) {
+    return {
+      type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
+      ts, text: `<@${BOT_USER_ID}> compliance request`, ...overrides
+    }
+  }
+
+  function blockAction(overrides: Record<string, unknown> = {}) {
+    return {
+      type: 'block_actions',
+      api_app_id: APP_ID,
+      team: { id: TEAM_ID },
+      user: { id: USER_ID, username: 'tester', team_id: TEAM_ID },
+      channel: { id: CHANNEL_ID },
+      message: { ts: '1700000009.000200', thread_ts: '1700000009.000100' },
+      actions: [{ action_id: 'deploy.approve', action_ts: `${Date.now()}.0`, type: 'button', value: 'v' }],
+      ...overrides
+    }
+  }
+
+  function stopEvent(overrides: Record<string, unknown> = {}) {
+    return {
+      type: 'agent_session_stopped', channel: CHANNEL_ID, thread_ts: '1700000009.000100',
+      streaming_message_ts: [], user: USER_ID, ...overrides
+    }
+  }
+
+  function signedBody(body: string, contentType = 'application/json'): RequestInit {
+    const timestamp = Math.floor(Date.now() / 1000)
+    const signature = createHmac('sha256', SIGNING_SECRET).update(`v0:${timestamp}:${body}`).digest('hex')
+    return {
+      method: 'POST',
+      headers: {
+        'content-type': contentType,
+        'x-slack-request-timestamp': String(timestamp),
+        'x-slack-signature': `v0=${signature}`
+      },
+      body
+    }
+  }
+
+  it('answers url_verification only after signature verification', async () => {
+    bot = createTestBot({ ...compliance, fetch: countingFetch })
+    const body = JSON.stringify({ type: 'url_verification', token: 'verification-token', challenge: 'challenge-42' })
+    const verified = await bot.app.request('/api/webhooks/slack', signedBody(body))
+    expect(verified.status).toBe(200)
+    expect(await verified.text()).toContain('challenge-42')
+    const unsigned = await bot.app.request('/api/webhooks/slack', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body
+    })
+    expect(unsigned.status).toBe(401)
+  })
+
+  it('admits a signed mention from an approved user in a listed channel of the expected team and app', async () => {
+    bot = createTestBot({ ...compliance, fetch: countingFetch })
+    const posted = await postUserMessage(`<@${BOT_USER_ID}> compliance request`)
+    const delivery = await deliverEvent(mentionEvent(posted.ts), {
+      envelope: { authorizations: [{ team_id: TEAM_ID, user_id: BOT_USER_ID, is_bot: true }] }
+    })
+    expect(delivery.response.status).toBe(200)
+    await delivery.finished()
+    expect(codexApi.creates).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(1)
+    expect(slackApi.calls.some(call => call.method === 'reactions.add')).toBe(true)
+
+    const waits: Promise<unknown>[] = []
+    const action = await bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction()), {}, waitUntilContext(waits))
+    expect(action.status).toBe(200)
+    await Promise.all(waits)
+    expect(codexApi.workflowEvents).toHaveLength(1)
+  })
+
+  it('drops signed payloads whose workspace or app identity is missing or unexpected', async () => {
+    bot = createTestBot({ ...compliance, fetch: countingFetch })
+    for (const envelope of [
+      { team_id: 'TOTHER00001' },
+      { team_id: undefined },
+      { api_app_id: 'AOTHER00001' },
+      { api_app_id: undefined },
+      { authorizations: [{ team_id: 'TOTHER00001', user_id: BOT_USER_ID }] },
+      { authorizations: [{ user_id: BOT_USER_ID }] }
+    ]) {
+      const posted = await postUserMessage(`<@${BOT_USER_ID}> compliance request`)
+      await expectDenied(() => deliverEvent(mentionEvent(posted.ts), { envelope }))
+    }
+    for (const overrides of [
+      { team: { id: 'TOTHER00001' } },
+      { team: undefined },
+      { api_app_id: 'AOTHER00001' },
+      { api_app_id: undefined }
+    ]) {
+      await expectDenied(() => bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction(overrides))))
+    }
+    await expectDenied(() => deliverEvent(stopEvent(), { envelope: { api_app_id: 'AOTHER00001' } }))
+  })
+
+  it('checks identity without fail-closed channels, leaving channel admission unchanged', async () => {
+    bot = createTestBot({ expectedAppId: APP_ID, expectedTeamId: TEAM_ID, fetch: countingFetch })
+    const denied = await postUserMessage(`<@${BOT_USER_ID}> compliance request`)
+    await expectDenied(() => deliverEvent(mentionEvent(denied.ts), { envelope: { api_app_id: 'AOTHER00001' } }))
+    await expectDenied(() => bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction({
+      team: { id: 'TOTHER00001' }, user: { id: USER_ID, username: 'tester', team_id: 'TOTHER00001' }
+    }))))
+    // Without a channel policy any channel and user is still admitted.
+    const posted = await postUserMessage(`<@${BOT_USER_ID}> compliance request`, undefined, slackB)
+    const delivery = await deliverEvent(mentionEvent(posted.ts, { user: USER_B_ID }))
+    await delivery.finished()
+    expect(codexApi.executes).toHaveLength(1)
+  })
+
+  it('denies unlisted channels, DMs, group DMs and unapproved users across every handler', async () => {
+    bot = createTestBot({
+      ...compliance,
+      agentViewEnabled: true,
+      channelUserPolicy: { ...policy, GMPIM000001: { team_id: TEAM_ID, allowed_user_ids: [USER_ID] } },
+      fetch: countingFetch
+    })
+    // Unapproved user: mention, rich-text mention, follow-up, action and stop.
+    const posted = await postUserMessage(`<@${BOT_USER_ID}> compliance request`, undefined, slackB)
+    await expectDenied(() => deliverEvent(mentionEvent(posted.ts, { user: USER_B_ID })))
+    await expectDenied(() => deliverEvent(mentionEvent(posted.ts, { type: 'message', user: USER_B_ID })))
+    const root = await postUserMessage(`<@${BOT_USER_ID}> approved root`)
+    const approved = await deliverEvent(mentionEvent(root.ts))
+    await approved.finished()
+    expect(codexApi.executes).toHaveLength(1)
+    const followup = await postUserMessage(`<@${BOT_USER_ID}> follow up`, root.ts, slackB)
+    await expectDenied(() => deliverEvent(mentionEvent(followup.ts, { user: USER_B_ID, thread_ts: root.ts })))
+    await expectDenied(() => bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction({
+      user: { id: USER_B_ID, username: 'builder', team_id: TEAM_ID }
+    }))))
+    await expectDenied(() => deliverEvent(stopEvent({ user: USER_B_ID, thread_ts: root.ts })))
+
+    // Unlisted channel, even for an approved user.
+    await expectDenied(() => deliverEvent(mentionEvent('1700000010.000100', { channel: 'CUNLISTED01' })))
+    await expectDenied(() => bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction({
+      channel: { id: 'CUNLISTED01' }
+    }))))
+    await expectDenied(() => deliverEvent(stopEvent({ channel: 'CUNLISTED01' })))
+
+    // DMs and group DMs, even a listed group DM.
+    const members = await slackBot.users.list({})
+    const dmUser = members.members?.find(member => member.name === 'tester')?.id
+    const dm = await slackBot.conversations.open({ users: dmUser! })
+    const dmPost = await slackBot.chat.postMessage({ channel: dm.channel!.id!, text: 'DM request' })
+    await expectDenied(() => deliverEvent({
+      type: 'message', channel_type: 'im', channel: dm.channel!.id!, user: USER_ID, ts: String(dmPost.ts), text: 'DM request'
+    }))
+    await expectDenied(() => deliverEvent({
+      type: 'message', channel_type: 'mpim', channel: 'GMPIM000001', user: USER_ID,
+      ts: '1700000011.000100', text: `<@${BOT_USER_ID}> group DM`
+    }))
+    await expectDenied(() => deliverEvent({ type: 'channel_created', channel: { id: 'CNEW0000001', name: 'new' } }))
+    await expectDenied(() => bot.app.request('/api/webhooks/slack', signedBody('not a slack payload', 'text/plain')))
+    expect(codexApi.executes).toHaveLength(1)
+  })
+
+  it('rechecks fail-closed admission in handlers that bypass the webhook gate', async () => {
+    bot = createTestBot({ ...compliance, agentViewEnabled: true, fetch: countingFetch })
+    const viaSdk = async (init: RequestInit) => {
+      const waits: Promise<unknown>[] = []
+      const response = await bot.chat.webhooks.slack!(new Request('http://slackbot.test/api/webhooks/slack', init), {
+        waitUntil: promise => { waits.push(promise) }
+      })
+      return { response, finished: () => Promise.all(waits) }
+    }
+    const posted = await postUserMessage(`<@${BOT_USER_ID}> compliance request`, undefined, slackB)
+    await expectDenied(() => viaSdk(signedSlackEvent({ event_id: 'Ev-sdk-1', event: mentionEvent(posted.ts, { user: USER_B_ID }) })))
+    await expectDenied(() => viaSdk(signedSlackEvent({ event_id: 'Ev-sdk-2', event: mentionEvent(posted.ts, { channel: 'CUNLISTED01' }) })))
+    await expectDenied(() => viaSdk(signedSlackInteraction(blockAction({
+      user: { id: USER_B_ID, username: 'builder', team_id: TEAM_ID }
+    }))))
+    await expectDenied(() => viaSdk(signedSlackInteraction(blockAction({ team: { id: 'TOTHER00001' } }))))
+    // The adapter resets Slack's own session status before the stop handler,
+    // which then neither interrupts nor posts. The webhook gate drops it first.
+    const adapterReset: StreamCall['method'][] = ['agents.sessions.setStatus']
+    await expectDenied(() => viaSdk(signedSlackEvent({ event_id: 'Ev-sdk-3', event: stopEvent({ user: USER_B_ID }) })), adapterReset)
+    await expectDenied(() => viaSdk(signedSlackEvent({ event_id: 'Ev-sdk-4', event: stopEvent({ channel: 'CUNLISTED01' }) })), adapterReset)
+  })
+
+  it('fails closed with an empty channel policy', async () => {
+    bot = createTestBot({ ...compliance, channelUserPolicy: {}, fetch: countingFetch })
+    const posted = await postUserMessage(`<@${BOT_USER_ID}> compliance request`)
+    await expectDenied(() => deliverEvent(mentionEvent(posted.ts)))
+    await expectDenied(() => bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction())))
+  })
+
+  it('never fetches, hydrates or forwards Slack files when files are disabled', async () => {
+    bot = createTestBot({ ...compliance, disableFiles: true, fetch: countingFetch })
+    const fileUrl = 'https://files.slack.com/files/captured.png'
+    const file = {
+      id: 'F-disabled', mimetype: 'image/png', name: 'captured.png', size: 16, url_private: fileUrl
+    }
+    const downloads = slackApi.fileDownloadRequestCount()
+    const root = await postUserMessage(`<@${BOT_USER_ID}> inspect this file`)
+    const delivery = await deliverEvent(mentionEvent(root.ts, { files: [file] }))
+    await delivery.finished()
+    expect(codexApi.executes).toHaveLength(1)
+
+    slackApi.setFileInfo('F-late-disabled', { ...file, id: 'F-late-disabled' })
+    const late = await deliverEvent({
+      type: 'message', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
+      ts: incrementSlackTs(root.ts, 2), text: '',
+      files: [{ id: 'F-late-disabled', file_access: 'check_file_info' }]
+    })
+    await late.finished()
+    await sleep(50)
+
+    expect(slackApi.fileDownloadRequestCount()).toBe(downloads)
+    expect(slackApi.fileInfoRequestCount('F-late-disabled')).toBe(0)
+    expect(codexApi.executes).toHaveLength(1)
+    const sent = JSON.stringify([codexApi.appends, codexApi.executes.map(execute => execute.body)])
+    expect(sent).not.toContain('dataBase64')
+    expect(sent).not.toContain(fileUrl)
+    expect(codexApi.appends.flatMap(append => append.body.messages).flatMap(message => message.parts)
+      .filter(part => isRecord(part) && part.type === 'attachment')).toEqual([])
+  })
+
+  it('leaves default admission unchanged when the Compliance settings are unset', async () => {
+    bot = createTestBot({ fetch: countingFetch })
+    const posted = await postUserMessage(`<@${BOT_USER_ID}> default request`, undefined, slackB)
+    const delivery = await deliverEvent(mentionEvent(posted.ts, { user: USER_B_ID }), {
+      envelope: { api_app_id: 'AOTHER00001', authorizations: [{ team_id: 'TOTHER00001' }] }
+    })
+    expect(delivery.response.status).toBe(200)
+    await delivery.finished()
+    expect(codexApi.executes).toHaveLength(1)
+    const waits: Promise<unknown>[] = []
+    await bot.app.request('/api/webhooks/slack', signedSlackInteraction(blockAction({
+      api_app_id: undefined, channel: { id: 'CUNLISTED01' }
+    })), {}, waitUntilContext(waits))
+    await Promise.all(waits)
+    expect(codexApi.workflowEvents).toHaveLength(1)
+  })
+})
+
 function createTestBot(
   overrides: Partial<Parameters<typeof createSlackbotV2>[0]> = {}
 ): SlackbotV2 {
@@ -8037,6 +8323,8 @@ async function threadTexts(threadTs: string): Promise<string[]> {
 function signedSlackEvent(input: {
   event_id: string
   event: Record<string, unknown>
+  /** Replaces envelope fields; `undefined` omits one. */
+  envelope?: Record<string, unknown>
   retry_num?: string
   retry_reason?: string
 }): RequestInit {
@@ -8045,10 +8333,11 @@ function signedSlackEvent(input: {
     type: 'event_callback',
     token: 'verification-token',
     team_id: TEAM_ID,
-    api_app_id: 'A000000001',
+    api_app_id: APP_ID,
     event_id: input.event_id,
     event_time: timestamp,
-    event: input.event
+    event: input.event,
+    ...input.envelope
   })
   const signature = createHmac('sha256', SIGNING_SECRET)
     .update(`v0:${timestamp}:${body}`)
@@ -8108,7 +8397,13 @@ let eventCount = 0
 /** Delivers `event` to the bot's Slack webhook, signed the way Slack signs it. */
 async function deliverEvent(
   event: Record<string, unknown>,
-  options: { eventId?: string; route?: string; retryNum?: string; retryReason?: string } = {}
+  options: {
+    envelope?: Record<string, unknown>
+    eventId?: string
+    route?: string
+    retryNum?: string
+    retryReason?: string
+  } = {}
 ): Promise<Delivery> {
   const waits: Promise<unknown>[] = []
   const response = await bot.app.request(
@@ -8116,6 +8411,7 @@ async function deliverEvent(
     signedSlackEvent({
       event_id: options.eventId ?? `Ev-slackbotv2-${++eventCount}`,
       event,
+      envelope: options.envelope,
       retry_num: options.retryNum,
       retry_reason: options.retryReason
     }),
