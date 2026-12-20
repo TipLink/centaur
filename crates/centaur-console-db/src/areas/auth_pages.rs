@@ -90,6 +90,24 @@ pub struct SsoIdentity {
     pub team_id: Option<String>,
 }
 
+/// Recheck both signed identifiers on every MCP call, including after a principal is relinked.
+pub async fn active_mcp_user(pool: &PgPool, principal: &str, subject: &str) -> Result<bool> {
+    let (Some(principal_id), Some(user_id)) = (
+        crate::decode_oid("prn", principal),
+        crate::decode_oid("usr", subject),
+    ) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM principals p JOIN users u ON u.id=p.console_user_id \
+            WHERE p.id=$1 AND p.kind='console_user' AND u.id=$2 AND u.status='active')",
+    )
+    .bind(principal_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// `User.link_or_provision`: resolve the identity to a console user, linking a
 /// verified email to an existing account or creating an active user. A pending
 /// user is activated on login; a disabled user is never re-enabled.
@@ -99,6 +117,11 @@ pub async fn link_or_provision_user(
     identity: &SsoIdentity,
     bootstrap_admin: bool,
 ) -> Result<ConsoleUser> {
+    if !identity.email_verified {
+        return Err(crate::Error::InvalidData(
+            "SSO requires a verified email".into(),
+        ));
+    }
     let email = identity
         .email
         .as_deref()
@@ -174,19 +197,10 @@ pub async fn link_or_provision_user(
         if email_value.eq_ignore_ascii_case(crate::SYSTEM_USER_EMAIL) {
             return Err(crate::Error::InvalidData("Email is reserved".to_owned()));
         }
-        let linkable = if identity.email_verified {
-            match email.as_deref() {
-                Some(email) => {
-                    sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-                        .bind(email)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
+        let linkable = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(email_value)
+            .fetch_optional(&mut *tx)
+            .await?;
         let user_id = match linkable {
             Some(user_id) => user_id,
             None => {

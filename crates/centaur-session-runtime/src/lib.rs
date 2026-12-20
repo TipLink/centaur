@@ -3219,8 +3219,15 @@ impl SessionRuntime {
         brain: &BrainClient,
         thread_key: &ThreadKey,
         reason: &str,
+        api_client_id: Option<&str>,
     ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
-        let interrupted = brain.interrupt(thread_key, reason).await?;
+        let interrupted = match brain.interrupt(thread_key, reason, api_client_id).await {
+            Err(BrainError::Status {
+                status: reqwest::StatusCode::FORBIDDEN,
+                ..
+            }) if api_client_id.is_some() => return Err(SessionRuntimeError::ForeignRequester),
+            result => result?,
+        };
         Ok(InterruptExecutionOutcome {
             interrupted: interrupted.interrupted,
             execution_id: interrupted.request_id,
@@ -3233,12 +3240,12 @@ impl SessionRuntime {
         &self,
         thread_key: &ThreadKey,
         mut metadata: impl Iterator<Item = &'a Value>,
-    ) -> Result<Option<String>, ()> {
+    ) -> Result<(Option<String>, Option<centaur_session_core::TurnCaller>), ()> {
         let first = metadata.next().ok_or(())?;
         if metadata.any(|other| {
             SPEAKER_FIELDS
                 .into_iter()
-                .chain(["slack_team_id", "slack_home_team_id"])
+                .chain(["slack_team_id", "slack_home_team_id", "api_client_id"])
                 .any(|key| first.get(key) != other.get(key))
         }) {
             return Err(());
@@ -3246,7 +3253,12 @@ impl SessionRuntime {
         self.iron_control
             .register_requester(thread_key.as_str(), Some(first), false)
             .await
-            .map(|principal| principal.map(|p| p.id))
+            .map(|principal| {
+                (
+                    principal.map(|p| p.id),
+                    centaur_session_core::TurnCaller::from_metadata(first),
+                )
+            })
             .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
     }
 
@@ -3290,7 +3302,7 @@ impl SessionRuntime {
                 execution_id: None,
             };
         };
-        let Ok(requester) = self.steer_requester(thread_key, metadata).await else {
+        let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
             return SteeringOutcome {
                 status: SteeringStatus::NotDelivered,
                 execution_id: Some(active_request_id),
@@ -3328,6 +3340,9 @@ impl SessionRuntime {
                 .and_then(|trace| trace.remove("metadata"))
                 .unwrap_or_default();
             let mut public = centaur_session_core::public_user_message_metadata(&fields);
+            if let Some(centaur_session_core::TurnCaller::ApiClient(id)) = &caller {
+                public.insert("api_client_id".into(), json!(id));
+            }
             if let Some(id) = &requester {
                 public.insert("principal_id".into(), json!(id));
             }
@@ -3364,6 +3379,12 @@ impl SessionRuntime {
                     execution_id = submitted.request_id;
                 }
                 Err(error) => {
+                    if error.no_running_turn() {
+                        return SteeringOutcome {
+                            status: SteeringStatus::NoActiveExecution,
+                            execution_id: None,
+                        };
+                    }
                     let status = if error.is_rejected() {
                         SteeringStatus::NotDelivered
                     } else {
@@ -3583,7 +3604,18 @@ impl SessionRuntime {
             .steer_requester(thread_key, std::iter::once(&execution.metadata))
             .await;
         let incoming = self.steer_requester(thread_key, metadata).await;
-        if !matches!((running, incoming), (Ok(a), Ok(b)) if a == b) {
+        let same_speaker = match (running, incoming) {
+            (Ok((running, owner)), Ok((incoming, caller))) => {
+                centaur_session_core::TurnCaller::same_speaker(
+                    running.as_deref(),
+                    incoming.as_deref(),
+                    owner.as_ref(),
+                    caller.as_ref(),
+                )
+            }
+            _ => false,
+        };
+        if !same_speaker {
             return failed(SteeringStatus::NotDelivered, &execution.execution_id);
         }
         let input_lines = match self.persona_model(session) {
@@ -3661,10 +3693,13 @@ impl SessionRuntime {
         &self,
         thread_key: &ThreadKey,
         reason: &str,
+        api_client_id: Option<&str>,
     ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
         let session = self.store.get_session(thread_key).await?;
         if let Some(brain) = self.nanocode_brain(&session) {
-            return self.interrupt_brain_turn(&brain, thread_key, reason).await;
+            return self
+                .interrupt_brain_turn(&brain, thread_key, reason, api_client_id)
+                .await;
         }
         let Some(execution) = self.store.active_execution_for_thread(thread_key).await? else {
             return Ok(InterruptExecutionOutcome {
@@ -3672,6 +3707,11 @@ impl SessionRuntime {
                 execution_id: None,
             });
         };
+        if let Some(client) = api_client_id
+            && execution.metadata["api_client_id"].as_str() != Some(client)
+        {
+            return Err(SessionRuntimeError::ForeignRequester);
+        }
 
         let execution_span = self
             .execution_spans
@@ -3712,6 +3752,7 @@ impl SessionRuntime {
                     "execution_id": execution.execution_id,
                     "thread_key": thread_key.as_str(),
                     "reason": reason,
+                    "api_client_id":api_client_id,
                 }),
             )
             .await?;
@@ -8614,7 +8655,7 @@ pub enum SessionRuntimeError {
     SystemPrompt(String),
     #[error(transparent)]
     UserInput(#[from] UserInputError),
-    #[error("requester does not own this personal session")]
+    #[error("requester does not own this session or execution")]
     ForeignRequester,
     #[error("control plane is shutting down")]
     ShuttingDown,
@@ -9521,7 +9562,7 @@ mod tests {
 
         // Nothing running: the existing response shape, with no execution.
         let idle = runtime
-            .interrupt_brain_turn(&brain, &thread_key, "stop")
+            .interrupt_brain_turn(&brain, &thread_key, "stop", None)
             .await
             .expect("interrupt idle thread");
         assert!(!idle.interrupted);
@@ -9532,7 +9573,7 @@ mod tests {
             "request_id": "exe_running",
         }));
         let outcome = runtime
-            .interrupt_brain_turn(&brain, &thread_key, "stop")
+            .interrupt_brain_turn(&brain, &thread_key, "stop", None)
             .await
             .expect("interrupt running thread");
         assert!(outcome.interrupted);
@@ -9706,6 +9747,41 @@ mod tests {
             turns[0].body["input_line"]["trace_metadata"]["execution_id"],
             "exe_running"
         );
+    }
+
+    #[tokio::test]
+    async fn security_only_idle_conflicts_allow_a_new_turn() {
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        fake.set_thread_status(json!({"running":"exe_running","queued":[]}));
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let key = nanocode_test_thread_key();
+        for (reason, status) in [
+            (
+                "steer requester differs from running turn",
+                SteeringStatus::NotDelivered,
+            ),
+            (
+                "no running turn to steer",
+                SteeringStatus::NoActiveExecution,
+            ),
+        ] {
+            fake.reject_turns(409, json!({"error":reason}).to_string());
+            let result = runtime
+                .submit_brain_steer(
+                    &brain,
+                    &key,
+                    &nanocode_test_session(&key),
+                    vec![nanocode_steer_line(&key)],
+                    std::iter::once(&json!({"api_client_id":"acl_a"})),
+                )
+                .await;
+            assert_eq!(result.status, status);
+            assert_eq!(
+                result.execution_id.is_none(),
+                status == SteeringStatus::NoActiveExecution
+            );
+        }
     }
 
     #[tokio::test]
@@ -12747,7 +12823,7 @@ mod adoption_tests {
                 &thread_key,
                 ExecuteSessionInput {
                     idempotency_key: None,
-                    metadata: Some(json!({"model": "explicit"})),
+                    metadata: Some(json!({"model": "explicit", "api_client_id": "acl_eng"})),
                     input_lines: vec![
                         r#"{"type":"user","model":"explicit","provider":"amazon-bedrock","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
                             .to_owned(),
@@ -12779,7 +12855,7 @@ mod adoption_tests {
                     client_message_id: Some("steer".to_owned()),
                     role: MessageRole::User,
                     parts: vec![json!({"type": "text", "text": "also this"})],
-                    metadata: json!({}),
+                    metadata: json!({"api_client_id": "acl_eng"}),
                 }],
             )
             .await
@@ -14050,6 +14126,69 @@ mod adoption_tests {
             )
             .await
             .expect("execute session")
+    }
+
+    #[tokio::test]
+    async fn security_sandbox_control_requires_matching_api_client() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let key = ThreadKey::parse(format!("slack:T123:C123:{}", uuid::Uuid::new_v4())).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
+        let (io, _stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with(&store, backend);
+        store
+            .create_or_get_session(
+                &key,
+                &HarnessType::Codex,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let message = |client: &str| SessionMessageInput {
+            metadata: json!({"api_client_id":client}),
+            role: MessageRole::User,
+            client_message_id: None,
+            parts: vec![json!({"type":"text","text":"hi"})],
+        };
+        let execution = execute_with_metadata(&runtime, &key, message("acl_a").metadata).await;
+        let steer = async |messages: &[SessionMessageInput]| {
+            runtime
+                .append_messages_with_steering(&key, messages)
+                .await
+                .unwrap()
+                .steering
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            steer(&[message("acl_b")]).await,
+            SteeringStatus::NotDelivered
+        );
+        assert_eq!(
+            steer(&[message("acl_a"), message("acl_b")]).await,
+            SteeringStatus::NotDelivered
+        );
+        assert_eq!(steer(&[message("acl_a")]).await, SteeringStatus::Delivered);
+        assert!(matches!(
+            runtime
+                .interrupt_active_execution(&key, "stop", Some("acl_b"))
+                .await,
+            Err(SessionRuntimeError::ForeignRequester)
+        ));
+        let stopped = runtime
+            .interrupt_active_execution(&key, "stop", Some("acl_a"))
+            .await
+            .unwrap();
+        assert_eq!(stopped.execution_id.as_ref(), Some(&execution.execution_id));
+        store
+            .complete_execution(&execution.execution_id)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -106,7 +106,11 @@ pub(crate) fn console_env(suffix: &str) -> Option<String> {
 /// The boolean Console settings. These are the only values
 /// [`validate_boolean_settings`] accepts, and the only ones for which
 /// [`boolean_setting`] returns a value.
-pub(crate) const BOOLEAN_SETTINGS: &[&str] = &["PASSWORD_LOGIN_ENABLED", "API_CLIENTS_ENABLED"];
+pub(crate) const BOOLEAN_SETTINGS: &[&str] = &[
+    "PASSWORD_LOGIN_ENABLED",
+    "API_CLIENTS_ENABLED",
+    "SSO_ALLOW_ANY_DOMAIN",
+];
 
 /// Unset means enabled; otherwise the strict boolean cast, so an explicitly
 /// empty value is `None` (falsy, and `null` in `/me`) rather than `false`.

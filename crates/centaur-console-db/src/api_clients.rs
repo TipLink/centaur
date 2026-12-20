@@ -46,6 +46,7 @@ pub async fn api_client_channel_principal(
         "SELECT p.id FROM principals p JOIN slack_bot_channels c \
          ON c.team_id = p.slack_team_id AND c.channel_id = p.slack_channel_id \
          WHERE c.team_id = $1 AND c.channel_id = $2 AND c.active AND NOT c.archived AND NOT c.private \
+           AND c.last_seen_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
            AND p.kind = 'slack_channel' AND p.foreign_id = $3",
     )
     .bind(team)
@@ -97,6 +98,17 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
     }))
 }
 
+// Current ingress kinds plus legacy user kinds. Apply the same policy at
+// selection time so old links and later principal edits cannot grant access.
+pub(crate) const PERSONAL_KINDS: &[&str] = &[
+    "console_user",
+    "user",
+    "slack_user",
+    "slack_dm",
+    "github_user",
+    "teams_user",
+];
+
 /// The principals `api_client_id` may run sessions as.
 pub async fn api_client_principals(
     pool: &PgPool,
@@ -105,9 +117,10 @@ pub async fn api_client_principals(
     let rows = sqlx::query(
         "SELECT p.id, p.foreign_id, l.\"default\" \
          FROM api_client_principals l JOIN principals p ON p.id = l.principal_id \
-         WHERE l.api_client_id = $1 ORDER BY l.id",
+         WHERE l.api_client_id = $1 AND p.kind <> ALL($2) ORDER BY l.id",
     )
     .bind(api_client_id)
+    .bind(PERSONAL_KINDS)
     .fetch_all(pool)
     .await?;
     rows.iter()

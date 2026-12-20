@@ -64,6 +64,19 @@ pub enum BrainError {
 }
 
 impl BrainError {
+    pub(super) fn no_running_turn(&self) -> bool {
+        let Self::Status {
+            status: reqwest::StatusCode::CONFLICT,
+            body,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        serde_json::from_str::<Value>(body)
+            .is_ok_and(|body| body["error"] == "no running turn to steer")
+    }
+
     /// Whether the brain definitively rejected the request (or signing failed
     /// before anything was sent). A transport or server fault may still have
     /// landed, so callers treat only client/pre-flight errors as "the brain
@@ -276,6 +289,7 @@ impl BrainClient {
         &self,
         thread_key: &ThreadKey,
         reason: &str,
+        api_client_id: Option<&str>,
     ) -> Result<TurnInterrupt, BrainError> {
         let response = self
             .control
@@ -284,7 +298,10 @@ impl BrainClient {
                 reqwest::header::AUTHORIZATION,
                 self.auth_header(thread_key)?,
             )
-            .json(&InterruptTurn { reason })
+            .json(&InterruptTurn {
+                reason,
+                api_client_id,
+            })
             .send()
             .await?;
         let response = ensure_success(response, "interrupt turn").await?;
@@ -476,6 +493,8 @@ pub struct PromptSkill {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct InterruptTurn<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_client_id: Option<&'a str>,
     reason: &'a str,
 }
 
@@ -830,7 +849,7 @@ mod tests {
         }));
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
-        let interrupted = client.interrupt(&thread_key(), "stop").await.unwrap();
+        let interrupted = client.interrupt(&thread_key(), "stop", None).await.unwrap();
         assert_eq!(
             interrupted,
             TurnInterrupt {

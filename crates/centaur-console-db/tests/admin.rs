@@ -63,7 +63,7 @@ impl Fixture {
     async fn principal(&self, label: &str) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', 'slack_dm', '{}', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'Example', 'workflow', '{}', $2, now(), now()) RETURNING id",
         )
         .bind(self.name(label))
         .bind(self.admin)
@@ -149,6 +149,85 @@ async fn users_read_and_every_action_follow_the_rails_writes() {
             .unwrap()
             .admin
     );
+}
+
+#[tokio::test]
+async fn security_unverified_identity_cannot_provision_or_activate() {
+    use centaur_console_db::areas::auth_pages::{SsoIdentity, link_or_provision_user};
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let identity = SsoIdentity {
+        subject: fixture.name("subject"),
+        email: Some(format!("{}@example.test", fixture.name("user"))),
+        email_verified: false,
+        name: None,
+        team_id: None,
+    };
+    assert!(matches!(
+        link_or_provision_user(&fixture.pool, "google", &identity, true).await,
+        Err(centaur_console_db::Error::InvalidData(_))
+    ));
+}
+
+#[tokio::test]
+async fn security_service_clients_reject_personal_principals() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let pool = &fixture.pool;
+    let digest = format!("{:064x}", rand::random::<u128>());
+    let id = create_api_client(
+        pool,
+        &fixture.name("empty"),
+        &[],
+        &[],
+        fixture.admin,
+        &digest,
+        None,
+    )
+    .await
+    .unwrap();
+    for kind in [
+        "slack_dm",
+        "github_user",
+        "teams_user",
+        "console_user",
+        "slack_user",
+        "user",
+    ] {
+        let principal = fixture.principal(kind).await;
+        sqlx::query("UPDATE principals SET kind=$1 WHERE id=$2")
+            .bind(kind)
+            .bind(principal)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            find_api_client_principal(pool, &fixture.name(kind))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            attach_api_client_principal(pool, id, principal)
+                .await
+                .is_err()
+        );
+        assert!(
+            create_api_client(
+                pool,
+                &fixture.name(kind),
+                &[],
+                &[],
+                fixture.admin,
+                &digest,
+                Some(principal)
+            )
+            .await
+            .is_err()
+        );
+    }
 }
 
 #[tokio::test]

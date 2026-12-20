@@ -444,6 +444,7 @@ mod tests {
         };
         let turns = |token| {
             Arc::new(Fixed(Some(Running {
+                caller: None,
                 request_id: "run".into(),
                 token,
                 bot_token: None,

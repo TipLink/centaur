@@ -945,6 +945,11 @@ async fn append_messages(
                 api_client_metadata(caller.identity(), Some(message.metadata.take()));
         } else {
             sanitize_requester_metadata(caller.class(), &mut message.metadata);
+            if caller.class() == CallerClass::ApiClient
+                && let Some(fields) = message.metadata.as_object_mut()
+            {
+                fields.insert("api_client_id".into(), Value::from(caller.identity()));
+            }
         }
     }
     let outcome = state
@@ -1194,13 +1199,14 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
 
 /// `requester_principal_foreign_id` is an identity assertion made by the
 /// authenticated Console service, not ordinary caller-controlled metadata.
-/// Strip it from every other caller class before persisting metadata so
-/// the runtime can safely honor Console requesters on any thread namespace.
+/// Remove caller-supplied API client IDs on every path. Only authenticated
+/// API client requests can stamp that field after sanitization.
 fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
-    if caller_class != CallerClass::Console
-        && let Value::Object(fields) = metadata
-    {
-        fields.remove("requester_principal_foreign_id");
+    if let Value::Object(fields) = metadata {
+        fields.remove("api_client_id");
+        if caller_class != CallerClass::Console {
+            fields.remove("requester_principal_foreign_id");
+        }
     }
 }
 
@@ -1218,9 +1224,12 @@ async fn interrupt_session_execution(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("Interrupted from Slack");
+    let client = (caller.class() == CallerClass::ApiClient
+        && thread_key.as_str().starts_with("slack:"))
+    .then(|| caller.identity());
     let outcome = state
         .runtime()?
-        .interrupt_active_execution(&thread_key, reason)
+        .interrupt_active_execution(&thread_key, reason, client)
         .await?;
     Ok(Json(InterruptSessionExecutionResponse {
         ok: true,

@@ -66,10 +66,10 @@ impl OpenAiSessionTitleGenerator {
             .send()
             .await?;
         let status = response.status();
-        let text = response.text().await?;
         if !status.is_success() {
-            return Err(SessionTitleGenerationError::HttpStatus { status, body: text });
+            return Err(SessionTitleGenerationError::HttpStatus { status });
         }
+        let text = response.text().await?;
         openai_response_output_text(&text).ok_or(SessionTitleGenerationError::MissingOutput)
     }
 }
@@ -380,11 +380,8 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 pub enum SessionTitleGenerationError {
     #[error("OpenAI title response did not include output text")]
     MissingOutput,
-    #[error("OpenAI title request failed with status {status}: {body}")]
-    HttpStatus {
-        status: reqwest::StatusCode,
-        body: String,
-    },
+    #[error("OpenAI title provider HTTP error (status {status})")]
+    HttpStatus { status: reqwest::StatusCode },
     #[error(transparent)]
     Http(#[from] reqwest::Error),
 }
@@ -392,6 +389,30 @@ pub enum SessionTitleGenerationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn security_title_failure_discards_provider_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let generator = OpenAiSessionTitleGenerator {
+            responses_url: format!("http://{}", listener.local_addr().unwrap()).into(),
+            api_key: "test".into(),
+            client: reqwest::Client::new(),
+            reasoning_effort: None,
+        };
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post(|| async {
+                    (axum::http::StatusCode::BAD_GATEWAY, "private source")
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let error = generator.generate("input".into()).await.unwrap_err();
+        server.abort();
+        assert!(error.to_string().contains("502"));
+        assert!(!format!("{error} {error:?}").contains("private source"));
+    }
 
     #[test]
     fn session_title_source_prefers_user_ask_over_slack_context() {

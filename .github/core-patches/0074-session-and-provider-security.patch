@@ -1,0 +1,2224 @@
+diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
+index 2cd749a904d19c94c8450741c7c4aaf30368ef33..11542b9aac6c471d96b5c20db61c964d5b8992bd 100644
+--- a/contrib/chart/values.yaml
++++ b/contrib/chart/values.yaml
+@@ -124,8 +124,8 @@ console:
+   # Break-glass email/password login. Disable when console is reachable from
+   # the public internet and SSO is configured.
+   passwordLoginEnabled: true
+-  # Optional SSO admission policy. When non-empty, only identities whose email
+-  # domain matches this list can sign in through Google, Slack, or Okta.
++  # Google, Slack and Okta sign-in requires a verified email in this list.
++  # Empty denies SSO. Development only: apiRs.extraEnv.CENTAUR_CONSOLE_SSO_ALLOW_ANY_DOMAIN=true.
+   ssoEmailDomains: []
+   database:
+     # Logical DB the Console handlers use. The bundled Postgres creates it when
+@@ -614,6 +614,9 @@ brain:
+   # `gemini-4-hydrogen`, `antigravity/<model>`).
+   # For Gemini models, supply Google credentials (e.g. `GEMINI_API_KEY`,
+   # `GOOGLE_GENAI_USE_VERTEXAI`, or `AGY_LLM_GATEWAY_URL`) via `brain.extraEnv`.
++  # Restrict providers with brain.extraEnv.BRAIN_ALLOWED_BACKENDS (codex,
++  # claude, antigravity). For claude alone, set a Claude defaultModel and a
++  # custom HTTPS ANTHROPIC_BASE_URL. Excluding codex disables activity summaries.
+   defaultModel: luna
+   defaultThinking: low
+   # Optional OpenAI-compatible API base URL (the Responses API over HTTPS/SSE).
+diff --git a/crates/centaur-api-server/src/console/areas/auth_pages/sso.rs b/crates/centaur-api-server/src/console/areas/auth_pages/sso.rs
+index aca9419cde4c0dd0c89e2ff9ad18640a2f16d3d7..408ba62a86ed8a765073dddcec7ae0b85e677bac 100644
+--- a/crates/centaur-api-server/src/console/areas/auth_pages/sso.rs
++++ b/crates/centaur-api-server/src/console/areas/auth_pages/sso.rs
+@@ -291,11 +291,19 @@ pub(super) async fn callback(
+         Err(()) => return failed(&config, &headers, EXCHANGE_FAILED_ALERT),
+     };
+ 
+-    if !sso_email_allowed(identity.email.as_deref()) {
++    if !identity.email_verified
++        || !sso_email_allowed(
++            identity.email.as_deref(),
++            &env_list("SSO_EMAIL_DOMAINS"),
++            console_env("SSO_ALLOW_ANY_DOMAIN")
++                .as_deref()
++                .and_then(crate::console::boolean_setting)
++                == Some(true),
++        )
++    {
+         return failed(&config, &headers, DOMAIN_ALERT);
+     }
+-    let bootstrap =
+-        identity.email_verified && identity.email.as_deref().is_some_and(bootstrap_admin);
++    let bootstrap = identity.email.as_deref().is_some_and(bootstrap_admin);
+     let pool = match state.console_session_db() {
+         Ok(pool) => pool,
+         Err(error) => return error.into_response(),
+@@ -351,12 +359,14 @@ impl Provider {
+                 result.id_token.as_deref(),
+                 &self.client_id,
+                 &["https://accounts.google.com", "accounts.google.com"],
++                nonce,
+             ),
+             ProviderKind::Slack => {
+                 let mut identity = id_token_identity(
+                     result.id_token.as_deref(),
+                     &self.client_id,
+                     &["https://slack.com"],
++                    nonce,
+                 )?;
+                 let claims = decode_claims(result.id_token.as_deref().ok_or(())?)?;
+                 identity.team_id = claims
+@@ -574,10 +584,18 @@ fn id_token_identity(
+     id_token: Option<&str>,
+     client_id: &str,
+     valid_issuers: &[&str],
++    nonce: &str,
+ ) -> Result<SsoIdentity, ()> {
+     let id_token = id_token.filter(|value| !value.is_empty()).ok_or(())?;
+     let claims = decode_claims(id_token)?;
+-    if claims.get("aud").and_then(Value::as_str) != Some(client_id) {
++    if claims.get("aud").and_then(Value::as_str) != Some(client_id)
++        || claims.get("nonce").and_then(Value::as_str) != Some(nonce)
++        || claims
++            .get("exp")
++            .and_then(Value::as_i64)
++            .is_none_or(|exp| exp <= time::OffsetDateTime::now_utc().unix_timestamp())
++        || claims.get("email_verified") != Some(&Value::Bool(true))
++    {
+         return Err(());
+     }
+     if !claims
+@@ -597,7 +615,6 @@ fn id_token_identity(
+         .get("email")
+         .and_then(Value::as_str)
+         .map(str::to_owned);
+-    let email_verified = claims.get("email_verified") == Some(&Value::Bool(true));
+     let name = claims
+         .get("name")
+         .and_then(Value::as_str)
+@@ -606,7 +623,7 @@ fn id_token_identity(
+     Ok(SsoIdentity {
+         subject,
+         email,
+-        email_verified,
++        email_verified: true,
+         name,
+         team_id: None,
+     })
+@@ -623,18 +640,17 @@ fn decode_claims(id_token: &str) -> Result<Map<String, Value>, ()> {
+         .ok_or(())
+ }
+ 
+-fn sso_email_allowed(email: Option<&str>) -> bool {
+-    let domains = env_list("SSO_EMAIL_DOMAINS");
+-    if domains.is_empty() {
+-        return true;
+-    }
+-    // An address without `@` is compared verbatim and a domain list can admit
+-    // it.
+-    let email = email.unwrap_or_default().trim().to_ascii_lowercase();
+-    let domain = email
+-        .split_once('@')
+-        .map_or(email.as_str(), |(_, domain)| domain);
+-    domains.iter().any(|allowed| allowed == domain)
++fn sso_email_allowed(email: Option<&str>, domains: &[String], allow_any: bool) -> bool {
++    let Some((local, domain)) = email.map(str::trim).and_then(|email| email.split_once('@')) else {
++        return false;
++    };
++    !local.is_empty()
++        && !domain.is_empty()
++        && !domain.contains('@')
++        && ((domains.is_empty() && allow_any)
++            || domains
++                .iter()
++                .any(|allowed| allowed.eq_ignore_ascii_case(domain)))
+ }
+ 
+ fn bootstrap_admin(email: &str) -> bool {
+@@ -840,3 +856,61 @@ async fn okta_identity(
+         team_id: None,
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn security_oidc_requires_nonce_expiry_and_verified_email() {
++        let now = time::OffsetDateTime::now_utc().unix_timestamp();
++        for (kind, issuer) in [
++            (ProviderKind::Google, "https://accounts.google.com"),
++            (ProviderKind::Slack, "https://slack.com"),
++        ] {
++            let provider = Provider {
++                kind,
++                client_id: "client".into(),
++                key: String::new(),
++                client_secret: String::new(),
++            };
++            let valid = serde_json::json!({
++                "aud": "client", "iss": issuer, "sub": "user", "email": "u@example.test",
++                "email_verified": true, "nonce": "flow", "exp": now + 300
++            });
++            for (key, value) in [
++                ("nonce", serde_json::json!("other")),
++                ("nonce", Value::Null),
++                ("exp", Value::from(now)),
++                ("exp", Value::Null),
++                ("email_verified", Value::Bool(false)),
++                ("email_verified", Value::Bool(true)),
++            ] {
++                let mut claims = valid.clone();
++                claims[key] = value;
++                let result = TokenResult {
++                    access_token: String::new(),
++                    id_token: Some(format!(
++                        "header.{}.signature",
++                        URL_SAFE_NO_PAD.encode(claims.to_string())
++                    )),
++                };
++                assert_eq!(
++                    provider.identity(&result, "flow").await.is_ok(),
++                    claims == valid,
++                    "{key}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn security_empty_domain_list_denies_sso() {
++        let email = Some("u@example.test");
++        assert!(!sso_email_allowed(email, &[], false));
++        assert!(sso_email_allowed(email, &[], true));
++        assert!(sso_email_allowed(email, &["example.test".into()], false));
++        assert!(!sso_email_allowed(email, &["other.test".into()], true));
++        assert!(!sso_email_allowed(None, &[], true));
++    }
++}
+diff --git a/crates/centaur-api-server/src/console/areas/subagents.rs b/crates/centaur-api-server/src/console/areas/subagents.rs
+index 8d963229147d095f5e86936da072387124daf463..85d6100f9e1e236b544be8fb45f6968a29847ebb 100644
+--- a/crates/centaur-api-server/src/console/areas/subagents.rs
++++ b/crates/centaur-api-server/src/console/areas/subagents.rs
+@@ -469,7 +469,7 @@ async fn interrupt_subagent(
+         .unwrap_or_else(|| "Interrupted from MCP subagent connector".to_owned());
+ 
+     let outcome = runtime
+-        .interrupt_active_execution(&thread_key, &reason)
++        .interrupt_active_execution(&thread_key, &reason, None)
+         .await?;
+ 
+     Ok(Json(json!({
+diff --git a/crates/centaur-api-server/src/console/mod.rs b/crates/centaur-api-server/src/console/mod.rs
+index 080d69f4b43977e39b9e1ec0fa5502898d73e009..3ebc02fc3e30342b0c17b612854f38e7885204df 100644
+--- a/crates/centaur-api-server/src/console/mod.rs
++++ b/crates/centaur-api-server/src/console/mod.rs
+@@ -106,7 +106,11 @@ pub(crate) fn console_env(suffix: &str) -> Option<String> {
+ /// The boolean Console settings. These are the only values
+ /// [`validate_boolean_settings`] accepts, and the only ones for which
+ /// [`boolean_setting`] returns a value.
+-pub(crate) const BOOLEAN_SETTINGS: &[&str] = &["PASSWORD_LOGIN_ENABLED", "API_CLIENTS_ENABLED"];
++pub(crate) const BOOLEAN_SETTINGS: &[&str] = &[
++    "PASSWORD_LOGIN_ENABLED",
++    "API_CLIENTS_ENABLED",
++    "SSO_ALLOW_ANY_DOMAIN",
++];
+ 
+ /// Unset means enabled; otherwise the strict boolean cast, so an explicitly
+ /// empty value is `None` (falsy, and `null` in `/me`) rather than `false`.
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index a791b30fd1750d263592c4d8b321d8617a23acae..46fff8a166a35524a65af845d3a305f31f30cac9 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -222,7 +222,12 @@ mod tests {
+             )
+             .route(
+                 "/v1/threads/{key}/interrupt",
+-                post(|| async { Json(json!({"interrupted":true})) }),
++                post(|Json(body): Json<Value>| async move {
++                    if body["api_client_id"].as_str().is_none() || body["reason"] == "foreign" {
++                        return (StatusCode::FORBIDDEN, Json(json!({})));
++                    }
++                    (StatusCode::OK, Json(json!({"interrupted":true})))
++                }),
+             )
+             .route(
+                 "/v1/threads/{key}/events",
+@@ -284,13 +289,13 @@ mod tests {
+         .await
+         .unwrap();
+         let channel = centaur_console_db::oid("prn", channel);
+-        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
+-                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now())
+-                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true")
++        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at, last_seen_at)
++                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now(),now())
++                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true, last_seen_at=now()")
+             .execute(&pool).await.unwrap();
+-        let personal: i64 = sqlx::query_scalar(
++        let service: i64 = sqlx::query_scalar(
+             "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
+-             VALUES ('console_user', $1, $2, now(), now()) RETURNING id",
++             VALUES ('workflow', $1, $2, now(), now()) RETURNING id",
+         )
+         .bind(uuid::Uuid::new_v4().to_string())
+         .bind(admin)
+@@ -306,12 +311,12 @@ mod tests {
+             &prefixes,
+             admin,
+             &hex::encode(Sha256::digest(&secret)),
+-            Some(personal),
++            Some(service),
+         )
+         .await
+         .unwrap();
+         let client = centaur_console_db::oid("acl", id);
+-        let personal = centaur_console_db::oid("prn", personal);
++        let service = centaur_console_db::oid("prn", service);
+         let (brain, server) = signed_test_brain(&key).await;
+         let runtime = SessionRuntime::new(
+             store.clone(),
+@@ -362,7 +367,7 @@ mod tests {
+         let forbidden = StatusCode::FORBIDDEN;
+         let ok = StatusCode::OK;
+         let slack = key.as_str();
+-        let override_owner = json!({"principal":personal});
++        let override_owner = json!({"principal":service});
+         call(&write, slack, "", Some(&override_owner), forbidden).await;
+         call(
+             &write,
+@@ -402,22 +407,36 @@ mod tests {
+             call(denied, slack, suffix, data.as_ref(), forbidden).await;
+             call(allowed, slack, suffix, data.as_ref(), ok).await;
+         }
++        call(
++            &write,
++            slack,
++            "/interrupt",
++            Some(&json!({"reason":"foreign"})),
++            forbidden,
++        )
++        .await;
+         let stored = store.get_session(&key).await.unwrap();
+         assert_eq!(stored.iron_control_principal.as_ref(), Some(&channel));
+         let messages = store.list_messages(&key).await.unwrap();
+         let metadata = &messages.last().unwrap().metadata;
++        assert_eq!(metadata["api_client_id"], client);
+         assert_eq!(metadata["client_metadata"]["slack_user_id"], "U1");
+         assert!(metadata.get("slack_user_id").is_none());
+         call(&read, slack, "/user-input", None, forbidden).await;
+         call(&write, slack, "", Some(&override_owner), forbidden).await;
+ 
+-        for disable in [false, true] {
++        for change in ["stale", "revoked", "disabled"] {
+             let mut stream = call(&read, slack, "/events", None, ok)
+                 .await
+                 .into_body()
+                 .into_data_stream();
+             assert_eq!(stream.next().await.unwrap().unwrap(), "data: ready\n\n");
+-            if disable {
++            if change == "stale" {
++                sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now()-interval '16 minutes' WHERE team_id='T123' AND channel_id='C_GENERAL'")
++                    .execute(&pool).await.unwrap();
++                call(&read, slack, "", None, forbidden).await;
++                call(&write, slack, "/interrupt", Some(&json!({})), forbidden).await;
++            } else if change == "disabled" {
+                 set_api_client_disabled(&pool, id, true).await.unwrap();
+             } else {
+                 update_api_client(&pool, id, None, None, Some(&[]))
+@@ -435,6 +454,10 @@ mod tests {
+             assert!(
+                 String::from_utf8_lossy(end[0].as_ref().unwrap()).contains("session.stream_error")
+             );
++            if change == "stale" {
++                sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now() WHERE team_id='T123' AND channel_id='C_GENERAL'")
++                    .execute(&pool).await.unwrap();
++            }
+             update_api_client(&pool, id, None, None, Some(&prefixes))
+                 .await
+                 .unwrap();
+@@ -442,7 +465,7 @@ mod tests {
+         server.abort();
+         set_api_client_disabled(&pool, id, false).await.unwrap();
+         store
+-            .set_iron_control_principal(&key, Some(&personal))
++            .set_iron_control_principal(&key, Some(&service))
+             .await
+             .unwrap();
+         call(&read, slack, "", None, forbidden).await;
+@@ -468,7 +491,7 @@ mod tests {
+         let payload = json!({"messages": [{
+             "role": "user",
+             "parts": [{"type":"text","text":"hi"}],
+-            "metadata": {"source":"test","requester_principal_foreign_id":"console-user-other"}
++            "metadata": {"source":"test","requester_principal_foreign_id":"console-user-other","api_client_id":"acl_forged"}
+         }]});
+         let response = app
+             .oneshot(
+diff --git a/crates/centaur-api-server/src/mcp.rs b/crates/centaur-api-server/src/mcp.rs
+index cd3a5975371acd5cfd2c460462dc7589ed1ca373..a0e718bf9f979fe77d5437bf2c83e96006a13541 100644
+--- a/crates/centaur-api-server/src/mcp.rs
++++ b/crates/centaur-api-server/src/mcp.rs
+@@ -93,6 +93,7 @@ struct McpToolCallOutcome {
+ 
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ struct McpPrincipal {
++    subject: String,
+     token_id: String,
+     principal_id: String,
+     console_user_email: Option<String>,
+@@ -110,6 +111,23 @@ pub(crate) async fn mcp_post(
+     let Some(principal) = authenticate_mcp_bearer(&headers)? else {
+         return Ok(mcp_unauthorized(&headers));
+     };
++    if !centaur_console_db::areas::auth_pages::active_mcp_user(
++        &state.console_session_db()?,
++        &principal.principal_id,
++        &principal.subject,
++    )
++    .await?
++    {
++        return Ok(mcp_unauthorized(&headers));
++    }
++    dispatch_mcp(state, principal, request).await
++}
++
++async fn dispatch_mcp(
++    state: AppState,
++    principal: McpPrincipal,
++    request: McpJsonRpcRequest,
++) -> Result<Response, ApiError> {
+     if request.jsonrpc.as_deref().unwrap_or("2.0") != "2.0" {
+         return Ok(mcp_json_error(
+             request.id.unwrap_or(Value::Null),
+@@ -567,12 +585,13 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
+     let name = first_non_empty_owned([
+         console_user_name.clone(),
+         console_user_email.clone(),
+-        claims.sub,
++        claims.sub.clone(),
+         Some(claims.principal_id.clone()),
+     ])
+     .unwrap_or_else(|| claims.principal_id.clone());
+ 
+     Ok(Some(McpPrincipal {
++        subject: claims.sub.unwrap_or_default(),
+         token_id,
+         principal_id: claims.principal_id,
+         console_user_email,
+@@ -1095,6 +1114,57 @@ mod mcp_tests {
+         }
+     }
+ 
++    #[test]
++    fn security_mcp_revokes_a_live_token_on_disable() {
++        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
++            return;
++        };
++        let _lock = ENV_LOCK.lock().unwrap();
++        let _env = EnvGuard::set(&[
++            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
++            ("CENTAUR_MCP_PUBLIC_URL", "http://localhost:3000/mcp"),
++            ("CENTAUR_CONSOLE_PUBLIC_URL", "http://localhost:3001"),
++        ]);
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let pool = sqlx::PgPool::connect(&url).await.unwrap();
++            let user: i64 = sqlx::query_scalar(
++                "INSERT INTO users(email, status, created_at, updated_at) \
++                 VALUES ($1, 'active', now(), now()) RETURNING id",
++            )
++            .bind(format!("{}@example.test", uuid::Uuid::new_v4()))
++            .fetch_one(&pool).await.unwrap();
++            let principal: i64 = sqlx::query_scalar(
++                "INSERT INTO principals(kind, console_user_id, created_by_id, created_at, updated_at) \
++                 VALUES ('console_user', $1, $1, now(), now()) RETURNING id",
++            )
++            .bind(user).fetch_one(&pool).await.unwrap();
++            let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"))
++                .with_console_db(pool.clone());
++            let claims = json!({
++                "iss": "http://localhost:3001", "aud": "http://localhost:3000/mcp",
++                "exp": OffsetDateTime::now_utc().unix_timestamp() + 3600, "scope": "mcp:tools",
++                "principal_id": centaur_console_db::oid("prn", principal),
++                "sub": centaur_console_db::oid("usr", user)
++            });
++            let token = test_jwt("test-secret", claims);
++            let call = async || {
++                let request = McpJsonRpcRequest {
++                    jsonrpc: None, id: Some(json!(1)), method: "ping".into(), params: json!({})
++                };
++                mcp_post(State(state.clone()), mcp_auth_headers(&token), Json(request))
++                    .await.unwrap().status()
++            };
++            assert_eq!(call().await, StatusCode::OK);
++            sqlx::query("UPDATE users SET status='disabled' WHERE id=$1")
++                .bind(user).execute(&pool).await.unwrap();
++            assert_eq!(call().await, StatusCode::UNAUTHORIZED);
++        });
++    }
++
+     #[test]
+     fn mcp_codemode_rejects_tools_outside_its_surface() {
+         let _lock = ENV_LOCK.lock().unwrap();
+@@ -1115,15 +1185,17 @@ mod mcp_tests {
+             }),
+         );
+         let call = |name: &str| {
+-            let response = mcp_post(
+-                State(state.clone()),
+-                mcp_auth_headers(&token),
+-                Json(McpJsonRpcRequest {
++            let response = dispatch_mcp(
++                state.clone(),
++                authenticate_mcp_bearer(&mcp_auth_headers(&token))
++                    .unwrap()
++                    .unwrap(),
++                McpJsonRpcRequest {
+                     jsonrpc: Some("2.0".to_owned()),
+                     id: Some(json!(1)),
+                     method: "tools/call".to_owned(),
+                     params: json!({"name": name, "arguments": {}}),
+-                }),
++                },
+             )
+             .now_or_never()
+             .unwrap()
+@@ -1150,6 +1222,7 @@ mod mcp_tests {
+     fn mcp_codemode_tools_validate_arguments_before_resolving_the_endpoint() {
+         let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"));
+         let principal = McpPrincipal {
++            subject: String::new(),
+             token_id: "test-token".to_owned(),
+             principal_id: "prn_test".to_owned(),
+             console_user_email: None,
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index cac8b76d1698ab4a4e53f0b7dd58b1af33df5a59..9f2441ddb86652231f2630f4d38c84d8c3be9c71 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -945,6 +945,11 @@ async fn append_messages(
+                 api_client_metadata(caller.identity(), Some(message.metadata.take()));
+         } else {
+             sanitize_requester_metadata(caller.class(), &mut message.metadata);
++            if caller.class() == CallerClass::ApiClient
++                && let Some(fields) = message.metadata.as_object_mut()
++            {
++                fields.insert("api_client_id".into(), Value::from(caller.identity()));
++            }
+         }
+     }
+     let outcome = state
+@@ -1194,13 +1199,14 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+ 
+ /// `requester_principal_foreign_id` is an identity assertion made by the
+ /// authenticated Console service, not ordinary caller-controlled metadata.
+-/// Strip it from every other caller class before persisting metadata so
+-/// the runtime can safely honor Console requesters on any thread namespace.
++/// Remove caller-supplied API client IDs on every path. Only authenticated
++/// API client requests can stamp that field after sanitization.
+ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
+-    if caller_class != CallerClass::Console
+-        && let Value::Object(fields) = metadata
+-    {
+-        fields.remove("requester_principal_foreign_id");
++    if let Value::Object(fields) = metadata {
++        fields.remove("api_client_id");
++        if caller_class != CallerClass::Console {
++            fields.remove("requester_principal_foreign_id");
++        }
+     }
+ }
+ 
+@@ -1218,9 +1224,12 @@ async fn interrupt_session_execution(
+         .map(str::trim)
+         .filter(|value| !value.is_empty())
+         .unwrap_or("Interrupted from Slack");
++    let client = (caller.class() == CallerClass::ApiClient
++        && thread_key.as_str().starts_with("slack:"))
++    .then(|| caller.identity());
+     let outcome = state
+         .runtime()?
+-        .interrupt_active_execution(&thread_key, reason)
++        .interrupt_active_execution(&thread_key, reason, client)
+         .await?;
+     Ok(Json(InterruptSessionExecutionResponse {
+         ok: true,
+diff --git a/crates/centaur-api-server/src/slack_proxy/catalog.rs b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+index 6701b8b591dc67ce0b8a224cb47c7d805be17700..f15b727d014f908cf47fe91619e7a12dc795a509 100644
+--- a/crates/centaur-api-server/src/slack_proxy/catalog.rs
++++ b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+@@ -1,8 +1,8 @@
+ //! Keeps the Console's Slack channel catalog current through the Slack client
+ //! the proxy routes use.
+ //!
+-//! Every [`PASS_INTERVAL`] a pass refreshes the channel list once it is an
+-//! hour old, then the members of up to [`MEMBERSHIP_BATCH_SIZE`] channels whose
++//! Every [`PASS_INTERVAL`] a pass refreshes the channel list once it is ten
++//! minutes old, then the members of up to [`MEMBERSHIP_BATCH_SIZE`] channels whose
+ //! membership is a day old. Advisory locks keep each refresh to one api-rs
+ //! replica at a time, and staleness is read from the catalog itself, so
+ //! replicas do not multiply the Slack calls.
+@@ -67,8 +67,9 @@ async fn call(
+     }
+ }
+ 
+-const PASS_INTERVAL: Duration = Duration::from_secs(10 * 60);
+-const CATALOG_MAX_AGE_SECS: i64 = 60 * 60;
++const PASS_INTERVAL: Duration = Duration::from_secs(2 * 60);
++// Leave time for pagination and a missed pass before channel grants expire.
++const CATALOG_MAX_AGE_SECS: i64 = 10 * 60;
+ const MEMBERSHIP_TTL_SECS: i64 = 24 * 60 * 60;
+ const MEMBERSHIP_RETRY_SECS: i64 = 60 * 60;
+ const MEMBERSHIP_BATCH_SIZE: i64 = 100;
+@@ -301,6 +302,14 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn security_refresh_before_channel_grants_expire() {
++        assert!(
++            Duration::from_secs(CATALOG_MAX_AGE_SECS as u64) + PASS_INTERVAL
++                < Duration::from_secs(900)
++        );
++    }
++
+     #[test]
+     fn parses_only_named_channels() {
+         let channel = parse_channel(&json!({
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 9e26d0f79443a7033951e49e45efd00070ae791e..adc6a8db07b621473f22775f8048708cd9e19552 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -589,6 +589,7 @@ pub struct Turn {
+ /// The thread's running turn, as a tool call sees it.
+ #[derive(Clone, Debug)]
+ pub struct Running {
++    pub caller: Option<centaur_session_core::TurnCaller>,
+     pub request_id: String,
+     /// The turn's Code Mode token, for the executor and proxy.
+     pub token: Option<TurnToken>,
+@@ -615,6 +616,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+         Box::pin(async move {
+             #[derive(Default, Deserialize)]
+             struct Metadata {
++                caller: Option<centaur_session_core::TurnCaller>,
+                 #[serde(default)]
+                 tool_token: Option<TurnToken>,
+                 #[serde(default)]
+@@ -634,6 +636,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
+             Ok(Some(Running {
+                 request_id: record.request_id,
++                caller: metadata.caller,
+                 token: metadata.tool_token,
+                 bot_token: metadata.bot_tool_token,
+                 hands_token: metadata.hands_token,
+@@ -1151,6 +1154,7 @@ pub(crate) mod tests {
+         .await;
+         let code_mode = code_mode(&server);
+         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            caller: None,
+             request_id: "exe_1".into(),
+             token: Some(TurnToken {
+                 requester: None,
+@@ -1206,6 +1210,7 @@ pub(crate) mod tests {
+         for turns in [
+             Fixed(None),
+             Fixed(Some(Running {
++                caller: None,
+                 request_id: "exe_2".into(),
+                 token: None,
+                 bot_token: None,
+@@ -1299,6 +1304,7 @@ pub(crate) mod tests {
+             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
+         );
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            caller: None,
+             request_id: "exe_1".into(),
+             token: Some(TurnToken {
+                 requester: None,
+diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
+index 3ad7bb5485e6f18fcb97ee5604930767d49af34d..cefa0bcbc4515dcfc903c74cacf1fb98e7caa40e 100644
+--- a/crates/centaur-brain/src/images.rs
++++ b/crates/centaur-brain/src/images.rs
+@@ -444,6 +444,7 @@ mod tests {
+         };
+         let turns = |token| {
+             Arc::new(Fixed(Some(Running {
++                caller: None,
+                 request_id: "run".into(),
+                 token,
+                 bot_token: None,
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 5554d9c97294424b6e8473e9260fffaeed87cd6e..bd219b9c5149b76eb65cec80a6a4118f8bd387b5 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -57,6 +57,9 @@ struct ServeArgs {
+     database_url: Option<String>,
+     #[arg(long, env = "BRAIN_DEFAULT_MODEL", default_value = "luna")]
+     default_model: String,
++    /// Comma-separated backend names. Claude-only mode requires a custom HTTPS proxy.
++    #[arg(long, env = "BRAIN_ALLOWED_BACKENDS")]
++    allowed_backends: Option<String>,
+     #[arg(long, env = "BRAIN_DEFAULT_THINKING", default_value = "low")]
+     thinking: String,
+     #[arg(long, env = "OPENAI_BASE_URL")]
+@@ -88,8 +91,20 @@ struct ServeArgs {
+ 
+ #[tokio::main]
+ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    let command = Cli::parse().command;
++    let allowed = match &command {
++        CliCommand::Serve(args) => {
++            let allowed = worker::AllowedBackends::parse(
++                args.allowed_backends.as_deref(),
++                args.anthropic_base_url.as_deref(),
++            )?;
++            allowed.check(&worker::parse_model(&args.default_model)?)?;
++            allowed
++        }
++        CliCommand::Migrate(_) => worker::AllowedBackends::ALL,
++    };
+     let telemetry = init_telemetry(TelemetryConfig::from_env_with_service_name("centaur-brain"))?;
+-    let args = match Cli::parse().command {
++    let args = match command {
+         CliCommand::Serve(args) => args,
+         CliCommand::Migrate(args) => {
+             migrate::run(&args.database_url, args.brain_database_url.as_deref()).await?;
+@@ -129,8 +144,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+         None => tracing::info!("hand tools are off"),
+     }
+     let (commands, receiver) = mpsc::unbounded_channel();
+-    let activity_events = if let Some(config) =
+-        activity_summary::from_env(args.openai_base_url.as_deref())
++    let activity_events = if allowed.codex
++        && let Some(config) = activity_summary::from_env(args.openai_base_url.as_deref())
+     {
+         let worker = activity_summary::BrainActivitySummaryWorker::new(config, commands.clone())?;
+         let (activity_tx, activity_rx) = mpsc::channel(activity_summary::ACTIVITY_CHANNEL_CAPACITY);
+@@ -141,6 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     };
+     let _worker = worker::spawn(
+         worker::Config {
++            allowed,
+             database_url: args.database_url,
+             default_model: args.default_model,
+             thinking: args.thinking,
+@@ -163,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     axum::serve(
+         listener,
+         server::router(server::AppState {
++            allowed,
+             code_mode,
+             commands,
+             sessions,
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 331e1a9b49c573c335548d03cf6744e5e968ac63..00ce0d603fe656400b661050fec47e6bd953d55c 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -34,6 +34,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
+ 
+ #[derive(Clone)]
+ pub struct AppState {
++    pub allowed: crate::worker::AllowedBackends,
+     pub code_mode: std::sync::Arc<crate::codemode::CodeMode>,
+     pub commands: mpsc::UnboundedSender<Command>,
+     pub sessions: SessionIds,
+@@ -223,7 +224,16 @@ async fn submit(
+         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure.to_string()),
+     };
+     match crate::blocks::parse(&line) {
+-        Ok(crate::blocks::Input::User(_)) => {}
++        Ok(crate::blocks::Input::User(turn)) => {
++            if let Some(model) = turn
++                .model
++                .as_deref()
++                .and_then(|raw| crate::worker::parse_model(raw).ok())
++                && let Err(message) = state.allowed.check(&model)
++            {
++                return error(StatusCode::FORBIDDEN, message);
++            }
++        }
+         Ok(_) => return error(StatusCode::BAD_REQUEST, "input_line must be a user line"),
+         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
+     }
+@@ -381,12 +391,28 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
+     }
+ }
+ 
+-async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
++#[derive(Deserialize)]
++struct InterruptRequest {
++    api_client_id: Option<String>,
++}
++
++async fn interrupt(
++    State(state): State<AppState>,
++    Path(thread_key): Path<String>,
++    request: Option<Json<InterruptRequest>>,
++) -> Response {
++    let api_client_id = request.and_then(|Json(request)| request.api_client_id);
+     let thread = match state.thread(thread_key, None).await {
+         Ok(thread) => thread,
+         Err(response) => return *response,
+     };
+-    match ask(&state, |reply| Command::Interrupt { thread, reply }).await {
++    match ask(&state, |reply| Command::Interrupt {
++        thread,
++        api_client_id,
++        reply,
++    })
++    .await
++    {
+         Some(Ok(request_id)) => Json(json!({
+             "interrupted": request_id.is_some(),
+             "request_id": request_id,
+@@ -554,7 +580,7 @@ impl IntoResponse for ThreadError {
+             Self::NotFound => error(StatusCode::NOT_FOUND, "question request was not found"),
+             Self::Forbidden => error(
+                 StatusCode::FORBIDDEN,
+-                "only the original requester may answer these questions",
++                "only the original requester may perform this action",
+             ),
+             Self::Conflict(message) => error(StatusCode::CONFLICT, &message),
+             Self::Internal(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+@@ -595,7 +621,14 @@ mod tests {
+         code_mode_url: &str,
+         hands: Option<std::sync::Arc<crate::hands::Hands>>,
+     ) -> Brain {
+-        brain_with_tracer(model_url, code_mode_url, hands, None).await
++        brain_with_tracer(
++            model_url,
++            code_mode_url,
++            hands,
++            None,
++            worker::AllowedBackends::ALL,
++        )
++        .await
+     }
+ 
+     async fn brain_with_tracer(
+@@ -603,12 +636,14 @@ mod tests {
+         code_mode_url: &str,
+         hands: Option<std::sync::Arc<crate::hands::Hands>>,
+         tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
++        allowed: worker::AllowedBackends,
+     ) -> Brain {
+         let (private, public) = keys::pair();
+         let (commands, receiver) = mpsc::unbounded_channel();
+         let code_mode = crate::codemode::tests::code_mode(code_mode_url);
+         worker::spawn(
+             worker::Config {
++                allowed,
+                 hands,
+                 database_url: None,
+                 default_model: "luna".into(),
+@@ -630,6 +665,7 @@ mod tests {
+         .unwrap();
+         let sessions = SessionIds::new(None).unwrap();
+         let state = AppState {
++            allowed,
+             allowed_slack_channels: None,
+             code_mode,
+             commands,
+@@ -733,6 +769,7 @@ mod tests {
+         let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
+         let (commands, _receiver) = mpsc::unbounded_channel();
+         let state = AppState {
++            allowed: worker::AllowedBackends::ALL,
+             allowed_slack_channels: None,
+             code_mode: crate::codemode::tests::code_mode("http://localhost"),
+             commands,
+@@ -1108,6 +1145,7 @@ mod tests {
+                         "request_id": execution,
+                         "supports_user_input": true,
+                         "requester_user_id": "U1",
++                        "metadata":{"slack_team_id":"T","slack_user_id":"U1"},
+                         "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Help choose"}]}}
+                     }),
+                 )
+@@ -1216,6 +1254,7 @@ mod tests {
+                         thread,
+                         json!({
+                             "request_id": "steer_decision",
++                            "metadata":{"slack_team_id":"T","slack_user_id":"U1"},
+                             "steer": true,
+                             "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "decision withdrawn"}]}}
+                         }),
+@@ -1408,6 +1447,7 @@ mod tests {
+                 let code_mode = crate::codemode::tests::code_mode("http://127.0.0.1:1");
+                 worker::spawn(
+                     worker::Config {
++                        allowed: worker::AllowedBackends::ALL,
+                         hands: None,
+                         database_url: Some(db_url),
+                         default_model: "luna".into(),
+@@ -1428,6 +1468,7 @@ mod tests {
+                 )
+                 .unwrap();
+                 let state = AppState {
++                    allowed: worker::AllowedBackends::ALL,
+                     allowed_slack_channels: None,
+                     code_mode,
+                     commands,
+@@ -1717,6 +1758,87 @@ mod tests {
+         assert!(!replay.contains("event: session.user_message"));
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn security_denied_model_cannot_pin_or_submit_a_turn() {
++        let allowed = worker::AllowedBackends::parse(Some("codex"), None).unwrap();
++        let brain = brain_with_tracer(
++            "http://127.0.0.1:1",
++            "http://127.0.0.1:1",
++            None,
++            None,
++            allowed,
++        )
++        .await;
++        let thread = "slack:T:C:restricted";
++        for model in ["neon", "claude-sonnet-4-6"] {
++            let body = json!({
++                "request_id": "denied", "system_prompt": "should not be pinned",
++                "input_line": {"type": "user", "model": model, "message": {"content": "hello"}}
++            });
++            let (status, _) = brain.submit_body(thread, body).await;
++            assert_eq!(status, 403);
++            assert!(
++                brain
++                    .sessions
++                    .resolve(thread)
++                    .await
++                    .unwrap()
++                    .system_prompt
++                    .is_none()
++            );
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn security_interrupt_checks_the_running_client() {
++        for owner in [None, Some("acl_a")] {
++            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
++            let thread = "slack:T:C:8";
++            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
++            let turn = json!({
++                "request_id": "exe_owner", "input_line": input,
++                "metadata": {"api_client_id": owner}
++            });
++            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
++            tokio::time::timeout(Duration::from_secs(30), async {
++                while bodies.lock().unwrap().is_empty() {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++            })
++            .await
++            .unwrap();
++            let interrupt = async |id: &str| {
++                brain
++                    .client
++                    .post(format!("{}/v1/threads/{thread}/interrupt", brain.url))
++                    .header(AUTHORIZATION, brain.auth_header(thread))
++                    .json(&json!({"api_client_id":id}))
++                    .send()
++                    .await
++                    .unwrap()
++                    .status()
++            };
++            let steer = async |caller: Option<&str>| {
++                let body = json!({
++                    "request_id": "steer", "steer": true, "input_line": input,
++                    "metadata": {"api_client_id": caller}
++                });
++                brain.submit_body(thread, body).await.0
++            };
++            assert_eq!(steer(Some("acl_b")).await, 409);
++            assert_eq!(steer(None).await, 409);
++            if owner.is_some() {
++                assert_eq!(steer(owner).await, 200);
++            }
++            assert_eq!(interrupt("acl_b").await, 403);
++            if let Some(id) = owner {
++                assert_eq!(interrupt(id).await, 200);
++            }
++            gate.add_permits(10);
++        }
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn steer_requires_the_running_requester_before_inbox_submission() {
+         for requester in [Some("prn_ada"), None] {
+@@ -1735,7 +1857,10 @@ mod tests {
+             let (token, _) = brain.signer.sign(&grant, now()).unwrap();
+             // An unsigned field on a fresh submit cannot replace the signed claim.
+             let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+-            let turn = json!({"request_id":"exe_1", "tool_token":token, "requester":"prn_grace", "input_line":input});
++            let turn = json!({
++                "request_id": "exe_1", "tool_token": token, "requester": "prn_grace",
++                "metadata": {"slack_team_id":"T1","slack_user_id":"U1"}, "input_line": input
++            });
+             assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+             tokio::time::timeout(Duration::from_secs(30), async {
+                 while bodies.lock().unwrap().is_empty() {
+@@ -1766,6 +1891,18 @@ mod tests {
+             if requester.is_some() {
+                 assert_eq!(brain.submit_body(thread, steer(None)).await.0, 409);
+             }
++            if requester.is_none() {
++                for metadata in [
++                    json!({}),
++                    json!({"api_client_id":"acl_b"}),
++                    json!({"slack_team_id":"T2","slack_user_id":"U1"}),
++                    json!({"slack_team_id":"T1","slack_user_id":"U2"}),
++                ] {
++                    let mut other = steer(None);
++                    other["metadata"] = metadata;
++                    assert_eq!(brain.submit_body(thread, other).await.0, 409);
++                }
++            }
+             // Reusing the refused request id proves it never reached the log.
+             let (status, body) = brain.submit_body(thread, steer(requester)).await;
+             assert_eq!(status, 200, "{body}");
+@@ -2409,7 +2546,9 @@ mod tests {
+         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+         tokio::spawn(async move { axum::serve(listener, model).await });
+-        let brain = brain_with(&model_url, "http://127.0.0.1:9", None).await;
++        let allowed =
++            worker::AllowedBackends::parse(Some("claude"), Some("https://proxy.example")).unwrap();
++        let brain = brain_with_tracer(&model_url, "http://127.0.0.1:9", None, None, allowed).await;
+         let thread = "slack:T:C:77";
+         let (token, _) = brain.token(thread, now());
+         let (status, body) = brain
+@@ -2881,7 +3020,14 @@ mod tests {
+         tokio::spawn(async move { axum::serve(executor_listener, executor_app).await });
+ 
+         let (model_url, _) = model_server(None).await;
+-        let brain = brain_with_tracer(&model_url, &executor_url, None, Some(tracer)).await;
++        let brain = brain_with_tracer(
++            &model_url,
++            &executor_url,
++            None,
++            Some(tracer),
++            worker::AllowedBackends::ALL,
++        )
++        .await;
+         let thread = "slack:T:C:otel";
+         let (token, _) = brain.token(thread, now());
+         let incoming_tp = "00-abcdef0123456789abcdef0123456789-2222222222222222-01";
+@@ -3911,6 +4057,7 @@ mod tests {
+             );
+             let worker_join = worker::spawn(
+                 worker::Config {
++                    allowed: worker::AllowedBackends::ALL,
+                     hands: None,
+                     database_url: Some(db_url.clone()),
+                     default_model: "claude-sonnet-4-6".into(),
+@@ -3932,6 +4079,7 @@ mod tests {
+             .unwrap();
+             let sessions = SessionIds::new(Some(&db_url)).unwrap();
+             let state = AppState {
++                allowed: worker::AllowedBackends::ALL,
+                 allowed_slack_channels: None,
+                 code_mode,
+                 commands,
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index d91e825477ffd3c9d1080f157c37f1acc84e6839..d57315c86490423a3de24a26e1cd9d457866ec44 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -83,8 +83,78 @@ pub enum CodexAuthMode {
+     AccessToken,
+ }
+ 
++#[derive(Clone, Copy)]
++pub struct AllowedBackends {
++    pub codex: bool,
++    claude: bool,
++    google: bool,
++}
++
++impl AllowedBackends {
++    pub const ALL: Self = Self {
++        codex: true,
++        claude: true,
++        google: true,
++    };
++
++    pub fn parse(
++        raw: Option<&str>,
++        anthropic_base_url: Option<&str>,
++    ) -> Result<Self, &'static str> {
++        let Some(raw) = raw else { return Ok(Self::ALL) };
++        let mut allowed = Self {
++            codex: false,
++            claude: false,
++            google: false,
++        };
++        for name in raw.split(',').map(str::trim) {
++            match name {
++                "codex" => allowed.codex = true,
++                "claude" => allowed.claude = true,
++                antigravity::FAMILY => allowed.google = true,
++                _ => return Err("BRAIN_ALLOWED_BACKENDS expects codex, claude or antigravity"),
++            }
++        }
++        if allowed.claude && !allowed.codex && !allowed.google {
++            let valid = anthropic_base_url
++                .and_then(|base| url::Url::parse(base).ok())
++                .is_some_and(|url| {
++                    url.scheme() == "https"
++                        && url.username().is_empty()
++                        && url.password().is_none()
++                        && url.query().is_none()
++                        && url.fragment().is_none()
++                        && url
++                            .host_str()
++                            .is_some_and(|host| host.trim_end_matches('.') != "api.anthropic.com")
++                });
++            if !valid {
++                return Err(
++                    "BRAIN_ALLOWED_BACKENDS=claude requires a custom HTTPS ANTHROPIC_BASE_URL",
++                );
++            }
++        }
++        Ok(allowed)
++    }
++
++    pub fn check(self, model: &ModelSelection) -> Result<(), &'static str> {
++        let permitted = match model.backend.as_str() {
++            "codex" => self.codex,
++            "claude" => self.claude,
++            antigravity::FAMILY => self.google,
++            _ => false,
++        };
++        if permitted {
++            Ok(())
++        } else {
++            Err("model denied by BRAIN_ALLOWED_BACKENDS")
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub struct Config {
++    pub allowed: AllowedBackends,
+     pub database_url: Option<String>,
+     pub default_model: String,
+     pub thinking: String,
+@@ -147,6 +217,7 @@ pub enum Command {
+     },
+     Interrupt {
+         thread: ThreadRef,
++        api_client_id: Option<String>,
+         reply: oneshot::Sender<Result<Option<String>, ThreadError>>,
+     },
+     Page {
+@@ -253,6 +324,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) ->
+     };
+     let storage = open_storage(config.database_url.as_deref(), effects).await?;
+     let brain = Arc::new(Brain {
++        allowed: config.allowed,
+         storage,
+         default_model: parse_model(&config.default_model)?,
+         thinking: config.thinking.parse()?,
+@@ -340,6 +412,7 @@ async fn open_storage(database_url: Option<&str>, effects: Effects) -> Result<St
+ }
+ 
+ struct Brain {
++    allowed: AllowedBackends,
+     storage: Storage,
+     default_model: ModelSelection,
+     thinking: Thinking,
+@@ -588,9 +661,13 @@ impl Brain {
+                 };
+                 let _ = reply.send(result);
+             }
+-            Command::Interrupt { thread, reply } => {
++            Command::Interrupt {
++                thread,
++                api_client_id,
++                reply,
++            } => {
+                 let outcome = match self.thread(&thread, Open::Existing).await {
+-                    Ok(Some(thread)) => thread.interrupt().await.map_err(ThreadError::Internal),
++                    Ok(Some(thread)) => thread.interrupt(api_client_id).await,
+                     Ok(None) => Ok(None),
+                     Err(error) => Err(error.into()),
+                 };
+@@ -675,6 +752,11 @@ impl Brain {
+             .model
+             .as_deref()
+             .and_then(|model| parse_model(model).ok());
++        if let Some(model) = &model {
++            self.allowed
++                .check(model)
++                .map_err(|message| ThreadError::BadRequest(message.into()))?;
++        }
+         let thinking = turn
+             .reasoning
+             .as_deref()
+@@ -871,6 +953,7 @@ impl Brain {
+                 }
+             }
+         };
++        self.allowed.check(&latest_model)?;
+         let (history, mut durable) = user_input::History::load(&log).await?;
+         if durable == 0
+             && self.storage.has_legacy_log
+@@ -953,6 +1036,7 @@ impl Brain {
+         questions_enabled: bool,
+         override_record: Option<SessionRecord>,
+     ) -> Result<ActiveSession, Error> {
++        self.allowed.check(&session_model)?;
+         if initial.service_tier == ServiceTier::Fast
+             && self.openai.default.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
+         {
+@@ -1046,6 +1130,9 @@ impl Brain {
+             questions_enabled,
+         )
+         .into();
++        // Nanocode installs native defaults for missing Codex/Claude harnesses.
++        // Guard their builders too, including subagents and restored sessions.
++        let allowed = self.allowed;
+         let mut builder = Nanocode::builder()
+             .openai(
+                 CodexHarness::new(model_client)
+@@ -1053,6 +1140,11 @@ impl Brain {
+                     .configure({
+                         let instructions = Arc::clone(&instructions);
+                         move |builder| {
++                            if !allowed.codex {
++                                return Err(nanocode::NanocodeError::InvalidRequest(
++                                    "Codex disabled".into(),
++                                ));
++                            }
+                             Ok(builder
+                                 .service_tier(initial.service_tier)
+                                 .additional_instructions(Arc::clone(&instructions)))
+@@ -1060,18 +1152,21 @@ impl Brain {
+                     }),
+             )
+             .claude(claude(
++                allowed.claude,
+                 self.anthropic_base_url.as_deref(),
+                 self.anthropic_auth_mode,
+                 Arc::clone(&instructions),
+                 as_of,
+             ))
+-            .google(self.google.clone())
+             .tools(tools)
+             .without_cua()
+             .runner_management(false)
+             .thinking(session_thinking)
+             .durability(store.clone())
+             .gate_turns(facts);
++        if allowed.google {
++            builder = builder.google(self.google.clone());
++        }
+         if session_model.backend.as_str() == antigravity::FAMILY {
+             builder = builder.model_instructions(session_model.clone(), instructions);
+         }
+@@ -1228,11 +1323,13 @@ impl Brain {
+             )
+             .await
+         {
+-            if questions_enabled != active.questions_enabled {
+-                // Running on the prior runtime would offer the wrong tools.
++            if questions_enabled != active.questions_enabled
++                || self.allowed.check(&target_model).is_err()
++            {
++                // Never run a denied queued model on the previous session.
+                 let fields = Map::from_iter([(
+                     "error".into(),
+-                    json!("could not configure this turn's question tool"),
++                    json!("could not configure this turn's model or question tool"),
+                 )]);
+                 match thread
+                     .log
+@@ -1387,6 +1484,7 @@ impl Thread {
+         let prompt = blocks::prepare_prompt(prompt, turn_model.backend.as_str())
+             .await
+             .map_err(|err| ThreadError::Internal(err.to_owned()))?;
++        let caller = caller_metadata.and_then(centaur_session_core::TurnCaller::from_metadata);
+         // Check the token and capture its turn id from the same log snapshot.
+         // A refusal must leave no queued submission for the driver to pick up.
+         let running = if steer {
+@@ -1396,7 +1494,15 @@ impl Thread {
+                 .await
+                 .map_err(|error| internal(&error))?
+                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
+-            if requester != running.token.and_then(|token| token.requester) {
++            if !centaur_session_core::TurnCaller::same_speaker(
++                running
++                    .token
++                    .as_ref()
++                    .and_then(|token| token.requester.as_deref()),
++                requester.as_deref(),
++                running.caller.as_ref(),
++                caller.as_ref(),
++            ) {
+                 return Err(ThreadError::Conflict(
+                     "steer requester differs from running turn".into(),
+                 ));
+@@ -1416,6 +1522,9 @@ impl Thread {
+                 "service_tier": turn_initial.service_tier,
+             },
+         });
++        if let Some(caller) = caller {
++            metadata["caller"] = json!(caller);
++        }
+         if let Some(id) = requester_user_id {
+             metadata["requester_user_id"] = json!(id);
+         }
+@@ -1585,18 +1694,29 @@ impl Thread {
+         Ok(status)
+     }
+ 
+-    async fn interrupt(&self) -> Result<Option<String>, String> {
+-        let Some(running) = self.running().await? else {
++    async fn interrupt(
++        &self,
++        api_client_id: Option<String>,
++    ) -> Result<Option<String>, ThreadError> {
++        let Some(turn) = self.log.running().await.map_err(ThreadError::Internal)? else {
+             return Ok(None);
+         };
++        if let Some(id) = api_client_id {
++            if turn.caller != Some(centaur_session_core::TurnCaller::ApiClient(id.clone())) {
++                return Err(ThreadError::Forbidden);
++            }
++            info!(api_client_id = %id, request_id = %turn.request_id, "API client requested interrupt");
++        }
++        let running = turn.request_id;
+         self.questions
+             .cancel_turn(&running, "turn interrupted")
+-            .await?;
++            .await
++            .map_err(ThreadError::Internal)?;
+         self.active_session()
+             .inbox
+             .cancel(&running, &Map::new())
+             .await
+-            .map_err(|error| error.to_string())?;
++            .map_err(|error| ThreadError::Internal(error.to_string()))?;
+         Ok(Some(running))
+     }
+ 
+@@ -2658,6 +2778,7 @@ fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClien
+ /// are stripped so the session cannot bypass time-bounded connectors, and the
+ /// environment date is pinned to the cutoff day.
+ fn claude(
++    enabled: bool,
+     base_url: Option<&str>,
+     mode: AnthropicAuthMode,
+     instructions: Arc<str>,
+@@ -2670,6 +2791,11 @@ fn claude(
+         .direct_tools_for(|_| true)
+         .direct_subagents(true)
+         .configure(move |mut builder| {
++            if !enabled {
++                return Err(nanocode::NanocodeError::InvalidRequest(
++                    "Claude disabled".into(),
++                ));
++            }
+             let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
+             if let Some(date) = &as_of_date {
+                 env = env.date(date.clone());
+@@ -3134,6 +3260,35 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn security_backend_policy_checks_resolved_aliases() {
++        let claude =
++            AllowedBackends::parse(Some("claude"), Some("https://proxy.example/v1")).unwrap();
++        let multi = AllowedBackends::parse(Some("codex, antigravity"), None).unwrap();
++        for raw in [
++            "luna",
++            "gpt-6.3-astra",
++            "neon",
++            "google/gemini",
++            "hydrogen",
++            "claude-sonnet-4-6",
++        ] {
++            let model = parse_model(raw).unwrap();
++            assert_eq!(claude.check(&model).is_ok(), raw.starts_with("claude"));
++            assert_eq!(multi.check(&model).is_ok(), !raw.starts_with("claude"));
++            assert!(
++                AllowedBackends::parse(None, None)
++                    .unwrap()
++                    .check(&model)
++                    .is_ok()
++            );
++        }
++        for raw in ["", "claude,", "unknown"] {
++            assert!(AllowedBackends::parse(Some(raw), None).is_err());
++        }
++        assert!(AllowedBackends::parse(Some("claude"), None).is_err());
++    }
++
+     #[test]
+     fn parse_model_routes_neon_and_gemini_to_antigravity() {
+         let neon = parse_model("neon").unwrap();
+diff --git a/crates/centaur-brain/tests/backends.rs b/crates/centaur-brain/tests/backends.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..facd756445aee3c514610a62a6eb32751f553c2d
+--- /dev/null
++++ b/crates/centaur-brain/tests/backends.rs
+@@ -0,0 +1,25 @@
++use std::process::Command;
++
++#[test]
++fn security_backend_rejections_precede_startup() {
++    for (model, base) in [
++        ("luna", "https://proxy.example"),
++        ("neon", "https://proxy.example"),
++        ("claude-sonnet-4-6", ""),
++        ("claude-sonnet-4-6", "https://API.ANTHROPIC.COM.:443/v1"),
++    ] {
++        let output = Command::new(env!("CARGO_BIN_EXE_centaur-brain"))
++            .env_clear()
++            .env("BRAIN_ALLOWED_BACKENDS", "claude")
++            .env("BRAIN_DEFAULT_MODEL", model)
++            .env("ANTHROPIC_BASE_URL", base)
++            .args(["serve", "--listen", "invalid"])
++            .output()
++            .unwrap();
++        assert!(!output.status.success());
++        assert!(
++            String::from_utf8_lossy(&output.stderr).contains("BRAIN_ALLOWED_BACKENDS"),
++            "{model} {base}"
++        );
++    }
++}
+diff --git a/crates/centaur-console-db/src/api_clients.rs b/crates/centaur-console-db/src/api_clients.rs
+index 1f59fe5f5bee1f011310593a316db9b7ddd46159..9c740bed9f5cf5518417d6263d5811cfc10b8f69 100644
+--- a/crates/centaur-console-db/src/api_clients.rs
++++ b/crates/centaur-console-db/src/api_clients.rs
+@@ -46,6 +46,7 @@ pub async fn api_client_channel_principal(
+         "SELECT p.id FROM principals p JOIN slack_bot_channels c \
+          ON c.team_id = p.slack_team_id AND c.channel_id = p.slack_channel_id \
+          WHERE c.team_id = $1 AND c.channel_id = $2 AND c.active AND NOT c.archived AND NOT c.private \
++           AND c.last_seen_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
+            AND p.kind = 'slack_channel' AND p.foreign_id = $3",
+     )
+     .bind(team)
+@@ -97,6 +98,17 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
+     }))
+ }
+ 
++// Current ingress kinds plus legacy user kinds. Apply the same policy at
++// selection time so old links and later principal edits cannot grant access.
++pub(crate) const PERSONAL_KINDS: &[&str] = &[
++    "console_user",
++    "user",
++    "slack_user",
++    "slack_dm",
++    "github_user",
++    "teams_user",
++];
++
+ /// The principals `api_client_id` may run sessions as.
+ pub async fn api_client_principals(
+     pool: &PgPool,
+@@ -105,9 +117,10 @@ pub async fn api_client_principals(
+     let rows = sqlx::query(
+         "SELECT p.id, p.foreign_id, l.\"default\" \
+          FROM api_client_principals l JOIN principals p ON p.id = l.principal_id \
+-         WHERE l.api_client_id = $1 ORDER BY l.id",
++         WHERE l.api_client_id = $1 AND p.kind <> ALL($2) ORDER BY l.id",
+     )
+     .bind(api_client_id)
++    .bind(PERSONAL_KINDS)
+     .fetch_all(pool)
+     .await?;
+     rows.iter()
+diff --git a/crates/centaur-console-db/src/areas/admin/api_clients.rs b/crates/centaur-console-db/src/areas/admin/api_clients.rs
+index c121f2273c8435d4c3fe6b24e48d36490e301cd7..4b5ada21264b9c422556d60da5c9247ac73c4e93 100644
+--- a/crates/centaur-console-db/src/areas/admin/api_clients.rs
++++ b/crates/centaur-console-db/src/areas/admin/api_clients.rs
+@@ -124,6 +124,23 @@ pub async fn api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClientWithLi
+     Ok(Some(ApiClientWithLinks { client, links }))
+ }
+ 
++fn personal(kind: &str) -> bool {
++    crate::api_clients::PERSONAL_KINDS.contains(&kind)
++}
++
++async fn require_service_principal(conn: &mut sqlx::PgConnection, id: i64) -> Result<()> {
++    let kind: String = sqlx::query_scalar("SELECT kind FROM principals WHERE id=$1")
++        .bind(id)
++        .fetch_one(conn)
++        .await?;
++    if personal(&kind) {
++        return Err(crate::Error::InvalidData(
++            "API clients cannot use personal principals".into(),
++        ));
++    }
++    Ok(())
++}
++
+ /// Insert an API client and optionally attach its first principal, which
+ /// becomes the default, in one transaction.
+ pub async fn create_api_client(
+@@ -156,6 +173,7 @@ pub async fn create_api_client(
+     .fetch_one(&mut *transaction)
+     .await?;
+     if let Some(principal_id) = principal_id {
++        require_service_principal(&mut transaction, principal_id).await?;
+         // A brand-new client has no default link, so the first one is it.
+         sqlx::query(sqlx::AssertSqlSafe(write::insert_sql(
+             ApiClientPrincipalModel::TABLE,
+@@ -252,6 +270,7 @@ pub async fn attach_api_client_principal(
+     principal_id: i64,
+ ) -> Result<ApiClientLink> {
+     let mut transaction = pool.begin().await?;
++    require_service_principal(&mut transaction, principal_id).await?;
+     let existing: Option<(i64, bool)> = sqlx::query_as(
+         "SELECT id, \"default\" FROM api_client_principals \
+          WHERE api_client_id = $1 AND principal_id = $2",
+@@ -347,7 +366,7 @@ pub async fn delete_api_client(pool: &PgPool, id: i64) -> Result<()> {
+ }
+ 
+ /// The principal named by the Console API's `data.principal` reference: an oid
+-/// or a foreign id. A blank reference names no principal.
++/// or a foreign id. Blank and personal references are ineligible.
+ pub async fn find_api_client_principal(
+     pool: &PgPool,
+     reference: &str,
+@@ -355,7 +374,11 @@ pub async fn find_api_client_principal(
+     if reference.is_empty() {
+         return Ok(None);
+     }
+-    model::find_by_ident::<PrincipalModel, ApiClientPrincipalRef, _>(pool, reference).await
++    Ok(
++        model::find_by_ident::<PrincipalModel, ApiClientPrincipalRef, _>(pool, reference)
++            .await?
++            .filter(|p| !personal(&p.kind)),
++    )
+ }
+ 
+ async fn api_client_links(
+diff --git a/crates/centaur-console-db/src/areas/auth_pages.rs b/crates/centaur-console-db/src/areas/auth_pages.rs
+index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..020f2e848139ec4a8ec7321d7bbb55d17bb88f4b 100644
+--- a/crates/centaur-console-db/src/areas/auth_pages.rs
++++ b/crates/centaur-console-db/src/areas/auth_pages.rs
+@@ -90,6 +90,24 @@ pub struct SsoIdentity {
+     pub team_id: Option<String>,
+ }
+ 
++/// Recheck both signed identifiers on every MCP call, including after a principal is relinked.
++pub async fn active_mcp_user(pool: &PgPool, principal: &str, subject: &str) -> Result<bool> {
++    let (Some(principal_id), Some(user_id)) = (
++        crate::decode_oid("prn", principal),
++        crate::decode_oid("usr", subject),
++    ) else {
++        return Ok(false);
++    };
++    Ok(sqlx::query_scalar(
++        "SELECT EXISTS (SELECT 1 FROM principals p JOIN users u ON u.id=p.console_user_id \
++            WHERE p.id=$1 AND p.kind='console_user' AND u.id=$2 AND u.status='active')",
++    )
++    .bind(principal_id)
++    .bind(user_id)
++    .fetch_one(pool)
++    .await?)
++}
++
+ /// `User.link_or_provision`: resolve the identity to a console user, linking a
+ /// verified email to an existing account or creating an active user. A pending
+ /// user is activated on login; a disabled user is never re-enabled.
+@@ -99,6 +117,11 @@ pub async fn link_or_provision_user(
+     identity: &SsoIdentity,
+     bootstrap_admin: bool,
+ ) -> Result<ConsoleUser> {
++    if !identity.email_verified {
++        return Err(crate::Error::InvalidData(
++            "SSO requires a verified email".into(),
++        ));
++    }
+     let email = identity
+         .email
+         .as_deref()
+@@ -174,19 +197,10 @@ pub async fn link_or_provision_user(
+         if email_value.eq_ignore_ascii_case(crate::SYSTEM_USER_EMAIL) {
+             return Err(crate::Error::InvalidData("Email is reserved".to_owned()));
+         }
+-        let linkable = if identity.email_verified {
+-            match email.as_deref() {
+-                Some(email) => {
+-                    sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+-                        .bind(email)
+-                        .fetch_optional(&mut *tx)
+-                        .await?
+-                }
+-                None => None,
+-            }
+-        } else {
+-            None
+-        };
++        let linkable = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
++            .bind(email_value)
++            .fetch_optional(&mut *tx)
++            .await?;
+         let user_id = match linkable {
+             Some(user_id) => user_id,
+             None => {
+diff --git a/crates/centaur-console-db/tests/admin.rs b/crates/centaur-console-db/tests/admin.rs
+index c9f22b1221185cd3ab05690ca6798bf702ecf2fc..740cce8d5c7535e0493f5eb099838ec9f2c06b4a 100644
+--- a/crates/centaur-console-db/tests/admin.rs
++++ b/crates/centaur-console-db/tests/admin.rs
+@@ -63,7 +63,7 @@ impl Fixture {
+     async fn principal(&self, label: &str) -> i64 {
+         sqlx::query_scalar(
+             "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+-             VALUES ($1, 'Example', 'slack_dm', '{}', $2, now(), now()) RETURNING id",
++             VALUES ($1, 'Example', 'workflow', '{}', $2, now(), now()) RETURNING id",
+         )
+         .bind(self.name(label))
+         .bind(self.admin)
+@@ -151,6 +151,85 @@ async fn users_read_and_every_action_follow_the_rails_writes() {
+     );
+ }
+ 
++#[tokio::test]
++async fn security_unverified_identity_cannot_provision_or_activate() {
++    use centaur_console_db::areas::auth_pages::{SsoIdentity, link_or_provision_user};
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let identity = SsoIdentity {
++        subject: fixture.name("subject"),
++        email: Some(format!("{}@example.test", fixture.name("user"))),
++        email_verified: false,
++        name: None,
++        team_id: None,
++    };
++    assert!(matches!(
++        link_or_provision_user(&fixture.pool, "google", &identity, true).await,
++        Err(centaur_console_db::Error::InvalidData(_))
++    ));
++}
++
++#[tokio::test]
++async fn security_service_clients_reject_personal_principals() {
++    let Some(fixture) = Fixture::new().await else {
++        return;
++    };
++    let pool = &fixture.pool;
++    let digest = format!("{:064x}", rand::random::<u128>());
++    let id = create_api_client(
++        pool,
++        &fixture.name("empty"),
++        &[],
++        &[],
++        fixture.admin,
++        &digest,
++        None,
++    )
++    .await
++    .unwrap();
++    for kind in [
++        "slack_dm",
++        "github_user",
++        "teams_user",
++        "console_user",
++        "slack_user",
++        "user",
++    ] {
++        let principal = fixture.principal(kind).await;
++        sqlx::query("UPDATE principals SET kind=$1 WHERE id=$2")
++            .bind(kind)
++            .bind(principal)
++            .execute(pool)
++            .await
++            .unwrap();
++        assert!(
++            find_api_client_principal(pool, &fixture.name(kind))
++                .await
++                .unwrap()
++                .is_none()
++        );
++        assert!(
++            attach_api_client_principal(pool, id, principal)
++                .await
++                .is_err()
++        );
++        assert!(
++            create_api_client(
++                pool,
++                &fixture.name(kind),
++                &[],
++                &[],
++                fixture.admin,
++                &digest,
++                Some(principal)
++            )
++            .await
++            .is_err()
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn api_clients_round_trip_through_the_shared_helpers() {
+     let Some(fixture) = Fixture::new().await else {
+diff --git a/crates/centaur-console-db/tests/console_schema.rs b/crates/centaur-console-db/tests/console_schema.rs
+index d1c336ee5ca30a511ccb7ba56408fb65907a1b22..f300518e26e9375867ceb4bf7656c215ce2dd2e3 100644
+--- a/crates/centaur-console-db/tests/console_schema.rs
++++ b/crates/centaur-console-db/tests/console_schema.rs
+@@ -364,6 +364,14 @@ async fn reads_api_clients_and_their_principals() {
+     };
+     let default = fixture.principal("default").await;
+     let other = fixture.principal("other").await;
++    // A legacy link to a personal Slack principal must no longer be selectable.
++    let personal = fixture.principal("personal").await;
++    sqlx::query("UPDATE principals SET kind='workflow', slack_user_id=NULL WHERE id IN ($1, $2)")
++        .bind(default)
++        .bind(other)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
+     let client: i64 = sqlx::query_scalar(
+         "INSERT INTO api_clients (name, secret_digest, scopes, disabled_at, created_by_id, created_at, updated_at) \
+          VALUES ($1, $2, '[\"sessions:read\", \"sessions:write\"]', now(), $3, now(), now()) RETURNING id",
+@@ -374,7 +382,7 @@ async fn reads_api_clients_and_their_principals() {
+     .fetch_one(&fixture.pool)
+     .await
+     .unwrap();
+-    for (principal, is_default) in [(default, true), (other, false)] {
++    for (principal, is_default) in [(default, true), (other, false), (personal, false)] {
+         sqlx::query(
+             "INSERT INTO api_client_principals (api_client_id, principal_id, \"default\", created_at, updated_at) \
+              VALUES ($1, $2, $3, now(), now())",
+diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
+index efb3bf85010120ee133c35cc24092ef9332b095c..65238b44cce9580577d8c2ce9ea081f2a4e6c200 100644
+--- a/crates/centaur-session-core/src/lib.rs
++++ b/crates/centaur-session-core/src/lib.rs
+@@ -532,6 +532,45 @@ pub struct SessionMessageInput {
+     pub metadata: Value,
+ }
+ 
++/// Ingress identity for turns without a provisioned requester. Keep the two
++/// namespaces disjoint and require the complete Slack identity.
++#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
++pub enum TurnCaller {
++    ApiClient(String),
++    Slack { team: String, user: String },
++}
++
++impl TurnCaller {
++    pub fn from_metadata(fields: &Value) -> Option<Self> {
++        let field = |key: &str| {
++            fields[key]
++                .as_str()
++                .filter(|s| !s.trim().is_empty())
++                .map(str::to_owned)
++        };
++        if let Some(id) = field("api_client_id") {
++            return Some(Self::ApiClient(id));
++        }
++        Some(Self::Slack {
++            team: field("slack_team_id")?,
++            user: field("slack_user_id")?,
++        })
++    }
++
++    pub fn same_speaker(
++        running: Option<&str>,
++        incoming: Option<&str>,
++        owner: Option<&Self>,
++        caller: Option<&Self>,
++    ) -> bool {
++        match (running, incoming) {
++            (Some(a), Some(b)) => a == b,
++            (None, None) => owner.is_some() && owner == caller,
++            _ => false,
++        }
++    }
++}
++
+ /// The only caller fields that may appear in a replayable session.user_message.
+ pub fn public_user_message_metadata(fields: &Value) -> serde_json::Map<String, Value> {
+     [
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 91887e92a5f3c0b4f2bdfb4d2116ab4d5a277acb..77688b581c91b9a68a28c086718d0cfb8079969b 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -64,6 +64,19 @@ pub enum BrainError {
+ }
+ 
+ impl BrainError {
++    pub(super) fn no_running_turn(&self) -> bool {
++        let Self::Status {
++            status: reqwest::StatusCode::CONFLICT,
++            body,
++            ..
++        } = self
++        else {
++            return false;
++        };
++        serde_json::from_str::<Value>(body)
++            .is_ok_and(|body| body["error"] == "no running turn to steer")
++    }
++
+     /// Whether the brain definitively rejected the request (or signing failed
+     /// before anything was sent). A transport or server fault may still have
+     /// landed, so callers treat only client/pre-flight errors as "the brain
+@@ -276,6 +289,7 @@ impl BrainClient {
+         &self,
+         thread_key: &ThreadKey,
+         reason: &str,
++        api_client_id: Option<&str>,
+     ) -> Result<TurnInterrupt, BrainError> {
+         let response = self
+             .control
+@@ -284,7 +298,10 @@ impl BrainClient {
+                 reqwest::header::AUTHORIZATION,
+                 self.auth_header(thread_key)?,
+             )
+-            .json(&InterruptTurn { reason })
++            .json(&InterruptTurn {
++                reason,
++                api_client_id,
++            })
+             .send()
+             .await?;
+         let response = ensure_success(response, "interrupt turn").await?;
+@@ -476,6 +493,8 @@ pub struct PromptSkill {
+ 
+ #[derive(Debug, Clone, Deserialize, Serialize)]
+ struct InterruptTurn<'a> {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    api_client_id: Option<&'a str>,
+     reason: &'a str,
+ }
+ 
+@@ -830,7 +849,7 @@ mod tests {
+         }));
+         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
+ 
+-        let interrupted = client.interrupt(&thread_key(), "stop").await.unwrap();
++        let interrupted = client.interrupt(&thread_key(), "stop", None).await.unwrap();
+         assert_eq!(
+             interrupted,
+             TurnInterrupt {
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dce5e39c37 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -3219,8 +3219,15 @@ impl SessionRuntime {
+         brain: &BrainClient,
+         thread_key: &ThreadKey,
+         reason: &str,
++        api_client_id: Option<&str>,
+     ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
+-        let interrupted = brain.interrupt(thread_key, reason).await?;
++        let interrupted = match brain.interrupt(thread_key, reason, api_client_id).await {
++            Err(BrainError::Status {
++                status: reqwest::StatusCode::FORBIDDEN,
++                ..
++            }) if api_client_id.is_some() => return Err(SessionRuntimeError::ForeignRequester),
++            result => result?,
++        };
+         Ok(InterruptExecutionOutcome {
+             interrupted: interrupted.interrupted,
+             execution_id: interrupted.request_id,
+@@ -3233,12 +3240,12 @@ impl SessionRuntime {
+         &self,
+         thread_key: &ThreadKey,
+         mut metadata: impl Iterator<Item = &'a Value>,
+-    ) -> Result<Option<String>, ()> {
++    ) -> Result<(Option<String>, Option<centaur_session_core::TurnCaller>), ()> {
+         let first = metadata.next().ok_or(())?;
+         if metadata.any(|other| {
+             SPEAKER_FIELDS
+                 .into_iter()
+-                .chain(["slack_team_id", "slack_home_team_id"])
++                .chain(["slack_team_id", "slack_home_team_id", "api_client_id"])
+                 .any(|key| first.get(key) != other.get(key))
+         }) {
+             return Err(());
+@@ -3246,7 +3253,12 @@ impl SessionRuntime {
+         self.iron_control
+             .register_requester(thread_key.as_str(), Some(first), false)
+             .await
+-            .map(|principal| principal.map(|p| p.id))
++            .map(|principal| {
++                (
++                    principal.map(|p| p.id),
++                    centaur_session_core::TurnCaller::from_metadata(first),
++                )
++            })
+             .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
+     }
+ 
+@@ -3290,7 +3302,7 @@ impl SessionRuntime {
+                 execution_id: None,
+             };
+         };
+-        let Ok(requester) = self.steer_requester(thread_key, metadata).await else {
++        let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
+             return SteeringOutcome {
+                 status: SteeringStatus::NotDelivered,
+                 execution_id: Some(active_request_id),
+@@ -3328,6 +3340,9 @@ impl SessionRuntime {
+                 .and_then(|trace| trace.remove("metadata"))
+                 .unwrap_or_default();
+             let mut public = centaur_session_core::public_user_message_metadata(&fields);
++            if let Some(centaur_session_core::TurnCaller::ApiClient(id)) = &caller {
++                public.insert("api_client_id".into(), json!(id));
++            }
+             if let Some(id) = &requester {
+                 public.insert("principal_id".into(), json!(id));
+             }
+@@ -3364,6 +3379,12 @@ impl SessionRuntime {
+                     execution_id = submitted.request_id;
+                 }
+                 Err(error) => {
++                    if error.no_running_turn() {
++                        return SteeringOutcome {
++                            status: SteeringStatus::NoActiveExecution,
++                            execution_id: None,
++                        };
++                    }
+                     let status = if error.is_rejected() {
+                         SteeringStatus::NotDelivered
+                     } else {
+@@ -3583,7 +3604,18 @@ impl SessionRuntime {
+             .steer_requester(thread_key, std::iter::once(&execution.metadata))
+             .await;
+         let incoming = self.steer_requester(thread_key, metadata).await;
+-        if !matches!((running, incoming), (Ok(a), Ok(b)) if a == b) {
++        let same_speaker = match (running, incoming) {
++            (Ok((running, owner)), Ok((incoming, caller))) => {
++                centaur_session_core::TurnCaller::same_speaker(
++                    running.as_deref(),
++                    incoming.as_deref(),
++                    owner.as_ref(),
++                    caller.as_ref(),
++                )
++            }
++            _ => false,
++        };
++        if !same_speaker {
+             return failed(SteeringStatus::NotDelivered, &execution.execution_id);
+         }
+         let input_lines = match self.persona_model(session) {
+@@ -3661,10 +3693,13 @@ impl SessionRuntime {
+         &self,
+         thread_key: &ThreadKey,
+         reason: &str,
++        api_client_id: Option<&str>,
+     ) -> Result<InterruptExecutionOutcome, SessionRuntimeError> {
+         let session = self.store.get_session(thread_key).await?;
+         if let Some(brain) = self.nanocode_brain(&session) {
+-            return self.interrupt_brain_turn(&brain, thread_key, reason).await;
++            return self
++                .interrupt_brain_turn(&brain, thread_key, reason, api_client_id)
++                .await;
+         }
+         let Some(execution) = self.store.active_execution_for_thread(thread_key).await? else {
+             return Ok(InterruptExecutionOutcome {
+@@ -3672,6 +3707,11 @@ impl SessionRuntime {
+                 execution_id: None,
+             });
+         };
++        if let Some(client) = api_client_id
++            && execution.metadata["api_client_id"].as_str() != Some(client)
++        {
++            return Err(SessionRuntimeError::ForeignRequester);
++        }
+ 
+         let execution_span = self
+             .execution_spans
+@@ -3712,6 +3752,7 @@ impl SessionRuntime {
+                     "execution_id": execution.execution_id,
+                     "thread_key": thread_key.as_str(),
+                     "reason": reason,
++                    "api_client_id":api_client_id,
+                 }),
+             )
+             .await?;
+@@ -8614,7 +8655,7 @@ pub enum SessionRuntimeError {
+     SystemPrompt(String),
+     #[error(transparent)]
+     UserInput(#[from] UserInputError),
+-    #[error("requester does not own this personal session")]
++    #[error("requester does not own this session or execution")]
+     ForeignRequester,
+     #[error("control plane is shutting down")]
+     ShuttingDown,
+@@ -9521,7 +9562,7 @@ mod tests {
+ 
+         // Nothing running: the existing response shape, with no execution.
+         let idle = runtime
+-            .interrupt_brain_turn(&brain, &thread_key, "stop")
++            .interrupt_brain_turn(&brain, &thread_key, "stop", None)
+             .await
+             .expect("interrupt idle thread");
+         assert!(!idle.interrupted);
+@@ -9532,7 +9573,7 @@ mod tests {
+             "request_id": "exe_running",
+         }));
+         let outcome = runtime
+-            .interrupt_brain_turn(&brain, &thread_key, "stop")
++            .interrupt_brain_turn(&brain, &thread_key, "stop", None)
+             .await
+             .expect("interrupt running thread");
+         assert!(outcome.interrupted);
+@@ -9708,6 +9749,41 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn security_only_idle_conflicts_allow_a_new_turn() {
++        let fake = crate::fake_brain::FakeBrain::start().await;
++        fake.set_thread_status(json!({"running":"exe_running","queued":[]}));
++        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
++        let runtime = nanocode_test_runtime(&brain);
++        let key = nanocode_test_thread_key();
++        for (reason, status) in [
++            (
++                "steer requester differs from running turn",
++                SteeringStatus::NotDelivered,
++            ),
++            (
++                "no running turn to steer",
++                SteeringStatus::NoActiveExecution,
++            ),
++        ] {
++            fake.reject_turns(409, json!({"error":reason}).to_string());
++            let result = runtime
++                .submit_brain_steer(
++                    &brain,
++                    &key,
++                    &nanocode_test_session(&key),
++                    vec![nanocode_steer_line(&key)],
++                    std::iter::once(&json!({"api_client_id":"acl_a"})),
++                )
++                .await;
++            assert_eq!(result.status, status);
++            assert_eq!(
++                result.execution_id.is_none(),
++                status == SteeringStatus::NoActiveExecution
++            );
++        }
++    }
++
+     #[tokio::test]
+     async fn nanocode_steer_without_a_running_turn_is_not_submitted() {
+         for thread_status in [
+@@ -12747,7 +12823,7 @@ mod adoption_tests {
+                 &thread_key,
+                 ExecuteSessionInput {
+                     idempotency_key: None,
+-                    metadata: Some(json!({"model": "explicit"})),
++                    metadata: Some(json!({"model": "explicit", "api_client_id": "acl_eng"})),
+                     input_lines: vec![
+                         r#"{"type":"user","model":"explicit","provider":"amazon-bedrock","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
+                             .to_owned(),
+@@ -12779,7 +12855,7 @@ mod adoption_tests {
+                     client_message_id: Some("steer".to_owned()),
+                     role: MessageRole::User,
+                     parts: vec![json!({"type": "text", "text": "also this"})],
+-                    metadata: json!({}),
++                    metadata: json!({"api_client_id": "acl_eng"}),
+                 }],
+             )
+             .await
+@@ -14052,6 +14128,69 @@ mod adoption_tests {
+             .expect("execute session")
+     }
+ 
++    #[tokio::test]
++    async fn security_sandbox_control_requires_matching_api_client() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let key = ThreadKey::parse(format!("slack:T123:C123:{}", uuid::Uuid::new_v4())).unwrap();
++        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
++        let (io, _stdout, _stdin) = mock_io();
++        backend.push_io(io).await;
++        let runtime = runtime_with(&store, backend);
++        store
++            .create_or_get_session(
++                &key,
++                &HarnessType::Codex,
++                None,
++                json!({}),
++                Default::default(),
++            )
++            .await
++            .unwrap();
++        let message = |client: &str| SessionMessageInput {
++            metadata: json!({"api_client_id":client}),
++            role: MessageRole::User,
++            client_message_id: None,
++            parts: vec![json!({"type":"text","text":"hi"})],
++        };
++        let execution = execute_with_metadata(&runtime, &key, message("acl_a").metadata).await;
++        let steer = async |messages: &[SessionMessageInput]| {
++            runtime
++                .append_messages_with_steering(&key, messages)
++                .await
++                .unwrap()
++                .steering
++                .unwrap()
++                .status
++        };
++        assert_eq!(
++            steer(&[message("acl_b")]).await,
++            SteeringStatus::NotDelivered
++        );
++        assert_eq!(
++            steer(&[message("acl_a"), message("acl_b")]).await,
++            SteeringStatus::NotDelivered
++        );
++        assert_eq!(steer(&[message("acl_a")]).await, SteeringStatus::Delivered);
++        assert!(matches!(
++            runtime
++                .interrupt_active_execution(&key, "stop", Some("acl_b"))
++                .await,
++            Err(SessionRuntimeError::ForeignRequester)
++        ));
++        let stopped = runtime
++            .interrupt_active_execution(&key, "stop", Some("acl_a"))
++            .await
++            .unwrap();
++        assert_eq!(stopped.execution_id.as_ref(), Some(&execution.execution_id));
++        store
++            .complete_execution(&execution.execution_id)
++            .await
++            .unwrap();
++    }
++
+     #[tokio::test]
+     async fn steer_resolves_one_speaker_read_only_for_both_backends() {
+         let Some(store) = test_store().await else {
+diff --git a/crates/centaur-session-runtime/src/title_generator.rs b/crates/centaur-session-runtime/src/title_generator.rs
+index 79c9d5bf2d8d3c0887b2a2cafc2f988b1d6c86e1..e373bedfb7ce55a1e781787d9d370b6f5f4c6994 100644
+--- a/crates/centaur-session-runtime/src/title_generator.rs
++++ b/crates/centaur-session-runtime/src/title_generator.rs
+@@ -66,10 +66,10 @@ impl OpenAiSessionTitleGenerator {
+             .send()
+             .await?;
+         let status = response.status();
+-        let text = response.text().await?;
+         if !status.is_success() {
+-            return Err(SessionTitleGenerationError::HttpStatus { status, body: text });
++            return Err(SessionTitleGenerationError::HttpStatus { status });
+         }
++        let text = response.text().await?;
+         openai_response_output_text(&text).ok_or(SessionTitleGenerationError::MissingOutput)
+     }
+ }
+@@ -380,11 +380,8 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
+ pub enum SessionTitleGenerationError {
+     #[error("OpenAI title response did not include output text")]
+     MissingOutput,
+-    #[error("OpenAI title request failed with status {status}: {body}")]
+-    HttpStatus {
+-        status: reqwest::StatusCode,
+-        body: String,
+-    },
++    #[error("OpenAI title provider HTTP error (status {status})")]
++    HttpStatus { status: reqwest::StatusCode },
+     #[error(transparent)]
+     Http(#[from] reqwest::Error),
+ }
+@@ -393,6 +390,30 @@ pub enum SessionTitleGenerationError {
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn security_title_failure_discards_provider_body() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let generator = OpenAiSessionTitleGenerator {
++            responses_url: format!("http://{}", listener.local_addr().unwrap()).into(),
++            api_key: "test".into(),
++            client: reqwest::Client::new(),
++            reasoning_effort: None,
++        };
++        let server = tokio::spawn(async move {
++            let app = axum::Router::new().route(
++                "/",
++                axum::routing::post(|| async {
++                    (axum::http::StatusCode::BAD_GATEWAY, "private source")
++                }),
++            );
++            axum::serve(listener, app).await.unwrap();
++        });
++        let error = generator.generate("input".into()).await.unwrap_err();
++        server.abort();
++        assert!(error.to_string().contains("502"));
++        assert!(!format!("{error} {error:?}").contains("private source"));
++    }
++
+     #[test]
+     fn session_title_source_prefers_user_ask_over_slack_context() {
+         let parts = vec![
+diff --git a/docs/pages/operate/api-clients.mdx b/docs/pages/operate/api-clients.mdx
+index 1b3fb273cf639b970de8cfe5325e486e56fb77cc..8d771ab5182d813f1381601dc5de2baec85e0f0e 100644
+--- a/docs/pages/operate/api-clients.mdx
++++ b/docs/pages/operate/api-clients.mdx
+@@ -26,7 +26,7 @@ In the console, open **API Clients** (admins only) and add a client:
+ 
+ - **Scopes**: `sessions:write` creates sessions, appends messages, and starts
+   or interrupts turns. `sessions:read` reads session state and events.
+-- **Default principal**: an OID or foreign ID. Sessions run as it unless they
++- **Default principal**: the OID or foreign ID of a non-personal principal. Sessions run as it unless they
+   name another attached principal. Attach more principals on the client's page.
+ 
+ The secret is shown once. Rotate it if it is lost or leaked: rotating rejects
+@@ -48,7 +48,9 @@ revoke all channel grants. Omitting the field leaves existing grants unchanged.
+ 
+ Use a key such as `slack:T01234567:C01234567:1700000000.000100` with the same
+ read and write scopes as a client-owned session. The Slack catalog must list
+-the channel as public, active and unarchived. Its canonical channel principal
++the channel as public, active and unarchived within the past 15 minutes.
++Event streams recheck the grant every 30 seconds. Clients can steer or
++interrupt only turns they started. The canonical channel principal
+ must already exist and match any existing session binding. Omit `principal`.
+ The client cannot act as a speaker, answer user input or release the channel's
+ sandbox. If the brain restricts `BRAIN_ALLOWED_SLACK_CHANNELS`, include the
+diff --git a/services/console/README.md b/services/console/README.md
+index 6dd2bd83ad61ad3bff14fcd23f46b1e0f1798f7f..4b811f8ebbf81203ac413dd5ac81c40d190af962 100644
+--- a/services/console/README.md
++++ b/services/console/README.md
+@@ -132,7 +132,7 @@ The operator console supports email and password sign-in by default. To add Goog
+ | `CENTAUR_CONSOLE_OKTA_CLIENT_ID`         | for Okta  | Okta OIDC web application client ID for console login.                                       |
+ | `CENTAUR_CONSOLE_OKTA_CLIENT_SECRET`     | for Okta  | Okta OIDC web application client secret for console login.                                   |
+ | `CENTAUR_CONSOLE_OKTA_TOKEN_ENDPOINT_AUTH_METHOD` | no | Okta token-endpoint client authentication method. Must match the app registration: `client_secret_basic` (default) or `client_secret_post`. |
+-| `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`      | recommended for public exposure | Comma- or whitespace-separated domain allowlist for SSO users, for example `acme.com example.org`. Empty allows any IdP-authenticated email. |
++| `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`      | required for SSO | Comma- or whitespace-separated domains for verified SSO email addresses. An empty list denies login unless `CENTAUR_CONSOLE_SSO_ALLOW_ANY_DOMAIN=true` is set for development. |
+ | `CENTAUR_CONSOLE_PASSWORD_LOGIN_ENABLED` | no       | Set to `false` to disable email and password sign-in. Defaults to enabled.                    |
+ | `CENTAUR_CONSOLE_BOOTSTRAP_ADMINS`       | no       | Comma- or whitespace-separated email allowlist. Matching users become active admins on first SSO login. Other accepted SSO users become active non-admin operators and land on the console directly. |
+ 
+diff --git a/services/console/docs/API.md b/services/console/docs/API.md
+index afbe85df17dc55646d71f9a659520db2cdc62b51..543128dd3513d296a4b0d3bf890c6ca3ebd0235f 100644
+--- a/services/console/docs/API.md
++++ b/services/console/docs/API.md
+@@ -2273,7 +2273,9 @@ distinct linked SSO providers, sorted (empty for password-only accounts).
+ ### API clients
+ 
+ Machine callers of the api-rs session API, such as eval runners. Each client
+-runs sessions as one of its attached principals. Admin-only. While `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` is off, every endpoint
++runs sessions as one of its attached principals. Personal principals
++(`console_user`, `user`, `slack_user`, `slack_dm`, `github_user`, `teams_user`) cannot be attached or selected.
++Admin-only. While `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` is off, every endpoint
+ returns `404` `{"error":{"message":"not found"}}` before authentication, so the
+ feature is not advertised. Clients are addressed by `acl_…` oid (the client
+ id), principal links by `aclp_…` oid.
+@@ -2285,7 +2287,7 @@ id), principal links by `aclp_…` oid.
+     "disabled": false, "disabled_at": null, "principals_count": 1,
+     "principals": [
+       { "id": "aclp_…", "default": true,
+-        "principal": { "id": "prn_…", "foreign_id": "evals", "name": "Evals", "kind": "user" } }
++        "principal": { "id": "prn_…", "foreign_id": "evals", "name": "Evals", "kind": "workflow" } }
+     ],
+     "created_at": "…", "updated_at": "…"
+   }

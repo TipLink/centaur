@@ -1,8 +1,8 @@
 //! Keeps the Console's Slack channel catalog current through the Slack client
 //! the proxy routes use.
 //!
-//! Every [`PASS_INTERVAL`] a pass refreshes the channel list once it is an
-//! hour old, then the members of up to [`MEMBERSHIP_BATCH_SIZE`] channels whose
+//! Every [`PASS_INTERVAL`] a pass refreshes the channel list once it is ten
+//! minutes old, then the members of up to [`MEMBERSHIP_BATCH_SIZE`] channels whose
 //! membership is a day old. Advisory locks keep each refresh to one api-rs
 //! replica at a time, and staleness is read from the catalog itself, so
 //! replicas do not multiply the Slack calls.
@@ -67,8 +67,9 @@ async fn call(
     }
 }
 
-const PASS_INTERVAL: Duration = Duration::from_secs(10 * 60);
-const CATALOG_MAX_AGE_SECS: i64 = 60 * 60;
+const PASS_INTERVAL: Duration = Duration::from_secs(2 * 60);
+// Leave time for pagination and a missed pass before channel grants expire.
+const CATALOG_MAX_AGE_SECS: i64 = 10 * 60;
 const MEMBERSHIP_TTL_SECS: i64 = 24 * 60 * 60;
 const MEMBERSHIP_RETRY_SECS: i64 = 60 * 60;
 const MEMBERSHIP_BATCH_SIZE: i64 = 100;
@@ -300,6 +301,14 @@ mod tests {
     use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
 
     use super::*;
+
+    #[test]
+    fn security_refresh_before_channel_grants_expire() {
+        assert!(
+            Duration::from_secs(CATALOG_MAX_AGE_SECS as u64) + PASS_INTERVAL
+                < Duration::from_secs(900)
+        );
+    }
 
     #[test]
     fn parses_only_named_channels() {
