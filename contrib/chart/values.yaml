@@ -124,8 +124,8 @@ console:
   # Break-glass email/password login. Disable when console is reachable from
   # the public internet and SSO is configured.
   passwordLoginEnabled: true
-  # Optional SSO admission policy. When non-empty, only identities whose email
-  # domain matches this list can sign in through Google, Slack, or Okta.
+  # Google, Slack and Okta sign-in requires a verified email in this list.
+  # Empty denies SSO. Development only: apiRs.extraEnv.CENTAUR_CONSOLE_SSO_ALLOW_ANY_DOMAIN=true.
   ssoEmailDomains: []
   database:
     # Logical DB the Console handlers use. The bundled Postgres creates it when
@@ -614,6 +614,9 @@ brain:
   # `gemini-4-hydrogen`, `antigravity/<model>`).
   # For Gemini models, supply Google credentials (e.g. `GEMINI_API_KEY`,
   # `GOOGLE_GENAI_USE_VERTEXAI`, or `AGY_LLM_GATEWAY_URL`) via `brain.extraEnv`.
+  # Restrict providers with brain.extraEnv.BRAIN_ALLOWED_BACKENDS (codex,
+  # claude, antigravity). For claude alone, set a Claude defaultModel and a
+  # custom HTTPS ANTHROPIC_BASE_URL. Excluding codex disables activity summaries.
   defaultModel: luna
   defaultThinking: low
   # Optional OpenAI-compatible API base URL (the Responses API over HTTPS/SSE).

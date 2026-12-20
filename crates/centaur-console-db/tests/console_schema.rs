@@ -364,6 +364,14 @@ async fn reads_api_clients_and_their_principals() {
     };
     let default = fixture.principal("default").await;
     let other = fixture.principal("other").await;
+    // A legacy link to a personal Slack principal must no longer be selectable.
+    let personal = fixture.principal("personal").await;
+    sqlx::query("UPDATE principals SET kind='workflow', slack_user_id=NULL WHERE id IN ($1, $2)")
+        .bind(default)
+        .bind(other)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     let client: i64 = sqlx::query_scalar(
         "INSERT INTO api_clients (name, secret_digest, scopes, disabled_at, created_by_id, created_at, updated_at) \
          VALUES ($1, $2, '[\"sessions:read\", \"sessions:write\"]', now(), $3, now(), now()) RETURNING id",
@@ -374,7 +382,7 @@ async fn reads_api_clients_and_their_principals() {
     .fetch_one(&fixture.pool)
     .await
     .unwrap();
-    for (principal, is_default) in [(default, true), (other, false)] {
+    for (principal, is_default) in [(default, true), (other, false), (personal, false)] {
         sqlx::query(
             "INSERT INTO api_client_principals (api_client_id, principal_id, \"default\", created_at, updated_at) \
              VALUES ($1, $2, $3, now(), now())",

@@ -124,6 +124,23 @@ pub async fn api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClientWithLi
     Ok(Some(ApiClientWithLinks { client, links }))
 }
 
+fn personal(kind: &str) -> bool {
+    crate::api_clients::PERSONAL_KINDS.contains(&kind)
+}
+
+async fn require_service_principal(conn: &mut sqlx::PgConnection, id: i64) -> Result<()> {
+    let kind: String = sqlx::query_scalar("SELECT kind FROM principals WHERE id=$1")
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
+    if personal(&kind) {
+        return Err(crate::Error::InvalidData(
+            "API clients cannot use personal principals".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Insert an API client and optionally attach its first principal, which
 /// becomes the default, in one transaction.
 pub async fn create_api_client(
@@ -156,6 +173,7 @@ pub async fn create_api_client(
     .fetch_one(&mut *transaction)
     .await?;
     if let Some(principal_id) = principal_id {
+        require_service_principal(&mut transaction, principal_id).await?;
         // A brand-new client has no default link, so the first one is it.
         sqlx::query(sqlx::AssertSqlSafe(write::insert_sql(
             ApiClientPrincipalModel::TABLE,
@@ -252,6 +270,7 @@ pub async fn attach_api_client_principal(
     principal_id: i64,
 ) -> Result<ApiClientLink> {
     let mut transaction = pool.begin().await?;
+    require_service_principal(&mut transaction, principal_id).await?;
     let existing: Option<(i64, bool)> = sqlx::query_as(
         "SELECT id, \"default\" FROM api_client_principals \
          WHERE api_client_id = $1 AND principal_id = $2",
@@ -347,7 +366,7 @@ pub async fn delete_api_client(pool: &PgPool, id: i64) -> Result<()> {
 }
 
 /// The principal named by the Console API's `data.principal` reference: an oid
-/// or a foreign id. A blank reference names no principal.
+/// or a foreign id. Blank and personal references are ineligible.
 pub async fn find_api_client_principal(
     pool: &PgPool,
     reference: &str,
@@ -355,7 +374,11 @@ pub async fn find_api_client_principal(
     if reference.is_empty() {
         return Ok(None);
     }
-    model::find_by_ident::<PrincipalModel, ApiClientPrincipalRef, _>(pool, reference).await
+    Ok(
+        model::find_by_ident::<PrincipalModel, ApiClientPrincipalRef, _>(pool, reference)
+            .await?
+            .filter(|p| !personal(&p.kind)),
+    )
 }
 
 async fn api_client_links(

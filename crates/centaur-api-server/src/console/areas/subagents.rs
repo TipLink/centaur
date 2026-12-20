@@ -469,7 +469,7 @@ async fn interrupt_subagent(
         .unwrap_or_else(|| "Interrupted from MCP subagent connector".to_owned());
 
     let outcome = runtime
-        .interrupt_active_execution(&thread_key, &reason)
+        .interrupt_active_execution(&thread_key, &reason, None)
         .await?;
 
     Ok(Json(json!({

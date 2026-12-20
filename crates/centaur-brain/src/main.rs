@@ -57,6 +57,9 @@ struct ServeArgs {
     database_url: Option<String>,
     #[arg(long, env = "BRAIN_DEFAULT_MODEL", default_value = "luna")]
     default_model: String,
+    /// Comma-separated backend names. Claude-only mode requires a custom HTTPS proxy.
+    #[arg(long, env = "BRAIN_ALLOWED_BACKENDS")]
+    allowed_backends: Option<String>,
     #[arg(long, env = "BRAIN_DEFAULT_THINKING", default_value = "low")]
     thinking: String,
     #[arg(long, env = "OPENAI_BASE_URL")]
@@ -88,8 +91,20 @@ struct ServeArgs {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let command = Cli::parse().command;
+    let allowed = match &command {
+        CliCommand::Serve(args) => {
+            let allowed = worker::AllowedBackends::parse(
+                args.allowed_backends.as_deref(),
+                args.anthropic_base_url.as_deref(),
+            )?;
+            allowed.check(&worker::parse_model(&args.default_model)?)?;
+            allowed
+        }
+        CliCommand::Migrate(_) => worker::AllowedBackends::ALL,
+    };
     let telemetry = init_telemetry(TelemetryConfig::from_env_with_service_name("centaur-brain"))?;
-    let args = match Cli::parse().command {
+    let args = match command {
         CliCommand::Serve(args) => args,
         CliCommand::Migrate(args) => {
             migrate::run(&args.database_url, args.brain_database_url.as_deref()).await?;
@@ -129,8 +144,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => tracing::info!("hand tools are off"),
     }
     let (commands, receiver) = mpsc::unbounded_channel();
-    let activity_events = if let Some(config) =
-        activity_summary::from_env(args.openai_base_url.as_deref())
+    let activity_events = if allowed.codex
+        && let Some(config) = activity_summary::from_env(args.openai_base_url.as_deref())
     {
         let worker = activity_summary::BrainActivitySummaryWorker::new(config, commands.clone())?;
         let (activity_tx, activity_rx) = mpsc::channel(activity_summary::ACTIVITY_CHANNEL_CAPACITY);
@@ -141,6 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let _worker = worker::spawn(
         worker::Config {
+            allowed,
             database_url: args.database_url,
             default_model: args.default_model,
             thinking: args.thinking,
@@ -163,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     axum::serve(
         listener,
         server::router(server::AppState {
+            allowed,
             code_mode,
             commands,
             sessions,

@@ -532,6 +532,45 @@ pub struct SessionMessageInput {
     pub metadata: Value,
 }
 
+/// Ingress identity for turns without a provisioned requester. Keep the two
+/// namespaces disjoint and require the complete Slack identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TurnCaller {
+    ApiClient(String),
+    Slack { team: String, user: String },
+}
+
+impl TurnCaller {
+    pub fn from_metadata(fields: &Value) -> Option<Self> {
+        let field = |key: &str| {
+            fields[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(id) = field("api_client_id") {
+            return Some(Self::ApiClient(id));
+        }
+        Some(Self::Slack {
+            team: field("slack_team_id")?,
+            user: field("slack_user_id")?,
+        })
+    }
+
+    pub fn same_speaker(
+        running: Option<&str>,
+        incoming: Option<&str>,
+        owner: Option<&Self>,
+        caller: Option<&Self>,
+    ) -> bool {
+        match (running, incoming) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => owner.is_some() && owner == caller,
+            _ => false,
+        }
+    }
+}
+
 /// The only caller fields that may appear in a replayable session.user_message.
 pub fn public_user_message_metadata(fields: &Value) -> serde_json::Map<String, Value> {
     [

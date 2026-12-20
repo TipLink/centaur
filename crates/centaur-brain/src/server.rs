@@ -34,6 +34,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub allowed: crate::worker::AllowedBackends,
     pub code_mode: std::sync::Arc<crate::codemode::CodeMode>,
     pub commands: mpsc::UnboundedSender<Command>,
     pub sessions: SessionIds,
@@ -223,7 +224,16 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure.to_string()),
     };
     match crate::blocks::parse(&line) {
-        Ok(crate::blocks::Input::User(_)) => {}
+        Ok(crate::blocks::Input::User(turn)) => {
+            if let Some(model) = turn
+                .model
+                .as_deref()
+                .and_then(|raw| crate::worker::parse_model(raw).ok())
+                && let Err(message) = state.allowed.check(&model)
+            {
+                return error(StatusCode::FORBIDDEN, message);
+            }
+        }
         Ok(_) => return error(StatusCode::BAD_REQUEST, "input_line must be a user line"),
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
@@ -381,12 +391,28 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
     }
 }
 
-async fn interrupt(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
+#[derive(Deserialize)]
+struct InterruptRequest {
+    api_client_id: Option<String>,
+}
+
+async fn interrupt(
+    State(state): State<AppState>,
+    Path(thread_key): Path<String>,
+    request: Option<Json<InterruptRequest>>,
+) -> Response {
+    let api_client_id = request.and_then(|Json(request)| request.api_client_id);
     let thread = match state.thread(thread_key, None).await {
         Ok(thread) => thread,
         Err(response) => return *response,
     };
-    match ask(&state, |reply| Command::Interrupt { thread, reply }).await {
+    match ask(&state, |reply| Command::Interrupt {
+        thread,
+        api_client_id,
+        reply,
+    })
+    .await
+    {
         Some(Ok(request_id)) => Json(json!({
             "interrupted": request_id.is_some(),
             "request_id": request_id,
@@ -554,7 +580,7 @@ impl IntoResponse for ThreadError {
             Self::NotFound => error(StatusCode::NOT_FOUND, "question request was not found"),
             Self::Forbidden => error(
                 StatusCode::FORBIDDEN,
-                "only the original requester may answer these questions",
+                "only the original requester may perform this action",
             ),
             Self::Conflict(message) => error(StatusCode::CONFLICT, &message),
             Self::Internal(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
@@ -595,7 +621,14 @@ mod tests {
         code_mode_url: &str,
         hands: Option<std::sync::Arc<crate::hands::Hands>>,
     ) -> Brain {
-        brain_with_tracer(model_url, code_mode_url, hands, None).await
+        brain_with_tracer(
+            model_url,
+            code_mode_url,
+            hands,
+            None,
+            worker::AllowedBackends::ALL,
+        )
+        .await
     }
 
     async fn brain_with_tracer(
@@ -603,12 +636,14 @@ mod tests {
         code_mode_url: &str,
         hands: Option<std::sync::Arc<crate::hands::Hands>>,
         tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+        allowed: worker::AllowedBackends,
     ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
         let code_mode = crate::codemode::tests::code_mode(code_mode_url);
         worker::spawn(
             worker::Config {
+                allowed,
                 hands,
                 database_url: None,
                 default_model: "luna".into(),
@@ -630,6 +665,7 @@ mod tests {
         .unwrap();
         let sessions = SessionIds::new(None).unwrap();
         let state = AppState {
+            allowed,
             allowed_slack_channels: None,
             code_mode,
             commands,
@@ -733,6 +769,7 @@ mod tests {
         let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
         let (commands, _receiver) = mpsc::unbounded_channel();
         let state = AppState {
+            allowed: worker::AllowedBackends::ALL,
             allowed_slack_channels: None,
             code_mode: crate::codemode::tests::code_mode("http://localhost"),
             commands,
@@ -1108,6 +1145,7 @@ mod tests {
                         "request_id": execution,
                         "supports_user_input": true,
                         "requester_user_id": "U1",
+                        "metadata":{"slack_team_id":"T","slack_user_id":"U1"},
                         "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Help choose"}]}}
                     }),
                 )
@@ -1216,6 +1254,7 @@ mod tests {
                         thread,
                         json!({
                             "request_id": "steer_decision",
+                            "metadata":{"slack_team_id":"T","slack_user_id":"U1"},
                             "steer": true,
                             "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "decision withdrawn"}]}}
                         }),
@@ -1408,6 +1447,7 @@ mod tests {
                 let code_mode = crate::codemode::tests::code_mode("http://127.0.0.1:1");
                 worker::spawn(
                     worker::Config {
+                        allowed: worker::AllowedBackends::ALL,
                         hands: None,
                         database_url: Some(db_url),
                         default_model: "luna".into(),
@@ -1428,6 +1468,7 @@ mod tests {
                 )
                 .unwrap();
                 let state = AppState {
+                    allowed: worker::AllowedBackends::ALL,
                     allowed_slack_channels: None,
                     code_mode,
                     commands,
@@ -1718,6 +1759,87 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn security_denied_model_cannot_pin_or_submit_a_turn() {
+        let allowed = worker::AllowedBackends::parse(Some("codex"), None).unwrap();
+        let brain = brain_with_tracer(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            None,
+            None,
+            allowed,
+        )
+        .await;
+        let thread = "slack:T:C:restricted";
+        for model in ["neon", "claude-sonnet-4-6"] {
+            let body = json!({
+                "request_id": "denied", "system_prompt": "should not be pinned",
+                "input_line": {"type": "user", "model": model, "message": {"content": "hello"}}
+            });
+            let (status, _) = brain.submit_body(thread, body).await;
+            assert_eq!(status, 403);
+            assert!(
+                brain
+                    .sessions
+                    .resolve(thread)
+                    .await
+                    .unwrap()
+                    .system_prompt
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn security_interrupt_checks_the_running_client() {
+        for owner in [None, Some("acl_a")] {
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+            let thread = "slack:T:C:8";
+            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+            let turn = json!({
+                "request_id": "exe_owner", "input_line": input,
+                "metadata": {"api_client_id": owner}
+            });
+            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while bodies.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let interrupt = async |id: &str| {
+                brain
+                    .client
+                    .post(format!("{}/v1/threads/{thread}/interrupt", brain.url))
+                    .header(AUTHORIZATION, brain.auth_header(thread))
+                    .json(&json!({"api_client_id":id}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            };
+            let steer = async |caller: Option<&str>| {
+                let body = json!({
+                    "request_id": "steer", "steer": true, "input_line": input,
+                    "metadata": {"api_client_id": caller}
+                });
+                brain.submit_body(thread, body).await.0
+            };
+            assert_eq!(steer(Some("acl_b")).await, 409);
+            assert_eq!(steer(None).await, 409);
+            if owner.is_some() {
+                assert_eq!(steer(owner).await, 200);
+            }
+            assert_eq!(interrupt("acl_b").await, 403);
+            if let Some(id) = owner {
+                assert_eq!(interrupt(id).await, 200);
+            }
+            gate.add_permits(10);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn steer_requires_the_running_requester_before_inbox_submission() {
         for requester in [Some("prn_ada"), None] {
             let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
@@ -1735,7 +1857,10 @@ mod tests {
             let (token, _) = brain.signer.sign(&grant, now()).unwrap();
             // An unsigned field on a fresh submit cannot replace the signed claim.
             let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
-            let turn = json!({"request_id":"exe_1", "tool_token":token, "requester":"prn_grace", "input_line":input});
+            let turn = json!({
+                "request_id": "exe_1", "tool_token": token, "requester": "prn_grace",
+                "metadata": {"slack_team_id":"T1","slack_user_id":"U1"}, "input_line": input
+            });
             assert_eq!(brain.submit_body(thread, turn).await.0, 200);
             tokio::time::timeout(Duration::from_secs(30), async {
                 while bodies.lock().unwrap().is_empty() {
@@ -1765,6 +1890,18 @@ mod tests {
             );
             if requester.is_some() {
                 assert_eq!(brain.submit_body(thread, steer(None)).await.0, 409);
+            }
+            if requester.is_none() {
+                for metadata in [
+                    json!({}),
+                    json!({"api_client_id":"acl_b"}),
+                    json!({"slack_team_id":"T2","slack_user_id":"U1"}),
+                    json!({"slack_team_id":"T1","slack_user_id":"U2"}),
+                ] {
+                    let mut other = steer(None);
+                    other["metadata"] = metadata;
+                    assert_eq!(brain.submit_body(thread, other).await.0, 409);
+                }
             }
             // Reusing the refused request id proves it never reached the log.
             let (status, body) = brain.submit_body(thread, steer(requester)).await;
@@ -2409,7 +2546,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, model).await });
-        let brain = brain_with(&model_url, "http://127.0.0.1:9", None).await;
+        let allowed =
+            worker::AllowedBackends::parse(Some("claude"), Some("https://proxy.example")).unwrap();
+        let brain = brain_with_tracer(&model_url, "http://127.0.0.1:9", None, None, allowed).await;
         let thread = "slack:T:C:77";
         let (token, _) = brain.token(thread, now());
         let (status, body) = brain
@@ -2881,7 +3020,14 @@ mod tests {
         tokio::spawn(async move { axum::serve(executor_listener, executor_app).await });
 
         let (model_url, _) = model_server(None).await;
-        let brain = brain_with_tracer(&model_url, &executor_url, None, Some(tracer)).await;
+        let brain = brain_with_tracer(
+            &model_url,
+            &executor_url,
+            None,
+            Some(tracer),
+            worker::AllowedBackends::ALL,
+        )
+        .await;
         let thread = "slack:T:C:otel";
         let (token, _) = brain.token(thread, now());
         let incoming_tp = "00-abcdef0123456789abcdef0123456789-2222222222222222-01";
@@ -3911,6 +4057,7 @@ mod tests {
             );
             let worker_join = worker::spawn(
                 worker::Config {
+                    allowed: worker::AllowedBackends::ALL,
                     hands: None,
                     database_url: Some(db_url.clone()),
                     default_model: "claude-sonnet-4-6".into(),
@@ -3932,6 +4079,7 @@ mod tests {
             .unwrap();
             let sessions = SessionIds::new(Some(&db_url)).unwrap();
             let state = AppState {
+                allowed: worker::AllowedBackends::ALL,
                 allowed_slack_channels: None,
                 code_mode,
                 commands,

@@ -83,8 +83,78 @@ pub enum CodexAuthMode {
     AccessToken,
 }
 
+#[derive(Clone, Copy)]
+pub struct AllowedBackends {
+    pub codex: bool,
+    claude: bool,
+    google: bool,
+}
+
+impl AllowedBackends {
+    pub const ALL: Self = Self {
+        codex: true,
+        claude: true,
+        google: true,
+    };
+
+    pub fn parse(
+        raw: Option<&str>,
+        anthropic_base_url: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        let Some(raw) = raw else { return Ok(Self::ALL) };
+        let mut allowed = Self {
+            codex: false,
+            claude: false,
+            google: false,
+        };
+        for name in raw.split(',').map(str::trim) {
+            match name {
+                "codex" => allowed.codex = true,
+                "claude" => allowed.claude = true,
+                antigravity::FAMILY => allowed.google = true,
+                _ => return Err("BRAIN_ALLOWED_BACKENDS expects codex, claude or antigravity"),
+            }
+        }
+        if allowed.claude && !allowed.codex && !allowed.google {
+            let valid = anthropic_base_url
+                .and_then(|base| url::Url::parse(base).ok())
+                .is_some_and(|url| {
+                    url.scheme() == "https"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url
+                            .host_str()
+                            .is_some_and(|host| host.trim_end_matches('.') != "api.anthropic.com")
+                });
+            if !valid {
+                return Err(
+                    "BRAIN_ALLOWED_BACKENDS=claude requires a custom HTTPS ANTHROPIC_BASE_URL",
+                );
+            }
+        }
+        Ok(allowed)
+    }
+
+    pub fn check(self, model: &ModelSelection) -> Result<(), &'static str> {
+        let permitted = match model.backend.as_str() {
+            "codex" => self.codex,
+            "claude" => self.claude,
+            antigravity::FAMILY => self.google,
+            _ => false,
+        };
+        if permitted {
+            Ok(())
+        } else {
+            Err("model denied by BRAIN_ALLOWED_BACKENDS")
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
+    pub allowed: AllowedBackends,
     pub database_url: Option<String>,
     pub default_model: String,
     pub thinking: String,
@@ -147,6 +217,7 @@ pub enum Command {
     },
     Interrupt {
         thread: ThreadRef,
+        api_client_id: Option<String>,
         reply: oneshot::Sender<Result<Option<String>, ThreadError>>,
     },
     Page {
@@ -253,6 +324,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
     };
     let storage = open_storage(config.database_url.as_deref(), effects).await?;
     let brain = Arc::new(Brain {
+        allowed: config.allowed,
         storage,
         default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
@@ -340,6 +412,7 @@ async fn open_storage(database_url: Option<&str>, effects: Effects) -> Result<St
 }
 
 struct Brain {
+    allowed: AllowedBackends,
     storage: Storage,
     default_model: ModelSelection,
     thinking: Thinking,
@@ -588,9 +661,13 @@ impl Brain {
                 };
                 let _ = reply.send(result);
             }
-            Command::Interrupt { thread, reply } => {
+            Command::Interrupt {
+                thread,
+                api_client_id,
+                reply,
+            } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(thread)) => thread.interrupt().await.map_err(ThreadError::Internal),
+                    Ok(Some(thread)) => thread.interrupt(api_client_id).await,
                     Ok(None) => Ok(None),
                     Err(error) => Err(error.into()),
                 };
@@ -675,6 +752,11 @@ impl Brain {
             .model
             .as_deref()
             .and_then(|model| parse_model(model).ok());
+        if let Some(model) = &model {
+            self.allowed
+                .check(model)
+                .map_err(|message| ThreadError::BadRequest(message.into()))?;
+        }
         let thinking = turn
             .reasoning
             .as_deref()
@@ -871,6 +953,7 @@ impl Brain {
                 }
             }
         };
+        self.allowed.check(&latest_model)?;
         let (history, mut durable) = user_input::History::load(&log).await?;
         if durable == 0
             && self.storage.has_legacy_log
@@ -953,6 +1036,7 @@ impl Brain {
         questions_enabled: bool,
         override_record: Option<SessionRecord>,
     ) -> Result<ActiveSession, Error> {
+        self.allowed.check(&session_model)?;
         if initial.service_tier == ServiceTier::Fast
             && self.openai.default.auth_mode() != nanocode::oai::OpenAiAuthMode::ChatGpt
         {
@@ -1046,6 +1130,9 @@ impl Brain {
             questions_enabled,
         )
         .into();
+        // Nanocode installs native defaults for missing Codex/Claude harnesses.
+        // Guard their builders too, including subagents and restored sessions.
+        let allowed = self.allowed;
         let mut builder = Nanocode::builder()
             .openai(
                 CodexHarness::new(model_client)
@@ -1053,6 +1140,11 @@ impl Brain {
                     .configure({
                         let instructions = Arc::clone(&instructions);
                         move |builder| {
+                            if !allowed.codex {
+                                return Err(nanocode::NanocodeError::InvalidRequest(
+                                    "Codex disabled".into(),
+                                ));
+                            }
                             Ok(builder
                                 .service_tier(initial.service_tier)
                                 .additional_instructions(Arc::clone(&instructions)))
@@ -1060,18 +1152,21 @@ impl Brain {
                     }),
             )
             .claude(claude(
+                allowed.claude,
                 self.anthropic_base_url.as_deref(),
                 self.anthropic_auth_mode,
                 Arc::clone(&instructions),
                 as_of,
             ))
-            .google(self.google.clone())
             .tools(tools)
             .without_cua()
             .runner_management(false)
             .thinking(session_thinking)
             .durability(store.clone())
             .gate_turns(facts);
+        if allowed.google {
+            builder = builder.google(self.google.clone());
+        }
         if session_model.backend.as_str() == antigravity::FAMILY {
             builder = builder.model_instructions(session_model.clone(), instructions);
         }
@@ -1228,11 +1323,13 @@ impl Brain {
             )
             .await
         {
-            if questions_enabled != active.questions_enabled {
-                // Running on the prior runtime would offer the wrong tools.
+            if questions_enabled != active.questions_enabled
+                || self.allowed.check(&target_model).is_err()
+            {
+                // Never run a denied queued model on the previous session.
                 let fields = Map::from_iter([(
                     "error".into(),
-                    json!("could not configure this turn's question tool"),
+                    json!("could not configure this turn's model or question tool"),
                 )]);
                 match thread
                     .log
@@ -1387,6 +1484,7 @@ impl Thread {
         let prompt = blocks::prepare_prompt(prompt, turn_model.backend.as_str())
             .await
             .map_err(|err| ThreadError::Internal(err.to_owned()))?;
+        let caller = caller_metadata.and_then(centaur_session_core::TurnCaller::from_metadata);
         // Check the token and capture its turn id from the same log snapshot.
         // A refusal must leave no queued submission for the driver to pick up.
         let running = if steer {
@@ -1396,7 +1494,15 @@ impl Thread {
                 .await
                 .map_err(|error| internal(&error))?
                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
-            if requester != running.token.and_then(|token| token.requester) {
+            if !centaur_session_core::TurnCaller::same_speaker(
+                running
+                    .token
+                    .as_ref()
+                    .and_then(|token| token.requester.as_deref()),
+                requester.as_deref(),
+                running.caller.as_ref(),
+                caller.as_ref(),
+            ) {
                 return Err(ThreadError::Conflict(
                     "steer requester differs from running turn".into(),
                 ));
@@ -1416,6 +1522,9 @@ impl Thread {
                 "service_tier": turn_initial.service_tier,
             },
         });
+        if let Some(caller) = caller {
+            metadata["caller"] = json!(caller);
+        }
         if let Some(id) = requester_user_id {
             metadata["requester_user_id"] = json!(id);
         }
@@ -1585,18 +1694,29 @@ impl Thread {
         Ok(status)
     }
 
-    async fn interrupt(&self) -> Result<Option<String>, String> {
-        let Some(running) = self.running().await? else {
+    async fn interrupt(
+        &self,
+        api_client_id: Option<String>,
+    ) -> Result<Option<String>, ThreadError> {
+        let Some(turn) = self.log.running().await.map_err(ThreadError::Internal)? else {
             return Ok(None);
         };
+        if let Some(id) = api_client_id {
+            if turn.caller != Some(centaur_session_core::TurnCaller::ApiClient(id.clone())) {
+                return Err(ThreadError::Forbidden);
+            }
+            info!(api_client_id = %id, request_id = %turn.request_id, "API client requested interrupt");
+        }
+        let running = turn.request_id;
         self.questions
             .cancel_turn(&running, "turn interrupted")
-            .await?;
+            .await
+            .map_err(ThreadError::Internal)?;
         self.active_session()
             .inbox
             .cancel(&running, &Map::new())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ThreadError::Internal(error.to_string()))?;
         Ok(Some(running))
     }
 
@@ -2658,6 +2778,7 @@ fn claude_client(base_url: Option<&str>, mode: AnthropicAuthMode) -> ClaudeClien
 /// are stripped so the session cannot bypass time-bounded connectors, and the
 /// environment date is pinned to the cutoff day.
 fn claude(
+    enabled: bool,
     base_url: Option<&str>,
     mode: AnthropicAuthMode,
     instructions: Arc<str>,
@@ -2670,6 +2791,11 @@ fn claude(
         .direct_tools_for(|_| true)
         .direct_subagents(true)
         .configure(move |mut builder| {
+            if !enabled {
+                return Err(nanocode::NanocodeError::InvalidRequest(
+                    "Claude disabled".into(),
+                ));
+            }
             let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
             if let Some(date) = &as_of_date {
                 env = env.date(date.clone());
@@ -3132,6 +3258,35 @@ mod tests {
                 .iter()
                 .any(|value| value.to_str().unwrap().contains("oauth-2025-04-20"))
         );
+    }
+
+    #[test]
+    fn security_backend_policy_checks_resolved_aliases() {
+        let claude =
+            AllowedBackends::parse(Some("claude"), Some("https://proxy.example/v1")).unwrap();
+        let multi = AllowedBackends::parse(Some("codex, antigravity"), None).unwrap();
+        for raw in [
+            "luna",
+            "gpt-6.3-astra",
+            "neon",
+            "google/gemini",
+            "hydrogen",
+            "claude-sonnet-4-6",
+        ] {
+            let model = parse_model(raw).unwrap();
+            assert_eq!(claude.check(&model).is_ok(), raw.starts_with("claude"));
+            assert_eq!(multi.check(&model).is_ok(), !raw.starts_with("claude"));
+            assert!(
+                AllowedBackends::parse(None, None)
+                    .unwrap()
+                    .check(&model)
+                    .is_ok()
+            );
+        }
+        for raw in ["", "claude,", "unknown"] {
+            assert!(AllowedBackends::parse(Some(raw), None).is_err());
+        }
+        assert!(AllowedBackends::parse(Some("claude"), None).is_err());
     }
 
     #[test]

@@ -589,6 +589,7 @@ pub struct Turn {
 /// The thread's running turn, as a tool call sees it.
 #[derive(Clone, Debug)]
 pub struct Running {
+    pub caller: Option<centaur_session_core::TurnCaller>,
     pub request_id: String,
     /// The turn's Code Mode token, for the executor and proxy.
     pub token: Option<TurnToken>,
@@ -615,6 +616,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
         Box::pin(async move {
             #[derive(Default, Deserialize)]
             struct Metadata {
+                caller: Option<centaur_session_core::TurnCaller>,
                 #[serde(default)]
                 tool_token: Option<TurnToken>,
                 #[serde(default)]
@@ -634,6 +636,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
             Ok(Some(Running {
                 request_id: record.request_id,
+                caller: metadata.caller,
                 token: metadata.tool_token,
                 bot_token: metadata.bot_tool_token,
                 hands_token: metadata.hands_token,
@@ -1151,6 +1154,7 @@ pub(crate) mod tests {
         .await;
         let code_mode = code_mode(&server);
         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            caller: None,
             request_id: "exe_1".into(),
             token: Some(TurnToken {
                 requester: None,
@@ -1206,6 +1210,7 @@ pub(crate) mod tests {
         for turns in [
             Fixed(None),
             Fixed(Some(Running {
+                caller: None,
                 request_id: "exe_2".into(),
                 token: None,
                 bot_token: None,
@@ -1299,6 +1304,7 @@ pub(crate) mod tests {
             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
         );
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            caller: None,
             request_id: "exe_1".into(),
             token: Some(TurnToken {
                 requester: None,

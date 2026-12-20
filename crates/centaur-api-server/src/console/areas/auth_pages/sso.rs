@@ -291,11 +291,19 @@ pub(super) async fn callback(
         Err(()) => return failed(&config, &headers, EXCHANGE_FAILED_ALERT),
     };
 
-    if !sso_email_allowed(identity.email.as_deref()) {
+    if !identity.email_verified
+        || !sso_email_allowed(
+            identity.email.as_deref(),
+            &env_list("SSO_EMAIL_DOMAINS"),
+            console_env("SSO_ALLOW_ANY_DOMAIN")
+                .as_deref()
+                .and_then(crate::console::boolean_setting)
+                == Some(true),
+        )
+    {
         return failed(&config, &headers, DOMAIN_ALERT);
     }
-    let bootstrap =
-        identity.email_verified && identity.email.as_deref().is_some_and(bootstrap_admin);
+    let bootstrap = identity.email.as_deref().is_some_and(bootstrap_admin);
     let pool = match state.console_session_db() {
         Ok(pool) => pool,
         Err(error) => return error.into_response(),
@@ -351,12 +359,14 @@ impl Provider {
                 result.id_token.as_deref(),
                 &self.client_id,
                 &["https://accounts.google.com", "accounts.google.com"],
+                nonce,
             ),
             ProviderKind::Slack => {
                 let mut identity = id_token_identity(
                     result.id_token.as_deref(),
                     &self.client_id,
                     &["https://slack.com"],
+                    nonce,
                 )?;
                 let claims = decode_claims(result.id_token.as_deref().ok_or(())?)?;
                 identity.team_id = claims
@@ -574,10 +584,18 @@ fn id_token_identity(
     id_token: Option<&str>,
     client_id: &str,
     valid_issuers: &[&str],
+    nonce: &str,
 ) -> Result<SsoIdentity, ()> {
     let id_token = id_token.filter(|value| !value.is_empty()).ok_or(())?;
     let claims = decode_claims(id_token)?;
-    if claims.get("aud").and_then(Value::as_str) != Some(client_id) {
+    if claims.get("aud").and_then(Value::as_str) != Some(client_id)
+        || claims.get("nonce").and_then(Value::as_str) != Some(nonce)
+        || claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .is_none_or(|exp| exp <= time::OffsetDateTime::now_utc().unix_timestamp())
+        || claims.get("email_verified") != Some(&Value::Bool(true))
+    {
         return Err(());
     }
     if !claims
@@ -597,7 +615,6 @@ fn id_token_identity(
         .get("email")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let email_verified = claims.get("email_verified") == Some(&Value::Bool(true));
     let name = claims
         .get("name")
         .and_then(Value::as_str)
@@ -606,7 +623,7 @@ fn id_token_identity(
     Ok(SsoIdentity {
         subject,
         email,
-        email_verified,
+        email_verified: true,
         name,
         team_id: None,
     })
@@ -623,18 +640,17 @@ fn decode_claims(id_token: &str) -> Result<Map<String, Value>, ()> {
         .ok_or(())
 }
 
-fn sso_email_allowed(email: Option<&str>) -> bool {
-    let domains = env_list("SSO_EMAIL_DOMAINS");
-    if domains.is_empty() {
-        return true;
-    }
-    // An address without `@` is compared verbatim and a domain list can admit
-    // it.
-    let email = email.unwrap_or_default().trim().to_ascii_lowercase();
-    let domain = email
-        .split_once('@')
-        .map_or(email.as_str(), |(_, domain)| domain);
-    domains.iter().any(|allowed| allowed == domain)
+fn sso_email_allowed(email: Option<&str>, domains: &[String], allow_any: bool) -> bool {
+    let Some((local, domain)) = email.map(str::trim).and_then(|email| email.split_once('@')) else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && ((domains.is_empty() && allow_any)
+            || domains
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(domain)))
 }
 
 fn bootstrap_admin(email: &str) -> bool {
@@ -839,4 +855,62 @@ async fn okta_identity(
         name,
         team_id: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn security_oidc_requires_nonce_expiry_and_verified_email() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        for (kind, issuer) in [
+            (ProviderKind::Google, "https://accounts.google.com"),
+            (ProviderKind::Slack, "https://slack.com"),
+        ] {
+            let provider = Provider {
+                kind,
+                client_id: "client".into(),
+                key: String::new(),
+                client_secret: String::new(),
+            };
+            let valid = serde_json::json!({
+                "aud": "client", "iss": issuer, "sub": "user", "email": "u@example.test",
+                "email_verified": true, "nonce": "flow", "exp": now + 300
+            });
+            for (key, value) in [
+                ("nonce", serde_json::json!("other")),
+                ("nonce", Value::Null),
+                ("exp", Value::from(now)),
+                ("exp", Value::Null),
+                ("email_verified", Value::Bool(false)),
+                ("email_verified", Value::Bool(true)),
+            ] {
+                let mut claims = valid.clone();
+                claims[key] = value;
+                let result = TokenResult {
+                    access_token: String::new(),
+                    id_token: Some(format!(
+                        "header.{}.signature",
+                        URL_SAFE_NO_PAD.encode(claims.to_string())
+                    )),
+                };
+                assert_eq!(
+                    provider.identity(&result, "flow").await.is_ok(),
+                    claims == valid,
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn security_empty_domain_list_denies_sso() {
+        let email = Some("u@example.test");
+        assert!(!sso_email_allowed(email, &[], false));
+        assert!(sso_email_allowed(email, &[], true));
+        assert!(sso_email_allowed(email, &["example.test".into()], false));
+        assert!(!sso_email_allowed(email, &["other.test".into()], true));
+        assert!(!sso_email_allowed(None, &[], true));
+    }
 }

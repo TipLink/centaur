@@ -222,7 +222,12 @@ mod tests {
             )
             .route(
                 "/v1/threads/{key}/interrupt",
-                post(|| async { Json(json!({"interrupted":true})) }),
+                post(|Json(body): Json<Value>| async move {
+                    if body["api_client_id"].as_str().is_none() || body["reason"] == "foreign" {
+                        return (StatusCode::FORBIDDEN, Json(json!({})));
+                    }
+                    (StatusCode::OK, Json(json!({"interrupted":true})))
+                }),
             )
             .route(
                 "/v1/threads/{key}/events",
@@ -284,13 +289,13 @@ mod tests {
         .await
         .unwrap();
         let channel = centaur_console_db::oid("prn", channel);
-        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
-                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now())
-                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true")
+        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at, last_seen_at)
+                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now(),now())
+                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true, last_seen_at=now()")
             .execute(&pool).await.unwrap();
-        let personal: i64 = sqlx::query_scalar(
+        let service: i64 = sqlx::query_scalar(
             "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
-             VALUES ('console_user', $1, $2, now(), now()) RETURNING id",
+             VALUES ('workflow', $1, $2, now(), now()) RETURNING id",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(admin)
@@ -306,12 +311,12 @@ mod tests {
             &prefixes,
             admin,
             &hex::encode(Sha256::digest(&secret)),
-            Some(personal),
+            Some(service),
         )
         .await
         .unwrap();
         let client = centaur_console_db::oid("acl", id);
-        let personal = centaur_console_db::oid("prn", personal);
+        let service = centaur_console_db::oid("prn", service);
         let (brain, server) = signed_test_brain(&key).await;
         let runtime = SessionRuntime::new(
             store.clone(),
@@ -362,7 +367,7 @@ mod tests {
         let forbidden = StatusCode::FORBIDDEN;
         let ok = StatusCode::OK;
         let slack = key.as_str();
-        let override_owner = json!({"principal":personal});
+        let override_owner = json!({"principal":service});
         call(&write, slack, "", Some(&override_owner), forbidden).await;
         call(
             &write,
@@ -402,22 +407,36 @@ mod tests {
             call(denied, slack, suffix, data.as_ref(), forbidden).await;
             call(allowed, slack, suffix, data.as_ref(), ok).await;
         }
+        call(
+            &write,
+            slack,
+            "/interrupt",
+            Some(&json!({"reason":"foreign"})),
+            forbidden,
+        )
+        .await;
         let stored = store.get_session(&key).await.unwrap();
         assert_eq!(stored.iron_control_principal.as_ref(), Some(&channel));
         let messages = store.list_messages(&key).await.unwrap();
         let metadata = &messages.last().unwrap().metadata;
+        assert_eq!(metadata["api_client_id"], client);
         assert_eq!(metadata["client_metadata"]["slack_user_id"], "U1");
         assert!(metadata.get("slack_user_id").is_none());
         call(&read, slack, "/user-input", None, forbidden).await;
         call(&write, slack, "", Some(&override_owner), forbidden).await;
 
-        for disable in [false, true] {
+        for change in ["stale", "revoked", "disabled"] {
             let mut stream = call(&read, slack, "/events", None, ok)
                 .await
                 .into_body()
                 .into_data_stream();
             assert_eq!(stream.next().await.unwrap().unwrap(), "data: ready\n\n");
-            if disable {
+            if change == "stale" {
+                sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now()-interval '16 minutes' WHERE team_id='T123' AND channel_id='C_GENERAL'")
+                    .execute(&pool).await.unwrap();
+                call(&read, slack, "", None, forbidden).await;
+                call(&write, slack, "/interrupt", Some(&json!({})), forbidden).await;
+            } else if change == "disabled" {
                 set_api_client_disabled(&pool, id, true).await.unwrap();
             } else {
                 update_api_client(&pool, id, None, None, Some(&[]))
@@ -435,6 +454,10 @@ mod tests {
             assert!(
                 String::from_utf8_lossy(end[0].as_ref().unwrap()).contains("session.stream_error")
             );
+            if change == "stale" {
+                sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now() WHERE team_id='T123' AND channel_id='C_GENERAL'")
+                    .execute(&pool).await.unwrap();
+            }
             update_api_client(&pool, id, None, None, Some(&prefixes))
                 .await
                 .unwrap();
@@ -442,7 +465,7 @@ mod tests {
         server.abort();
         set_api_client_disabled(&pool, id, false).await.unwrap();
         store
-            .set_iron_control_principal(&key, Some(&personal))
+            .set_iron_control_principal(&key, Some(&service))
             .await
             .unwrap();
         call(&read, slack, "", None, forbidden).await;
@@ -468,7 +491,7 @@ mod tests {
         let payload = json!({"messages": [{
             "role": "user",
             "parts": [{"type":"text","text":"hi"}],
-            "metadata": {"source":"test","requester_principal_foreign_id":"console-user-other"}
+            "metadata": {"source":"test","requester_principal_foreign_id":"console-user-other","api_client_id":"acl_forged"}
         }]});
         let response = app
             .oneshot(

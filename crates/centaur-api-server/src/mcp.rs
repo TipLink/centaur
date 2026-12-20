@@ -93,6 +93,7 @@ struct McpToolCallOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct McpPrincipal {
+    subject: String,
     token_id: String,
     principal_id: String,
     console_user_email: Option<String>,
@@ -110,6 +111,23 @@ pub(crate) async fn mcp_post(
     let Some(principal) = authenticate_mcp_bearer(&headers)? else {
         return Ok(mcp_unauthorized(&headers));
     };
+    if !centaur_console_db::areas::auth_pages::active_mcp_user(
+        &state.console_session_db()?,
+        &principal.principal_id,
+        &principal.subject,
+    )
+    .await?
+    {
+        return Ok(mcp_unauthorized(&headers));
+    }
+    dispatch_mcp(state, principal, request).await
+}
+
+async fn dispatch_mcp(
+    state: AppState,
+    principal: McpPrincipal,
+    request: McpJsonRpcRequest,
+) -> Result<Response, ApiError> {
     if request.jsonrpc.as_deref().unwrap_or("2.0") != "2.0" {
         return Ok(mcp_json_error(
             request.id.unwrap_or(Value::Null),
@@ -567,12 +585,13 @@ fn verify_mcp_jwt(token: &str, headers: &HeaderMap) -> Result<Option<McpPrincipa
     let name = first_non_empty_owned([
         console_user_name.clone(),
         console_user_email.clone(),
-        claims.sub,
+        claims.sub.clone(),
         Some(claims.principal_id.clone()),
     ])
     .unwrap_or_else(|| claims.principal_id.clone());
 
     Ok(Some(McpPrincipal {
+        subject: claims.sub.unwrap_or_default(),
         token_id,
         principal_id: claims.principal_id,
         console_user_email,
@@ -1096,6 +1115,57 @@ mod mcp_tests {
     }
 
     #[test]
+    fn security_mcp_revokes_a_live_token_on_disable() {
+        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+            return;
+        };
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[
+            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
+            ("CENTAUR_MCP_PUBLIC_URL", "http://localhost:3000/mcp"),
+            ("CENTAUR_CONSOLE_PUBLIC_URL", "http://localhost:3001"),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let user: i64 = sqlx::query_scalar(
+                "INSERT INTO users(email, status, created_at, updated_at) \
+                 VALUES ($1, 'active', now(), now()) RETURNING id",
+            )
+            .bind(format!("{}@example.test", uuid::Uuid::new_v4()))
+            .fetch_one(&pool).await.unwrap();
+            let principal: i64 = sqlx::query_scalar(
+                "INSERT INTO principals(kind, console_user_id, created_by_id, created_at, updated_at) \
+                 VALUES ('console_user', $1, $1, now(), now()) RETURNING id",
+            )
+            .bind(user).fetch_one(&pool).await.unwrap();
+            let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"))
+                .with_console_db(pool.clone());
+            let claims = json!({
+                "iss": "http://localhost:3001", "aud": "http://localhost:3000/mcp",
+                "exp": OffsetDateTime::now_utc().unix_timestamp() + 3600, "scope": "mcp:tools",
+                "principal_id": centaur_console_db::oid("prn", principal),
+                "sub": centaur_console_db::oid("usr", user)
+            });
+            let token = test_jwt("test-secret", claims);
+            let call = async || {
+                let request = McpJsonRpcRequest {
+                    jsonrpc: None, id: Some(json!(1)), method: "ping".into(), params: json!({})
+                };
+                mcp_post(State(state.clone()), mcp_auth_headers(&token), Json(request))
+                    .await.unwrap().status()
+            };
+            assert_eq!(call().await, StatusCode::OK);
+            sqlx::query("UPDATE users SET status='disabled' WHERE id=$1")
+                .bind(user).execute(&pool).await.unwrap();
+            assert_eq!(call().await, StatusCode::UNAUTHORIZED);
+        });
+    }
+
+    #[test]
     fn mcp_codemode_rejects_tools_outside_its_surface() {
         let _lock = ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::set(&[
@@ -1115,15 +1185,17 @@ mod mcp_tests {
             }),
         );
         let call = |name: &str| {
-            let response = mcp_post(
-                State(state.clone()),
-                mcp_auth_headers(&token),
-                Json(McpJsonRpcRequest {
+            let response = dispatch_mcp(
+                state.clone(),
+                authenticate_mcp_bearer(&mcp_auth_headers(&token))
+                    .unwrap()
+                    .unwrap(),
+                McpJsonRpcRequest {
                     jsonrpc: Some("2.0".to_owned()),
                     id: Some(json!(1)),
                     method: "tools/call".to_owned(),
                     params: json!({"name": name, "arguments": {}}),
-                }),
+                },
             )
             .now_or_never()
             .unwrap()
@@ -1150,6 +1222,7 @@ mod mcp_tests {
     fn mcp_codemode_tools_validate_arguments_before_resolving_the_endpoint() {
         let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"));
         let principal = McpPrincipal {
+            subject: String::new(),
             token_id: "test-token".to_owned(),
             principal_id: "prn_test".to_owned(),
             console_user_email: None,

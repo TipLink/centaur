@@ -2273,7 +2273,9 @@ distinct linked SSO providers, sorted (empty for password-only accounts).
 ### API clients
 
 Machine callers of the api-rs session API, such as eval runners. Each client
-runs sessions as one of its attached principals. Admin-only. While `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` is off, every endpoint
+runs sessions as one of its attached principals. Personal principals
+(`console_user`, `user`, `slack_user`, `slack_dm`, `github_user`, `teams_user`) cannot be attached or selected.
+Admin-only. While `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` is off, every endpoint
 returns `404` `{"error":{"message":"not found"}}` before authentication, so the
 feature is not advertised. Clients are addressed by `acl_…` oid (the client
 id), principal links by `aclp_…` oid.
@@ -2285,7 +2287,7 @@ id), principal links by `aclp_…` oid.
     "disabled": false, "disabled_at": null, "principals_count": 1,
     "principals": [
       { "id": "aclp_…", "default": true,
-        "principal": { "id": "prn_…", "foreign_id": "evals", "name": "Evals", "kind": "user" } }
+        "principal": { "id": "prn_…", "foreign_id": "evals", "name": "Evals", "kind": "workflow" } }
     ],
     "created_at": "…", "updated_at": "…"
   }
