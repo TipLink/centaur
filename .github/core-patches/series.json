@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "ae8bd41faae8809b12a831f5d45c6bcea5ddd54b",
+  "result_tree": "e951c4577c64dc5b33a3516bcd017d2a92e86eb4",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -291,6 +291,10 @@
     {
       "file": "0072-steer-attribution-and-idempotency.patch",
       "sha256": "128901c1dc0a83863aa6ee16a292ffe0a8bea401d47599db6fe477ff3dc3118a"
+    },
+    {
+      "file": "0073-api-client-allowed-thread-prefixes.patch",
+      "sha256": "0b651f8b47292339f1ec73b1ee825f85a8dc52f25c540e3434008b2225ca37e9"
     }
   ]
 }

@@ -194,6 +194,268 @@ mod tests {
         Some((store, key))
     }
 
+    async fn signed_test_brain(
+        key: &centaur_session_core::ThreadKey,
+    ) -> (
+        centaur_session_runtime::BrainClient,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{
+            Json,
+            middleware::{self, Next},
+            routing::{get, post},
+        };
+        use centaur_codemode_protocol::token::{
+            TurnTokenSigner, TurnTokenVerifier, bearer, testing::pair,
+        };
+        use futures_util::{StreamExt, stream};
+        let (pem, public) = pair();
+        let verifier = Arc::new(TurnTokenVerifier::from_pem(public.as_bytes()).unwrap());
+        let expected = key.to_string();
+        let brain = axum::Router::new()
+            .route("/v1/threads/{key}", get(|| async { Json(json!({})) }))
+            .route(
+                "/v1/threads/{key}/turns",
+                post(|| async {
+                    Json(json!({"request_id":"test","status":"running","created":true}))
+                }),
+            )
+            .route(
+                "/v1/threads/{key}/interrupt",
+                post(|| async { Json(json!({"interrupted":true})) }),
+            )
+            .route(
+                "/v1/threads/{key}/events",
+                get(|| async {
+                    let frame = Ok::<_, std::io::Error>("data: ready\n\n");
+                    Body::from_stream(stream::iter([frame]).chain(stream::pending()))
+                }),
+            )
+            .route_layer(middleware::from_fn(
+                move |req: Request<Body>, next: Next| {
+                    verifier
+                        .verify_brain_request(
+                            bearer(req.headers()[header::AUTHORIZATION].to_str().unwrap()).unwrap(),
+                            &expected,
+                        )
+                        .unwrap();
+                    async move { next.run(req).await }
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, brain).await.unwrap() });
+        let brain = centaur_session_runtime::BrainClient::new(
+            url,
+            Arc::new(TurnTokenSigner::from_pem(pem.as_bytes()).unwrap()),
+        )
+        .unwrap();
+        (brain, server)
+    }
+
+    #[tokio::test]
+    async fn api_client_slack_channel_access() {
+        use centaur_console_db::areas::admin::{
+            create_api_client, set_api_client_disabled, update_api_client,
+        };
+        use centaur_iron_control::{IronControlClient, SessionRegistrar};
+        use centaur_session_core::ThreadKey;
+        use centaur_session_runtime::SessionRuntime;
+        use futures_util::StreamExt;
+        use sha2::{Digest, Sha256};
+
+        let Some((store, _)) = test_session("api-client").await else {
+            return;
+        };
+        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        let admin = centaur_console_db::system_user_id(&pool).await.unwrap();
+        let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
+        let key = ThreadKey::parse("slack:T123:C_GENERAL:1700000000.000100").unwrap();
+        let channel: i64 = sqlx::query_scalar(
+            "INSERT INTO principals (kind, foreign_id, slack_team_id, slack_channel_id, created_by_id, created_at, updated_at)
+             VALUES ('slack_channel', 'slack-channel-t123-c-general', 'T123', 'C_GENERAL', $1, now(), now())
+             ON CONFLICT (foreign_id) DO UPDATE SET updated_at = now() RETURNING id",
+        )
+        .bind(admin)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let channel = centaur_console_db::oid("prn", channel);
+        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
+                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now())
+                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true")
+            .execute(&pool).await.unwrap();
+        let personal: i64 = sqlx::query_scalar(
+            "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
+             VALUES ('console_user', $1, $2, now(), now()) RETURNING id",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(admin)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let secret = uuid::Uuid::new_v4().to_string();
+        let prefixes = ["slack:T123:C_GENERAL:".to_owned()];
+        let id = create_api_client(
+            &pool,
+            "test",
+            &["sessions:read".into(), "sessions:write".into()],
+            &prefixes,
+            admin,
+            &hex::encode(Sha256::digest(&secret)),
+            Some(personal),
+        )
+        .await
+        .unwrap();
+        let client = centaur_console_db::oid("acl", id);
+        let personal = centaur_console_db::oid("prn", personal);
+        let (brain, server) = signed_test_brain(&key).await;
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            registrar,
+        )
+        .with_brain(Some(Arc::new(brain)));
+        let app = build_router_with_app_state(
+            AppState::ready(runtime, None, test_auth()).with_console_db(pool.clone()),
+        );
+        let token = async |scope: &str| {
+            let form = format!(
+                "grant_type=client_credentials&client_id={client}&client_secret={secret}&scope={scope}"
+            );
+            let request = Request::post("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            body["access_token"].as_str().unwrap().to_owned()
+        };
+        let read = token("sessions:read").await;
+        let write = token("sessions:write").await;
+        let call = async |token: &str,
+                          key: &str,
+                          suffix: &str,
+                          data: Option<&Value>,
+                          expected: StatusCode| {
+            let method = if data.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/api/session/{key}{suffix}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(data.map(Value::to_string).unwrap_or_default()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{key}{suffix}");
+            response
+        };
+        let forbidden = StatusCode::FORBIDDEN;
+        let ok = StatusCode::OK;
+        let slack = key.as_str();
+        let override_owner = json!({"principal":personal});
+        call(&write, slack, "", Some(&override_owner), forbidden).await;
+        call(
+            &write,
+            &format!("api:{client}:test"),
+            "",
+            Some(&override_owner),
+            ok,
+        )
+        .await;
+        let message = json!({"messages":[{
+            "role":"user", "parts":[{"type":"text","text":"hello"}],
+            "metadata":{"slack_user_id":"U1"}
+        }]});
+        let line = json!({"type":"user","message":{"content":"hello"}});
+        for (suffix, data) in [
+            ("", Some(json!({"harness_type":"nanocode"}))),
+            ("", None),
+            ("/events", None),
+            ("/messages", Some(message)),
+            ("/execute", Some(json!({"input_lines":[line.to_string()]}))),
+            ("/interrupt", Some(json!({}))),
+        ] {
+            let (allowed, denied) = if data.is_some() {
+                (&write, &read)
+            } else {
+                (&read, &write)
+            };
+            for thread in [
+                "slack:T123:C_COMPLIANCE:1700000000.000100",
+                "slack:T123:D_DM:1700000000.000100",
+                "slack:T123:C_GENERAL:1:2",
+                "slack:T123:C_GENERAL2:1.2",
+                "api:acl_other:test",
+            ] {
+                call(allowed, thread, suffix, data.as_ref(), forbidden).await;
+            }
+            call(denied, slack, suffix, data.as_ref(), forbidden).await;
+            call(allowed, slack, suffix, data.as_ref(), ok).await;
+        }
+        let stored = store.get_session(&key).await.unwrap();
+        assert_eq!(stored.iron_control_principal.as_ref(), Some(&channel));
+        let messages = store.list_messages(&key).await.unwrap();
+        let metadata = &messages.last().unwrap().metadata;
+        assert_eq!(metadata["client_metadata"]["slack_user_id"], "U1");
+        assert!(metadata.get("slack_user_id").is_none());
+        call(&read, slack, "/user-input", None, forbidden).await;
+        call(&write, slack, "", Some(&override_owner), forbidden).await;
+
+        for disable in [false, true] {
+            let mut stream = call(&read, slack, "/events", None, ok)
+                .await
+                .into_body()
+                .into_data_stream();
+            assert_eq!(stream.next().await.unwrap().unwrap(), "data: ready\n\n");
+            if disable {
+                set_api_client_disabled(&pool, id, true).await.unwrap();
+            } else {
+                update_api_client(&pool, id, None, None, Some(&[]))
+                    .await
+                    .unwrap();
+                call(&read, slack, "", None, forbidden).await;
+            }
+            let end = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(end.len(), 1);
+            assert!(
+                String::from_utf8_lossy(end[0].as_ref().unwrap()).contains("session.stream_error")
+            );
+            update_api_client(&pool, id, None, None, Some(&prefixes))
+                .await
+                .unwrap();
+        }
+        server.abort();
+        set_api_client_disabled(&pool, id, false).await.unwrap();
+        store
+            .set_iron_control_principal(&key, Some(&personal))
+            .await
+            .unwrap();
+        call(&read, slack, "", None, forbidden).await;
+        call(&write, slack, "/execute", Some(&json!({})), forbidden).await;
+        store
+            .set_iron_control_principal(&key, Some(&channel))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE slack_bot_channels SET private=true WHERE team_id='T123' AND channel_id='C_GENERAL'")
+            .execute(&pool).await.unwrap();
+        call(&read, slack, "", None, forbidden).await;
+    }
+
     #[tokio::test]
     async fn append_messages_strips_forged_requester_before_persistence() {
         let Some((store, key)) = test_session("append").await else {

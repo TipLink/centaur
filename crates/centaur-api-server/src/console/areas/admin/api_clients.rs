@@ -51,6 +51,8 @@ struct CreateApiClient {
     #[serde(default)]
     #[garde(dive)]
     scopes: Scopes,
+    #[garde(custom(thread_prefixes))]
+    allowed_thread_prefixes: Option<Vec<String>>,
     /// A reference the handler resolves, not a rule of the record.
     #[serde(default)]
     #[garde(skip)]
@@ -67,6 +69,13 @@ struct UpdateApiClient {
     #[serde(default)]
     #[garde(dive)]
     scopes: Option<Scopes>,
+    #[garde(custom(thread_prefixes))]
+    allowed_thread_prefixes: Option<Vec<String>>,
+}
+
+fn thread_prefixes(prefixes: &Option<Vec<String>>, _: &()) -> garde::Result {
+    centaur_console_db::validate_thread_prefixes(prefixes.as_deref().unwrap_or_default())
+        .map_err(|error| garde::Error::new(error.to_string()))
 }
 
 /// The scopes list, which is validated as a
@@ -149,6 +158,7 @@ struct ApiClientPayload {
     id: String,
     name: String,
     scopes: Vec<String>,
+    allowed_thread_prefixes: Vec<String>,
     disabled: bool,
     #[serde(with = "centaur_console_db::timestamp::primitive_option")]
     disabled_at: Option<PrimitiveDateTime>,
@@ -262,6 +272,7 @@ async fn create(
         &pool,
         data.name.as_deref().unwrap_or_default(),
         data.scopes.as_slice(),
+        data.allowed_thread_prefixes.as_deref().unwrap_or_default(),
         user.id,
         &common::token_digest(&secret),
         principal.map(|principal| principal.id),
@@ -280,20 +291,15 @@ async fn update(
     let pool = common::pool(&state)?;
     let client = load(&pool, &id).await?;
     data.validate_fields()?;
-    if data.name.is_some() || data.scopes.is_some() {
-        // An absent attribute keeps the stored value, as `assign_attributes`
-        // does before the record is saved.
-        let name = data
-            .name
-            .as_ref()
-            .and_then(|name| name.as_deref())
-            .unwrap_or(&client.client.name);
-        let scopes = data
-            .scopes
-            .as_ref()
-            .map(Scopes::as_slice)
-            .unwrap_or(&client.client.scopes);
-        update_api_client(&pool, client.client.id, name, scopes).await?;
+    if data.name.is_some() || data.scopes.is_some() || data.allowed_thread_prefixes.is_some() {
+        update_api_client(
+            &pool,
+            client.client.id,
+            data.name.flatten().as_deref(),
+            data.scopes.as_ref().map(Scopes::as_slice),
+            data.allowed_thread_prefixes.as_deref(),
+        )
+        .await?;
     }
     let client = reload(&pool, client.client.id).await?;
     Ok(json_data(payload(&client, None)))
@@ -434,6 +440,7 @@ fn payload(client: &ApiClientWithLinks, secret: Option<&str>) -> ApiClientPayloa
         id: ApiClientModel::oid(client.client.id),
         name: client.client.name.clone(),
         scopes: client.client.scopes.clone(),
+        allowed_thread_prefixes: client.client.allowed_thread_prefixes.clone(),
         disabled: client.client.disabled(),
         disabled_at: client.client.disabled_at,
         principals_count: client.links.len(),
@@ -476,6 +483,35 @@ mod tests {
     /// passes.
     fn rejected(body: serde_json::Value) -> Option<Vec<String>> {
         common::detail_keys::<CreateApiClient>(body)
+    }
+
+    #[test]
+    fn api_client_slack_prefixes_require_a_whole_channel() {
+        for prefix in [
+            "",
+            "slack:",
+            "slack:T123:",
+            "slack:T123:C1",
+            "slack:T123:D_DM:",
+            "slack:T123:G1:",
+            "slack:T123:C*:",
+            "slack:T123:C1 :",
+            "slack:T123:C1\n:",
+            "api:acl_other:",
+            "discord:server:channel:",
+            &format!("slack:T123:C{}:", "A".repeat(512)),
+        ] {
+            let body = json!({"name":"test","scopes":["sessions:read"],"allowed_thread_prefixes":[prefix]});
+            let expected = Some(vec!["allowed_thread_prefixes".to_owned()]);
+            assert_eq!(rejected(body.clone()), expected, "{prefix}");
+            assert_eq!(common::detail_keys::<UpdateApiClient>(body), expected);
+        }
+        assert_eq!(
+            rejected(
+                json!({"name":"test","scopes":["sessions:read"],"allowed_thread_prefixes":["slack:T123:C_GENERAL:"]})
+            ),
+            None
+        );
     }
 
     #[test]

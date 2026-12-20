@@ -28,7 +28,8 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub on_harness_conflict: Option<OnHarnessConflict>,
     /// API clients only: the principal (OID or foreign ID) a new session runs
-    /// as. It must be attached to the client; omitted, the client's default.
+    /// as. For client-owned sessions it must be attached to the client and
+    /// defaults to the client's default. Omit it for shared Slack channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned

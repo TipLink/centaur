@@ -1,0 +1,1152 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index aee0ae5928ac02c12badf7eeb8b81d154d34371f..b78a8ed0efca2e155140698e790f07211909d897 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -4,7 +4,7 @@
+ //! may run sessions as. api-rs exchanges the client id and secret for a
+ //! short-lived access token (OAuth 2.0 `client_credentials`), re-reads the
+ //! client on every request so disabling it takes effect immediately, and
+-//! confines it to the `api:<client id>:` thread-key namespace.
++//! limits it to its own namespace and explicitly granted Slack channels.
+ 
+ use std::{
+     convert::Infallible,
+@@ -25,6 +25,8 @@ use axum::{
+ use base64::{Engine as _, engine::general_purpose};
+ use centaur_console_db::{ApiClient, ApiClientPrincipal, decode_oid, oid};
+ use centaur_session_core::ThreadKey;
++use centaur_session_runtime::SessionRuntimeError;
++use centaur_session_sqlx::SessionStoreError;
+ use futures_util::{Stream, StreamExt, stream};
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+@@ -41,7 +43,11 @@ use crate::{
+ 
+ const API_CLIENT_OID_PREFIX: &str = "acl";
+ /// How often an open event stream re-checks the API client reading it.
+-const EVENT_STREAM_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
++const EVENT_STREAM_RECHECK_INTERVAL: Duration = if cfg!(test) {
++    Duration::from_millis(100)
++} else {
++    Duration::from_secs(30)
++};
+ const PRINCIPAL_OID_PREFIX: &str = "prn";
+ 
+ /// The client a request authenticated as, after its live record was checked.
+@@ -49,10 +55,16 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
+ pub(crate) struct ApiClientContext {
+     id: i64,
+     client_id: String,
++    allowed_thread_prefixes: Vec<String>,
+ }
+ 
++/// A channel grant fixes the session principal independently of the client's
++/// attached principals.
++#[derive(Clone)]
++pub(crate) struct ChannelPrincipal(pub String);
++
+ impl ApiClientContext {
+-    /// Every thread key this client may touch starts with this prefix.
++    /// The client's own namespace.
+     pub(crate) fn thread_key_prefix(&self) -> String {
+         thread_key_prefix(&self.client_id)
+     }
+@@ -65,6 +77,46 @@ impl ApiClientContext {
+             .is_some_and(|rest| !rest.is_empty())
+     }
+ 
++    fn allows_channel(&self, key: &ThreadKey) -> bool {
++        self.allowed_thread_prefixes.iter().any(|prefix| {
++            key.as_str().strip_prefix(prefix).is_some_and(|ts| {
++                centaur_console_db::validation::rules::matches(r"\A[0-9]+\.[0-9]+\z", ts)
++            })
++        })
++    }
++
++    /// Recheck the public channel and the immutable stored binding on every
++    /// route. Only a create may proceed without an existing session.
++    pub(crate) async fn channel_principal(
++        &self,
++        state: &AppState,
++        key: &ThreadKey,
++        create: bool,
++    ) -> Result<ChannelPrincipal, ApiError> {
++        let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
++        if !self.allows_channel(key) {
++            return Err(denied());
++        }
++        let channel = centaur_iron_control::derive_principal(key.as_str(), None, None)
++            .map_err(|_| denied())?;
++        let id = centaur_console_db::api_client_channel_principal(
++            &state.console_db()?,
++            channel.slack_team_id.as_deref().ok_or_else(denied)?,
++            channel.slack_channel_id.as_deref().ok_or_else(denied)?,
++            &channel.foreign_id,
++        )
++        .await?
++        .ok_or_else(denied)?;
++        let principal = oid(PRINCIPAL_OID_PREFIX, id);
++        match state.runtime()?.session(key).await {
++            Ok(session) if session.iron_control_principal.as_deref() == Some(&principal) => {}
++            Ok(_) => return Err(denied()),
++            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {}
++            Err(error) => return Err(error.into()),
++        }
++        Ok(ChannelPrincipal(principal))
++    }
++
+     pub(crate) fn client_id(&self) -> &str {
+         &self.client_id
+     }
+@@ -114,14 +166,19 @@ pub(crate) async fn refresh_api_client(
+     Ok(ApiClientContext {
+         id: client.id,
+         client_id: caller.identity().to_owned(),
++        allowed_thread_prefixes: client.allowed_thread_prefixes,
+     })
+ }
+ 
+ /// Resolves once the API client behind `caller` may no longer read session
+ /// events: its token expired, or the client was disabled, deleted, or lost
+-/// `sessions:read`, or its secret was rotated. A failed lookup leaves access
+-/// as it was until the next check.
+-pub(crate) async fn api_client_read_access_ended(pool: PgPool, caller: AuthenticatedCaller) {
++/// `sessions:read`, its channel grant ended, or its secret was rotated.
++pub(crate) async fn api_client_read_access_ended(
++    state: AppState,
++    caller: AuthenticatedCaller,
++    key: ThreadKey,
++) {
++    let Ok(pool) = state.console_db() else { return };
+     let Some(expires_at) = caller.api_client_token().map(|token| token.expires_at) else {
+         return;
+     };
+@@ -133,10 +190,19 @@ pub(crate) async fn api_client_read_access_ended(pool: PgPool, caller: Authentic
+         tokio::time::sleep(EVENT_STREAM_RECHECK_INTERVAL.min(Duration::from_secs(remaining))).await;
+         let mut refreshed = caller.clone();
+         match refresh_api_client(&pool, &mut refreshed).await {
+-            Ok(_) if refreshed.has_capability(Capability::SessionsRead) => {}
++            Ok(client) if refreshed.has_capability(Capability::SessionsRead) => {
++                if !client.owns_thread_key(&key)
++                    && client.channel_principal(&state, &key, false).await.is_err()
++                {
++                    return;
++                }
++            }
+             Ok(_) | Err(ApiError::Unauthorized(_)) => return,
+             Err(error) => {
+                 tracing::warn!(error = %error, "failed to re-check API client on an event stream");
++                if key.as_str().starts_with("slack:") {
++                    return;
++                }
+             }
+         }
+     }
+@@ -525,6 +591,7 @@ mod tests {
+         let client = ApiClientContext {
+             id: 1,
+             client_id: "acl_abc".to_owned(),
++            allowed_thread_prefixes: vec!["slack:T1:C1:".to_owned()],
+         };
+         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
+ 
+@@ -540,23 +607,29 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn clients_release_only_sandboxes_of_their_own_sessions() {
++    #[tokio::test]
++    async fn clients_release_only_sandboxes_of_their_own_sessions() {
+         let client = ApiClientContext {
+             id: 1,
+             client_id: "acl_abc".to_owned(),
++            allowed_thread_prefixes: vec!["slack:T1:C1:".to_owned()],
+         };
+-        let may_release = |key: &str| {
+-            crate::routes::api_client_may_touch(
++        let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
++        let may_release = async |key: &str| {
++            crate::routes::authorize_api_client_session(
++                &state,
+                 &client,
++                &axum::http::Method::DELETE,
+                 "/api/session/{thread_key}/sandbox",
+-                Some(ThreadKey::parse(key).unwrap()),
++                Some(&ThreadKey::parse(key).unwrap()),
+             )
++            .await
++            .is_ok()
+         };
+ 
+-        assert!(may_release("api:acl_abc:eval-1"));
+-        assert!(!may_release("api:acl_other:eval-1"));
+-        assert!(!may_release("slack:T1:C1:1.2"));
++        assert!(may_release("api:acl_abc:eval-1").await);
++        assert!(!may_release("api:acl_other:eval-1").await);
++        assert!(!may_release("slack:T1:C1:1.2").await);
+     }
+ 
+     #[test]
+diff --git a/crates/centaur-api-server/src/console/areas/admin/api_clients.rs b/crates/centaur-api-server/src/console/areas/admin/api_clients.rs
+index 4ef37220cdcf4b996927425ff4fb9f31e68c0726..e58a228f3da9412ede0e826ab23b25e80d47185b 100644
+--- a/crates/centaur-api-server/src/console/areas/admin/api_clients.rs
++++ b/crates/centaur-api-server/src/console/areas/admin/api_clients.rs
+@@ -51,6 +51,8 @@ struct CreateApiClient {
+     #[serde(default)]
+     #[garde(dive)]
+     scopes: Scopes,
++    #[garde(custom(thread_prefixes))]
++    allowed_thread_prefixes: Option<Vec<String>>,
+     /// A reference the handler resolves, not a rule of the record.
+     #[serde(default)]
+     #[garde(skip)]
+@@ -67,6 +69,13 @@ struct UpdateApiClient {
+     #[serde(default)]
+     #[garde(dive)]
+     scopes: Option<Scopes>,
++    #[garde(custom(thread_prefixes))]
++    allowed_thread_prefixes: Option<Vec<String>>,
++}
++
++fn thread_prefixes(prefixes: &Option<Vec<String>>, _: &()) -> garde::Result {
++    centaur_console_db::validate_thread_prefixes(prefixes.as_deref().unwrap_or_default())
++        .map_err(|error| garde::Error::new(error.to_string()))
+ }
+ 
+ /// The scopes list, which is validated as a
+@@ -149,6 +158,7 @@ struct ApiClientPayload {
+     id: String,
+     name: String,
+     scopes: Vec<String>,
++    allowed_thread_prefixes: Vec<String>,
+     disabled: bool,
+     #[serde(with = "centaur_console_db::timestamp::primitive_option")]
+     disabled_at: Option<PrimitiveDateTime>,
+@@ -262,6 +272,7 @@ async fn create(
+         &pool,
+         data.name.as_deref().unwrap_or_default(),
+         data.scopes.as_slice(),
++        data.allowed_thread_prefixes.as_deref().unwrap_or_default(),
+         user.id,
+         &common::token_digest(&secret),
+         principal.map(|principal| principal.id),
+@@ -280,20 +291,15 @@ async fn update(
+     let pool = common::pool(&state)?;
+     let client = load(&pool, &id).await?;
+     data.validate_fields()?;
+-    if data.name.is_some() || data.scopes.is_some() {
+-        // An absent attribute keeps the stored value, as `assign_attributes`
+-        // does before the record is saved.
+-        let name = data
+-            .name
+-            .as_ref()
+-            .and_then(|name| name.as_deref())
+-            .unwrap_or(&client.client.name);
+-        let scopes = data
+-            .scopes
+-            .as_ref()
+-            .map(Scopes::as_slice)
+-            .unwrap_or(&client.client.scopes);
+-        update_api_client(&pool, client.client.id, name, scopes).await?;
++    if data.name.is_some() || data.scopes.is_some() || data.allowed_thread_prefixes.is_some() {
++        update_api_client(
++            &pool,
++            client.client.id,
++            data.name.flatten().as_deref(),
++            data.scopes.as_ref().map(Scopes::as_slice),
++            data.allowed_thread_prefixes.as_deref(),
++        )
++        .await?;
+     }
+     let client = reload(&pool, client.client.id).await?;
+     Ok(json_data(payload(&client, None)))
+@@ -434,6 +440,7 @@ fn payload(client: &ApiClientWithLinks, secret: Option<&str>) -> ApiClientPayloa
+         id: ApiClientModel::oid(client.client.id),
+         name: client.client.name.clone(),
+         scopes: client.client.scopes.clone(),
++        allowed_thread_prefixes: client.client.allowed_thread_prefixes.clone(),
+         disabled: client.client.disabled(),
+         disabled_at: client.client.disabled_at,
+         principals_count: client.links.len(),
+@@ -478,6 +485,35 @@ mod tests {
+         common::detail_keys::<CreateApiClient>(body)
+     }
+ 
++    #[test]
++    fn api_client_slack_prefixes_require_a_whole_channel() {
++        for prefix in [
++            "",
++            "slack:",
++            "slack:T123:",
++            "slack:T123:C1",
++            "slack:T123:D_DM:",
++            "slack:T123:G1:",
++            "slack:T123:C*:",
++            "slack:T123:C1 :",
++            "slack:T123:C1\n:",
++            "api:acl_other:",
++            "discord:server:channel:",
++            &format!("slack:T123:C{}:", "A".repeat(512)),
++        ] {
++            let body = json!({"name":"test","scopes":["sessions:read"],"allowed_thread_prefixes":[prefix]});
++            let expected = Some(vec!["allowed_thread_prefixes".to_owned()]);
++            assert_eq!(rejected(body.clone()), expected, "{prefix}");
++            assert_eq!(common::detail_keys::<UpdateApiClient>(body), expected);
++        }
++        assert_eq!(
++            rejected(
++                json!({"name":"test","scopes":["sessions:read"],"allowed_thread_prefixes":["slack:T123:C_GENERAL:"]})
++            ),
++            None
++        );
++    }
++
+     #[test]
+     fn scopes_are_compacted_then_checked_as_a_whole() {
+         assert_eq!(
+diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
+index d0a29c97f703c1a2e69ef17fc0f6ab624f24b12b..8851bbc0d4929f8b66dd4bda0532d922f4d9dd44 100644
+--- a/crates/centaur-api-server/src/console/guard.rs
++++ b/crates/centaur-api-server/src/console/guard.rs
+@@ -300,7 +300,7 @@ async fn authorize_bearer(
+                 )
+                 .into_response();
+             }
+-            return finish(request, next, required, *caller).await;
++            return finish(&guard.state, request, next, required, *caller).await;
+         }
+         Ok(SandboxAuthentication::Invalid) => {
+             record_outcome("principal", "unauthorized");
+@@ -337,7 +337,7 @@ async fn authorize_bearer(
+                         None,
+                     );
+                     caller.attach_bearer_api_key(key_id, owner);
+-                    return finish(request, next, required, caller).await;
++                    return finish(&guard.state, request, next, required, caller).await;
+                 }
+                 Ok(None) => {}
+                 Err(error) => return ApiError::Internal(error.to_string()).into_response(),
+@@ -363,7 +363,7 @@ async fn authorize_bearer(
+                     }
+                 }
+             }
+-            finish(request, next, required, caller).await
++            finish(&guard.state, request, next, required, caller).await
+         }
+         Err(ApiError::Internal(message)) => ApiError::Internal(message).into_response(),
+         Err(_) => {
+@@ -461,6 +461,7 @@ pub(crate) fn console_capabilities(user: &ConsoleUser) -> Vec<Capability> {
+ /// Runs the caller-specific restrictions that are not a route capability, then
+ /// enforces the route's capability.
+ async fn finish(
++    state: &AppState,
+     mut request: Request,
+     next: Next,
+     required: Capability,
+@@ -474,6 +475,29 @@ async fn finish(
+     let route = matched_route(&request);
+     let thread_key = crate::routes::session_thread_key_from_request(&request);
+ 
++    if let Some(client) = request
++        .extensions()
++        .get::<crate::api_clients::ApiClientContext>()
++    {
++        match crate::routes::authorize_api_client_session(
++            state,
++            client,
++            request.method(),
++            &route,
++            thread_key.as_ref(),
++        )
++        .await
++        {
++            Ok(Some(principal)) => {
++                request.extensions_mut().insert(principal);
++            }
++            Ok(None) => {}
++            Err(error) => {
++                record_outcome("api_client", "forbidden");
++                return error.into_response();
++            }
++        }
++    }
+     if let Some(prefixes) = caller.platform_prefixes()
+         && route.starts_with("/api/session/")
+         && let Some(thread_key) = thread_key.clone()
+@@ -483,17 +507,6 @@ async fn finish(
+         return ApiError::Forbidden("caller is not authorized for this session".to_owned())
+             .into_response();
+     }
+-    if caller.class() == CallerClass::ApiClient
+-        && let Some(client) = request
+-            .extensions()
+-            .get::<crate::api_clients::ApiClientContext>()
+-        && !crate::routes::api_client_may_touch(client, &route, thread_key)
+-    {
+-        record_outcome("api_client", "forbidden");
+-        return ApiError::Forbidden("caller is not authorized for this session".to_owned())
+-            .into_response();
+-    }
+-
+     record_outcome(caller.class().as_str(), "authorized");
+     if let Some(user) = caller.console_user().cloned() {
+         request.extensions_mut().insert(user);
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 02fbfc438302fd0906c20406581d04b4cc9989ab..a791b30fd1750d263592c4d8b321d8617a23acae 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -194,6 +194,268 @@ mod tests {
+         Some((store, key))
+     }
+ 
++    async fn signed_test_brain(
++        key: &centaur_session_core::ThreadKey,
++    ) -> (
++        centaur_session_runtime::BrainClient,
++        tokio::task::JoinHandle<()>,
++    ) {
++        use axum::{
++            Json,
++            middleware::{self, Next},
++            routing::{get, post},
++        };
++        use centaur_codemode_protocol::token::{
++            TurnTokenSigner, TurnTokenVerifier, bearer, testing::pair,
++        };
++        use futures_util::{StreamExt, stream};
++        let (pem, public) = pair();
++        let verifier = Arc::new(TurnTokenVerifier::from_pem(public.as_bytes()).unwrap());
++        let expected = key.to_string();
++        let brain = axum::Router::new()
++            .route("/v1/threads/{key}", get(|| async { Json(json!({})) }))
++            .route(
++                "/v1/threads/{key}/turns",
++                post(|| async {
++                    Json(json!({"request_id":"test","status":"running","created":true}))
++                }),
++            )
++            .route(
++                "/v1/threads/{key}/interrupt",
++                post(|| async { Json(json!({"interrupted":true})) }),
++            )
++            .route(
++                "/v1/threads/{key}/events",
++                get(|| async {
++                    let frame = Ok::<_, std::io::Error>("data: ready\n\n");
++                    Body::from_stream(stream::iter([frame]).chain(stream::pending()))
++                }),
++            )
++            .route_layer(middleware::from_fn(
++                move |req: Request<Body>, next: Next| {
++                    verifier
++                        .verify_brain_request(
++                            bearer(req.headers()[header::AUTHORIZATION].to_str().unwrap()).unwrap(),
++                            &expected,
++                        )
++                        .unwrap();
++                    async move { next.run(req).await }
++                },
++            ));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        let server = tokio::spawn(async move { axum::serve(listener, brain).await.unwrap() });
++        let brain = centaur_session_runtime::BrainClient::new(
++            url,
++            Arc::new(TurnTokenSigner::from_pem(pem.as_bytes()).unwrap()),
++        )
++        .unwrap();
++        (brain, server)
++    }
++
++    #[tokio::test]
++    async fn api_client_slack_channel_access() {
++        use centaur_console_db::areas::admin::{
++            create_api_client, set_api_client_disabled, update_api_client,
++        };
++        use centaur_iron_control::{IronControlClient, SessionRegistrar};
++        use centaur_session_core::ThreadKey;
++        use centaur_session_runtime::SessionRuntime;
++        use futures_util::StreamExt;
++        use sha2::{Digest, Sha256};
++
++        let Some((store, _)) = test_session("api-client").await else {
++            return;
++        };
++        let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
++            return;
++        };
++        let pool = PgPool::connect(&url).await.unwrap();
++        let admin = centaur_console_db::system_user_id(&pool).await.unwrap();
++        let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
++        let key = ThreadKey::parse("slack:T123:C_GENERAL:1700000000.000100").unwrap();
++        let channel: i64 = sqlx::query_scalar(
++            "INSERT INTO principals (kind, foreign_id, slack_team_id, slack_channel_id, created_by_id, created_at, updated_at)
++             VALUES ('slack_channel', 'slack-channel-t123-c-general', 'T123', 'C_GENERAL', $1, now(), now())
++             ON CONFLICT (foreign_id) DO UPDATE SET updated_at = now() RETURNING id",
++        )
++        .bind(admin)
++        .fetch_one(&pool)
++        .await
++        .unwrap();
++        let channel = centaur_console_db::oid("prn", channel);
++        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
++                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now())
++                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true")
++            .execute(&pool).await.unwrap();
++        let personal: i64 = sqlx::query_scalar(
++            "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
++             VALUES ('console_user', $1, $2, now(), now()) RETURNING id",
++        )
++        .bind(uuid::Uuid::new_v4().to_string())
++        .bind(admin)
++        .fetch_one(&pool)
++        .await
++        .unwrap();
++        let secret = uuid::Uuid::new_v4().to_string();
++        let prefixes = ["slack:T123:C_GENERAL:".to_owned()];
++        let id = create_api_client(
++            &pool,
++            "test",
++            &["sessions:read".into(), "sessions:write".into()],
++            &prefixes,
++            admin,
++            &hex::encode(Sha256::digest(&secret)),
++            Some(personal),
++        )
++        .await
++        .unwrap();
++        let client = centaur_console_db::oid("acl", id);
++        let personal = centaur_console_db::oid("prn", personal);
++        let (brain, server) = signed_test_brain(&key).await;
++        let runtime = SessionRuntime::new(
++            store.clone(),
++            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
++            registrar,
++        )
++        .with_brain(Some(Arc::new(brain)));
++        let app = build_router_with_app_state(
++            AppState::ready(runtime, None, test_auth()).with_console_db(pool.clone()),
++        );
++        let token = async |scope: &str| {
++            let form = format!(
++                "grant_type=client_credentials&client_id={client}&client_secret={secret}&scope={scope}"
++            );
++            let request = Request::post("/oauth/token")
++                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
++                .body(Body::from(form))
++                .unwrap();
++            let response = app.clone().oneshot(request).await.unwrap();
++            let body: Value =
++                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
++                    .unwrap();
++            body["access_token"].as_str().unwrap().to_owned()
++        };
++        let read = token("sessions:read").await;
++        let write = token("sessions:write").await;
++        let call = async |token: &str,
++                          key: &str,
++                          suffix: &str,
++                          data: Option<&Value>,
++                          expected: StatusCode| {
++            let method = if data.is_some() {
++                Method::POST
++            } else {
++                Method::GET
++            };
++            let request = Request::builder()
++                .method(method)
++                .uri(format!("/api/session/{key}{suffix}"))
++                .header(header::CONTENT_TYPE, "application/json")
++                .header(header::AUTHORIZATION, format!("Bearer {token}"))
++                .body(Body::from(data.map(Value::to_string).unwrap_or_default()))
++                .unwrap();
++            let response = app.clone().oneshot(request).await.unwrap();
++            assert_eq!(response.status(), expected, "{key}{suffix}");
++            response
++        };
++        let forbidden = StatusCode::FORBIDDEN;
++        let ok = StatusCode::OK;
++        let slack = key.as_str();
++        let override_owner = json!({"principal":personal});
++        call(&write, slack, "", Some(&override_owner), forbidden).await;
++        call(
++            &write,
++            &format!("api:{client}:test"),
++            "",
++            Some(&override_owner),
++            ok,
++        )
++        .await;
++        let message = json!({"messages":[{
++            "role":"user", "parts":[{"type":"text","text":"hello"}],
++            "metadata":{"slack_user_id":"U1"}
++        }]});
++        let line = json!({"type":"user","message":{"content":"hello"}});
++        for (suffix, data) in [
++            ("", Some(json!({"harness_type":"nanocode"}))),
++            ("", None),
++            ("/events", None),
++            ("/messages", Some(message)),
++            ("/execute", Some(json!({"input_lines":[line.to_string()]}))),
++            ("/interrupt", Some(json!({}))),
++        ] {
++            let (allowed, denied) = if data.is_some() {
++                (&write, &read)
++            } else {
++                (&read, &write)
++            };
++            for thread in [
++                "slack:T123:C_COMPLIANCE:1700000000.000100",
++                "slack:T123:D_DM:1700000000.000100",
++                "slack:T123:C_GENERAL:1:2",
++                "slack:T123:C_GENERAL2:1.2",
++                "api:acl_other:test",
++            ] {
++                call(allowed, thread, suffix, data.as_ref(), forbidden).await;
++            }
++            call(denied, slack, suffix, data.as_ref(), forbidden).await;
++            call(allowed, slack, suffix, data.as_ref(), ok).await;
++        }
++        let stored = store.get_session(&key).await.unwrap();
++        assert_eq!(stored.iron_control_principal.as_ref(), Some(&channel));
++        let messages = store.list_messages(&key).await.unwrap();
++        let metadata = &messages.last().unwrap().metadata;
++        assert_eq!(metadata["client_metadata"]["slack_user_id"], "U1");
++        assert!(metadata.get("slack_user_id").is_none());
++        call(&read, slack, "/user-input", None, forbidden).await;
++        call(&write, slack, "", Some(&override_owner), forbidden).await;
++
++        for disable in [false, true] {
++            let mut stream = call(&read, slack, "/events", None, ok)
++                .await
++                .into_body()
++                .into_data_stream();
++            assert_eq!(stream.next().await.unwrap().unwrap(), "data: ready\n\n");
++            if disable {
++                set_api_client_disabled(&pool, id, true).await.unwrap();
++            } else {
++                update_api_client(&pool, id, None, None, Some(&[]))
++                    .await
++                    .unwrap();
++                call(&read, slack, "", None, forbidden).await;
++            }
++            let end = tokio::time::timeout(
++                std::time::Duration::from_secs(5),
++                stream.collect::<Vec<_>>(),
++            )
++            .await
++            .unwrap();
++            assert_eq!(end.len(), 1);
++            assert!(
++                String::from_utf8_lossy(end[0].as_ref().unwrap()).contains("session.stream_error")
++            );
++            update_api_client(&pool, id, None, None, Some(&prefixes))
++                .await
++                .unwrap();
++        }
++        server.abort();
++        set_api_client_disabled(&pool, id, false).await.unwrap();
++        store
++            .set_iron_control_principal(&key, Some(&personal))
++            .await
++            .unwrap();
++        call(&read, slack, "", None, forbidden).await;
++        call(&write, slack, "/execute", Some(&json!({})), forbidden).await;
++        store
++            .set_iron_control_principal(&key, Some(&channel))
++            .await
++            .unwrap();
++        sqlx::query("UPDATE slack_bot_channels SET private=true WHERE team_id='T123' AND channel_id='C_GENERAL'")
++            .execute(&pool).await.unwrap();
++        call(&read, slack, "", None, forbidden).await;
++    }
++
+     #[tokio::test]
+     async fn append_messages_strips_forged_requester_before_persistence() {
+         let Some((store, key)) = test_session("append").await else {
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 4ac0553152dd6f3c406fb84cce7587f6919a0083..cac8b76d1698ab4a4e53f0b7dd58b1af33df5a59 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -44,8 +44,8 @@ use tracing::Span;
+ use crate::{
+     ApiError,
+     api_clients::{
+-        ApiClientContext, api_client_metadata, api_client_read_access_ended, end_events_when,
+-        issue_api_client_token, select_principal,
++        ApiClientContext, ChannelPrincipal, api_client_metadata, api_client_read_access_ended,
++        end_events_when, issue_api_client_token, select_principal,
+     },
+     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
+     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
+@@ -557,15 +557,28 @@ async fn metrics(State(state): State<AppState>) -> Response {
+         .into_response()
+ }
+ 
+-/// API clients reach only session routes, and only for thread keys in their
+-/// own `api:<client id>:` namespace.
+-pub(crate) fn api_client_may_touch(
++/// Channel grants do not delegate sandbox management or user-input routes.
++pub(crate) async fn authorize_api_client_session(
++    state: &AppState,
+     client: &ApiClientContext,
++    method: &Method,
+     route: &str,
+-    thread_key: Option<ThreadKey>,
+-) -> bool {
+-    route.starts_with("/api/session/")
+-        && thread_key.is_some_and(|thread_key| client.owns_thread_key(&thread_key))
++    thread_key: Option<&ThreadKey>,
++) -> Result<Option<ChannelPrincipal>, ApiError> {
++    let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
++    let key = thread_key.ok_or_else(denied)?;
++    if route.starts_with("/api/session/") && client.owns_thread_key(key) {
++        return Ok(None);
++    }
++    let create = match route {
++        "/api/session/{thread_key}" => method == Method::POST,
++        "/api/session/{thread_key}/messages"
++        | "/api/session/{thread_key}/execute"
++        | "/api/session/{thread_key}/interrupt"
++        | "/api/session/{thread_key}/events" => false,
++        _ => return Err(denied()),
++    };
++    client.channel_principal(state, key, create).await.map(Some)
+ }
+ 
+ async fn http_metrics(req: Request, next: Next) -> Response {
+@@ -619,6 +632,7 @@ async fn create_or_get_session(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+     api_client: Option<Extension<ApiClientContext>>,
++    channel: Option<Extension<ChannelPrincipal>>,
+     Path(raw_thread_key): Path<String>,
+     Json(mut request): Json<CreateSessionRequest>,
+ ) -> Result<Json<CreateSessionResponse>, ApiError> {
+@@ -664,14 +678,22 @@ async fn create_or_get_session(
+                         .to_owned(),
+                 ));
+             }
+-            let bound = match runtime.session(&thread_key).await {
+-                Ok(session) => session.iron_control_principal,
+-                Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+-                Err(error) => return Err(error.into()),
++            let principal = if let Some(Extension(ChannelPrincipal(principal))) = channel {
++                if request.principal.is_some() {
++                    return Err(ApiError::Forbidden(
++                        "Slack channels have a fixed principal".into(),
++                    ));
++                }
++                principal
++            } else {
++                let bound = match runtime.session(&thread_key).await {
++                    Ok(session) => session.iron_control_principal,
++                    Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
++                    Err(error) => return Err(error.into()),
++                };
++                let attached = client.principals(&state.console_db()?).await?;
++                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?
+             };
+-            let attached = client.principals(&state.console_db()?).await?;
+-            let principal =
+-                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
+             runtime
+                 .create_or_get_session_with_principal_and_as_of(
+                     &thread_key,
+@@ -918,7 +940,12 @@ async fn append_messages(
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
+     for message in &mut request.messages {
+-        sanitize_requester_metadata(caller.class(), &mut message.metadata);
++        if caller.class() == CallerClass::ApiClient && thread_key.as_str().starts_with("slack:") {
++            message.metadata =
++                api_client_metadata(caller.identity(), Some(message.metadata.take()));
++        } else {
++            sanitize_requester_metadata(caller.class(), &mut message.metadata);
++        }
+     }
+     let outcome = state
+         .runtime()?
+@@ -945,7 +972,9 @@ async fn execute_session(
+         sanitize_requester_metadata(caller.class(), fields);
+     }
+     if let Some(Extension(client)) = api_client {
+-        admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
++        if client.owns_thread_key(&thread_key) {
++            admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
++        }
+         metadata = Some(api_client_metadata(client.client_id(), metadata));
+     }
+     SessionTarget::from_thread_key(&thread_key)
+@@ -1328,6 +1357,8 @@ async fn stream_events(
+     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+     SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
+     let after_event_id = query.after_event_id.unwrap_or(0);
++    let access_ended = (caller.class() == CallerClass::ApiClient)
++        .then(|| api_client_read_access_ended(state, caller, thread_key.clone()));
+     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
+     // byte: the framing is already the api-rs framing.
+     if let Some(body) = runtime
+@@ -1335,8 +1366,7 @@ async fn stream_events(
+         .await?
+     {
+         let body = body.map(|chunk| chunk.map_err(std::io::Error::other));
+-        let body = if caller.class() == CallerClass::ApiClient {
+-            let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
++        let body = if let Some(ended) = access_ended {
+             end_body_when(body, ended).boxed()
+         } else {
+             body.boxed()
+@@ -1372,8 +1402,7 @@ async fn stream_events(
+     });
+     // An API client's access is checked per request; an open stream re-checks
+     // it so revocation and token expiry also end long-lived streams.
+-    let stream = if caller.class() == CallerClass::ApiClient {
+-        let ended = api_client_read_access_ended(state.console_db()?, caller.clone());
++    let stream = if let Some(ended) = access_ended {
+         end_events_when(stream, ended).boxed()
+     } else {
+         stream.boxed()
+diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
+index 4731c6d6dee65ff178a3b75977dea7ed58f43147..f96f60f290eeff254aaa30491bd855dbf65c2746 100644
+--- a/crates/centaur-api-server/src/types.rs
++++ b/crates/centaur-api-server/src/types.rs
+@@ -28,7 +28,8 @@ pub struct CreateSessionRequest {
+     #[serde(default)]
+     pub on_harness_conflict: Option<OnHarnessConflict>,
+     /// API clients only: the principal (OID or foreign ID) a new session runs
+-    /// as. It must be attached to the client; omitted, the client's default.
++    /// as. For client-owned sessions it must be attached to the client and
++    /// defaults to the client's default. Omit it for shared Slack channels.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub principal: Option<String>,
+     /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
+diff --git a/crates/centaur-console-db/migrations/0013_api_client_allowed_thread_prefixes.sql b/crates/centaur-console-db/migrations/0013_api_client_allowed_thread_prefixes.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e23af30ea54617c0e61bb9c0aab8cbd5511ac10
+--- /dev/null
++++ b/crates/centaur-console-db/migrations/0013_api_client_allowed_thread_prefixes.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE public.api_clients
++    ADD COLUMN allowed_thread_prefixes text[] NOT NULL DEFAULT '{}';
+diff --git a/crates/centaur-console-db/src/api_clients.rs b/crates/centaur-console-db/src/api_clients.rs
+index 36d139ec95f508ae0e0e45e27070722f7d373ab9..1f59fe5f5bee1f011310593a316db9b7ddd46159 100644
+--- a/crates/centaur-console-db/src/api_clients.rs
++++ b/crates/centaur-console-db/src/api_clients.rs
+@@ -11,9 +11,50 @@ pub struct ApiClient {
+     /// Lowercase hex SHA-256 of the client secret.
+     pub secret_digest: String,
+     pub scopes: Vec<String>,
++    pub allowed_thread_prefixes: Vec<String>,
+     pub disabled: bool,
+ }
+ 
++/// Only whole Slack channels can be delegated. Other namespaces have
++/// different ownership rules and must never be granted by string prefix.
++pub fn validate_thread_prefixes(prefixes: &[String]) -> Result<()> {
++    for prefix in prefixes {
++        // Leave room for a thread timestamp within ThreadKey's 512 bytes.
++        if prefix.len() + "0.0".len() > 512
++            || !crate::validation::rules::matches(
++                r"\Aslack:T[A-Z0-9]+:C_?[A-Z0-9]+(?:_[A-Z0-9]+)*:\z",
++                prefix,
++            )
++        {
++            return Err(Error::InvalidData(
++                "expected slack:<team_id>:<channel_id>:".into(),
++            ));
++        }
++    }
++    Ok(())
++}
++
++/// Resolve only the canonical principal of an active public channel. A Slack
++/// channel id alone cannot distinguish a public channel from a private one.
++pub async fn api_client_channel_principal(
++    pool: &PgPool,
++    team: &str,
++    channel: &str,
++    foreign_id: &str,
++) -> Result<Option<i64>> {
++    Ok(sqlx::query_scalar(
++        "SELECT p.id FROM principals p JOIN slack_bot_channels c \
++         ON c.team_id = p.slack_team_id AND c.channel_id = p.slack_channel_id \
++         WHERE c.team_id = $1 AND c.channel_id = $2 AND c.active AND NOT c.archived AND NOT c.private \
++           AND p.kind = 'slack_channel' AND p.foreign_id = $3",
++    )
++    .bind(team)
++    .bind(channel)
++    .bind(foreign_id)
++    .fetch_optional(pool)
++    .await?)
++}
++
+ /// A principal attached to an API client.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct ApiClientPrincipal {
+@@ -24,7 +65,7 @@ pub struct ApiClientPrincipal {
+ 
+ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>> {
+     let Some(row) = sqlx::query(
+-        "SELECT id, name, secret_digest, scopes, \
++        "SELECT id, name, secret_digest, scopes, allowed_thread_prefixes, \
+                 disabled_at IS NOT NULL AS disabled \
+          FROM api_clients WHERE id = $1",
+     )
+@@ -44,11 +85,14 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
+                 .collect::<Option<Vec<_>>>()
+         })
+         .ok_or_else(|| Error::InvalidData(format!("api client {id} scopes are not strings")))?;
++    let allowed_thread_prefixes: Vec<String> = row.try_get("allowed_thread_prefixes")?;
++    validate_thread_prefixes(&allowed_thread_prefixes)?;
+     Ok(Some(ApiClient {
+         id: row.try_get("id")?,
+         name: row.try_get("name")?,
+         secret_digest: row.try_get("secret_digest")?,
+         scopes,
++        allowed_thread_prefixes,
+         disabled: row.try_get("disabled")?,
+     }))
+ }
+diff --git a/crates/centaur-console-db/src/areas/admin/api_clients.rs b/crates/centaur-console-db/src/areas/admin/api_clients.rs
+index c6ee8304cfb6cc7b9599c137a83f2bf27cf41784..c121f2273c8435d4c3fe6b24e48d36490e301cd7 100644
+--- a/crates/centaur-console-db/src/areas/admin/api_clients.rs
++++ b/crates/centaur-console-db/src/areas/admin/api_clients.rs
+@@ -12,7 +12,8 @@ use crate::model::{
+ };
+ use crate::write;
+ 
+-const CLIENT_COLUMNS: &str = "id, name, scopes, disabled_at, created_at, updated_at";
++const CLIENT_COLUMNS: &str =
++    "id, name, scopes, allowed_thread_prefixes, disabled_at, created_at, updated_at";
+ 
+ /// An API client row without its principal links.
+ #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+@@ -21,6 +22,7 @@ pub struct ApiClientRow {
+     pub name: String,
+     #[sqlx(json)]
+     pub scopes: Vec<String>,
++    pub allowed_thread_prefixes: Vec<String>,
+     pub disabled_at: Option<PrimitiveDateTime>,
+     pub created_at: PrimitiveDateTime,
+     pub updated_at: PrimitiveDateTime,
+@@ -128,19 +130,28 @@ pub async fn create_api_client(
+     pool: &PgPool,
+     name: &str,
+     scopes: &[String],
++    allowed_thread_prefixes: &[String],
+     created_by: i64,
+     secret_digest: &str,
+     principal_id: Option<i64>,
+ ) -> Result<i64> {
++    crate::validate_thread_prefixes(allowed_thread_prefixes)?;
+     let mut transaction = pool.begin().await?;
+     let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(write::insert_returning_sql(
+         ApiClientModel::TABLE,
+-        &["name", "secret_digest", "scopes", "created_by_id"],
++        &[
++            "name",
++            "secret_digest",
++            "scopes",
++            "allowed_thread_prefixes",
++            "created_by_id",
++        ],
+         "id",
+     )))
+     .bind(name)
+     .bind(secret_digest)
+     .bind(Json(scopes))
++    .bind(allowed_thread_prefixes)
+     .bind(created_by)
+     .fetch_one(&mut *transaction)
+     .await?;
+@@ -164,13 +175,21 @@ pub async fn create_api_client(
+ pub async fn update_api_client(
+     pool: &PgPool,
+     id: i64,
+-    name: &str,
+-    scopes: &[String],
++    name: Option<&str>,
++    scopes: Option<&[String]>,
++    allowed_thread_prefixes: Option<&[String]>,
+ ) -> Result<()> {
+-    let sql = write::update_sql(ApiClientModel::TABLE, &["name", "scopes"]);
+-    sqlx::query(sqlx::AssertSqlSafe(sql))
++    if let Some(prefixes) = allowed_thread_prefixes {
++        crate::validate_thread_prefixes(prefixes)?;
++    }
++    // An unrelated PATCH must not restore a concurrently revoked grant.
++    sqlx::query(
++        "UPDATE api_clients SET name = COALESCE($1, name), scopes = COALESCE($2, scopes), \
++         allowed_thread_prefixes = COALESCE($3, allowed_thread_prefixes), updated_at = now() WHERE id = $4",
++    )
+         .bind(name)
+-        .bind(Json(scopes))
++        .bind(scopes.map(Json))
++        .bind(allowed_thread_prefixes)
+         .bind(id)
+         .execute(pool)
+         .await?;
+diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
+index 101da641b7add5259a63de107029fb6264b3a843..e6a6896020cfb1bc5ce2e043ba75cc10c8ba3208 100644
+--- a/crates/centaur-console-db/src/lib.rs
++++ b/crates/centaur-console-db/src/lib.rs
+@@ -32,7 +32,10 @@ mod users;
+ pub mod validation;
+ pub mod write;
+ 
+-pub use api_clients::{ApiClient, ApiClientPrincipal, api_client_principals, find_api_client};
++pub use api_clients::{
++    ApiClient, ApiClientPrincipal, api_client_channel_principal, api_client_principals,
++    find_api_client, validate_thread_prefixes,
++};
+ pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
+ pub use config::{REDACTED, SecretValues, Subject, build_config};
+ pub use credentials::{SlackChannels, slack_channels};
+diff --git a/crates/centaur-console-db/tests/admin.rs b/crates/centaur-console-db/tests/admin.rs
+index d642ac29037d36c663564f0f5137fc167880af6e..c9f22b1221185cd3ab05690ca6798bf702ecf2fc 100644
+--- a/crates/centaur-console-db/tests/admin.rs
++++ b/crates/centaur-console-db/tests/admin.rs
+@@ -162,6 +162,7 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
+         &fixture.pool,
+         &fixture.name("client"),
+         &["sessions:read".to_owned()],
++        &["slack:T123:C_GENERAL:".to_owned()],
+         fixture.admin,
+         &digest,
+         Some(principal),
+@@ -172,20 +173,40 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
+     let client = api_client(&fixture.pool, id).await.unwrap().unwrap();
+     assert_eq!(client.client.name, fixture.name("client"));
+     assert_eq!(client.client.scopes, ["sessions:read"]);
++    assert_eq!(
++        client.client.allowed_thread_prefixes,
++        ["slack:T123:C_GENERAL:"]
++    );
+     assert_eq!(client.links.len(), 1);
+     assert!(client.links[0].default);
+ 
+     update_api_client(
+         &fixture.pool,
+         id,
+-        &fixture.name("renamed"),
+-        &["sessions:read".to_owned(), "sessions:write".to_owned()],
++        Some(&fixture.name("renamed")),
++        Some(&["sessions:read".to_owned(), "sessions:write".to_owned()]),
++        None,
+     )
+     .await
+     .unwrap();
+     let renamed = api_client(&fixture.pool, id).await.unwrap().unwrap();
+     assert_eq!(renamed.client.name, fixture.name("renamed"));
+     assert_eq!(renamed.client.scopes.len(), 2);
++    assert_eq!(
++        renamed.client.allowed_thread_prefixes,
++        client.client.allowed_thread_prefixes
++    );
++    update_api_client(&fixture.pool, id, None, None, Some(&[]))
++        .await
++        .unwrap();
++    assert!(
++        centaur_console_db::find_api_client(&fixture.pool, id)
++            .await
++            .unwrap()
++            .unwrap()
++            .allowed_thread_prefixes
++            .is_empty()
++    );
+ 
+     let rotated = format!("{:064x}", rand::random::<u128>());
+     rotate_api_client_secret(&fixture.pool, id, &rotated)
+diff --git a/crates/centaur-console-db/tests/console_schema.rs b/crates/centaur-console-db/tests/console_schema.rs
+index 63e9a47bbbe4667113941da0c538bab915dfaa79..d1c336ee5ca30a511ccb7ba56408fb65907a1b22 100644
+--- a/crates/centaur-console-db/tests/console_schema.rs
++++ b/crates/centaur-console-db/tests/console_schema.rs
+@@ -394,9 +394,19 @@ async fn reads_api_clients_and_their_principals() {
+             name: fixture.name("client"),
+             secret_digest: fixture.name("digest"),
+             scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
++            allowed_thread_prefixes: vec![],
+             disabled: true,
+         })
+     );
++    sqlx::query("UPDATE api_clients SET allowed_thread_prefixes = ARRAY['slack:'] WHERE id = $1")
++        .bind(client)
++        .execute(&fixture.pool)
++        .await
++        .unwrap();
++    assert!(matches!(
++        find_api_client(&fixture.pool, client).await,
++        Err(centaur_console_db::Error::InvalidData(_))
++    ));
+     assert_eq!(
+         find_api_client(&fixture.pool, i64::MAX).await.unwrap(),
+         None
+diff --git a/docs/pages/operate/api-clients.mdx b/docs/pages/operate/api-clients.mdx
+index f229fc2377d445298b744f43192fcbdb205de6c9..1b3fb273cf639b970de8cfe5325e486e56fb77cc 100644
+--- a/docs/pages/operate/api-clients.mdx
++++ b/docs/pages/operate/api-clients.mdx
+@@ -9,9 +9,9 @@ An API client is a machine caller of the session API, such as an eval runner.
+ It exchanges a client secret for a short-lived access token, then creates
+ sessions, starts turns, and reads their events directly from api-rs.
+ 
+-Each client runs its sessions as one of the principals an admin attached to it,
+-so a session's sandbox gets exactly that principal's grants. A client can only
+-use thread keys that start with `api:<client id>:`.
++By default, each client can use only thread keys starting with `api:<client id>:`.
++Those sessions run as one of the principals an admin attached to the client.
++An admin can also grant access to specific public Slack channels.
+ 
+ ## Enable API clients
+ 
+@@ -33,6 +33,27 @@ The secret is shown once. Rotate it if it is lost or leaked: rotating rejects
+ the old secret and every access token issued for it on their next use.
+ Disabling a client rejects all of its access tokens the same way.
+ 
++## Grant access to a public Slack channel
++
++An admin can set `allowed_thread_prefixes` when creating a client or send
++`PATCH /api/v1/console/api_clients/{id}` with the complete list of grants.
++
++```json
++{"data":{"allowed_thread_prefixes":["slack:T01234567:C01234567:"]}}
++```
++
++Each entry grants access to every thread in one channel, including past events.
++Use the exact workspace and channel IDs with a trailing colon. Send `[]` to
++revoke all channel grants. Omitting the field leaves existing grants unchanged.
++
++Use a key such as `slack:T01234567:C01234567:1700000000.000100` with the same
++read and write scopes as a client-owned session. The Slack catalog must list
++the channel as public, active and unarchived. Its canonical channel principal
++must already exist and match any existing session binding. Omit `principal`.
++The client cannot act as a speaker, answer user input or release the channel's
++sandbox. If the brain restricts `BRAIN_ALLOWED_SLACK_CHANNELS`, include the
++channel ID there too.
++
+ ## Get an access token
+ 
+ Expose `/oauth/token` and `/api/session/*` on api-rs to the client, for example
+@@ -71,8 +92,8 @@ curl -s -N -H "Authorization: Bearer $TOKEN" \
+   "$API/api/session/$THREAD_PATH/events?execution_id=$EXECUTION_ID&after_event_id=0"
+ ```
+ 
+-To pick another attached principal, add `"principal": "<OID or foreign ID>"`
+-when creating the session. A session keeps the principal it was created with.
++To pick another attached principal for a client-owned session, add
++`"principal": "<OID or foreign ID>"` when creating it. A session keeps the principal it was created with.
+ If that principal is detached, the session rejects new turns.
+ 
+ The event stream is replayable. Pass the last event id you received as
+@@ -81,8 +102,8 @@ The event stream is replayable. Pass the last event id you received as
+ 
+ An open stream ends with a `session.stream_error` event when its token expires,
+ or within 30 seconds of the client being disabled, its secret rotated, or its
+-`sessions:read` scope removed. Request a new token and resume from the last
+-event id.
++`sessions:read` scope or channel grant removed. Once authorized, request a new
++token and resume from the last event id.
+ 
+ When a session will not be used again, for example at the end of an eval,
+ release its sandbox instead of waiting for the idle timeout:
