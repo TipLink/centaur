@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, str::FromStr, time::Duration};
 
-use clap::Parser;
+use clap::{CommandFactory, Parser, error::ErrorKind};
 
 pub const PDF_MIME_TYPE: &str = "application/pdf";
 pub const GOOGLE_DOC_MIME_TYPE: &str = "application/vnd.google-apps.document";
@@ -211,13 +211,20 @@ pub struct Config {
         value_parser = slack_conversation_type
     )]
     pub slack_conversation_types: Vec<String>,
+    /// Embeds documents and queries through the OpenAI API. Disabling it
+    /// publishes documents without vectors and searches them by keyword only,
+    /// so no text is sent to the API. Documents published while disabled are
+    /// not embedded on re-enabling until they change.
     #[arg(
         long,
-        env = "OPENAI_API_KEY",
-        value_parser = nonempty,
-        hide_env_values = true
+        env = "COMPANY_CONTEXT_EMBEDDINGS_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set
     )]
-    pub openai_api_key: String,
+    pub embeddings_enabled: bool,
+    /// Required while embeddings are enabled.
+    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
+    pub openai_api_key: Option<String>,
     /// Bot token of the Slack app, used to list workspace users so that
     /// documents show names.
     #[arg(
@@ -467,6 +474,24 @@ pub struct Config {
 impl Config {
     pub fn from_args() -> Self {
         Self::parse()
+            .validated()
+            .unwrap_or_else(|error| error.exit())
+    }
+
+    /// Requires a nonempty OpenAI API key while embeddings are enabled, and
+    /// drops any key while they are disabled.
+    fn validated(mut self) -> Result<Self, clap::Error> {
+        self.openai_api_key = self
+            .openai_api_key
+            .filter(|_| self.embeddings_enabled)
+            .and_then(|key| nonempty(&key).ok());
+        if self.embeddings_enabled && self.openai_api_key.is_none() {
+            return Err(Self::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "OPENAI_API_KEY must be set and nonempty unless COMPANY_CONTEXT_EMBEDDINGS_ENABLED is false",
+            ));
+        }
+        Ok(self)
     }
 }
 
@@ -632,6 +657,39 @@ mod tests {
         assert!(!config.calendar_enabled);
         assert!(!config.granola_enabled);
         assert!(config.slack_enabled);
+    }
+
+    #[test]
+    fn openai_api_key_is_required_only_while_embeddings_are_enabled() {
+        // Passed explicitly, so an OPENAI_API_KEY in the environment is ignored.
+        let parse = |key: &str, extra: &[&'static str]| {
+            let mut args: Vec<String> = required_args().into_iter().map(str::to_owned).collect();
+            let index = args.iter().position(|arg| arg == "test-key").unwrap();
+            args[index] = key.to_owned();
+            args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+            Config::try_parse_from(args).unwrap()
+        };
+
+        let config = parse(" test-key ", &[]).validated().unwrap();
+        assert!(config.embeddings_enabled);
+        assert_eq!(config.openai_api_key.as_deref(), Some("test-key"));
+
+        let disabled = ["--embeddings-enabled", "false"];
+        for key in ["", "test-key"] {
+            let config = parse(key, &disabled).validated().unwrap();
+            assert!(!config.embeddings_enabled);
+            assert_eq!(config.openai_api_key, None);
+        }
+        let mut config = parse("", &disabled);
+        config.openai_api_key = None;
+        assert!(config.validated().is_ok());
+
+        let mut missing = parse("", &[]);
+        missing.openai_api_key = None;
+        for config in [missing, parse("", &[]), parse("  ", &[])] {
+            let error = config.validated().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        }
     }
 
     #[test]

@@ -691,7 +691,8 @@ impl Cursor {
 
 /// Searches the requested data types visible to `identity`. Hybrid searches
 /// fuse keyword and vector ranks, each taken across every type; without
-/// embeddings, or when embedding the query fails, only keyword ranks are used.
+/// embeddings, while they are disabled, or when embedding the query fails, only
+/// keyword ranks are used.
 /// Keyword searches return matches newest first, unranked.
 pub async fn search(
     pool: &PgPool,
@@ -751,7 +752,7 @@ pub async fn search(
         .await;
     }
 
-    let vector = match embeddings {
+    let vector = match embeddings.filter(|embeddings| embeddings.enabled()) {
         Some(embeddings) => query_vector(embeddings, query).await,
         None => None,
     };
@@ -1770,6 +1771,29 @@ mod tests {
             )
             .await,
             ["slack-file:SF2", "slack:C3:2024-02-01:000000"]
+        );
+
+        // Disabled embeddings leave only keyword matches, even where vectors
+        // exist and the API is reachable.
+        let disabled = EmbeddingsClient::new(&config(&[
+            "--openai-base-url",
+            &base_url,
+            "--embeddings-enabled",
+            "false",
+        ]))
+        .unwrap();
+        for query in ["unrelated", "falcon"] {
+            let body = json!({ "query": query });
+            assert_eq!(
+                ids(pool, Some(&disabled), &ada, body.clone()).await,
+                ids(pool, None, &ada, body).await,
+                "{query}"
+            );
+        }
+        assert!(
+            ids(pool, Some(&disabled), &ada, json!({ "query": "unrelated" }))
+                .await
+                .is_empty()
         );
 
         server.abort();

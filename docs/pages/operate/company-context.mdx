@@ -33,7 +33,7 @@ The pod does not start unless these keys exist in the shared infra Secret:
 
 | Key | Used for |
 |-----|----------|
-| `OPENAI_API_KEY` | Document embeddings. |
+| `OPENAI_API_KEY` | Document and query embeddings. Not needed with `companyContext.embeddingsEnabled: false`, which searches by keyword only. |
 | `SLACK_BOT_TOKEN` | Listing workspace users so Slack documents show names. |
 | `CENTAUR_JWT_SIGNING_SECRET` | Verifying the sandbox tokens sent to `POST /query`. |
 

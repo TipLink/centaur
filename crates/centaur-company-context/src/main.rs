@@ -267,7 +267,8 @@ async fn main() -> Result<()> {
         calendar_enabled = config.calendar_enabled,
         granola_enabled = config.granola_enabled,
         custom_enabled = config.custom_enabled,
-        slack_enabled = config.slack_enabled
+        slack_enabled = config.slack_enabled,
+        embeddings_enabled = config.embeddings_enabled
     );
     tokio::signal::ctrl_c().await?;
     info!(event = "company_context_shutdown_started");

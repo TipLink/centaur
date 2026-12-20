@@ -48,7 +48,7 @@ Required:
 - `IRON_CONTROL_DATABASE_URL`
 - `IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY`
 - `IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT`
-- `OPENAI_API_KEY`
+- `OPENAI_API_KEY` (unless `COMPANY_CONTEXT_EMBEDDINGS_ENABLED` is `false`)
 - `SLACK_BOT_TOKEN`: the Slack app's bot token, used to list workspace users (requires `users:read`) and synced as a Slack credential (with `channels:read`, `channels:history`, `groups:read`, `groups:history`, and `files:read` for the channels it is in)
 - `CENTAUR_JWT_SIGNING_SECRET`: the secret the Console signs principal API JWTs with, used to authenticate the query endpoints
 
@@ -152,6 +152,7 @@ Common optional settings:
 - `COMPANY_CONTEXT_EXTRACTION_TIMEOUT_SECONDS` (default `120`)
 - `COMPANY_CONTEXT_CHUNK_CHARS` (default `6000`)
 - `COMPANY_CONTEXT_WORKER_CONCURRENCY` (default `4`)
+- `COMPANY_CONTEXT_EMBEDDINGS_ENABLED` (default `true`): `false` publishes documents without vectors and searches them by keyword only, with no OpenAI calls. Documents published while disabled are not embedded on re-enabling until they change
 - `COMPANY_CONTEXT_EMBEDDINGS_MODEL` (default `text-embedding-3-small`)
 - `COMPANY_CONTEXT_EMBEDDINGS_DIMENSIONS` (currently required to be `1536`)
 - `COMPANY_CONTEXT_EMBEDDINGS_MAX_QUERY_DISTANCE` (default `0.8`, greater than 0 and at most 2): the largest cosine distance from the query at which a document counts as a semantic match

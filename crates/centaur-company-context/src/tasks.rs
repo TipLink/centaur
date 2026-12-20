@@ -1326,7 +1326,7 @@ async fn embed_document(
             }
         })
         .collect::<Vec<_>>();
-    let result = if inputs.is_empty() {
+    let result = if inputs.is_empty() || !state.embeddings.enabled() {
         Ok(Vec::new())
     } else {
         state.embeddings.embed(&inputs).await
@@ -1414,7 +1414,7 @@ async fn embed_document(
         .bind(&metadata)
         .execute(&mut *tx)
         .await?;
-        if reusable.contains(document_id) {
+        if !state.embeddings.enabled() || reusable.contains(document_id) {
             continue;
         }
         let embedding = embeddings
@@ -1754,7 +1754,218 @@ fn task_error(error: anyhow::Error) -> AbsurdError {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        env,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use absurd::{CreateQueueOptions, WorkBatchOptions};
+    use axum::http::StatusCode;
+    use clap::Parser;
+    use sqlx::{ConnectOptions, Executor};
+
     use super::*;
+    use crate::{
+        config::{
+            CUSTOM_PROJECT_TASK, GRANOLA_NOTE_EMBED_TASK, SLACK_CHANNEL_DAY_EMBED_TASK,
+            SLACK_FILE_EMBED_TASK,
+        },
+        test_support::TestDatabase,
+    };
+
+    const ABSURD_SCHEMA: &str =
+        include_str!("../../centaur-session-sqlx/migrations/0007_absurd_workflows.sql");
+
+    /// Runs every task that embeds documents with embeddings disabled and no
+    /// OpenAI API key.
+    #[tokio::test]
+    async fn disabled_embeddings_publish_every_corpus_without_vectors() {
+        let Ok(database_url) = env::var("COMPANY_CONTEXT_TEST_DATABASE_URL") else {
+            eprintln!("skipping: set COMPANY_CONTEXT_TEST_DATABASE_URL to a ParadeDB Postgres URL");
+            return;
+        };
+        let database = TestDatabase::create(&database_url, "embeddings_disabled").await;
+        let pool = &database.pool;
+        sqlx::raw_sql(ABSURD_SCHEMA).execute(pool).await.unwrap();
+        pool.execute(
+            r#"
+            CREATE TABLE oauth_apps (id bigint, provider text, slug text, enabled boolean);
+            CREATE TABLE broker_credentials (
+                id bigint, oauth_app_id bigint, provider_email text, access_token text,
+                expires_at timestamp, scopes jsonb, dead boolean
+            );
+
+            INSERT INTO company_context_system.google_drive_files
+                (file_id, name, mime_type, observation_key, content_hash, extraction_status, metadata)
+            VALUES ('F1', 'Plan', 'application/pdf', 'key', 'hash', 'completed',
+                    '{"id": "F1", "name": "Plan", "mimeType": "application/pdf"}');
+            INSERT INTO company_context_system.google_drive_chunks
+                (file_id, chunk_id, ordinal, body, content_hash)
+            VALUES ('F1', '000000', 0, 'falcon', 'hash'), ('F1', '000001', 1, 'launch', 'hash');
+            INSERT INTO company_context_system.granola_notes (note_id, title, content_text)
+            VALUES ('N1', 'Planning', 'falcon');
+            INSERT INTO company_context_system.slack_conversations
+                (conversation_id, team_id, kind, name)
+            VALUES ('C1', 'T1', 'public_channel', 'general');
+            INSERT INTO company_context_system.slack_channel_days
+                (conversation_id, day, projection_version, content_hash, rendered_at, chunks)
+            VALUES ('C1', '2024-01-02', 1, 'hash', NOW(),
+                    '[{"body": "falcon", "first_message_at": "2024-01-02T00:00:00Z", "last_message_at": "2024-01-02T00:00:00Z"}]');
+            INSERT INTO company_context_system.slack_files
+                (file_id, source_version, content_hash, extraction_status)
+            VALUES ('SF1', 'v1', 'hash', 'completed');
+            INSERT INTO company_context_system.slack_file_chunks
+                (file_id, chunk_id, ordinal, body, content_hash)
+            VALUES ('SF1', '000000', 0, 'falcon', 'hash');
+            INSERT INTO company_context_system.custom_documents (source, external_id, body, readers)
+            VALUES ('notes', 'one', 'falcon', '{public}');
+            "#,
+        )
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let router = axum::Router::new().fallback(move || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut config = Config::try_parse_from([
+            "centaur-company-context",
+            "--database-url",
+            "postgresql://context",
+            "--console-database-url",
+            pool.connect_options().to_url_lossy().as_str(),
+            "--active-record-primary-key",
+            "primary",
+            "--active-record-key-derivation-salt",
+            "salt",
+            "--embeddings-enabled",
+            "false",
+            "--openai-base-url",
+            &base_url,
+            "--slack-bot-token",
+            "xoxb-test",
+            "--jwt-signing-secret",
+            "secret",
+        ])
+        .unwrap();
+        config.openai_api_key = None;
+        let credentials = Arc::new(ConsoleCredentials::connect(&config).await.unwrap());
+        let absurd = AbsurdClient::from_pool(pool.clone()).unwrap();
+        absurd
+            .create_queue(None, CreateQueueOptions::default())
+            .await
+            .unwrap();
+        register(TaskState {
+            pool: pool.clone(),
+            absurd: absurd.clone(),
+            drive: DriveClient::new(&config, credentials.clone()).unwrap(),
+            calendar: CalendarClient::new(&config, credentials.clone()).unwrap(),
+            credentials: credentials.clone(),
+            granola: GranolaClient::new(&config).unwrap(),
+            slack: SlackClient::new(&config).unwrap(),
+            embeddings: EmbeddingsClient::new(&config).unwrap(),
+            config: Arc::new(config),
+        })
+        .unwrap();
+
+        for (task, params) in [
+            (
+                DOCUMENT_EMBED_TASK,
+                json!({
+                    "credential_id": 1, "credential_revision": "1", "file_id": "F1",
+                    "content_hash": "hash", "observation_key": "key",
+                }),
+            ),
+            (
+                GRANOLA_NOTE_EMBED_TASK,
+                json!({ "note_id": "N1", "revision": 1 }),
+            ),
+            (
+                SLACK_CHANNEL_DAY_EMBED_TASK,
+                json!({ "conversation_id": "C1", "day": "2024-01-02", "revision": 1 }),
+            ),
+            (
+                SLACK_FILE_EMBED_TASK,
+                json!({ "file_id": "SF1", "source_version": "v1", "content_hash": "hash" }),
+            ),
+            (CUSTOM_PROJECT_TASK, json!({ "bucket": 1 })),
+        ] {
+            absurd
+                .spawn(task, params, SpawnOptions::default())
+                .await
+                .unwrap();
+            absurd
+                .work_batch(WorkBatchOptions::default())
+                .await
+                .unwrap();
+        }
+
+        let mut documents: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT document_id FROM company_context_data.google_drive_documents
+            UNION ALL SELECT document_id FROM company_context_data.granola_documents
+            UNION ALL SELECT document_id FROM company_context_data.slack_documents
+            UNION ALL SELECT document_id FROM company_context_data.slack_file_documents
+            UNION ALL SELECT document_id FROM company_context_data.custom_document_chunks
+            "#,
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        documents.sort();
+        assert_eq!(
+            documents,
+            [
+                "custom:notes:one:000000",
+                "google-drive:F1:000000",
+                "google-drive:F1:000001",
+                "granola:N1:000000",
+                "slack-file:SF1:000000",
+                "slack:C1:2024-01-02:000000",
+            ]
+        );
+        let unfinished: i64 = sqlx::query_scalar(
+            r#"
+            SELECT count(*) FROM (
+                SELECT embedding_status, published_at FROM company_context_system.google_drive_files
+                UNION ALL
+                SELECT embedding_status, published_at FROM company_context_system.granola_notes
+                UNION ALL
+                SELECT embedding_status, published_at FROM company_context_system.slack_channel_days
+                UNION ALL
+                SELECT embedding_status, published_at FROM company_context_system.slack_files
+            ) AS sources
+            WHERE embedding_status <> 'completed' OR published_at IS NULL
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(unfinished, 0);
+        let vectors: i64 = sqlx::query_scalar(
+            r#"
+            SELECT (SELECT count(*) FROM company_context_data.google_drive_document_embeddings)
+                 + (SELECT count(*) FROM company_context_data.granola_document_embeddings)
+                 + (SELECT count(*) FROM company_context_data.slack_document_embeddings)
+                 + (SELECT count(*) FROM company_context_data.slack_file_document_embeddings)
+                 + (SELECT count(*) FROM company_context_data.custom_document_chunk_embeddings)
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(vectors, 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        server.abort();
+        credentials.close().await;
+        database.drop().await;
+    }
 
     #[test]
     fn blank_page_tokens_are_omitted() {

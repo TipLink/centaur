@@ -147,11 +147,15 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sCENTAUR_JWT_SIGNING_SECRET" $prefix }}
+            - name: COMPANY_CONTEXT_EMBEDDINGS_ENABLED
+              value: {{ $companyContext.embeddingsEnabled | quote }}
+{{- if $companyContext.embeddingsEnabled }}
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sOPENAI_API_KEY" $prefix }}
+{{- end }}
             - name: COMPANY_CONTEXT_SCAN_INTERVAL_SECONDS
               value: {{ $companyContext.scanIntervalSeconds | quote }}
             - name: COMPANY_CONTEXT_DRIVE_PAGE_SIZE
