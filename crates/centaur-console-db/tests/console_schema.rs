@@ -403,6 +403,9 @@ async fn reads_api_clients_and_their_principals() {
             secret_digest: fixture.name("digest"),
             scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
             allowed_thread_prefixes: vec![],
+            allow_joined_public_slack_channels: false,
+            excluded_channel_roles: vec!["compliance".into()],
+            excluded_channel_ids: vec![],
             disabled: true,
         })
     );

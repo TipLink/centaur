@@ -12,8 +12,9 @@ use crate::model::{
 };
 use crate::write;
 
-const CLIENT_COLUMNS: &str =
-    "id, name, scopes, allowed_thread_prefixes, disabled_at, created_at, updated_at";
+const CLIENT_COLUMNS: &str = "id, name, scopes, allowed_thread_prefixes, \
+    allow_joined_public_slack_channels, excluded_channel_roles, excluded_channel_ids, \
+    disabled_at, created_at, updated_at";
 
 /// An API client row without its principal links.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -23,6 +24,10 @@ pub struct ApiClientRow {
     #[sqlx(json)]
     pub scopes: Vec<String>,
     pub allowed_thread_prefixes: Vec<String>,
+    pub allow_joined_public_slack_channels: bool,
+    pub excluded_channel_roles: Vec<String>,
+    pub excluded_channel_ids: Vec<String>,
+
     pub disabled_at: Option<PrimitiveDateTime>,
     pub created_at: PrimitiveDateTime,
     pub updated_at: PrimitiveDateTime,
@@ -141,18 +146,52 @@ async fn require_service_principal(conn: &mut sqlx::PgConnection, id: i64) -> Re
     Ok(())
 }
 
+#[derive(Default)]
+pub struct ChannelPolicy<'a> {
+    pub prefixes: Option<&'a [String]>,
+    pub joined: Option<bool>,
+    pub roles: Option<&'a [String]>,
+    pub ids: Option<&'a [String]>,
+}
+
+impl ChannelPolicy<'_> {
+    pub fn validate(&self) -> Result<()> {
+        crate::validate_thread_prefixes(self.prefixes.unwrap_or_default())?;
+        for (values, pattern) in [
+            (self.roles, r"\A[a-zA-Z0-9_][a-zA-Z0-9_-]*\z"),
+            (self.ids, r"\AC[A-Z0-9]+\z"),
+        ] {
+            if values
+                .unwrap_or_default()
+                .iter()
+                .any(|v| !crate::validation::rules::matches(pattern, v))
+            {
+                return Err(crate::Error::InvalidData(
+                    "invalid channel exclusion".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalized_roles(&self) -> Option<Vec<String>> {
+        self.roles
+            .map(|roles| roles.iter().map(|role| role.to_ascii_lowercase()).collect())
+    }
+}
+
 /// Insert an API client and optionally attach its first principal, which
 /// becomes the default, in one transaction.
 pub async fn create_api_client(
     pool: &PgPool,
     name: &str,
     scopes: &[String],
-    allowed_thread_prefixes: &[String],
+    policy: ChannelPolicy<'_>,
     created_by: i64,
     secret_digest: &str,
     principal_id: Option<i64>,
 ) -> Result<i64> {
-    crate::validate_thread_prefixes(allowed_thread_prefixes)?;
+    policy.validate()?;
     let mut transaction = pool.begin().await?;
     let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(write::insert_returning_sql(
         ApiClientModel::TABLE,
@@ -161,6 +200,9 @@ pub async fn create_api_client(
             "secret_digest",
             "scopes",
             "allowed_thread_prefixes",
+            "allow_joined_public_slack_channels",
+            "excluded_channel_roles",
+            "excluded_channel_ids",
             "created_by_id",
         ],
         "id",
@@ -168,7 +210,14 @@ pub async fn create_api_client(
     .bind(name)
     .bind(secret_digest)
     .bind(Json(scopes))
-    .bind(allowed_thread_prefixes)
+    .bind(policy.prefixes.unwrap_or_default())
+    .bind(policy.joined.unwrap_or_default())
+    .bind(
+        policy
+            .normalized_roles()
+            .unwrap_or_else(|| vec!["compliance".into()]),
+    )
+    .bind(policy.ids.unwrap_or_default())
     .bind(created_by)
     .fetch_one(&mut *transaction)
     .await?;
@@ -195,22 +244,27 @@ pub async fn update_api_client(
     id: i64,
     name: Option<&str>,
     scopes: Option<&[String]>,
-    allowed_thread_prefixes: Option<&[String]>,
+    policy: ChannelPolicy<'_>,
 ) -> Result<()> {
-    if let Some(prefixes) = allowed_thread_prefixes {
-        crate::validate_thread_prefixes(prefixes)?;
-    }
+    policy.validate()?;
     // An unrelated PATCH must not restore a concurrently revoked grant.
     sqlx::query(
         "UPDATE api_clients SET name = COALESCE($1, name), scopes = COALESCE($2, scopes), \
-         allowed_thread_prefixes = COALESCE($3, allowed_thread_prefixes), updated_at = now() WHERE id = $4",
+         allowed_thread_prefixes = COALESCE($3, allowed_thread_prefixes),
+         allow_joined_public_slack_channels = COALESCE($4, allow_joined_public_slack_channels),
+         excluded_channel_roles = COALESCE($5, excluded_channel_roles),
+         excluded_channel_ids = COALESCE($6, excluded_channel_ids),
+         updated_at = now() WHERE id = $7",
     )
-        .bind(name)
-        .bind(scopes.map(Json))
-        .bind(allowed_thread_prefixes)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    .bind(name)
+    .bind(scopes.map(Json))
+    .bind(policy.prefixes)
+    .bind(policy.joined)
+    .bind(policy.normalized_roles())
+    .bind(policy.ids)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

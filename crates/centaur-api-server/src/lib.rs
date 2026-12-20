@@ -9,6 +9,7 @@ mod hands;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
+mod session_reads;
 mod slack_external_teams;
 mod slack_proxy;
 mod tool_discovery;
@@ -258,10 +259,79 @@ mod tests {
         (brain, server)
     }
 
+    async fn discovery_channels(pool: &PgPool, db: &PgPool, admin: i64) -> (i64, Vec<String>) {
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users(email,status,created_at,updated_at)
+                 VALUES ('reader@example.org','active',now(),now()) RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
+                 VALUES ($1,'slack','T12345678','U12345678',now(),now())",
+        )
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut keys = vec![];
+        for n in 1..=4 {
+            let cid = format!("C00{n}");
+            let key = format!("slack:T12345678:{cid}:1.2");
+            let pid: i64 = sqlx::query_scalar(
+                "INSERT INTO principals(kind,foreign_id,slack_team_id,slack_channel_id,
+                                        created_by_id,created_at,updated_at)
+                 VALUES ('slack_channel','slack-channel-t12345678-'||lower($1),'T12345678',$1,$2,now(),now()) RETURNING id",
+            )
+            .bind(&cid)
+            .bind(admin)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO slack_bot_channels(team_id,channel_id,name,bot_user_id,private,active,
+                     archived,is_member,ext_shared,created_at,updated_at,last_seen_at)
+                 VALUES ('T12345678',$1,'demo','UBOT',false,true,false,true,false,now(),now(),now())",
+            )
+            .bind(&cid)
+            .execute(pool)
+            .await
+            .unwrap();
+            let who = json!({"slack_team_id":"T12345678","slack_user_id":"U12345678","slack_display_name":"Reader","slack_user_email":"PRIVATE"});
+            let other = json!({"slack_team_id":"T12345678","slack_user_id":"U99999999"});
+            sqlx::query("INSERT INTO sessions(thread_key,harness_type,status,metadata,iron_control_principal)
+                 VALUES ($1,'codex','idle',$2,$3)",
+            )
+            .bind(&key)
+            .bind(if n == 1 { &who } else { &other })
+            .bind(centaur_console_db::oid("prn", pid))
+            .execute(db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO session_messages(message_id,thread_key,role,parts,metadata)
+                 VALUES ($1,$1,'user',$2,$3)",
+            )
+            .bind(&key)
+            .bind(json!([
+                {"type":"text","text":"# Requester Context\n\nPRIVATE <@U12345678>"},
+                {"type":"text","text":if n == 3 { "hello <@U12345678>" } else { "hello" }},
+                {"type":"tool_result","text":"PRIVATE"}
+            ]))
+            .bind(if n == 2 { &who } else { &other })
+            .execute(db)
+            .await
+            .unwrap();
+            keys.push(key);
+        }
+        (user, keys)
+    }
+
     #[tokio::test]
     async fn api_client_slack_channel_access() {
         use centaur_console_db::areas::admin::{
-            create_api_client, set_api_client_disabled, update_api_client,
+            ChannelPolicy, create_api_client, set_api_client_disabled, update_api_client,
         };
         use centaur_iron_control::{IronControlClient, SessionRegistrar};
         use centaur_session_core::ThreadKey;
@@ -289,9 +359,9 @@ mod tests {
         .await
         .unwrap();
         let channel = centaur_console_db::oid("prn", channel);
-        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at, last_seen_at)
-                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now(),now())
-                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true, last_seen_at=now()")
+        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at, last_seen_at,is_member,ext_shared)
+                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now(),now(),true,false)
+                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true, is_member=true, ext_shared=false, last_seen_at=now()")
             .execute(&pool).await.unwrap();
         let service: i64 = sqlx::query_scalar(
             "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
@@ -308,7 +378,10 @@ mod tests {
             &pool,
             "test",
             &["sessions:read".into(), "sessions:write".into()],
-            &prefixes,
+            ChannelPolicy {
+                prefixes: Some(&prefixes),
+                ..Default::default()
+            },
             admin,
             &hex::encode(Sha256::digest(&secret)),
             Some(service),
@@ -325,7 +398,8 @@ mod tests {
         )
         .with_brain(Some(Arc::new(brain)));
         let app = build_router_with_app_state(
-            AppState::ready(runtime, None, test_auth()).with_console_db(pool.clone()),
+            AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), test_auth())
+                .with_console_db(pool.clone()),
         );
         let token = async |scope: &str| {
             let form = format!(
@@ -386,6 +460,7 @@ mod tests {
             ("", Some(json!({"harness_type":"nanocode"}))),
             ("", None),
             ("/events", None),
+            ("/transcript", None),
             ("/messages", Some(message)),
             ("/execute", Some(json!({"input_lines":[line.to_string()]}))),
             ("/interrupt", Some(json!({}))),
@@ -425,13 +500,352 @@ mod tests {
         call(&read, slack, "/user-input", None, forbidden).await;
         call(&write, slack, "", Some(&override_owner), forbidden).await;
 
-        for change in ["stale", "revoked", "disabled"] {
+        let list = async |auth: &str, query: &str, expected: StatusCode| {
+            let request = Request::get(format!("/api/sessions?{query}"))
+                .header(header::AUTHORIZATION, format!("Bearer {auth}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{query}");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap_or_default()
+        };
+        let all = "view=all_active";
+        list(&write, all, forbidden).await;
+        for query in [
+            "",
+            "view=bad",
+            "view=my",
+            "view=my&user_email=x",
+            "view=all_active&limit=101",
+            "view=all_active&cursor=bad",
+            "view=all_active&active_within_hours=0",
+            "view=all_active&active_within_hours=721",
+        ] {
+            list(&read, query, StatusCode::BAD_REQUEST).await;
+        }
+        assert_eq!(list(&read, all, ok).await["eligible_channel_count"], 1);
+        let db = store.pool();
+        let (user, keys) = discovery_channels(&pool, db, admin).await;
+        let my = "view=my&user_email=Reader%40example.org";
+        assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
+        sqlx::query("UPDATE api_clients SET allow_joined_public_slack_channels=true WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for denied in [
+            "slack:T12345678:D001:1.2",
+            "slack:T12345678:G001:1.2",
+            "slack:bot:T12345678:C001:1.2",
+            "wf:demo",
+            "mcp-subagent:demo",
+            "slack_dm:T12345678:U12345678",
+            "console_user:reader",
+            "api:acl_other:test",
+            "slack:T12345678:C001:1.2:extra",
+            "slack:T12345678:C001:99.2",
+        ] {
+            sqlx::query("INSERT INTO sessions(thread_key,harness_type,status,metadata,iron_control_principal)
+                         SELECT $1,'codex','idle',metadata,$2 FROM sessions WHERE thread_key=$3")
+                .bind(denied).bind(&channel).bind(&keys[0]).execute(db).await.unwrap();
+            call(&read, denied, "/transcript", None, forbidden).await;
+        }
+        let mine = list(&read, my, ok).await;
+        assert_eq!(mine["eligible_channel_count"], 5);
+        assert!(!mine.to_string().contains("PRIVATE"));
+        let rows = mine["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (key, relation) in keys
+            .iter()
+            .zip(["is_owner", "is_participant", "is_mentioned"])
+        {
+            let row = rows.iter().find(|s| s["thread_key"] == *key).unwrap();
+            assert_eq!(row["user_relation"][relation], true);
+        }
+        assert_eq!(
+            list(&read, all, ok).await["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let page = list(&read, "view=all_active&limit=2", ok).await;
+        let next = list(
+            &read,
+            &format!(
+                "view=all_active&cursor={}",
+                page["next_cursor"].as_str().unwrap()
+            ),
+            ok,
+        )
+        .await;
+        assert_eq!(next["sessions"].as_array().unwrap().len(), 3);
+        let native = format!("api:{client}:test");
+        sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
+            .bind(json!({"client_metadata":{"user_email":"reader@example.org"}}))
+            .bind(&native)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            list(&read, my, ok).await["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        call(&read, &native, "/transcript", None, ok).await;
+        assert_eq!(
+            list(&read, "view=my&user_email=absent%40example.org", ok).await["sessions"],
+            json!([])
+        );
+        sqlx::query("UPDATE users SET status='disabled' WHERE id=$1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
+        sqlx::query("UPDATE sessions SET metadata='{}' WHERE thread_key=$1")
+            .bind(&native)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET status='active' WHERE id=$1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
+                 VALUES ($1,'slack','T12345678','U22345678',now(),now())",
+        )
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
+        // An ambiguous Slack identity may still have a verified Console principal.
+        let reader: i64 = sqlx::query_scalar(
+            "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
+             VALUES ('console_user','console-user-reader',$1,$2,now(),now()) RETURNING id",
+        ).bind(user).bind(admin).fetch_one(&pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
+            .bind(json!({"principal_id":centaur_console_db::oid("prn",reader)}))
+            .bind(&native)
+            .execute(db)
+            .await
+            .unwrap();
+        let owned = list(&read, my, ok).await;
+        assert_eq!(owned["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(owned["sessions"][0]["thread_key"], native);
+        let thread = &keys[1];
+        for bad in [
+            "/transcript?limit=201",
+            "/transcript?limit=0",
+            "/transcript?user_email=bad",
+        ] {
+            call(&read, thread, bad, None, StatusCode::BAD_REQUEST).await;
+        }
+        sqlx::query(
+            "UPDATE sessions SET updated_at=now()-interval '9 days',
+             created_at=now()-interval '9 days' WHERE thread_key=$1",
+        )
+        .bind(thread)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE session_messages SET created_at=now()-interval '9 days' WHERE thread_key=$1",
+        )
+        .bind(thread)
+        .execute(db)
+        .await
+        .unwrap();
+        assert_eq!(
+            list(&read, all, ok).await["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        sqlx::query(
+            "INSERT INTO session_executions(execution_id,thread_key,status,updated_at)
+                 VALUES ('exe_demo',$1,'running',now()-interval '9 days')",
+        )
+        .bind(thread)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_user_input_requests(request_id,thread_key,execution_id,questions)
+                 VALUES ('req_demo',$1,'exe_demo','[]')",
+        )
+        .bind(thread)
+        .execute(db)
+        .await
+        .unwrap();
+        assert_eq!(
+            list(&read, all, ok).await["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let mut watermark = 0i64;
+        for (kind, phase, text) in [
+            ("agentMessage", "commentary", "PRIVATE"),
+            ("reasoning", "final_answer", "PRIVATE"),
+            ("agentMessage", "final_answer", "public answer"),
+            ("commandExecution", "final_answer", "PRIVATE"),
+        ] {
+            let line = json!({"method":"item/completed","params":{"item":{"type":kind,"phase":phase,"text":text}}});
+            watermark = sqlx::query_scalar(
+                "INSERT INTO session_events(thread_key,execution_id,event_type,payload)
+                 VALUES ($1,'exe_demo','session.output.line',$2) RETURNING event_id",
+            )
+            .bind(thread)
+            .bind(json!(line.to_string()))
+            .fetch_one(db)
+            .await
+            .unwrap();
+        }
+        let history = async |suffix: &str| {
+            let resp = call(&read, thread, suffix, None, ok).await;
+            serde_json::from_slice::<Value>(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap()
+        };
+        let transcript = history("/transcript").await;
+        assert_eq!(transcript["last_event_id"], watermark);
+        assert_eq!(transcript["session"]["status"], "waiting_input");
+        assert_eq!(transcript["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(transcript["messages"][1]["text"], "public answer");
+        assert!(!transcript.to_string().contains("PRIVATE"));
+        let next_id: i64 = sqlx::query_scalar(
+            "INSERT INTO session_events(thread_key,execution_id,event_type,payload)
+            VALUES ($1,'exe_demo','session.execution_completed','{}') RETURNING event_id",
+        )
+        .bind(thread)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        let mut resumed = call(
+            &read,
+            thread,
+            &format!("/events?after_event_id={watermark}"),
+            None,
+            ok,
+        )
+        .await
+        .into_body()
+        .into_data_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), resumed.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains(&format!("id: {next_id}")));
+        drop(resumed);
+        let page = history("/transcript?limit=1").await;
+        assert_eq!(page["has_more"], true);
+        let prev = history(&format!(
+            "/transcript?before={}",
+            page["next_cursor"].as_str().unwrap()
+        ))
+        .await;
+        assert_eq!(prev["messages"][0]["text"], "hello");
+        sqlx::query(r#"INSERT INTO session_messages(message_id,thread_key,role,parts,metadata)
+                 VALUES ('reply',$1,'assistant','[{"type":"text","text":"public answer"}]','{"execution_id":"exe_demo"}')"#,
+            )
+            .bind(thread)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            history("/transcript").await["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // The terminal result survives retention of raw output lines.
+        sqlx::query(
+            "INSERT INTO session_events(thread_key,event_type,payload)
+                     VALUES ($1,'session.execution_completed',$2)",
+        )
+        .bind(thread)
+        .bind(json!({"result_text":"terminal answer","tool_output":"PRIVATE"}))
+        .execute(db)
+        .await
+        .unwrap();
+        let terminal = history("/transcript").await;
+        assert_eq!(terminal["messages"][2]["text"], "terminal answer");
+        assert!(!terminal.to_string().contains("PRIVATE"));
+        sqlx::query("UPDATE api_clients SET excluded_channel_ids=ARRAY['C002'] WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for suffix in ["", "/transcript", "/events"] {
+            call(&read, thread, suffix, None, forbidden).await;
+        }
+        call(&write, thread, "/execute", Some(&json!({})), forbidden).await;
+        assert_eq!(list(&read, all, ok).await["eligible_channel_count"], 4);
+        sqlx::query("UPDATE api_clients SET allow_joined_public_slack_channels=false WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let role: i64 = sqlx::query_scalar(
+            "INSERT INTO roles(name,created_by_id,created_at,updated_at)
+                 VALUES ('CoMpLiAnCe',$1,now(),now()) RETURNING id",
+        )
+        .bind(admin)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for change in [
+            "private", "role", "role_id", "archived", "shared", "unjoined", "inactive", "stale",
+            "revoked", "disabled",
+        ] {
             let mut stream = call(&read, slack, "/events", None, ok)
                 .await
                 .into_body()
                 .into_data_stream();
             assert_eq!(stream.next().await.unwrap().unwrap(), "data: ready\n\n");
-            if change == "stale" {
+            if matches!(change, "role" | "role_id") {
+                if change == "role_id" {
+                    sqlx::query(
+                        "UPDATE roles SET name='other', foreign_id='COMPLIANCE' WHERE id=$1",
+                    )
+                    .bind(role)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO principal_roles(principal_id,role_id,created_at,updated_at)
+                     SELECT id,$1,now(),now() FROM principals
+                     WHERE foreign_id='slack-channel-t123-c-general'",
+                )
+                .bind(role)
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else if matches!(
+                change,
+                "private" | "archived" | "shared" | "unjoined" | "inactive"
+            ) {
+                sqlx::query(
+                    "UPDATE slack_bot_channels SET private=$1='private', archived=$1='archived',
+                     ext_shared=$1='shared', is_member=$1<>'unjoined', active=$1<>'inactive'
+                     WHERE team_id='T123' AND channel_id='C_GENERAL'",
+                )
+                .bind(change)
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else if change == "stale" {
                 sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now()-interval '16 minutes' WHERE team_id='T123' AND channel_id='C_GENERAL'")
                     .execute(&pool).await.unwrap();
                 call(&read, slack, "", None, forbidden).await;
@@ -439,10 +853,26 @@ mod tests {
             } else if change == "disabled" {
                 set_api_client_disabled(&pool, id, true).await.unwrap();
             } else {
-                update_api_client(&pool, id, None, None, Some(&[]))
-                    .await
-                    .unwrap();
+                update_api_client(
+                    &pool,
+                    id,
+                    None,
+                    None,
+                    ChannelPolicy {
+                        prefixes: Some(&[]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
                 call(&read, slack, "", None, forbidden).await;
+            }
+            if change != "disabled" {
+                for suffix in ["", "/events", "/transcript"] {
+                    call(&read, slack, suffix, None, forbidden).await;
+                }
+                call(&write, slack, "/interrupt", Some(&json!({})), forbidden).await;
+                assert_eq!(list(&read, all, ok).await["sessions"], json!([]));
             }
             let end = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -454,13 +884,31 @@ mod tests {
             assert!(
                 String::from_utf8_lossy(end[0].as_ref().unwrap()).contains("session.stream_error")
             );
-            if change == "stale" {
-                sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now() WHERE team_id='T123' AND channel_id='C_GENERAL'")
-                    .execute(&pool).await.unwrap();
-            }
-            update_api_client(&pool, id, None, None, Some(&prefixes))
+            sqlx::query("DELETE FROM principal_roles WHERE role_id=$1")
+                .bind(role)
+                .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(
+                "UPDATE slack_bot_channels SET private=false, archived=false, ext_shared=false,
+                         is_member=true, active=true, last_seen_at=now()
+                         WHERE team_id='T123' AND channel_id='C_GENERAL'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            update_api_client(
+                &pool,
+                id,
+                None,
+                None,
+                ChannelPolicy {
+                    prefixes: Some(&prefixes),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         }
         server.abort();
         set_api_client_disabled(&pool, id, false).await.unwrap();
@@ -469,6 +917,8 @@ mod tests {
             .await
             .unwrap();
         call(&read, slack, "", None, forbidden).await;
+        call(&read, slack, "/transcript", None, forbidden).await;
+        assert_eq!(list(&read, all, ok).await["sessions"], json!([]));
         call(&write, slack, "/execute", Some(&json!({})), forbidden).await;
         store
             .set_iron_control_principal(&key, Some(&channel))

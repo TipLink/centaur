@@ -176,7 +176,10 @@ async fn sync_channels(pool: &PgPool, config: &SlackFileProxyConfig) -> Result<u
         rows => rows,
     }
     .map_err(|failure| ApiError::Internal(failure.to_string()))?;
-    let mut channels: Vec<RemoteChannel> = rows.iter().filter_map(parse_channel).collect();
+    let mut channels: Vec<RemoteChannel> = rows
+        .iter()
+        .filter_map(|row| parse_channel(row, &identity.team_id))
+        .collect();
     channels.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
     slack_bot_channels::replace_catalog(pool, &identity, &channels).await?;
     Ok(channels.len())
@@ -259,7 +262,7 @@ async fn pages(
 }
 
 /// A named channel with a `C`/`G` ID.
-fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
+fn parse_channel(channel: &Value, team: &str) -> Option<RemoteChannel> {
     let text = |key: &str| {
         channel
             .get(key)
@@ -271,7 +274,32 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
     if !(id.starts_with('C') || id.starts_with('G')) {
         return None;
     }
+    let internal = id.starts_with('C')
+        && channel.get("is_private") == Some(&Value::Bool(false))
+        && channel.get("is_channel").is_none_or(|v| v == true)
+        && [
+            "is_im",
+            "is_mpim",
+            "is_group",
+            "is_ext_shared",
+            "is_shared",
+            "is_org_shared",
+            "is_pending_ext_shared",
+        ]
+        .iter()
+        .all(|field| channel.get(field).is_none_or(|v| v == false))
+        && channel.get("context_team_id").is_none_or(|v| v == team)
+        && ["shared_team_ids", "internal_team_ids"]
+            .iter()
+            .all(|field| {
+                channel.get(field).is_none_or(|v| {
+                    v.as_array()
+                        .is_some_and(|ids| ids.iter().all(|id| id == team))
+                })
+            });
     Some(RemoteChannel {
+        is_member: channel.get("is_member") == Some(&Value::Bool(true)),
+        ext_shared: !internal,
         id: id.to_owned(),
         name: name.to_owned(),
         private: channel.get("is_private") != Some(&Value::Bool(false))
@@ -311,8 +339,46 @@ mod tests {
     }
 
     #[test]
+    fn catalog_requires_positive_membership_and_internal_channel_evidence() {
+        let good = json!({"id":"C1","name":"demo","is_private":false,"is_member":true,"context_team_id":"T1","shared_team_ids":["T1"],"internal_team_ids":["T1"]});
+        let parse = |row: &Value| parse_channel(row, "T1").unwrap();
+        assert!(parse(&good).is_member && !parse(&good).ext_shared);
+        for field in [
+            "is_private",
+            "is_im",
+            "is_mpim",
+            "is_group",
+            "is_ext_shared",
+            "is_shared",
+            "is_org_shared",
+            "is_pending_ext_shared",
+        ] {
+            let mut bad = good.clone();
+            bad[field] = json!(true);
+            assert!(parse(&bad).ext_shared, "{field}");
+        }
+        for (field, value) in [
+            ("id", json!("G1")),
+            ("is_channel", json!(false)),
+            ("context_team_id", json!("T2")),
+            ("shared_team_ids", json!(["T1", "T2"])),
+            ("internal_team_ids", json!(["T2"])),
+            ("shared_team_ids", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(parse(&bad).ext_shared, "{field}");
+        }
+        assert!(!parse(&json!({"id":"C1","name":"demo","is_member":"true"})).is_member);
+    }
+
+    fn parse(row: &Value) -> Option<RemoteChannel> {
+        parse_channel(row, "T1")
+    }
+
+    #[test]
     fn parses_only_named_channels() {
-        let channel = parse_channel(&json!({
+        let channel = parse(&json!({
             "id": "C1", "name": "general", "name_normalized": "General",
             "is_private": true, "is_archived": false
         }))
@@ -324,30 +390,28 @@ mod tests {
                 name: "General".to_owned(),
                 private: true,
                 archived: false,
+                is_member: false,
+                ext_shared: true,
             }
         );
         let legacy = json!({"id": "G2", "name": "legacy", "name_normalized": ""});
-        assert_eq!(parse_channel(&legacy).unwrap().name, "legacy");
-        let mpim =
-            parse_channel(&json!({"id": "G5", "name": "mpdm-a--b-1", "is_mpim": true})).unwrap();
+        assert_eq!(parse(&legacy).unwrap().name, "legacy");
+        let mpim = parse(&json!({"id": "G5", "name": "mpdm-a--b-1", "is_mpim": true})).unwrap();
         assert!(mpim.private);
-        assert!(parse_channel(&json!({"id": "D3", "name": "dm"})).is_none());
-        assert!(parse_channel(&json!({"id": "C4"})).is_none());
+        assert!(parse(&json!({"id": "D3", "name": "dm"})).is_none());
+        assert!(parse(&json!({"id": "C4"})).is_none());
     }
 
     #[test]
     fn only_explicit_false_marks_a_channel_public() {
         let mut channel = json!({"id": "C1", "name": "general"});
-        assert!(parse_channel(&channel).unwrap().private);
+        assert!(parse(&channel).unwrap().private);
         for flag in [Value::Null, json!("false"), json!(true), json!(false)] {
             channel["is_private"] = flag.clone();
-            assert_eq!(
-                parse_channel(&channel).unwrap().private,
-                flag != json!(false)
-            );
+            assert_eq!(parse(&channel).unwrap().private, flag != json!(false));
         }
         assert!(
-            parse_channel(&json!({
+            parse(&json!({
                 "id": "G5", "name": "mpdm-a--b-1", "is_private": false, "is_mpim": true
             }))
             .unwrap()
@@ -383,7 +447,7 @@ mod tests {
             "auth.test" => json!({"ok": true, "team_id": "T1", "user_id": "UBOT"}),
             "conversations.list" if !form.contains_key("cursor") => {
                 let mut channels = vec![
-                    json!({"id": "C2", "name": "zeta", "is_private": false}),
+                    json!({"id": "C2", "name": "zeta", "is_private": false, "is_member": true}),
                     json!({"id": "C4", "name": "malformed"}),
                     json!({"id": "D9", "name": "direct"}),
                 ];
@@ -480,6 +544,13 @@ mod tests {
 
         refresh(&pool, &config).await;
 
+        let verified: Vec<String> = sqlx::query_scalar(
+            "SELECT channel_id FROM slack_bot_channels WHERE is_member AND NOT ext_shared",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(verified, ["C2"]);
         let rows: Vec<CatalogRow> = sqlx::query_as(
             "SELECT channel_id, name, private, archived, active, member_user_ids, \
                membership_error FROM slack_bot_channels ORDER BY channel_id",

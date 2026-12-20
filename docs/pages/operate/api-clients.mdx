@@ -44,11 +44,18 @@ An admin can set `allowed_thread_prefixes` when creating a client or send
 
 Each entry grants access to every thread in one channel, including past events.
 Use the exact workspace and channel IDs with a trailing colon. Send `[]` to
-revoke all channel grants. Omitting the field leaves existing grants unchanged.
+clear explicit grants. Omitting a field leaves it unchanged.
+
+Set `allow_joined_public_slack_channels` to `true` to include every eligible
+channel. Both grant types honor `excluded_channel_ids` (Slack channel IDs)
+and `excluded_channel_roles` (case-insensitive role names or foreign IDs,
+default `["compliance"]`). Both grant types apply to **all** the client's
+scopes. Give a discovery client only `sessions:read`.
 
 Use a key such as `slack:T01234567:C01234567:1700000000.000100` with the same
 read and write scopes as a client-owned session. The Slack catalog must list
-the channel as public, active and unarchived within the past 15 minutes.
+the bot as a member of an active, unarchived, internal public channel
+within the past 15 minutes. Shared channels are excluded.
 Event streams recheck the grant every 30 seconds. Clients can steer or
 interrupt only turns they started. The canonical channel principal
 must already exist and match any existing session binding. Omit `principal`.
@@ -56,9 +63,27 @@ The client cannot act as a speaker, answer user input or release the channel's
 sandbox. If the brain restricts `BRAIN_ALLOWED_SLACK_CHANNELS`, include the
 channel ID there too.
 
+## Discover sessions and read history
+
+With `sessions:read`, use `GET /api/sessions?view=all_active` for active or
+recent Slack sessions. The activity window defaults to 168 hours and accepts
+`active_within_hours` from 1 to 720. Results sort by latest activity first.
+Use `view=my&user_email=reader%40example.org` for threads owned by, including
+or mentioning an active Console user. This includes the client's native
+sessions when attributed to that user. A trusted backend should supply the
+signed-in user's email. The email filters results within the client's grants.
+Pass `next_cursor` as `cursor` for another page (default 50, maximum 100).
+
+`GET /api/session/{thread_key}/transcript` returns public text in chronological
+order. Pass `next_cursor` as `before` for older messages (default 100, maximum
+200). Supply `user_email` to populate the user relationship. For sessions
+backed by `session_events`, resume events with `after_event_id` set to the
+initial page's `last_event_id`. History and execution state cover the session
+database. Brain-only turns have a separate event log and cursor.
+
 ## Get an access token
 
-Expose `/oauth/token` and `/api/session/*` on api-rs to the client, for example
+Expose `/oauth/token`, `/api/sessions` and `/api/session/*` on api-rs to the client, for example
 through `httpRoutes`. Keep other api-rs routes internal.
 
 ```bash

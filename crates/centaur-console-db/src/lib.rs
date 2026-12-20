@@ -33,8 +33,8 @@ pub mod validation;
 pub mod write;
 
 pub use api_clients::{
-    ApiClient, ApiClientPrincipal, api_client_channel_principal, api_client_principals,
-    find_api_client, validate_thread_prefixes,
+    ApiClient, ApiClientChannel, ApiClientPrincipal, SessionReader, api_client_channels,
+    api_client_principals, find_api_client, session_reader, validate_thread_prefixes,
 };
 pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
 pub use config::{REDACTED, SecretValues, Subject, build_config};

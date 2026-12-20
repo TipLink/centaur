@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "f237cfd69e8a1b0df4ccdaf26140a47af903c7fb",
+  "result_tree": "a53846770fbb7ed0e63364450c493e0ba48c7bdc",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -299,6 +299,10 @@
     {
       "file": "0074-session-and-provider-security.patch",
       "sha256": "e6e04c591ca88e4bd315e6e08866eefcdab34f86518b1374d14d825bf8ac7739"
+    },
+    {
+      "file": "0075-public-slack-session-reads.patch",
+      "sha256": "0ae59cc33d648d24ddc7afeb54a0ef46ff20da8b837789ae1b08efe6a7c53ced"
     }
   ]
 }

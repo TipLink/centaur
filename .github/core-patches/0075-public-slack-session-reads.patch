@@ -1,0 +1,2026 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index b78a8ed0efca2e155140698e790f07211909d897..8be70bcc148328fb09e752c307ec7a57e1dcbc2f 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -4,7 +4,7 @@
+ //! may run sessions as. api-rs exchanges the client id and secret for a
+ //! short-lived access token (OAuth 2.0 `client_credentials`), re-reads the
+ //! client on every request so disabling it takes effect immediately, and
+-//! limits it to its own namespace and explicitly granted Slack channels.
++//! limits it to its own namespace and eligible Slack channels.
+ 
+ use std::{
+     convert::Infallible,
+@@ -55,13 +55,15 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
+ pub(crate) struct ApiClientContext {
+     id: i64,
+     client_id: String,
+-    allowed_thread_prefixes: Vec<String>,
+ }
+ 
+ /// A channel grant fixes the session principal independently of the client's
+ /// attached principals.
+ #[derive(Clone)]
+-pub(crate) struct ChannelPrincipal(pub String);
++pub(crate) struct ChannelPrincipal {
++    pub principal: String,
++    pub channel: Value,
++}
+ 
+ impl ApiClientContext {
+     /// The client's own namespace.
+@@ -77,12 +79,30 @@ impl ApiClientContext {
+             .is_some_and(|rest| !rest.is_empty())
+     }
+ 
+-    fn allows_channel(&self, key: &ThreadKey) -> bool {
+-        self.allowed_thread_prefixes.iter().any(|prefix| {
+-            key.as_str().strip_prefix(prefix).is_some_and(|ts| {
+-                centaur_console_db::validation::rules::matches(r"\A[0-9]+\.[0-9]+\z", ts)
++    pub(crate) async fn channels(
++        &self,
++        pool: &PgPool,
++        only: Option<(&str, &str)>,
++    ) -> Result<Vec<ChannelPrincipal>, ApiError> {
++        let rows = centaur_console_db::api_client_channels(pool, self.id, only).await?;
++        Ok(rows
++            .into_iter()
++            .filter_map(|row| {
++                let prefix = format!("slack:{}:{}:", row.team_id, row.channel_id);
++                centaur_console_db::validate_thread_prefixes(std::slice::from_ref(&prefix)).ok()?;
++                // Use the same derivation as ingress, including legacy channel IDs.
++                let key = format!("{prefix}0.0");
++                let canonical = centaur_iron_control::derive_principal(&key, None, None).ok()?;
++                (canonical.foreign_id == row.foreign_id).then(|| ChannelPrincipal {
++                    principal: oid(PRINCIPAL_OID_PREFIX, row.principal_id),
++                    channel: json!({
++                        "team_id": row.team_id,
++                        "channel_id": row.channel_id,
++                        "channel_name": row.name,
++                    }),
++                })
+             })
+-        })
++            .collect())
+     }
+ 
+     /// Recheck the public channel and the immutable stored binding on every
+@@ -94,27 +114,25 @@ impl ApiClientContext {
+         create: bool,
+     ) -> Result<ChannelPrincipal, ApiError> {
+         let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
+-        if !self.allows_channel(key) {
++        let parts: Vec<_> = key.as_str().split(':').collect();
++        let ["slack", team, channel, ts] = parts.as_slice() else {
++            return Err(denied());
++        };
++        if !centaur_console_db::validation::rules::matches(r"\A[0-9]+\.[0-9]+\z", ts) {
+             return Err(denied());
+         }
+-        let channel = centaur_iron_control::derive_principal(key.as_str(), None, None)
+-            .map_err(|_| denied())?;
+-        let id = centaur_console_db::api_client_channel_principal(
+-            &state.console_db()?,
+-            channel.slack_team_id.as_deref().ok_or_else(denied)?,
+-            channel.slack_channel_id.as_deref().ok_or_else(denied)?,
+-            &channel.foreign_id,
+-        )
+-        .await?
+-        .ok_or_else(denied)?;
+-        let principal = oid(PRINCIPAL_OID_PREFIX, id);
++        let grant = self
++            .channels(&state.console_db()?, Some((team, channel)))
++            .await?
++            .pop()
++            .ok_or_else(denied)?;
+         match state.runtime()?.session(key).await {
+-            Ok(session) if session.iron_control_principal.as_deref() == Some(&principal) => {}
++            Ok(session) if session.iron_control_principal.as_deref() == Some(&grant.principal) => {}
+             Ok(_) => return Err(denied()),
+             Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {}
+             Err(error) => return Err(error.into()),
+         }
+-        Ok(ChannelPrincipal(principal))
++        Ok(grant)
+     }
+ 
+     pub(crate) fn client_id(&self) -> &str {
+@@ -166,7 +184,6 @@ pub(crate) async fn refresh_api_client(
+     Ok(ApiClientContext {
+         id: client.id,
+         client_id: caller.identity().to_owned(),
+-        allowed_thread_prefixes: client.allowed_thread_prefixes,
+     })
+ }
+ 
+@@ -591,7 +608,6 @@ mod tests {
+         let client = ApiClientContext {
+             id: 1,
+             client_id: "acl_abc".to_owned(),
+-            allowed_thread_prefixes: vec!["slack:T1:C1:".to_owned()],
+         };
+         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
+ 
+@@ -612,7 +628,6 @@ mod tests {
+         let client = ApiClientContext {
+             id: 1,
+             client_id: "acl_abc".to_owned(),
+-            allowed_thread_prefixes: vec!["slack:T1:C1:".to_owned()],
+         };
+         let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
+         let may_release = async |key: &str| {
+diff --git a/crates/centaur-api-server/src/console/areas/admin/api_clients.rs b/crates/centaur-api-server/src/console/areas/admin/api_clients.rs
+index e58a228f3da9412ede0e826ab23b25e80d47185b..c08c93a3efdf2007ba4331045b8b805bfb70628d 100644
+--- a/crates/centaur-api-server/src/console/areas/admin/api_clients.rs
++++ b/crates/centaur-api-server/src/console/areas/admin/api_clients.rs
+@@ -13,10 +13,11 @@ use axum::{
+ };
+ use centaur_console_db::ConsoleUser;
+ use centaur_console_db::areas::admin::{
+-    ApiClientLink, ApiClientPrincipalRef, ApiClientWithLinks, api_client, api_clients,
+-    attach_api_client_principal, create_api_client, delete_api_client, detach_api_client_principal,
+-    find_api_client_link, find_api_client_principal, make_default_api_client_principal,
+-    rotate_api_client_secret, set_api_client_disabled, update_api_client,
++    ApiClientLink, ApiClientPrincipalRef, ApiClientWithLinks, ChannelPolicy, api_client,
++    api_clients, attach_api_client_principal, create_api_client, delete_api_client,
++    detach_api_client_principal, find_api_client_link, find_api_client_principal,
++    make_default_api_client_principal, rotate_api_client_secret, set_api_client_disabled,
++    update_api_client,
+ };
+ use centaur_console_db::model::{
+     ApiClient as ApiClientModel, ApiClientPrincipal as ApiClientPrincipalModel, ConsoleModel,
+@@ -53,6 +54,12 @@ struct CreateApiClient {
+     scopes: Scopes,
+     #[garde(custom(thread_prefixes))]
+     allowed_thread_prefixes: Option<Vec<String>>,
++    #[garde(skip)]
++    allow_joined_public_slack_channels: Option<bool>,
++    #[garde(custom(channel_roles))]
++    excluded_channel_roles: Option<Vec<String>>,
++    #[garde(custom(channel_ids))]
++    excluded_channel_ids: Option<Vec<String>>,
+     /// A reference the handler resolves, not a rule of the record.
+     #[serde(default)]
+     #[garde(skip)]
+@@ -71,6 +78,30 @@ struct UpdateApiClient {
+     scopes: Option<Scopes>,
+     #[garde(custom(thread_prefixes))]
+     allowed_thread_prefixes: Option<Vec<String>>,
++    #[garde(skip)]
++    allow_joined_public_slack_channels: Option<bool>,
++    #[garde(custom(channel_roles))]
++    excluded_channel_roles: Option<Vec<String>>,
++    #[garde(custom(channel_ids))]
++    excluded_channel_ids: Option<Vec<String>>,
++}
++
++fn channel_roles(values: &Option<Vec<String>>, _: &()) -> garde::Result {
++    ChannelPolicy {
++        roles: values.as_deref(),
++        ..Default::default()
++    }
++    .validate()
++    .map_err(|e| garde::Error::new(e.to_string()))
++}
++
++fn channel_ids(values: &Option<Vec<String>>, _: &()) -> garde::Result {
++    ChannelPolicy {
++        ids: values.as_deref(),
++        ..Default::default()
++    }
++    .validate()
++    .map_err(|e| garde::Error::new(e.to_string()))
+ }
+ 
+ fn thread_prefixes(prefixes: &Option<Vec<String>>, _: &()) -> garde::Result {
+@@ -159,6 +190,9 @@ struct ApiClientPayload {
+     name: String,
+     scopes: Vec<String>,
+     allowed_thread_prefixes: Vec<String>,
++    allow_joined_public_slack_channels: bool,
++    excluded_channel_roles: Vec<String>,
++    excluded_channel_ids: Vec<String>,
+     disabled: bool,
+     #[serde(with = "centaur_console_db::timestamp::primitive_option")]
+     disabled_at: Option<PrimitiveDateTime>,
+@@ -272,7 +306,12 @@ async fn create(
+         &pool,
+         data.name.as_deref().unwrap_or_default(),
+         data.scopes.as_slice(),
+-        data.allowed_thread_prefixes.as_deref().unwrap_or_default(),
++        ChannelPolicy {
++            prefixes: data.allowed_thread_prefixes.as_deref(),
++            joined: data.allow_joined_public_slack_channels,
++            roles: data.excluded_channel_roles.as_deref(),
++            ids: data.excluded_channel_ids.as_deref(),
++        },
+         user.id,
+         &common::token_digest(&secret),
+         principal.map(|principal| principal.id),
+@@ -291,13 +330,24 @@ async fn update(
+     let pool = common::pool(&state)?;
+     let client = load(&pool, &id).await?;
+     data.validate_fields()?;
+-    if data.name.is_some() || data.scopes.is_some() || data.allowed_thread_prefixes.is_some() {
++    if data.name.is_some()
++        || data.scopes.is_some()
++        || data.allowed_thread_prefixes.is_some()
++        || data.allow_joined_public_slack_channels.is_some()
++        || data.excluded_channel_roles.is_some()
++        || data.excluded_channel_ids.is_some()
++    {
+         update_api_client(
+             &pool,
+             client.client.id,
+             data.name.flatten().as_deref(),
+             data.scopes.as_ref().map(Scopes::as_slice),
+-            data.allowed_thread_prefixes.as_deref(),
++            ChannelPolicy {
++                prefixes: data.allowed_thread_prefixes.as_deref(),
++                joined: data.allow_joined_public_slack_channels,
++                roles: data.excluded_channel_roles.as_deref(),
++                ids: data.excluded_channel_ids.as_deref(),
++            },
+         )
+         .await?;
+     }
+@@ -441,6 +491,9 @@ fn payload(client: &ApiClientWithLinks, secret: Option<&str>) -> ApiClientPayloa
+         name: client.client.name.clone(),
+         scopes: client.client.scopes.clone(),
+         allowed_thread_prefixes: client.client.allowed_thread_prefixes.clone(),
++        allow_joined_public_slack_channels: client.client.allow_joined_public_slack_channels,
++        excluded_channel_roles: client.client.excluded_channel_roles.clone(),
++        excluded_channel_ids: client.client.excluded_channel_ids.clone(),
+         disabled: client.client.disabled(),
+         disabled_at: client.client.disabled_at,
+         principals_count: client.links.len(),
+@@ -485,6 +538,24 @@ mod tests {
+         common::detail_keys::<CreateApiClient>(body)
+     }
+ 
++    #[test]
++    fn api_client_exclusions_must_be_identifiers() {
++        for (field, value) in [
++            ("excluded_channel_roles", ""),
++            ("excluded_channel_roles", "a b"),
++            ("excluded_channel_ids", "G12"),
++            ("excluded_channel_ids", "C"),
++            ("excluded_channel_ids", "C1\n"),
++        ] {
++            let body = json!({"name":"test","scopes":["sessions:read"],(field):[value]});
++            assert_eq!(rejected(body.clone()), Some(vec![field.to_owned()]));
++            assert_eq!(
++                common::detail_keys::<UpdateApiClient>(body),
++                Some(vec![field.to_owned()])
++            );
++        }
++    }
++
+     #[test]
+     fn api_client_slack_prefixes_require_a_whole_channel() {
+         for prefix in [
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 46fff8a166a35524a65af845d3a305f31f30cac9..38601d4e64d1502669679cf117578876803dd2a8 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -9,6 +9,7 @@ mod hands;
+ mod mcp;
+ mod routes;
+ mod scheduled_tasks;
++mod session_reads;
+ mod slack_external_teams;
+ mod slack_proxy;
+ mod tool_discovery;
+@@ -258,10 +259,79 @@ mod tests {
+         (brain, server)
+     }
+ 
++    async fn discovery_channels(pool: &PgPool, db: &PgPool, admin: i64) -> (i64, Vec<String>) {
++        let user: i64 = sqlx::query_scalar(
++            "INSERT INTO users(email,status,created_at,updated_at)
++                 VALUES ('reader@example.org','active',now(),now()) RETURNING id",
++        )
++        .fetch_one(pool)
++        .await
++        .unwrap();
++        sqlx::query(
++            "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
++                 VALUES ($1,'slack','T12345678','U12345678',now(),now())",
++        )
++        .bind(user)
++        .execute(pool)
++        .await
++        .unwrap();
++        let mut keys = vec![];
++        for n in 1..=4 {
++            let cid = format!("C00{n}");
++            let key = format!("slack:T12345678:{cid}:1.2");
++            let pid: i64 = sqlx::query_scalar(
++                "INSERT INTO principals(kind,foreign_id,slack_team_id,slack_channel_id,
++                                        created_by_id,created_at,updated_at)
++                 VALUES ('slack_channel','slack-channel-t12345678-'||lower($1),'T12345678',$1,$2,now(),now()) RETURNING id",
++            )
++            .bind(&cid)
++            .bind(admin)
++            .fetch_one(pool)
++            .await
++            .unwrap();
++            sqlx::query(
++                "INSERT INTO slack_bot_channels(team_id,channel_id,name,bot_user_id,private,active,
++                     archived,is_member,ext_shared,created_at,updated_at,last_seen_at)
++                 VALUES ('T12345678',$1,'demo','UBOT',false,true,false,true,false,now(),now(),now())",
++            )
++            .bind(&cid)
++            .execute(pool)
++            .await
++            .unwrap();
++            let who = json!({"slack_team_id":"T12345678","slack_user_id":"U12345678","slack_display_name":"Reader","slack_user_email":"PRIVATE"});
++            let other = json!({"slack_team_id":"T12345678","slack_user_id":"U99999999"});
++            sqlx::query("INSERT INTO sessions(thread_key,harness_type,status,metadata,iron_control_principal)
++                 VALUES ($1,'codex','idle',$2,$3)",
++            )
++            .bind(&key)
++            .bind(if n == 1 { &who } else { &other })
++            .bind(centaur_console_db::oid("prn", pid))
++            .execute(db)
++            .await
++            .unwrap();
++            sqlx::query(
++                "INSERT INTO session_messages(message_id,thread_key,role,parts,metadata)
++                 VALUES ($1,$1,'user',$2,$3)",
++            )
++            .bind(&key)
++            .bind(json!([
++                {"type":"text","text":"# Requester Context\n\nPRIVATE <@U12345678>"},
++                {"type":"text","text":if n == 3 { "hello <@U12345678>" } else { "hello" }},
++                {"type":"tool_result","text":"PRIVATE"}
++            ]))
++            .bind(if n == 2 { &who } else { &other })
++            .execute(db)
++            .await
++            .unwrap();
++            keys.push(key);
++        }
++        (user, keys)
++    }
++
+     #[tokio::test]
+     async fn api_client_slack_channel_access() {
+         use centaur_console_db::areas::admin::{
+-            create_api_client, set_api_client_disabled, update_api_client,
++            ChannelPolicy, create_api_client, set_api_client_disabled, update_api_client,
+         };
+         use centaur_iron_control::{IronControlClient, SessionRegistrar};
+         use centaur_session_core::ThreadKey;
+@@ -289,9 +359,9 @@ mod tests {
+         .await
+         .unwrap();
+         let channel = centaur_console_db::oid("prn", channel);
+-        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at, last_seen_at)
+-                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now(),now())
+-                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true, last_seen_at=now()")
++        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at, last_seen_at,is_member,ext_shared)
++                     VALUES ('T123','C_GENERAL','general','U1',false,true,false,now(),now(),now(),true,false)
++                     ON CONFLICT (team_id,channel_id) DO UPDATE SET private=false, active=true, is_member=true, ext_shared=false, last_seen_at=now()")
+             .execute(&pool).await.unwrap();
+         let service: i64 = sqlx::query_scalar(
+             "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
+@@ -308,7 +378,10 @@ mod tests {
+             &pool,
+             "test",
+             &["sessions:read".into(), "sessions:write".into()],
+-            &prefixes,
++            ChannelPolicy {
++                prefixes: Some(&prefixes),
++                ..Default::default()
++            },
+             admin,
+             &hex::encode(Sha256::digest(&secret)),
+             Some(service),
+@@ -325,7 +398,8 @@ mod tests {
+         )
+         .with_brain(Some(Arc::new(brain)));
+         let app = build_router_with_app_state(
+-            AppState::ready(runtime, None, test_auth()).with_console_db(pool.clone()),
++            AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), test_auth())
++                .with_console_db(pool.clone()),
+         );
+         let token = async |scope: &str| {
+             let form = format!(
+@@ -386,6 +460,7 @@ mod tests {
+             ("", Some(json!({"harness_type":"nanocode"}))),
+             ("", None),
+             ("/events", None),
++            ("/transcript", None),
+             ("/messages", Some(message)),
+             ("/execute", Some(json!({"input_lines":[line.to_string()]}))),
+             ("/interrupt", Some(json!({}))),
+@@ -425,13 +500,352 @@ mod tests {
+         call(&read, slack, "/user-input", None, forbidden).await;
+         call(&write, slack, "", Some(&override_owner), forbidden).await;
+ 
+-        for change in ["stale", "revoked", "disabled"] {
++        let list = async |auth: &str, query: &str, expected: StatusCode| {
++            let request = Request::get(format!("/api/sessions?{query}"))
++                .header(header::AUTHORIZATION, format!("Bearer {auth}"))
++                .body(Body::empty())
++                .unwrap();
++            let response = app.clone().oneshot(request).await.unwrap();
++            assert_eq!(response.status(), expected, "{query}");
++            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
++            serde_json::from_slice::<Value>(&body).unwrap_or_default()
++        };
++        let all = "view=all_active";
++        list(&write, all, forbidden).await;
++        for query in [
++            "",
++            "view=bad",
++            "view=my",
++            "view=my&user_email=x",
++            "view=all_active&limit=101",
++            "view=all_active&cursor=bad",
++            "view=all_active&active_within_hours=0",
++            "view=all_active&active_within_hours=721",
++        ] {
++            list(&read, query, StatusCode::BAD_REQUEST).await;
++        }
++        assert_eq!(list(&read, all, ok).await["eligible_channel_count"], 1);
++        let db = store.pool();
++        let (user, keys) = discovery_channels(&pool, db, admin).await;
++        let my = "view=my&user_email=Reader%40example.org";
++        assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
++        sqlx::query("UPDATE api_clients SET allow_joined_public_slack_channels=true WHERE id=$1")
++            .bind(id)
++            .execute(&pool)
++            .await
++            .unwrap();
++        for denied in [
++            "slack:T12345678:D001:1.2",
++            "slack:T12345678:G001:1.2",
++            "slack:bot:T12345678:C001:1.2",
++            "wf:demo",
++            "mcp-subagent:demo",
++            "slack_dm:T12345678:U12345678",
++            "console_user:reader",
++            "api:acl_other:test",
++            "slack:T12345678:C001:1.2:extra",
++            "slack:T12345678:C001:99.2",
++        ] {
++            sqlx::query("INSERT INTO sessions(thread_key,harness_type,status,metadata,iron_control_principal)
++                         SELECT $1,'codex','idle',metadata,$2 FROM sessions WHERE thread_key=$3")
++                .bind(denied).bind(&channel).bind(&keys[0]).execute(db).await.unwrap();
++            call(&read, denied, "/transcript", None, forbidden).await;
++        }
++        let mine = list(&read, my, ok).await;
++        assert_eq!(mine["eligible_channel_count"], 5);
++        assert!(!mine.to_string().contains("PRIVATE"));
++        let rows = mine["sessions"].as_array().unwrap();
++        assert_eq!(rows.len(), 3);
++        for (key, relation) in keys
++            .iter()
++            .zip(["is_owner", "is_participant", "is_mentioned"])
++        {
++            let row = rows.iter().find(|s| s["thread_key"] == *key).unwrap();
++            assert_eq!(row["user_relation"][relation], true);
++        }
++        assert_eq!(
++            list(&read, all, ok).await["sessions"]
++                .as_array()
++                .unwrap()
++                .len(),
++            5
++        );
++        let page = list(&read, "view=all_active&limit=2", ok).await;
++        let next = list(
++            &read,
++            &format!(
++                "view=all_active&cursor={}",
++                page["next_cursor"].as_str().unwrap()
++            ),
++            ok,
++        )
++        .await;
++        assert_eq!(next["sessions"].as_array().unwrap().len(), 3);
++        let native = format!("api:{client}:test");
++        sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
++            .bind(json!({"client_metadata":{"user_email":"reader@example.org"}}))
++            .bind(&native)
++            .execute(db)
++            .await
++            .unwrap();
++        assert_eq!(
++            list(&read, my, ok).await["sessions"]
++                .as_array()
++                .unwrap()
++                .len(),
++            4
++        );
++        call(&read, &native, "/transcript", None, ok).await;
++        assert_eq!(
++            list(&read, "view=my&user_email=absent%40example.org", ok).await["sessions"],
++            json!([])
++        );
++        sqlx::query("UPDATE users SET status='disabled' WHERE id=$1")
++            .bind(user)
++            .execute(&pool)
++            .await
++            .unwrap();
++        assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
++        sqlx::query("UPDATE sessions SET metadata='{}' WHERE thread_key=$1")
++            .bind(&native)
++            .execute(db)
++            .await
++            .unwrap();
++        sqlx::query("UPDATE users SET status='active' WHERE id=$1")
++            .bind(user)
++            .execute(&pool)
++            .await
++            .unwrap();
++        sqlx::query(
++            "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
++                 VALUES ($1,'slack','T12345678','U22345678',now(),now())",
++        )
++        .bind(user)
++        .execute(&pool)
++        .await
++        .unwrap();
++        assert_eq!(list(&read, my, ok).await["sessions"], json!([]));
++        // An ambiguous Slack identity may still have a verified Console principal.
++        let reader: i64 = sqlx::query_scalar(
++            "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
++             VALUES ('console_user','console-user-reader',$1,$2,now(),now()) RETURNING id",
++        ).bind(user).bind(admin).fetch_one(&pool).await.unwrap();
++        sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
++            .bind(json!({"principal_id":centaur_console_db::oid("prn",reader)}))
++            .bind(&native)
++            .execute(db)
++            .await
++            .unwrap();
++        let owned = list(&read, my, ok).await;
++        assert_eq!(owned["sessions"].as_array().unwrap().len(), 1);
++        assert_eq!(owned["sessions"][0]["thread_key"], native);
++        let thread = &keys[1];
++        for bad in [
++            "/transcript?limit=201",
++            "/transcript?limit=0",
++            "/transcript?user_email=bad",
++        ] {
++            call(&read, thread, bad, None, StatusCode::BAD_REQUEST).await;
++        }
++        sqlx::query(
++            "UPDATE sessions SET updated_at=now()-interval '9 days',
++             created_at=now()-interval '9 days' WHERE thread_key=$1",
++        )
++        .bind(thread)
++        .execute(db)
++        .await
++        .unwrap();
++        sqlx::query(
++            "UPDATE session_messages SET created_at=now()-interval '9 days' WHERE thread_key=$1",
++        )
++        .bind(thread)
++        .execute(db)
++        .await
++        .unwrap();
++        assert_eq!(
++            list(&read, all, ok).await["sessions"]
++                .as_array()
++                .unwrap()
++                .len(),
++            4
++        );
++        sqlx::query(
++            "INSERT INTO session_executions(execution_id,thread_key,status,updated_at)
++                 VALUES ('exe_demo',$1,'running',now()-interval '9 days')",
++        )
++        .bind(thread)
++        .execute(db)
++        .await
++        .unwrap();
++        sqlx::query(
++            "INSERT INTO session_user_input_requests(request_id,thread_key,execution_id,questions)
++                 VALUES ('req_demo',$1,'exe_demo','[]')",
++        )
++        .bind(thread)
++        .execute(db)
++        .await
++        .unwrap();
++        assert_eq!(
++            list(&read, all, ok).await["sessions"]
++                .as_array()
++                .unwrap()
++                .len(),
++            5
++        );
++        let mut watermark = 0i64;
++        for (kind, phase, text) in [
++            ("agentMessage", "commentary", "PRIVATE"),
++            ("reasoning", "final_answer", "PRIVATE"),
++            ("agentMessage", "final_answer", "public answer"),
++            ("commandExecution", "final_answer", "PRIVATE"),
++        ] {
++            let line = json!({"method":"item/completed","params":{"item":{"type":kind,"phase":phase,"text":text}}});
++            watermark = sqlx::query_scalar(
++                "INSERT INTO session_events(thread_key,execution_id,event_type,payload)
++                 VALUES ($1,'exe_demo','session.output.line',$2) RETURNING event_id",
++            )
++            .bind(thread)
++            .bind(json!(line.to_string()))
++            .fetch_one(db)
++            .await
++            .unwrap();
++        }
++        let history = async |suffix: &str| {
++            let resp = call(&read, thread, suffix, None, ok).await;
++            serde_json::from_slice::<Value>(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
++                .unwrap()
++        };
++        let transcript = history("/transcript").await;
++        assert_eq!(transcript["last_event_id"], watermark);
++        assert_eq!(transcript["session"]["status"], "waiting_input");
++        assert_eq!(transcript["messages"].as_array().unwrap().len(), 2);
++        assert_eq!(transcript["messages"][1]["text"], "public answer");
++        assert!(!transcript.to_string().contains("PRIVATE"));
++        let next_id: i64 = sqlx::query_scalar(
++            "INSERT INTO session_events(thread_key,execution_id,event_type,payload)
++            VALUES ($1,'exe_demo','session.execution_completed','{}') RETURNING event_id",
++        )
++        .bind(thread)
++        .fetch_one(db)
++        .await
++        .unwrap();
++        let mut resumed = call(
++            &read,
++            thread,
++            &format!("/events?after_event_id={watermark}"),
++            None,
++            ok,
++        )
++        .await
++        .into_body()
++        .into_data_stream();
++        let first = tokio::time::timeout(std::time::Duration::from_secs(5), resumed.next())
++            .await
++            .unwrap()
++            .unwrap()
++            .unwrap();
++        assert!(String::from_utf8_lossy(&first).contains(&format!("id: {next_id}")));
++        drop(resumed);
++        let page = history("/transcript?limit=1").await;
++        assert_eq!(page["has_more"], true);
++        let prev = history(&format!(
++            "/transcript?before={}",
++            page["next_cursor"].as_str().unwrap()
++        ))
++        .await;
++        assert_eq!(prev["messages"][0]["text"], "hello");
++        sqlx::query(r#"INSERT INTO session_messages(message_id,thread_key,role,parts,metadata)
++                 VALUES ('reply',$1,'assistant','[{"type":"text","text":"public answer"}]','{"execution_id":"exe_demo"}')"#,
++            )
++            .bind(thread)
++            .execute(db)
++            .await
++            .unwrap();
++        assert_eq!(
++            history("/transcript").await["messages"]
++                .as_array()
++                .unwrap()
++                .len(),
++            2
++        );
++        // The terminal result survives retention of raw output lines.
++        sqlx::query(
++            "INSERT INTO session_events(thread_key,event_type,payload)
++                     VALUES ($1,'session.execution_completed',$2)",
++        )
++        .bind(thread)
++        .bind(json!({"result_text":"terminal answer","tool_output":"PRIVATE"}))
++        .execute(db)
++        .await
++        .unwrap();
++        let terminal = history("/transcript").await;
++        assert_eq!(terminal["messages"][2]["text"], "terminal answer");
++        assert!(!terminal.to_string().contains("PRIVATE"));
++        sqlx::query("UPDATE api_clients SET excluded_channel_ids=ARRAY['C002'] WHERE id=$1")
++            .bind(id)
++            .execute(&pool)
++            .await
++            .unwrap();
++        for suffix in ["", "/transcript", "/events"] {
++            call(&read, thread, suffix, None, forbidden).await;
++        }
++        call(&write, thread, "/execute", Some(&json!({})), forbidden).await;
++        assert_eq!(list(&read, all, ok).await["eligible_channel_count"], 4);
++        sqlx::query("UPDATE api_clients SET allow_joined_public_slack_channels=false WHERE id=$1")
++            .bind(id)
++            .execute(&pool)
++            .await
++            .unwrap();
++        let role: i64 = sqlx::query_scalar(
++            "INSERT INTO roles(name,created_by_id,created_at,updated_at)
++                 VALUES ('CoMpLiAnCe',$1,now(),now()) RETURNING id",
++        )
++        .bind(admin)
++        .fetch_one(&pool)
++        .await
++        .unwrap();
++        for change in [
++            "private", "role", "role_id", "archived", "shared", "unjoined", "inactive", "stale",
++            "revoked", "disabled",
++        ] {
+             let mut stream = call(&read, slack, "/events", None, ok)
+                 .await
+                 .into_body()
+                 .into_data_stream();
+             assert_eq!(stream.next().await.unwrap().unwrap(), "data: ready\n\n");
+-            if change == "stale" {
++            if matches!(change, "role" | "role_id") {
++                if change == "role_id" {
++                    sqlx::query(
++                        "UPDATE roles SET name='other', foreign_id='COMPLIANCE' WHERE id=$1",
++                    )
++                    .bind(role)
++                    .execute(&pool)
++                    .await
++                    .unwrap();
++                }
++                sqlx::query(
++                    "INSERT INTO principal_roles(principal_id,role_id,created_at,updated_at)
++                     SELECT id,$1,now(),now() FROM principals
++                     WHERE foreign_id='slack-channel-t123-c-general'",
++                )
++                .bind(role)
++                .execute(&pool)
++                .await
++                .unwrap();
++            } else if matches!(
++                change,
++                "private" | "archived" | "shared" | "unjoined" | "inactive"
++            ) {
++                sqlx::query(
++                    "UPDATE slack_bot_channels SET private=$1='private', archived=$1='archived',
++                     ext_shared=$1='shared', is_member=$1<>'unjoined', active=$1<>'inactive'
++                     WHERE team_id='T123' AND channel_id='C_GENERAL'",
++                )
++                .bind(change)
++                .execute(&pool)
++                .await
++                .unwrap();
++            } else if change == "stale" {
+                 sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now()-interval '16 minutes' WHERE team_id='T123' AND channel_id='C_GENERAL'")
+                     .execute(&pool).await.unwrap();
+                 call(&read, slack, "", None, forbidden).await;
+@@ -439,11 +853,27 @@ mod tests {
+             } else if change == "disabled" {
+                 set_api_client_disabled(&pool, id, true).await.unwrap();
+             } else {
+-                update_api_client(&pool, id, None, None, Some(&[]))
+-                    .await
+-                    .unwrap();
++                update_api_client(
++                    &pool,
++                    id,
++                    None,
++                    None,
++                    ChannelPolicy {
++                        prefixes: Some(&[]),
++                        ..Default::default()
++                    },
++                )
++                .await
++                .unwrap();
+                 call(&read, slack, "", None, forbidden).await;
+             }
++            if change != "disabled" {
++                for suffix in ["", "/events", "/transcript"] {
++                    call(&read, slack, suffix, None, forbidden).await;
++                }
++                call(&write, slack, "/interrupt", Some(&json!({})), forbidden).await;
++                assert_eq!(list(&read, all, ok).await["sessions"], json!([]));
++            }
+             let end = tokio::time::timeout(
+                 std::time::Duration::from_secs(5),
+                 stream.collect::<Vec<_>>(),
+@@ -454,13 +884,31 @@ mod tests {
+             assert!(
+                 String::from_utf8_lossy(end[0].as_ref().unwrap()).contains("session.stream_error")
+             );
+-            if change == "stale" {
+-                sqlx::query("UPDATE slack_bot_channels SET last_seen_at=now() WHERE team_id='T123' AND channel_id='C_GENERAL'")
+-                    .execute(&pool).await.unwrap();
+-            }
+-            update_api_client(&pool, id, None, None, Some(&prefixes))
++            sqlx::query("DELETE FROM principal_roles WHERE role_id=$1")
++                .bind(role)
++                .execute(&pool)
+                 .await
+                 .unwrap();
++            sqlx::query(
++                "UPDATE slack_bot_channels SET private=false, archived=false, ext_shared=false,
++                         is_member=true, active=true, last_seen_at=now()
++                         WHERE team_id='T123' AND channel_id='C_GENERAL'",
++            )
++            .execute(&pool)
++            .await
++            .unwrap();
++            update_api_client(
++                &pool,
++                id,
++                None,
++                None,
++                ChannelPolicy {
++                    prefixes: Some(&prefixes),
++                    ..Default::default()
++                },
++            )
++            .await
++            .unwrap();
+         }
+         server.abort();
+         set_api_client_disabled(&pool, id, false).await.unwrap();
+@@ -469,6 +917,8 @@ mod tests {
+             .await
+             .unwrap();
+         call(&read, slack, "", None, forbidden).await;
++        call(&read, slack, "/transcript", None, forbidden).await;
++        assert_eq!(list(&read, all, ok).await["sessions"], json!([]));
+         call(&write, slack, "/execute", Some(&json!({})), forbidden).await;
+         store
+             .set_iron_control_principal(&key, Some(&channel))
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 9f2441ddb86652231f2630f4d38c84d8c3be9c71..c4e670ecb1068fa60e621faed2f3f994321cfc3f 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -298,6 +298,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+     // so a route cannot be added without one.
+     use crate::console::guard::GuardedRoutes;
+     let protected = GuardedRoutes::new(state.clone())
++        .methods(
++            "/api/sessions",
++            get(crate::session_reads::list),
++            [(Method::GET, Capability::SessionsRead)],
++        )
++        .methods(
++            "/api/session/{thread_key}/transcript",
++            get(crate::session_reads::transcript),
++            [(Method::GET, Capability::SessionsRead)],
++        )
+         .methods(
+             "/api/session/{thread_key}",
+             post(create_or_get_session).get(get_session_context),
+@@ -566,6 +576,9 @@ pub(crate) async fn authorize_api_client_session(
+     thread_key: Option<&ThreadKey>,
+ ) -> Result<Option<ChannelPrincipal>, ApiError> {
+     let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
++    if route == "/api/sessions" && method == Method::GET {
++        return Ok(None);
++    }
+     let key = thread_key.ok_or_else(denied)?;
+     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
+         return Ok(None);
+@@ -575,6 +588,7 @@ pub(crate) async fn authorize_api_client_session(
+         "/api/session/{thread_key}/messages"
+         | "/api/session/{thread_key}/execute"
+         | "/api/session/{thread_key}/interrupt"
++        | "/api/session/{thread_key}/transcript"
+         | "/api/session/{thread_key}/events" => false,
+         _ => return Err(denied()),
+     };
+@@ -678,7 +692,7 @@ async fn create_or_get_session(
+                         .to_owned(),
+                 ));
+             }
+-            let principal = if let Some(Extension(ChannelPrincipal(principal))) = channel {
++            let principal = if let Some(Extension(ChannelPrincipal { principal, .. })) = channel {
+                 if request.principal.is_some() {
+                     return Err(ApiError::Forbidden(
+                         "Slack channels have a fixed principal".into(),
+diff --git a/crates/centaur-api-server/src/session_reads/mod.rs b/crates/centaur-api-server/src/session_reads/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe9842a96c8de3871128ec9e819ef622e4871dca
+--- /dev/null
++++ b/crates/centaur-api-server/src/session_reads/mod.rs
+@@ -0,0 +1,301 @@
++//! Read-only machine client discovery and public session history.
++use axum::{
++    Extension, Json,
++    extract::{Path, Query, State},
++};
++use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
++use centaur_console_db::{SessionReader, oid, session_reader, validation::rules::matches};
++use centaur_session_core::public_user_message_metadata;
++use serde::Deserialize;
++use serde_json::{Value, json};
++use sqlx::{PgConnection, Row, postgres::PgRow};
++use time::{OffsetDateTime, format_description::well_known::Rfc3339};
++
++use crate::{
++    ApiError, AppState,
++    api_clients::{ApiClientContext, ChannelPrincipal},
++};
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct ListQuery {
++    view: String,
++    user_email: Option<String>,
++    limit: Option<u32>,
++    cursor: Option<String>,
++    active_within_hours: Option<i32>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct TranscriptQuery {
++    limit: Option<u32>,
++    #[serde(alias = "before_id")]
++    before: Option<String>,
++    user_email: Option<String>,
++}
++
++fn invalid() -> ApiError {
++    ApiError::BadRequest("invalid session query".into())
++}
++
++fn require_client(
++    client: Option<Extension<ApiClientContext>>,
++) -> Result<ApiClientContext, ApiError> {
++    client
++        .map(|Extension(c)| c)
++        .ok_or_else(|| ApiError::Forbidden("API client required".into()))
++}
++
++fn author(fields: &Value) -> Value {
++    let fields = public_user_message_metadata(fields);
++    let display = fields
++        .get("slack_display_name")
++        .or_else(|| fields.get("user_name"));
++    let user = fields.get("slack_user_id");
++    let principal = fields.get("principal_id");
++    if display.is_none() && user.is_none() && principal.is_none() {
++        return Value::Null;
++    }
++    json!({"display_name": display, "slack_user_id": user, "principal_id": principal})
++}
++
++fn timestamp(row: &PgRow, key: &str) -> Result<String, ApiError> {
++    row.try_get::<OffsetDateTime, _>(key)?
++        .format(&Rfc3339)
++        .map_err(|e| ApiError::Internal(e.to_string()))
++}
++
++fn summary(row: PgRow) -> Result<Value, ApiError> {
++    let fields = |key: &str| {
++        row.try_get::<Option<Value>, _>(key)
++            .map(Option::unwrap_or_default)
++    };
++    let channel = fields("channel")?;
++    let participants = fields("participants")?;
++    let participants: Vec<_> = participants
++        .as_array()
++        .into_iter()
++        .flatten()
++        .map(author)
++        .filter(|a| !a.is_null())
++        .collect();
++    Ok(json!({
++        "thread_key": row.try_get::<String, _>("thread_key")?,
++        "title": row.try_get::<Option<String>, _>("title")?,
++        "source": if channel.is_null() { "api" } else { "slack_channel" },
++        "channel": channel,
++        "status": row.try_get::<String, _>("status")?,
++        "owner": author(&fields("owner")?),
++        "participants": participants,
++        "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
++        "active_turn_owner": author(&fields("active_turn_owner")?),
++        "last_activity_at": timestamp(&row,"last_activity_at")?,
++        "created_at": timestamp(&row,"created_at")?,
++        "message_count": row.try_get::<i64, _>("message_count")?,
++        "preview": row.try_get::<Option<String>, _>("preview")?,
++        "user_relation": {
++            "is_owner": row.try_get::<bool, _>("is_owner")?,
++            "is_participant": row.try_get::<bool, _>("is_participant")?,
++            "is_mentioned": row.try_get::<bool, _>("is_mentioned")?,
++        }
++    }))
++}
++
++async fn reader(state: &AppState, email: Option<&str>) -> Result<SessionReader, ApiError> {
++    let Some(email) = email.map(str::trim) else {
++        return Ok(SessionReader::default());
++    };
++    if !matches(
++        r"\A[A-Za-z0-9_+%'-]+(?:\.[A-Za-z0-9_+%'-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+\z",
++        email,
++    ) {
++        return Err(invalid());
++    }
++    Ok(session_reader(&state.console_db()?, email).await?)
++}
++
++async fn summaries(
++    conn: &mut PgConnection,
++    user: SessionReader,
++    client: &ApiClientContext,
++    channels: &[ChannelPrincipal],
++    key: Option<&str>,
++    query: &ListQuery,
++    limit: u32,
++) -> Result<Vec<Value>, ApiError> {
++    let principals: Vec<_> = user
++        .principal_id
++        .map(|id| oid("prn", id))
++        .into_iter()
++        .chain(user.foreign_id)
++        .collect();
++    let grants = Value::Object(
++        channels
++            .iter()
++            .map(|c| (c.principal.clone(), c.channel.clone()))
++            .collect(),
++    );
++    let cursor = query
++        .cursor
++        .as_ref()
++        .map(|s| {
++            let bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| invalid())?;
++            let (date, key): (String, String) =
++                serde_json::from_slice(&bytes).map_err(|_| invalid())?;
++            Ok::<_, ApiError>((
++                OffsetDateTime::parse(&date, &Rfc3339).map_err(|_| invalid())?,
++                key,
++            ))
++        })
++        .transpose()?;
++    let (date, after) = cursor.unzip();
++    sqlx::query(concat!(
++        include_str!("public_messages.sql"),
++        include_str!("summaries.sql")
++    ))
++    .bind(grants)
++    .bind(client.thread_key_prefix())
++    .bind(key)
++    .bind(&query.view)
++    .bind(user.team_id)
++    .bind(user.subject)
++    .bind(principals)
++    .bind(user.email)
++    .bind(query.active_within_hours.unwrap_or(168))
++    .bind(date)
++    .bind(after)
++    .bind(i64::from(limit))
++    .fetch_all(conn)
++    .await?
++    .into_iter()
++    .map(summary)
++    .collect()
++}
++
++pub(crate) async fn list(
++    State(state): State<AppState>,
++    client: Option<Extension<ApiClientContext>>,
++    Query(query): Query<ListQuery>,
++) -> Result<Json<Value>, ApiError> {
++    let client = require_client(client)?;
++    let limit = query.limit.unwrap_or(50);
++    if !(1..=100).contains(&limit)
++        || !(1..=720).contains(&query.active_within_hours.unwrap_or(168))
++        || !matches!(query.view.as_str(), "my" | "all_active")
++        || (query.view == "my" && query.user_email.is_none())
++    {
++        return Err(invalid());
++    }
++    let user = reader(&state, query.user_email.as_deref()).await?;
++    let channels = client.channels(&state.console_db()?, None).await?;
++    let mut rows = summaries(
++        &mut *state.pool()?.acquire().await?,
++        user,
++        &client,
++        &channels,
++        None,
++        &query,
++        limit + 1,
++    )
++    .await?;
++    let next = if rows.len() > limit as usize {
++        rows.pop();
++        let last = &rows[limit as usize - 1];
++        Some(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(
++            &last["last_activity_at"],
++            &last["thread_key"],
++        ))?))
++    } else {
++        None
++    };
++    Ok(Json(json!({
++        "view": query.view,
++        "eligible_channel_count": channels.len(),
++        "sessions": rows,
++        "next_cursor": next,
++    })))
++}
++
++pub(crate) async fn transcript(
++    State(state): State<AppState>,
++    client: Option<Extension<ApiClientContext>>,
++    channel: Option<Extension<ChannelPrincipal>>,
++    Path(key): Path<String>,
++    Query(query): Query<TranscriptQuery>,
++) -> Result<Json<Value>, ApiError> {
++    let client = require_client(client)?;
++    let limit = query.limit.unwrap_or(100);
++    if !(1..=200).contains(&limit) {
++        return Err(invalid());
++    }
++    let user = reader(&state, query.user_email.as_deref()).await?;
++    let channels = channel.map(|Extension(c)| c);
++    let filter = ListQuery {
++        view: "single".into(),
++        user_email: None,
++        limit: None,
++        cursor: None,
++        active_within_hours: None,
++    };
++    let mut tx = state.pool()?.begin().await?;
++    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
++        .execute(&mut *tx)
++        .await?;
++    let session = summaries(
++        &mut tx,
++        user,
++        &client,
++        channels.as_slice(),
++        Some(&key),
++        &filter,
++        1,
++    )
++    .await?
++    .pop()
++    .ok_or_else(|| ApiError::NotFound("session not found".into()))?;
++    let watermark: i64 = sqlx::query_scalar(
++        "SELECT coalesce(max(event_id),0) FROM session_events WHERE thread_key=$1",
++    )
++    .bind(&key)
++    .fetch_one(&mut *tx)
++    .await?;
++    let mut rows = sqlx::query(concat!(
++        include_str!("public_messages.sql"),
++        include_str!("transcript.sql")
++    ))
++    .bind(key)
++    .bind(query.before)
++    .bind(i64::from(limit) + 1)
++    .fetch_all(&mut *tx)
++    .await?;
++    tx.commit().await?;
++    let more = rows.len() > limit as usize;
++    rows.truncate(limit as usize);
++    let mut messages = Vec::new();
++    for row in rows.into_iter().rev() {
++        let metadata: Value = row.try_get("metadata")?;
++        let role: &str = row.try_get("role")?;
++        let slack_ts = metadata["slack_ts"]
++            .as_str()
++            .or_else(|| metadata["message_id"].as_str())
++            .filter(|s| matches(r"\A[0-9]+\.[0-9]+\z", s));
++        messages.push(json!({
++            "id": row.try_get::<String, _>("id")?,
++            "role": role,
++            "author": if role == "user" { author(&metadata) } else { Value::Null },
++            "text": row.try_get::<String, _>("body")?,
++            "created_at": timestamp(&row,"created_at")?,
++            "slack_ts": slack_ts,
++            "execution_id": row.try_get::<Option<String>, _>("execution_id")?,
++        }));
++    }
++    let next = more.then(|| &messages[0]["id"]);
++    Ok(Json(json!({
++        "session": session,
++        "messages": messages,
++        "last_event_id": watermark,
++        "has_more": more,
++        "next_cursor": next,
++    })))
++}
+diff --git a/crates/centaur-api-server/src/session_reads/public_messages.sql b/crates/centaur-api-server/src/session_reads/public_messages.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..e898f855e545c904d6de962a83777a69fcc6ec56
+--- /dev/null
++++ b/crates/centaur-api-server/src/session_reads/public_messages.sql
+@@ -0,0 +1,12 @@
++-- Shared by previews, mention matching and history. Slackbot stores its
++-- generated requester instructions in a separate text part before the post.
++WITH public_messages AS NOT MATERIALIZED (
++    SELECT thread_key, message_id AS id, role, metadata, created_at,
++           metadata->>'execution_id' AS execution_id,
++           (SELECT string_agg(part->>'text', E'\n' ORDER BY pos)
++              FROM jsonb_array_elements(parts) WITH ORDINALITY t(part,pos)
++             WHERE part->>'type'='text' AND jsonb_typeof(part->'text')='string'
++               AND NOT starts_with(part->>'text', '# Requester Context')) AS body
++    FROM session_messages
++    WHERE role='user' OR (role='assistant' AND coalesce(metadata->>'phase','final_answer')='final_answer')
++),
+diff --git a/crates/centaur-api-server/src/session_reads/summaries.sql b/crates/centaur-api-server/src/session_reads/summaries.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..1af27da2e0cb8fa5ccb2b42c139f438f2fd553a2
+--- /dev/null
++++ b/crates/centaur-api-server/src/session_reads/summaries.sql
+@@ -0,0 +1,77 @@
++-- $1 maps canonical principal OIDs to eligible channels. Match the entire
++-- Slack key as well as the binding. Native keys use a literal prefix.
++scoped AS (
++    SELECT s.thread_key, s.title, s.created_at, s.updated_at,
++           CASE WHEN NOT starts_with(s.thread_key, $2) THEN $1::jsonb -> s.iron_control_principal END AS channel,
++           CASE WHEN starts_with(s.thread_key, $2) THEN
++               coalesce(s.metadata->'client_metadata', s.metadata)
++               ELSE s.metadata END AS metadata
++    FROM sessions s
++    WHERE ($3::text IS NULL OR s.thread_key = $3)
++      AND ((starts_with(s.thread_key, $2) AND s.thread_key <> $2 AND $4 <> 'all_active')
++        OR (s.thread_key ~ '^slack:T[A-Z0-9]+:C[A-Z0-9_]+:[0-9]+\.[0-9]+$'
++            AND ($1 -> s.iron_control_principal ->> 'team_id') = split_part(s.thread_key, ':', 2)
++            AND ($1 -> s.iron_control_principal ->> 'channel_id') = split_part(s.thread_key, ':', 3)))
++), activity AS (
++    SELECT s.*, e.execution_id, e.status, e.metadata AS turn_owner,
++           e.status IN ('running','queued','waiting_input') AS active,
++           greatest(s.updated_at, e.updated_at,
++               (SELECT max(created_at) FROM session_messages WHERE thread_key=s.thread_key),
++               (SELECT created_at FROM session_events WHERE thread_key=s.thread_key ORDER BY event_id DESC LIMIT 1)
++           ) AS last_activity_at,
++           CASE WHEN s.metadata ?| ARRAY['slack_user_id','principal_id','user_email','owner_email']
++                THEN s.metadata ELSE coalesce(s.metadata->'owner',
++                 (SELECT metadata FROM session_messages WHERE thread_key=s.thread_key AND role='user'
++                  ORDER BY created_at, message_id LIMIT 1)) END AS owner,
++           CASE WHEN s.channel->>'team_id' = $5 THEN $6::text END AS slack_id
++    FROM scoped s
++    LEFT JOIN LATERAL (
++        SELECT execution_id,status,metadata,updated_at FROM session_executions
++        WHERE thread_key=s.thread_key
++        ORDER BY (status IN ('running','queued','waiting_input')) DESC, created_at DESC, execution_id DESC LIMIT 1
++    ) e ON true
++), related AS (
++    SELECT a.*,
++        ((owner->>'slack_user_id'=slack_id AND coalesce(owner->>'slack_team_id',$5)=$5)
++          OR owner->>'principal_id'=ANY($7)
++          OR (channel IS NULL AND lower(trim(coalesce(owner->>'user_email', owner->>'owner_email', owner->>'email')))=$8)
++        ) IS TRUE AS is_owner,
++        EXISTS (SELECT FROM session_messages m WHERE m.thread_key=a.thread_key AND role='user'
++            AND ((m.metadata->>'slack_user_id'=slack_id AND coalesce(m.metadata->>'slack_team_id',$5)=$5)
++                 OR m.metadata->>'principal_id'=ANY($7))) AS is_participant,
++        slack_id IS NOT NULL AND EXISTS (
++            SELECT FROM public_messages m
++            WHERE m.thread_key=a.thread_key AND strpos(m.body,'<@'||slack_id||'>')>0
++        ) AS is_mentioned
++    FROM activity a
++    WHERE ($4 <> 'all_active' OR active OR last_activity_at >= now()-make_interval(hours=>$9))
++      AND ($10::timestamptz IS NULL OR (last_activity_at,thread_key)<($10,$11))
++), page AS MATERIALIZED (
++    SELECT * FROM related
++    WHERE $4 <> 'my' OR is_owner OR is_participant OR is_mentioned
++    ORDER BY last_activity_at DESC,thread_key DESC LIMIT $12
++)
++SELECT p.thread_key,p.title,p.created_at,p.channel,p.owner,p.last_activity_at,
++       p.is_owner,p.is_participant,p.is_mentioned,
++       CASE WHEN active THEN execution_id END active_execution_id,
++       CASE WHEN active THEN turn_owner END active_turn_owner,
++       CASE WHEN active AND EXISTS (
++             SELECT FROM session_user_input_requests r WHERE r.thread_key=p.thread_key
++               AND r.execution_id=p.execution_id AND r.status='pending') THEN 'waiting_input'
++            WHEN active OR status='failed' THEN status
++            WHEN status IN ('cancelled','interrupted') THEN 'interrupted'
++            ELSE 'idle' END AS status,
++       m.message_count,m.participants,
++       (SELECT left(body,240) FROM public_messages m
++        WHERE m.thread_key=p.thread_key AND body <> ''
++        ORDER BY created_at DESC,id DESC LIMIT 1) preview
++FROM page p
++CROSS JOIN LATERAL (
++    SELECT count(*) AS message_count,
++           jsonb_agg(DISTINCT jsonb_build_object(
++              'slack_user_id',metadata->'slack_user_id','principal_id',metadata->'principal_id',
++              'slack_display_name',metadata->'slack_display_name','user_name',metadata->'user_name'
++           )) FILTER (WHERE role='user') participants
++    FROM public_messages WHERE thread_key=p.thread_key
++) m
++ORDER BY last_activity_at DESC,thread_key DESC
+diff --git a/crates/centaur-api-server/src/session_reads/transcript.sql b/crates/centaur-api-server/src/session_reads/transcript.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..d31afadca76193c59a8b96058a61bd32b88152cc
+--- /dev/null
++++ b/crates/centaur-api-server/src/session_reads/transcript.sql
+@@ -0,0 +1,44 @@
++-- A raw harness line can be arbitrary text. Only completed assistant
++-- messages are public. Never use the line itself as a fallback.
++stored AS MATERIALIZED (
++    SELECT id, role, metadata, created_at, execution_id, body
++    FROM public_messages WHERE thread_key=$1 AND body <> ''
++), lines AS (
++    SELECT event_id, execution_id, created_at,
++           CASE WHEN jsonb_typeof(payload)='string' THEN payload #>> '{}'
++                WHEN event_type='harness.stdout' AND NOT (payload ?| ARRAY['type','method'])
++                    THEN payload->>'line'
++                ELSE payload::text END AS line
++    FROM session_events
++    WHERE thread_key=$1 AND event_type IN ('session.output.line','harness.stdout')
++), decoded AS MATERIALIZED (
++    SELECT event_id, execution_id, created_at,
++           CASE WHEN pg_input_is_valid(line,'jsonb') THEN line::jsonb END AS wire
++    FROM lines WHERE line LIKE '%agentMessage%' OR line LIKE '%agent_message%'
++), items AS (
++    SELECT event_id, execution_id, created_at, coalesce(wire#>'{params,item}',wire->'item') item
++    FROM decoded WHERE wire->>'method'='item/completed' OR wire->>'type'='item.completed'
++), answers AS (
++    SELECT event_id, execution_id, created_at, item->>'text' AS body
++    FROM items WHERE item->>'type' IN ('agentMessage','agent_message')
++      AND coalesce(item->>'phase','final_answer') IN ('final_answer','answer')
++      AND jsonb_typeof(item->'text')='string'
++    UNION ALL
++    -- The terminal result can outlive the corresponding stdout lines.
++    SELECT event_id, execution_id, created_at, payload->>'result_text'
++    FROM session_events WHERE thread_key=$1 AND event_type='session.execution_completed'
++      AND jsonb_typeof(payload->'result_text')='string'
++), replies AS (
++    SELECT DISTINCT ON (coalesce(execution_id,event_id::text),body) *
++    FROM answers ORDER BY coalesce(execution_id,event_id::text),body,event_id
++), messages AS (
++    SELECT * FROM stored
++    UNION ALL
++    SELECT 'event:'||event_id,'assistant','{}',created_at,execution_id,body
++    FROM replies r WHERE NOT EXISTS (
++        SELECT FROM stored s WHERE s.role='assistant' AND s.body=r.body
++          AND (s.execution_id IS NULL OR s.execution_id=r.execution_id))
++)
++SELECT * FROM messages WHERE body <> ''
++  AND ($2::text IS NULL OR (created_at,id)<(SELECT created_at,id FROM messages WHERE id=$2))
++ORDER BY created_at DESC,id DESC LIMIT $3
+diff --git a/crates/centaur-api-server/src/slack_proxy/catalog.rs b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+index f15b727d014f908cf47fe91619e7a12dc795a509..f4dfb775da5285590452b3236518f2824dc5d60e 100644
+--- a/crates/centaur-api-server/src/slack_proxy/catalog.rs
++++ b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+@@ -176,7 +176,10 @@ async fn sync_channels(pool: &PgPool, config: &SlackFileProxyConfig) -> Result<u
+         rows => rows,
+     }
+     .map_err(|failure| ApiError::Internal(failure.to_string()))?;
+-    let mut channels: Vec<RemoteChannel> = rows.iter().filter_map(parse_channel).collect();
++    let mut channels: Vec<RemoteChannel> = rows
++        .iter()
++        .filter_map(|row| parse_channel(row, &identity.team_id))
++        .collect();
+     channels.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
+     slack_bot_channels::replace_catalog(pool, &identity, &channels).await?;
+     Ok(channels.len())
+@@ -259,7 +262,7 @@ async fn pages(
+ }
+ 
+ /// A named channel with a `C`/`G` ID.
+-fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
++fn parse_channel(channel: &Value, team: &str) -> Option<RemoteChannel> {
+     let text = |key: &str| {
+         channel
+             .get(key)
+@@ -271,7 +274,32 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
+     if !(id.starts_with('C') || id.starts_with('G')) {
+         return None;
+     }
++    let internal = id.starts_with('C')
++        && channel.get("is_private") == Some(&Value::Bool(false))
++        && channel.get("is_channel").is_none_or(|v| v == true)
++        && [
++            "is_im",
++            "is_mpim",
++            "is_group",
++            "is_ext_shared",
++            "is_shared",
++            "is_org_shared",
++            "is_pending_ext_shared",
++        ]
++        .iter()
++        .all(|field| channel.get(field).is_none_or(|v| v == false))
++        && channel.get("context_team_id").is_none_or(|v| v == team)
++        && ["shared_team_ids", "internal_team_ids"]
++            .iter()
++            .all(|field| {
++                channel.get(field).is_none_or(|v| {
++                    v.as_array()
++                        .is_some_and(|ids| ids.iter().all(|id| id == team))
++                })
++            });
+     Some(RemoteChannel {
++        is_member: channel.get("is_member") == Some(&Value::Bool(true)),
++        ext_shared: !internal,
+         id: id.to_owned(),
+         name: name.to_owned(),
+         private: channel.get("is_private") != Some(&Value::Bool(false))
+@@ -310,9 +338,47 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn catalog_requires_positive_membership_and_internal_channel_evidence() {
++        let good = json!({"id":"C1","name":"demo","is_private":false,"is_member":true,"context_team_id":"T1","shared_team_ids":["T1"],"internal_team_ids":["T1"]});
++        let parse = |row: &Value| parse_channel(row, "T1").unwrap();
++        assert!(parse(&good).is_member && !parse(&good).ext_shared);
++        for field in [
++            "is_private",
++            "is_im",
++            "is_mpim",
++            "is_group",
++            "is_ext_shared",
++            "is_shared",
++            "is_org_shared",
++            "is_pending_ext_shared",
++        ] {
++            let mut bad = good.clone();
++            bad[field] = json!(true);
++            assert!(parse(&bad).ext_shared, "{field}");
++        }
++        for (field, value) in [
++            ("id", json!("G1")),
++            ("is_channel", json!(false)),
++            ("context_team_id", json!("T2")),
++            ("shared_team_ids", json!(["T1", "T2"])),
++            ("internal_team_ids", json!(["T2"])),
++            ("shared_team_ids", Value::Null),
++        ] {
++            let mut bad = good.clone();
++            bad[field] = value;
++            assert!(parse(&bad).ext_shared, "{field}");
++        }
++        assert!(!parse(&json!({"id":"C1","name":"demo","is_member":"true"})).is_member);
++    }
++
++    fn parse(row: &Value) -> Option<RemoteChannel> {
++        parse_channel(row, "T1")
++    }
++
+     #[test]
+     fn parses_only_named_channels() {
+-        let channel = parse_channel(&json!({
++        let channel = parse(&json!({
+             "id": "C1", "name": "general", "name_normalized": "General",
+             "is_private": true, "is_archived": false
+         }))
+@@ -324,30 +390,28 @@ mod tests {
+                 name: "General".to_owned(),
+                 private: true,
+                 archived: false,
++                is_member: false,
++                ext_shared: true,
+             }
+         );
+         let legacy = json!({"id": "G2", "name": "legacy", "name_normalized": ""});
+-        assert_eq!(parse_channel(&legacy).unwrap().name, "legacy");
+-        let mpim =
+-            parse_channel(&json!({"id": "G5", "name": "mpdm-a--b-1", "is_mpim": true})).unwrap();
++        assert_eq!(parse(&legacy).unwrap().name, "legacy");
++        let mpim = parse(&json!({"id": "G5", "name": "mpdm-a--b-1", "is_mpim": true})).unwrap();
+         assert!(mpim.private);
+-        assert!(parse_channel(&json!({"id": "D3", "name": "dm"})).is_none());
+-        assert!(parse_channel(&json!({"id": "C4"})).is_none());
++        assert!(parse(&json!({"id": "D3", "name": "dm"})).is_none());
++        assert!(parse(&json!({"id": "C4"})).is_none());
+     }
+ 
+     #[test]
+     fn only_explicit_false_marks_a_channel_public() {
+         let mut channel = json!({"id": "C1", "name": "general"});
+-        assert!(parse_channel(&channel).unwrap().private);
++        assert!(parse(&channel).unwrap().private);
+         for flag in [Value::Null, json!("false"), json!(true), json!(false)] {
+             channel["is_private"] = flag.clone();
+-            assert_eq!(
+-                parse_channel(&channel).unwrap().private,
+-                flag != json!(false)
+-            );
++            assert_eq!(parse(&channel).unwrap().private, flag != json!(false));
+         }
+         assert!(
+-            parse_channel(&json!({
++            parse(&json!({
+                 "id": "G5", "name": "mpdm-a--b-1", "is_private": false, "is_mpim": true
+             }))
+             .unwrap()
+@@ -383,7 +447,7 @@ mod tests {
+             "auth.test" => json!({"ok": true, "team_id": "T1", "user_id": "UBOT"}),
+             "conversations.list" if !form.contains_key("cursor") => {
+                 let mut channels = vec![
+-                    json!({"id": "C2", "name": "zeta", "is_private": false}),
++                    json!({"id": "C2", "name": "zeta", "is_private": false, "is_member": true}),
+                     json!({"id": "C4", "name": "malformed"}),
+                     json!({"id": "D9", "name": "direct"}),
+                 ];
+@@ -480,6 +544,13 @@ mod tests {
+ 
+         refresh(&pool, &config).await;
+ 
++        let verified: Vec<String> = sqlx::query_scalar(
++            "SELECT channel_id FROM slack_bot_channels WHERE is_member AND NOT ext_shared",
++        )
++        .fetch_all(&pool)
++        .await
++        .unwrap();
++        assert_eq!(verified, ["C2"]);
+         let rows: Vec<CatalogRow> = sqlx::query_as(
+             "SELECT channel_id, name, private, archived, active, member_user_ids, \
+                membership_error FROM slack_bot_channels ORDER BY channel_id",
+diff --git a/crates/centaur-console-db/migrations/0014_public_slack_api_client_discovery.sql b/crates/centaur-console-db/migrations/0014_public_slack_api_client_discovery.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..43b9279c6f6b1beb8f828e9237e95f7daf6d2e4f
+--- /dev/null
++++ b/crates/centaur-console-db/migrations/0014_public_slack_api_client_discovery.sql
+@@ -0,0 +1,8 @@
++ALTER TABLE slack_bot_channels
++    ADD COLUMN IF NOT EXISTS is_member BOOLEAN NOT NULL DEFAULT false,
++    ADD COLUMN IF NOT EXISTS ext_shared BOOLEAN NOT NULL DEFAULT true;
++
++ALTER TABLE api_clients
++    ADD COLUMN IF NOT EXISTS allow_joined_public_slack_channels BOOLEAN NOT NULL DEFAULT false,
++    ADD COLUMN IF NOT EXISTS excluded_channel_roles TEXT[] NOT NULL DEFAULT ARRAY['compliance']::TEXT[],
++    ADD COLUMN IF NOT EXISTS excluded_channel_ids TEXT[] NOT NULL DEFAULT '{}'::TEXT[];
+diff --git a/crates/centaur-console-db/src/api_clients.rs b/crates/centaur-console-db/src/api_clients.rs
+index 9c740bed9f5cf5518417d6263d5811cfc10b8f69..0df05069e647927500acdb7e7678e378bb37ea34 100644
+--- a/crates/centaur-console-db/src/api_clients.rs
++++ b/crates/centaur-console-db/src/api_clients.rs
+@@ -12,6 +12,10 @@ pub struct ApiClient {
+     pub secret_digest: String,
+     pub scopes: Vec<String>,
+     pub allowed_thread_prefixes: Vec<String>,
++    pub allow_joined_public_slack_channels: bool,
++    pub excluded_channel_roles: Vec<String>,
++    pub excluded_channel_ids: Vec<String>,
++
+     pub disabled: bool,
+ }
+ 
+@@ -34,28 +38,81 @@ pub fn validate_thread_prefixes(prefixes: &[String]) -> Result<()> {
+     Ok(())
+ }
+ 
+-/// Resolve only the canonical principal of an active public channel. A Slack
+-/// channel id alone cannot distinguish a public channel from a private one.
+-pub async fn api_client_channel_principal(
++#[derive(sqlx::FromRow)]
++pub struct ApiClientChannel {
++    pub team_id: String,
++    pub channel_id: String,
++    pub name: String,
++    pub principal_id: i64,
++    pub foreign_id: String,
++}
++
++/// Both single-thread authorization and discovery use this live grant.
++pub async fn api_client_channels(
+     pool: &PgPool,
+-    team: &str,
+-    channel: &str,
+-    foreign_id: &str,
+-) -> Result<Option<i64>> {
+-    Ok(sqlx::query_scalar(
+-        "SELECT p.id FROM principals p JOIN slack_bot_channels c \
+-         ON c.team_id = p.slack_team_id AND c.channel_id = p.slack_channel_id \
+-         WHERE c.team_id = $1 AND c.channel_id = $2 AND c.active AND NOT c.archived AND NOT c.private \
+-           AND c.last_seen_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
+-           AND p.kind = 'slack_channel' AND p.foreign_id = $3",
++    client_id: i64,
++    channel: Option<(&str, &str)>,
++) -> Result<Vec<ApiClientChannel>> {
++    let (team, channel) = channel.unzip();
++    Ok(sqlx::query_as(
++        "SELECT c.team_id,c.channel_id,c.name,p.id principal_id,p.foreign_id
++         FROM api_clients a JOIN slack_bot_channels c ON
++              a.allow_joined_public_slack_channels OR
++              ('slack:' || c.team_id || ':' || c.channel_id || ':') = ANY(a.allowed_thread_prefixes)
++         JOIN principals p ON c.team_id=p.slack_team_id AND c.channel_id=p.slack_channel_id
++         WHERE a.id=$1 AND a.disabled_at IS NULL
++           AND ($2::text IS NULL OR (c.team_id=$2 AND c.channel_id=$3))
++           AND c.channel_id LIKE 'C%' AND c.active AND NOT c.archived AND NOT c.private
++           AND c.is_member AND NOT c.ext_shared
++           AND c.last_seen_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes'
++           AND c.channel_id <> ALL(a.excluded_channel_ids)
++           AND p.kind='slack_channel' AND p.foreign_id IS NOT NULL
++           AND NOT EXISTS (SELECT FROM principal_roles pr JOIN roles r ON r.id=pr.role_id
++                WHERE pr.principal_id=p.id AND
++                  (lower(coalesce(r.foreign_id,''))=ANY(a.excluded_channel_roles)
++                   OR lower(coalesce(r.name,''))=ANY(a.excluded_channel_roles)))",
+     )
++    .bind(client_id)
+     .bind(team)
+     .bind(channel)
+-    .bind(foreign_id)
+-    .fetch_optional(pool)
++    .fetch_all(pool)
+     .await?)
+ }
+ 
++#[derive(Default, sqlx::FromRow)]
++pub struct SessionReader {
++    pub email: Option<String>,
++    pub principal_id: Option<i64>,
++    pub foreign_id: Option<String>,
++    pub team_id: Option<String>,
++    pub subject: Option<String>,
++}
++
++/// Resolve the active user and only an unambiguous Slack pair, as in effective_credentials.sql.
++pub async fn session_reader(pool: &PgPool, email: &str) -> Result<SessionReader> {
++    let mut rows = sqlx::query_as::<_, SessionReader>(
++        r"
++        SELECT DISTINCT u.id, lower(trim(u.email)) email,p.id principal_id,p.foreign_id,ui.team_id,ui.subject
++        FROM users u LEFT JOIN principals p ON p.kind='console_user' AND p.console_user_id=u.id
++        LEFT JOIN user_identities ui ON ui.user_id=u.id AND ui.provider='slack'
++          AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$' AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
++          AND NOT EXISTS (SELECT FROM user_identities other
++            WHERE other.user_id=u.id AND other.provider='slack'
++              AND other.subject !~ '^\s*$' AND other.team_id !~ '^\s*$'
++              AND (other.subject,other.team_id) IS DISTINCT FROM (ui.subject,ui.team_id))
++        WHERE u.status='active' AND lower(trim(u.email))=lower(trim($1))
++        LIMIT 2",
++    )
++    .bind(email)
++    .fetch_all(pool)
++    .await?;
++    Ok(if rows.len() == 1 {
++        rows.remove(0)
++    } else {
++        SessionReader::default()
++    })
++}
++
+ /// A principal attached to an API client.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct ApiClientPrincipal {
+@@ -67,6 +124,7 @@ pub struct ApiClientPrincipal {
+ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>> {
+     let Some(row) = sqlx::query(
+         "SELECT id, name, secret_digest, scopes, allowed_thread_prefixes, \
++                allow_joined_public_slack_channels, excluded_channel_roles, excluded_channel_ids, \
+                 disabled_at IS NOT NULL AS disabled \
+          FROM api_clients WHERE id = $1",
+     )
+@@ -94,6 +152,9 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
+         secret_digest: row.try_get("secret_digest")?,
+         scopes,
+         allowed_thread_prefixes,
++        allow_joined_public_slack_channels: row.try_get("allow_joined_public_slack_channels")?,
++        excluded_channel_roles: row.try_get("excluded_channel_roles")?,
++        excluded_channel_ids: row.try_get("excluded_channel_ids")?,
+         disabled: row.try_get("disabled")?,
+     }))
+ }
+diff --git a/crates/centaur-console-db/src/areas/admin/api_clients.rs b/crates/centaur-console-db/src/areas/admin/api_clients.rs
+index 4b5ada21264b9c422556d60da5c9247ac73c4e93..e022542948351f0e423fcafe52a637b25a51c270 100644
+--- a/crates/centaur-console-db/src/areas/admin/api_clients.rs
++++ b/crates/centaur-console-db/src/areas/admin/api_clients.rs
+@@ -12,8 +12,9 @@ use crate::model::{
+ };
+ use crate::write;
+ 
+-const CLIENT_COLUMNS: &str =
+-    "id, name, scopes, allowed_thread_prefixes, disabled_at, created_at, updated_at";
++const CLIENT_COLUMNS: &str = "id, name, scopes, allowed_thread_prefixes, \
++    allow_joined_public_slack_channels, excluded_channel_roles, excluded_channel_ids, \
++    disabled_at, created_at, updated_at";
+ 
+ /// An API client row without its principal links.
+ #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+@@ -23,6 +24,10 @@ pub struct ApiClientRow {
+     #[sqlx(json)]
+     pub scopes: Vec<String>,
+     pub allowed_thread_prefixes: Vec<String>,
++    pub allow_joined_public_slack_channels: bool,
++    pub excluded_channel_roles: Vec<String>,
++    pub excluded_channel_ids: Vec<String>,
++
+     pub disabled_at: Option<PrimitiveDateTime>,
+     pub created_at: PrimitiveDateTime,
+     pub updated_at: PrimitiveDateTime,
+@@ -141,18 +146,52 @@ async fn require_service_principal(conn: &mut sqlx::PgConnection, id: i64) -> Re
+     Ok(())
+ }
+ 
++#[derive(Default)]
++pub struct ChannelPolicy<'a> {
++    pub prefixes: Option<&'a [String]>,
++    pub joined: Option<bool>,
++    pub roles: Option<&'a [String]>,
++    pub ids: Option<&'a [String]>,
++}
++
++impl ChannelPolicy<'_> {
++    pub fn validate(&self) -> Result<()> {
++        crate::validate_thread_prefixes(self.prefixes.unwrap_or_default())?;
++        for (values, pattern) in [
++            (self.roles, r"\A[a-zA-Z0-9_][a-zA-Z0-9_-]*\z"),
++            (self.ids, r"\AC[A-Z0-9]+\z"),
++        ] {
++            if values
++                .unwrap_or_default()
++                .iter()
++                .any(|v| !crate::validation::rules::matches(pattern, v))
++            {
++                return Err(crate::Error::InvalidData(
++                    "invalid channel exclusion".into(),
++                ));
++            }
++        }
++        Ok(())
++    }
++
++    fn normalized_roles(&self) -> Option<Vec<String>> {
++        self.roles
++            .map(|roles| roles.iter().map(|role| role.to_ascii_lowercase()).collect())
++    }
++}
++
+ /// Insert an API client and optionally attach its first principal, which
+ /// becomes the default, in one transaction.
+ pub async fn create_api_client(
+     pool: &PgPool,
+     name: &str,
+     scopes: &[String],
+-    allowed_thread_prefixes: &[String],
++    policy: ChannelPolicy<'_>,
+     created_by: i64,
+     secret_digest: &str,
+     principal_id: Option<i64>,
+ ) -> Result<i64> {
+-    crate::validate_thread_prefixes(allowed_thread_prefixes)?;
++    policy.validate()?;
+     let mut transaction = pool.begin().await?;
+     let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(write::insert_returning_sql(
+         ApiClientModel::TABLE,
+@@ -161,6 +200,9 @@ pub async fn create_api_client(
+             "secret_digest",
+             "scopes",
+             "allowed_thread_prefixes",
++            "allow_joined_public_slack_channels",
++            "excluded_channel_roles",
++            "excluded_channel_ids",
+             "created_by_id",
+         ],
+         "id",
+@@ -168,7 +210,14 @@ pub async fn create_api_client(
+     .bind(name)
+     .bind(secret_digest)
+     .bind(Json(scopes))
+-    .bind(allowed_thread_prefixes)
++    .bind(policy.prefixes.unwrap_or_default())
++    .bind(policy.joined.unwrap_or_default())
++    .bind(
++        policy
++            .normalized_roles()
++            .unwrap_or_else(|| vec!["compliance".into()]),
++    )
++    .bind(policy.ids.unwrap_or_default())
+     .bind(created_by)
+     .fetch_one(&mut *transaction)
+     .await?;
+@@ -195,22 +244,27 @@ pub async fn update_api_client(
+     id: i64,
+     name: Option<&str>,
+     scopes: Option<&[String]>,
+-    allowed_thread_prefixes: Option<&[String]>,
++    policy: ChannelPolicy<'_>,
+ ) -> Result<()> {
+-    if let Some(prefixes) = allowed_thread_prefixes {
+-        crate::validate_thread_prefixes(prefixes)?;
+-    }
++    policy.validate()?;
+     // An unrelated PATCH must not restore a concurrently revoked grant.
+     sqlx::query(
+         "UPDATE api_clients SET name = COALESCE($1, name), scopes = COALESCE($2, scopes), \
+-         allowed_thread_prefixes = COALESCE($3, allowed_thread_prefixes), updated_at = now() WHERE id = $4",
++         allowed_thread_prefixes = COALESCE($3, allowed_thread_prefixes),
++         allow_joined_public_slack_channels = COALESCE($4, allow_joined_public_slack_channels),
++         excluded_channel_roles = COALESCE($5, excluded_channel_roles),
++         excluded_channel_ids = COALESCE($6, excluded_channel_ids),
++         updated_at = now() WHERE id = $7",
+     )
+-        .bind(name)
+-        .bind(scopes.map(Json))
+-        .bind(allowed_thread_prefixes)
+-        .bind(id)
+-        .execute(pool)
+-        .await?;
++    .bind(name)
++    .bind(scopes.map(Json))
++    .bind(policy.prefixes)
++    .bind(policy.joined)
++    .bind(policy.normalized_roles())
++    .bind(policy.ids)
++    .bind(id)
++    .execute(pool)
++    .await?;
+     Ok(())
+ }
+ 
+diff --git a/crates/centaur-console-db/src/areas/admin/mod.rs b/crates/centaur-console-db/src/areas/admin/mod.rs
+index 33f5034a42e781b871f04a3a380a8cfba646b2ab..eb9a2f257798e64c24503b53910b48ab4e439060 100644
+--- a/crates/centaur-console-db/src/areas/admin/mod.rs
++++ b/crates/centaur-console-db/src/areas/admin/mod.rs
+@@ -12,8 +12,8 @@ mod system_settings;
+ mod users;
+ 
+ pub use api_clients::{
+-    ApiClientLink, ApiClientPrincipalRef, ApiClientRow, ApiClientWithLinks, api_client,
+-    api_clients, attach_api_client_principal, create_api_client, delete_api_client,
++    ApiClientLink, ApiClientPrincipalRef, ApiClientRow, ApiClientWithLinks, ChannelPolicy,
++    api_client, api_clients, attach_api_client_principal, create_api_client, delete_api_client,
+     detach_api_client_principal, find_api_client_link, find_api_client_principal,
+     make_default_api_client_principal, rotate_api_client_secret, set_api_client_disabled,
+     update_api_client,
+diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
+index e6a6896020cfb1bc5ce2e043ba75cc10c8ba3208..8f5cf6dc6a262d115240db88a84724ae9233385d 100644
+--- a/crates/centaur-console-db/src/lib.rs
++++ b/crates/centaur-console-db/src/lib.rs
+@@ -33,8 +33,8 @@ pub mod validation;
+ pub mod write;
+ 
+ pub use api_clients::{
+-    ApiClient, ApiClientPrincipal, api_client_channel_principal, api_client_principals,
+-    find_api_client, validate_thread_prefixes,
++    ApiClient, ApiClientChannel, ApiClientPrincipal, SessionReader, api_client_channels,
++    api_client_principals, find_api_client, session_reader, validate_thread_prefixes,
+ };
+ pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
+ pub use config::{REDACTED, SecretValues, Subject, build_config};
+diff --git a/crates/centaur-console-db/src/slack_bot_channels.rs b/crates/centaur-console-db/src/slack_bot_channels.rs
+index 19d06e3a63cbacd505f73541d455922924f484bf..eb43cd79ccedffdc9f0cea85f99b674dab6b1e29 100644
+--- a/crates/centaur-console-db/src/slack_bot_channels.rs
++++ b/crates/centaur-console-db/src/slack_bot_channels.rs
+@@ -20,6 +20,8 @@ pub struct RemoteChannel {
+     pub name: String,
+     pub private: bool,
+     pub archived: bool,
++    pub is_member: bool,
++    pub ext_shared: bool,
+ }
+ 
+ /// A channel whose membership is due for a refresh.
+@@ -46,13 +48,14 @@ pub async fn replace_catalog(
+     for channel in channels {
+         sqlx::query(
+             "INSERT INTO slack_bot_channels \
+-               (team_id, channel_id, bot_user_id, name, private, archived, active, last_seen_at, \
++               (team_id, channel_id, bot_user_id, name, private, archived, is_member, ext_shared, active, last_seen_at, \
+                 created_at, updated_at) \
+-             VALUES ($1, $2, $3, $4, $5, $6, NOT $6, (now() AT TIME ZONE 'UTC'), \
++             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOT $6, (now() AT TIME ZONE 'UTC'), \
+                      (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC')) \
+              ON CONFLICT (team_id, channel_id) DO UPDATE SET \
+                bot_user_id = EXCLUDED.bot_user_id, name = EXCLUDED.name, \
+                private = EXCLUDED.private, archived = EXCLUDED.archived, \
++               is_member = EXCLUDED.is_member, ext_shared = EXCLUDED.ext_shared, \
+                active = EXCLUDED.active, last_seen_at = EXCLUDED.last_seen_at, \
+                updated_at = EXCLUDED.updated_at",
+         )
+@@ -62,6 +65,8 @@ pub async fn replace_catalog(
+         .bind(&channel.name)
+         .bind(channel.private)
+         .bind(channel.archived)
++        .bind(channel.is_member)
++        .bind(channel.ext_shared)
+         .execute(&mut *tx)
+         .await?;
+     }
+diff --git a/crates/centaur-console-db/tests/admin.rs b/crates/centaur-console-db/tests/admin.rs
+index 740cce8d5c7535e0493f5eb099838ec9f2c06b4a..10cfbb97552992dc9ded2b4f681b0254d44258f8 100644
+--- a/crates/centaur-console-db/tests/admin.rs
++++ b/crates/centaur-console-db/tests/admin.rs
+@@ -181,7 +181,7 @@ async fn security_service_clients_reject_personal_principals() {
+         pool,
+         &fixture.name("empty"),
+         &[],
+-        &[],
++        Default::default(),
+         fixture.admin,
+         &digest,
+         None,
+@@ -219,7 +219,7 @@ async fn security_service_clients_reject_personal_principals() {
+                 pool,
+                 &fixture.name(kind),
+                 &[],
+-                &[],
++                Default::default(),
+                 fixture.admin,
+                 &digest,
+                 Some(principal)
+@@ -241,7 +241,12 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
+         &fixture.pool,
+         &fixture.name("client"),
+         &["sessions:read".to_owned()],
+-        &["slack:T123:C_GENERAL:".to_owned()],
++        centaur_console_db::areas::admin::ChannelPolicy {
++            prefixes: Some(&["slack:T123:C_GENERAL:".to_owned()]),
++            roles: Some(&["Compliance".into()]),
++            joined: Some(true),
++            ids: Some(&["C1".into()]),
++        },
+         fixture.admin,
+         &digest,
+         Some(principal),
+@@ -264,20 +269,32 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
+         id,
+         Some(&fixture.name("renamed")),
+         Some(&["sessions:read".to_owned(), "sessions:write".to_owned()]),
+-        None,
++        Default::default(),
+     )
+     .await
+     .unwrap();
+     let renamed = api_client(&fixture.pool, id).await.unwrap().unwrap();
+     assert_eq!(renamed.client.name, fixture.name("renamed"));
+     assert_eq!(renamed.client.scopes.len(), 2);
++    assert!(renamed.client.allow_joined_public_slack_channels);
++    assert_eq!(renamed.client.excluded_channel_roles, ["compliance"]);
++    assert_eq!(renamed.client.excluded_channel_ids, ["C1"]);
+     assert_eq!(
+         renamed.client.allowed_thread_prefixes,
+         client.client.allowed_thread_prefixes
+     );
+-    update_api_client(&fixture.pool, id, None, None, Some(&[]))
+-        .await
+-        .unwrap();
++    update_api_client(
++        &fixture.pool,
++        id,
++        None,
++        None,
++        centaur_console_db::areas::admin::ChannelPolicy {
++            prefixes: Some(&[]),
++            ..Default::default()
++        },
++    )
++    .await
++    .unwrap();
+     assert!(
+         centaur_console_db::find_api_client(&fixture.pool, id)
+             .await
+diff --git a/crates/centaur-console-db/tests/console_schema.rs b/crates/centaur-console-db/tests/console_schema.rs
+index f300518e26e9375867ceb4bf7656c215ce2dd2e3..4277a9f38a815de46ae8a7217c683dd41a99fece 100644
+--- a/crates/centaur-console-db/tests/console_schema.rs
++++ b/crates/centaur-console-db/tests/console_schema.rs
+@@ -403,6 +403,9 @@ async fn reads_api_clients_and_their_principals() {
+             secret_digest: fixture.name("digest"),
+             scopes: vec!["sessions:read".to_owned(), "sessions:write".to_owned()],
+             allowed_thread_prefixes: vec![],
++            allow_joined_public_slack_channels: false,
++            excluded_channel_roles: vec!["compliance".into()],
++            excluded_channel_ids: vec![],
+             disabled: true,
+         })
+     );
+diff --git a/docs/pages/operate/api-clients.mdx b/docs/pages/operate/api-clients.mdx
+index 8d771ab5182d813f1381601dc5de2baec85e0f0e..4af8b33026ed8f982ebf319c871938f00f021cfe 100644
+--- a/docs/pages/operate/api-clients.mdx
++++ b/docs/pages/operate/api-clients.mdx
+@@ -44,11 +44,18 @@ An admin can set `allowed_thread_prefixes` when creating a client or send
+ 
+ Each entry grants access to every thread in one channel, including past events.
+ Use the exact workspace and channel IDs with a trailing colon. Send `[]` to
+-revoke all channel grants. Omitting the field leaves existing grants unchanged.
++clear explicit grants. Omitting a field leaves it unchanged.
++
++Set `allow_joined_public_slack_channels` to `true` to include every eligible
++channel. Both grant types honor `excluded_channel_ids` (Slack channel IDs)
++and `excluded_channel_roles` (case-insensitive role names or foreign IDs,
++default `["compliance"]`). Both grant types apply to **all** the client's
++scopes. Give a discovery client only `sessions:read`.
+ 
+ Use a key such as `slack:T01234567:C01234567:1700000000.000100` with the same
+ read and write scopes as a client-owned session. The Slack catalog must list
+-the channel as public, active and unarchived within the past 15 minutes.
++the bot as a member of an active, unarchived, internal public channel
++within the past 15 minutes. Shared channels are excluded.
+ Event streams recheck the grant every 30 seconds. Clients can steer or
+ interrupt only turns they started. The canonical channel principal
+ must already exist and match any existing session binding. Omit `principal`.
+@@ -56,9 +63,27 @@ The client cannot act as a speaker, answer user input or release the channel's
+ sandbox. If the brain restricts `BRAIN_ALLOWED_SLACK_CHANNELS`, include the
+ channel ID there too.
+ 
++## Discover sessions and read history
++
++With `sessions:read`, use `GET /api/sessions?view=all_active` for active or
++recent Slack sessions. The activity window defaults to 168 hours and accepts
++`active_within_hours` from 1 to 720. Results sort by latest activity first.
++Use `view=my&user_email=reader%40example.org` for threads owned by, including
++or mentioning an active Console user. This includes the client's native
++sessions when attributed to that user. A trusted backend should supply the
++signed-in user's email. The email filters results within the client's grants.
++Pass `next_cursor` as `cursor` for another page (default 50, maximum 100).
++
++`GET /api/session/{thread_key}/transcript` returns public text in chronological
++order. Pass `next_cursor` as `before` for older messages (default 100, maximum
++200). Supply `user_email` to populate the user relationship. For sessions
++backed by `session_events`, resume events with `after_event_id` set to the
++initial page's `last_event_id`. History and execution state cover the session
++database. Brain-only turns have a separate event log and cursor.
++
+ ## Get an access token
+ 
+-Expose `/oauth/token` and `/api/session/*` on api-rs to the client, for example
++Expose `/oauth/token`, `/api/sessions` and `/api/session/*` on api-rs to the client, for example
+ through `httpRoutes`. Keep other api-rs routes internal.
+ 
+ ```bash
