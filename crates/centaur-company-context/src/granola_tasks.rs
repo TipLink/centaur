@@ -601,7 +601,7 @@ async fn embed_note(
         .filter(|chunk| !reusable.contains(&chunk.0))
         .map(|(_, _, body, _)| format!("{title}\n\n{body}"))
         .collect::<Vec<_>>();
-    let result = if inputs.is_empty() {
+    let result = if inputs.is_empty() || !state.embeddings.enabled() {
         Ok(Vec::new())
     } else {
         state.embeddings.embed(&inputs).await
@@ -675,7 +675,7 @@ async fn embed_note(
         .bind(content_hash)
         .execute(&mut *tx)
         .await?;
-        if reusable.contains(document_id) {
+        if !state.embeddings.enabled() || reusable.contains(document_id) {
             continue;
         }
         let embedding = embeddings

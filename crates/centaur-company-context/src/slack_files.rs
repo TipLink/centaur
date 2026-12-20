@@ -931,7 +931,7 @@ async fn embed_file(
         .filter(|doc| !reusable.contains(&doc.0))
         .map(|doc| doc.4.clone())
         .collect::<Vec<_>>();
-    let result = if inputs.is_empty() {
+    let result = if inputs.is_empty() || !embeddings.enabled() {
         Ok(Vec::new())
     } else {
         embeddings.embed(&inputs).await
@@ -1019,7 +1019,7 @@ async fn embed_file(
         .bind(content_hash)
         .execute(&mut *tx)
         .await?;
-        if reusable.contains(document_id) {
+        if !embeddings.enabled() || reusable.contains(document_id) {
             continue;
         }
         let vector = vectors

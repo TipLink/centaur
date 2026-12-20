@@ -1,0 +1,731 @@
+diff --git a/contrib/chart/templates/company-context.yaml b/contrib/chart/templates/company-context.yaml
+index 69194f20e12b1fc6014beedf5eb00ee6d69cba98..9797e5ba431a127123b7d238bb47ba43b320a183 100644
+--- a/contrib/chart/templates/company-context.yaml
++++ b/contrib/chart/templates/company-context.yaml
+@@ -147,11 +147,15 @@ spec:
+                 secretKeyRef:
+                   name: {{ $secretEnv }}
+                   key: {{ printf "%sCENTAUR_JWT_SIGNING_SECRET" $prefix }}
++            - name: COMPANY_CONTEXT_EMBEDDINGS_ENABLED
++              value: {{ $companyContext.embeddingsEnabled | quote }}
++{{- if $companyContext.embeddingsEnabled }}
+             - name: OPENAI_API_KEY
+               valueFrom:
+                 secretKeyRef:
+                   name: {{ $secretEnv }}
+                   key: {{ printf "%sOPENAI_API_KEY" $prefix }}
++{{- end }}
+             - name: COMPANY_CONTEXT_SCAN_INTERVAL_SECONDS
+               value: {{ $companyContext.scanIntervalSeconds | quote }}
+             - name: COMPANY_CONTEXT_DRIVE_PAGE_SIZE
+diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
+index 8ecaf99995148bda362e3e284db2d1eae8c2e12d..2cd749a904d19c94c8450741c7c4aaf30368ef33 100644
+--- a/contrib/chart/values.yaml
++++ b/contrib/chart/values.yaml
+@@ -648,7 +648,8 @@ apiClients:
+ # from Google Drive, Google Calendar events, and Granola meeting notes into its
+ # private system and data schemas. Off by default. Enabling it requires
+ # OPENAI_API_KEY, SLACK_BOT_TOKEN, and CENTAUR_JWT_SIGNING_SECRET in the shared
+-# Secret; the pod does not start without them. Review the indexers and
++# Secret; the pod does not start without them, except that embeddingsEnabled:
++# false needs no OPENAI_API_KEY. Review the indexers and
+ # syncLimits below before enabling. See docs/pages/operate/company-context.mdx.
+ #
+ # Backwards compatibility: this block used to be named
+@@ -736,6 +737,11 @@ companyContext:
+   extractionTimeoutSeconds: 120
+   chunkChars: 6000
+   workerConcurrency: 4
++  # Embeds documents and queries through the OpenAI API. Disabling it publishes
++  # documents without vectors, searches them by keyword only, and needs no
++  # OPENAI_API_KEY. Documents published while disabled are not embedded on
++  # re-enabling until they change.
++  embeddingsEnabled: true
+   embeddingsModel: text-embedding-3-small
+   embeddingsDimensions: 1536
+   extraEnv: {}
+diff --git a/crates/centaur-company-context/src/config.rs b/crates/centaur-company-context/src/config.rs
+index 84ba345547f49fd8a5529790b18f45e6937c4e95..3fa6a5d488498ae36567f1fb26d35ca4537c1163 100644
+--- a/crates/centaur-company-context/src/config.rs
++++ b/crates/centaur-company-context/src/config.rs
+@@ -1,6 +1,6 @@
+ use std::{net::SocketAddr, str::FromStr, time::Duration};
+ 
+-use clap::Parser;
++use clap::{CommandFactory, Parser, error::ErrorKind};
+ 
+ pub const PDF_MIME_TYPE: &str = "application/pdf";
+ pub const GOOGLE_DOC_MIME_TYPE: &str = "application/vnd.google-apps.document";
+@@ -211,13 +211,20 @@ pub struct Config {
+         value_parser = slack_conversation_type
+     )]
+     pub slack_conversation_types: Vec<String>,
++    /// Embeds documents and queries through the OpenAI API. Disabling it
++    /// publishes documents without vectors and searches them by keyword only,
++    /// so no text is sent to the API. Documents published while disabled are
++    /// not embedded on re-enabling until they change.
+     #[arg(
+         long,
+-        env = "OPENAI_API_KEY",
+-        value_parser = nonempty,
+-        hide_env_values = true
++        env = "COMPANY_CONTEXT_EMBEDDINGS_ENABLED",
++        default_value_t = true,
++        action = clap::ArgAction::Set
+     )]
+-    pub openai_api_key: String,
++    pub embeddings_enabled: bool,
++    /// Required while embeddings are enabled.
++    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
++    pub openai_api_key: Option<String>,
+     /// Bot token of the Slack app, used to list workspace users so that
+     /// documents show names.
+     #[arg(
+@@ -467,6 +474,24 @@ pub struct Config {
+ impl Config {
+     pub fn from_args() -> Self {
+         Self::parse()
++            .validated()
++            .unwrap_or_else(|error| error.exit())
++    }
++
++    /// Requires a nonempty OpenAI API key while embeddings are enabled, and
++    /// drops any key while they are disabled.
++    fn validated(mut self) -> Result<Self, clap::Error> {
++        self.openai_api_key = self
++            .openai_api_key
++            .filter(|_| self.embeddings_enabled)
++            .and_then(|key| nonempty(&key).ok());
++        if self.embeddings_enabled && self.openai_api_key.is_none() {
++            return Err(Self::command().error(
++                ErrorKind::MissingRequiredArgument,
++                "OPENAI_API_KEY must be set and nonempty unless COMPANY_CONTEXT_EMBEDDINGS_ENABLED is false",
++            ));
++        }
++        Ok(self)
+     }
+ }
+ 
+@@ -634,6 +659,39 @@ mod tests {
+         assert!(config.slack_enabled);
+     }
+ 
++    #[test]
++    fn openai_api_key_is_required_only_while_embeddings_are_enabled() {
++        // Passed explicitly, so an OPENAI_API_KEY in the environment is ignored.
++        let parse = |key: &str, extra: &[&'static str]| {
++            let mut args: Vec<String> = required_args().into_iter().map(str::to_owned).collect();
++            let index = args.iter().position(|arg| arg == "test-key").unwrap();
++            args[index] = key.to_owned();
++            args.extend(extra.iter().map(|arg| (*arg).to_owned()));
++            Config::try_parse_from(args).unwrap()
++        };
++
++        let config = parse(" test-key ", &[]).validated().unwrap();
++        assert!(config.embeddings_enabled);
++        assert_eq!(config.openai_api_key.as_deref(), Some("test-key"));
++
++        let disabled = ["--embeddings-enabled", "false"];
++        for key in ["", "test-key"] {
++            let config = parse(key, &disabled).validated().unwrap();
++            assert!(!config.embeddings_enabled);
++            assert_eq!(config.openai_api_key, None);
++        }
++        let mut config = parse("", &disabled);
++        config.openai_api_key = None;
++        assert!(config.validated().is_ok());
++
++        let mut missing = parse("", &[]);
++        missing.openai_api_key = None;
++        for config in [missing, parse("", &[]), parse("  ", &[])] {
++            let error = config.validated().unwrap_err();
++            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
++        }
++    }
++
+     #[test]
+     fn parses_sync_limits() {
+         let config = Config::try_parse_from(required_args()).unwrap();
+diff --git a/crates/centaur-company-context/src/custom_documents.rs b/crates/centaur-company-context/src/custom_documents.rs
+index c70aab4b709b0b9320ebdb419e30d70204e8c369..66e664ee59ff343dbe311d1f94f4686459d68d6b 100644
+--- a/crates/centaur-company-context/src/custom_documents.rs
++++ b/crates/centaur-company-context/src/custom_documents.rs
+@@ -156,7 +156,12 @@ pub async fn project(
+             .iter()
+             .flat_map(|(_, chunks)| chunks.iter().map(|chunk| chunk.input.clone()))
+             .collect();
+-        match embeddings.embed(&inputs).await {
++        let result = if embeddings.enabled() {
++            embeddings.embed(&inputs).await
++        } else {
++            Ok(Vec::new())
++        };
++        match result {
+             Ok(vectors) => {
+                 let mut vectors = vectors.into_iter();
+                 for (item, chunks) in &items {
+@@ -195,7 +200,8 @@ pub async fn project(
+ }
+ 
+ /// Replaces the row's chunks unless the row changed or was deleted since it
+-/// was read. Returns whether the chunks were written.
++/// was read. Returns whether the chunks were written. `vectors` is empty while
++/// embeddings are disabled.
+ async fn write(
+     pool: &PgPool,
+     embeddings: &EmbeddingsClient,
+@@ -203,7 +209,7 @@ async fn write(
+     chunks: &[Chunk],
+     vectors: &[Vec<f32>],
+ ) -> Result<bool> {
+-    if vectors.len() != chunks.len() {
++    if embeddings.enabled() && vectors.len() != chunks.len() {
+         anyhow::bail!("embeddings response omitted a chunk");
+     }
+     let mut tx = pool.begin().await?;
+@@ -239,7 +245,7 @@ async fn write(
+     .bind(&item.external_id)
+     .execute(&mut *tx)
+     .await?;
+-    for (chunk, vector) in chunks.iter().zip(vectors) {
++    for (index, chunk) in chunks.iter().enumerate() {
+         let content_hash = hex_sha256(chunk.input.as_bytes());
+         sqlx::query(
+             r#"
+@@ -264,6 +270,9 @@ async fn write(
+         .bind(&item.written_by)
+         .execute(&mut *tx)
+         .await?;
++        let Some(vector) = vectors.get(index) else {
++            continue;
++        };
+         sqlx::query(
+             r#"
+             INSERT INTO company_context_data.custom_document_chunk_embeddings (
+diff --git a/crates/centaur-company-context/src/embeddings.rs b/crates/centaur-company-context/src/embeddings.rs
+index 023c0127551c5d894900d9257739f5277cac259b..294b1e9f8d3192c854643f0bcfa9521ea60731ba 100644
+--- a/crates/centaur-company-context/src/embeddings.rs
++++ b/crates/centaur-company-context/src/embeddings.rs
+@@ -12,7 +12,8 @@ const EMBEDDING_BATCH_SIZE: usize = 25;
+ pub struct EmbeddingsClient {
+     http: Client,
+     endpoint: String,
+-    api_key: String,
++    /// `None` while embeddings are disabled.
++    api_key: Option<String>,
+     model: String,
+     dimensions: usize,
+     max_query_distance: f64,
+@@ -45,18 +46,30 @@ struct EmbeddingItem {
+ 
+ impl EmbeddingsClient {
+     pub fn new(config: &Config) -> Result<Self> {
++        let api_key = if config.embeddings_enabled {
++            let key = config.openai_api_key.clone();
++            Some(key.context("embeddings require OPENAI_API_KEY")?)
++        } else {
++            None
++        };
+         Ok(Self {
+             http: Client::builder()
+                 .timeout(config.extraction_timeout)
+                 .build()?,
+             endpoint: format!("{}/embeddings", config.openai_base_url),
+-            api_key: config.openai_api_key.clone(),
++            api_key,
+             model: config.embeddings_model.clone(),
+             dimensions: config.embeddings_dimensions,
+             max_query_distance: config.embeddings_max_query_distance,
+         })
+     }
+ 
++    /// Whether documents and queries are embedded. While disabled, documents
++    /// are published without vectors and searched by keyword only.
++    pub fn enabled(&self) -> bool {
++        self.api_key.is_some()
++    }
++
+     pub fn model(&self) -> &str {
+         &self.model
+     }
+@@ -71,6 +84,7 @@ impl EmbeddingsClient {
+     }
+ 
+     pub async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
++        let api_key = self.api_key.as_ref().context("embeddings are disabled")?;
+         let mut output = Vec::with_capacity(inputs.len());
+         for batch in inputs.chunks(EMBEDDING_BATCH_SIZE) {
+             let request = EmbeddingRequest {
+@@ -83,7 +97,7 @@ impl EmbeddingsClient {
+             let response = self
+                 .http
+                 .post(&self.endpoint)
+-                .bearer_auth(&self.api_key)
++                .bearer_auth(api_key)
+                 .json(&request)
+                 .send()
+                 .await;
+@@ -142,3 +156,55 @@ impl EmbeddingsClient {
+         Ok(output)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use clap::Parser;
++
++    use super::*;
++
++    #[tokio::test]
++    async fn disabled_client_never_contacts_the_api() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base_url = format!("http://{}", listener.local_addr().unwrap());
++        let mut config = Config::try_parse_from([
++            "centaur-company-context",
++            "--database-url",
++            "postgresql://context",
++            "--console-database-url",
++            "postgresql://console",
++            "--active-record-primary-key",
++            "primary",
++            "--active-record-key-derivation-salt",
++            "salt",
++            "--embeddings-enabled",
++            "false",
++            "--openai-api-key",
++            "unused-key",
++            "--slack-bot-token",
++            "xoxb-test",
++            "--jwt-signing-secret",
++            "secret",
++            "--openai-base-url",
++            &base_url,
++        ])
++        .unwrap();
++
++        // A configured key is ignored.
++        let embeddings = EmbeddingsClient::new(&config).unwrap();
++        assert!(!embeddings.enabled());
++        assert!(embeddings.embed(&["text".to_owned()]).await.is_err());
++        assert!(
++            tokio::time::timeout(Duration::from_millis(100), listener.accept())
++                .await
++                .is_err()
++        );
++
++        config.openai_api_key = None;
++        assert!(EmbeddingsClient::new(&config).is_ok());
++        config.embeddings_enabled = true;
++        assert!(EmbeddingsClient::new(&config).is_err());
++    }
++}
+diff --git a/crates/centaur-company-context/src/granola_tasks.rs b/crates/centaur-company-context/src/granola_tasks.rs
+index 47186c895bd4e9ce572f97d39cfbc38499c6c581..7e6605d6ea9ae0d9d936fffbc2c1e22d409449ba 100644
+--- a/crates/centaur-company-context/src/granola_tasks.rs
++++ b/crates/centaur-company-context/src/granola_tasks.rs
+@@ -601,7 +601,7 @@ async fn embed_note(
+         .filter(|chunk| !reusable.contains(&chunk.0))
+         .map(|(_, _, body, _)| format!("{title}\n\n{body}"))
+         .collect::<Vec<_>>();
+-    let result = if inputs.is_empty() {
++    let result = if inputs.is_empty() || !state.embeddings.enabled() {
+         Ok(Vec::new())
+     } else {
+         state.embeddings.embed(&inputs).await
+@@ -675,7 +675,7 @@ async fn embed_note(
+         .bind(content_hash)
+         .execute(&mut *tx)
+         .await?;
+-        if reusable.contains(document_id) {
++        if !state.embeddings.enabled() || reusable.contains(document_id) {
+             continue;
+         }
+         let embedding = embeddings
+diff --git a/crates/centaur-company-context/src/main.rs b/crates/centaur-company-context/src/main.rs
+index 699b073865cdea5e41da0debba5fa26bc8a23cf6..8fbc246256460bcf01aa10be7617adde7754a545 100644
+--- a/crates/centaur-company-context/src/main.rs
++++ b/crates/centaur-company-context/src/main.rs
+@@ -267,7 +267,8 @@ async fn main() -> Result<()> {
+         calendar_enabled = config.calendar_enabled,
+         granola_enabled = config.granola_enabled,
+         custom_enabled = config.custom_enabled,
+-        slack_enabled = config.slack_enabled
++        slack_enabled = config.slack_enabled,
++        embeddings_enabled = config.embeddings_enabled
+     );
+     tokio::signal::ctrl_c().await?;
+     info!(event = "company_context_shutdown_started");
+diff --git a/crates/centaur-company-context/src/query.rs b/crates/centaur-company-context/src/query.rs
+index 07f4bd6005464f7681d275c59a3e8f6c7f1a38c8..8239b7b834c9225a6a3b0147213e51c898d768b2 100644
+--- a/crates/centaur-company-context/src/query.rs
++++ b/crates/centaur-company-context/src/query.rs
+@@ -691,7 +691,8 @@ impl Cursor {
+ 
+ /// Searches the requested data types visible to `identity`. Hybrid searches
+ /// fuse keyword and vector ranks, each taken across every type; without
+-/// embeddings, or when embedding the query fails, only keyword ranks are used.
++/// embeddings, while they are disabled, or when embedding the query fails, only
++/// keyword ranks are used.
+ /// Keyword searches return matches newest first, unranked.
+ pub async fn search(
+     pool: &PgPool,
+@@ -751,7 +752,7 @@ pub async fn search(
+         .await;
+     }
+ 
+-    let vector = match embeddings {
++    let vector = match embeddings.filter(|embeddings| embeddings.enabled()) {
+         Some(embeddings) => query_vector(embeddings, query).await,
+         None => None,
+     };
+@@ -1772,6 +1773,29 @@ mod tests {
+             ["slack-file:SF2", "slack:C3:2024-02-01:000000"]
+         );
+ 
++        // Disabled embeddings leave only keyword matches, even where vectors
++        // exist and the API is reachable.
++        let disabled = EmbeddingsClient::new(&config(&[
++            "--openai-base-url",
++            &base_url,
++            "--embeddings-enabled",
++            "false",
++        ]))
++        .unwrap();
++        for query in ["unrelated", "falcon"] {
++            let body = json!({ "query": query });
++            assert_eq!(
++                ids(pool, Some(&disabled), &ada, body.clone()).await,
++                ids(pool, None, &ada, body).await,
++                "{query}"
++            );
++        }
++        assert!(
++            ids(pool, Some(&disabled), &ada, json!({ "query": "unrelated" }))
++                .await
++                .is_empty()
++        );
++
+         server.abort();
+         database.drop().await;
+     }
+diff --git a/crates/centaur-company-context/src/slack_documents.rs b/crates/centaur-company-context/src/slack_documents.rs
+index 9f788079ba3b5eeb4dce7cfbce1e5cae8b344039..9071cd3319b6ddad8dbabadeb97169b639c0fd93 100644
+--- a/crates/centaur-company-context/src/slack_documents.rs
++++ b/crates/centaur-company-context/src/slack_documents.rs
+@@ -695,7 +695,7 @@ async fn embed_day(
+         .filter(|doc| !reusable.contains(&doc.0))
+         .map(|doc| doc.2.body.clone())
+         .collect::<Vec<_>>();
+-    let result = if inputs.is_empty() {
++    let result = if inputs.is_empty() || !embeddings.enabled() {
+         Ok(Vec::new())
+     } else {
+         embeddings.embed(&inputs).await
+@@ -774,7 +774,7 @@ async fn embed_day(
+         .bind(content_hash)
+         .execute(&mut *tx)
+         .await?;
+-        if reusable.contains(document_id) {
++        if !embeddings.enabled() || reusable.contains(document_id) {
+             continue;
+         }
+         let vector = vectors
+diff --git a/crates/centaur-company-context/src/slack_files.rs b/crates/centaur-company-context/src/slack_files.rs
+index 6830eda48ac0dd2497326a7b6725a97ab867ef3b..ee38fd696e9d4a37be71af3da5642f1b7b76afd5 100644
+--- a/crates/centaur-company-context/src/slack_files.rs
++++ b/crates/centaur-company-context/src/slack_files.rs
+@@ -931,7 +931,7 @@ async fn embed_file(
+         .filter(|doc| !reusable.contains(&doc.0))
+         .map(|doc| doc.4.clone())
+         .collect::<Vec<_>>();
+-    let result = if inputs.is_empty() {
++    let result = if inputs.is_empty() || !embeddings.enabled() {
+         Ok(Vec::new())
+     } else {
+         embeddings.embed(&inputs).await
+@@ -1019,7 +1019,7 @@ async fn embed_file(
+         .bind(content_hash)
+         .execute(&mut *tx)
+         .await?;
+-        if reusable.contains(document_id) {
++        if !embeddings.enabled() || reusable.contains(document_id) {
+             continue;
+         }
+         let vector = vectors
+diff --git a/crates/centaur-company-context/src/tasks.rs b/crates/centaur-company-context/src/tasks.rs
+index 8d792e175e2b2d2c591ea704f03b7c5dbe7db28b..bc645a30ef6ac88574d5672ac114cb18a386f4f3 100644
+--- a/crates/centaur-company-context/src/tasks.rs
++++ b/crates/centaur-company-context/src/tasks.rs
+@@ -1326,7 +1326,7 @@ async fn embed_document(
+             }
+         })
+         .collect::<Vec<_>>();
+-    let result = if inputs.is_empty() {
++    let result = if inputs.is_empty() || !state.embeddings.enabled() {
+         Ok(Vec::new())
+     } else {
+         state.embeddings.embed(&inputs).await
+@@ -1414,7 +1414,7 @@ async fn embed_document(
+         .bind(&metadata)
+         .execute(&mut *tx)
+         .await?;
+-        if reusable.contains(document_id) {
++        if !state.embeddings.enabled() || reusable.contains(document_id) {
+             continue;
+         }
+         let embedding = embeddings
+@@ -1754,7 +1754,218 @@ fn task_error(error: anyhow::Error) -> AbsurdError {
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::{
++        env,
++        sync::atomic::{AtomicUsize, Ordering},
++    };
++
++    use absurd::{CreateQueueOptions, WorkBatchOptions};
++    use axum::http::StatusCode;
++    use clap::Parser;
++    use sqlx::{ConnectOptions, Executor};
++
+     use super::*;
++    use crate::{
++        config::{
++            CUSTOM_PROJECT_TASK, GRANOLA_NOTE_EMBED_TASK, SLACK_CHANNEL_DAY_EMBED_TASK,
++            SLACK_FILE_EMBED_TASK,
++        },
++        test_support::TestDatabase,
++    };
++
++    const ABSURD_SCHEMA: &str =
++        include_str!("../../centaur-session-sqlx/migrations/0007_absurd_workflows.sql");
++
++    /// Runs every task that embeds documents with embeddings disabled and no
++    /// OpenAI API key.
++    #[tokio::test]
++    async fn disabled_embeddings_publish_every_corpus_without_vectors() {
++        let Ok(database_url) = env::var("COMPANY_CONTEXT_TEST_DATABASE_URL") else {
++            eprintln!("skipping: set COMPANY_CONTEXT_TEST_DATABASE_URL to a ParadeDB Postgres URL");
++            return;
++        };
++        let database = TestDatabase::create(&database_url, "embeddings_disabled").await;
++        let pool = &database.pool;
++        sqlx::raw_sql(ABSURD_SCHEMA).execute(pool).await.unwrap();
++        pool.execute(
++            r#"
++            CREATE TABLE oauth_apps (id bigint, provider text, slug text, enabled boolean);
++            CREATE TABLE broker_credentials (
++                id bigint, oauth_app_id bigint, provider_email text, access_token text,
++                expires_at timestamp, scopes jsonb, dead boolean
++            );
++
++            INSERT INTO company_context_system.google_drive_files
++                (file_id, name, mime_type, observation_key, content_hash, extraction_status, metadata)
++            VALUES ('F1', 'Plan', 'application/pdf', 'key', 'hash', 'completed',
++                    '{"id": "F1", "name": "Plan", "mimeType": "application/pdf"}');
++            INSERT INTO company_context_system.google_drive_chunks
++                (file_id, chunk_id, ordinal, body, content_hash)
++            VALUES ('F1', '000000', 0, 'falcon', 'hash'), ('F1', '000001', 1, 'launch', 'hash');
++            INSERT INTO company_context_system.granola_notes (note_id, title, content_text)
++            VALUES ('N1', 'Planning', 'falcon');
++            INSERT INTO company_context_system.slack_conversations
++                (conversation_id, team_id, kind, name)
++            VALUES ('C1', 'T1', 'public_channel', 'general');
++            INSERT INTO company_context_system.slack_channel_days
++                (conversation_id, day, projection_version, content_hash, rendered_at, chunks)
++            VALUES ('C1', '2024-01-02', 1, 'hash', NOW(),
++                    '[{"body": "falcon", "first_message_at": "2024-01-02T00:00:00Z", "last_message_at": "2024-01-02T00:00:00Z"}]');
++            INSERT INTO company_context_system.slack_files
++                (file_id, source_version, content_hash, extraction_status)
++            VALUES ('SF1', 'v1', 'hash', 'completed');
++            INSERT INTO company_context_system.slack_file_chunks
++                (file_id, chunk_id, ordinal, body, content_hash)
++            VALUES ('SF1', '000000', 0, 'falcon', 'hash');
++            INSERT INTO company_context_system.custom_documents (source, external_id, body, readers)
++            VALUES ('notes', 'one', 'falcon', '{public}');
++            "#,
++        )
++        .await
++        .unwrap();
++
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base_url = format!("http://{}", listener.local_addr().unwrap());
++        let requests = Arc::new(AtomicUsize::new(0));
++        let counter = requests.clone();
++        let router = axum::Router::new().fallback(move || async move {
++            counter.fetch_add(1, Ordering::SeqCst);
++            StatusCode::INTERNAL_SERVER_ERROR
++        });
++        let server = tokio::spawn(async move { axum::serve(listener, router).await });
++        let mut config = Config::try_parse_from([
++            "centaur-company-context",
++            "--database-url",
++            "postgresql://context",
++            "--console-database-url",
++            pool.connect_options().to_url_lossy().as_str(),
++            "--active-record-primary-key",
++            "primary",
++            "--active-record-key-derivation-salt",
++            "salt",
++            "--embeddings-enabled",
++            "false",
++            "--openai-base-url",
++            &base_url,
++            "--slack-bot-token",
++            "xoxb-test",
++            "--jwt-signing-secret",
++            "secret",
++        ])
++        .unwrap();
++        config.openai_api_key = None;
++        let credentials = Arc::new(ConsoleCredentials::connect(&config).await.unwrap());
++        let absurd = AbsurdClient::from_pool(pool.clone()).unwrap();
++        absurd
++            .create_queue(None, CreateQueueOptions::default())
++            .await
++            .unwrap();
++        register(TaskState {
++            pool: pool.clone(),
++            absurd: absurd.clone(),
++            drive: DriveClient::new(&config, credentials.clone()).unwrap(),
++            calendar: CalendarClient::new(&config, credentials.clone()).unwrap(),
++            credentials: credentials.clone(),
++            granola: GranolaClient::new(&config).unwrap(),
++            slack: SlackClient::new(&config).unwrap(),
++            embeddings: EmbeddingsClient::new(&config).unwrap(),
++            config: Arc::new(config),
++        })
++        .unwrap();
++
++        for (task, params) in [
++            (
++                DOCUMENT_EMBED_TASK,
++                json!({
++                    "credential_id": 1, "credential_revision": "1", "file_id": "F1",
++                    "content_hash": "hash", "observation_key": "key",
++                }),
++            ),
++            (
++                GRANOLA_NOTE_EMBED_TASK,
++                json!({ "note_id": "N1", "revision": 1 }),
++            ),
++            (
++                SLACK_CHANNEL_DAY_EMBED_TASK,
++                json!({ "conversation_id": "C1", "day": "2024-01-02", "revision": 1 }),
++            ),
++            (
++                SLACK_FILE_EMBED_TASK,
++                json!({ "file_id": "SF1", "source_version": "v1", "content_hash": "hash" }),
++            ),
++            (CUSTOM_PROJECT_TASK, json!({ "bucket": 1 })),
++        ] {
++            absurd
++                .spawn(task, params, SpawnOptions::default())
++                .await
++                .unwrap();
++            absurd
++                .work_batch(WorkBatchOptions::default())
++                .await
++                .unwrap();
++        }
++
++        let mut documents: Vec<String> = sqlx::query_scalar(
++            r#"
++            SELECT document_id FROM company_context_data.google_drive_documents
++            UNION ALL SELECT document_id FROM company_context_data.granola_documents
++            UNION ALL SELECT document_id FROM company_context_data.slack_documents
++            UNION ALL SELECT document_id FROM company_context_data.slack_file_documents
++            UNION ALL SELECT document_id FROM company_context_data.custom_document_chunks
++            "#,
++        )
++        .fetch_all(pool)
++        .await
++        .unwrap();
++        documents.sort();
++        assert_eq!(
++            documents,
++            [
++                "custom:notes:one:000000",
++                "google-drive:F1:000000",
++                "google-drive:F1:000001",
++                "granola:N1:000000",
++                "slack-file:SF1:000000",
++                "slack:C1:2024-01-02:000000",
++            ]
++        );
++        let unfinished: i64 = sqlx::query_scalar(
++            r#"
++            SELECT count(*) FROM (
++                SELECT embedding_status, published_at FROM company_context_system.google_drive_files
++                UNION ALL
++                SELECT embedding_status, published_at FROM company_context_system.granola_notes
++                UNION ALL
++                SELECT embedding_status, published_at FROM company_context_system.slack_channel_days
++                UNION ALL
++                SELECT embedding_status, published_at FROM company_context_system.slack_files
++            ) AS sources
++            WHERE embedding_status <> 'completed' OR published_at IS NULL
++            "#,
++        )
++        .fetch_one(pool)
++        .await
++        .unwrap();
++        assert_eq!(unfinished, 0);
++        let vectors: i64 = sqlx::query_scalar(
++            r#"
++            SELECT (SELECT count(*) FROM company_context_data.google_drive_document_embeddings)
++                 + (SELECT count(*) FROM company_context_data.granola_document_embeddings)
++                 + (SELECT count(*) FROM company_context_data.slack_document_embeddings)
++                 + (SELECT count(*) FROM company_context_data.slack_file_document_embeddings)
++                 + (SELECT count(*) FROM company_context_data.custom_document_chunk_embeddings)
++            "#,
++        )
++        .fetch_one(pool)
++        .await
++        .unwrap();
++        assert_eq!(vectors, 0);
++        assert_eq!(requests.load(Ordering::SeqCst), 0);
++
++        server.abort();
++        credentials.close().await;
++        database.drop().await;
++    }
+ 
+     #[test]
+     fn blank_page_tokens_are_omitted() {
+diff --git a/docs/pages/operate/company-context.mdx b/docs/pages/operate/company-context.mdx
+index 5f241764e1385f3b3d75ef71d7ced9afc1d46996..55a7271c459fc0c17139c893f2c7ca99c39b8f7f 100644
+--- a/docs/pages/operate/company-context.mdx
++++ b/docs/pages/operate/company-context.mdx
+@@ -33,7 +33,7 @@ The pod does not start unless these keys exist in the shared infra Secret:
+ 
+ | Key | Used for |
+ |-----|----------|
+-| `OPENAI_API_KEY` | Document embeddings. |
++| `OPENAI_API_KEY` | Document and query embeddings. Not needed with `companyContext.embeddingsEnabled: false`, which searches by keyword only. |
+ | `SLACK_BOT_TOKEN` | Listing workspace users so Slack documents show names. |
+ | `CENTAUR_JWT_SIGNING_SECRET` | Verifying the sandbox tokens sent to `POST /query`. |
+ 
+diff --git a/services/company-context/README.md b/services/company-context/README.md
+index 74875d9986c628da3dae1f45d3cdfcb3481f8354..b2d0a3232da8ac94c16433e164c403fc92f1d2ff 100644
+--- a/services/company-context/README.md
++++ b/services/company-context/README.md
+@@ -48,7 +48,7 @@ Required:
+ - `IRON_CONTROL_DATABASE_URL`
+ - `IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY`
+ - `IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT`
+-- `OPENAI_API_KEY`
++- `OPENAI_API_KEY` (unless `COMPANY_CONTEXT_EMBEDDINGS_ENABLED` is `false`)
+ - `SLACK_BOT_TOKEN`: the Slack app's bot token, used to list workspace users (requires `users:read`) and synced as a Slack credential (with `channels:read`, `channels:history`, `groups:read`, `groups:history`, and `files:read` for the channels it is in)
+ - `CENTAUR_JWT_SIGNING_SECRET`: the secret the Console signs principal API JWTs with, used to authenticate the query endpoints
+ 
+@@ -152,6 +152,7 @@ Common optional settings:
+ - `COMPANY_CONTEXT_EXTRACTION_TIMEOUT_SECONDS` (default `120`)
+ - `COMPANY_CONTEXT_CHUNK_CHARS` (default `6000`)
+ - `COMPANY_CONTEXT_WORKER_CONCURRENCY` (default `4`)
++- `COMPANY_CONTEXT_EMBEDDINGS_ENABLED` (default `true`): `false` publishes documents without vectors and searches them by keyword only, with no OpenAI calls. Documents published while disabled are not embedded on re-enabling until they change
+ - `COMPANY_CONTEXT_EMBEDDINGS_MODEL` (default `text-embedding-3-small`)
+ - `COMPANY_CONTEXT_EMBEDDINGS_DIMENSIONS` (currently required to be `1536`)
+ - `COMPANY_CONTEXT_EMBEDDINGS_MAX_QUERY_DISTANCE` (default `0.8`, greater than 0 and at most 2): the largest cosine distance from the query at which a document counts as a semantic match

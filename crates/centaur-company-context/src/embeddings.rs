@@ -12,7 +12,8 @@ const EMBEDDING_BATCH_SIZE: usize = 25;
 pub struct EmbeddingsClient {
     http: Client,
     endpoint: String,
-    api_key: String,
+    /// `None` while embeddings are disabled.
+    api_key: Option<String>,
     model: String,
     dimensions: usize,
     max_query_distance: f64,
@@ -45,16 +46,28 @@ struct EmbeddingItem {
 
 impl EmbeddingsClient {
     pub fn new(config: &Config) -> Result<Self> {
+        let api_key = if config.embeddings_enabled {
+            let key = config.openai_api_key.clone();
+            Some(key.context("embeddings require OPENAI_API_KEY")?)
+        } else {
+            None
+        };
         Ok(Self {
             http: Client::builder()
                 .timeout(config.extraction_timeout)
                 .build()?,
             endpoint: format!("{}/embeddings", config.openai_base_url),
-            api_key: config.openai_api_key.clone(),
+            api_key,
             model: config.embeddings_model.clone(),
             dimensions: config.embeddings_dimensions,
             max_query_distance: config.embeddings_max_query_distance,
         })
+    }
+
+    /// Whether documents and queries are embedded. While disabled, documents
+    /// are published without vectors and searched by keyword only.
+    pub fn enabled(&self) -> bool {
+        self.api_key.is_some()
     }
 
     pub fn model(&self) -> &str {
@@ -71,6 +84,7 @@ impl EmbeddingsClient {
     }
 
     pub async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+        let api_key = self.api_key.as_ref().context("embeddings are disabled")?;
         let mut output = Vec::with_capacity(inputs.len());
         for batch in inputs.chunks(EMBEDDING_BATCH_SIZE) {
             let request = EmbeddingRequest {
@@ -83,7 +97,7 @@ impl EmbeddingsClient {
             let response = self
                 .http
                 .post(&self.endpoint)
-                .bearer_auth(&self.api_key)
+                .bearer_auth(api_key)
                 .json(&request)
                 .send()
                 .await;
@@ -140,5 +154,57 @@ impl EmbeddingsClient {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use clap::Parser;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_client_never_contacts_the_api() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = Config::try_parse_from([
+            "centaur-company-context",
+            "--database-url",
+            "postgresql://context",
+            "--console-database-url",
+            "postgresql://console",
+            "--active-record-primary-key",
+            "primary",
+            "--active-record-key-derivation-salt",
+            "salt",
+            "--embeddings-enabled",
+            "false",
+            "--openai-api-key",
+            "unused-key",
+            "--slack-bot-token",
+            "xoxb-test",
+            "--jwt-signing-secret",
+            "secret",
+            "--openai-base-url",
+            &base_url,
+        ])
+        .unwrap();
+
+        // A configured key is ignored.
+        let embeddings = EmbeddingsClient::new(&config).unwrap();
+        assert!(!embeddings.enabled());
+        assert!(embeddings.embed(&["text".to_owned()]).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+
+        config.openai_api_key = None;
+        assert!(EmbeddingsClient::new(&config).is_ok());
+        config.embeddings_enabled = true;
+        assert!(EmbeddingsClient::new(&config).is_err());
     }
 }

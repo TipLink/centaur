@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "0d6f88fc15f358dddc22a5d49c3cfb09c53f60e3",
+  "result_tree": "09a635e9183a12175d1e1464ab9c81f4649d1aa1",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -283,6 +283,10 @@
     {
       "file": "0070-brain-native-user-input.patch",
       "sha256": "0b2062012d68b6999d5b0324b6a584d17db938e70ad72f4cd393b8d534b4b184"
+    },
+    {
+      "file": "0071-company-context-embeddings-toggle.patch",
+      "sha256": "5bea64232a002fb09d525a589a23ae4ee3cd3ec7e5baeea652224e91fba47621"
     }
   ]
 }

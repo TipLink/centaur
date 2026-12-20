@@ -156,7 +156,12 @@ pub async fn project(
             .iter()
             .flat_map(|(_, chunks)| chunks.iter().map(|chunk| chunk.input.clone()))
             .collect();
-        match embeddings.embed(&inputs).await {
+        let result = if embeddings.enabled() {
+            embeddings.embed(&inputs).await
+        } else {
+            Ok(Vec::new())
+        };
+        match result {
             Ok(vectors) => {
                 let mut vectors = vectors.into_iter();
                 for (item, chunks) in &items {
@@ -195,7 +200,8 @@ pub async fn project(
 }
 
 /// Replaces the row's chunks unless the row changed or was deleted since it
-/// was read. Returns whether the chunks were written.
+/// was read. Returns whether the chunks were written. `vectors` is empty while
+/// embeddings are disabled.
 async fn write(
     pool: &PgPool,
     embeddings: &EmbeddingsClient,
@@ -203,7 +209,7 @@ async fn write(
     chunks: &[Chunk],
     vectors: &[Vec<f32>],
 ) -> Result<bool> {
-    if vectors.len() != chunks.len() {
+    if embeddings.enabled() && vectors.len() != chunks.len() {
         anyhow::bail!("embeddings response omitted a chunk");
     }
     let mut tx = pool.begin().await?;
@@ -239,7 +245,7 @@ async fn write(
     .bind(&item.external_id)
     .execute(&mut *tx)
     .await?;
-    for (chunk, vector) in chunks.iter().zip(vectors) {
+    for (index, chunk) in chunks.iter().enumerate() {
         let content_hash = hex_sha256(chunk.input.as_bytes());
         sqlx::query(
             r#"
@@ -264,6 +270,9 @@ async fn write(
         .bind(&item.written_by)
         .execute(&mut *tx)
         .await?;
+        let Some(vector) = vectors.get(index) else {
+            continue;
+        };
         sqlx::query(
             r#"
             INSERT INTO company_context_data.custom_document_chunk_embeddings (

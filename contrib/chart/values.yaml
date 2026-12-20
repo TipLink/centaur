@@ -648,7 +648,8 @@ apiClients:
 # from Google Drive, Google Calendar events, and Granola meeting notes into its
 # private system and data schemas. Off by default. Enabling it requires
 # OPENAI_API_KEY, SLACK_BOT_TOKEN, and CENTAUR_JWT_SIGNING_SECRET in the shared
-# Secret; the pod does not start without them. Review the indexers and
+# Secret; the pod does not start without them, except that embeddingsEnabled:
+# false needs no OPENAI_API_KEY. Review the indexers and
 # syncLimits below before enabling. See docs/pages/operate/company-context.mdx.
 #
 # Backwards compatibility: this block used to be named
@@ -736,6 +737,11 @@ companyContext:
   extractionTimeoutSeconds: 120
   chunkChars: 6000
   workerConcurrency: 4
+  # Embeds documents and queries through the OpenAI API. Disabling it publishes
+  # documents without vectors, searches them by keyword only, and needs no
+  # OPENAI_API_KEY. Documents published while disabled are not embedded on
+  # re-enabling until they change.
+  embeddingsEnabled: true
   embeddingsModel: text-embedding-3-small
   embeddingsDimensions: 1536
   extraEnv: {}
