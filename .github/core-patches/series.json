@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "09a635e9183a12175d1e1464ab9c81f4649d1aa1",
+  "result_tree": "9bf5517687fd335be0cbb8771968a67a0f587791",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -177,8 +177,8 @@
       "sha256": "b15127a3999bd5e841091a46911a5595b87892c19f05a73163c8001b3653e94d"
     },
     {
-      "file": "0044-app-edge-ingress-and-user-turn-events.patch",
-      "sha256": "23d7edd47e5a851af77584767a0257e9e36492d60b78941691e2610da3e306c8"
+      "file": "0044-user-turn-events.patch",
+      "sha256": "a7deeb90fca5f6250eabf9ab4eb93025d85b2bb02068e6b6fa73c63d41b31e8a"
     },
     {
       "file": "0045-retired-astra-session-guard.patch",

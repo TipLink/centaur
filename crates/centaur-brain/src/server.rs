@@ -1645,7 +1645,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn user_message_replays_once_with_only_public_fields() {
         let (brain, _, _) = brain_with_cells(None).await;
-        let thread = "app:user:prn_ada:one";
+        let thread = "api:acl_abc:one";
         let (token, _) = brain.token(thread, now());
         let turn = json!({
             "request_id":"exe_1", "tool_token":token,
