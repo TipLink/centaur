@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "9bf5517687fd335be0cbb8771968a67a0f587791",
+  "result_tree": "ae8bd41faae8809b12a831f5d45c6bcea5ddd54b",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -287,6 +287,10 @@
     {
       "file": "0071-company-context-embeddings-toggle.patch",
       "sha256": "5bea64232a002fb09d525a589a23ae4ee3cd3ec7e5baeea652224e91fba47621"
+    },
+    {
+      "file": "0072-steer-attribution-and-idempotency.patch",
+      "sha256": "128901c1dc0a83863aa6ee16a292ffe0a8bea401d47599db6fe477ff3dc3118a"
     }
   ]
 }

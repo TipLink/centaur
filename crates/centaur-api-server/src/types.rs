@@ -134,7 +134,7 @@ pub struct AppendMessagesResponse {
     pub ok: bool,
     pub message_ids: Vec<String>,
     /// Whether the appended user messages steered an active execution.
-    /// Omitted when the append held no user message.
+    /// Omitted when the append inserted no new user message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering: Option<SteeringOutcome>,
 }
