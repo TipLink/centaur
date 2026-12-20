@@ -40,7 +40,7 @@ use centaur_session_core::{
     SessionMessageInput, ThreadKey,
 };
 use centaur_session_sqlx::{
-    PgSessionStore, SessionEventListener, SessionStoreError, default_metadata,
+    AppendedMessage, PgSessionStore, SessionEventListener, SessionStoreError, default_metadata,
 };
 use centaur_telemetry::{
     record_sandbox_warm_pool_claim, record_session_execution_finished,
@@ -602,7 +602,7 @@ pub struct SteeringOutcome {
 #[derive(Clone, Debug)]
 pub struct AppendMessagesOutcome {
     pub message_ids: Vec<String>,
-    /// `None` when the append held no user message to steer with.
+    /// `None` when the append inserted no new user message to steer with.
     pub steering: Option<SteeringOutcome>,
 }
 
@@ -1805,7 +1805,7 @@ impl SessionRuntime {
             } else {
                 None
             };
-            let message_ids = self.store.append_messages(thread_key, messages).await?;
+            let appended = self.store.append_messages(thread_key, messages).await?;
             if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -1820,15 +1820,15 @@ impl SessionRuntime {
                 event = "session_messages_append_completed",
                 thread_key = %thread_key,
                 message_count = messages.len(),
-                message_id_count = message_ids.len(),
+                message_id_count = appended.len(),
                 "session messages appended"
             );
-            Ok((session, message_ids))
+            Ok((session, appended))
         }
         .instrument(span)
         .await;
 
-        let (session, message_ids) = match result {
+        let (session, appended) = match result {
             Ok(outcome) => outcome,
             Err(error) => {
                 error!(
@@ -1844,14 +1844,14 @@ impl SessionRuntime {
         };
         let steering = match session {
             Some(session) => {
-                self.forward_messages_to_active_execution(&session, messages, &message_ids)
+                self.forward_messages_to_active_execution(&session, messages, &appended)
                     .await
             }
             None => None,
         };
         self.spawn_session_title_generation(thread_key);
         Ok(AppendMessagesOutcome {
-            message_ids,
+            message_ids: appended.into_iter().map(|row| row.message_id).collect(),
             steering,
         })
     }
@@ -3305,7 +3305,7 @@ impl SessionRuntime {
         let mut execution_id = active_request_id;
         for line in input_lines {
             let line = input_line_with_session_context(thread_key, &trace, &line);
-            let input_line = match brain_input_line(&line) {
+            let mut input_line = match brain_input_line(&line) {
                 Ok(input_line) => input_line,
                 Err(error) => {
                     warn!(
@@ -3321,6 +3321,16 @@ impl SessionRuntime {
                     };
                 }
             };
+            // Each line carries its own speaker details. Keep private ingress
+            // fields out of both the Brain input and the public replay event.
+            let fields = input_line["trace_metadata"]
+                .as_object_mut()
+                .and_then(|trace| trace.remove("metadata"))
+                .unwrap_or_default();
+            let mut public = centaur_session_core::public_user_message_metadata(&fields);
+            if let Some(id) = &requester {
+                public.insert("principal_id".into(), json!(id));
+            }
             // A steer folds into the running turn and uses its tokens. It
             // mints none: a steer that becomes a turn of its own runs without
             // Code Mode, so a hand would be no use to it.
@@ -3335,7 +3345,7 @@ impl SessionRuntime {
                     None,
                     None,
                     None,
-                    None,
+                    Some(&Value::Object(public)),
                     None,
                 )
                 .await
@@ -3523,15 +3533,16 @@ impl SessionRuntime {
         &self,
         session: &Session,
         messages: &[SessionMessageInput],
-        message_ids: &[String],
+        appended: &[AppendedMessage],
     ) -> Option<SteeringOutcome> {
         let thread_key = &session.thread_key;
-        let input_lines = steering_input_lines(thread_key, messages, message_ids);
+        let (input_lines, metadata, message_ids) =
+            steering_input_lines(thread_key, messages, appended);
         if input_lines.is_empty() {
             return None;
         }
 
-        let metadata = user_metadata(messages);
+        let metadata = metadata.into_iter();
         if let Some(brain) = self.nanocode_brain(session) {
             return Some(
                 self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata)
@@ -7990,15 +8001,19 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
         .map(|m| &m.metadata)
 }
 
-fn steering_input_lines(
+fn steering_input_lines<'a>(
     thread_key: &ThreadKey,
-    messages: &[SessionMessageInput],
-    message_ids: &[String],
-) -> Vec<String> {
+    messages: &'a [SessionMessageInput],
+    appended: &'a [AppendedMessage],
+) -> (Vec<String>, Vec<&'a Value>, Vec<&'a str>) {
     messages
         .iter()
-        .zip(message_ids)
-        .filter_map(|(message, message_id)| steering_input_line(thread_key, message, message_id))
+        .zip(appended)
+        .filter(|(_, row)| row.inserted)
+        .filter_map(|(message, row)| {
+            let line = steering_input_line(thread_key, message, &row.message_id)?;
+            Some((line, &message.metadata, row.message_id.as_str()))
+        })
         .collect()
 }
 
@@ -10879,9 +10894,14 @@ mod tests {
                 metadata: json!({}),
             },
         ];
-        let message_ids = vec!["msg-user".to_owned(), "msg-assistant".to_owned()];
+        let appended = ["msg-user", "msg-assistant"].map(|id| AppendedMessage {
+            message_id: id.to_owned(),
+            inserted: true,
+        });
 
-        let lines = steering_input_lines(&thread_key, &messages, &message_ids);
+        let (lines, metadata, ids) = steering_input_lines(&thread_key, &messages, &appended);
+        assert_eq!(ids, ["msg-user"]);
+        assert_eq!(metadata, [&messages[0].metadata]);
         assert_eq!(lines.len(), 1);
 
         let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
@@ -13065,6 +13085,65 @@ mod adoption_tests {
         reset_test_store(&store).await;
     }
 
+    #[tokio::test]
+    async fn concurrent_replayed_messages_steer_only_once() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let key = ThreadKey::parse(format!("test:steer-{}", uuid::Uuid::new_v4())).unwrap();
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        fake.set_thread_status(json!({"running":"exe_active","queued":[]}));
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let runtime = runtime_with(
+            &store,
+            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
+        )
+        .with_brain(Some(Arc::new(brain)));
+        store
+            .create_or_get_session(
+                &key,
+                &HarnessType::Nanocode,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let message = |id: &str| SessionMessageInput {
+            client_message_id: Some(id.to_owned()),
+            role: MessageRole::User,
+            parts: vec![json!({"type":"text","text":id})],
+            metadata: json!({}),
+        };
+        let messages = [message("first")];
+        let send = || runtime.append_messages_with_steering(&key, &messages);
+        let (a, b) = tokio::try_join!(send(), send()).unwrap();
+        assert_eq!(a.message_ids, b.message_ids);
+        assert_eq!(fake.recorded_turns().len(), 1);
+        assert_eq!(a.steering.is_some(), b.steering.is_none());
+        assert_eq!(
+            a.steering.or(b.steering).unwrap().status,
+            SteeringStatus::Delivered
+        );
+
+        let batch = runtime
+            .append_messages_with_steering(
+                &key,
+                &[message("first"), message("second"), message("second")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.message_ids[0], a.message_ids[0]);
+        assert_eq!(batch.message_ids[1], batch.message_ids[2]);
+        let turns = fake.recorded_turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns[1].body["input_line"]["client_user_message_id"],
+            batch.message_ids[1]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_messages_reports_no_active_execution_to_steer() {
         let Some(store) = test_store().await else {
@@ -13993,7 +14072,9 @@ mod adoption_tests {
             parts: vec![json!({"type":"text","text":"hi"})],
             metadata: json!({"slack_user_id":user,"slack_team_id":team,"slack_home_team_id":team}),
         };
-        let ada = message("U12345678");
+        let mut ada = message("U12345678");
+        ada.metadata["slack_display_name"] = json!("Ada");
+        ada.metadata["slack_user_email"] = json!("private@example.test");
         let grace = message("U87654321");
         let speaker = registrar
             .register_requester(key.as_str(), Some(&ada.metadata))
@@ -14043,7 +14124,14 @@ mod adoption_tests {
             steer(std::slice::from_ref(&ada)).await.status,
             SteeringStatus::Delivered
         );
-        assert_eq!(fake.recorded_turns()[0].body["requester"], speaker.id);
+        let turn = &fake.recorded_turns()[0].body;
+        assert_eq!(turn["requester"], speaker.id);
+        assert_eq!(
+            turn["metadata"],
+            json!({"principal_id":speaker.id,"slack_display_name":"Ada",
+                "slack_user_id":"U12345678","slack_team_id":team})
+        );
+        assert!(!turn.to_string().contains("private"));
         fake.reject_turns(409, "different requester");
         assert_eq!(
             steer(std::slice::from_ref(&grace)).await,

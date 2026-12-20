@@ -49,6 +49,13 @@ static WORKFLOW_RUN_LIVE_CLAIM_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+#[derive(Debug, FromRow)]
+pub struct AppendedMessage {
+    pub message_id: String,
+    /// Only the insert wins the right to steer. A conflict keeps the original ID.
+    pub inserted: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateExecutionResult {
     pub execution: SessionExecution,
@@ -416,14 +423,14 @@ impl PgSessionStore {
         &self,
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
-    ) -> Result<Vec<String>, SessionStoreError> {
+    ) -> Result<Vec<AppendedMessage>, SessionStoreError> {
         let mut tx = self.pool.begin().await?;
-        let mut message_ids = Vec::with_capacity(messages.len());
+        let mut appended = Vec::with_capacity(messages.len());
 
         for message in messages {
             let message_id = prefixed_id("msg");
             let parts = Value::Array(message.parts.clone());
-            let persisted_message_id = sqlx::query_scalar::<_, String>(
+            let row = sqlx::query_as::<_, AppendedMessage>(
                 r#"
                 insert into session_messages
                     (message_id, thread_key, client_message_id, role, parts, metadata)
@@ -431,7 +438,7 @@ impl PgSessionStore {
                 on conflict (thread_key, client_message_id)
                     where client_message_id is not null
                 do update set client_message_id = excluded.client_message_id
-                returning message_id
+                returning message_id, message_id = $1 as inserted
                 "#,
             )
             .bind(&message_id)
@@ -442,11 +449,11 @@ impl PgSessionStore {
             .bind(message.metadata.clone())
             .fetch_one(&mut *tx)
             .await?;
-            message_ids.push(persisted_message_id);
+            appended.push(row);
         }
 
         tx.commit().await?;
-        Ok(message_ids)
+        Ok(appended)
     }
 
     pub async fn title_generation_candidate(

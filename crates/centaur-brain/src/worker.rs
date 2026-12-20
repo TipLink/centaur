@@ -1458,19 +1458,8 @@ impl Thread {
             payload["client_user_message_id"] = json!(id);
         }
         if let Some(fields) = caller_metadata {
-            for key in [
-                "source",
-                "platform",
-                "principal_id",
-                "slack_user_id",
-                "slack_team_id",
-                "slack_display_name",
-                "user_id",
-                "user_name",
-            ] {
-                if let Some(value) = fields[key].as_str().filter(|s| !s.is_empty()) {
-                    payload[key] = json!(value);
-                }
+            for (key, value) in centaur_session_core::public_user_message_metadata(fields) {
+                payload[key] = value;
             }
         }
         metadata["public_input"] = json!({
