@@ -1,4 +1,5 @@
 import { admitSlackThread } from './thread-admission'
+import { complianceActorAllowed } from './channel-user-policy'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
@@ -82,6 +83,7 @@ import {
   sessionStreamError,
   shouldSkipSlackHuddleAttachment,
   SLACK_FILE_LOGIN_REDIRECT_ERROR,
+  SLACK_FILES_DISABLED_ERROR,
   slackApiTimeoutMs,
   slackAttachmentChannelContext,
   SCHEDULE_CANCEL_ACTION,
@@ -439,6 +441,14 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
 
   chat.onAction(async event => {
     const payload = slackBlockActionPayload(event)
+    if (!complianceActorAllowed(options, {
+      channel: payload.channel_id,
+      team: payload.team_id,
+      user: payload.user_id
+    })) {
+      logger.warn('slackbotv2_channel_user_denied', { channel_id: payload.channel_id, user_id: payload.user_id })
+      return
+    }
     if (payload.action_id === PROACTIVE_MUTE_ACTION_ID) {
       await handleProactiveMuteAction(chat.thread(event.threadId), event, payload, options)
       return
@@ -683,6 +693,15 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
   // Slack's native Stop button. The adapter only aborts its local turn and
   // resets the Slack session status; the execution itself runs in api-rs.
   chat.onAgentSessionStopped(async event => {
+    // The webhook gate already matched the signed team; the event omits it.
+    if (!complianceActorAllowed(options, {
+      channel: event.channelId,
+      team: options.slackHomeTeamId,
+      user: event.userId
+    })) {
+      logger.warn('slackbotv2_channel_user_denied', { channel_id: event.channelId, user_id: event.userId })
+      return
+    }
     const thread = chat.thread(event.threadId)
     const trace: SlackbotV2Trace = {
       includeContext: false,
@@ -5098,6 +5117,7 @@ function createLateSlackFileRepair(
     },
 
     repairFromWebhook(rawBody: string): Promise<void> | null {
+      if (options.disableFiles) return null
       const payload = slackWebhookPayload(rawBody)
       if (!payload) return null
       const event = slackWebhookEvent(payload)
@@ -5271,6 +5291,7 @@ async function slackFilesInfo(
   options: SlackbotV2Options,
   fileId: string
 ): Promise<Record<string, unknown> | null> {
+  if (options.disableFiles) return null
   const fetchFn = options.fetch ?? fetch
   const url = new URL('files.info', options.slackApiUrl ?? 'https://slack.com/api/')
   url.searchParams.set('file', fileId)
@@ -5537,6 +5558,7 @@ async function slackApiAttachmentsFromFiles(
   threadId: string,
   alreadyProvided?: 'sandbox' | ReadonlySet<string>
 ): Promise<SlackbotV2ApiAttachment[]> {
+  if (options.disableFiles) return []
   const channelContext = slackAttachmentChannelContext(message, rawCurrent, threadId)
   const files = slackFiles(message).filter(
     file => !shouldSkipSlackHuddleAttachment(file, channelContext)
@@ -5605,6 +5627,7 @@ function slackFileAttachment(
 }
 
 async function fetchSlackFile(options: SlackbotV2Options, url: string): Promise<Buffer> {
+  if (options.disableFiles) throw new Error(SLACK_FILES_DISABLED_ERROR)
   if (!isSlackFileUrl(url)) throw new Error(NON_SLACK_FILE_URL_ERROR)
   const fetchFn = options.fetch ?? fetch
   const controller = new AbortController()

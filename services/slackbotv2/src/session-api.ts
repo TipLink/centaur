@@ -303,7 +303,9 @@ export async function serializeMessage(
     channelContextRaw,
     message.threadId
   )
-  if (message.attachments.length > 0) {
+  // Disabled files are neither fetched nor described to the model.
+  const filesEnabled = options?.disableFiles !== true
+  if (filesEnabled && message.attachments.length > 0) {
     for (const attachment of message.attachments) {
       const matchedRawFile = matchSlackRawFile(attachment, rawFiles)
       if (matchedRawFile && shouldSkipSlackHuddleAttachment(matchedRawFile, channelContext)) {
@@ -315,7 +317,7 @@ export async function serializeMessage(
       }
       attachments.push(serialized)
     }
-  } else {
+  } else if (filesEnabled) {
     for (const attachment of slackRawFileAttachments(message.raw, options, channelContext)) {
       attachments.push(await serializeAttachment(attachment, options))
     }
@@ -610,6 +612,7 @@ const SLACK_FILE_ORIGINS = new Set(['https://files.slack.com', 'https://files.sl
 export const NON_SLACK_FILE_URL_ERROR = 'refusing to fetch a file outside Slack with the bot token'
 export const SLACK_FILE_LOGIN_REDIRECT_ERROR =
   'Slack file download redirected to a Slack web/login page'
+export const SLACK_FILES_DISABLED_ERROR = 'Slack file ingestion is disabled'
 
 export function isSlackFileUrl(url: string): boolean {
   try {
@@ -647,6 +650,7 @@ export function isSlackLoginRedirectUrl(rawUrl: string | undefined): boolean {
 }
 
 async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promise<Buffer> {
+  if (options.disableFiles) throw new Error(SLACK_FILES_DISABLED_ERROR)
   if (!isSlackFileUrl(url)) throw new Error(NON_SLACK_FILE_URL_ERROR)
   const fetchFn = options.fetch ?? fetch
   const response = await fetchFn(url, {
@@ -1384,6 +1388,7 @@ async function fetchAttachmentData(
   options?: SlackbotV2Options
 ): Promise<Buffer | Blob | ArrayBuffer | undefined> {
   if (!attachment.fetchData) return undefined
+  if (options?.disableFiles) throw new Error(SLACK_FILES_DISABLED_ERROR)
   if (!options) return attachment.fetchData()
   return withSlackApiTimeout(options, 'fetch Slack attachment', () =>
     attachment.fetchData?.() ?? Promise.resolve(undefined)

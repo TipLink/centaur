@@ -22,9 +22,10 @@ export function parseChannelUserPolicy(raw: string | undefined): ChannelUserPoli
   return value as ChannelUserPolicy
 }
 
+/** With `failClosed`, a channel the policy does not list (or no channel) is denied. */
 export function channelUserAllowed(policy: ChannelUserPolicy | undefined,
-  channel: unknown, team: unknown, user: unknown): boolean {
-  if (typeof channel !== 'string' || !policy || !Object.hasOwn(policy, channel)) return true
+  channel: unknown, team: unknown, user: unknown, failClosed = false): boolean {
+  if (typeof channel !== 'string' || !policy || !Object.hasOwn(policy, channel)) return !failClosed
   const rule = policy[channel]!
   return team === rule.team_id && typeof user === 'string' && rule.allowed_user_ids.includes(user)
 }
@@ -62,8 +63,9 @@ export function supportsNativeUserInput(
 }
 
 /** Filter only; Slack's SDK must still verify the original request before accepting it. */
-export function channelWebhookAllowed(payload: Record<string, unknown>, policy: ChannelUserPolicy | undefined): boolean {
-  if (!policy || !Object.keys(policy).length) return true
+export function channelWebhookAllowed(payload: Record<string, unknown>, policy: ChannelUserPolicy | undefined,
+  failClosed = false): boolean {
+  if (!failClosed && (!policy || !Object.keys(policy).length)) return true
   const event = object(payload.event)
   const team = object(payload.team)
   const user = object(payload.user)
@@ -73,11 +75,15 @@ export function channelWebhookAllowed(payload: Record<string, unknown>, policy: 
   const channels = slackWebhookChannels(payload)
   const actor = payload.type === 'event_callback' ? event.user : (user.id ?? payload.user_id)
   const teamId = payload.team_id ?? team.id
+  if (failClosed && (isDirectConversationType(event.channel_type)
+    || !channels.some(id => typeof id === 'string'))) return false
   for (const id of channels) {
-    if (!channelUserAllowed(policy, id, teamId, actor)) return false
+    // Absent fields name no destination; any present one must be listed.
+    if (failClosed && id === undefined) continue
+    if (!channelUserAllowed(policy, id, teamId, actor, failClosed)) return false
     // Do not use the original message author to authorize someone else's edit.
     // Edited/deleted events cannot start or repair protected-channel executions.
-    if (typeof id === 'string' && Object.hasOwn(policy, id)
+    if (typeof id === 'string' && policy && Object.hasOwn(policy, id)
       && (event.subtype === 'message_changed' || event.subtype === 'message_deleted'
         || event.bot_id || message.bot_id)) return false
   }
@@ -86,4 +92,77 @@ export function channelWebhookAllowed(payload: Record<string, unknown>, policy: 
   if ((payload.type === 'block_actions' || isNativeQuestionModal(payload))
     && !channels.some(id => typeof id === 'string' && /^[CGD]/.test(id))) return false
   return true
+}
+
+function isDirectConversationType(value: unknown): boolean {
+  return value === 'im' || value === 'mpim'
+}
+
+export type ComplianceIngressOptions = {
+  channelUserPolicy?: ChannelUserPolicy
+  expectedAppId?: string
+  expectedTeamId?: string
+  failClosedChannels?: boolean
+}
+
+/** Validates the opt-in Compliance ingress settings; unset values leave admission unchanged. */
+export function parseComplianceIngress(input: ComplianceIngressOptions): Pick<ComplianceIngressOptions,
+  'expectedAppId' | 'expectedTeamId' | 'failClosedChannels'> {
+  if (input.expectedTeamId !== undefined && !/^T[A-Z0-9]+$/.test(input.expectedTeamId)) {
+    throw new Error('Invalid SLACKBOTV2_EXPECTED_TEAM_ID')
+  }
+  if (input.expectedAppId !== undefined && !/^A[A-Z0-9]+$/.test(input.expectedAppId)) {
+    throw new Error('Invalid SLACKBOTV2_EXPECTED_APP_ID')
+  }
+  if (input.failClosedChannels === true) {
+    const policy = input.channelUserPolicy
+    if (!policy || !Object.keys(policy).length) {
+      throw new Error('SLACKBOTV2_FAIL_CLOSED_CHANNELS requires a nonempty SLACKBOTV2_CHANNEL_USER_POLICY')
+    }
+    if (input.expectedTeamId !== undefined
+      && Object.values(policy).some(rule => rule.team_id !== input.expectedTeamId)) {
+      throw new Error('SLACKBOTV2_CHANNEL_USER_POLICY team_id must match SLACKBOTV2_EXPECTED_TEAM_ID')
+    }
+  }
+  return {
+    ...(input.expectedAppId !== undefined ? { expectedAppId: input.expectedAppId } : {}),
+    ...(input.expectedTeamId !== undefined ? { expectedTeamId: input.expectedTeamId } : {}),
+    ...(input.failClosedChannels === true ? { failClosedChannels: true } : {})
+  }
+}
+
+export function complianceIngressEnabled(options: ComplianceIngressOptions): boolean {
+  return options.failClosedChannels === true
+    || options.expectedTeamId !== undefined
+    || options.expectedAppId !== undefined
+}
+
+/**
+ * Signed payloads must name the expected workspace and app. Slack's
+ * `url_verification` handshake carries neither, so callers admit it first.
+ */
+export function slackWebhookIdentityAllowed(payload: Record<string, unknown>,
+  options: Pick<ComplianceIngressOptions, 'expectedAppId' | 'expectedTeamId'>): boolean {
+  if (options.expectedAppId !== undefined && payload.api_app_id !== options.expectedAppId) return false
+  const expectedTeam = options.expectedTeamId
+  if (expectedTeam === undefined) return true
+  const teams = [payload.team_id, object(payload.team).id].filter(team => team !== undefined)
+  if (!teams.length || teams.some(team => team !== expectedTeam)) return false
+  const authorizations = payload.authorizations
+  if (authorizations === undefined) return true
+  return Array.isArray(authorizations)
+    && authorizations.every(authorization => object(authorization).team_id === expectedTeam)
+}
+
+/** Handler-side recheck of the webhook gate; a no-op unless a Compliance control is enabled. */
+export function complianceActorAllowed(options: ComplianceIngressOptions, actor: {
+  channel: unknown
+  channelType?: unknown
+  team: unknown
+  user: unknown
+}): boolean {
+  if (options.expectedTeamId !== undefined && actor.team !== options.expectedTeamId) return false
+  if (options.failClosedChannels !== true) return true
+  return !isDirectConversationType(actor.channelType)
+    && channelUserAllowed(options.channelUserPolicy, actor.channel, actor.team, actor.user, true)
 }

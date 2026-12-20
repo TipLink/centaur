@@ -174,6 +174,14 @@ export type SlackbotV2Options = {
   /** Approved human callers per protected channel; omitted channels retain normal admission. */
   threadAdmissionUrl?: string
   channelUserPolicy?: ChannelUserPolicy
+  /** Deny every channel, DM, and user that `channelUserPolicy` does not list. */
+  failClosedChannels?: boolean
+  /** Drop signed payloads from any other Slack workspace (`team_id`). */
+  expectedTeamId?: string
+  /** Drop signed payloads addressed to any other Slack app (`api_app_id`). */
+  expectedAppId?: string
+  /** Never fetch, hydrate, or forward Slack file attachments. */
+  disableFiles?: boolean
   allowedExternalTeamIds?: readonly string[]
   apiKey?: string
   apiUrl: string

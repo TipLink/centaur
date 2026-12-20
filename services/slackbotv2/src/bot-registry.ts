@@ -119,7 +119,9 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           autoJoinCreatedChannels: false,
           proactivity: undefined,
           state: undefined,
-          stateKeyPrefix: prefix
+          stateKeyPrefix: prefix,
+          // A named bot is a separate Slack app; check its own app ID.
+          ...(baseOptions.expectedAppId ? { expectedAppId: bot.app_id } : {})
         })
         bots.set(slug, { fingerprint, instance })
         if (existing) {

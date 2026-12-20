@@ -8,7 +8,7 @@ import {
 import { createBotRegistry } from './bot-registry'
 import { drainForShutdown } from './shutdown'
 import { parseChannelDefaults } from './channel-defaults'
-import { parseChannelUserPolicy } from './channel-user-policy'
+import { parseChannelUserPolicy, parseComplianceIngress } from './channel-user-policy'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
 import { resolveSlackBotUserId } from './slack-user'
@@ -62,9 +62,19 @@ const consoleLogger = {
   child: () => consoleLogger
 }
 
+const channelUserPolicy = parseChannelUserPolicy(process.env.SLACKBOTV2_CHANNEL_USER_POLICY)
+const complianceIngress = parseComplianceIngress({
+  channelUserPolicy,
+  expectedAppId: optionalEnv('SLACKBOTV2_EXPECTED_APP_ID'),
+  expectedTeamId: optionalEnv('SLACKBOTV2_EXPECTED_TEAM_ID'),
+  failClosedChannels: booleanEnv('SLACKBOTV2_FAIL_CLOSED_CHANNELS', false)
+})
+
 const options: SlackbotV2Options = {
   threadAdmissionUrl: optionalEnv('SLACKBOTV2_THREAD_ADMISSION_URL'),
-  channelUserPolicy: parseChannelUserPolicy(process.env.SLACKBOTV2_CHANNEL_USER_POLICY),
+  channelUserPolicy,
+  ...complianceIngress,
+  disableFiles: booleanEnv('SLACKBOTV2_DISABLE_FILES', false),
   apiUrl,
   agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
   promptSuggestionsEnabled: booleanEnv('SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED', false),
@@ -135,6 +145,9 @@ const options: SlackbotV2Options = {
   logger: consoleLogger
 }
 options.slackHomeTeamId = await resolveSlackHomeTeamId(options)
+if (options.expectedTeamId && options.slackHomeTeamId !== options.expectedTeamId) {
+  throw new Error('SLACK_BOT_TOKEN belongs to a workspace other than SLACKBOTV2_EXPECTED_TEAM_ID')
+}
 if (options.postgresUrl && !options.postgresPool) {
   const sharedPool = new pg.Pool({ connectionString: options.postgresUrl })
   sharedPool.on('error', error => {
@@ -184,6 +197,10 @@ console.log(
     ack_reaction_name: options.ackReactionName,
     steering_reaction_enabled: options.steeringReactionEnabled,
     steering_reaction_name: options.steeringReactionName,
+    fail_closed_channels: options.failClosedChannels === true,
+    expected_team_id_enforced: options.expectedTeamId !== undefined,
+    expected_app_id_enforced: options.expectedAppId !== undefined,
+    files_disabled: options.disableFiles === true,
     port: server.port,
     api_url: apiUrl
   })
