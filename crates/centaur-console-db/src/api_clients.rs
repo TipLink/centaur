@@ -12,6 +12,10 @@ pub struct ApiClient {
     pub secret_digest: String,
     pub scopes: Vec<String>,
     pub allowed_thread_prefixes: Vec<String>,
+    pub allow_joined_public_slack_channels: bool,
+    pub excluded_channel_roles: Vec<String>,
+    pub excluded_channel_ids: Vec<String>,
+
     pub disabled: bool,
 }
 
@@ -34,26 +38,88 @@ pub fn validate_thread_prefixes(prefixes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve only the canonical principal of an active public channel. A Slack
-/// channel id alone cannot distinguish a public channel from a private one.
-pub async fn api_client_channel_principal(
+#[derive(sqlx::FromRow)]
+pub struct ApiClientChannel {
+    pub team_id: String,
+    pub channel_id: String,
+    pub name: String,
+    pub principal_id: i64,
+    pub teamless: bool,
+    pub foreign_id: String,
+}
+
+/// Both single-thread authorization and discovery use this live grant.
+pub async fn api_client_channels(
     pool: &PgPool,
-    team: &str,
-    channel: &str,
-    foreign_id: &str,
-) -> Result<Option<i64>> {
-    Ok(sqlx::query_scalar(
-        "SELECT p.id FROM principals p JOIN slack_bot_channels c \
-         ON c.team_id = p.slack_team_id AND c.channel_id = p.slack_channel_id \
-         WHERE c.team_id = $1 AND c.channel_id = $2 AND c.active AND NOT c.archived AND NOT c.private \
-           AND c.last_seen_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
-           AND p.kind = 'slack_channel' AND p.foreign_id = $3",
+    client_id: i64,
+    channel: Option<(Option<&str>, &str)>,
+) -> Result<Vec<ApiClientChannel>> {
+    let (team, channel) = channel.unzip();
+    Ok(sqlx::query_as(
+        "WITH granted AS (
+           -- Count active workspaces before filtering for visibility or a principal.
+           SELECT c.*,count(*) OVER (PARTITION BY c.channel_id)=1 AS teamless,
+                  a.excluded_channel_ids,a.excluded_channel_roles
+         FROM api_clients a JOIN slack_bot_channels c ON
+              a.allow_joined_public_slack_channels OR
+              ('slack:' || c.team_id || ':' || c.channel_id || ':') = ANY(a.allowed_thread_prefixes)
+         WHERE a.id=$1 AND a.disabled_at IS NULL
+           AND c.active AND ($3::text IS NULL OR c.channel_id=$3)
+         )
+         SELECT c.team_id,c.channel_id,c.name,p.id principal_id,p.foreign_id,c.teamless
+         FROM granted c
+         JOIN principals p ON c.team_id=p.slack_team_id AND c.channel_id=p.slack_channel_id
+         WHERE ($2::text IS NULL OR c.team_id=$2)
+           AND c.channel_id LIKE 'C%' AND NOT c.archived AND NOT c.private
+           AND c.is_member AND NOT c.ext_shared
+           AND c.last_seen_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes'
+           AND c.channel_id <> ALL(c.excluded_channel_ids)
+           AND p.kind='slack_channel' AND p.foreign_id IS NOT NULL
+           AND NOT EXISTS (SELECT FROM principal_roles pr JOIN roles r ON r.id=pr.role_id
+                WHERE pr.principal_id=p.id AND
+                  (lower(coalesce(r.foreign_id,''))=ANY(c.excluded_channel_roles)
+                   OR lower(coalesce(r.name,''))=ANY(c.excluded_channel_roles)))",
     )
-    .bind(team)
+    .bind(client_id)
+    .bind(team.flatten())
     .bind(channel)
-    .bind(foreign_id)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await?)
+}
+
+#[derive(Default, sqlx::FromRow)]
+pub struct SessionReader {
+    pub email: Option<String>,
+    pub has_slack_identity: bool,
+    pub principal_id: Option<i64>,
+    pub foreign_id: Option<String>,
+    pub team_id: Option<String>,
+    pub subject: Option<String>,
+}
+
+/// Resolve the active user and only an unambiguous Slack pair, as in effective_credentials.sql.
+pub async fn session_reader(pool: &PgPool, email: &str) -> Result<SessionReader> {
+    let mut rows = sqlx::query_as::<_, SessionReader>(
+        r"
+        SELECT DISTINCT u.id, lower(trim(u.email)) email,p.id principal_id,p.foreign_id,ui.team_id,ui.subject,
+               EXISTS (SELECT FROM user_identities i WHERE i.user_id=u.id AND i.provider='slack') AS has_slack_identity
+        FROM users u LEFT JOIN principals p ON p.kind='console_user' AND p.console_user_id=u.id
+        LEFT JOIN user_identities ui ON ui.user_id=u.id AND ui.provider='slack'
+          AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$' AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
+          AND NOT EXISTS (SELECT FROM user_identities other
+            WHERE other.user_id=u.id AND other.provider='slack'
+              AND (other.subject,other.team_id) IS DISTINCT FROM (ui.subject,ui.team_id))
+        WHERE u.status='active' AND lower(trim(u.email))=lower(trim($1))
+        LIMIT 2",
+    )
+    .bind(email)
+    .fetch_all(pool)
+    .await?;
+    Ok(if rows.len() == 1 {
+        rows.remove(0)
+    } else {
+        SessionReader::default()
+    })
 }
 
 /// A principal attached to an API client.
@@ -67,6 +133,7 @@ pub struct ApiClientPrincipal {
 pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>> {
     let Some(row) = sqlx::query(
         "SELECT id, name, secret_digest, scopes, allowed_thread_prefixes, \
+                allow_joined_public_slack_channels, excluded_channel_roles, excluded_channel_ids, \
                 disabled_at IS NOT NULL AS disabled \
          FROM api_clients WHERE id = $1",
     )
@@ -94,6 +161,9 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
         secret_digest: row.try_get("secret_digest")?,
         scopes,
         allowed_thread_prefixes,
+        allow_joined_public_slack_channels: row.try_get("allow_joined_public_slack_channels")?,
+        excluded_channel_roles: row.try_get("excluded_channel_roles")?,
+        excluded_channel_ids: row.try_get("excluded_channel_ids")?,
         disabled: row.try_get("disabled")?,
     }))
 }

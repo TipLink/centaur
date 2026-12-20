@@ -299,6 +299,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
     use crate::console::guard::GuardedRoutes;
     let protected = GuardedRoutes::new(state.clone())
         .methods(
+            "/api/sessions",
+            get(crate::session_reads::list),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
+            "/api/session/{thread_key}/transcript",
+            get(crate::session_reads::transcript),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
             "/api/session/{thread_key}",
             post(create_or_get_session).get(get_session_context),
             [
@@ -566,6 +576,9 @@ pub(crate) async fn authorize_api_client_session(
     thread_key: Option<&ThreadKey>,
 ) -> Result<Option<ChannelPrincipal>, ApiError> {
     let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
+    if route == "/api/sessions" && method == Method::GET {
+        return Ok(None);
+    }
     let key = thread_key.ok_or_else(denied)?;
     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
         return Ok(None);
@@ -575,6 +588,7 @@ pub(crate) async fn authorize_api_client_session(
         "/api/session/{thread_key}/messages"
         | "/api/session/{thread_key}/execute"
         | "/api/session/{thread_key}/interrupt"
+        | "/api/session/{thread_key}/transcript"
         | "/api/session/{thread_key}/events" => false,
         _ => return Err(denied()),
     };
@@ -678,7 +692,7 @@ async fn create_or_get_session(
                         .to_owned(),
                 ));
             }
-            let principal = if let Some(Extension(ChannelPrincipal(principal))) = channel {
+            let principal = if let Some(Extension(ChannelPrincipal { principal, .. })) = channel {
                 if request.principal.is_some() {
                     return Err(ApiError::Forbidden(
                         "Slack channels have a fixed principal".into(),

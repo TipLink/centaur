@@ -181,7 +181,7 @@ async fn security_service_clients_reject_personal_principals() {
         pool,
         &fixture.name("empty"),
         &[],
-        &[],
+        Default::default(),
         fixture.admin,
         &digest,
         None,
@@ -219,7 +219,7 @@ async fn security_service_clients_reject_personal_principals() {
                 pool,
                 &fixture.name(kind),
                 &[],
-                &[],
+                Default::default(),
                 fixture.admin,
                 &digest,
                 Some(principal)
@@ -241,7 +241,12 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
         &fixture.pool,
         &fixture.name("client"),
         &["sessions:read".to_owned()],
-        &["slack:T123:C_GENERAL:".to_owned()],
+        centaur_console_db::areas::admin::ChannelPolicy {
+            prefixes: Some(&["slack:T123:C_GENERAL:".to_owned()]),
+            roles: Some(&["Compliance".into()]),
+            joined: Some(true),
+            ids: Some(&["C1".into()]),
+        },
         fixture.admin,
         &digest,
         Some(principal),
@@ -264,20 +269,32 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
         id,
         Some(&fixture.name("renamed")),
         Some(&["sessions:read".to_owned(), "sessions:write".to_owned()]),
-        None,
+        Default::default(),
     )
     .await
     .unwrap();
     let renamed = api_client(&fixture.pool, id).await.unwrap().unwrap();
     assert_eq!(renamed.client.name, fixture.name("renamed"));
     assert_eq!(renamed.client.scopes.len(), 2);
+    assert!(renamed.client.allow_joined_public_slack_channels);
+    assert_eq!(renamed.client.excluded_channel_roles, ["compliance"]);
+    assert_eq!(renamed.client.excluded_channel_ids, ["C1"]);
     assert_eq!(
         renamed.client.allowed_thread_prefixes,
         client.client.allowed_thread_prefixes
     );
-    update_api_client(&fixture.pool, id, None, None, Some(&[]))
-        .await
-        .unwrap();
+    update_api_client(
+        &fixture.pool,
+        id,
+        None,
+        None,
+        centaur_console_db::areas::admin::ChannelPolicy {
+            prefixes: Some(&[]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert!(
         centaur_console_db::find_api_client(&fixture.pool, id)
             .await

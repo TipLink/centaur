@@ -20,6 +20,8 @@ pub struct RemoteChannel {
     pub name: String,
     pub private: bool,
     pub archived: bool,
+    pub is_member: bool,
+    pub ext_shared: bool,
 }
 
 /// A channel whose membership is due for a refresh.
@@ -46,13 +48,14 @@ pub async fn replace_catalog(
     for channel in channels {
         sqlx::query(
             "INSERT INTO slack_bot_channels \
-               (team_id, channel_id, bot_user_id, name, private, archived, active, last_seen_at, \
+               (team_id, channel_id, bot_user_id, name, private, archived, is_member, ext_shared, active, last_seen_at, \
                 created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, NOT $6, (now() AT TIME ZONE 'UTC'), \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOT $6, (now() AT TIME ZONE 'UTC'), \
                      (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC')) \
              ON CONFLICT (team_id, channel_id) DO UPDATE SET \
                bot_user_id = EXCLUDED.bot_user_id, name = EXCLUDED.name, \
                private = EXCLUDED.private, archived = EXCLUDED.archived, \
+               is_member = EXCLUDED.is_member, ext_shared = EXCLUDED.ext_shared, \
                active = EXCLUDED.active, last_seen_at = EXCLUDED.last_seen_at, \
                updated_at = EXCLUDED.updated_at",
         )
@@ -62,6 +65,8 @@ pub async fn replace_catalog(
         .bind(&channel.name)
         .bind(channel.private)
         .bind(channel.archived)
+        .bind(channel.is_member)
+        .bind(channel.ext_shared)
         .execute(&mut *tx)
         .await?;
     }

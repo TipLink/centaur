@@ -12,8 +12,8 @@ mod system_settings;
 mod users;
 
 pub use api_clients::{
-    ApiClientLink, ApiClientPrincipalRef, ApiClientRow, ApiClientWithLinks, api_client,
-    api_clients, attach_api_client_principal, create_api_client, delete_api_client,
+    ApiClientLink, ApiClientPrincipalRef, ApiClientRow, ApiClientWithLinks, ChannelPolicy,
+    api_client, api_clients, attach_api_client_principal, create_api_client, delete_api_client,
     detach_api_client_principal, find_api_client_link, find_api_client_principal,
     make_default_api_client_principal, rotate_api_client_secret, set_api_client_disabled,
     update_api_client,

@@ -13,10 +13,11 @@ use axum::{
 };
 use centaur_console_db::ConsoleUser;
 use centaur_console_db::areas::admin::{
-    ApiClientLink, ApiClientPrincipalRef, ApiClientWithLinks, api_client, api_clients,
-    attach_api_client_principal, create_api_client, delete_api_client, detach_api_client_principal,
-    find_api_client_link, find_api_client_principal, make_default_api_client_principal,
-    rotate_api_client_secret, set_api_client_disabled, update_api_client,
+    ApiClientLink, ApiClientPrincipalRef, ApiClientWithLinks, ChannelPolicy, api_client,
+    api_clients, attach_api_client_principal, create_api_client, delete_api_client,
+    detach_api_client_principal, find_api_client_link, find_api_client_principal,
+    make_default_api_client_principal, rotate_api_client_secret, set_api_client_disabled,
+    update_api_client,
 };
 use centaur_console_db::model::{
     ApiClient as ApiClientModel, ApiClientPrincipal as ApiClientPrincipalModel, ConsoleModel,
@@ -53,6 +54,12 @@ struct CreateApiClient {
     scopes: Scopes,
     #[garde(custom(thread_prefixes))]
     allowed_thread_prefixes: Option<Vec<String>>,
+    #[garde(skip)]
+    allow_joined_public_slack_channels: Option<bool>,
+    #[garde(custom(channel_roles))]
+    excluded_channel_roles: Option<Vec<String>>,
+    #[garde(custom(channel_ids))]
+    excluded_channel_ids: Option<Vec<String>>,
     /// A reference the handler resolves, not a rule of the record.
     #[serde(default)]
     #[garde(skip)]
@@ -71,6 +78,30 @@ struct UpdateApiClient {
     scopes: Option<Scopes>,
     #[garde(custom(thread_prefixes))]
     allowed_thread_prefixes: Option<Vec<String>>,
+    #[garde(skip)]
+    allow_joined_public_slack_channels: Option<bool>,
+    #[garde(custom(channel_roles))]
+    excluded_channel_roles: Option<Vec<String>>,
+    #[garde(custom(channel_ids))]
+    excluded_channel_ids: Option<Vec<String>>,
+}
+
+fn channel_roles(values: &Option<Vec<String>>, _: &()) -> garde::Result {
+    ChannelPolicy {
+        roles: values.as_deref(),
+        ..Default::default()
+    }
+    .validate()
+    .map_err(|e| garde::Error::new(e.to_string()))
+}
+
+fn channel_ids(values: &Option<Vec<String>>, _: &()) -> garde::Result {
+    ChannelPolicy {
+        ids: values.as_deref(),
+        ..Default::default()
+    }
+    .validate()
+    .map_err(|e| garde::Error::new(e.to_string()))
 }
 
 fn thread_prefixes(prefixes: &Option<Vec<String>>, _: &()) -> garde::Result {
@@ -159,6 +190,9 @@ struct ApiClientPayload {
     name: String,
     scopes: Vec<String>,
     allowed_thread_prefixes: Vec<String>,
+    allow_joined_public_slack_channels: bool,
+    excluded_channel_roles: Vec<String>,
+    excluded_channel_ids: Vec<String>,
     disabled: bool,
     #[serde(with = "centaur_console_db::timestamp::primitive_option")]
     disabled_at: Option<PrimitiveDateTime>,
@@ -272,7 +306,12 @@ async fn create(
         &pool,
         data.name.as_deref().unwrap_or_default(),
         data.scopes.as_slice(),
-        data.allowed_thread_prefixes.as_deref().unwrap_or_default(),
+        ChannelPolicy {
+            prefixes: data.allowed_thread_prefixes.as_deref(),
+            joined: data.allow_joined_public_slack_channels,
+            roles: data.excluded_channel_roles.as_deref(),
+            ids: data.excluded_channel_ids.as_deref(),
+        },
         user.id,
         &common::token_digest(&secret),
         principal.map(|principal| principal.id),
@@ -291,13 +330,24 @@ async fn update(
     let pool = common::pool(&state)?;
     let client = load(&pool, &id).await?;
     data.validate_fields()?;
-    if data.name.is_some() || data.scopes.is_some() || data.allowed_thread_prefixes.is_some() {
+    if data.name.is_some()
+        || data.scopes.is_some()
+        || data.allowed_thread_prefixes.is_some()
+        || data.allow_joined_public_slack_channels.is_some()
+        || data.excluded_channel_roles.is_some()
+        || data.excluded_channel_ids.is_some()
+    {
         update_api_client(
             &pool,
             client.client.id,
             data.name.flatten().as_deref(),
             data.scopes.as_ref().map(Scopes::as_slice),
-            data.allowed_thread_prefixes.as_deref(),
+            ChannelPolicy {
+                prefixes: data.allowed_thread_prefixes.as_deref(),
+                joined: data.allow_joined_public_slack_channels,
+                roles: data.excluded_channel_roles.as_deref(),
+                ids: data.excluded_channel_ids.as_deref(),
+            },
         )
         .await?;
     }
@@ -441,6 +491,9 @@ fn payload(client: &ApiClientWithLinks, secret: Option<&str>) -> ApiClientPayloa
         name: client.client.name.clone(),
         scopes: client.client.scopes.clone(),
         allowed_thread_prefixes: client.client.allowed_thread_prefixes.clone(),
+        allow_joined_public_slack_channels: client.client.allow_joined_public_slack_channels,
+        excluded_channel_roles: client.client.excluded_channel_roles.clone(),
+        excluded_channel_ids: client.client.excluded_channel_ids.clone(),
         disabled: client.client.disabled(),
         disabled_at: client.client.disabled_at,
         principals_count: client.links.len(),
@@ -483,6 +536,24 @@ mod tests {
     /// passes.
     fn rejected(body: serde_json::Value) -> Option<Vec<String>> {
         common::detail_keys::<CreateApiClient>(body)
+    }
+
+    #[test]
+    fn api_client_exclusions_must_be_identifiers() {
+        for (field, value) in [
+            ("excluded_channel_roles", ""),
+            ("excluded_channel_roles", "a b"),
+            ("excluded_channel_ids", "G12"),
+            ("excluded_channel_ids", "C"),
+            ("excluded_channel_ids", "C1\n"),
+        ] {
+            let body = json!({"name":"test","scopes":["sessions:read"],(field):[value]});
+            assert_eq!(rejected(body.clone()), Some(vec![field.to_owned()]));
+            assert_eq!(
+                common::detail_keys::<UpdateApiClient>(body),
+                Some(vec![field.to_owned()])
+            );
+        }
     }
 
     #[test]
