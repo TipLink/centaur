@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "2094ebc4fc25a1732e769bcb5cd9d6303393141a",
+  "result_tree": "e0ae9da5558db4988d23c4b8190bc4f69031fe0c",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -307,6 +307,10 @@
     {
       "file": "0076-compliance-zdr-slack-fail-closed.patch",
       "sha256": "986bf838d72e31cc96826d669493c7555ce7b2ba2b9d290f621ad51e352301e3"
+    },
+    {
+      "file": "0077-brain-steer-no-session-switch.patch",
+      "sha256": "8963b27062c206105517f0dd4f88030ab511d6f3a3773d7805cb00b4b387f5da"
     }
   ]
 }
