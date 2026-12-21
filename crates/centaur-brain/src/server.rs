@@ -600,7 +600,7 @@ fn unavailable() -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{codemode::tests::keys, worker};
     use centaur_codemode_protocol::token::{
@@ -1011,7 +1011,7 @@ mod tests {
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
     /// then answers. Returns its base URL and the request bodies it saw. With
     /// a `gate`, each tool call waits for a permit.
-    async fn model_server(
+    pub(crate) async fn model_server(
         gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use axum::{extract::State as Shared, response::IntoResponse};
