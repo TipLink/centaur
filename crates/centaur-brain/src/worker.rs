@@ -1165,6 +1165,25 @@ impl Brain {
             return NextTurn::Run(next_id);
         };
         let active = thread.active_session();
+        // A steer stays queued until the inbox that accepted it can withdraw it.
+        // Switching sessions first would lose the receipt and run it again, so
+        // settle every accepted steer, wherever it is queued, before this turn.
+        for record in &pending {
+            let request_id = &record.request_id;
+            match active.inbox.steering(request_id).await {
+                Ok(true) => return NextTurn::Run(request_id.clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        session_id = %thread.session_id,
+                        execution_id = %request_id,
+                        %error,
+                        "could not check steer receipt; resuming the active session"
+                    );
+                    return NextTurn::Resume;
+                }
+            }
+        }
         let active_initial = active.initial_settings();
         let questions_enabled = user_input::requester(next.metadata.get()).is_some();
         if target_model == active.model && active.questions_enabled == questions_enabled {
@@ -3661,6 +3680,363 @@ mod tests {
             waiter.await.unwrap();
             assert!(acquired_a2.load(Ordering::Acquire));
             assert!(opening.locks.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_steer_on_a_question_enabled_turn_stays_in_the_active_inbox() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (url, code_mode) = runtime.block_on(async {
+            let (url, _) = crate::server::tests::model_server(None).await;
+            (url, codemode::tests::code_mode("http://127.0.0.1:1"))
+        });
+        run_on_executor(async {
+            let brain = Arc::new(Brain {
+                storage: open_storage(None, codemode::effects()).await.unwrap(),
+                default_model: parse_model("luna").unwrap(),
+                thinking: Thinking::Low,
+                codex_fast_models: Vec::new(),
+                openai: openai_client(Some(&url), CodexAuthMode::ApiKey).unwrap(),
+                anthropic_base_url: None,
+                anthropic_auth_mode: AnthropicAuthMode::ApiKey,
+                google: google(None),
+                code_mode,
+                hands: None,
+                activity_events: None,
+                tracer: None,
+                capture_transcripts: false,
+                capture_tool_traces: false,
+                threads: Default::default(),
+                opening: Default::default(),
+                opened: watch::channel(0).0,
+            });
+            let root = ThreadRef {
+                key: "slack:T:C:1".into(),
+                session_id: uuid::Uuid::now_v7().to_string(),
+                system_prompt: Some(String::new()),
+            };
+            let submit = async |id: &str, text: &str, steer: bool| {
+                let input =
+                    json!({"type":"user","message":{"content":[{"type":"text","text":text}]}});
+                let token = (!steer).then(|| codemode::TurnToken {
+                    requester: Some("prn_ada".into()),
+                    token: "test".into(),
+                    expires_at: i64::MAX,
+                    as_of: None,
+                });
+                brain
+                    .submit(
+                        &root,
+                        id,
+                        &input,
+                        steer,
+                        steer.then(|| "prn_ada".into()),
+                        token,
+                        None,
+                        None,
+                        (!steer).then_some("U1"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            };
+            submit("first", "Help choose", false).await;
+            let thread = brain.open_thread(&root.session_id).unwrap();
+            let active = thread.active_session();
+            assert_eq!(active.session_id, root.session_id);
+            assert!(active.questions_enabled);
+
+            // The model parks on request_user_input until the steer cancels it.
+            nanocode_executor::timeout(Duration::from_secs(20), async {
+                loop {
+                    let list = thread
+                        .questions
+                        .api(user_input::Operation::List)
+                        .await
+                        .unwrap();
+                    if list["requests"][0].is_object() {
+                        break;
+                    }
+                    nanocode_executor::sleep(DRIVE_POLL).await;
+                }
+            })
+            .await
+            .expect("first turn asks a question");
+            assert!(submit("steer", "decision withdrawn", true).await.steered);
+
+            let wait_for_idle = async || {
+                nanocode_executor::timeout(Duration::from_secs(20), async {
+                    while thread.driving.load(Ordering::Acquire) {
+                        nanocode_executor::sleep(DRIVE_POLL).await;
+                    }
+                })
+                .await
+                .expect("inbox drained");
+            };
+            wait_for_idle().await;
+            assert_eq!(
+                thread.log.turn("first").await.unwrap().unwrap().state,
+                TurnState::Completed
+            );
+            let page = thread.page(0).await.unwrap();
+            let mut withdrawn = false;
+            for event in page
+                .events
+                .iter()
+                .filter(|e| e.request_id.as_deref() == Some("steer"))
+            {
+                let body: Value = serde_json::from_str(event.event.get()).unwrap();
+                assert!(!matches!(
+                    body["type"].as_str(),
+                    Some("running" | "run.started")
+                ));
+                if body["type"] == "result" {
+                    assert_eq!(body["status"], "cancelled");
+                    assert_eq!(body["steered"], true);
+                    withdrawn = true;
+                }
+            }
+            assert!(withdrawn);
+            assert!(Arc::ptr_eq(&active, &thread.active_session()));
+
+            submit("next", "Confirm decision withdrawn", false).await;
+            wait_for_idle().await;
+            assert_eq!(
+                thread.log.turn("next").await.unwrap().unwrap().state,
+                TurnState::Completed
+            );
+            assert!(Arc::ptr_eq(&active, &thread.active_session()));
+        });
+    }
+
+    /// A running question-enabled turn whose first model request is held by
+    /// `gate`, so steers are accepted but cannot be read until it is released.
+    struct SteerFixture {
+        brain: Arc<Brain>,
+        root: ThreadRef,
+        thread: Arc<Thread>,
+        gate: Arc<tokio::sync::Semaphore>,
+        cells: codemode::tests::Seen,
+        _servers: tokio::runtime::Runtime,
+    }
+
+    impl SteerFixture {
+        async fn start() -> Self {
+            let servers = tokio::runtime::Runtime::new().unwrap();
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let cells = codemode::tests::Seen::default();
+            let (model_gate, seen) = (Arc::clone(&gate), Arc::clone(&cells));
+            let (url, code_mode) = servers
+                .spawn(async move {
+                    let (url, _) = crate::server::tests::model_server(Some(model_gate)).await;
+                    let executor =
+                        codemode::tests::serve(vec![("/v1/exec", 200, json!({"ok": true}))], &seen)
+                            .await;
+                    (url, codemode::tests::code_mode(&executor))
+                })
+                .await
+                .unwrap();
+            let brain = Arc::new(Brain {
+                storage: open_storage(None, codemode::effects()).await.unwrap(),
+                default_model: parse_model("luna").unwrap(),
+                thinking: Thinking::Low,
+                codex_fast_models: Vec::new(),
+                openai: openai_client(Some(&url), CodexAuthMode::ApiKey).unwrap(),
+                anthropic_base_url: None,
+                anthropic_auth_mode: AnthropicAuthMode::ApiKey,
+                google: google(None),
+                code_mode,
+                hands: None,
+                activity_events: None,
+                tracer: None,
+                capture_transcripts: false,
+                capture_tool_traces: false,
+                threads: Default::default(),
+                opening: Default::default(),
+                opened: watch::channel(0).0,
+            });
+            let root = ThreadRef {
+                key: "slack:T:C:1".into(),
+                session_id: uuid::Uuid::now_v7().to_string(),
+                system_prompt: Some(String::new()),
+            };
+            submit_turn(&brain, &root, "first", "Run code", Some("U1")).await;
+            let thread = brain.open_thread(&root.session_id).unwrap();
+            nanocode_executor::timeout(Duration::from_secs(20), async {
+                while thread.running().await.unwrap().as_deref() != Some("first") {
+                    nanocode_executor::sleep(DRIVE_POLL).await;
+                }
+            })
+            .await
+            .expect("first turn runs");
+            assert!(thread.active_session().questions_enabled);
+            Self {
+                brain,
+                root,
+                thread,
+                gate,
+                cells,
+                _servers: servers,
+            }
+        }
+
+        async fn steer(&self, id: &str) {
+            let input = user_line("decision withdrawn");
+            let outcome = self
+                .brain
+                .submit(
+                    &self.root,
+                    id,
+                    &input,
+                    true,
+                    Some("prn_ada".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(outcome.steered, "{id} is accepted by the running turn");
+            assert_eq!(
+                self.thread.log.turn(id).await.unwrap().unwrap().state,
+                TurnState::Queued,
+                "{id} waits for its inbox to withdraw it"
+            );
+        }
+
+        async fn wait_for_idle(&self) {
+            nanocode_executor::timeout(Duration::from_secs(20), async {
+                while self.thread.driving.load(Ordering::Acquire) {
+                    nanocode_executor::sleep(DRIVE_POLL).await;
+                }
+            })
+            .await
+            .expect("inbox drained");
+        }
+
+        /// The nanocode session a completed turn ran on.
+        async fn completed_on(&self, id: &str) -> String {
+            let record = self.thread.log.turn(id).await.unwrap().unwrap();
+            assert_eq!(record.state, TurnState::Completed, "{id}");
+            record.report().unwrap()["ok"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        /// Asserts the steer was withdrawn without ever starting its own turn.
+        async fn assert_withdrawn(&self, id: &str) {
+            let mut results = 0;
+            for event in &self.thread.page(0).await.unwrap().events {
+                if event.request_id.as_deref() != Some(id) {
+                    continue;
+                }
+                let body: Value = serde_json::from_str(event.event.get()).unwrap();
+                assert!(
+                    !matches!(body["type"].as_str(), Some("running" | "run.started")),
+                    "{id} ran again: {body}"
+                );
+                if body["type"] == "result" {
+                    assert_eq!(body["status"], "cancelled");
+                    assert_eq!(body["steered"], true);
+                    results += 1;
+                }
+            }
+            assert_eq!(results, 1, "{id} settles once");
+        }
+    }
+
+    fn user_line(text: &str) -> Value {
+        json!({"type":"user","message":{"content":[{"type":"text","text":text}]}})
+    }
+
+    async fn submit_turn(
+        brain: &Arc<Brain>,
+        root: &ThreadRef,
+        id: &str,
+        text: &str,
+        requester_user_id: Option<&str>,
+    ) {
+        let token = codemode::TurnToken {
+            requester: Some("prn_ada".into()),
+            token: format!("token-{id}"),
+            expires_at: i64::MAX,
+            as_of: None,
+        };
+        brain
+            .submit(
+                root,
+                id,
+                &user_line(text),
+                false,
+                None,
+                Some(token),
+                None,
+                None,
+                requester_user_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn delayed_steers_settle_without_a_replay_or_fork_before_the_next_turn() {
+        run_on_executor(async {
+            let fixture = SteerFixture::start().await;
+            let active = fixture.thread.active_session();
+            fixture.steer("steer-1").await;
+            fixture.steer("steer-2").await;
+            fixture.gate.add_permits(2);
+            fixture.wait_for_idle().await;
+
+            assert_eq!(fixture.completed_on("first").await, fixture.root.session_id);
+            fixture.assert_withdrawn("steer-1").await;
+            fixture.assert_withdrawn("steer-2").await;
+
+            submit_turn(
+                &fixture.brain,
+                &fixture.root,
+                "next",
+                "Run code",
+                Some("U1"),
+            )
+            .await;
+            fixture.wait_for_idle().await;
+            assert_eq!(fixture.completed_on("next").await, fixture.root.session_id);
+            assert!(Arc::ptr_eq(&active, &fixture.thread.active_session()));
+            let cells = fixture.cells.lock().unwrap();
+            let tokens: Vec<_> = cells.iter().map(|(_, token, _)| token.as_str()).collect();
+            assert_eq!(tokens, ["Bearer token-first", "Bearer token-next"]);
+        });
+    }
+
+    #[test]
+    fn an_accepted_steer_settles_before_an_earlier_queued_turn_switches_sessions() {
+        run_on_executor(async {
+            let fixture = SteerFixture::start().await;
+            // Without a requester this turn needs a session without the question tool.
+            submit_turn(&fixture.brain, &fixture.root, "switch", "Run code", None).await;
+            fixture.steer("steer").await;
+            let queued = fixture.thread.status().await.unwrap().queued;
+            assert_eq!(queued, ["switch", "steer"]);
+            fixture.gate.add_permits(2);
+            fixture.wait_for_idle().await;
+
+            assert_eq!(fixture.completed_on("first").await, fixture.root.session_id);
+            fixture.assert_withdrawn("steer").await;
+            assert_eq!(
+                fixture.completed_on("switch").await,
+                switched_session_id(&fixture.root.session_id, "switch")
+            );
+            let cells = fixture.cells.lock().unwrap();
+            let tokens: Vec<_> = cells.iter().map(|(_, token, _)| token.as_str()).collect();
+            assert_eq!(tokens, ["Bearer token-first", "Bearer token-switch"]);
         });
     }
 
