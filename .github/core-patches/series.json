@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "1bd6234baa6434f5587b1d8822daf3dd07c9635b",
+  "result_tree": "92f57baa86367bcaccdba969e1c10959860dc690",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -170,7 +170,7 @@
     },
     {
       "file": "0042-multiplayer-steer-and-personal-thread-guard.patch",
-      "sha256": "6f231cb40e7c44fb2e9515e3c3239e369eb5854e077f00f157d7834c290de9af"
+      "sha256": "cee349b57b5c14fc34cf2680ca81f2c522a2818d52b3325c01ef2ff74aead651"
     },
     {
       "file": "0043-unified-sandbox-requester-and-live-turn-gate.patch",
@@ -315,6 +315,10 @@
     {
       "file": "0078-nanocode-bump-a6962dbb.patch",
       "sha256": "926a2c9c24396c1c70dd36f45852d8c1c01f6592f4a3f0ac17c076b297d95271"
+    },
+    {
+      "file": "0079-brain-refresh-tokens-on-user-input.patch",
+      "sha256": "f70a4c21eb9c055b6b7f88b6a29b353cfaef93ea4f03bf8566d51850f1e5f976"
     }
   ]
 }

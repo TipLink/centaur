@@ -602,7 +602,7 @@ index 6d0558e448f8abc473faa3ed4dc5051c410a9bfc..2c3b78fbaddb18d543cc7727e9a0c201
                  Some("bot-token"),
                  None,
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index c87b3fc08903af671d61e5814fad630bfdb70de9..60fd26c60a3dcdce3803d0f96b70c60261327163 100644
+index c87b3fc08903af671d61e5814fad630bfdb70de9..2a3ef8c81bef19eebfab61c6c9fe5382070db4f9 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -885,6 +885,70 @@ impl SessionRuntime {
@@ -1003,7 +1003,7 @@ index c87b3fc08903af671d61e5814fad630bfdb70de9..60fd26c60a3dcdce3803d0f96b70c602
              id: id.to_owned(),
              foreign_id: Some("test".to_owned()),
              name: "Test".to_owned(),
-@@ -13873,6 +14027,257 @@ mod adoption_tests {
+@@ -13873,6 +14027,281 @@ mod adoption_tests {
              .expect("execute session")
      }
  
@@ -1126,8 +1126,13 @@ index c87b3fc08903af671d61e5814fad630bfdb70de9..60fd26c60a3dcdce3803d0f96b70c602
 +        };
 +        let _serial = TEST_LOCK.lock().await;
 +        let suffix = uuid::Uuid::new_v4().simple().to_string();
++        // The API discovery fixture deliberately links two Slack identities to
++        // one Console user. Use a distinct guest pair in the shared test DB.
++        let guest_team = format!("T{}", suffix[10..20].to_uppercase());
++        let guest_user = format!("U{}", suffix[10..20].to_uppercase());
++        let guest_slack = json!({"slack_user_id":guest_user, "slack_team_id":guest_team});
 +        let key =
-+            ThreadKey::parse(format!("slack:bot:helper:T12345678:D12345678:{suffix}")).unwrap();
++            ThreadKey::parse(format!("slack:bot:helper:{guest_team}:D12345678:{suffix}")).unwrap();
 +        let runtime = runtime_with_registrar(
 +            &store,
 +            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
@@ -1138,22 +1143,24 @@ index c87b3fc08903af671d61e5814fad630bfdb70de9..60fd26c60a3dcdce3803d0f96b70c602
 +                &key,
 +                &HarnessType::Codex,
 +                None,
-+                Some(json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})),
++                Some(guest_slack.clone()),
 +                HarnessConflictPolicy::Reject,
 +            )
 +            .await
 +            .unwrap()
 +            .session;
++        let guest_owner = registrar
++            .get_principal(session.iron_control_principal.as_deref().unwrap())
++            .await
++            .unwrap();
++        assert_eq!(guest_owner.kind, "external_slack_user");
 +        runtime
-+            .check_personal_owner(
-+                &session,
-+                [&json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})].into_iter(),
-+            )
++            .check_personal_owner(&session, [&guest_slack].into_iter())
 +            .await
 +            .unwrap();
 +        for metadata in [
-+            json!({"slack_user_id":"U87654321","slack_team_id":"T12345678"}),
-+            json!({"slack_user_id":"U12345678","slack_team_id":"T87654321"}),
++            json!({"slack_user_id":"U87654321","slack_team_id":guest_team}),
++            json!({"slack_user_id":guest_user,"slack_team_id":"T87654321"}),
 +            json!({"requester_principal_foreign_id":"console-user-other"}),
 +        ] {
 +            let input = ExecuteSessionInput {
@@ -1254,6 +1261,23 @@ index c87b3fc08903af671d61e5814fad630bfdb70de9..60fd26c60a3dcdce3803d0f96b70c602
 +        ));
 +        assert!(matches!(
 +            runtime.check_speaker(&guest_key, &guest, &linked).await,
++            Err(SessionRuntimeError::ForeignRequester)
++        ));
++
++        // A second Slack identity makes the unified owner's Slack proof ambiguous.
++        sqlx::query(
++            "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
++             VALUES ($1, 'slack', $2, $3, now(), now())",
++        )
++        .bind(owner.console_user_id.unwrap())
++        .bind(format!("U{}", suffix[20..30].to_uppercase()))
++        .bind(&team)
++        .execute(&console)
++        .await
++        .unwrap();
++        let ambiguous = registrar.get_principal(&owner.id).await.unwrap();
++        assert!(matches!(
++            runtime.check_speaker(&home_key, &ambiguous, &slack).await,
 +            Err(SessionRuntimeError::ForeignRequester)
 +        ));
 +    }

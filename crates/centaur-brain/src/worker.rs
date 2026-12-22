@@ -970,7 +970,8 @@ impl Brain {
         // visible only once the host has committed them.
         let (wake, _) = watch::channel(durable);
         let last_forwarded_seq = Arc::new(AtomicU64::new(durable));
-        let questions = user_input::Questions::start(log.clone(), wake.clone(), history).await?;
+        let questions =
+            user_input::Questions::start(log.clone(), wake.clone(), history, as_of.clone()).await?;
         let active = self
             .build_session(
                 session_id,
@@ -3538,7 +3539,7 @@ mod tests {
             log.append(&entries).await.unwrap();
             for _ in 0..2 {
                 let (history, seq) = History::load(&log).await.unwrap();
-                let q = Questions::start(log.clone(), watch::channel(seq).0, history)
+                let q = Questions::start(log.clone(), watch::channel(seq).0, history, None)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -3546,11 +3547,21 @@ mod tests {
                     json!({"requests": []})
                 );
                 assert_eq!(
-                    q.api(Operation::Get("open".into())).await.unwrap()["status"],
+                    q.api(Operation::Get {
+                        id: "open".into(),
+                        include_turn_tokens: false,
+                    })
+                    .await
+                    .unwrap()["status"],
                     "cancelled"
                 );
                 assert_eq!(
-                    q.api(Operation::Get("done".into())).await.unwrap()["answers"],
+                    q.api(Operation::Get {
+                        id: "done".into(),
+                        include_turn_tokens: false,
+                    })
+                    .await
+                    .unwrap()["answers"],
                     json!({"scope": {"answers": ["UI"]}})
                 );
                 assert_eq!(log.page(0, PAGE_LIMIT).await.unwrap().events.len(), 4);

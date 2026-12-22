@@ -341,6 +341,110 @@ fn verified_hands_token(
     })
 }
 
+#[derive(Default, Deserialize)]
+struct QuestionQuery {
+    #[serde(default)]
+    include_turn_tokens: bool,
+}
+
+fn verified_refreshed_token(
+    state: &AppState,
+    kind: &str,
+    thread_key: &str,
+    execution_id: &str,
+    raw: Option<&str>,
+) -> Result<Option<(TurnToken, TurnClaims)>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some((token, claims)) = verified(&state.verifier, kind, thread_key, Some(raw)) else {
+        return Err(format!("invalid refreshed {kind} token"));
+    };
+    if claims.execution_id != execution_id {
+        warn!(
+            thread_key,
+            execution_id, "rejecting a refreshed {kind} token minted for another execution"
+        );
+        return Err(format!(
+            "refreshed {kind} token was minted for another execution"
+        ));
+    }
+    let turn_token = TurnToken {
+        requester: claims.requester.clone(),
+        token,
+        expires_at: claims.exp,
+        as_of: claims.as_of.clone(),
+    };
+    Ok(Some((turn_token, claims)))
+}
+
+fn verified_refreshed_hands_token(
+    state: &AppState,
+    thread_key: &str,
+    execution_id: &str,
+    raw: Option<&str>,
+) -> Result<Option<(HandsToken, TurnClaims)>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some((token, claims)) = verified(&state.hands_verifier, "hands", thread_key, Some(raw))
+    else {
+        return Err("invalid refreshed hands token".to_owned());
+    };
+    if claims.execution_id != execution_id {
+        warn!(
+            thread_key,
+            execution_id, "rejecting a refreshed hands token minted for another execution"
+        );
+        return Err("refreshed hands token was minted for another execution".to_owned());
+    }
+    let hands_token = HandsToken {
+        token,
+        expires_at: claims.exp,
+        principal: claims.principal().to_owned(),
+    };
+    Ok(Some((hands_token, claims)))
+}
+
+fn verify_refreshed_tokens(
+    state: &AppState,
+    thread_key: &str,
+    answer: &crate::user_input::Answer,
+) -> Result<crate::user_input::RefreshedTokens, String> {
+    let tool_token = verified_refreshed_token(
+        state,
+        "Code Mode",
+        thread_key,
+        &answer.execution_id,
+        answer.tool_token.as_deref(),
+    )?;
+    let bot_tool_token = verified_refreshed_token(
+        state,
+        "bot Code Mode",
+        thread_key,
+        &answer.execution_id,
+        answer.bot_tool_token.as_deref(),
+    )?;
+    let hands_token = verified_refreshed_hands_token(
+        state,
+        thread_key,
+        &answer.execution_id,
+        answer.hands_token.as_deref(),
+    )?;
+    if tool_token
+        .as_ref()
+        .is_some_and(|(token, _)| token.as_of.is_some())
+        && hands_token.is_some()
+    {
+        return Err("hands_token is not allowed on time-bounded sessions".to_owned());
+    }
+    Ok(crate::user_input::RefreshedTokens {
+        tool_token,
+        bot_tool_token,
+        hands_token,
+    })
+}
+
 async fn questions(state: AppState, key: String, op: crate::user_input::Operation) -> Response {
     let thread = match state.thread(key, None).await {
         Ok(thread) => thread,
@@ -360,8 +464,17 @@ async fn list_questions(State(state): State<AppState>, Path(key): Path<String>) 
 async fn get_question(
     State(state): State<AppState>,
     Path((key, id)): Path<(String, String)>,
+    Query(query): Query<QuestionQuery>,
 ) -> Response {
-    questions(state, key, crate::user_input::Operation::Get(id)).await
+    questions(
+        state,
+        key,
+        crate::user_input::Operation::Get {
+            id,
+            include_turn_tokens: query.include_turn_tokens,
+        },
+    )
+    .await
 }
 
 async fn answer_question(
@@ -372,7 +485,19 @@ async fn answer_question(
     let Ok(Json(answer)) = body else {
         return error(StatusCode::BAD_REQUEST, "invalid answer");
     };
-    questions(state, key, crate::user_input::Operation::Answer(id, answer)).await
+    let refreshed_tokens = verify_refreshed_tokens(&state, &key, &answer).map(Box::new);
+    questions(
+        state,
+        key,
+        crate::user_input::Operation::Answer(Box::new(crate::user_input::AnswerSubmission {
+            id,
+            execution_id: answer.execution_id,
+            responder_user_id: answer.responder_user_id,
+            answers: answer.answers,
+            refreshed_tokens,
+        })),
+    )
+    .await
 }
 
 async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
@@ -4402,5 +4527,1003 @@ pub(crate) mod tests {
         }
 
         pg_brain3.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn user_input_answer_refreshes_expired_turn_tokens_and_rejects_invalid() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::{extract::State as Shared, response::IntoResponse};
+        use centaur_codemode_protocol::token::TTL_SECS;
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 42, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        async fn responses(
+            Shared(bodies): Shared<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let input = body["input"].as_array().cloned().unwrap_or_default();
+            let last_user = input
+                .iter()
+                .rposition(|item| item["role"] == "user")
+                .unwrap_or(0);
+            let tool_outputs = input[last_user..]
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .count();
+            bodies.lock().unwrap().push(body);
+            let usage = json!({
+                "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0
+            });
+            let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let events = match tool_outputs {
+                0 => {
+                    let call = json!({
+                        "type": "function_call",
+                        "id": "fc_ask_1",
+                        "call_id": "call_ask_1",
+                        "status": "completed",
+                        "name": crate::user_input::NAME,
+                        "arguments": json!({"questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[{"label":"UI"},{"label":"API"}]}]}).to_string()
+                    });
+                    vec![
+                        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                        json!({"type": "response.completed", "response": response("completed", json!([call]))}),
+                    ]
+                }
+                1 => {
+                    let call = json!({
+                        "type": "function_call",
+                        "id": "fc_exec_1",
+                        "call_id": "call_exec_1",
+                        "status": "completed",
+                        "name": "centaur_execute",
+                        "arguments": "{\"code\":\"return 42\"}"
+                    });
+                    vec![
+                        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                        json!({"type": "response.completed", "response": response("completed", json!([call]))}),
+                    ]
+                }
+                _ => {
+                    let part = json!({"type": "output_text", "text": "Created ticket after answer.", "annotations": []});
+                    let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
+                    vec![
+                        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                        json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Created ticket after answer."}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                        json!({"type": "response.completed", "response": response("completed", json!([message("completed", json!([part]))]))}),
+                    ]
+                }
+            };
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        let model_bodies = std::sync::Arc::clone(&bodies);
+        tokio::spawn(async move {
+            axum::serve(
+                model_listener,
+                Router::new()
+                    .route("/v1/responses", post(responses))
+                    .with_state(model_bodies),
+            )
+            .await
+            .unwrap();
+        });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:C123:999.001";
+        let execution = "exe_expired_wait";
+        let root = format!("{}/v1/threads/{thread}", brain.url);
+        let signed =
+            |req: reqwest::RequestBuilder| req.header(AUTHORIZATION, brain.auth_header(thread));
+
+        let sign_grant = |principal: &str,
+                          requester: Option<&str>,
+                          exec_id: &str,
+                          as_of: Option<&str>,
+                          tools: ToolPolicy,
+                          issued_at: i64| {
+            brain
+                .signer
+                .sign(
+                    &TurnGrant {
+                        principal: principal.into(),
+                        fallback_principal: None,
+                        requester: requester.map(ToOwned::to_owned),
+                        thread_key: thread.into(),
+                        execution_id: exec_id.into(),
+                        tools,
+                        as_of: as_of.map(ToOwned::to_owned),
+                    },
+                    issued_at,
+                )
+                .unwrap()
+                .0
+        };
+
+        // Initial token is within JWT verification leeway (-5s vs 30s) at submit
+        // time, but already expired when Code Mode checks `expires_at <= now`.
+        let initial_policy = ToolPolicy::from_allowlist(vec!["linear".into()]);
+        let initial_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            execution,
+            None,
+            initial_policy.clone(),
+            now() - TTL_SECS - 5,
+        );
+
+        let (status, _) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": execution,
+                    "supports_user_input": true,
+                    "requester_user_id": "U1",
+                    "tool_token": initial_token,
+                    "metadata": {"slack_team_id": "T1", "slack_user_id": "U1"},
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "File a ticket"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+
+        let question = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut stream = signed(
+                brain
+                    .client
+                    .get(format!("{root}/events?execution_id={execution}")),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                bytes.extend(stream.chunk().await.unwrap().expect("requested event"));
+                for frame in String::from_utf8_lossy(&bytes).split_terminator("\n\n") {
+                    if frame
+                        .lines()
+                        .any(|line| line == "event: session.user_input.requested")
+                        && let Some(request) = frame.lines().find_map(|line| {
+                            line.strip_prefix("data: ")
+                                .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                        })
+                    {
+                        return request;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("question requested");
+        let id = question["request_id"].as_str().unwrap();
+        let detail_url = format!("{root}/user-input/{id}");
+        let answers_url = format!("{detail_url}/answers");
+        let answer = json!({"scope": {"answers": ["UI"]}});
+
+        // Plain GET keeps exact public shape; include_turn_tokens exposes internal
+        // token presence + requester principal for api-rs refresh minting.
+        let plain_detail: Value = signed(brain.client.get(&detail_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(plain_detail.get("turn_token_context").is_none());
+        let refresh_detail: Value = signed(
+            brain
+                .client
+                .get(format!("{detail_url}?include_turn_tokens=true")),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            refresh_detail["turn_token_context"],
+            json!({
+                "has_tool_token": true,
+                "requester": "prn_alice",
+                "has_bot_tool_token": false,
+                "has_hands_token": false,
+            })
+        );
+
+        let fresh_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            execution,
+            None,
+            initial_policy.clone(),
+            now(),
+        );
+
+        // 1. Unauthorized responder cannot answer or refresh tokens (403).
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U2",
+                "answers": answer,
+                "tool_token": fresh_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+
+        // 2. Wrong execution_id in refreshed token is rejected cleanly (400).
+        let wrong_exec_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            "exe_other",
+            None,
+            initial_policy.clone(),
+            now(),
+        );
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U1",
+                "answers": answer,
+                "tool_token": wrong_exec_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 3. Mismatched as_of is rejected cleanly (400).
+        let wrong_as_of_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            execution,
+            Some("2026-01-01T00:00:00Z"),
+            initial_policy.clone(),
+            now(),
+        );
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U1",
+                "answers": answer,
+                "tool_token": wrong_as_of_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 4. Escalated principal, requester, or widened tool policy is rejected cleanly (400).
+        let wrong_principal_token = sign_grant(
+            "prn_admin",
+            Some("prn_alice"),
+            execution,
+            None,
+            initial_policy.clone(),
+            now(),
+        );
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U1",
+                "answers": answer,
+                "tool_token": wrong_principal_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let wrong_requester_token = sign_grant(
+            "prn_channel",
+            Some("prn_bob"),
+            execution,
+            None,
+            initial_policy.clone(),
+            now(),
+        );
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U1",
+                "answers": answer,
+                "tool_token": wrong_requester_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let widened_policy_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            execution,
+            None,
+            ToolPolicy::from_allowlist(vec!["linear".into(), "github".into()]),
+            now(),
+        );
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U1",
+                "answers": answer,
+                "tool_token": widened_policy_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // 5. Authorized requester with matching refreshed token resolves and
+        // unblocks the turn; subsequent centaur_execute uses the fresh token
+        // instead of failing with codemode::EXPIRED.
+        let resp = signed(brain.client.post(&answers_url))
+            .json(&json!({
+                "execution_id": execution,
+                "responder_user_id": "U1",
+                "answers": answer,
+                "tool_token": fresh_token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let replay = events(&brain, thread, execution).await;
+        assert!(
+            replay.contains("Created ticket after answer."),
+            "turn should complete after refreshed Code Mode call: {replay}"
+        );
+        {
+            let exec_calls = seen.lock().unwrap();
+            assert_eq!(
+                exec_calls.len(),
+                1,
+                "centaur_execute must reach executor with refreshed token instead of failing expired"
+            );
+            assert_eq!(exec_calls[0].1, format!("Bearer {fresh_token}"));
+        }
+        let final_input = bodies.lock().unwrap().last().unwrap()["input"].to_string();
+        assert!(
+            !final_input.contains(crate::codemode::EXPIRED),
+            "tool output must not contain expired error: {final_input}"
+        );
+        assert!(final_input.contains("42"), "{final_input}");
+
+        // 6. Control case: answering an expired turn WITHOUT a refreshed token
+        // reproduces the codemode::EXPIRED failure.
+        let unrefreshed_exec = "exe_expired_unrefreshed";
+        let expired_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            unrefreshed_exec,
+            None,
+            initial_policy.clone(),
+            now() - TTL_SECS - 5,
+        );
+        let (status, _) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": unrefreshed_exec,
+                    "supports_user_input": true,
+                    "requester_user_id": "U1",
+                    "tool_token": expired_token,
+                    "metadata": {"slack_team_id": "T1", "slack_user_id": "U1"},
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "File another ticket"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let q2 = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let list: Value = signed(brain.client.get(format!("{root}/user-input")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(item) = list["requests"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|r| r["execution_id"] == unrefreshed_exec))
+                {
+                    return item.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second question requested");
+        let q2_id = q2["request_id"].as_str().unwrap();
+        let resp = signed(
+            brain
+                .client
+                .post(format!("{root}/user-input/{q2_id}/answers")),
+        )
+        .json(&json!({
+            "execution_id": unrefreshed_exec,
+            "responder_user_id": "U1",
+            "answers": answer,
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = events(&brain, thread, unrefreshed_exec).await;
+        let expired_input = bodies.lock().unwrap().last().unwrap()["input"].to_string();
+        assert!(
+            expired_input.contains(crate::codemode::EXPIRED),
+            "unrefreshed expired turn should hit codemode::EXPIRED: {expired_input}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "expired turn must not call executor"
+        );
+
+        // 7. Fail-safe: omitting refreshed tokens when the initial token is still
+        // valid preserves the existing valid token untouched.
+        let valid_exec = "exe_valid_fail_safe";
+        let valid_token = sign_grant(
+            "prn_channel",
+            Some("prn_alice"),
+            valid_exec,
+            None,
+            initial_policy,
+            now(),
+        );
+        let (status, _) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": valid_exec,
+                    "supports_user_input": true,
+                    "requester_user_id": "U1",
+                    "tool_token": valid_token,
+                    "metadata": {"slack_team_id": "T1", "slack_user_id": "U1"},
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "File third ticket"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let q3 = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let list: Value = signed(brain.client.get(format!("{root}/user-input")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(item) = list["requests"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|r| r["execution_id"] == valid_exec))
+                {
+                    return item.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("third question requested");
+        let q3_id = q3["request_id"].as_str().unwrap();
+        let resp = signed(
+            brain
+                .client
+                .post(format!("{root}/user-input/{q3_id}/answers")),
+        )
+        .json(&json!({
+            "execution_id": valid_exec,
+            "responder_user_id": "U1",
+            "answers": answer,
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = events(&brain, thread, valid_exec).await;
+        let exec_calls = seen.lock().unwrap();
+        assert_eq!(exec_calls.len(), 2);
+        assert_eq!(exec_calls[1].1, format!("Bearer {valid_token}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn user_input_answer_refreshes_as_of_and_bot_and_hands_tokens_with_invariants() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::{extract::State as Shared, response::IntoResponse};
+        use centaur_codemode_protocol::token::TTL_SECS;
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": "ok", "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        async fn responses(
+            Shared(bodies): Shared<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            let input = body["input"].as_array().cloned().unwrap_or_default();
+            let last_user = input
+                .iter()
+                .rposition(|item| item["role"] == "user")
+                .unwrap_or(0);
+            let tool_outputs = input[last_user..]
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .count();
+            let use_bot = body["input"].to_string().contains("use bot creds");
+            bodies.lock().unwrap().push(body);
+            let usage = json!({
+                "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0
+            });
+            let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let events = match tool_outputs {
+                0 => {
+                    let call = json!({
+                        "type": "function_call",
+                        "id": "fc_ask_1",
+                        "call_id": "call_ask_1",
+                        "status": "completed",
+                        "name": crate::user_input::NAME,
+                        "arguments": json!({"questions":[{"id":"scope","question":"Confirm?"}]}).to_string()
+                    });
+                    vec![
+                        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                        json!({"type": "response.completed", "response": response("completed", json!([call]))}),
+                    ]
+                }
+                1 => {
+                    let args = if use_bot {
+                        "{\"code\":\"return 1\",\"credentials\":\"bot\"}"
+                    } else {
+                        "{\"code\":\"return 1\"}"
+                    };
+                    let call = json!({
+                        "type": "function_call",
+                        "id": "fc_exec_1",
+                        "call_id": "call_exec_1",
+                        "status": "completed",
+                        "name": "centaur_execute",
+                        "arguments": args
+                    });
+                    vec![
+                        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                        json!({"type": "response.completed", "response": response("completed", json!([call]))}),
+                    ]
+                }
+                _ => {
+                    let part =
+                        json!({"type": "output_text", "text": "Finished.", "annotations": []});
+                    let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
+                    vec![
+                        json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                        json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Finished."}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                        json!({"type": "response.completed", "response": response("completed", json!([message("completed", json!([part]))]))}),
+                    ]
+                }
+            };
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        let model_bodies = std::sync::Arc::clone(&bodies);
+        tokio::spawn(async move {
+            axum::serve(
+                model_listener,
+                Router::new()
+                    .route("/v1/responses", post(responses))
+                    .with_state(model_bodies),
+            )
+            .await
+            .unwrap();
+        });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let answer = json!({"scope": {"answers": ["yes"]}});
+
+        // Case A: Named-bot 1:1 DM with tool_token + bot_tool_token + hands_token.
+        let dm_thread = "slack:bot:ea:T1:D123:1700.1";
+        let dm_exec = "exe_dm_refresh";
+        let dm_root = format!("{}/v1/threads/{dm_thread}", brain.url);
+        let dm_signed =
+            |req: reqwest::RequestBuilder| req.header(AUTHORIZATION, brain.auth_header(dm_thread));
+        let dm_tool_old = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_user_dm".into(),
+                    fallback_principal: Some("prn_bot_ea".into()),
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now() - TTL_SECS - 5,
+            )
+            .unwrap()
+            .0;
+        let dm_bot_old = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_bot_ea".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now() - TTL_SECS - 5,
+            )
+            .unwrap()
+            .0;
+        let dm_hands_old = brain
+            .signer
+            .sign_for(
+                &TurnGrant {
+                    principal: "prn_user_dm".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now() - TTL_SECS - 5,
+                HANDS_AUDIENCE,
+            )
+            .unwrap()
+            .0;
+
+        let (status, _) = brain
+            .submit_body(
+                dm_thread,
+                json!({
+                    "request_id": dm_exec,
+                    "supports_user_input": true,
+                    "requester_user_id": "U1",
+                    "tool_token": dm_tool_old,
+                    "bot_tool_token": dm_bot_old,
+                    "hands_token": dm_hands_old,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "use bot creds"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let dm_q = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let list: Value = dm_signed(brain.client.get(format!("{dm_root}/user-input")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(item) = list["requests"].as_array().and_then(|a| a.first()) {
+                    return item.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dm question requested");
+        let dm_q_id = dm_q["request_id"].as_str().unwrap();
+
+        let dm_ctx: Value = dm_signed(brain.client.get(format!(
+            "{dm_root}/user-input/{dm_q_id}?include_turn_tokens=true"
+        )))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            dm_ctx["turn_token_context"],
+            json!({
+                "has_tool_token": true,
+                "requester": null,
+                "has_bot_tool_token": true,
+                "has_hands_token": true,
+            })
+        );
+
+        // Wrong hands_token principal is rejected (400).
+        let wrong_hands = brain
+            .signer
+            .sign_for(
+                &TurnGrant {
+                    principal: "prn_other".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+                HANDS_AUDIENCE,
+            )
+            .unwrap()
+            .0;
+        let resp = dm_signed(
+            brain
+                .client
+                .post(format!("{dm_root}/user-input/{dm_q_id}/answers")),
+        )
+        .json(&json!({
+            "execution_id": dm_exec,
+            "responder_user_id": "U1",
+            "answers": answer,
+            "hands_token": wrong_hands,
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let dm_tool_fresh = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_user_dm".into(),
+                    fallback_principal: Some("prn_bot_ea".into()),
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .0;
+        let dm_bot_fresh = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_bot_ea".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .0;
+        let dm_hands_fresh = brain
+            .signer
+            .sign_for(
+                &TurnGrant {
+                    principal: "prn_user_dm".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: dm_thread.into(),
+                    execution_id: dm_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+                HANDS_AUDIENCE,
+            )
+            .unwrap()
+            .0;
+
+        let resp = dm_signed(
+            brain
+                .client
+                .post(format!("{dm_root}/user-input/{dm_q_id}/answers")),
+        )
+        .json(&json!({
+            "execution_id": dm_exec,
+            "responder_user_id": "U1",
+            "answers": answer,
+            "tool_token": dm_tool_fresh,
+            "bot_tool_token": dm_bot_fresh,
+            "hands_token": dm_hands_fresh,
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = events(&brain, dm_thread, dm_exec).await;
+        {
+            let exec_calls = seen.lock().unwrap();
+            assert_eq!(exec_calls.len(), 1);
+            assert_eq!(exec_calls[0].1, format!("Bearer {dm_bot_fresh}"));
+        }
+
+        // Case B: Time-bounded as_of session preserves cutoff and rejects missing/mismatched as_of or hands_token.
+        let cutoff = "2026-06-01T00:00:00Z";
+        let as_of_thread = "slack:C999:1700.2";
+        let as_of_exec = "exe_as_of_refresh";
+        let as_of_root = format!("{}/v1/threads/{as_of_thread}", brain.url);
+        let as_of_signed = |req: reqwest::RequestBuilder| {
+            req.header(AUTHORIZATION, brain.auth_header(as_of_thread))
+        };
+        let as_of_old = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_cutoff".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: as_of_thread.into(),
+                    execution_id: as_of_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: Some(cutoff.into()),
+                },
+                now() - TTL_SECS - 5,
+            )
+            .unwrap()
+            .0;
+        let (status, _) = brain
+            .submit_body(
+                as_of_thread,
+                json!({
+                    "request_id": as_of_exec,
+                    "supports_user_input": true,
+                    "requester_user_id": "U1",
+                    "tool_token": as_of_old,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "historical check"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let as_of_q = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let list: Value =
+                    as_of_signed(brain.client.get(format!("{as_of_root}/user-input")))
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                if let Some(item) = list["requests"].as_array().and_then(|a| a.first()) {
+                    return item.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("as_of question requested");
+        let as_of_q_id = as_of_q["request_id"].as_str().unwrap();
+
+        // Missing as_of on refresh is rejected (400).
+        let stripped_as_of = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_cutoff".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: as_of_thread.into(),
+                    execution_id: as_of_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now(),
+            )
+            .unwrap()
+            .0;
+        let resp = as_of_signed(
+            brain
+                .client
+                .post(format!("{as_of_root}/user-input/{as_of_q_id}/answers")),
+        )
+        .json(&json!({
+            "execution_id": as_of_exec,
+            "responder_user_id": "U1",
+            "answers": answer,
+            "tool_token": stripped_as_of,
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        // Matching as_of succeeds.
+        let as_of_fresh = brain
+            .signer
+            .sign(
+                &TurnGrant {
+                    principal: "prn_cutoff".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: as_of_thread.into(),
+                    execution_id: as_of_exec.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: Some(cutoff.into()),
+                },
+                now(),
+            )
+            .unwrap()
+            .0;
+        let resp = as_of_signed(
+            brain
+                .client
+                .post(format!("{as_of_root}/user-input/{as_of_q_id}/answers")),
+        )
+        .json(&json!({
+            "execution_id": as_of_exec,
+            "responder_user_id": "U1",
+            "answers": answer,
+            "tool_token": as_of_fresh,
+        }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = events(&brain, as_of_thread, as_of_exec).await;
+        let exec_calls = seen.lock().unwrap();
+        assert_eq!(exec_calls.len(), 2);
+        assert_eq!(exec_calls[1].1, format!("Bearer {as_of_fresh}"));
     }
 }

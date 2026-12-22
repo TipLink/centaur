@@ -2709,19 +2709,8 @@ impl SessionRuntime {
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
         // the user's `user` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
-        let fallback_principal = if thread_key.is_slack_dm() {
-            resolved_bot
-                .as_ref()
-                .filter(|(_, pinned)| *pinned)
-                .and_then(|(bot, _)| bot.principal_id.as_deref())
-                .map(str::trim)
-                .filter(|fb| {
-                    !fb.is_empty()
-                        && session.iron_control_principal.as_deref().map(str::trim) != Some(*fb)
-                })
-        } else {
-            None
-        };
+        let fallback_principal =
+            brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
         let (decision, grant_and_prompt) =
             tokio::join!(self.route_brain_turn(thread_key, &input_line), async {
                 let grant = self
@@ -3054,7 +3043,7 @@ impl SessionRuntime {
         fallback_principal: Option<&str>,
         as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
-        let signer = self.codemode_token_signer.as_ref()?;
+        self.codemode_token_signer.as_ref()?;
         let principal = session
             .iron_control_principal
             .as_deref()
@@ -3081,13 +3070,85 @@ impl SessionRuntime {
             }
         };
         let requester = self.resolve_requester_principal(thread_key, metadata).await;
+        self.sign_brain_tool_token(
+            thread_key,
+            principal,
+            fallback_principal,
+            requester,
+            execution_id,
+            policy.tool_filter().clone(),
+            as_of,
+        )
+    }
+
+    /// Mint a Code Mode turn token using an already-resolved requester principal.
+    /// Shared by `request_user_input` answer token refresh so refreshed tokens
+    /// preserve the exact requester principal without re-registering it.
+    async fn brain_tool_token_with_requester(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+        requester: Option<String>,
+        fallback_principal: Option<&str>,
+        as_of: Option<&str>,
+    ) -> Option<(String, TurnGrant)> {
+        self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let fallback_principal = fallback_principal
+            .map(str::trim)
+            .filter(|fb| !fb.is_empty() && *fb != principal);
+        let policy = match self
+            .resolve_tool_host_call_policy_with_fallback(principal, fallback_principal)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_tool_policy_failed",
+                    thread_key = %thread_key,
+                    principal_id = principal,
+                    %error,
+                    "resolving the Code Mode tool policy failed; the turn runs without tools"
+                );
+                return None;
+            }
+        };
+        self.sign_brain_tool_token(
+            thread_key,
+            principal,
+            fallback_principal,
+            requester,
+            execution_id,
+            policy.tool_filter().clone(),
+            as_of,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_brain_tool_token(
+        &self,
+        thread_key: &ThreadKey,
+        principal: &str,
+        fallback_principal: Option<&str>,
+        requester: Option<String>,
+        execution_id: &str,
+        tools: ToolPolicy,
+        as_of: Option<&str>,
+    ) -> Option<(String, TurnGrant)> {
+        let signer = self.codemode_token_signer.as_ref()?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
             requester,
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
-            tools: policy.tool_filter().clone(),
+            tools,
             as_of: as_of.map(ToOwned::to_owned),
         };
         match signer.sign(&grant, unix_now_secs()) {
@@ -8581,6 +8642,25 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
     )
 }
 
+/// On a 1:1 DM with a named Slack bot, return the bot's own principal OID as
+/// the fallback layered beneath the user's `user` principal.
+fn brain_dm_fallback_principal<'a>(
+    thread_key: &ThreadKey,
+    session: &Session,
+    resolved_bot: Option<&'a (BotBrainConfig, bool)>,
+) -> Option<&'a str> {
+    if !thread_key.is_slack_dm() {
+        return None;
+    }
+    resolved_bot
+        .filter(|(_, pinned)| *pinned)
+        .and_then(|(bot, _)| bot.principal_id.as_deref())
+        .map(str::trim)
+        .filter(|fb| {
+            !fb.is_empty() && session.iron_control_principal.as_deref().map(str::trim) != Some(*fb)
+        })
+}
+
 /// A `nanocode` input line is one blocks-protocol JSON object, exactly what
 /// api-rs would have written to a sandbox's stdin.
 fn brain_input_line(line: &str) -> Result<Value, SessionRuntimeError> {
@@ -8688,7 +8768,7 @@ mod tests {
 
     /// A runtime whose store is a lazy pool: it never connects, so tests that
     /// exercise only brain paths work without Postgres.
-    fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
+    pub(crate) fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
         nanocode_test_runtime_with_spec(brain, SandboxSpec::new("test"))
     }
 
@@ -8714,7 +8794,7 @@ mod tests {
         ThreadKey::try_from("slack:T1:C1:1773364194.179929".to_owned()).unwrap()
     }
 
-    fn nanocode_test_session(thread_key: &ThreadKey) -> Session {
+    pub(crate) fn nanocode_test_session(thread_key: &ThreadKey) -> Session {
         Session {
             thread_key: thread_key.clone(),
             title: None,
@@ -14320,8 +14400,13 @@ mod adoption_tests {
         };
         let _serial = TEST_LOCK.lock().await;
         let suffix = uuid::Uuid::new_v4().simple().to_string();
+        // The API discovery fixture deliberately links two Slack identities to
+        // one Console user. Use a distinct guest pair in the shared test DB.
+        let guest_team = format!("T{}", suffix[10..20].to_uppercase());
+        let guest_user = format!("U{}", suffix[10..20].to_uppercase());
+        let guest_slack = json!({"slack_user_id":guest_user, "slack_team_id":guest_team});
         let key =
-            ThreadKey::parse(format!("slack:bot:helper:T12345678:D12345678:{suffix}")).unwrap();
+            ThreadKey::parse(format!("slack:bot:helper:{guest_team}:D12345678:{suffix}")).unwrap();
         let runtime = runtime_with_registrar(
             &store,
             Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
@@ -14332,22 +14417,24 @@ mod adoption_tests {
                 &key,
                 &HarnessType::Codex,
                 None,
-                Some(json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})),
+                Some(guest_slack.clone()),
                 HarnessConflictPolicy::Reject,
             )
             .await
             .unwrap()
             .session;
+        let guest_owner = registrar
+            .get_principal(session.iron_control_principal.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(guest_owner.kind, "external_slack_user");
         runtime
-            .check_personal_owner(
-                &session,
-                [&json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"})].into_iter(),
-            )
+            .check_personal_owner(&session, [&guest_slack].into_iter())
             .await
             .unwrap();
         for metadata in [
-            json!({"slack_user_id":"U87654321","slack_team_id":"T12345678"}),
-            json!({"slack_user_id":"U12345678","slack_team_id":"T87654321"}),
+            json!({"slack_user_id":"U87654321","slack_team_id":guest_team}),
+            json!({"slack_user_id":guest_user,"slack_team_id":"T87654321"}),
             json!({"requester_principal_foreign_id":"console-user-other"}),
         ] {
             let input = ExecuteSessionInput {
@@ -14448,6 +14535,23 @@ mod adoption_tests {
         ));
         assert!(matches!(
             runtime.check_speaker(&guest_key, &guest, &linked).await,
+            Err(SessionRuntimeError::ForeignRequester)
+        ));
+
+        // A second Slack identity makes the unified owner's Slack proof ambiguous.
+        sqlx::query(
+            "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
+             VALUES ($1, 'slack', $2, $3, now(), now())",
+        )
+        .bind(owner.console_user_id.unwrap())
+        .bind(format!("U{}", suffix[20..30].to_uppercase()))
+        .bind(&team)
+        .execute(&console)
+        .await
+        .unwrap();
+        let ambiguous = registrar.get_principal(&owner.id).await.unwrap();
+        assert!(matches!(
+            runtime.check_speaker(&home_key, &ambiguous, &slack).await,
             Err(SessionRuntimeError::ForeignRequester)
         ));
     }
