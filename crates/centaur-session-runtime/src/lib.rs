@@ -2714,19 +2714,8 @@ impl SessionRuntime {
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
         // the user's `slack_dm` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
-        let fallback_principal = if thread_key.is_slack_dm() {
-            resolved_bot
-                .as_ref()
-                .filter(|(_, pinned)| *pinned)
-                .and_then(|(bot, _)| bot.principal_id.as_deref())
-                .map(str::trim)
-                .filter(|fb| {
-                    !fb.is_empty()
-                        && session.iron_control_principal.as_deref().map(str::trim) != Some(*fb)
-                })
-        } else {
-            None
-        };
+        let fallback_principal =
+            brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
         let (decision, grant_and_prompt) =
             tokio::join!(self.route_brain_turn(thread_key, &input_line), async {
                 let grant = self
@@ -3059,7 +3048,7 @@ impl SessionRuntime {
         fallback_principal: Option<&str>,
         as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
-        let signer = self.codemode_token_signer.as_ref()?;
+        self.codemode_token_signer.as_ref()?;
         let principal = session
             .iron_control_principal
             .as_deref()
@@ -3086,13 +3075,85 @@ impl SessionRuntime {
             }
         };
         let requester = self.resolve_requester_principal(thread_key, metadata).await;
+        self.sign_brain_tool_token(
+            thread_key,
+            principal,
+            fallback_principal,
+            requester,
+            execution_id,
+            policy.tool_filter().clone(),
+            as_of,
+        )
+    }
+
+    /// Mint a Code Mode turn token using an already-resolved requester principal.
+    /// Shared by `request_user_input` answer token refresh so refreshed tokens
+    /// preserve the exact requester principal without re-registering it.
+    async fn brain_tool_token_with_requester(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+        requester: Option<String>,
+        fallback_principal: Option<&str>,
+        as_of: Option<&str>,
+    ) -> Option<(String, TurnGrant)> {
+        self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let fallback_principal = fallback_principal
+            .map(str::trim)
+            .filter(|fb| !fb.is_empty() && *fb != principal);
+        let policy = match self
+            .resolve_tool_host_call_policy_with_fallback(principal, fallback_principal)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_tool_policy_failed",
+                    thread_key = %thread_key,
+                    principal_id = principal,
+                    %error,
+                    "resolving the Code Mode tool policy failed; the turn runs without tools"
+                );
+                return None;
+            }
+        };
+        self.sign_brain_tool_token(
+            thread_key,
+            principal,
+            fallback_principal,
+            requester,
+            execution_id,
+            policy.tool_filter().clone(),
+            as_of,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_brain_tool_token(
+        &self,
+        thread_key: &ThreadKey,
+        principal: &str,
+        fallback_principal: Option<&str>,
+        requester: Option<String>,
+        execution_id: &str,
+        tools: ToolPolicy,
+        as_of: Option<&str>,
+    ) -> Option<(String, TurnGrant)> {
+        let signer = self.codemode_token_signer.as_ref()?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
             requester,
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
-            tools: policy.tool_filter().clone(),
+            tools,
             as_of: as_of.map(ToOwned::to_owned),
         };
         match signer.sign(&grant, unix_now_secs()) {
@@ -8580,6 +8641,25 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
     )
 }
 
+/// On a 1:1 DM with a named Slack bot, return the bot's own principal OID as
+/// the fallback layered beneath the user's `slack_dm` principal.
+fn brain_dm_fallback_principal<'a>(
+    thread_key: &ThreadKey,
+    session: &Session,
+    resolved_bot: Option<&'a (BotBrainConfig, bool)>,
+) -> Option<&'a str> {
+    if !thread_key.is_slack_dm() {
+        return None;
+    }
+    resolved_bot
+        .filter(|(_, pinned)| *pinned)
+        .and_then(|(bot, _)| bot.principal_id.as_deref())
+        .map(str::trim)
+        .filter(|fb| {
+            !fb.is_empty() && session.iron_control_principal.as_deref().map(str::trim) != Some(*fb)
+        })
+}
+
 /// A `nanocode` input line is one blocks-protocol JSON object, exactly what
 /// api-rs would have written to a sandbox's stdin.
 fn brain_input_line(line: &str) -> Result<Value, SessionRuntimeError> {
@@ -8687,7 +8767,7 @@ mod tests {
 
     /// A runtime whose store is a lazy pool: it never connects, so tests that
     /// exercise only brain paths work without Postgres.
-    fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
+    pub(crate) fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
         nanocode_test_runtime_with_spec(brain, SandboxSpec::new("test"))
     }
 
@@ -8713,7 +8793,7 @@ mod tests {
         ThreadKey::try_from("slack:T1:C1:1773364194.179929".to_owned()).unwrap()
     }
 
-    fn nanocode_test_session(thread_key: &ThreadKey) -> Session {
+    pub(crate) fn nanocode_test_session(thread_key: &ThreadKey) -> Session {
         Session {
             thread_key: thread_key.clone(),
             title: None,

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "71bbb2f0c184e356de6d6591d62537db9ebee880",
-  "result_tree": "e0ae9da5558db4988d23c4b8190bc4f69031fe0c",
+  "result_tree": "6b8cf5765958abd91b23e7d453814acd5f3f7b1b",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -311,6 +311,10 @@
     {
       "file": "0077-brain-steer-no-session-switch.patch",
       "sha256": "8963b27062c206105517f0dd4f88030ab511d6f3a3773d7805cb00b4b387f5da"
+    },
+    {
+      "file": "0078-brain-refresh-tokens-on-user-input.patch",
+      "sha256": "110075a78c52188c1f4b410d882c87fd34e7290a1cb8d10cae274c356fba8bac"
     }
   ]
 }

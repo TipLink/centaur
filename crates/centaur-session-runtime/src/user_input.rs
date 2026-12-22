@@ -133,6 +133,16 @@ impl SessionRuntime {
             if request_id.trim().is_empty() {
                 return Err(UserInputError::NotFound.into());
             }
+            let (tool_token, bot_tool_token, hands_token) = self
+                .mint_refreshed_brain_answer_tokens(
+                    &brain,
+                    thread_key,
+                    &session,
+                    execution_id,
+                    request_id,
+                    responder_user_id,
+                )
+                .await;
             return brain
                 .answer_user_input(
                     thread_key,
@@ -140,6 +150,11 @@ impl SessionRuntime {
                     execution_id,
                     responder_user_id,
                     answers,
+                    brain::RefreshedAnswerTokens {
+                        tool_token: tool_token.as_deref(),
+                        bot_tool_token: bot_tool_token.as_deref(),
+                        hands_token: hands_token.as_deref(),
+                    },
                 )
                 .await
                 .map_err(map_brain_user_input_error);
@@ -210,6 +225,123 @@ impl SessionRuntime {
             return Err(UserInputError::Conflict("question is no longer active".to_owned()).into());
         }
         Ok(request)
+    }
+
+    /// Mint fresh turn tokens when an authorized responder answers a pending
+    /// `request_user_input` prompt on a running `nanocode` turn. Fails safe on
+    /// any lookup/policy error by omitting the affected token so any still-valid
+    /// token on the running turn is preserved untouched.
+    async fn mint_refreshed_brain_answer_tokens(
+        &self,
+        brain: &BrainClient,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+        request_id: &str,
+        responder_user_id: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        if self.codemode_token_signer.is_none()
+            || session
+                .iron_control_principal
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            || responder_user_id.trim().is_empty()
+        {
+            return (None, None, None);
+        }
+        let state = match brain
+            .get_user_input_refresh_state(thread_key, request_id)
+            .await
+        {
+            Ok(state) => state,
+            Err(BrainError::Status {
+                status: reqwest::StatusCode::NOT_FOUND,
+                ..
+            }) => return (None, None, None),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_user_input_refresh_lookup_failed",
+                    thread_key = %thread_key,
+                    execution_id,
+                    request_id,
+                    %error,
+                    "failed to load pending question token context; answering without token refresh"
+                );
+                return (None, None, None);
+            }
+        };
+        if state.request.status != "pending"
+            || state.request.execution_id != execution_id
+            || state.request.requester_user_id.as_deref() != Some(responder_user_id)
+        {
+            return (None, None, None);
+        }
+        let Some(ctx) = state.turn_token_context else {
+            return (None, None, None);
+        };
+
+        let (dm_config_ok, resolved_bot) = if thread_key.is_slack_dm()
+            && (ctx.has_tool_token || ctx.has_bot_tool_token)
+        {
+            match self.brain_bot_config(thread_key, session).await {
+                Ok(cfg) => (true, cfg),
+                Err(error) => {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_user_input_refresh_bot_config_failed",
+                        thread_key = %thread_key,
+                        execution_id,
+                        request_id,
+                        %error,
+                        "failed to load bot config for DM token refresh; keeping existing Code Mode tokens"
+                    );
+                    (false, None)
+                }
+            }
+        } else {
+            (true, None)
+        };
+        let fallback_principal =
+            brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
+
+        let tool_token = if ctx.has_tool_token && dm_config_ok {
+            self.brain_tool_token_with_requester(
+                thread_key,
+                session,
+                execution_id,
+                ctx.requester,
+                fallback_principal,
+                session.as_of.as_deref(),
+            )
+            .await
+            .map(|(token, _)| token)
+        } else {
+            None
+        };
+        let bot_tool_token = if ctx.has_bot_tool_token && dm_config_ok {
+            match fallback_principal {
+                Some(bot_principal) => self
+                    .brain_bot_tool_token(
+                        thread_key,
+                        bot_principal,
+                        execution_id,
+                        session.as_of.as_deref(),
+                    )
+                    .await
+                    .map(|(token, _)| token),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let hands_token = if ctx.has_hands_token && session.as_of.is_none() {
+            self.brain_hands_token(thread_key, session, execution_id)
+        } else {
+            None
+        };
+        (tool_token, bot_tool_token, hands_token)
     }
 }
 
@@ -327,5 +459,243 @@ mod tests {
         );
         let line: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(line["trace_metadata"]["supports_user_input"], true);
+    }
+
+    #[tokio::test]
+    async fn brain_answer_user_input_refreshes_tokens_only_for_authorized_pending_turn() {
+        use centaur_codemode_protocol::token::{
+            HANDS_AUDIENCE, TurnTokenSigner, TurnTokenVerifier, testing,
+        };
+        use centaur_session_core::user_input::UserInputAnswer;
+
+        struct NamedBotPrompts;
+        #[async_trait::async_trait]
+        impl crate::brain::SystemPromptSource for NamedBotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            async fn bot_config(&self, slug: &str) -> Result<Option<BotBrainConfig>, String> {
+                Ok((slug == "ea").then(|| BotBrainConfig {
+                    principal_id: Some("prn_bot_ea".to_owned()),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let (private, public) = testing::pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        let hands_verifier =
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE).unwrap();
+
+        let runtime = crate::tests::nanocode_test_runtime(&brain)
+            .with_codemode_token_signer(Some(signer))
+            .with_hands_tokens(true)
+            .with_system_prompt_source(Some(Arc::new(NamedBotPrompts)));
+
+        let answers: UserInputAnswers = [(
+            "scope".to_owned(),
+            UserInputAnswer {
+                answers: vec!["UI".to_owned()],
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        // 1. Shared channel turn: preserves requester principal & hands_token.
+        let ch_key = ThreadKey::try_from("slack:C123:1700.1".to_owned()).unwrap();
+        let mut ch_session = crate::tests::nanocode_test_session(&ch_key);
+        ch_session.iron_control_principal = Some("prn_channel".to_owned());
+        let resolved_ch = json!({
+            "request_id": "req-1",
+            "execution_id": "exe_1",
+            "requester_user_id": "U1",
+            "questions": [{"id": "scope", "question": "Scope?"}],
+            "status": "resolved",
+            "answers": answers,
+        });
+        fake_brain.set_user_input_detail(json!({
+            "request_id": "req-1",
+            "execution_id": "exe_1",
+            "requester_user_id": "U1",
+            "questions": [{"id": "scope", "question": "Scope?"}],
+            "status": "pending",
+            "turn_token_context": {
+                "has_tool_token": true,
+                "requester": "prn_alice",
+                "has_bot_tool_token": false,
+                "has_hands_token": true,
+            }
+        }));
+        fake_brain.set_user_input_answer_response(resolved_ch.clone());
+
+        let (tool, bot_tool, hands) = runtime
+            .mint_refreshed_brain_answer_tokens(
+                &brain,
+                &ch_key,
+                &ch_session,
+                "exe_1",
+                "req-1",
+                "U1",
+            )
+            .await;
+        let claims = verifier
+            .verify(tool.as_deref().expect("refreshed tool_token"))
+            .unwrap();
+        assert_eq!(claims.sub, "prn_channel");
+        assert_eq!(claims.requester.as_deref(), Some("prn_alice"));
+        assert_eq!(claims.execution_id, "exe_1");
+        assert_eq!(claims.thread_key, ch_key.as_str());
+        assert_eq!(claims.as_of, None);
+        assert!(bot_tool.is_none());
+        let hands_claims = hands_verifier
+            .verify(hands.as_deref().expect("refreshed hands_token"))
+            .unwrap();
+        assert_eq!(hands_claims.sub, "prn_channel");
+        assert_eq!(hands_claims.execution_id, "exe_1");
+        assert_eq!(hands_claims.requester, None);
+
+        // Unauthorized responder / mismatched execution_id mint zero tokens.
+        assert_eq!(
+            runtime
+                .mint_refreshed_brain_answer_tokens(
+                    &brain,
+                    &ch_key,
+                    &ch_session,
+                    "exe_1",
+                    "req-1",
+                    "U2",
+                )
+                .await,
+            (None, None, None)
+        );
+        assert_eq!(
+            runtime
+                .mint_refreshed_brain_answer_tokens(
+                    &brain,
+                    &ch_key,
+                    &ch_session,
+                    "exe_other",
+                    "req-1",
+                    "U1",
+                )
+                .await,
+            (None, None, None)
+        );
+
+        // 2. Named-bot 1:1 DM: refreshes tool_token (with fallback), bot_tool_token, and hands_token.
+        let dm_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
+        let mut dm_session = crate::tests::nanocode_test_session(&dm_key);
+        dm_session.iron_control_principal = Some("prn_user_dm".to_owned());
+        fake_brain.set_user_input_detail(json!({
+            "request_id": "req-dm",
+            "execution_id": "exe_dm",
+            "requester_user_id": "U1",
+            "questions": [{"id": "scope", "question": "Scope?"}],
+            "status": "pending",
+            "turn_token_context": {
+                "has_tool_token": true,
+                "requester": null,
+                "has_bot_tool_token": true,
+                "has_hands_token": true,
+            }
+        }));
+        let (tool, bot_tool, hands) = runtime
+            .mint_refreshed_brain_answer_tokens(
+                &brain,
+                &dm_key,
+                &dm_session,
+                "exe_dm",
+                "req-dm",
+                "U1",
+            )
+            .await;
+        let dm_claims = verifier.verify(tool.as_deref().expect("dm tool")).unwrap();
+        assert_eq!(dm_claims.sub, "prn_user_dm");
+        assert_eq!(dm_claims.fallback_principal.as_deref(), Some("prn_bot_ea"));
+        let bot_claims = verifier
+            .verify(bot_tool.as_deref().expect("dm bot tool"))
+            .unwrap();
+        assert_eq!(bot_claims.sub, "prn_bot_ea");
+        assert_eq!(bot_claims.fallback_principal, None);
+        assert!(hands.is_some());
+
+        // 3. Time-bounded as_of session: preserves as_of and never mints hands_token.
+        let mut as_of_session = ch_session.clone();
+        as_of_session.as_of = Some("2026-06-01T00:00:00Z".to_owned());
+        fake_brain.set_user_input_detail(json!({
+            "request_id": "req-asof",
+            "execution_id": "exe_asof",
+            "requester_user_id": "U1",
+            "questions": [{"id": "scope", "question": "Scope?"}],
+            "status": "pending",
+            "turn_token_context": {
+                "has_tool_token": true,
+                "requester": null,
+                "has_bot_tool_token": false,
+                "has_hands_token": true,
+            }
+        }));
+        let (tool, bot_tool, hands) = runtime
+            .mint_refreshed_brain_answer_tokens(
+                &brain,
+                &ch_key,
+                &as_of_session,
+                "exe_asof",
+                "req-asof",
+                "U1",
+            )
+            .await;
+        let as_of_claims = verifier
+            .verify(tool.as_deref().expect("as_of tool"))
+            .unwrap();
+        assert_eq!(as_of_claims.as_of.as_deref(), Some("2026-06-01T00:00:00Z"));
+        assert!(bot_tool.is_none());
+        assert!(
+            hands.is_none(),
+            "as_of sessions must never mint hands_token"
+        );
+
+        // 4. Fail-safe: when Brain omits turn_token_context (older brain), no
+        // tokens are minted and the answer POST stays byte-compatible.
+        fake_brain.set_user_input_detail(json!({
+            "request_id": "req-legacy",
+            "execution_id": "exe_legacy",
+            "requester_user_id": "U1",
+            "questions": [{"id": "scope", "question": "Scope?"}],
+            "status": "pending",
+        }));
+        assert_eq!(
+            runtime
+                .mint_refreshed_brain_answer_tokens(
+                    &brain,
+                    &ch_key,
+                    &ch_session,
+                    "exe_legacy",
+                    "req-legacy",
+                    "U1",
+                )
+                .await,
+            (None, None, None)
+        );
+        let answered = brain
+            .answer_user_input(
+                &ch_key,
+                "req-legacy",
+                "exe_legacy",
+                "U1",
+                &answers,
+                brain::RefreshedAnswerTokens::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answered.status, "resolved");
+        let posted = fake_brain.recorded_user_input_answers();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.get("tool_token").is_none());
+        assert!(posted[0].body.get("bot_tool_token").is_none());
+        assert!(posted[0].body.get("hands_token").is_none());
     }
 }

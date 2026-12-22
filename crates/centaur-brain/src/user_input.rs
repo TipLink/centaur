@@ -8,7 +8,11 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use centaur_codemode_protocol::tools::ToolSpec;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use centaur_codemode_protocol::{
+    token::{ToolPolicy, TurnClaims},
+    tools::ToolSpec,
+};
 use centaur_session_core::user_input::{
     MAX_USER_INPUT_REQUESTS_PER_TURN, QUESTION_GUIDANCE, SESSION_USER_INPUT_REQUESTED_EVENT,
     SESSION_USER_INPUT_RESOLVED_EVENT, SessionUserInputRequest as Request, UserInputAnswers,
@@ -16,16 +20,20 @@ use centaur_session_core::user_input::{
     validate_user_input_questions,
 };
 use nanocode::{
-    session_host::{LogEntry, TurnState},
+    durability::{SqlAccess, SqlStatement},
+    session_host::{LogEntry, TurnRecord, TurnState},
     tool_contract::{
         Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     },
 };
 use serde::Deserialize;
-use serde_json::{Value, json, value::to_raw_value};
+use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-use crate::worker::{PAGE_LIMIT, ThreadError, ThreadLog};
+use crate::{
+    codemode::{HandsToken, TurnToken},
+    worker::{PAGE_LIMIT, ThreadError, ThreadLog},
+};
 
 pub const NAME: &str = "request_user_input";
 
@@ -113,12 +121,42 @@ pub struct Answer {
     pub execution_id: String,
     pub responder_user_id: String,
     pub answers: UserInputAnswers,
+    #[serde(default)]
+    pub tool_token: Option<String>,
+    #[serde(default)]
+    pub bot_tool_token: Option<String>,
+    #[serde(default)]
+    pub hands_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RefreshedTokens {
+    pub tool_token: Option<(TurnToken, TurnClaims)>,
+    pub bot_tool_token: Option<(TurnToken, TurnClaims)>,
+    pub hands_token: Option<(HandsToken, TurnClaims)>,
+}
+
+impl RefreshedTokens {
+    fn is_empty(&self) -> bool {
+        self.tool_token.is_none() && self.bot_tool_token.is_none() && self.hands_token.is_none()
+    }
+}
+
+pub struct AnswerSubmission {
+    pub id: String,
+    pub execution_id: String,
+    pub responder_user_id: String,
+    pub answers: UserInputAnswers,
+    pub refreshed_tokens: Result<Box<RefreshedTokens>, String>,
 }
 
 pub enum Operation {
     List,
-    Get(String),
-    Answer(String, Answer),
+    Get {
+        id: String,
+        include_turn_tokens: bool,
+    },
+    Answer(Box<AnswerSubmission>),
 }
 
 type Waiter = oneshot::Sender<Result<UserInputAnswers, String>>;
@@ -214,6 +252,7 @@ impl History {
 struct Journal {
     log: Arc<ThreadLog>,
     wake: watch::Sender<u64>,
+    as_of: Option<String>,
     history: History,
     waiters: HashMap<String, Waiter>,
 }
@@ -371,33 +410,77 @@ impl Journal {
                     .collect();
                 Ok(json!({ "requests": pending }))
             }
-            Operation::Get(id) => Ok(json!(get(&id)?)),
-            Operation::Answer(id, submission) => {
+            Operation::Get {
+                id,
+                include_turn_tokens,
+            } => {
                 let request = get(&id)?;
-                if request.requester_user_id.as_deref() != Some(&submission.responder_user_id)
-                    || submission.responder_user_id.trim().is_empty()
+                if !include_turn_tokens {
+                    return Ok(json!(request));
+                }
+                let mut body = serde_json::to_value(&request)
+                    .map_err(|e| ThreadError::Internal(e.to_string()))?;
+                if request.status == "pending"
+                    && self.waiters.get(&id).is_some_and(|w| !w.is_closed())
+                    && let Some(turn) = self
+                        .log
+                        .turn(&request.execution_id)
+                        .await
+                        .map_err(|e| ThreadError::Internal(e.to_string()))?
+                    && turn.state == TurnState::Running
+                    && !turn.cancel_requested
+                {
+                    #[derive(Default, Deserialize)]
+                    struct MetadataTokens {
+                        #[serde(default)]
+                        tool_token: Option<TurnToken>,
+                        #[serde(default)]
+                        bot_tool_token: Option<TurnToken>,
+                        #[serde(default)]
+                        hands_token: Option<HandsToken>,
+                    }
+                    let meta = serde_json::from_str::<MetadataTokens>(turn.metadata.get())
+                        .unwrap_or_default();
+                    body["turn_token_context"] = json!({
+                        "has_tool_token": meta.tool_token.is_some(),
+                        "requester": meta.tool_token.as_ref().and_then(|t| t.requester.clone()),
+                        "has_bot_tool_token": meta.bot_tool_token.is_some(),
+                        "has_hands_token": meta.hands_token.is_some(),
+                    });
+                }
+                Ok(body)
+            }
+            Operation::Answer(submission) => {
+                let AnswerSubmission {
+                    id,
+                    execution_id,
+                    responder_user_id,
+                    answers,
+                    refreshed_tokens,
+                } = *submission;
+                let request = get(&id)?;
+                if request.requester_user_id.as_deref() != Some(&responder_user_id)
+                    || responder_user_id.trim().is_empty()
                 {
                     return Err(ThreadError::Forbidden);
                 }
-                if request.execution_id != submission.execution_id {
+                if request.execution_id != execution_id {
                     return Err(ThreadError::Conflict(
                         "request belongs to another execution".into(),
                     ));
                 }
-                validate_user_input_answers(&request.questions, &submission.answers)
+                validate_user_input_answers(&request.questions, &answers)
                     .map_err(ThreadError::BadRequest)?;
                 if request
                     .answers
                     .as_ref()
-                    .is_some_and(|existing| existing != &submission.answers)
+                    .is_some_and(|existing| existing != &answers)
                 {
                     return Err(ThreadError::Conflict(
                         "different answers were already submitted".into(),
                     ));
                 }
-                if request.status == "resolved"
-                    && request.answers.as_ref() == Some(&submission.answers)
-                {
+                if request.status == "resolved" && request.answers.as_ref() == Some(&answers) {
                     return Ok(json!(request));
                 }
                 if request.status != "pending"
@@ -410,28 +493,228 @@ impl Journal {
                     }
                     return Err(ThreadError::Conflict("question is no longer active".into()));
                 }
-                let active = self
+                let turn = self
                     .log
-                    .turn(&submission.execution_id)
+                    .turn(&execution_id)
                     .await
-                    .map_err(|e| ThreadError::Internal(e.to_string()))?
-                    .is_some_and(|r| r.state == TurnState::Running && !r.cancel_requested);
-                if !active {
+                    .map_err(|e| ThreadError::Internal(e.to_string()))?;
+                let Some(turn) =
+                    turn.filter(|r| r.state == TurnState::Running && !r.cancel_requested)
+                else {
                     let _ = self
                         .finish(request, None, "execution is no longer active")
                         .await;
                     return Err(ThreadError::Conflict(
                         "execution is no longer active".into(),
                     ));
+                };
+                let refreshed = refreshed_tokens.map_err(ThreadError::BadRequest)?;
+                if !refreshed.is_empty()
+                    && let Err(error) = self.refresh_turn_tokens(&turn, &refreshed).await
+                {
+                    if let ThreadError::Conflict(ref reason) = error {
+                        let _ = self.finish(request, None, reason).await;
+                    }
+                    return Err(error);
                 }
                 Ok(json!(
-                    self.finish(request, Some(submission.answers), "")
+                    self.finish(request, Some(answers), "")
                         .await
                         .map_err(ThreadError::Internal)?
                 ))
             }
         }
     }
+
+    /// Replace only verified, identity-preserving token fields in the running
+    /// turn's durable metadata before unblocking the waiting tool call.
+    async fn refresh_turn_tokens(
+        &self,
+        turn: &TurnRecord,
+        refreshed: &RefreshedTokens,
+    ) -> Result<(), ThreadError> {
+        let mut obj: Map<String, Value> = serde_json::from_str(turn.metadata.get())
+            .map_err(|e| ThreadError::Internal(format!("invalid running turn metadata: {e}")))?;
+        let mut changed = false;
+
+        if let Some((new_token, new_claims)) = &refreshed.tool_token
+            && validate_turn_token_refresh(
+                "tool_token",
+                obj.get("tool_token"),
+                new_token,
+                new_claims,
+                self.as_of.as_deref(),
+            )?
+        {
+            obj.insert("tool_token".into(), json!(new_token));
+            changed = true;
+        }
+        if let Some((new_token, new_claims)) = &refreshed.bot_tool_token
+            && validate_turn_token_refresh(
+                "bot_tool_token",
+                obj.get("bot_tool_token"),
+                new_token,
+                new_claims,
+                self.as_of.as_deref(),
+            )?
+        {
+            obj.insert("bot_tool_token".into(), json!(new_token));
+            changed = true;
+        }
+        if let Some((new_token, new_claims)) = &refreshed.hands_token
+            && validate_hands_token_refresh(
+                obj.get("hands_token"),
+                new_token,
+                new_claims,
+                self.as_of.as_deref(),
+            )?
+        {
+            obj.insert("hands_token".into(), json!(new_token));
+            changed = true;
+        }
+
+        if !changed {
+            return Ok(());
+        }
+
+        let updated = serde_json::to_string(&Value::Object(obj))
+            .map_err(|e| ThreadError::Internal(e.to_string()))?;
+        let update = SqlStatement {
+            sql: self.log.host().dialect().pick(&[
+                "UPDATE log_turns SET metadata = ?3 \
+                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
+                 RETURNING request_id",
+                "UPDATE log_turns SET metadata = $3::text \
+                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
+                 RETURNING request_id",
+            ]),
+            params: vec![self.log.scope(), &turn.request_id, &updated],
+        };
+        let rows = self
+            .log
+            .host()
+            .run(SqlAccess::Write, "refresh running turn tokens", &[update])
+            .await
+            .map_err(|e| ThreadError::Internal(e.to_string()))?;
+        if rows.first().is_none_or(Vec::is_empty) {
+            return Err(ThreadError::Conflict(
+                "execution is no longer active".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn decode_jwt_claims(token: &str) -> Result<TurnClaims, String> {
+    let mut parts = token.split('.');
+    let (_header, Some(payload), Some(_sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("malformed JWT".into());
+    };
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|e| format!("invalid JWT payload encoding: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JWT claims: {e}"))
+}
+
+fn tool_policy_is_subset(new: &ToolPolicy, existing: &ToolPolicy) -> bool {
+    match &existing.allowlist {
+        Some(_) => {
+            let Some(new_allow) = &new.allowlist else {
+                return false;
+            };
+            new_allow
+                .iter()
+                .filter(|name| new.allows(name))
+                .all(|name| existing.allows(name))
+        }
+        None => existing
+            .blocklist
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .all(|blocked| !new.allows(blocked)),
+    }
+}
+
+fn validate_turn_token_refresh(
+    kind: &str,
+    existing_raw: Option<&Value>,
+    new_token: &TurnToken,
+    new_claims: &TurnClaims,
+    thread_as_of: Option<&str>,
+) -> Result<bool, ThreadError> {
+    if new_token.as_of.as_deref() != thread_as_of || new_claims.as_of.as_deref() != thread_as_of {
+        return Err(ThreadError::BadRequest(format!(
+            "refreshed {kind} as_of does not match the session's pinned cutoff"
+        )));
+    }
+    let Some(existing_raw) = existing_raw else {
+        return Err(ThreadError::BadRequest(format!(
+            "cannot refresh {kind} on a turn that does not have one"
+        )));
+    };
+    let existing: TurnToken = serde_json::from_value(existing_raw.clone())
+        .map_err(|e| ThreadError::Internal(format!("invalid existing {kind}: {e}")))?;
+    let existing_claims = decode_jwt_claims(&existing.token)
+        .map_err(|e| ThreadError::Internal(format!("invalid existing {kind} claims: {e}")))?;
+    if new_claims.sub != existing_claims.sub
+        || new_claims.fallback_principal != existing_claims.fallback_principal
+        || new_claims.requester != existing_claims.requester
+        || new_token.requester != existing.requester
+        || new_claims.as_of != existing_claims.as_of
+        || new_token.as_of != existing.as_of
+        || new_claims.thread_key != existing_claims.thread_key
+        || new_claims.execution_id != existing_claims.execution_id
+    {
+        return Err(ThreadError::BadRequest(format!(
+            "refreshed {kind} identity does not match the running turn"
+        )));
+    }
+    if !tool_policy_is_subset(&new_claims.tools, &existing_claims.tools) {
+        return Err(ThreadError::BadRequest(format!(
+            "refreshed {kind} cannot widen the running turn's tool policy"
+        )));
+    }
+    Ok(new_token.expires_at >= existing.expires_at)
+}
+
+fn validate_hands_token_refresh(
+    existing_raw: Option<&Value>,
+    new_token: &HandsToken,
+    new_claims: &TurnClaims,
+    thread_as_of: Option<&str>,
+) -> Result<bool, ThreadError> {
+    if thread_as_of.is_some() || new_claims.as_of.is_some() {
+        return Err(ThreadError::BadRequest(
+            "hands_token is not allowed on time-bounded sessions".into(),
+        ));
+    }
+    if new_claims.requester.is_some() || new_claims.fallback_principal.is_some() {
+        return Err(ThreadError::BadRequest(
+            "refreshed hands_token must be principal-only".into(),
+        ));
+    }
+    let Some(existing_raw) = existing_raw else {
+        return Err(ThreadError::BadRequest(
+            "cannot refresh hands_token on a turn that does not have one".into(),
+        ));
+    };
+    let existing: HandsToken = serde_json::from_value(existing_raw.clone())
+        .map_err(|e| ThreadError::Internal(format!("invalid existing hands_token: {e}")))?;
+    let existing_claims = decode_jwt_claims(&existing.token)
+        .map_err(|e| ThreadError::Internal(format!("invalid existing hands_token claims: {e}")))?;
+    if new_token.principal != existing.principal
+        || new_claims.sub != existing_claims.sub
+        || new_claims.thread_key != existing_claims.thread_key
+        || new_claims.execution_id != existing_claims.execution_id
+    {
+        return Err(ThreadError::BadRequest(
+            "refreshed hands_token identity does not match the running turn".into(),
+        ));
+    }
+    Ok(new_token.expires_at >= existing.expires_at)
 }
 
 fn wake_at(wake: &watch::Sender<u64>, seq: u64) {
@@ -454,10 +737,12 @@ impl Questions {
         log: Arc<ThreadLog>,
         wake: watch::Sender<u64>,
         history: History,
+        as_of: Option<String>,
     ) -> Result<Self, String> {
         let mut journal = Journal {
             log,
             wake,
+            as_of,
             history,
             waiters: HashMap::new(),
         };
@@ -659,7 +944,7 @@ mod tests {
         .unwrap();
         log.start("exe").await.unwrap().unwrap();
         let (history, seq) = History::load(&log).await.unwrap();
-        let questions = Questions::start(log.clone(), watch::channel(seq).0, history)
+        let questions = Questions::start(log.clone(), watch::channel(seq).0, history, None)
             .await
             .unwrap();
         (dir, log, questions)
@@ -687,14 +972,13 @@ mod tests {
                         q.tx.send(Message::Open(id.clone(), sample_questions(), tx))
                             .unwrap();
                         let resp = questions
-                            .api(Operation::Answer(
+                            .api(Operation::Answer(Box::new(AnswerSubmission {
                                 id,
-                                Answer {
-                                    execution_id: "exe".into(),
-                                    responder_user_id: "U1".into(),
-                                    answers: answers.clone(),
-                                },
-                            ))
+                                execution_id: "exe".into(),
+                                responder_user_id: "U1".into(),
+                                answers: answers.clone(),
+                                refreshed_tokens: Ok(Box::default()),
+                            })))
                             .await
                             .unwrap();
                         assert_eq!(resp["status"], "resolved");
@@ -814,7 +1098,13 @@ mod tests {
                 nanocode_executor::sleep(std::time::Duration::from_millis(5)).await;
             };
             assert_eq!(
-                questions.api(Operation::Get(first_id)).await.unwrap()["status"],
+                questions
+                    .api(Operation::Get {
+                        id: first_id,
+                        include_turn_tokens: false,
+                    })
+                    .await
+                    .unwrap()["status"],
                 "cancelled"
             );
 
@@ -828,14 +1118,13 @@ mod tests {
             .into_iter()
             .collect();
             let resolved = questions
-                .api(Operation::Answer(
-                    second_id,
-                    Answer {
-                        execution_id: "exe".into(),
-                        responder_user_id: "U1".into(),
-                        answers: answer,
-                    },
-                ))
+                .api(Operation::Answer(Box::new(AnswerSubmission {
+                    id: second_id,
+                    execution_id: "exe".into(),
+                    responder_user_id: "U1".into(),
+                    answers: answer,
+                    refreshed_tokens: Ok(Box::default()),
+                })))
                 .await
                 .unwrap();
             assert_eq!(resolved["status"], "resolved");

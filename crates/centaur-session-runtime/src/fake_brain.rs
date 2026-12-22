@@ -42,6 +42,9 @@ struct FakeBrainState {
     interrupts: Vec<RecordedRequest>,
     status_requests: Vec<RecordedRequest>,
     event_requests: Vec<RecordedEventRequest>,
+    user_input_answers: Vec<RecordedRequest>,
+    user_input_detail: Option<Value>,
+    user_input_answer_response: Option<Value>,
     event_frames: Vec<String>,
     thread_status: Value,
     turn_response: Option<Value>,
@@ -71,6 +74,14 @@ impl FakeBrain {
             .route("/v1/threads/{thread_key}/turns", post(submit_turn))
             .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
             .route("/v1/threads/{thread_key}/events", get(events))
+            .route(
+                "/v1/threads/{thread_key}/user-input/{request_id}",
+                get(get_user_input),
+            )
+            .route(
+                "/v1/threads/{thread_key}/user-input/{request_id}/answers",
+                post(answer_user_input),
+            )
             .route_layer(middleware::from_fn_with_state(verifier, require_auth));
         let app = Router::new()
             .route("/healthz", get(|| async { "ok" }))
@@ -132,6 +143,18 @@ impl FakeBrain {
 
     pub(crate) fn set_interrupt_response(&self, response: Value) {
         self.state.lock().unwrap().interrupt_response = Some(response);
+    }
+
+    pub(crate) fn set_user_input_detail(&self, response: Value) {
+        self.state.lock().unwrap().user_input_detail = Some(response);
+    }
+
+    pub(crate) fn set_user_input_answer_response(&self, response: Value) {
+        self.state.lock().unwrap().user_input_answer_response = Some(response);
+    }
+
+    pub(crate) fn recorded_user_input_answers(&self) -> Vec<RecordedRequest> {
+        self.state.lock().unwrap().user_input_answers.clone()
     }
 }
 
@@ -252,6 +275,33 @@ async fn events(
         .header("content-type", "text/event-stream")
         .body(Body::from(body))
         .expect("build event stream")
+}
+
+async fn get_user_input(
+    State(state): State<SharedState>,
+    Path((_thread_key, _request_id)): Path<(String, String)>,
+) -> Response {
+    let state = state.lock().unwrap();
+    match state.user_input_detail.clone() {
+        Some(response) => Json(response).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
+    }
+}
+
+async fn answer_user_input(
+    State(state): State<SharedState>,
+    Path((thread_key, _request_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut state = state.lock().unwrap();
+    state.user_input_answers.push(RecordedRequest {
+        thread_key,
+        body: body.clone(),
+    });
+    match state.user_input_answer_response.clone() {
+        Some(response) => Json(response).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
+    }
 }
 
 /// One SSE frame exactly as api-rs frames it.
