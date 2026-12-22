@@ -393,7 +393,7 @@ index d0a29c97f703c1a2e69ef17fc0f6ab624f24b12b..8851bbc0d4929f8b66dd4bda0532d922
      if let Some(user) = caller.console_user().cloned() {
          request.extensions_mut().insert(user);
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 02fbfc438302fd0906c20406581d04b4cc9989ab..a791b30fd1750d263592c4d8b321d8617a23acae 100644
+index 02fbfc438302fd0906c20406581d04b4cc9989ab..72d2857e5f9c3bebe3774a903057183d52c88d65 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -194,6 +194,268 @@ mod tests {
@@ -496,7 +496,7 @@ index 02fbfc438302fd0906c20406581d04b4cc9989ab..a791b30fd1750d263592c4d8b321d861
 +            .execute(&pool).await.unwrap();
 +        let personal: i64 = sqlx::query_scalar(
 +            "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
-+             VALUES ('console_user', $1, $2, now(), now()) RETURNING id",
++             VALUES ('user', $1, $2, now(), now()) RETURNING id",
 +        )
 +        .bind(uuid::Uuid::new_v4().to_string())
 +        .bind(admin)
@@ -666,7 +666,7 @@ index 02fbfc438302fd0906c20406581d04b4cc9989ab..a791b30fd1750d263592c4d8b321d861
      async fn append_messages_strips_forged_requester_before_persistence() {
          let Some((store, key)) = test_session("append").await else {
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 4ac0553152dd6f3c406fb84cce7587f6919a0083..cac8b76d1698ab4a4e53f0b7dd58b1af33df5a59 100644
+index 77dd1bc47f7a8f708ba3fe4c0472dd078c423b5e..0fdc10494c57e4aec9be8e1ffaaff4a169de84d8 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -44,8 +44,8 @@ use tracing::Span;
@@ -822,11 +822,11 @@ index 4731c6d6dee65ff178a3b75977dea7ed58f43147..f96f60f290eeff254aaa30491bd855db
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub principal: Option<String>,
      /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
-diff --git a/crates/centaur-console-db/migrations/0013_api_client_allowed_thread_prefixes.sql b/crates/centaur-console-db/migrations/0013_api_client_allowed_thread_prefixes.sql
+diff --git a/crates/centaur-console-db/migrations/0015_api_client_allowed_thread_prefixes.sql b/crates/centaur-console-db/migrations/0015_api_client_allowed_thread_prefixes.sql
 new file mode 100644
 index 0000000000000000000000000000000000000000..5e23af30ea54617c0e61bb9c0aab8cbd5511ac10
 --- /dev/null
-+++ b/crates/centaur-console-db/migrations/0013_api_client_allowed_thread_prefixes.sql
++++ b/crates/centaur-console-db/migrations/0015_api_client_allowed_thread_prefixes.sql
 @@ -0,0 +1,2 @@
 +ALTER TABLE public.api_clients
 +    ADD COLUMN allowed_thread_prefixes text[] NOT NULL DEFAULT '{}';
@@ -989,7 +989,7 @@ index c6ee8304cfb6cc7b9599c137a83f2bf27cf41784..c121f2273c8435d4c3fe6b24e48d3649
          .execute(pool)
          .await?;
 diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
-index 101da641b7add5259a63de107029fb6264b3a843..e6a6896020cfb1bc5ce2e043ba75cc10c8ba3208 100644
+index 53a194eefc4b3888b99f643da16e35babd99d3a9..b05dba7987328c9f8c33a25aae8bcde6d82e0ba8 100644
 --- a/crates/centaur-console-db/src/lib.rs
 +++ b/crates/centaur-console-db/src/lib.rs
 @@ -32,7 +32,10 @@ mod users;
@@ -1001,11 +1001,11 @@ index 101da641b7add5259a63de107029fb6264b3a843..e6a6896020cfb1bc5ce2e043ba75cc10
 +    ApiClient, ApiClientPrincipal, api_client_channel_principal, api_client_principals,
 +    find_api_client, validate_thread_prefixes,
 +};
+ pub use areas::principals::find_principal_by_natural_identity;
  pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
  pub use config::{REDACTED, SecretValues, Subject, build_config};
- pub use credentials::{SlackChannels, slack_channels};
 diff --git a/crates/centaur-console-db/tests/admin.rs b/crates/centaur-console-db/tests/admin.rs
-index d642ac29037d36c663564f0f5137fc167880af6e..c9f22b1221185cd3ab05690ca6798bf702ecf2fc 100644
+index 31fe83d127323a4554b5d599bbc61bd0d6e4cef3..1dc171953993b5f946c8b063953ee25b5039235b 100644
 --- a/crates/centaur-console-db/tests/admin.rs
 +++ b/crates/centaur-console-db/tests/admin.rs
 @@ -162,6 +162,7 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
@@ -1060,7 +1060,7 @@ index d642ac29037d36c663564f0f5137fc167880af6e..c9f22b1221185cd3ab05690ca6798bf7
      let rotated = format!("{:064x}", rand::random::<u128>());
      rotate_api_client_secret(&fixture.pool, id, &rotated)
 diff --git a/crates/centaur-console-db/tests/console_schema.rs b/crates/centaur-console-db/tests/console_schema.rs
-index 63e9a47bbbe4667113941da0c538bab915dfaa79..d1c336ee5ca30a511ccb7ba56408fb65907a1b22 100644
+index 672fd19e105c147bcc4c27ac5fd68fa6bd9a75ba..473f677f08f86b912a95f048818e3e27bc1eb4e9 100644
 --- a/crates/centaur-console-db/tests/console_schema.rs
 +++ b/crates/centaur-console-db/tests/console_schema.rs
 @@ -394,9 +394,19 @@ async fn reads_api_clients_and_their_principals() {

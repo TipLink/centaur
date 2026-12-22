@@ -99,7 +99,7 @@ index 39449697e525e8e4e4ab9844e47ea1a5ce17f009..12181434e33ad17a9bfc67c4370ac814
      async fn admin_key_passes_every_capability_route_family() {
          for request in [
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index f3a0b1070dc5d57ba94a3390cda9d60c4972a60a..cb3feafba228b77a1bb4f4a0162325bcd934c0a2 100644
+index e34b9f454bf64544af3fb83768c60b53a139b591..0474da0e3f063744b0e7c2cc9cdb753847741fe4 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -55,12 +55,12 @@ use crate::{
@@ -406,7 +406,7 @@ index 0000000000000000000000000000000000000000..4cedec20434dcc3eb7adb0adb07d426b
 +    }
 +}
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 6148c70d5479ed2b88afeff430eca308ae141587..00c149dabc234231162c21ce0049cf247ab7708c 100644
+index d6aebc7de07f37f18a2fcb5266a30db617bdb449..0bcc7dc78cb1e0368684ee7efdfe47db2c6d681b 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -6,6 +6,7 @@ mod fake_brain;
@@ -470,7 +470,7 @@ index 6148c70d5479ed2b88afeff430eca308ae141587..00c149dabc234231162c21ce0049cf24
          }
      }
      if let Some(destination) = thread_key.chat_destination() {
-@@ -8528,6 +8541,8 @@ pub enum SessionRuntimeError {
+@@ -8534,6 +8547,8 @@ pub enum SessionRuntimeError {
      BadRequest(String),
      #[error("{0}")]
      SystemPrompt(String),
@@ -479,7 +479,7 @@ index 6148c70d5479ed2b88afeff430eca308ae141587..00c149dabc234231162c21ce0049cf24
      #[error("control plane is shutting down")]
      ShuttingDown,
      #[error(transparent)]
-@@ -11013,7 +11028,7 @@ mod tests {
+@@ -11019,7 +11034,7 @@ mod tests {
          let line = input_line_with_session_context(
              &thread_key,
              &trace,
@@ -488,7 +488,7 @@ index 6148c70d5479ed2b88afeff430eca308ae141587..00c149dabc234231162c21ce0049cf24
          );
          let value: Value = serde_json::from_str(&line).unwrap();
  
-@@ -12038,6 +12053,140 @@ mod adoption_tests {
+@@ -12044,6 +12059,140 @@ mod adoption_tests {
          )
      }
  
@@ -3165,7 +3165,7 @@ index 6832068fc08e2dc710a13923fdd390d44e623ab2..723f79cf180ef5dca058976faf1083d5
   * Tools declared in the conversation. Codex's WebSocket transport declares
   * them once, as an `additional_tools` input item grouped into namespaces.
 diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
-index 8017122ee584bbd0c8eb564d8b96ee890d181828..036c942ef1e65f1d4ff5b117e4818c18367893ce 100644
+index 155e8dd95d41cc64d323ae2641269010eea63fa3..ed32979e826d1ce39dbfc5058a367a22e3ceec8b 100644
 --- a/e2e/lib/index.ts
 +++ b/e2e/lib/index.ts
 @@ -37,6 +37,9 @@ export type ScriptedCall =
@@ -3244,7 +3244,7 @@ index 8017122ee584bbd0c8eb564d8b96ee890d181828..036c942ef1e65f1d4ff5b117e4818c18
        })
      })
      const result = (await response.json()) as { ok: boolean; error?: string; status: number; action_ts: string }
-@@ -929,7 +948,7 @@ export class Thread {
+@@ -940,7 +959,7 @@ export class Thread {
      const seen = `execution ${JSON.stringify(execution)}`
      let lastReplies: SlackMessage[] = []
      const replies = await eventually(`reply to turn ${index + 1} of ${this.key}`, renderTimeoutMs, async () => {
@@ -3253,7 +3253,7 @@ index 8017122ee584bbd0c8eb564d8b96ee890d181828..036c942ef1e65f1d4ff5b117e4818c18
        return lastReplies.length > 0 && lastReplies.every(reply => !reply.streaming) ? lastReplies : undefined
      }).catch(error => {
        throw new Error(`${error.message}; ${seen}; replies ${JSON.stringify(lastReplies.map(({ ts, text, streaming }) => ({ ts, text, streaming })))}`)
-@@ -1053,7 +1072,12 @@ export class Thread {
+@@ -1064,7 +1083,12 @@ export class Thread {
        ) ready order by event_id`
    }
  
@@ -3267,7 +3267,7 @@ index 8017122ee584bbd0c8eb564d8b96ee890d181828..036c942ef1e65f1d4ff5b117e4818c18
      return db`
        select execution_id, status, error from session_executions
        where thread_key = ${this.key} order by created_at`
-@@ -1098,12 +1122,16 @@ async function registerScript(script: Script): Promise<void> {
+@@ -1109,12 +1133,16 @@ async function registerScript(script: Script): Promise<void> {
      headers: { 'content-type': 'application/json' },
      body: JSON.stringify({
        match: script.token, text: script.text, delayMs: script.delayMs, error: script.error, run: script.run,
@@ -3628,7 +3628,7 @@ index 6dd25538e898c3ee28990e16c1479d9f34a912f8..059b1cb057919f955195c9ed467bb4a9
        event.event === SESSION_STEERING_FAILED_EVENT
      ) {
 diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
-index 629d891af290cee8a9bb98b8bf0532a8cf933efd..a975b8ecc0de3fdab7e1ff60164a677a7e1c5d9c 100644
+index edf43c1a46efec97beda9c744b0ba3761330b1b2..815659f351c2f44c5d15d4375f48b4fc57ba0cdb 100644
 --- a/services/slackbotv2/src/slack-events.ts
 +++ b/services/slackbotv2/src/slack-events.ts
 @@ -85,7 +85,7 @@ export async function isAllowedSlackWebhookBody(

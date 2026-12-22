@@ -103,7 +103,7 @@ index b705b52bd505e7c7459ef89ca014b405e95aa218..e9fac9561afbf4d67d61298c47cb4f37
              .create_execution(&key, Some("first"), json!({}))
              .await
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index da10024e80b0e399529ea25b08d6f25dd592e5fc..b3fa60a0fa35ea8cca1e0388b879c19322708cbe 100644
+index ea6931b20792be91a9636d6c500ccc53b14896b3..4336398ca80af8b87d1a1c5fbdebdb672ac2a556 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -618,9 +618,14 @@ async fn create_or_get_session(
@@ -340,7 +340,7 @@ index 2fa0180d54b947461cbe1dd215fe1a5d8192aad5..d46225c5cb8784e0280c9d390a64512f
      /// requester's turn, with a later-expiring token, is queued behind it; the
      /// queued turn then runs with its own.
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 980da44c82df1cf336888d1ab21e4dd0bd0f25aa..634f9db8a743518f7cc2d784d7ac874b27af47b1 100644
+index ea1ae3d39552817f3259744d5bfbc387020d6a40..31985b40eac1f23fa98d223787fdd8b502c0b5b9 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -51,7 +51,7 @@ use tracing::{info, warn};
@@ -403,7 +403,7 @@ index 980da44c82df1cf336888d1ab21e4dd0bd0f25aa..634f9db8a743518f7cc2d784d7ac874b
                  tool_token,
                  bot_tool_token,
                  hands_token,
-@@ -834,6 +839,7 @@ impl Thread {
+@@ -838,6 +843,7 @@ impl Thread {
          prompt: Prompt,
          thread_key: &str,
          steer: bool,
@@ -411,7 +411,7 @@ index 980da44c82df1cf336888d1ab21e4dd0bd0f25aa..634f9db8a743518f7cc2d784d7ac874b
          tool_token: Option<codemode::TurnToken>,
          bot_tool_token: Option<codemode::TurnToken>,
          hands_token: Option<codemode::HandsToken>,
-@@ -853,7 +859,25 @@ impl Thread {
+@@ -857,7 +863,25 @@ impl Thread {
          let prompt = blocks::prepare_prompt(prompt, self.model.backend.as_str())
              .await
              .map_err(|err| SubmitError::Internal(err.to_owned()))?;
@@ -438,7 +438,7 @@ index 980da44c82df1cf336888d1ab21e4dd0bd0f25aa..634f9db8a743518f7cc2d784d7ac874b
          // The turn's Code Mode token lives in its own record, and only there:
          // nanocode stores, resumes, and retires it with this turn. A retry of
          // the same request keeps the first submission's metadata.
-@@ -919,7 +943,7 @@ impl Thread {
+@@ -923,7 +947,7 @@ impl Thread {
              }
          };
          let mut steered = false;
@@ -448,10 +448,22 @@ index 980da44c82df1cf336888d1ab21e4dd0bd0f25aa..634f9db8a743518f7cc2d784d7ac874b
                  self.inbox
                      .move_queued(request_id, Some(&running))
 diff --git a/crates/centaur-iron-control/src/client.rs b/crates/centaur-iron-control/src/client.rs
-index 517b3465f46ab849ea95cf8e7a3fa51b5ff7e615..bc8aaad10a47e13662a8a4304f26b6d248e5a661 100644
+index 7d8fd3729676f2b91176ccd57ace0c88788962a1..0f7edae204cf88f996d57d4ee7470b81d9e2427a 100644
 --- a/crates/centaur-iron-control/src/client.rs
 +++ b/crates/centaur-iron-control/src/client.rs
-@@ -480,44 +480,36 @@ fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
+@@ -121,9 +121,10 @@ impl IronControlClient {
+ 
+     /// Fetch a principal by OID (``prn_…``) or ``foreign_id``. Never creates it.
+     pub async fn get_principal(&self, ident: &str) -> Result<Principal> {
+-        let row = find_principal_ident(&self.pool, ident)
++        let mut row = find_principal_ident(&self.pool, ident)
+             .await?
+             .ok_or_else(|| not_found("principal", ident))?;
++        (row.slack_user_id, row.slack_team_id) = row.slack_identity(&self.pool).await?;
+         principal_from_db(row)
+     }
+ 
+@@ -510,44 +511,36 @@ fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
      }
  }
  
@@ -538,10 +550,10 @@ index 01a28a0d4e02c3708789c453cc647a95a23dd50d..ad21af93a0ff4f531e06130eed3d10f5
      pub name: String,
      #[serde(default)]
 diff --git a/crates/centaur-iron-control/src/session.rs b/crates/centaur-iron-control/src/session.rs
-index 1cfa03ac805243809dea76f9fbf600fd63d76413..34bbaee2621456de482cdf82de075bae1fb5987a 100644
+index 4434e1d69a428cb466436e9f3bc0f14198c8463d..dbf188f617e2a445d44f052a5b2fa9d866e434c0 100644
 --- a/crates/centaur-iron-control/src/session.rs
 +++ b/crates/centaur-iron-control/src/session.rs
-@@ -477,6 +477,10 @@ mod tests {
+@@ -487,6 +487,10 @@ mod tests {
      #[test]
      fn principal_write_creates_only_when_allowed() {
          let existing = Principal {
@@ -553,7 +565,7 @@ index 1cfa03ac805243809dea76f9fbf600fd63d76413..34bbaee2621456de482cdf82de075bae
              foreign_id: Some("slack-channel-t123-c123".to_owned()),
              name: "Slack Channel #general".to_owned(),
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index cca540d80fc60f20f09317d334cc21d7a46cbd93..213fe7c8598c918bdbda9a8ba621593c7d30785b 100644
+index 6d0558e448f8abc473faa3ed4dc5051c410a9bfc..2c3b78fbaddb18d543cc7727e9a0c20125f15c5c 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -160,6 +160,7 @@ impl BrainClient {
@@ -590,10 +602,10 @@ index cca540d80fc60f20f09317d334cc21d7a46cbd93..213fe7c8598c918bdbda9a8ba621593c
                  Some("bot-token"),
                  None,
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc7792838f3d 100644
+index c87b3fc08903af671d61e5814fad630bfdb70de9..60fd26c60a3dcdce3803d0f96b70c60261327163 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -885,6 +885,72 @@ impl SessionRuntime {
+@@ -885,6 +885,70 @@ impl SessionRuntime {
          Ok(())
      }
  
@@ -628,11 +640,11 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
 +        owner: &Principal,
 +        metadata: &Value,
 +    ) -> Result<(), SessionRuntimeError> {
-+        if !matches!(owner.kind.as_str(), "slack_dm" | "console_user" | "user") {
++        if !matches!(owner.kind.as_str(), "user" | "external_slack_user") {
 +            return Ok(());
 +        }
-+        // DM senders never get a supplemental requester. Compare their
-+        // workspace and user directly, even on named-bot DM keys.
++        // A Slack DM has no supplemental requester. Its exact workspace
++        // and user must match even when a trusted Console OID is present.
 +        if let Some(user) = speaker_field(metadata, "slack_user_id") {
 +            if owner.slack_user_id.as_deref() != Some(user)
 +                || owner.slack_team_id.is_none()
@@ -644,20 +656,18 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
 +                return Ok(());
 +            }
 +        }
-+        // A Console user and their Slack DM can be two principals for one
-+        // person. A missing principal or two absent links prove no identity.
++        // Only a Console-authenticated requester may prove ownership by OID.
++        if owner.kind != "user"
++            || speaker_field(metadata, "requester_principal_foreign_id").is_none()
++        {
++            return Err(SessionRuntimeError::ForeignRequester);
++        }
 +        match self
 +            .iron_control
 +            .register_requester(thread_key.as_str(), Some(metadata), false)
 +            .await
 +        {
-+            Ok(Some(actor))
-+                if actor.id == owner.id
-+                    || (owner.console_user_id.is_some()
-+                        && actor.console_user_id == owner.console_user_id) =>
-+            {
-+                Ok(())
-+            }
++            Ok(Some(actor)) if actor.id == owner.id => Ok(()),
 +            Err(error) if !error.is_not_found() => Err(error.into()),
 +            _ => Err(SessionRuntimeError::ForeignRequester),
 +        }
@@ -666,7 +676,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
      pub async fn ensure_unreserved_principal_reference(
          &self,
          reference: &str,
-@@ -1486,6 +1552,10 @@ impl SessionRuntime {
+@@ -1486,6 +1550,10 @@ impl SessionRuntime {
                          .await?
                  }
              };
@@ -677,7 +687,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              let desired_capabilities = sandbox_capabilities_from_principal(&registered_principal);
              self.ensure_unreserved_record(&registered_principal)?;
              // A session's persona is fixed by the first successful create.
-@@ -1726,6 +1796,14 @@ impl SessionRuntime {
+@@ -1726,6 +1794,14 @@ impl SessionRuntime {
                  message_count = messages.len(),
                  "appending session messages"
              );
@@ -692,7 +702,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              let message_ids = self.store.append_messages(thread_key, messages).await?;
              if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                  warn!(
-@@ -1744,13 +1822,13 @@ impl SessionRuntime {
+@@ -1744,13 +1820,13 @@ impl SessionRuntime {
                  message_id_count = message_ids.len(),
                  "session messages appended"
              );
@@ -709,7 +719,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              Err(error) => {
                  error!(
                      component = COMPONENT_SESSION_RUNTIME,
-@@ -1763,9 +1841,13 @@ impl SessionRuntime {
+@@ -1763,9 +1839,13 @@ impl SessionRuntime {
                  return Err(error);
              }
          };
@@ -726,7 +736,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
          self.spawn_session_title_generation(thread_key);
          Ok(AppendMessagesOutcome {
              message_ids,
-@@ -2148,6 +2230,7 @@ impl SessionRuntime {
+@@ -2148,6 +2228,7 @@ impl SessionRuntime {
              // `ensure_session_sandbox` so they fail durably instead of looping.
              if persisted_execution_id.is_none() {
                  self.admit_harness(&session.harness_type)?;
@@ -734,7 +744,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              }
              if let Some(principal) = session.iron_control_principal.as_deref() {
                  self.ensure_unreserved_principal_reference(principal).await?;
-@@ -2279,6 +2362,14 @@ impl SessionRuntime {
+@@ -2279,6 +2360,14 @@ impl SessionRuntime {
                      return Err(error);
                  }
              };
@@ -749,7 +759,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              // Until its input reaches a sandbox, this execution belongs to this
              // dispatch, not to a stdout pump left over from an earlier turn.
              let dispatching =
-@@ -2491,6 +2582,8 @@ impl SessionRuntime {
+@@ -2491,6 +2580,8 @@ impl SessionRuntime {
              return Err(SessionRuntimeError::ShuttingDown);
          }
          let session = self.store.get_session(thread_key).await?;
@@ -758,7 +768,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
          // Fail the HTTP request before persisting an execution row: without a
          // configured brain this harness cannot run anywhere.
          self.admit_harness(&session.harness_type)?;
-@@ -2704,6 +2797,7 @@ impl SessionRuntime {
+@@ -2704,6 +2795,7 @@ impl SessionRuntime {
                  &request_id,
                  input_line,
                  false,
@@ -766,7 +776,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
                  grant.as_ref().map(|(token, _)| token.as_str()),
                  bot_grant.as_ref().map(|(token, _)| token.as_str()),
                  hands_token.as_deref(),
-@@ -3128,18 +3222,37 @@ impl SessionRuntime {
+@@ -3128,18 +3220,37 @@ impl SessionRuntime {
          })
      }
  
@@ -810,7 +820,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
      ) -> SteeringOutcome {
          let status = match brain.thread_status(thread_key).await {
              Ok(status) => status,
-@@ -3172,6 +3285,12 @@ impl SessionRuntime {
+@@ -3172,6 +3283,12 @@ impl SessionRuntime {
                  execution_id: None,
              };
          };
@@ -823,7 +833,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
          let input_lines = fold_brain_input_lines(input_lines);
          let input_lines = match self.persona_model(session) {
              Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -3206,6 +3325,7 @@ impl SessionRuntime {
+@@ -3206,6 +3323,7 @@ impl SessionRuntime {
                      &brain::new_request_id(),
                      input_line,
                      true,
@@ -831,7 +841,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
                      None,
                      None,
                      None,
-@@ -3396,31 +3516,20 @@ impl SessionRuntime {
+@@ -3396,31 +3514,20 @@ impl SessionRuntime {
  
      async fn forward_messages_to_active_execution(
          &self,
@@ -868,7 +878,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
                      .await,
              );
          }
-@@ -3454,10 +3563,14 @@ impl SessionRuntime {
+@@ -3454,10 +3561,14 @@ impl SessionRuntime {
              })
          };
  
@@ -887,7 +897,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              Some(model) => input_lines_with_persona_model(input_lines, model),
              None => input_lines,
          };
-@@ -7101,6 +7214,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
+@@ -7101,6 +7212,7 @@ fn execution_duration(execution: &SessionExecution) -> Option<Duration> {
  fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
      match error {
          SessionRuntimeError::BadRequest(_) => "bad_request",
@@ -895,7 +905,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
          SessionRuntimeError::UserInput(_) => "user_input",
          SessionRuntimeError::ShuttingDown => "shutting_down",
          SessionRuntimeError::Store(_) => "store",
-@@ -7843,6 +7957,34 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
+@@ -7843,6 +7955,34 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
      Some(context)
  }
  
@@ -930,7 +940,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
  fn steering_input_lines(
      thread_key: &ThreadKey,
      messages: &[SessionMessageInput],
-@@ -8609,6 +8751,8 @@ pub enum SessionRuntimeError {
+@@ -8615,6 +8755,8 @@ pub enum SessionRuntimeError {
      SystemPrompt(String),
      #[error(transparent)]
      UserInput(#[from] UserInputError),
@@ -939,7 +949,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
      #[error("control plane is shutting down")]
      ShuttingDown,
      #[error(transparent)]
-@@ -9631,6 +9775,7 @@ mod tests {
+@@ -9637,6 +9779,7 @@ mod tests {
                  &thread_key,
                  &session,
                  vec![nanocode_steer_line(&thread_key)],
@@ -947,7 +957,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              )
              .await;
          assert_eq!(steered.status, SteeringStatus::Delivered);
-@@ -9681,6 +9826,7 @@ mod tests {
+@@ -9687,6 +9830,7 @@ mod tests {
                      &thread_key,
                      &session,
                      vec![nanocode_steer_line(&thread_key)],
@@ -955,7 +965,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
                  )
                  .await;
              assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
-@@ -9715,6 +9861,7 @@ mod tests {
+@@ -9721,6 +9865,7 @@ mod tests {
                  &thread_key,
                  &session,
                  vec![nanocode_steer_line(&thread_key)],
@@ -963,7 +973,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              )
              .await;
          assert_eq!(outcome.status, SteeringStatus::Delivered);
-@@ -9742,6 +9889,7 @@ mod tests {
+@@ -9748,6 +9893,7 @@ mod tests {
                  &thread_key,
                  &session,
                  vec![nanocode_steer_line(&thread_key)],
@@ -971,7 +981,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              )
              .await;
          assert_eq!(outcome.status, SteeringStatus::NotDelivered);
-@@ -9938,6 +10086,10 @@ mod tests {
+@@ -9944,6 +10090,10 @@ mod tests {
          labels: std::collections::BTreeMap<String, String>,
      ) -> centaur_iron_control::Principal {
          centaur_iron_control::Principal {
@@ -982,7 +992,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              id: "prn_test".to_owned(),
              foreign_id: Some("slack-channel-t-c".to_owned()),
              name: "Test".to_owned(),
-@@ -11595,6 +11747,10 @@ mod adoption_tests {
+@@ -11601,6 +11751,10 @@ mod adoption_tests {
  
      fn test_principal(id: &str) -> Principal {
          Principal {
@@ -993,7 +1003,7 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
              id: id.to_owned(),
              foreign_id: Some("test".to_owned()),
              name: "Test".to_owned(),
-@@ -13867,6 +14023,212 @@ mod adoption_tests {
+@@ -13873,6 +14027,257 @@ mod adoption_tests {
              .expect("execute session")
      }
  
@@ -1183,24 +1193,69 @@ index d18a8e88896dea5eb5da95a20d74df69134d000f..22e4d536ddd3f1b77768a3db8266fc77
 +                .is_none()
 +        );
 +
-+        // Distinct Console and DM principals may belong to the same human.
-+        let user = centaur_console_db::system_user_id(&console).await.unwrap();
-+        let console_id = format!("console-user-{suffix}");
-+        sqlx::query("INSERT INTO principals (kind, foreign_id, console_user_id, created_by_id, created_at, updated_at)
-+                     VALUES ('console_user', $1, $2, $2, now(), now())")
-+            .bind(&console_id).bind(user).execute(&console).await.unwrap();
-+        let mut owner = registrar.get_principal(&console_id).await.unwrap();
-+        let linked = json!({"requester_principal_foreign_id": console_id});
-+        let stranger = json!({"requester_principal_foreign_id": "console-user-absent"});
-+        for kind in ["console_user", "user", "slack_dm"] {
-+            owner.kind = kind.into();
-+            runtime.check_speaker(&key, &owner, &linked).await.unwrap();
++        // A unified owner is resolved by Slack identity or by the authenticated OID.
++        let team = format!("T{}", suffix[..10].to_uppercase());
++        let user = format!("U{}", suffix[..10].to_uppercase());
++        sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) VALUES ($1, 'C12345678', 'general', 'UBOT', now(), now())")
++            .bind(&team).execute(&console).await.unwrap();
++        sqlx::query(
++            "WITH owner AS (INSERT INTO users (email, status, created_at, updated_at) \
++             VALUES ($1, 'active', now(), now()) RETURNING id) \
++             INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
++             SELECT id, 'slack', $2, $3, now(), now() FROM owner",
++        )
++        .bind(format!("owner-{suffix}@example.com"))
++        .bind(&user)
++        .bind(&team)
++        .execute(&console)
++        .await
++        .unwrap();
++        let slack = json!({"slack_user_id":user, "slack_team_id":team});
++        let home_key = ThreadKey::parse(format!("slack:{team}:D12345678:{suffix}")).unwrap();
++        let registered = registrar
++            .register_session(home_key.as_str(), Some(&slack))
++            .await
++            .unwrap();
++        assert_eq!(registered.kind, "user");
++        assert!(registered.foreign_id.is_none());
++        let owner = registrar.get_principal(&registered.id).await.unwrap();
++        runtime
++            .check_speaker(&home_key, &owner, &slack)
++            .await
++            .unwrap();
++        let linked = json!({"requester_principal_foreign_id": owner.id});
++        runtime
++            .check_speaker(&home_key, &owner, &linked)
++            .await
++            .unwrap();
++        let guest_key = ThreadKey::parse(format!("slack:TEXTERNAL:D12345678:{suffix}")).unwrap();
++        let guest = registrar
++            .register_session(
++                guest_key.as_str(),
++                Some(&json!({"slack_user_id":user, "slack_team_id":"TEXTERNAL"})),
++            )
++            .await
++            .unwrap();
++        assert_eq!(guest.kind, "external_slack_user");
++        for foreign in [
++            json!({"requester_principal_foreign_id": guest.id}),
++            json!({"requester_principal_foreign_id":"console-user-absent"}),
++            json!({"slack_user_id":user, "slack_team_id":"TEXTERNAL", "requester_principal_foreign_id":owner.id}),
++            json!({"slack_user_id":"UOTHER", "slack_team_id":team}),
++        ] {
 +            assert!(matches!(
-+                runtime.check_speaker(&key, &owner, &stranger).await,
++                runtime.check_speaker(&home_key, &owner, &foreign).await,
 +                Err(SessionRuntimeError::ForeignRequester)
 +            ));
-+            owner.id = "prn_other".into();
 +        }
++        assert!(matches!(
++            runtime.check_speaker(&guest_key, &guest, &slack).await,
++            Err(SessionRuntimeError::ForeignRequester)
++        ));
++        assert!(matches!(
++            runtime.check_speaker(&guest_key, &guest, &linked).await,
++            Err(SessionRuntimeError::ForeignRequester)
++        ));
 +    }
 +
      #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

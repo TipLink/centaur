@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 7fe1fcae51ab689b7acb77d08653829a1479e18e..ea744313b80b307d2a7b4cefa316ef2757688c25 100644
+index 8f01407dca9bef77fe55fe674abcab2b5b12ca14..7f3e190de48dc392edca5aab64818c7ec6875aba 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -683,6 +683,7 @@ dependencies = [
+@@ -684,6 +684,7 @@ dependencies = [
   "axum",
   "chrono",
   "clap",

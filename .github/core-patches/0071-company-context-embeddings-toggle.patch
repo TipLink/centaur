@@ -19,10 +19,10 @@ index 69194f20e12b1fc6014beedf5eb00ee6d69cba98..9797e5ba431a127123b7d238bb47ba43
                value: {{ $companyContext.scanIntervalSeconds | quote }}
              - name: COMPANY_CONTEXT_DRIVE_PAGE_SIZE
 diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
-index 8ecaf99995148bda362e3e284db2d1eae8c2e12d..2cd749a904d19c94c8450741c7c4aaf30368ef33 100644
+index 922816bc13267b31033fe36a94d0239642333f1c..b44d0956408ef2506ce9f5a71e0167b510e8de87 100644
 --- a/contrib/chart/values.yaml
 +++ b/contrib/chart/values.yaml
-@@ -648,7 +648,8 @@ apiClients:
+@@ -675,7 +675,8 @@ apiClients:
  # from Google Drive, Google Calendar events, and Granola meeting notes into its
  # private system and data schemas. Off by default. Enabling it requires
  # OPENAI_API_KEY, SLACK_BOT_TOKEN, and CENTAUR_JWT_SIGNING_SECRET in the shared
@@ -32,7 +32,7 @@ index 8ecaf99995148bda362e3e284db2d1eae8c2e12d..2cd749a904d19c94c8450741c7c4aaf3
  # syncLimits below before enabling. See docs/pages/operate/company-context.mdx.
  #
  # Backwards compatibility: this block used to be named
-@@ -736,6 +737,11 @@ companyContext:
+@@ -763,6 +764,11 @@ companyContext:
    extractionTimeoutSeconds: 120
    chunkChars: 6000
    workerConcurrency: 4

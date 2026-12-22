@@ -45,6 +45,23 @@ ironProxy:
   secretTtl: 10m
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
+  # Extra environment variables for sandbox and Code Mode iron-proxy containers
+  # (excluding Hand sidecars): strings or Kubernetes valueFrom
+  # objects (same shape as apiRs.extraEnv). Use valueFrom.secretKeyRef to
+  # mount specific secret keys without exposing the entire infra Secret.
+  # extraEnv:
+  #   MY_API_KEY:
+  #     valueFrom:
+  #       secretKeyRef:
+  #         name: my-proxy-secrets
+  #         key: MY_API_KEY
+  extraEnv: {}
+  # Standard Kubernetes EnvFromSource list for iron-proxy containers except Hand sidecars.
+  # Empty by default so centaur-infra-env is never mounted wholesale.
+  # envFrom:
+  #   - secretRef:
+  #       name: my-dedicated-proxy-secret
+  envFrom: []
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into
@@ -585,6 +602,16 @@ tokenBroker:
     scrapeAnnotations: true
     path: /metrics
     annotations: {}
+  # Kubernetes ServiceAccount for GCP Workload Identity (GKE Workload Identity
+  # or Workload Identity Federation). Only token-broker holds this identity;
+  # sandboxes and iron-proxy never access the metadata server or base identity.
+  serviceAccountName: ""
+  workloadIdentity:
+    # Workload Identity Federation audience (e.g. //iam.googleapis.com/projects/...).
+    # When set, mounts a projected ServiceAccount token volume and exchanges it
+    # via sts.googleapis.com. When empty and serviceAccountName is set, uses the
+    # GKE metadata server (169.254.169.254:80).
+    audience: ""
   resources: {}
 
 # Rust nanocode harness service (`centaur-brain`). Runs `nanocode` turns outside

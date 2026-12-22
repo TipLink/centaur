@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index c80c70316806e8b7802b362666cb14a1eff443f0..1288fec13fc47fa3b71df47026376b1f1c95cb54 100644
+index c705dcfcc34fc4e8ea4796e3de7f289d4c59c054..34734193217a7ed742d655d3f600c0a5a2ddbcf1 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -613,6 +613,7 @@ dependencies = [
+@@ -614,6 +614,7 @@ dependencies = [
   "nanocode",
   "nanocode-executor",
   "nanocode-http",
@@ -11,17 +11,17 @@ index c80c70316806e8b7802b362666cb14a1eff443f0..1288fec13fc47fa3b71df47026376b1f
   "nanocode-store-sqlite",
   "nanocode-types-core",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index 72ce74bc599529a8b059ee5c71ab01524f971e17..a1fc6e8c1d15eb988b6347001a50e681358ee681 100644
+index 45c4323f93c91b4a2371ea7cb7f8a78859a5aac3..2faeb3482641dd44da6ed6b0a8bdb2ec95420227 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -19,6 +19,7 @@ harness-server = { path = "../harness-server" }
- nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25", default-features = false, features = ["codex", "antigravity", "subagents-lite"] }
- nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
- nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
-+nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
- nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
- nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
- nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+ nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b", default-features = false, features = ["codex", "antigravity", "subagents-lite"] }
+ nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+ nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
++nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+ nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+ nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+ nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
 diff --git a/crates/centaur-brain/src/blocks.rs b/crates/centaur-brain/src/blocks.rs
 index fb633348210ad3a818709164fc78934dfaa3a484..02b039426a0b53cc7bd3072023c9c17d143246dd 100644
 --- a/crates/centaur-brain/src/blocks.rs
@@ -189,10 +189,10 @@ index fb633348210ad3a818709164fc78934dfaa3a484..02b039426a0b53cc7bd3072023c9c17d
      fn parses_a_user_line() {
          let line = r#"{"type":"user","thread_key":"slack:T1:C1:1.2","client_user_message_id":"m1","model":"luna","reasoning":"high","message":{"role":"user","content":[{"type":"text","text":"hi"},{"type":"text","text":"there"}]},"trace_metadata":{"execution_id":"e1"}}"#;
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index e3134a5c6d93e0a837bb1d9d27f3d685a5cbd936..53625fb4de681058722025327f79d0b0c8e5f79e 100644
+index b53f82679fea018dcea6ec67b9404ed6f87a8ea6..6efc360d2bba2867fb6a09cd9439ee8b06366924 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -836,6 +836,9 @@ impl Thread {
+@@ -843,6 +843,9 @@ impl Thread {
              )));
          }
          let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());

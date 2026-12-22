@@ -162,7 +162,7 @@ index 6e518a3c53c0252e99e5778d1ecab5fcb16c0988..0a39f1baa89ec1a6ee4e757cfeafc4cd
    agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
    apiKey: optionalEnv('SLACKBOT_API_KEY'),
 diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
-index c824e69547a220546b9288b011ebad5ac4f93382..629d891af290cee8a9bb98b8bf0532a8cf933efd 100644
+index 258061900bd5b086143c6148c006b72130a9c60b..edf43c1a46efec97beda9c744b0ba3761330b1b2 100644
 --- a/services/slackbotv2/src/slack-events.ts
 +++ b/services/slackbotv2/src/slack-events.ts
 @@ -2,6 +2,7 @@ import type { Logger, Message } from 'chat'
@@ -195,7 +195,7 @@ index c824e69547a220546b9288b011ebad5ac4f93382..629d891af290cee8a9bb98b8bf0532a8
  }
  
  function parseJsonObject(value: string): Record<string, unknown> | null {
-@@ -145,6 +152,13 @@ export async function isAllowedSlackMessage(
+@@ -158,6 +165,13 @@ export async function isAllowedSlackMessage(
    options: SlackbotV2Options,
    logger: Logger
  ): Promise<boolean> {
@@ -207,8 +207,8 @@ index c824e69547a220546b9288b011ebad5ac4f93382..629d891af290cee8a9bb98b8bf0532a8
 +    return false
 +  }
    const raw = isRawSlackEvent(message.raw) ? message.raw : undefined
-   const externalTeamId = raw ? externalSlackTeamId(raw) : undefined
-   if (externalTeamId && !(await isAllowedExternalTeamForMessage(externalTeamId, options, logger))) {
+   const authorUserId = message.author.userId || (raw ? stringValue(raw.user) : undefined)
+   if (isSystemSlackUserId(authorUserId)) {
 diff --git a/services/slackbotv2/src/thread-admission.ts b/services/slackbotv2/src/thread-admission.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..ee9ef24fa2940cdec71ceb8a36c777f0a8d644ea
@@ -336,7 +336,7 @@ index 0000000000000000000000000000000000000000..aabf60d0d01f92cac075932a0e8f60c0
 +  })
 +})
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 50d5a5d4d594f1c8c8a86e84c08fda73eadea7f0..0096495b46eec85c3bc42a68e6c03b0d5718efaa 100644
+index bb0ecd5ce4adb72f467138558134c21750b4dc7d..1c0ec5b03c3162e59b2a950b84e67700b84cc5e1 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -142,6 +142,68 @@ afterAll(async () => {

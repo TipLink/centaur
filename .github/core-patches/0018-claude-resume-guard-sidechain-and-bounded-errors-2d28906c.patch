@@ -1617,10 +1617,10 @@ index 08e0a3d552d47e50f26de87e22043a76e6d291f7..98eed0bd23f235f94ab066dda93c38fd
      }
      /// OMP takes the steer into the running prompt and answers it before the
 diff --git a/crates/harness-server/src/otel.rs b/crates/harness-server/src/otel.rs
-index fddc49341ff6f8ba8363e77e171bdde0993a4c2a..115256b6671be39b9e7aa37100806beaa5cfa620 100644
+index dd3435f8dd975b2c0d13d69e82360769e2afdc2c..6d1a9f39e24543c6699f99aa08e692fb5742f201 100644
 --- a/crates/harness-server/src/otel.rs
 +++ b/crates/harness-server/src/otel.rs
-@@ -2040,6 +2040,101 @@ mod tests {
+@@ -2049,6 +2049,101 @@ mod tests {
          );
      }
  
@@ -1723,10 +1723,10 @@ index fddc49341ff6f8ba8363e77e171bdde0993a4c2a..115256b6671be39b9e7aa37100806bea
      fn transcript_capture_accepts_only_explicit_truthy_values() {
          for value in ["1", "true", "TRUE", "yes", "on"] {
 diff --git a/crates/harness-server/src/pi.rs b/crates/harness-server/src/pi.rs
-index f45e184f7f922d8089618ecd0eb38e64dcfa9466..d9a44102f4447be86f021a84d3e5e3e8fe16c1f5 100644
+index b2506eecb40907327e388d3960ce2ecc3cc95df9..fdb2ef82633762cc1aed088d0fd2d732910a71fd 100644
 --- a/crates/harness-server/src/pi.rs
 +++ b/crates/harness-server/src/pi.rs
-@@ -354,7 +354,11 @@ impl HarnessServer for PiHarness {
+@@ -355,7 +355,11 @@ impl HarnessServer for PiHarness {
          check_model(model)
      }
  

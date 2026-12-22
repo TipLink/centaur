@@ -102,7 +102,7 @@ index 9fe81066a27b6e30666a7bd74a0f9f8545817b49..efb3bf85010120ee133c35cc24092ef9
  pub struct SessionMessage {
      pub message_id: String,
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e1797515897cd495a 100644
+index 716b4a69605223babf6faab819400de31c261858..ebe27b3a5fbe5239edd9ca3d26206e6176b5b677 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -40,7 +40,7 @@ use centaur_session_core::{
@@ -123,7 +123,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
      pub steering: Option<SteeringOutcome>,
  }
  
-@@ -1805,7 +1805,7 @@ impl SessionRuntime {
+@@ -1800,7 +1800,7 @@ impl SessionRuntime {
              } else {
                  None
              };
@@ -132,7 +132,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
              if let Err(error) = self.store.touch_session_sandbox_activity(thread_key).await {
                  warn!(
                      component = COMPONENT_SESSION_RUNTIME,
-@@ -1820,15 +1820,15 @@ impl SessionRuntime {
+@@ -1815,15 +1815,15 @@ impl SessionRuntime {
                  event = "session_messages_append_completed",
                  thread_key = %thread_key,
                  message_count = messages.len(),
@@ -151,7 +151,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
              Ok(outcome) => outcome,
              Err(error) => {
                  error!(
-@@ -1844,14 +1844,14 @@ impl SessionRuntime {
+@@ -1839,14 +1839,14 @@ impl SessionRuntime {
          };
          let steering = match session {
              Some(session) => {
@@ -168,7 +168,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
              steering,
          })
      }
-@@ -3305,7 +3305,7 @@ impl SessionRuntime {
+@@ -3300,7 +3300,7 @@ impl SessionRuntime {
          let mut execution_id = active_request_id;
          for line in input_lines {
              let line = input_line_with_session_context(thread_key, &trace, &line);
@@ -177,7 +177,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
                  Ok(input_line) => input_line,
                  Err(error) => {
                      warn!(
-@@ -3321,6 +3321,16 @@ impl SessionRuntime {
+@@ -3316,6 +3316,16 @@ impl SessionRuntime {
                      };
                  }
              };
@@ -194,7 +194,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
              // A steer folds into the running turn and uses its tokens. It
              // mints none: a steer that becomes a turn of its own runs without
              // Code Mode, so a hand would be no use to it.
-@@ -3335,7 +3345,7 @@ impl SessionRuntime {
+@@ -3330,7 +3340,7 @@ impl SessionRuntime {
                      None,
                      None,
                      None,
@@ -203,7 +203,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
                      None,
                  )
                  .await
-@@ -3523,15 +3533,16 @@ impl SessionRuntime {
+@@ -3518,15 +3528,16 @@ impl SessionRuntime {
          &self,
          session: &Session,
          messages: &[SessionMessageInput],
@@ -223,7 +223,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
          if let Some(brain) = self.nanocode_brain(session) {
              return Some(
                  self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata)
-@@ -7990,15 +8001,19 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
+@@ -7985,15 +7996,19 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
          .map(|m| &m.metadata)
  }
  
@@ -249,7 +249,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
          .collect()
  }
  
-@@ -10879,9 +10894,14 @@ mod tests {
+@@ -10880,9 +10895,14 @@ mod tests {
                  metadata: json!({}),
              },
          ];
@@ -266,7 +266,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
          assert_eq!(lines.len(), 1);
  
          let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-@@ -13065,6 +13085,65 @@ mod adoption_tests {
+@@ -13066,6 +13086,65 @@ mod adoption_tests {
          reset_test_store(&store).await;
      }
  
@@ -332,7 +332,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
      #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
      async fn append_messages_reports_no_active_execution_to_steer() {
          let Some(store) = test_store().await else {
-@@ -13993,7 +14072,9 @@ mod adoption_tests {
+@@ -13994,7 +14073,9 @@ mod adoption_tests {
              parts: vec![json!({"type":"text","text":"hi"})],
              metadata: json!({"slack_user_id":user,"slack_team_id":team,"slack_home_team_id":team}),
          };
@@ -343,7 +343,7 @@ index 4d549d2f627f261f47121991536105abcc98fefd..2b5996d49b55b300982d1c2e17975158
          let grace = message("U87654321");
          let speaker = registrar
              .register_requester(key.as_str(), Some(&ada.metadata))
-@@ -14043,7 +14124,14 @@ mod adoption_tests {
+@@ -14044,7 +14125,14 @@ mod adoption_tests {
              steer(std::slice::from_ref(&ada)).await.status,
              SteeringStatus::Delivered
          );

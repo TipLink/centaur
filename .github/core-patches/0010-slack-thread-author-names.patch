@@ -58,7 +58,7 @@ index 19eb69eaa7a2a825856a54b497de92bb7e52d1cd..d23b45dd78b9efe21902fa776ae7e453
      displayText: displayText.text,
      displayTextSource: displayText.source,
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 9b5676e600dc1332bc1629290b1eee691723f3a2..223837a18401e9828a3318997412ccea96cf2da4 100644
+index 4e43968f4134d2d18cded2f5276637169cb7c8ac..e13d56b0b7a9225df1c84724edf0f95823bfb0f2 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -2152,6 +2152,52 @@ describe('slackbotv2', () => {

@@ -1139,7 +1139,7 @@ mod mcp_tests {
             .fetch_one(&pool).await.unwrap();
             let principal: i64 = sqlx::query_scalar(
                 "INSERT INTO principals(kind, console_user_id, created_by_id, created_at, updated_at) \
-                 VALUES ('console_user', $1, $1, now(), now()) RETURNING id",
+                 VALUES ('user', $1, $1, now(), now()) RETURNING id",
             )
             .bind(user).fetch_one(&pool).await.unwrap();
             let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"))

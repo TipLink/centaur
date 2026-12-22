@@ -24,6 +24,18 @@ version_number() {
   echo $((10#${version}))
 }
 
+# The release branch reserved Console 13/14 before upstream used those numbers.
+# Permit only this exact transition, with both undeployed files preserved intact.
+console_rebase() {
+  local dir=crates/centaur-console-db/migrations
+  [[ "$(git rev-parse "$base_ref:$dir/0013_api_client_allowed_thread_prefixes.sql")" == 5e23af30ea54617c0e61bb9c0aab8cbd5511ac10 &&
+     "$(git rev-parse "$base_ref:$dir/0014_public_slack_api_client_discovery.sql")" == 43b9279c6f6b1beb8f828e9237e95f7daf6d2e4f &&
+     "$(git hash-object "$dir/0015_api_client_allowed_thread_prefixes.sql")" == 5e23af30ea54617c0e61bb9c0aab8cbd5511ac10 &&
+     "$(git hash-object "$dir/0016_public_slack_api_client_discovery.sql")" == 43b9279c6f6b1beb8f828e9237e95f7daf6d2e4f &&
+     "$(git hash-object "$dir/0013_unify_user_principals.sql")" == 1e597e21a7e280bd793719eb496c3af308447b0b &&
+     "$(git hash-object "$dir/0014_scheduled_task_run_at.sql")" == a847b2081505f9ff5d3a1271c6257ad66bb376fc ]]
+}
+
 # check_migrations <label> <regex> <primary-dir> [variant-dir...]
 #
 # All directories share one version sequence. A version may appear once in the
@@ -137,6 +149,10 @@ check_migrations() {
   while IFS=' ' read -r path version; do
     [[ -n "${path}" ]] || continue
     if (( $(version_number "${version}") <= base_max )); then
+      case "$path" in
+        crates/centaur-console-db/migrations/0013_unify_user_principals.sql|crates/centaur-console-db/migrations/0014_scheduled_task_run_at.sql)
+          if (( base_max == 14 )) && console_rebase; then continue; fi ;;
+      esac
       failed=1
       dir_failed=1
       echo "::error title=${label} non-monotonic migration::New migration ${path} must have a version greater than ${base_max} from ${base_ref}"

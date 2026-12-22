@@ -103,7 +103,7 @@ pub async fn session_reader(pool: &PgPool, email: &str) -> Result<SessionReader>
         r"
         SELECT DISTINCT u.id, lower(trim(u.email)) email,p.id principal_id,p.foreign_id,ui.team_id,ui.subject,
                EXISTS (SELECT FROM user_identities i WHERE i.user_id=u.id AND i.provider='slack') AS has_slack_identity
-        FROM users u LEFT JOIN principals p ON p.kind='console_user' AND p.console_user_id=u.id
+        FROM users u LEFT JOIN principals p ON p.kind='user' AND p.console_user_id=u.id
         LEFT JOIN user_identities ui ON ui.user_id=u.id AND ui.provider='slack'
           AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$' AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
           AND NOT EXISTS (SELECT FROM user_identities other
@@ -172,6 +172,7 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
 // selection time so old links and later principal edits cannot grant access.
 pub(crate) const PERSONAL_KINDS: &[&str] = &[
     "console_user",
+    "external_slack_user",
     "user",
     "slack_user",
     "slack_dm",

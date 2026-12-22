@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index ea744313b80b307d2a7b4cefa316ef2757688c25..398efd38aaf1dab4981077a82fceaddba0792940 100644
+index 7f3e190de48dc392edca5aab64818c7ec6875aba..af7fb1e7f572c93a0de6c882a253e1e67b214af3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -605,6 +605,7 @@ dependencies = [
+@@ -606,6 +606,7 @@ dependencies = [
   "base64 0.23.1",
   "centaur-activity-summary",
   "centaur-codemode-protocol",
@@ -11,7 +11,7 @@ index ea744313b80b307d2a7b4cefa316ef2757688c25..398efd38aaf1dab4981077a82fceaddb
   "clap",
   "futures-util",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index 81918f57d917669b721448edba193ec0dcf49ba2..afc37f461c818cf2bd7a2c5004844a72544faaa0 100644
+index 49c5a003d17fe2f79235304ec96ef1d38d5f6d6f..7ee750a1a3eec95c00c23f23d81751cebcde9b6f 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
 @@ -11,6 +11,7 @@ axum.workspace = true

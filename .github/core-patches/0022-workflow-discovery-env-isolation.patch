@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 6ab4dd35251bd98f6947578901ac94d0392022a7..98a13a034b273e56e33f746681fccd19543820ef 100644
+index d40008a45e3c6cb0e4c8ccf26cdb8942b67de0f9..d8b4b7f9d51e0468965445cc816ddd291a0a23c5 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
-@@ -1353,6 +1353,16 @@ struct SandboxArgs {
+@@ -1354,6 +1354,16 @@ struct SandboxArgs {
          value_delimiter = ','
      )]
      passthrough_env: Vec<String>,
@@ -19,7 +19,7 @@ index 6ab4dd35251bd98f6947578901ac94d0392022a7..98a13a034b273e56e33f746681fccd19
      /// Operator-supplied sandbox env as a JSON list of `{"name","value"}`
      /// objects — the chart renders `sandbox.extraEnv` into this (the same
      /// contract as the Python control plane's `KUBERNETES_SANDBOX_EXTRA_ENV`).
-@@ -2058,11 +2068,21 @@ impl SandboxArgs {
+@@ -2059,11 +2069,21 @@ impl SandboxArgs {
              .collect()
      }
  
@@ -45,7 +45,7 @@ index 6ab4dd35251bd98f6947578901ac94d0392022a7..98a13a034b273e56e33f746681fccd19
          for name in ["WORKFLOW_ENABLE_MODE", "WORKFLOW_ALLOWED_NAMES"] {
              if let Some(value) = clean_optional_value(env::var(name).ok().as_deref()) {
                  discovery_env.insert(name.to_owned(), value);
-@@ -4058,6 +4078,115 @@ mod tests {
+@@ -4138,6 +4158,115 @@ mod tests {
          );
      }
  

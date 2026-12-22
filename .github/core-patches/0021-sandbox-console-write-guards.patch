@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 45d9b580708b6bade549e25f29a3a61a9235d0a8..6ab4dd35251bd98f6947578901ac94d0392022a7 100644
+index 5ff8f1328c553f6d3ed90a48ce21f07fa0138fd0..d40008a45e3c6cb0e4c8ccf26cdb8942b67de0f9 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
-@@ -352,6 +352,16 @@ impl Args {
+@@ -353,6 +353,16 @@ impl Args {
              self.console_session.session_secret.as_deref(),
              self.console_session.public_url.as_deref(),
          )
@@ -19,7 +19,7 @@ index 45d9b580708b6bade549e25f29a3a61a9235d0a8..6ab4dd35251bd98f6947578901ac94d0
          .map_err(|error| ServerError::UnsupportedConfig(error.to_string()))
      }
  
-@@ -425,6 +435,12 @@ struct ConsoleSessionArgs {
+@@ -426,6 +436,12 @@ struct ConsoleSessionArgs {
          hide_env_values = true
      )]
      session_secret: Option<String>,
@@ -33,7 +33,7 @@ index 45d9b580708b6bade549e25f29a3a61a9235d0a8..6ab4dd35251bd98f6947578901ac94d0
      #[arg(long = "console-public-url", env = "CENTAUR_CONSOLE_PUBLIC_URL")]
      public_url: Option<String>,
 diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index cfe37f9a5ea4479b41a9516f64c83bc9154b045a..584a45967df8c474fa211e1d5939e50b5117c5af 100644
+index f7a4e9f3989d68c2e8bbacf399a56e2dd4c4bd15..37dad61a979d012867285373a23a5fb0d5d14fe1 100644
 --- a/crates/centaur-api-server/src/console/areas/automation.rs
 +++ b/crates/centaur-api-server/src/console/areas/automation.rs
 @@ -11,8 +11,8 @@
@@ -47,7 +47,7 @@ index cfe37f9a5ea4479b41a9516f64c83bc9154b045a..584a45967df8c474fa211e1d5939e50b
      response::{IntoResponse, Response},
      routing::{get, post},
  };
-@@ -571,7 +571,48 @@ async fn sandbox_show(
+@@ -589,7 +589,48 @@ async fn sandbox_show(
      ))
  }
  
@@ -121,10 +121,10 @@ index 249fbf7e7e5147ac7b4cfb5e71c601039694199e..7027737f43caf02c1b389406cdf8f77c
          }
          Ok(SandboxAuthentication::Invalid) => {
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index 3d4761193a17a42c8d867d36719d06a8560bed79..8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4 100644
+index 6d783ec9fafeea63b750e948b736d10947a66aa4..97ee4b3515b67508d0d1262d7c50c3bb4a30b67b 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -173,6 +173,10 @@ async fn insert_user(
+@@ -204,6 +204,10 @@ async fn insert_user(
  }
  
  fn app(fixture: &Fixture) -> Router {
@@ -135,7 +135,7 @@ index 3d4761193a17a42c8d867d36719d06a8560bed79..8e1fdcfc97dc5179eda9f79800e3f2ab
      let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
          .with_console_db(fixture.pool.clone())
          .with_console_write_db(fixture.pool.clone())
-@@ -183,6 +187,7 @@ fn app(fixture: &Fixture) -> Router {
+@@ -214,6 +218,7 @@ fn app(fixture: &Fixture) -> Router {
              )
              .unwrap()
              .unwrap()
@@ -143,7 +143,7 @@ index 3d4761193a17a42c8d867d36719d06a8560bed79..8e1fdcfc97dc5179eda9f79800e3f2ab
              .with_sandbox_jwt(
                  SandboxJwtConfig::new(
                      JWT_SECRET,
-@@ -1567,6 +1572,80 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+@@ -1661,6 +1666,80 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
      }
  }
  
@@ -153,7 +153,7 @@ index 3d4761193a17a42c8d867d36719d06a8560bed79..8e1fdcfc97dc5179eda9f79800e3f2ab
 +        return;
 +    };
 +    let principal = fixture
-+        .principal("slack_dm", Some("T12345678"), fixture.admin)
++        .principal("user", Some("T12345678"), fixture.admin)
 +        .await;
 +    let channel = format!("C{}", fixture.unique.to_ascii_uppercase());
 +    sqlx::query(

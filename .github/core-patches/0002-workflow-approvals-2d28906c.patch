@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a3b3adca4ceebdb06b79f17eb7ae7b83206fbfbc..7fe1fcae51ab689b7acb77d08653829a1479e18e 100644
+index 4b7741a5d17e8dbd0a3e03a7a96f8fca223b8134..8f01407dca9bef77fe55fe674abcab2b5b12ca14 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1037,6 +1037,7 @@ dependencies = [
+@@ -1038,6 +1038,7 @@ dependencies = [
   "chrono-tz",
   "cron",
   "futures-util",
@@ -10,7 +10,7 @@ index a3b3adca4ceebdb06b79f17eb7ae7b83206fbfbc..7fe1fcae51ab689b7acb77d08653829a
   "hmac",
   "reqwest",
   "serde",
-@@ -6827,6 +6828,7 @@ dependencies = [
+@@ -6829,6 +6830,7 @@ dependencies = [
   "tokio-stream",
   "tracing",
   "url",
@@ -18,7 +18,7 @@ index a3b3adca4ceebdb06b79f17eb7ae7b83206fbfbc..7fe1fcae51ab689b7acb77d08653829a
   "webpki-roots",
  ]
  
-@@ -6895,6 +6897,7 @@ dependencies = [
+@@ -6897,6 +6899,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -26,7 +26,7 @@ index a3b3adca4ceebdb06b79f17eb7ae7b83206fbfbc..7fe1fcae51ab689b7acb77d08653829a
  ]
  
  [[package]]
-@@ -6931,6 +6934,7 @@ dependencies = [
+@@ -6933,6 +6936,7 @@ dependencies = [
   "thiserror 2.0.21",
   "time",
   "tracing",
@@ -34,7 +34,7 @@ index a3b3adca4ceebdb06b79f17eb7ae7b83206fbfbc..7fe1fcae51ab689b7acb77d08653829a
   "whoami",
  ]
  
-@@ -6958,6 +6962,7 @@ dependencies = [
+@@ -6960,6 +6964,7 @@ dependencies = [
   "time",
   "tracing",
   "url",
@@ -109,10 +109,10 @@ index f3d0615730d1b92065e08564b6d00bee6cc397cf..33fe613d5877f2201cddc67ad0059d37
          Ok(())
      }
 diff --git a/crates/centaur-api-server/Cargo.toml b/crates/centaur-api-server/Cargo.toml
-index 5c76dac46c0313d8d9cec2780c0860927ec467be..7f2473c4c54158f07a9f15db95c055ac8e7dfad3 100644
+index df7b7b49442bc9cf6718d15335d0adc592cac7f6..d93482963b9704a2d8661ed60cfbffff8a7ac5ff 100644
 --- a/crates/centaur-api-server/Cargo.toml
 +++ b/crates/centaur-api-server/Cargo.toml
-@@ -48,7 +48,7 @@ serde_yaml.workspace = true
+@@ -49,7 +49,7 @@ serde_yaml.workspace = true
  sha2.workspace = true
  standardwebhooks.workspace = true
  subtle.workspace = true
@@ -677,10 +677,10 @@ index acf9c78acce9db02199b36ffeceba756fd79861a..249fbf7e7e5147ac7b4cfb5e71c60103
          return capability_failure(&caller, required);
      }
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index 627bb4b9b1673618b106e1217ea26f5467a7b68a..f84d389fb533131dc3fa8535b03615732be30de9 100644
+index 944ab37230303942e926f36d59e373fd886260e3..2ed370f0eb9174c979cfe2497c757e2d64adf341 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -1167,6 +1167,121 @@ async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
+@@ -1198,6 +1198,121 @@ async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
      );
  }
  
@@ -689,7 +689,7 @@ index 627bb4b9b1673618b106e1217ea26f5467a7b68a..f84d389fb533131dc3fa8535b0361573
 +    let Some(fixture) = Fixture::new().await else {
 +        return;
 +    };
-+    let principal = fixture.principal("slack_dm", None, fixture.admin).await;
++    let principal = fixture.principal("user", None, fixture.admin).await;
 +    let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
 +    let app = app(&fixture);
 +    let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -802,7 +802,7 @@ index 627bb4b9b1673618b106e1217ea26f5467a7b68a..f84d389fb533131dc3fa8535b0361573
  #[tokio::test]
  async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_principal() {
      let Some(fixture) = Fixture::new().await else {
-@@ -1921,6 +2036,32 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
+@@ -2031,6 +2146,32 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
          .await
          .expect("install absurd schema in the test database");
      }
@@ -930,7 +930,7 @@ index b51d0bc73a450a25f0b3915316e9b30de90e2187..39449697e525e8e4e4ab9844e47ea1a5
      async fn removed_principal_api_jwt_is_rejected() {
          // The old `centaur-api` principal JWT was replaced by the single
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index fe9f26174271fb125ccdd68489de8d5f8a65540c..f3a0b1070dc5d57ba94a3390cda9d60c4972a60a 100644
+index e576c83c9ddff8179511e6d8b953e955a54e7cdf..e34b9f454bf64544af3fb83768c60b53a139b591 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -296,7 +296,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -1007,7 +1007,7 @@ index a00c185f631b9561e10ba4dcc19492111511d43e..1d7c1ce65f472cc5647d0713961acf7d
          let harness = self.default_harness();
          let base =
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index d1d124cf075547024f0489146a3256f4383ae550..6148c70d5479ed2b88afeff430eca308ae141587 100644
+index 8df78a2f75ed9149332e091b3cbd736085861e2f..d6aebc7de07f37f18a2fcb5266a30db617bdb449 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -182,6 +182,7 @@ impl SessionPrincipalAdmission {
@@ -1115,7 +1115,7 @@ index d1d124cf075547024f0489146a3256f4383ae550..6148c70d5479ed2b88afeff430eca308
          Ok((handle.id, io))
      }
  
-@@ -11667,6 +11721,10 @@ mod adoption_tests {
+@@ -11673,6 +11727,10 @@ mod adoption_tests {
              ))
          }
  
@@ -1126,7 +1126,7 @@ index d1d124cf075547024f0489146a3256f4383ae550..6148c70d5479ed2b88afeff430eca308
          async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
              self.open_count.fetch_add(1, Ordering::SeqCst);
              self.ios
-@@ -11980,6 +12038,73 @@ mod adoption_tests {
+@@ -11986,6 +12044,73 @@ mod adoption_tests {
          )
      }
  
@@ -4713,7 +4713,7 @@ index 02a554c6553446bed5908ea7ff9a6fdd6819a65b..6dd25538e898c3ee28990e16c1479d9f
    await ensureApiOk(response, action)
    if (workflowAction) {
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index d0bd9ff0e47c0337195b590eb07b6a0830ac3534..50d5a5d4d594f1c8c8a86e84c08fda73eadea7f0 100644
+index 7b453758fd6806d1cc7133b4f1d12387dce4a870..bb0ecd5ce4adb72f467138558134c21750b4dc7d 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -601,6 +601,8 @@ describe('slackbotv2', () => {

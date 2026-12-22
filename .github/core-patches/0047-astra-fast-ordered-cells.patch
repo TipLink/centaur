@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1288fec13fc47fa3b71df47026376b1f1c95cb54..b193f4d912ceed3f8b330325c5bed36b1d7877e6 100644
+index 34734193217a7ed742d655d3f600c0a5a2ddbcf1..4ae2d83bfb3d9cddbcc9a5240b4292ad6c312299 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -617,6 +617,7 @@ dependencies = [
+@@ -618,6 +618,7 @@ dependencies = [
   "nanocode-store-sql",
   "nanocode-store-sqlite",
   "nanocode-types-core",
@@ -11,14 +11,14 @@ index 1288fec13fc47fa3b71df47026376b1f1c95cb54..b193f4d912ceed3f8b330325c5bed36b
   "opentelemetry_sdk",
   "reqwest",
 diff --git a/crates/centaur-brain/Cargo.toml b/crates/centaur-brain/Cargo.toml
-index a1fc6e8c1d15eb988b6347001a50e681358ee681..07edb7c2db950a1b9c06ab88dbc4bfaee239f8bf 100644
+index 2faeb3482641dd44da6ed6b0a8bdb2ec95420227..c788cab839ea23b4a9ecf78b87baa206a8d9d7d6 100644
 --- a/crates/centaur-brain/Cargo.toml
 +++ b/crates/centaur-brain/Cargo.toml
-@@ -23,13 +23,14 @@ nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c
- nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
- nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
- nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
-+nanocode-zstd = { git = "https://github.com/nanocodexyz/nanocode", rev = "a717c4fbd8c04a954d17d0bd288cca737c270b25" }
+@@ -23,13 +23,14 @@ nanocode-image = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fb
+ nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+ nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
+ nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
++nanocode-zstd = { git = "https://github.com/nanocodexyz/nanocode", rev = "324fba62ad2ad0a99fc364310b66ef7439ad1b1b" }
  opentelemetry.workspace = true
  opentelemetry_sdk.workspace = true
  reqwest.workspace = true
@@ -785,7 +785,7 @@ index ffe7101bd077275a0f9ad7eac645b3919a9daa0f..38a93845ca1db1be9f81f2a53b4f29a0
  mod codemode;
  mod hands;
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 9ab548daddf2d174734f586c88909058bc98a667..7a1224742dd35d5861e376064ea6ca1b2182d922 100644
+index 327ac343a15a480f614bfb306a267b38b38b185c..17d0ebdb11aa338b932b82d692ead054f36b36e0 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -1190,6 +1190,18 @@ mod tests {
