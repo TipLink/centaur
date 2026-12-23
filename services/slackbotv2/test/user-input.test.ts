@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto'
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from 'bun:test'
 import { createMemoryState } from '@chat-adapter/state-memory'
-import type { Thread } from 'chat'
+import type { Logger, Thread } from 'chat'
 import { createSlackbotV2 } from '../src/index'
 import { openSessionEventStream } from '../src/session-api'
 import { renderSessionUserInput } from '../src/user-input'
@@ -83,7 +83,7 @@ function harness(questionChanges: Partial<SessionUserInputRequest> = {}) {
     }
   }
   const bot = createSlackbotV2(options)
-  const render = async (event = requested) => {
+  const render = async (event: JsonObject = requested) => {
     await state.connect()
     return renderSessionUserInput({ id: THREAD } as Thread, event, options)
   }
@@ -495,5 +495,147 @@ describe('native questions in Slack', () => {
       { eventKind: 'session.user_input.resolved', data: { request_id: REQUEST } },
       { eventKind: 'session.execution_completed' }
     ])
+  })
+})
+
+describe('reminder for an unanswered question', () => {
+  const answers = { ...pick(0, '0'), ...pick(1, '0') }
+  const nextTick = setImmediate
+  beforeEach(() => { jest.useFakeTimers() })
+  afterEach(() => { jest.useRealTimers() })
+  const advance = async (ms: number) => {
+    jest.advanceTimersByTime(ms)
+    await new Promise<void>(resolve => nextTick(resolve))
+  }
+
+  test('mentions the requester once after 60 seconds, despite a replay and an incomplete form', async () => {
+    const h = harness()
+    await h.render()
+    await advance(30_000)
+    await h.render()
+    await h.submit(pick(0, '0'), {}, false)
+    await advance(29_999)
+    expect(h.posts).toHaveLength(1)
+    await advance(1)
+    expect(h.posts).toHaveLength(2)
+    expect(h.posts[1]).toMatchObject({
+      channel: 'C1', thread_ts: h.posts[0]!.thread_ts, text: expect.stringContaining('<@U1>')
+    })
+    await h.render()
+    await advance(120_000)
+    expect(h.posts).toHaveLength(2)
+  })
+
+  test('does not keep the process alive', async () => {
+    const start = spyOn(globalThis, 'setTimeout')
+    try {
+      await harness().render()
+      const index = start.mock.calls.findIndex(([, delay]) => delay === 60_000)
+      expect((start.mock.results[index]!.value as NodeJS.Timeout).hasRef()).toBe(false)
+    } finally {
+      start.mockRestore()
+    }
+  })
+
+  // Each leaves or returns the API status to pending, so only the cancelled timer prevents a post.
+  test.each<[string, (h: ReturnType<typeof harness>) => Promise<unknown>]>([
+    ['the requester answers', h => h.submit(answers, {}, false)],
+    ['the question resolves', h => h.render({ eventKind: 'session.user_input.resolved', data: { request_id: REQUEST } })],
+    ...['completed', 'cancelled', 'failed'].map((status): [string, (h: ReturnType<typeof harness>) => Promise<unknown>] =>
+      [`the execution is ${status}`, h => h.render({ eventKind: `session.execution_${status}` })]),
+    ['the harness ends the turn', h => h.render({
+      eventKind: 'session.output.line', data: JSON.stringify({ method: 'turn/completed' })
+    })]
+  ])('is cancelled when %s', async (_name, end) => {
+    const h = harness()
+    await h.render()
+    await end(h)
+    h.request.status = 'pending'
+    await advance(60_000)
+    expect(h.posts).toHaveLength(1)
+  })
+
+  test('is cancelled by a stop command', async () => {
+    const h = harness()
+    await h.render()
+    const slack = Bun.serve({ port: 0, fetch: () => Response.json({ ok: true }) })
+    try {
+      const bot = createSlackbotV2({
+        ...h.options, slackApiUrl: `http://127.0.0.1:${slack.port}/api/`,
+        fetch: async input => {
+          if (String(input).endsWith('/interrupt')) return Response.json({ ok: true, interrupted: true })
+          return Response.json({ ok: true })
+        }
+      })
+      const timestamp = Math.floor(Date.now() / 1000)
+      const body = JSON.stringify({ type: 'event_callback', team_id: 'T1', event: {
+        type: 'app_mention', user: 'U1', channel: 'C1', ts: '1700000002.000001',
+        thread_ts: '1700000000.000001', text: '<@UBOT> stop'
+      } })
+      const response = await bot.app.request('/api/slack/events', { method: 'POST', body, headers: {
+        'content-type': 'application/json', 'x-slack-request-timestamp': String(timestamp),
+        'x-slack-signature': `v0=${createHmac('sha256', SECRET).update(`v0:${timestamp}:${body}`).digest('hex')}`
+      } })
+      expect(response.status).toBe(200)
+      await bot.drain(5000)
+    } finally {
+      await slack.stop(true)
+    }
+    await advance(60_000)
+    expect(h.posts).toHaveLength(1)
+  })
+
+  test('is skipped when the API reports the question is no longer pending', async () => {
+    for (const status of ['submitted', 'resolved', 'cancelled'] as const) {
+      const h = harness()
+      await h.render()
+      h.request.status = status
+      await advance(60_000)
+      expect(h.posts).toHaveLength(1)
+    }
+  })
+
+  test('checks the status without blocking an answer, and is dropped once that answer is saved', async () => {
+    const h = harness()
+    await h.render()
+    const gate = Promise.withResolvers<Response>()
+    const fetch = h.options.fetch!
+    h.options.fetch = () => gate.promise
+    await advance(60_000)
+    h.options.fetch = fetch
+    expect((await h.submit(answers, {}, false)).status).toBe(200)
+    gate.resolve(Response.json({ ...h.request, status: 'pending' }))
+    await advance(0)
+    expect(h.posts).toHaveLength(1)
+  })
+
+  test('still fires when saving the answer failed', async () => {
+    const h = harness()
+    await h.render()
+    h.failSubmit()
+    expect((await h.submit(answers, {}, false)).status).toBe(503)
+    await advance(60_000)
+    expect(h.posts).toHaveLength(2)
+  })
+
+  test('is not scheduled for a bot, system or malformed requester', async () => {
+    for (const requester_user_id of ['UBOT', 'B1', 'USLACK', 'USLACKBOT', 'automation', 'U1> <!here']) {
+      const h = harness({ requester_user_id })
+      await h.render()
+      await advance(60_000)
+      expect(h.posts).toHaveLength(1)
+    }
+  })
+
+  test('logs a failed reminder without retrying it', async () => {
+    const h = harness()
+    const warnings: string[] = []
+    h.options.logger = { warn: (event: string) => { warnings.push(event) } } as unknown as Logger
+    await h.render()
+    h.failPost()
+    await advance(60_000)
+    await advance(60_000)
+    expect(warnings).toEqual(['slackbotv2_user_input_nudge_failed'])
+    expect(h.posts).toHaveLength(1)
   })
 })

@@ -2974,7 +2974,7 @@ function parseSseLine(
   return { state }
 }
 
-function isTerminalCodexOutputLine(line: string): boolean {
+export function isTerminalCodexOutputLine(line: string): boolean {
   let payload: unknown
   try {
     payload = JSON.parse(line)
