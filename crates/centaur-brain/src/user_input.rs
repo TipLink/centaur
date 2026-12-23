@@ -441,7 +441,16 @@ impl Journal {
                     }
                     let meta = serde_json::from_str::<MetadataTokens>(turn.metadata.get())
                         .unwrap_or_default();
+                    // Only expose the policy ceilings on the internal refresh lookup.
+                    // The answer endpoint independently verifies the signed replacement.
+                    let tools = |token: &TurnToken| {
+                        decode_jwt_claims(&token.token)
+                            .ok()
+                            .map(|claims| claims.tools)
+                    };
                     body["turn_token_context"] = json!({
+                        "tool_policy": meta.tool_token.as_ref().and_then(tools),
+                        "bot_tool_policy": meta.bot_tool_token.as_ref().and_then(tools),
                         "has_tool_token": meta.tool_token.is_some(),
                         "requester": meta.tool_token.as_ref().and_then(|t| t.requester.clone()),
                         "has_bot_tool_token": meta.bot_tool_token.is_some(),

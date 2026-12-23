@@ -2762,6 +2762,7 @@ impl SessionRuntime {
                     bot_principal,
                     &request_id,
                     session.as_of.as_deref(),
+                    None,
                 )
                 .await
             }
@@ -3091,7 +3092,7 @@ impl SessionRuntime {
         execution_id: &str,
         requester: Option<String>,
         fallback_principal: Option<&str>,
-        as_of: Option<&str>,
+        original: Option<&ToolPolicy>,
     ) -> Option<(String, TurnGrant)> {
         self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -3125,8 +3126,8 @@ impl SessionRuntime {
             fallback_principal,
             requester,
             execution_id,
-            policy.tool_filter().clone(),
-            as_of,
+            user_input::refresh_policy(policy.tool_filter(), original),
+            session.as_of.as_deref(),
         )
     }
 
@@ -3175,6 +3176,7 @@ impl SessionRuntime {
         bot_principal: &str,
         execution_id: &str,
         as_of: Option<&str>,
+        original: Option<&ToolPolicy>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let bot_principal = bot_principal.trim();
@@ -3204,7 +3206,7 @@ impl SessionRuntime {
             requester: None,
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
-            tools: policy.tool_filter().clone(),
+            tools: user_input::refresh_policy(policy.tool_filter(), original),
             as_of: as_of.map(ToOwned::to_owned),
         };
         match signer.sign(&grant, unix_now_secs()) {

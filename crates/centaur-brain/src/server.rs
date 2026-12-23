@@ -4756,6 +4756,8 @@ pub(crate) mod tests {
         assert_eq!(
             refresh_detail["turn_token_context"],
             json!({
+                "tool_policy": initial_policy,
+                "bot_tool_policy": null,
                 "has_tool_token": true,
                 "requester": "prn_alice",
                 "has_bot_tool_token": false,
@@ -5284,6 +5286,8 @@ pub(crate) mod tests {
         assert_eq!(
             dm_ctx["turn_token_context"],
             json!({
+                "tool_policy": ToolPolicy::default(),
+                "bot_tool_policy": ToolPolicy::default(),
                 "has_tool_token": true,
                 "requester": null,
                 "has_bot_tool_token": true,
