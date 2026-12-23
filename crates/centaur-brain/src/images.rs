@@ -161,7 +161,13 @@ impl Tool for Generate {
                     return Ok(ToolOutput::error("Specify one to five recent images."));
                 }
                 if context.history().is_empty() {
-                    let Some(view) = self.execution.lock().await.clone() else {
+                    let Some(view) = self
+                        .execution
+                        .slot(context.session_id())
+                        .lock()
+                        .await
+                        .clone()
+                    else {
                         return Ok(ToolOutput::error(
                             "No recent images available. Supply an image before editing.",
                         ));
@@ -451,6 +457,8 @@ mod tests {
                 hands_token: None,
             })))
         };
+        let execution = codemode::ExecutionLock::default();
+        *execution.slot("one").lock().await = view;
         let mut tool = Generate {
             backend: Arc::new(nanocode::codex_tools::image_generation_tool(
                 BASE,
@@ -458,7 +466,7 @@ mod tests {
                 Arc::new(NoFiles),
                 PathBuf::new(),
             )),
-            execution: Arc::new(tokio::sync::Mutex::new(view)),
+            execution,
             turns: turns(Some(token.clone())),
         };
         async fn edit(tool: &Generate) -> ToolResult {
@@ -483,7 +491,7 @@ mod tests {
             assert!(!edit(&tool).await.unwrap().success);
         }
         tool.turns = turns(Some(token));
-        *tool.execution.lock().await = None;
+        *tool.execution.slot("one").lock().await = None;
         assert!(!edit(&tool).await.unwrap().success);
     }
 

@@ -209,8 +209,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   may charge more. The tier is independent of reasoning effort and stays with
   the thread after restarts. Removing the setting affects new threads.
   Astra Fast uses ordinary Responses for the current direct tools. Compaction
-  and older tool schemas keep the SDK's Lite format. Within a Codex thread,
-  checkout and cells run one at a time. Catalog requests and parallel reads
+  and older tool schemas keep the SDK's Lite format. Within a Codex session,
+  checkout and cells run one at a time; subagents are sessions of their own
+  and do not wait for each other or their parent. Catalog requests and parallel reads
   inside a cell can still overlap.
 - `SESSION_ACTIVITY_SUMMARY_OPENAI_API_KEY` optionally supplies a separate key
   for enabled activity summaries. Set it via a single Secret key reference.

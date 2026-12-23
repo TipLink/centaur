@@ -62,7 +62,8 @@ pub fn snapshot(
              Call listed functions directly via `centaur_execute` \
              (`await tools.<connector>.<function>(args)`) without calling \
              `centaur_catalog_search` first. Call `centaur_catalog_load` only when you need \
-             full JSDoc or return shapes:\n\
+             full JSDoc or return shapes; do so before using fields of a value shown as \
+             `unknown`, whose shape is omitted here:\n\
              ```ts\n\
              {body}\n\
              ```"
@@ -248,6 +249,7 @@ mod tests {
         let custom_idx = composed.find("---\n\nBe terse.").unwrap();
         assert!(tools_idx < hands_idx && hands_idx < ambient_idx && ambient_idx < custom_idx);
         assert!(composed.contains("without calling `centaur_catalog_search` first"));
+        assert!(composed.contains("a value shown as `unknown`, whose shape is omitted here:\n"));
         assert!(composed.ends_with("---\n\nBe terse."));
 
         let index = snapshot(
