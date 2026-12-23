@@ -92,7 +92,7 @@ index b26b871f4e9816ef90bf61df0e1995eed8b45f16..85995f9d340381ef28debcbb1f08e900
      identity: &str,
      class: CallerClass,
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index b3fa60a0fa35ea8cca1e0388b879c19322708cbe..4ac0553152dd6f3c406fb84cce7587f6919a0083 100644
+index 4336398ca80af8b87d1a1c5fbdebdb672ac2a556..77dd1bc47f7a8f708ba3fe4c0472dd078c423b5e 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -384,6 +384,8 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -446,7 +446,7 @@ index d46225c5cb8784e0280c9d390a64512f15b414ab..f1b7ec5121c0f38c38c5179686f9de5f
      }
  
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e54ed85df 100644
+index 31985b40eac1f23fa98d223787fdd8b502c0b5b9..a2bb6484ab23118f6b4a59c842e3c8fa8ef74e37 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -137,11 +137,11 @@ pub enum Command {
@@ -555,7 +555,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
              )
              .await?;
          if outcome.created
-@@ -847,18 +854,17 @@ impl Thread {
+@@ -851,18 +858,17 @@ impl Thread {
          requested_model: Option<&str>,
          traceparent: Option<&str>,
          goal_text: &str,
@@ -582,7 +582,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
          // Check the token and capture its turn id from the same log snapshot.
          // A refusal must leave no queued submission for the driver to pick up.
          let running = if steer {
-@@ -868,9 +874,9 @@ impl Thread {
+@@ -872,9 +878,9 @@ impl Thread {
                  .running()
                  .await
                  .map_err(|error| internal(&error))?
@@ -594,7 +594,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
                      "steer requester differs from running turn".into(),
                  ));
              }
-@@ -932,12 +938,12 @@ impl Thread {
+@@ -936,12 +942,12 @@ impl Thread {
                  });
              }
              Submitted::Conflict(_) => {
@@ -609,7 +609,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
                      "the turn is {bytes} bytes; the limit is {limit}"
                  )));
              }
-@@ -952,6 +958,34 @@ impl Thread {
+@@ -956,6 +962,34 @@ impl Thread {
                  MovedQueued::Moved
              );
          }
@@ -644,7 +644,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
          Ok(SubmitOutcome {
              status: record.state.as_str(),
              created: true,
-@@ -1015,6 +1049,16 @@ impl Thread {
+@@ -1019,6 +1053,16 @@ impl Thread {
          if self.running().await?.as_deref() != Some(request_id) {
              return Ok(false);
          }
@@ -661,7 +661,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
          let body = json!({
              "type": event_type,
              "request_id": request_id,
-@@ -1033,7 +1077,7 @@ impl Thread {
+@@ -1037,7 +1081,7 @@ impl Thread {
          if let Some(seq) = appended.iter().map(|event| event.seq).max() {
              self.wake(seq);
          }
@@ -671,7 +671,7 @@ index 634f9db8a743518f7cc2d784d7ac874b27af47b1..a42b400248432db78183a0401d31c82e
  
      async fn page(&self, after: u64) -> Result<Page, String> {
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 213fe7c8598c918bdbda9a8ba621593c7d30785b..3258a9518d0accadb97df5ee038028455931a0d0 100644
+index 2c3b78fbaddb18d543cc7727e9a0c20125f15c5c..0a6057dea891c1166b69dad9a344cdff89faffc0 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -776,6 +776,13 @@ mod tests {
@@ -711,75 +711,6 @@ index 213fe7c8598c918bdbda9a8ba621593c7d30785b..3258a9518d0accadb97df5ee03802845
  
          let requests = brain.recorded_event_requests();
          assert_eq!(requests[0].thread_key, thread_key().as_str());
-diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 22e4d536ddd3f1b77768a3db8266fc7792838f3d..08b8202851db1c217e740a1ce95aaeb904b4dfb9 100644
---- a/crates/centaur-session-runtime/src/lib.rs
-+++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -919,16 +919,19 @@ impl SessionRuntime {
-         if !matches!(owner.kind.as_str(), "slack_dm" | "console_user" | "user") {
-             return Ok(());
-         }
--        // DM senders never get a supplemental requester. Compare their
--        // workspace and user directly, even on named-bot DM keys.
--        if let Some(user) = speaker_field(metadata, "slack_user_id") {
-+        // A Console owner may have Slack identity on a separate principal.
-+        // Only a trusted requester can prove ownership without a direct match.
-+        let requester = speaker_field(metadata, "requester_principal_foreign_id");
-+        if let Some(user) = speaker_field(metadata, "slack_user_id")
-+            && (owner.slack_user_id.is_some() || requester.is_none())
-+        {
-             if owner.slack_user_id.as_deref() != Some(user)
-                 || owner.slack_team_id.is_none()
-                 || owner.slack_team_id.as_deref() != speaker_field(metadata, "slack_team_id")
-             {
-                 return Err(SessionRuntimeError::ForeignRequester);
-             }
--            if speaker_field(metadata, "requester_principal_foreign_id").is_none() {
-+            if requester.is_none() {
-                 return Ok(());
-             }
-         }
-@@ -14216,6 +14219,40 @@ mod adoption_tests {
-                      VALUES ('console_user', $1, $2, $2, now(), now())")
-             .bind(&console_id).bind(user).execute(&console).await.unwrap();
-         let mut owner = registrar.get_principal(&console_id).await.unwrap();
-+        let alice = json!({"requester_principal_foreign_id": console_id,
-+                           "slack_user_id":"U12345678", "slack_team_id":"T12345678"});
-+        let mut bob = alice.clone();
-+        let other = registrar
-+            .get_principal(session.iron_control_principal.as_deref().unwrap())
-+            .await
-+            .unwrap();
-+        bob["requester_principal_foreign_id"] = json!(other.foreign_id.unwrap());
-+        runtime.check_speaker(&key, &owner, &alice).await.unwrap();
-+        for foreign in [
-+            bob,
-+            json!({"slack_user_id":"U12345678","slack_team_id":"T12345678"}),
-+        ] {
-+            assert!(matches!(
-+                runtime.check_speaker(&key, &owner, &foreign).await,
-+                Err(SessionRuntimeError::ForeignRequester)
-+            ));
-+        }
-+        let mut slack = owner.clone();
-+        slack.slack_user_id = Some("U12345678".into());
-+        slack.slack_team_id = Some("T12345678".into());
-+        for kind in ["slack_dm", "user"] {
-+            slack.kind = kind.into();
-+            runtime.check_speaker(&key, &slack, &alice).await.unwrap();
-+            for field in ["slack_team_id", "slack_user_id"] {
-+                let mut wrong = alice.clone();
-+                wrong[field] = json!("other");
-+                assert!(matches!(
-+                    runtime.check_speaker(&key, &slack, &wrong).await,
-+                    Err(SessionRuntimeError::ForeignRequester)
-+                ));
-+            }
-+        }
-+
-         let linked = json!({"requester_principal_foreign_id": console_id});
-         let stranger = json!({"requester_principal_foreign_id": "console-user-absent"});
-         for kind in ["console_user", "user", "slack_dm"] {
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
 index 44b4525aabce1f0e95132b8a41acb77105ceff54..8a88477c8d1914f86edfe8be537ae421767b647e 100644
 --- a/services/slackbotv2/test/session-api.test.ts

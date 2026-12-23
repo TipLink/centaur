@@ -49,7 +49,7 @@ index 64117808f2b5933c1f68c0242f669a72501c93b4..af39e7aa188b5ff368e44ba8618153db
          if let Some(meta) = turn_metadata {
              for (key, value) in meta {
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index aaa2491ba9db743df8f7416dddbf144c492547a6..c9f8c7177f928c01705f5c1c7c2c5ae08d4f7c88 100644
+index 38d272ac2bae65b86bdfc4c01c4a833cc7505d53..d6099a0e8125a0b420b3114d77f0acd4b33702c7 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -2476,4 +2476,433 @@ mod tests {
@@ -1778,7 +1778,7 @@ index cbc1d74a1cab71d72188d730a2704357acb3bcdf..4e9c5157dbc88c701f6e0fae41a63fa4
 +    }
  }
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 3258a9518d0accadb97df5ee038028455931a0d0..98d7c7bc3e28bbadc3e16e191856f411e320a21c 100644
+index 0a6057dea891c1166b69dad9a344cdff89faffc0..dced0935bfc0bc07f6030a298c39209144213995 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -666,6 +666,7 @@ mod tests {
@@ -1798,7 +1798,7 @@ index 3258a9518d0accadb97df5ee038028455931a0d0..98d7c7bc3e28bbadc3e16e191856f411
              .await
              .unwrap_err();
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40bdef6dcb 100644
+index 60fd26c60a3dcdce3803d0f96b70c60261327163..8faf6af1be858e504eaba97f3fe3c69489f07f61 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -124,7 +124,6 @@ type ModelRouter = Arc<
@@ -1825,7 +1825,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
              capacity: None,
              stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
              shutting_down: Arc::new(AtomicBool::new(false)),
-@@ -2743,17 +2740,6 @@ impl SessionRuntime {
+@@ -2704,17 +2701,6 @@ impl SessionRuntime {
              &line,
          );
          let mut input_line = brain_input_line(&line)?;
@@ -1841,9 +1841,9 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
 -            }
 -        }
          // On a 1:1 DM with a named Slack bot, the session's primary principal is
-         // the user's `slack_dm` principal and the bot's principal layers below
+         // the user's `user` principal and the bot's principal layers below
          // as a fallback so the union of both applies with the user taking precedence.
-@@ -2770,19 +2756,46 @@ impl SessionRuntime {
+@@ -2731,19 +2717,46 @@ impl SessionRuntime {
          } else {
              None
          };
@@ -1903,7 +1903,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          }
          // On a 1:1 DM with a named Slack bot, also mint a pure-bot Code Mode
          // token so the agent can explicitly run a cell with the bot's own
-@@ -2806,15 +2819,6 @@ impl SessionRuntime {
+@@ -2767,15 +2780,6 @@ impl SessionRuntime {
          } else {
              self.brain_hands_token(thread_key, session, &request_id)
          };
@@ -1919,7 +1919,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          let fallback_model = input_line
              .get("model")
              .and_then(Value::as_str)
-@@ -2843,10 +2847,6 @@ impl SessionRuntime {
+@@ -2804,10 +2808,6 @@ impl SessionRuntime {
                  traceparent.as_deref(),
              )
              .await?;
@@ -1930,7 +1930,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          info!(
              component = COMPONENT_SESSION_RUNTIME,
              event = "session_brain_turn_submitted",
-@@ -2868,20 +2868,17 @@ impl SessionRuntime {
+@@ -2829,20 +2829,17 @@ impl SessionRuntime {
          })
      }
  
@@ -1956,7 +1956,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          let has_model = input_line
              .get("model")
              .and_then(Value::as_str)
-@@ -2918,7 +2915,7 @@ impl SessionRuntime {
+@@ -2879,7 +2876,7 @@ impl SessionRuntime {
                      classifier_model = %decision.classifier_model,
                      confidence = decision.confidence,
                      elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1965,7 +1965,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
                  );
                  Some(decision)
              }
-@@ -3180,7 +3177,7 @@ impl SessionRuntime {
+@@ -3141,7 +3138,7 @@ impl SessionRuntime {
              requester: None,
              thread_key: thread_key.as_str().to_owned(),
              execution_id: execution_id.to_owned(),
@@ -1974,7 +1974,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
              as_of: as_of.map(ToOwned::to_owned),
          };
          match signer.sign(&grant, unix_now_secs()) {
-@@ -9108,7 +9105,7 @@ mod tests {
+@@ -9075,7 +9072,7 @@ mod tests {
      }
  
      #[tokio::test]
@@ -1983,7 +1983,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          use std::sync::atomic::AtomicUsize;
  
          struct RoutingSource(ModelRoutingConfig);
-@@ -9129,12 +9126,20 @@ mod tests {
+@@ -9096,12 +9093,20 @@ mod tests {
          let config = ModelRoutingConfig {
              enabled: true,
              classifier_model: None,
@@ -2010,7 +2010,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          };
          let calls = Arc::new(AtomicUsize::new(0));
          let calls_for_router = Arc::clone(&calls);
-@@ -9143,24 +9148,33 @@ mod tests {
+@@ -9110,24 +9115,33 @@ mod tests {
              .with_model_router(move |_cfg, _prompt| {
                  let calls = Arc::clone(&calls_for_router);
                  async move {
@@ -2054,7 +2054,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          assert_eq!(calls.load(Ordering::SeqCst), 1);
          assert_eq!(
              fake_brain.recorded_turns()[0].body["input_line"]["model"],
-@@ -9171,16 +9185,39 @@ mod tests {
+@@ -9138,16 +9152,39 @@ mod tests {
              "low"
          );
  
@@ -2100,7 +2100,7 @@ index 92ee6d0b031ad6b76cc5812bf14ccb9cd967a14d..651e595c59a1d7e401188bd767e22a40
          let mut override_input = nanocode_turn_input(None);
          override_input.input_lines = vec![
              json!({
-@@ -9191,12 +9228,12 @@ mod tests {
+@@ -9158,12 +9195,12 @@ mod tests {
              .to_string(),
          ];
          runtime

@@ -22,7 +22,7 @@ index ae25d95e7ac30fb2acc53124cdc93f7ea205268a..781defee87471e1de07ed9bd9ca1ff4d
      const bareModel = selectedModel.replace(/^(?:google|antigravity)\//, '')
      if (
 diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
-index 39819d92d42634adfe070a7fe6bdfffdb16af498..815c12d0dd92e9f4cce41a98bd15bdad7209de32 100644
+index 2e445393a74470278055f14632e0148d711034c1..706aa186ecbe73191c8c8ad4e5f2854c9fa13299 100644
 --- a/services/slackbotv2/test/response-context.test.ts
 +++ b/services/slackbotv2/test/response-context.test.ts
 @@ -89,6 +89,21 @@ describe('reasoningForModel', () => {

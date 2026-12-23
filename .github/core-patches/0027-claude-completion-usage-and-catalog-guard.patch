@@ -66,7 +66,7 @@ index 6aa8d17c4d550fb6df878db58301341e8a7124b6..6701b8b591dc67ce0b8a224cb47c7d80
                      Some("Slack conversations.members returned no members array")
                  ),
 diff --git a/crates/harness-server/src/otel.rs b/crates/harness-server/src/otel.rs
-index 115256b6671be39b9e7aa37100806beaa5cfa620..799a638ac5add06ca091e5d51910b20c5bcc9e39 100644
+index 6d1a9f39e24543c6699f99aa08e692fb5742f201..9b153a17902f660b63f45fe5aa0f703fcb9fe9ba 100644
 --- a/crates/harness-server/src/otel.rs
 +++ b/crates/harness-server/src/otel.rs
 @@ -414,6 +414,38 @@ impl TurnTelemetry {
@@ -108,7 +108,7 @@ index 115256b6671be39b9e7aa37100806beaa5cfa620..799a638ac5add06ca091e5d51910b20c
      fn finish_usage_span(&mut self, status: TurnStatus) {
          let (Some(tracer), Some(parent), Some(usage)) = (
              self.tracer.as_ref(),
-@@ -1604,6 +1636,54 @@ mod tests {
+@@ -1613,6 +1645,54 @@ mod tests {
          }
      }
  

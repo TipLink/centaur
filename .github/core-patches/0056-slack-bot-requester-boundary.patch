@@ -109,7 +109,7 @@ index 93b9612a9c5a72564d50668e646967d110a09a3f..92b45529cbda0f4cb1430d3d102fa838
      ...(model ? { model } : {}),
      ...(provider ? { provider } : {}),
 diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
-index a975b8ecc0de3fdab7e1ff60164a677a7e1c5d9c..f3aa8f8c6242044dad971b4a8e3148781888fb6a 100644
+index 815659f351c2f44c5d15d4375f48b4fc57ba0cdb..93996c8c0e702573878c2b4cb6374f103aad5f11 100644
 --- a/services/slackbotv2/src/slack-events.ts
 +++ b/services/slackbotv2/src/slack-events.ts
 @@ -1,4 +1,5 @@
@@ -118,7 +118,7 @@ index a975b8ecc0de3fdab7e1ff60164a677a7e1c5d9c..f3aa8f8c6242044dad971b4a8e314878
  import { fetchSlackExternalTeamIds, withSlackApiTimeout } from './session-api'
  import type { JsonValue, SlackbotV2Options } from './types'
  import { errorMessage, isJsonObject, nowMs, stringValue } from './utils'
-@@ -264,10 +265,6 @@ function externalSlackTeamIdForHome(
+@@ -286,10 +287,6 @@ function externalSlackTeamIdForHome(
    return undefined
  }
  

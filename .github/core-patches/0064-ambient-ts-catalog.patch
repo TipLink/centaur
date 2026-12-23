@@ -421,7 +421,7 @@ index 869466b27d08cf0d4277c052dcbce196e58a8202..0f405c6594b7916bafbb6bfc04984897
  |Credentials are injected outside the cell. Never put keys in a cell. Each cell gets an isolated temporary directory for connector file operations (such as downloads, uploads, and chart rendering); files are deleted when the cell ends, so chain producer and uploader calls in the same cell.
  |Do not post replies with `slack.send_message`, `discord.post_message`, `linear.add_comment`, or similar functions unless explicitly asked. When the chat-surface note says Centaur delivers or posts your reply, it does so itself.
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index c9f8c7177f928c01705f5c1c7c2c5ae08d4f7c88..4dda10286cf87ffe053730e0eac74af58b04114c 100644
+index d6099a0e8125a0b420b3114d77f0acd4b33702c7..13f81ec6e424b758c45a5a34a3d32fbc718f065d 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -34,6 +34,7 @@ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;

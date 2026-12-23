@@ -819,7 +819,7 @@ index 53077325a1a3e60987c168051aa324c5a8b97e7e..de8bd715680dfa2149fb7831d07790df
     * Called, and awaited, when the execution's events show that the harness in
     * sandbox `sandboxId` took the execute input and completed a turn on it
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index c472292576a2b82545d1b48a6ae2d7f6ebc1d63e..7742e5d3bb569f9b5d353fa56a050f622c2cbf70 100644
+index 4202fda5d64b851829275cfeb03fc729a2140b46..50561a187b2ebcd7bd1fbcfc9f9b36a094e59318 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -2741,7 +2741,7 @@ describe('slackbotv2', () => {

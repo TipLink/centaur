@@ -89,7 +89,7 @@ index 0000000000000000000000000000000000000000..3e9ac9ff4603f2389691a5b5e8788dcb
 +  return primary + managed
 +}
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 18fdf1c2b09056ffa2e4b7b282d11312e63a85fc..e26205b725a79ea047bbec724a57b980cfbd40cd 100644
+index 1a7fe09a23ed3baa55d4c72eacc747cd22787c77..b36530af1c8fdffb9e46e53816a23024a0d51b12 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -32,6 +32,7 @@ import {

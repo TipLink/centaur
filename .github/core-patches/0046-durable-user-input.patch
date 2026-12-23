@@ -99,7 +99,7 @@ index d5d048dfa93e69dbaff1d29318b26ee8d9ed13ea..168317d4b20cf0d1c097c642a52cea44
          json!({"source": "agent", "event": {"seq": 1, "type": kind, "payload": payload}})
      }
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 3dd0a632d3fb59fab4b05720c42dd817b348e24b..9ab548daddf2d174734f586c88909058bc98a667 100644
+index f1b7ec5121c0f38c38c5179686f9de5fd9e23d3f..327ac343a15a480f614bfb306a267b38b38b185c 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -979,8 +979,17 @@ mod tests {
@@ -146,10 +146,10 @@ index 3dd0a632d3fb59fab4b05720c42dd817b348e24b..9ab548daddf2d174734f586c88909058
                      let chunk = response.chunk().await.unwrap().unwrap();
                      stream.push_str(std::str::from_utf8(&chunk).unwrap());
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 66f8a99606ac132bb5f371b32afd19d4cf537ac6..9770ff23fe8527c1c085e595281602ad75de8044 100644
+index 6491c748b807bd8291b6304d04f3a4788ec9325c..3c52ef955f4c1107e920fb265178ccff1fdd2bee 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -943,6 +943,34 @@ impl Thread {
+@@ -947,6 +947,34 @@ impl Thread {
          if self.capture_transcripts && !goal_text.trim().is_empty() {
              metadata["trace_input"] = json!(otel::bounded_span_value(goal_text.trim()));
          }
@@ -184,7 +184,7 @@ index 66f8a99606ac132bb5f371b32afd19d4cf537ac6..9770ff23fe8527c1c085e595281602ad
          let submission = Submission {
              request_id: request_id.to_owned(),
              prompt,
-@@ -990,34 +1018,17 @@ impl Thread {
+@@ -994,34 +1022,17 @@ impl Thread {
                  MovedQueued::Moved
              );
          }
@@ -228,7 +228,7 @@ index 66f8a99606ac132bb5f371b32afd19d4cf537ac6..9770ff23fe8527c1c085e595281602ad
          Ok(SubmitOutcome {
              status: record.state.as_str(),
              created: true,
-@@ -1123,13 +1134,16 @@ impl Thread {
+@@ -1127,13 +1138,16 @@ impl Thread {
          // a crash could take back.
          let durable = *self.wake.borrow();
          let complete = page.events.iter().all(|event| event.seq <= durable);
@@ -246,7 +246,7 @@ index 66f8a99606ac132bb5f371b32afd19d4cf537ac6..9770ff23fe8527c1c085e595281602ad
          Ok(Page {
              session_id: self.session_id.clone(),
              next_cursor: events.last().map_or(after, |event| event.seq),
-@@ -1556,6 +1570,62 @@ async fn last_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
+@@ -1560,6 +1574,62 @@ async fn last_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
      }
  }
  
@@ -309,7 +309,7 @@ index 66f8a99606ac132bb5f371b32afd19d4cf537ac6..9770ff23fe8527c1c085e595281602ad
  // SessionLog holds the first accepted turn's effective settings even before
  // a driver starts or when reopening a pre-SqlGates SessionLog thread.
  async fn first_settings(
-@@ -2362,6 +2432,67 @@ mod tests {
+@@ -2366,6 +2436,67 @@ mod tests {
          }
      }
  

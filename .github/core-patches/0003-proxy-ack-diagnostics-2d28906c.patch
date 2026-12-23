@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs b/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs
-index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b35174303e31b 100644
+index ded378f7df1992c648f3068990b945c5eb9c0024..c862484eba0c637d83cdf5e49c226bd71b2a29d9 100644
 --- a/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs
 +++ b/crates/centaur-sandbox-agent-k8s/src/iron_proxy.rs
 @@ -442,8 +442,10 @@ impl AgentSandboxBackend {
@@ -266,7 +266,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
  }
  
  /// The management endpoint advertised by a running proxy pod: pod IP plus the
-@@ -3742,6 +3858,7 @@ mod tests {
+@@ -3730,6 +3846,7 @@ mod tests {
          api_key: &str,
          mismatches: usize,
          completable_syncs: usize,
@@ -274,7 +274,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
      ) -> (
          String,
          std::sync::Arc<std::sync::atomic::AtomicUsize>,
-@@ -3757,6 +3874,7 @@ mod tests {
+@@ -3745,6 +3862,7 @@ mod tests {
          let status_calls = Arc::new(AtomicUsize::new(0));
          let completed_syncs = Arc::new(AtomicUsize::new(0));
          let auth = format!("authorization: bearer {}", api_key.to_lowercase());
@@ -282,7 +282,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          let handle = tokio::spawn({
              let sync_calls = sync_calls.clone();
              async move {
-@@ -3791,9 +3909,9 @@ mod tests {
+@@ -3779,9 +3897,9 @@ mod tests {
                          let synced = completed_syncs.load(Ordering::SeqCst);
                          (
                              "200 OK",
@@ -294,7 +294,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
                          )
                      } else {
                          ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
-@@ -3821,7 +3939,8 @@ mod tests {
+@@ -3809,7 +3927,8 @@ mod tests {
  
      #[tokio::test]
      async fn proxy_ack_waits_until_claimed_principal_is_applied() {
@@ -304,7 +304,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          let endpoint = ProxyManagementEndpoint {
              base_url,
              api_key: "test-key".to_owned(),
-@@ -3838,7 +3957,16 @@ mod tests {
+@@ -3826,7 +3945,16 @@ mod tests {
          )
          .await;
  
@@ -322,7 +322,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          assert!(
              sync_calls.load(std::sync::atomic::Ordering::SeqCst) >= REASSIGN_FRESH_SYNCS,
              "the barrier should poke an immediate sync for each fresh sync"
-@@ -3849,7 +3977,7 @@ mod tests {
+@@ -3837,7 +3965,7 @@ mod tests {
      #[tokio::test]
      async fn proxy_ack_times_out_when_principal_never_applies() {
          let (base_url, _sync_calls, server) =
@@ -331,7 +331,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          let endpoint = ProxyManagementEndpoint {
              base_url,
              api_key: "test-key".to_owned(),
-@@ -3866,7 +3994,12 @@ mod tests {
+@@ -3854,7 +3982,12 @@ mod tests {
          )
          .await;
  
@@ -345,7 +345,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          server.abort();
      }
  
-@@ -3875,7 +4008,7 @@ mod tests {
+@@ -3863,7 +3996,7 @@ mod tests {
          // The proxy already reports the right principal, as after a requester
          // or label change. One completed sync may have started before the
          // assignment committed, so it is not enough.
@@ -354,7 +354,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          let endpoint = ProxyManagementEndpoint {
              base_url,
              api_key: "test-key".to_owned(),
-@@ -3902,8 +4035,10 @@ mod tests {
+@@ -3890,8 +4023,10 @@ mod tests {
          )
          .await;
  
@@ -367,7 +367,7 @@ index 1925915bace3b818231e0b9ab1d255d996a87235..fe475fbc513467b278f7eed3e44b3517
          assert!(sync_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
          server.abort();
      }
-@@ -3931,7 +4066,90 @@ mod tests {
+@@ -3919,7 +4054,90 @@ mod tests {
          )
          .await;
  

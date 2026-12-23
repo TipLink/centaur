@@ -25,6 +25,27 @@ pub struct Principal {
     pub sandbox_observability_enabled: bool,
 }
 
+impl Principal {
+    /// Unified users have no Slack columns. Only attest a single, complete
+    /// home-workspace identity. Guests keep their own workspace-scoped pair.
+    pub async fn slack_identity(&self, pool: &PgPool) -> Result<(Option<String>, Option<String>)> {
+        if self.kind != "user" {
+            return Ok((self.slack_user_id.clone(), self.slack_team_id.clone()));
+        }
+        Ok(sqlx::query_as(
+            "SELECT ui.subject, ui.team_id FROM user_identities ui \
+             WHERE ui.user_id = $1 AND ui.provider = 'slack' \
+               AND EXISTS (SELECT FROM slack_bot_channels c WHERE c.team_id = ui.team_id) \
+               AND NOT EXISTS (SELECT FROM user_identities other \
+                 WHERE other.user_id = ui.user_id AND other.provider = 'slack' AND other.id <> ui.id)",
+        )
+        .bind(self.console_user_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or_default())
+    }
+}
+
 pub async fn find_principal(pool: &PgPool, id: i64) -> Result<Option<Principal>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = $1"
@@ -51,7 +72,22 @@ pub async fn find_principal_by_foreign_id(
 /// `None` when the principal does not exist.
 pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option<Config>> {
     let Some(row) = sqlx::query(
-        "SELECT to_jsonb(pr) AS principal, u.id AS console_user_id, u.email AS console_user_email, \
+        "SELECT CASE WHEN pr.kind = 'user' THEN \
+                    to_jsonb(pr) || jsonb_build_object( \
+                        'slack_user_id', ( \
+                            SELECT NULLIF(btrim(ui.subject), '') FROM user_identities ui \
+                            WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                            ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                        ), \
+                        'slack_team_id', ( \
+                            SELECT NULLIF(btrim(ui.team_id), '') FROM user_identities ui \
+                            WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                            ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                        ), \
+                        'slack_email', u.email \
+                    ) \
+                ELSE to_jsonb(pr) END AS principal, \
+                u.id AS console_user_id, u.email AS console_user_email, \
                 COALESCE(( \
                     SELECT jsonb_agg(effective.channel_id ORDER BY effective.channel_id) \
                     FROM ( \

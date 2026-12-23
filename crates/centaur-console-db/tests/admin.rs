@@ -189,15 +189,14 @@ async fn security_service_clients_reject_personal_principals() {
     .await
     .unwrap();
     for kind in [
-        "slack_dm",
+        "external_slack_user",
         "github_user",
         "teams_user",
-        "console_user",
         "slack_user",
         "user",
     ] {
         let principal = fixture.principal(kind).await;
-        sqlx::query("UPDATE principals SET kind=$1 WHERE id=$2")
+        sqlx::query("UPDATE principals SET kind=$1, console_user_id=CASE WHEN $1='user' THEN created_by_id END, foreign_id=CASE WHEN $1<>'user' THEN foreign_id END WHERE id=$2")
             .bind(kind)
             .bind(principal)
             .execute(pool)

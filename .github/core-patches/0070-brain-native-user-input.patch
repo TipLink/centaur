@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 785b83b73951dab84c1b35514cf5b1d3de055006..06ace919a630a9fd6fff981bec60c52f8673244d 100644
+index e9fac9561afbf4d67d61298c47cb4f376bd9a146..02fbfc438302fd0906c20406581d04b4cc9989ab 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
-@@ -633,6 +633,188 @@ mod tests {
+@@ -430,6 +430,188 @@ mod tests {
          }
      }
  
@@ -623,7 +623,7 @@ index 4d63fc2fcd98383f354a49ec13bf0545d8853a4a..7e6efa8e233b6808a941dd597a25f1f2
 +    }
  }
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 4dda10286cf87ffe053730e0eac74af58b04114c..c629a0a61881e83510d7afd94fe57d8de7c1a8f8 100644
+index 13f81ec6e424b758c45a5a34a3d32fbc718f065d..8135bf2342772218771f1edfceaa271ff471eea4 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -91,6 +91,15 @@ pub fn router(state: AppState) -> Router {
@@ -2774,7 +2774,7 @@ index 1e0814ffe9a16523251de26fae3b354893b2ad3c..9bd49165e998c1da646f792e2b2c8748
              let appended = log
                  .append(&[LogEntry {
 diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
-index c93a916a2e21541f3291e37d784337d699ba94df..b20df0a44a45841b8e2657844bf343993cc1459f 100644
+index c39b1c59ffc6e343b662fa16460ec50198ca10a3..9fe81066a27b6e30666a7bd74a0f9f8545817b49 100644
 --- a/crates/centaur-session-core/src/lib.rs
 +++ b/crates/centaur-session-core/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -3022,7 +3022,7 @@ index 4cedec20434dcc3eb7adb0adb07d426bd85d54f5..d04691def632b125d4dac85ef7bcd9c1
 +    }
  }
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 98d7c7bc3e28bbadc3e16e191856f411e320a21c..91887e92a5f3c0b4f2bdfb4d2116ab4d5a277acb 100644
+index dced0935bfc0bc07f6030a298c39209144213995..3cc72f00b35bfea910722c7c6f9e8a635f71bb96 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -19,7 +19,10 @@ use std::{sync::Arc, time::Duration};
@@ -3156,7 +3156,7 @@ index 98d7c7bc3e28bbadc3e16e191856f411e320a21c..91887e92a5f3c0b4f2bdfb4d2116ab4d
          assert!(turns[0].body.get("system_prompt").is_none());
          assert_eq!(turns[1].body["system_prompt"], "Answer in French.");
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 651e595c59a1d7e401188bd767e22a40bdef6dcb..091f84a61eedeee75f7b52956271c372c4eeb591 100644
+index 8faf6af1be858e504eaba97f3fe3c69489f07f61..716b4a69605223babf6faab819400de31c261858 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -9,6 +9,7 @@ mod retention;
@@ -3167,7 +3167,7 @@ index 651e595c59a1d7e401188bd767e22a40bdef6dcb..091f84a61eedeee75f7b52956271c372
  use std::{
      collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
      future::Future,
-@@ -2700,7 +2701,11 @@ impl SessionRuntime {
+@@ -2661,7 +2662,11 @@ impl SessionRuntime {
          session: &Session,
          input: ExecuteSessionInput,
      ) -> Result<EnqueuedSessionExecution, SessionRuntimeError> {
@@ -3180,7 +3180,7 @@ index 651e595c59a1d7e401188bd767e22a40bdef6dcb..091f84a61eedeee75f7b52956271c372
          if folded.len() != 1 {
              return Err(SessionRuntimeError::BadRequest(format!(
                  "nanocode turns take exactly one input line, got {}",
-@@ -8093,163 +8098,6 @@ async fn append_output_line(
+@@ -8054,163 +8059,6 @@ async fn append_output_line(
      Ok(event)
  }
  
@@ -3344,7 +3344,7 @@ index 651e595c59a1d7e401188bd767e22a40bdef6dcb..091f84a61eedeee75f7b52956271c372
  async fn execution_still_active(
      store: &PgSessionStore,
      thread_key: &ThreadKey,
-@@ -11698,6 +11546,68 @@ mod tests {
+@@ -11665,6 +11513,68 @@ mod tests {
              overlay_chain: vec!["/repo/tools".to_owned()],
          }
      }

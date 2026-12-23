@@ -970,7 +970,8 @@ impl Brain {
         // visible only once the host has committed them.
         let (wake, _) = watch::channel(durable);
         let last_forwarded_seq = Arc::new(AtomicU64::new(durable));
-        let questions = user_input::Questions::start(log.clone(), wake.clone(), history).await?;
+        let questions =
+            user_input::Questions::start(log.clone(), wake.clone(), history, as_of.clone()).await?;
         let active = self
             .build_session(
                 session_id,
@@ -1262,17 +1263,21 @@ impl Brain {
         let active = thread.active_session();
         // A steer stays queued until the inbox that accepted it can withdraw it.
         // Switching sessions first would lose the receipt and run it again.
-        match active.inbox.steering(&next_id).await {
-            Ok(true) => return NextTurn::Run(next_id),
-            Ok(false) => {}
-            Err(error) => {
-                warn!(
-                    session_id = %thread.session_id,
-                    execution_id = %next_id,
-                    %error,
-                    "could not check steer receipt; resuming the active session"
-                );
-                return NextTurn::Resume;
+        for record in &pending {
+            match active.inbox.steering(&record.request_id).await {
+                // Withdraw this receipt before configuring an earlier queued
+                // turn. That turn may need a different model or question tool.
+                Ok(true) => return NextTurn::Run(record.request_id.clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        session_id = %thread.session_id,
+                        execution_id = %record.request_id,
+                        %error,
+                        "could not check steer receipt; resuming the active session"
+                    );
+                    return NextTurn::Resume;
+                }
             }
         }
         let active_initial = active.initial_settings();
@@ -3534,7 +3539,7 @@ mod tests {
             log.append(&entries).await.unwrap();
             for _ in 0..2 {
                 let (history, seq) = History::load(&log).await.unwrap();
-                let q = Questions::start(log.clone(), watch::channel(seq).0, history)
+                let q = Questions::start(log.clone(), watch::channel(seq).0, history, None)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -3542,11 +3547,21 @@ mod tests {
                     json!({"requests": []})
                 );
                 assert_eq!(
-                    q.api(Operation::Get("open".into())).await.unwrap()["status"],
+                    q.api(Operation::Get {
+                        id: "open".into(),
+                        include_turn_tokens: false,
+                    })
+                    .await
+                    .unwrap()["status"],
                     "cancelled"
                 );
                 assert_eq!(
-                    q.api(Operation::Get("done".into())).await.unwrap()["answers"],
+                    q.api(Operation::Get {
+                        id: "done".into(),
+                        include_turn_tokens: false,
+                    })
+                    .await
+                    .unwrap()["answers"],
                     json!({"scope": {"answers": ["UI"]}})
                 );
                 assert_eq!(log.page(0, PAGE_LIMIT).await.unwrap().events.len(), 4);
@@ -3825,6 +3840,15 @@ mod tests {
 
     #[test]
     fn a_steer_on_a_question_enabled_turn_stays_in_the_active_inbox() {
+        check_steer_with_queued_turn(false);
+    }
+
+    #[test]
+    fn accepted_steer_is_withdrawn_before_an_earlier_turn_switches_sessions() {
+        check_steer_with_queued_turn(true);
+    }
+
+    fn check_steer_with_queued_turn(queue_first: bool) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (url, code_mode) = runtime.block_on(async {
             let (url, _) = crate::server::tests::model_server(None).await;
@@ -3875,7 +3899,7 @@ mod tests {
                         token,
                         None,
                         None,
-                        (!steer).then_some("U1"),
+                        (!steer && id != "queued").then_some("U1"),
                         None,
                         None,
                     )
@@ -3904,6 +3928,9 @@ mod tests {
             })
             .await
             .expect("first turn asks a question");
+            if queue_first {
+                submit("queued", "Continue without questions", false).await;
+            }
             assert!(submit("steer", "decision withdrawn", true).await.steered);
 
             let wait_for_idle = async || {
@@ -3939,6 +3966,14 @@ mod tests {
                 }
             }
             assert!(withdrawn);
+            if queue_first {
+                assert_eq!(
+                    thread.log.turn("queued").await.unwrap().unwrap().state,
+                    TurnState::Completed
+                );
+                assert!(!thread.active_session().questions_enabled);
+                return;
+            }
             assert!(Arc::ptr_eq(&active, &thread.active_session()));
 
             submit("next", "Confirm decision withdrawn", false).await;

@@ -15,10 +15,10 @@ index b675d39c9c9359681a33d10bd26ff99c1f59a7b1..19c617b65363813430575a7b6ab210c8
      '    insteadOf = git@github.com:' \
      '    insteadOf = ssh://git@github.com/' \
 diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
-index 8f279d43b3f2dfdf1a316d98104d3f43bf35d9a9..fb68cad2df2dcbd3a3cd3f99262acb8691e5d181 100644
+index 340c8f8ee52ac1244d7ae72d2dc48ee5acc3eed3..f5f3d1c17c46c7ccee61958e45df906761871329 100644
 --- a/contrib/chart/values.yaml
 +++ b/contrib/chart/values.yaml
-@@ -337,6 +337,8 @@ hands:
+@@ -354,6 +354,8 @@ hands:
    # Hand container only. Use non-secret values. Hand proxies inherit no
    # room credentials. Enabling hands requires an unprivileged runner in
    # sandbox.serviceAccountName distinct from the default and proxy accounts.
@@ -28,7 +28,7 @@ index 8f279d43b3f2dfdf1a316d98104d3f43bf35d9a9..fb68cad2df2dcbd3a3cd3f99262acb86
    # How long a thread's hand lives without use.
    leaseSeconds: 259200
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44124cc0cd 100644
+index 04cb42cb5b3e58ae9a48e55e954f54eee56f7229..800bff603cb3dd13646f75b428f4b868f3029f31 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
 @@ -18,7 +18,8 @@ use centaur_api_server::{
@@ -41,7 +41,7 @@ index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44
  };
  use centaur_iron_control::{
      IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
-@@ -190,6 +191,7 @@ impl Args {
+@@ -191,6 +192,7 @@ impl Args {
          let proxy = self.sandbox.iron_proxy.to_config()?;
          let control_url = self.sandbox.iron_control.settings()?.control_url;
          let kube = self.sandbox.kube_client().await?;
@@ -49,7 +49,7 @@ index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44
          let infra = KubernetesHandInfra::new(
              kube,
              iron_control_client,
-@@ -241,17 +243,20 @@ impl Args {
+@@ -242,17 +244,20 @@ impl Args {
                      self.sandbox.priority_class_name.as_deref(),
                  ),
                  pod_annotations: self.sandbox.pod_annotations()?,
@@ -71,7 +71,7 @@ index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44
              "hand pool and lease API enabled"
          );
          let infra: Arc<dyn HandInfra> = Arc::new(infra);
-@@ -1756,6 +1761,15 @@ impl SandboxArgs {
+@@ -1757,6 +1762,15 @@ impl SandboxArgs {
          }
      }
  
@@ -87,7 +87,7 @@ index 1cdef58f2f7947838c07dd49801765bc0b179158..dc2c1afba74d35890e7431f08795ab44
      fn codex_app_server_env_template(&self) -> Result<Vec<(String, String)>, ServerError> {
          let mut envs = vec![("CENTAUR_API_URL".to_owned(), self.centaur_api_url())];
  
-@@ -5563,4 +5577,47 @@ mod tests {
+@@ -5733,4 +5747,47 @@ mod tests {
              );
          }
      }
@@ -1642,7 +1642,7 @@ index 0000000000000000000000000000000000000000..221a100ce2f6fa4f83420b366ed69527
 +    on hand_boxes (repo_cache, created_at)
 +    where state = 'ready';
 diff --git a/docs/pages/reference/configuration.mdx b/docs/pages/reference/configuration.mdx
-index 89e034e8474b3345bf1dcb9fc8e91ff1884e257d..f735b9e4369df360731011b4de8066bf849c474f 100644
+index e18a76ce9718bbe2bde2261f006b79bde54e21d7..5877dcc260b1f00af2ee17b4378278165a6b1cc5 100644
 --- a/docs/pages/reference/configuration.mdx
 +++ b/docs/pages/reference/configuration.mdx
 @@ -100,7 +100,7 @@ created. Changing a default does not rewrite existing principals.

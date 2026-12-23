@@ -51,10 +51,10 @@ index 5c7762724040a2de0d455b11d0154f0b455c7ea4..6d7233e0e87c597091f5c729de400ae6
  # Stateless renderer: accepts HTTP from proxies only and needs zero egress.
  apiVersion: networking.k8s.io/v1
 diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
-index fb68cad2df2dcbd3a3cd3f99262acb8691e5d181..8ecaf99995148bda362e3e284db2d1eae8c2e12d 100644
+index f5f3d1c17c46c7ccee61958e45df906761871329..922816bc13267b31033fe36a94d0239642333f1c 100644
 --- a/contrib/chart/values.yaml
 +++ b/contrib/chart/values.yaml
-@@ -357,6 +357,12 @@ chartRenderer:
+@@ -374,6 +374,12 @@ chartRenderer:
    port: 8080
    maxConcurrency: 4
    timeoutSeconds: 30
@@ -612,13 +612,14 @@ index 0000000000000000000000000000000000000000..b58d2800cd549e870d17f92aefb5e333
 +    }
 +}
 diff --git a/crates/centaur-chart-renderer/src/main.rs b/crates/centaur-chart-renderer/src/main.rs
-index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153502aec7e 100644
+index 1faabfa5b2e0158c95ac4c864d94e10cec3fa72e..b2465ddaba9104830eb5621d165c8126063abb7b 100644
 --- a/crates/centaur-chart-renderer/src/main.rs
 +++ b/crates/centaur-chart-renderer/src/main.rs
-@@ -1,12 +1,15 @@
- //! Stateless HTTP service rendering declarative Vega-Lite specifications to PNG or SVG.
+@@ -1,13 +1,16 @@
+ //! Stateless HTTP service rendering declarative Vega-Lite specifications and LaTeX math to PNG or SVG.
  
 +mod branding;
+ mod latex;
  mod render;
  mod spec;
  
@@ -631,15 +632,15 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
  use axum::extract::{DefaultBodyLimit, State};
  use axum::http::{HeaderValue, StatusCode, header};
  use axum::response::{IntoResponse, Response};
-@@ -18,6 +21,7 @@ use serde_json::{Value, json};
+@@ -19,6 +22,7 @@ use serde_json::{Value, json};
  use tracing::{info, warn};
  use tracing_subscriber::EnvFilter;
  
 +use crate::branding::{BrandAssetStore, BrandingProfile};
- use crate::render::{RenderError, RendererPool};
- use crate::spec::OutputFormat;
- 
-@@ -35,6 +39,12 @@ struct Args {
+ use crate::latex::{
+     DEFAULT_BACKGROUND, DEFAULT_COLOR, DEFAULT_FONT_SIZE_PT, DEFAULT_PADDING_PT, prepare_latex,
+ };
+@@ -40,6 +44,12 @@ struct Args {
  
      #[arg(long, env = "CHART_RENDERER_TIMEOUT_SECONDS", default_value_t = 30)]
      timeout_seconds: u64,
@@ -652,7 +653,7 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
  }
  
  #[derive(Clone)]
-@@ -49,6 +59,8 @@ struct RenderRequest {
+@@ -54,6 +64,8 @@ struct RenderRequest {
      format: OutputFormat,
      #[serde(default = "default_scale")]
      scale: f32,
@@ -660,8 +661,8 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
 +    branding: Option<BrandingProfile>,
  }
  
- fn default_scale() -> f32 {
-@@ -69,17 +81,37 @@ async fn healthz() -> Json<Value> {
+ #[derive(Debug, Deserialize)]
+@@ -117,16 +129,36 @@ async fn healthz() -> Json<Value> {
      Json(json!({ "ok": true }))
  }
  
@@ -690,34 +691,58 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
      let scale = req.scale;
 +    let branding = req.branding;
  
--    match state.pool.render(req.spec, format, scale).await {
-+    match state.pool.render(req.spec, format, scale, branding).await {
-         Ok(bytes) => {
-             let duration_ms = started.elapsed().as_millis() as u64;
-             info!(
+     render_response(
+-        state.pool.render(req.spec, format, scale).await,
++        state.pool.render(req.spec, format, scale, branding).await,
+         "chart",
+         format,
+         scale,
++        branding,
+         started,
+     )
+ }
+@@ -151,7 +183,7 @@ async fn render_latex(
+         Err(err) => Err(err.into()),
+     };
+ 
+-    render_response(result, "latex", format, scale, started)
++    render_response(result, "latex", format, scale, None, started)
+ }
+ 
+ fn render_response(
+@@ -159,6 +191,7 @@ fn render_response(
+     kind: &'static str,
+     format: OutputFormat,
+     scale: f32,
++    branding: Option<BrandingProfile>,
+     started: Instant,
+ ) -> Response {
+     match result {
+@@ -168,6 +201,7 @@ fn render_response(
+                 kind,
                  format = format.as_str(),
                  scale,
 +                branding = branding.map(BrandingProfile::as_str),
                  bytes = bytes.len(),
                  duration_ms,
                  status = 200,
-@@ -101,6 +133,7 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
+@@ -189,6 +223,7 @@ fn render_response(
                  RenderError::InvalidSpec(msg) | RenderError::CompileFailed(msg) => {
                      (StatusCode::BAD_REQUEST, msg)
                  }
 +                RenderError::BrandingUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
                  RenderError::Timeout => (
                      StatusCode::GATEWAY_TIMEOUT,
-                     "chart render timed out".to_owned(),
-@@ -110,6 +143,7 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
-             warn!(
+                     format!("{kind} render timed out"),
+@@ -199,6 +234,7 @@ fn render_response(
+                 kind,
                  format = format.as_str(),
                  scale,
 +                branding = branding.map(BrandingProfile::as_str),
                  duration_ms,
                  status = status.as_u16(),
                  error = %message,
-@@ -153,9 +187,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+@@ -242,9 +278,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
      let args = Args::parse();
      let max_concurrency = args.max_concurrency.max(1);
      let timeout = Duration::from_secs(args.timeout_seconds.max(1));
@@ -771,7 +796,7 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
      };
      let app = router(state);
      let listener = tokio::net::TcpListener::bind(args.bind).await?;
-@@ -163,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+@@ -252,6 +331,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
          bind = %args.bind,
          max_concurrency,
          timeout_seconds = timeout.as_secs(),
@@ -779,7 +804,7 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
          "chart renderer listening"
      );
      axum::serve(listener, app)
-@@ -178,7 +256,17 @@ mod tests {
+@@ -267,7 +347,17 @@ mod tests {
      use axum::http::Request;
      use tower::ServiceExt;
  
@@ -797,7 +822,7 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
          router(AppState {
              pool: Arc::new(RendererPool::new(2, Duration::from_secs(30))),
          })
-@@ -257,6 +345,7 @@ mod tests {
+@@ -361,6 +451,7 @@ mod tests {
          assert!(svg.contains("#F8F9FA"));
          assert!(svg.contains("#0072B2"));
          assert!(svg.contains("Inter"));
@@ -805,8 +830,8 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
      }
  
      #[tokio::test]
-@@ -287,4 +376,292 @@ mod tests {
-         .await;
+@@ -463,4 +554,292 @@ mod tests {
+             post_render_latex(test_app(), json!({ "latex": "x", "color": "#éx" })).await;
          assert_eq!(status, StatusCode::BAD_REQUEST);
      }
 +
@@ -1099,7 +1124,7 @@ index 73c5cb93864abf43f65eeb013df40d2b8af2b0ba..62afcaf669a5997cce33867e35e5d153
 +    }
  }
 diff --git a/crates/centaur-chart-renderer/src/render.rs b/crates/centaur-chart-renderer/src/render.rs
-index 89d453d0a88c2d552dc0bd851db00eb5e4a10d4a..4b0c0f693fa0e93fd9f4d860ddee7fb33fab58c2 100644
+index 6ba2be95d40cdfe4bb19eb62491c3f44540dff98..94356443c5e718bcf3ec73dbd94b0b8c8d3c3290 100644
 --- a/crates/centaur-chart-renderer/src/render.rs
 +++ b/crates/centaur-chart-renderer/src/render.rs
 @@ -8,6 +8,9 @@ use tokio::sync::Semaphore;
@@ -1109,10 +1134,10 @@ index 89d453d0a88c2d552dc0bd851db00eb5e4a10d4a..4b0c0f693fa0e93fd9f4d860ddee7fb3
 +use crate::branding::{
 +    BrandAssetStore, BrandingProfile, compose_branded_svg, logo_bottom_from_spec,
 +};
+ use crate::latex::{LatexError, PreparedLatex, render_latex_svg};
  use crate::spec::{OutputFormat, SpecError, prepare_spec, validate_scale};
  
- /// One process-wide `VlConverter`, matching `vl-convert-python`.
-@@ -24,6 +27,7 @@ fn shared_converter() -> VlConverter {
+@@ -25,6 +28,7 @@ fn shared_converter() -> VlConverter {
  pub enum RenderError {
      InvalidSpec(String),
      CompileFailed(String),
@@ -1120,7 +1145,7 @@ index 89d453d0a88c2d552dc0bd851db00eb5e4a10d4a..4b0c0f693fa0e93fd9f4d860ddee7fb3
      Timeout,
      Internal(String),
  }
-@@ -37,13 +41,24 @@ impl From<SpecError> for RenderError {
+@@ -48,13 +52,24 @@ impl From<LatexError> for RenderError {
  pub struct RendererPool {
      permits: Arc<Semaphore>,
      timeout: Duration,
@@ -1145,7 +1170,7 @@ index 89d453d0a88c2d552dc0bd851db00eb5e4a10d4a..4b0c0f693fa0e93fd9f4d860ddee7fb3
          }
      }
  
-@@ -52,9 +67,20 @@ impl RendererPool {
+@@ -63,9 +78,20 @@ impl RendererPool {
          spec: Value,
          format: OutputFormat,
          scale: f32,
@@ -1165,9 +1190,9 @@ index 89d453d0a88c2d552dc0bd851db00eb5e4a10d4a..4b0c0f693fa0e93fd9f4d860ddee7fb3
 +            None => None,
 +        };
  
-         let _permit = self
-             .permits
-@@ -70,10 +96,17 @@ impl RendererPool {
+         let permit = tokio::time::timeout(self.timeout, self.permits.clone().acquire_owned())
+             .await
+@@ -79,10 +105,17 @@ impl RendererPool {
              ..Default::default()
          };
  

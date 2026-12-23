@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f602658a3ceba 100644
+index 9655ed0bec5d7b6f7ff90577009d7c2e9a34bdad..296c9a4aca64806f3eb998d138ff6009f4d42f62 100644
 --- a/crates/centaur-api-server/src/console/areas/automation.rs
 +++ b/crates/centaur-api-server/src/console/areas/automation.rs
-@@ -2212,6 +2212,8 @@ async fn sandbox_skill_author(
+@@ -2211,6 +2211,8 @@ async fn sandbox_skill_author(
              .await?
              .map(|user| (user, true)));
      }
@@ -11,7 +11,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
      let Some(user_id) = principal.console_user_id else {
          return Ok(None);
      };
-@@ -2231,6 +2233,20 @@ fn sandbox_authoring_forbidden() -> Response {
+@@ -2230,6 +2232,20 @@ fn sandbox_authoring_forbidden() -> Response {
      .into_response()
  }
  
@@ -32,7 +32,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
  /// The authoring user and the skill they may write, or the
  /// response that refuses the request.
  async fn sandbox_authored_skill(
-@@ -2240,7 +2256,7 @@ async fn sandbox_authored_skill(
+@@ -2239,7 +2255,7 @@ async fn sandbox_authored_skill(
      editors: bool,
  ) -> Result<Result<(ConsoleUser, db::Skill), Response>, ApiError> {
      let Some((user, is_channel)) = sandbox_skill_author(pool, context).await? else {
@@ -41,7 +41,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
      };
      let skill = if editors {
          db::editable_skill(pool, user.id, id).await
-@@ -2256,6 +2272,21 @@ async fn sandbox_authored_skill(
+@@ -2255,6 +2271,21 @@ async fn sandbox_authored_skill(
      })
  }
  
@@ -63,7 +63,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
  /// [`set_shared`] rendered as the sandbox's author payload.
  async fn sandbox_shared(
      pool: &sqlx::PgPool,
-@@ -2483,7 +2514,7 @@ async fn sandbox_skills_create(
+@@ -2482,7 +2513,7 @@ async fn sandbox_skills_create(
  ) -> Result<Response, ApiError> {
      let pool = pool(&state)?;
      let Some((user, _)) = sandbox_skill_author(&pool, &context).await? else {
@@ -72,7 +72,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
      };
      let draft = skill_draft(&data, false, true);
      // The sandbox never manages access on create; a new skill starts with no
-@@ -2541,7 +2572,7 @@ async fn sandbox_skills_share(
+@@ -2540,7 +2571,7 @@ async fn sandbox_skills_share(
      Path(id): Path<String>,
  ) -> Result<Response, ApiError> {
      let pool = pool(&state)?;
@@ -81,7 +81,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
          Ok(found) => found,
          Err(response) => return Ok(response),
      };
-@@ -2554,7 +2585,7 @@ async fn sandbox_skills_unshare(
+@@ -2553,7 +2584,7 @@ async fn sandbox_skills_unshare(
      Path(id): Path<String>,
  ) -> Result<Response, ApiError> {
      let pool = pool(&state)?;
@@ -90,7 +90,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
          Ok(found) => found,
          Err(response) => return Ok(response),
      };
-@@ -2615,7 +2646,7 @@ async fn sandbox_skills_add_editor(
+@@ -2614,7 +2645,7 @@ async fn sandbox_skills_add_editor(
      ConsoleData(data): ConsoleData<SkillEditorData>,
  ) -> Result<Response, ApiError> {
      let pool = pool(&state)?;
@@ -99,7 +99,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
          Ok(found) => found,
          Err(response) => return Ok(response),
      };
-@@ -2646,7 +2677,7 @@ async fn sandbox_skills_remove_editor(
+@@ -2645,7 +2676,7 @@ async fn sandbox_skills_remove_editor(
      ConsoleData(data): ConsoleData<SkillEditorData>,
  ) -> Result<Response, ApiError> {
      let pool = pool(&state)?;
@@ -108,7 +108,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
          Ok(found) => found,
          Err(response) => return Ok(response),
      };
-@@ -2684,7 +2715,7 @@ async fn sandbox_skills_readers(
+@@ -2683,7 +2714,7 @@ async fn sandbox_skills_readers(
      Path(id): Path<String>,
  ) -> Result<Response, ApiError> {
      let pool = pool(&state)?;
@@ -117,7 +117,7 @@ index fa1587d33dfef4a111e759cbdbdc7375a9eb230f..6513c27483391ec9f395ab98dd8f6026
          Ok(found) => found,
          Err(response) => return Ok(response),
      };
-@@ -2723,7 +2754,7 @@ async fn sandbox_change_reader(
+@@ -2722,7 +2753,7 @@ async fn sandbox_change_reader(
      adding: bool,
  ) -> Result<Response, ApiError> {
      let pool = pool(state)?;
@@ -153,25 +153,26 @@ index 6dfe56d65ce955f497d5dfe895060bcf8062a31c..d0a29c97f703c1a2e69ef17fc0f6ab62
                  && caller.sandbox().is_some()
                  && guard
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4c040213d 100644
+index ef2aefc1000cd23da2cc43902cc10069e232eac3..8d31f367268788b39b3e6cc08bc7b5e1d8b86d4e 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -1558,15 +1558,23 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+@@ -1584,16 +1584,21 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
          .await
          .unwrap();
  
+-    sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) VALUES ('T-requester', $1, 'general', 'UBOT', now(), now())")
+-        .bind(f.name("channel")).execute(&f.pool).await.unwrap();
 -    let primary = oid(
 -        "prn",
--        f.principal("slack_dm", Some("T-owner"), f.admin).await,
+-        f.principal("slack_channel", Some("T-owner"), f.admin).await,
 -    );
 -    let requester = oid(
 -        "prn",
--        f.principal("slack_dm", Some("T-requester"), f.admin).await,
+-        f.principal("user", Some("T-requester"), f.admin).await,
 -    );
--    let key = ThreadKey::parse(format!("slack:bot:B1:T1:D1:{}", f.unique)).unwrap();
 +    let team = "T98765432";
 +    let channel = format!("C{}", f.unique.to_ascii_uppercase());
-+    let channel_id = f.linked_principal("slack_channel", None).await;
++    let channel_id = f.principal("slack_channel", None, f.admin).await;
 +    sqlx::query("UPDATE principals SET slack_team_id = $1, slack_channel_id = $2 WHERE id = $3")
 +        .bind(team)
 +        .bind(&channel)
@@ -182,19 +183,26 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
 +    sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
 +                 VALUES ($1, $2, 'team', 'U12345678', false, true, false, now(), now())")
 +        .bind(team).bind(&channel).execute(&f.pool).await.unwrap();
-+    f.principal("console_user", Some(team), f.admin).await;
 +    let primary = oid("prn", channel_id);
-+    let requester = oid("prn", f.principal("slack_dm", Some(team), f.admin).await);
++    let requester = oid("prn", f.principal("user", Some(team), f.admin).await);
+     let requester_user: String = sqlx::query_scalar(
+         "SELECT subject FROM user_identities WHERE provider = 'slack' AND user_id = $1",
+     )
+@@ -1601,7 +1606,7 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     .fetch_one(&f.pool)
+     .await
+     .unwrap();
+-    let key = ThreadKey::parse(format!("slack:bot:B1:T1:D1:{}", f.unique)).unwrap();
 +    let key = ThreadKey::parse(format!("slack:bot:B1:{team}:{channel}:1")).unwrap();
      let execution = "request-42";
      let state = test_state(&f, false, None);
      let app = build_router_with_app_state(state.clone());
-@@ -1629,10 +1637,12 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+@@ -1664,10 +1669,12 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
          body["data"]["turn"],
          json!({
              "thread_key": key, "execution_id": execution, "active": true,
--            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T-requester"}
-+            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T98765432"}
+-            "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T-requester"}
++            "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T98765432"}
          })
      );
  
@@ -203,7 +211,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
      let mut other = claims.clone();
      other["sub"] = json!(requester);
      assert!(!active(&other).await);
-@@ -1658,6 +1668,143 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+@@ -1693,6 +1700,190 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
      assert!(!active(&claims).await); // brain unreachable
  }
  
@@ -260,7 +268,11 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
 +    let mut missing = claims.clone();
 +    missing.as_object_mut().unwrap().remove("requester");
 +    let mut guest = claims.clone();
-+    guest["requester"] = json!(oid("prn", f.linked_principal("slack_dm", None).await));
++    guest["requester"] = json!(oid(
++        "prn",
++        f.principal("external_slack_user", Some("TEXTERNAL"), f.admin)
++            .await
++    ));
 +    for denied in [auth(&missing), auth(&guest)] {
 +        assert_eq!(
 +            call(app, M::GET, tasks, &denied, None).await.0,
@@ -311,6 +323,49 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
 +    assert_eq!(call(app, M::GET, &path, &token, None).await.0, S::NOT_FOUND);
 +    assert_eq!(call(app, M::GET, &path, &dm, None).await.0, S::OK);
 +
++    // One-shot task via `run_at` (with timezone offset) sets `run_at` and
++    // `next_run_at` and leaves `cron_expression` null; sending both returns 422.
++    let future_run_at = (chrono::Utc::now() + chrono::Duration::hours(4))
++        .format("%Y-%m-%dT%H:%M:%SZ")
++        .to_string();
++    let one_shot_body = json!({
++        "data": {
++            "name": "One-shot launch check",
++            "prompt": "Check launch metrics",
++            "run_at": future_run_at,
++            "owner": "me",
++        }
++    });
++    let (status, one_shot_json) = call(app, M::POST, tasks, &token, Some(one_shot_body)).await;
++    assert_eq!(status, S::CREATED, "{one_shot_json}");
++    assert!(one_shot_json["data"]["cron_expression"].is_null());
++    assert!(one_shot_json["data"]["run_at"].is_string());
++    assert_eq!(
++        one_shot_json["data"]["next_run_at"],
++        one_shot_json["data"]["run_at"]
++    );
++    assert!(
++        one_shot_json["data"]["schedule_label"]
++            .as_str()
++            .is_some_and(|label| label.starts_with("Once on "))
++    );
++
++    let conflict_body = json!({
++        "data": {
++            "name": "Conflicting schedule",
++            "prompt": "Both schedules",
++            "cron_expression": "0 9 * * *",
++            "run_at": future_run_at,
++            "owner": "me",
++        }
++    });
++    assert_eq!(
++        call(app, M::POST, tasks, &token, Some(conflict_body))
++            .await
++            .0,
++        S::UNPROCESSABLE_ENTITY
++    );
++
 +    let current = running.send_replace(json!({"running":null,"queued":[]}));
 +    assert_eq!(call(app, M::GET, &task_path, &token, None).await.0, S::OK);
 +    for (method, path) in [
@@ -347,24 +402,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
  #[tokio::test]
  async fn console_session_db_codemode_channel_token_uses_requester_claim_for_scheduled_tasks() {
      let Some(fixture) = Fixture::new().await else {
-@@ -1695,16 +1842,6 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
-     .execute(&fixture.pool)
-     .await
-     .unwrap();
--    sqlx::query(
--        "INSERT INTO user_identities \
--            (user_id, provider, subject, team_id, created_at, updated_at) \
--         VALUES ($1, 'slack', 'U12345678', 'T01CRONHOME', now(), now())",
--    )
--    .bind(fixture.admin)
--    .execute(&fixture.pool)
--    .await
--    .unwrap();
--
-     let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
-         .with_console_db(fixture.pool.clone())
-         .with_console_write_db(fixture.pool.clone())
-@@ -1730,6 +1867,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+@@ -1764,6 +1955,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
      let token_for = |requester: Option<String>| {
          let mut claims = sandbox_claims("", "codemode", &channel_oid, now);
          claims["binding"] = json!("codemode");
@@ -373,7 +411,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
          claims["exp"] = json!(now + 900);
          claims["console_delegate"] = json!(false);
          if let Some(requester) = requester {
-@@ -1738,7 +1877,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+@@ -1772,7 +1965,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
          format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
      };
  
@@ -383,7 +421,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
      let home_auth = token_for(Some(oid("prn", home_requester)));
      let list_response = send(
          &app,
-@@ -1773,10 +1913,9 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+@@ -1807,10 +2001,9 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
          ),
      )
      .await;
@@ -396,17 +434,72 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
      let personal_body = json!({
          "data": {
              "name": "Personal reminder",
-@@ -1798,15 +1937,20 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+@@ -1832,79 +2025,20 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
          ),
      )
      .await;
 -    assert_eq!(personal_response.status(), StatusCode::CREATED);
+-
+-    // One-shot task via `run_at` (with timezone offset) sets `run_at` and
+-    // `next_run_at` and leaves `cron_expression` null; sending both returns 422.
+-    let future_run_at = (chrono::Utc::now() + chrono::Duration::hours(4))
+-        .format("%Y-%m-%dT%H:%M:%SZ")
+-        .to_string();
+-    let one_shot_body = json!({
+-        "data": {
+-            "name": "One-shot launch check",
+-            "prompt": "Check launch metrics",
+-            "run_at": future_run_at,
+-            "owner": "me",
+-        }
+-    });
+-    let one_shot_response = send(
+-        &app,
+-        request(
+-            Method::POST,
+-            "/api/v1/sandbox/scheduled_tasks",
+-            &[
+-                ("authorization", &home_auth),
+-                ("content-type", "application/json"),
+-            ],
+-            Body::from(one_shot_body.to_string()),
+-        ),
+-    )
+-    .await;
+-    assert_eq!(one_shot_response.status(), StatusCode::CREATED);
+-    let one_shot_json = json_body(one_shot_response).await;
+-    assert!(one_shot_json["data"]["cron_expression"].is_null());
+-    assert!(one_shot_json["data"]["run_at"].is_string());
+-    assert_eq!(
+-        one_shot_json["data"]["next_run_at"],
+-        one_shot_json["data"]["run_at"]
+-    );
+-    assert!(
+-        one_shot_json["data"]["schedule_label"]
+-            .as_str()
+-            .is_some_and(|label| label.starts_with("Once on "))
+-    );
 +    assert_eq!(personal_response.status(), StatusCode::FORBIDDEN);
  
--    // Missing requester, Slack Connect guest, and unknown requester are all 403.
--    for (case, requester) in [
--        ("missing requester", None),
--        ("guest requester", Some(oid("prn", guest_requester))),
+-    let conflict_body = json!({
+-        "data": {
+-            "name": "Conflicting schedule",
+-            "prompt": "Both schedules",
+-            "cron_expression": "0 9 * * *",
+-            "run_at": future_run_at,
+-            "owner": "me",
+-        }
+-    });
+-    let conflict_response = send(
+-        &app,
+-        request(
+-            Method::POST,
+-            "/api/v1/sandbox/scheduled_tasks",
+-            &[
+-                ("authorization", &home_auth),
+-                ("content-type", "application/json"),
+-            ],
+-            Body::from(conflict_body.to_string()),
 +    // An unknown signed subject fails authentication before authorization.
 +    for (case, requester, expected) in [
 +        ("missing requester", None, StatusCode::FORBIDDEN),
@@ -414,7 +507,15 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
 +            "guest requester",
 +            Some(oid("prn", guest_requester)),
 +            StatusCode::FORBIDDEN,
-+        ),
+         ),
+-    )
+-    .await;
+-    assert_eq!(conflict_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+-
+-    // Missing requester, Slack Connect guest, and unknown requester are all 403.
+-    for (case, requester) in [
+-        ("missing requester", None),
+-        ("guest requester", Some(oid("prn", guest_requester))),
          (
              "unknown requester",
              Some(oid("prn", home_requester + 1_000_000)),
@@ -422,7 +523,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
          ),
      ] {
          let auth = token_for(requester);
-@@ -1820,7 +1964,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+@@ -1918,7 +2052,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
              ),
          )
          .await;
@@ -431,24 +532,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
      }
  }
  
-@@ -3195,13 +3339,15 @@ impl Fixture {
-             "INSERT INTO principals \
-                 (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
-                  created_by_id, created_at, updated_at) \
--             VALUES ($1, 'Example', $2, '{}', 'U12345678', 'T0123456789', $3, $4, now(), now()) \
-+             VALUES ($1, 'Example', $2, '{}', $5, $6, $3, $4, now(), now()) \
-              RETURNING id",
-         )
-         .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
-         .bind(kind)
-         .bind(console_user)
-         .bind(self.admin)
-+        .bind(format!("U{:09}", console_user.unwrap_or_default()))
-+        .bind(format!("T{}", self.unique[..10].to_ascii_uppercase()))
-         .fetch_one(&self.pool)
-         .await
-         .unwrap()
-@@ -3269,6 +3415,18 @@ async fn console_session_db_shared_channel_turn_authors_skills_as_its_linked_req
+@@ -3377,6 +3511,15 @@ async fn console_session_db_shared_channel_turn_authors_skills_as_its_linked_req
      let channel = fixture.channel_sandbox().await;
      let c = &*channel.sandbox;
      let name = fixture.name("channel-authored");
@@ -461,13 +545,10 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
 +    .execute(&fixture.pool)
 +    .await
 +    .unwrap();
-+    for id in [member.id, other.id] {
-+        fixture.linked_principal("console_user", Some(id)).await;
-+    }
  
      // Without a requester the unowned channel principal cannot author.
      let (status, body) = call(
-@@ -3676,7 +3834,7 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+@@ -3775,7 +3918,7 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
          }})),
      )
      .await;
@@ -476,7 +557,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
  
      // Assigning a Slack Connect guest as requester is still forbidden.
      sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
-@@ -3772,11 +3930,13 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+@@ -3871,11 +4014,13 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
          StatusCode::NOT_FOUND
      );
  
@@ -492,7 +573,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
          claims["exp"] = json!(now + 900);
          if let Some(requester) = requester {
              claims["requester"] = json!(oid("prn", requester));
-@@ -3830,24 +3990,10 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+@@ -3929,24 +4074,10 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
          }})),
      )
      .await;
@@ -520,7 +601,7 @@ index d1e420a9fa0e2d147ce0ab29156f4d2588a6552f..17bd9d8efec7fe026b3f4532552cd0e4
      );
      assert_eq!(
          call(&app, Method::GET, &private_path, &cm_auth, None)
-@@ -3865,6 +4011,6 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
+@@ -3964,6 +4095,6 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
          )
          .await
          .0,
@@ -726,7 +807,7 @@ index a59f465b195e21f1ad4211b29cf30b3d7b4e544a..9c43c87fcc6f4b717cb1a65b79f7ee79
          .exec(&second, "return await tools.demo.context({})")
          .await;
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index c0982a91333f049ec0aa2bc8910a533bd33d8b70..afbe85df17dc55646d71f9a659520db2cdc62b51 100644
+index 5ce46e98ed969193962c285cfeebfa6aaa6f974b..19303cdd9ffa69789d7ea1d1eac4b964f2ba63cd 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -1229,6 +1229,8 @@ All four keys are required when `turn` is present. The signed thread key and exe
@@ -737,7 +818,7 @@ index c0982a91333f049ec0aa2bc8910a533bd33d8b70..afbe85df17dc55646d71f9a659520db2
 +
  ### Sandbox-delegated console access
  
- An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
+ An active admin Console user's default-bot 1:1 Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `user` principal linked to that active admin on a default-bot Slack DM turn. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 @@ -1621,7 +1623,7 @@ Console stores and validates `name`, `description`, and Markdown `instructions`
  
  ### Sandbox Operations

@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 98a13a034b273e56e33f746681fccd19543820ef..b165f2086fa2708e21ceb2874559baca30e08860 100644
+index d8b4b7f9d51e0468965445cc816ddd291a0a23c5..e6097a5dc9606694046c0c785f7f7ec2193888ac 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
-@@ -1363,6 +1363,16 @@ struct SandboxArgs {
+@@ -1364,6 +1364,16 @@ struct SandboxArgs {
          env = "WORKFLOW_DISCOVERY_PASSTHROUGH_ENV"
      )]
      discovery_passthrough_env: Option<String>,
@@ -19,7 +19,7 @@ index 98a13a034b273e56e33f746681fccd19543820ef..b165f2086fa2708e21ceb2874559baca
      /// Operator-supplied sandbox env as a JSON list of `{"name","value"}`
      /// objects — the chart renders `sandbox.extraEnv` into this (the same
      /// contract as the Python control plane's `KUBERNETES_SANDBOX_EXTRA_ENV`).
-@@ -2035,7 +2045,7 @@ impl SandboxArgs {
+@@ -2036,7 +2046,7 @@ impl SandboxArgs {
              envs.push(("TOOLS_OVERLAY_PATH".to_owned(), value));
          }
  
@@ -28,7 +28,7 @@ index 98a13a034b273e56e33f746681fccd19543820ef..b165f2086fa2708e21ceb2874559baca
              if let Ok(value) = env::var(name) {
                  if let Some((_, existing_value)) = envs
                      .iter_mut()
-@@ -2099,6 +2109,17 @@ impl SandboxArgs {
+@@ -2100,6 +2110,17 @@ impl SandboxArgs {
              .filter(|name| !name.is_empty())
      }
  
@@ -46,7 +46,7 @@ index 98a13a034b273e56e33f746681fccd19543820ef..b165f2086fa2708e21ceb2874559baca
      fn discover_tool_proxy_fragment(
          &self,
      ) -> Result<Option<DiscoveredToolProxyFragment>, ServerError> {
-@@ -4254,6 +4275,214 @@ mod tests {
+@@ -4334,6 +4355,214 @@ mod tests {
          );
      }
  

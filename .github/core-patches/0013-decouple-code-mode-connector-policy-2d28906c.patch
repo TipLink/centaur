@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
-index 36784f3430f4d08827b7e6d3ade35aa80ae4206c..45d9b580708b6bade549e25f29a3a61a9235d0a8 100644
+index e3edac9015b33c1c47c249276fc8b2d7447064c9..5ff8f1328c553f6d3ed90a48ce21f07fa0138fd0 100644
 --- a/crates/centaur-api-server/src/args.rs
 +++ b/crates/centaur-api-server/src/args.rs
-@@ -4175,6 +4175,7 @@ mod tests {
+@@ -4255,6 +4255,7 @@ mod tests {
                  {"name":"OTEL_SERVICE_NAME","value":"codex"},
                  {"name":"CODEX_AUTH_MODE","value":"chatgpt"},
                  {"name":" TOOL_ALLOWLIST ","value":123},
@@ -10,7 +10,7 @@ index 36784f3430f4d08827b7e6d3ade35aa80ae4206c..45d9b580708b6bade549e25f29a3a61a
                  {"name":"NULL_VALUE"},
                  {"name":"  ","value":"skipped"},
                  {"name":"BAD=NAME","value":"skipped"}
-@@ -4198,6 +4199,7 @@ mod tests {
+@@ -4278,6 +4279,7 @@ mod tests {
          assert_eq!(value("CODEX_AUTH_MODE"), Some("chatgpt"));
          // Names are trimmed and non-string values use their JSON representation.
          assert_eq!(value("TOOL_ALLOWLIST"), Some("123"));
@@ -99,7 +99,7 @@ index 0848303e7a9e10af9b235a0aabb0fcc2f21c1114..a99b8b122435afa24b6ec413e3ebaf96
  
      fn text(outcome: &McpToolCallOutcome) -> &str {
 diff --git a/crates/centaur-codemode-protocol/src/token.rs b/crates/centaur-codemode-protocol/src/token.rs
-index a1d3fcb90d980eacfbcf04832014059f8a928eb4..18b848cd749b3446836cc1e8782b2c62a04136ce 100644
+index b0e6275657c749283378e8d7501cf06baf2317bc..0654d37c7e70a3564581d112f1d3d0620fbf5f57 100644
 --- a/crates/centaur-codemode-protocol/src/token.rs
 +++ b/crates/centaur-codemode-protocol/src/token.rs
 @@ -9,6 +9,7 @@
@@ -1156,7 +1156,7 @@ index 1d7c1ce65f472cc5647d0713961acf7d95bf1923..b844260847b7096a49844990d218dafa
  
      fn observation(
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f14835ca5b8a 100644
+index 2a9d6609649e2675c2088a7ce830f12573fe1920..dee0fdeec1115ddf569e83cf03e50a3ce93ccf89 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -603,11 +603,7 @@ pub struct InterruptExecutionOutcome {
@@ -1241,7 +1241,7 @@ index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f148
  fn unix_now_secs() -> i64 {
      std::time::SystemTime::now()
          .duration_since(std::time::UNIX_EPOCH)
-@@ -8580,6 +8556,10 @@ mod tests {
+@@ -8586,6 +8562,10 @@ mod tests {
      /// A runtime whose store is a lazy pool: it never connects, so tests that
      /// exercise only brain paths work without Postgres.
      fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
@@ -1252,7 +1252,7 @@ index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f148
          let pool =
              sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
                  .expect("create lazy pool");
-@@ -8590,7 +8570,7 @@ mod tests {
+@@ -8596,7 +8576,7 @@ mod tests {
                      SandboxStatus::Running,
                      Vec::new(),
                  )),
@@ -1261,7 +1261,7 @@ index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f148
              ),
              crate::adoption_tests::AdmissionProbeRegistrar,
          )
-@@ -8748,9 +8728,13 @@ mod tests {
+@@ -8754,9 +8734,13 @@ mod tests {
          );
  
          let (private, public) = testing::pair();
@@ -1278,7 +1278,7 @@ index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f148
          let execution = runtime
              .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
              .await
-@@ -8763,6 +8747,7 @@ mod tests {
+@@ -8769,6 +8753,7 @@ mod tests {
              .unwrap()
              .verify(token)
              .expect("the token verifies with the public key");
@@ -1286,7 +1286,7 @@ index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f148
          assert_eq!(claims.sub, "prn_test");
          assert_eq!(claims.thread_key, thread_key.as_str());
          assert_eq!(claims.execution_id, execution.execution_id);
-@@ -9350,23 +9335,6 @@ mod tests {
+@@ -9356,23 +9341,6 @@ mod tests {
          assert_eq!(override_exec.metadata["reasoning"], json!("low"));
      }
  
@@ -1310,7 +1310,7 @@ index b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce..e1ef953ebc7074b55d95b0182155f148
      #[tokio::test]
      async fn nanocode_execute_rejects_input_that_is_not_one_line() {
          let fake_brain = crate::fake_brain::FakeBrain::start().await;
-@@ -9865,8 +9833,8 @@ mod tests {
+@@ -9871,8 +9839,8 @@ mod tests {
  
          let filter = tool_host_tool_filter_from_spec(spec, &capabilities);
  

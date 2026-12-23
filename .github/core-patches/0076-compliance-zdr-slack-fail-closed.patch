@@ -95,12 +95,12 @@ index f6ad3feb3776cc930fa991035842763167ebec2b..aca14f0bb354df2f6288352ba0fcbf81
 +that public channels the bot belongs to would otherwise grant. Uploads,
 +downloads, history, and reactions then need explicit channel grants.
 diff --git a/services/slackbotv2/src/bot-registry.ts b/services/slackbotv2/src/bot-registry.ts
-index 46681539b18fe513fbc8fac935a1a3f9424b7c84..79bd69f212159a662c31453a37271951c4d067c5 100644
+index 64cd0ec92c59164b49cbd0f40b7c3ab01d644b2f..88585fd748b1702f5f5fa6474712c12a62718421 100644
 --- a/services/slackbotv2/src/bot-registry.ts
 +++ b/services/slackbotv2/src/bot-registry.ts
-@@ -119,7 +119,9 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
-           autoJoinCreatedChannels: false,
-           proactivity: undefined,
+@@ -121,7 +121,9 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
+             ? { ...baseOptions.proactivity, rules: undefined }
+             : undefined,
            state: undefined,
 -          stateKeyPrefix: prefix
 +          stateKeyPrefix: prefix,
@@ -418,7 +418,7 @@ index 92b45529cbda0f4cb1430d3d102fa8387d993632..f40321d949163c007f56049bf8ca3741
    return withSlackApiTimeout(options, 'fetch Slack attachment', () =>
      attachment.fetchData?.() ?? Promise.resolve(undefined)
 diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
-index f3aa8f8c6242044dad971b4a8e3148781888fb6a..e0b79934eca45d819d710301f7c29fab29b89700 100644
+index 93996c8c0e702573878c2b4cb6374f103aad5f11..5845adb3270c2063e86e100ac72f910a9275738e 100644
 --- a/services/slackbotv2/src/slack-events.ts
 +++ b/services/slackbotv2/src/slack-events.ts
 @@ -3,7 +3,13 @@ import { isBotAuthoredSlackEvent } from './slack-user'
@@ -455,7 +455,7 @@ index f3aa8f8c6242044dad971b4a8e3148781888fb6a..e0b79934eca45d819d710301f7c29fab
      logger.warn('slackbotv2_channel_user_denied', { type: payload.type })
      return false
    }
-@@ -155,8 +170,14 @@ export async function isAllowedSlackMessage(
+@@ -168,8 +183,14 @@ export async function isAllowedSlackMessage(
  ): Promise<boolean> {
    const channel = message.threadId.match(/(?:^|:)([CGD][A-Z0-9]+)(?::|$)/)?.[1]
    const messageRaw = isJsonObject(message.raw) ? message.raw : {}
@@ -623,7 +623,7 @@ index b19aac34ccbf50eedc169829cefccb9f5afc8cab..1c0cf647eec3b7a850ed686fdec54ceb
 +  })
 +})
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index e26205b725a79ea047bbec724a57b980cfbd40cd..4d1822e7fa5262882c5c48a869677dabaa30635b 100644
+index b36530af1c8fdffb9e46e53816a23024a0d51b12..855392d2c05c2aa5cbc7f88f54f7ebbb62e2c654 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -47,6 +47,7 @@ const BOT_USER_ID = 'U000000001'

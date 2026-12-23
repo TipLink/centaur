@@ -1,8 +1,8 @@
 diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
-index 2cd749a904d19c94c8450741c7c4aaf30368ef33..11542b9aac6c471d96b5c20db61c964d5b8992bd 100644
+index b44d0956408ef2506ce9f5a71e0167b510e8de87..a985874008bf7b382d1227849a119e7d0f005a53 100644
 --- a/contrib/chart/values.yaml
 +++ b/contrib/chart/values.yaml
-@@ -124,8 +124,8 @@ console:
+@@ -141,8 +141,8 @@ console:
    # Break-glass email/password login. Disable when console is reachable from
    # the public internet and SSO is configured.
    passwordLoginEnabled: true
@@ -13,7 +13,7 @@ index 2cd749a904d19c94c8450741c7c4aaf30368ef33..11542b9aac6c471d96b5c20db61c964d
    ssoEmailDomains: []
    database:
      # Logical DB the Console handlers use. The bundled Postgres creates it when
-@@ -614,6 +614,9 @@ brain:
+@@ -641,6 +641,9 @@ brain:
    # `gemini-4-hydrogen`, `antigravity/<model>`).
    # For Gemini models, supply Google credentials (e.g. `GEMINI_API_KEY`,
    # `GOOGLE_GENAI_USE_VERTEXAI`, or `AGY_LLM_GATEWAY_URL`) via `brain.extraEnv`.
@@ -225,7 +225,7 @@ index 080d69f4b43977e39b9e1ec0fa5502898d73e009..3ebc02fc3e30342b0c17b612854f38e7
  /// Unset means enabled; otherwise the strict boolean cast, so an explicitly
  /// empty value is `None` (falsy, and `null` in `/me`) rather than `false`.
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index a791b30fd1750d263592c4d8b321d8617a23acae..46fff8a166a35524a65af845d3a305f31f30cac9 100644
+index 72d2857e5f9c3bebe3774a903057183d52c88d65..46fff8a166a35524a65af845d3a305f31f30cac9 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -222,7 +222,12 @@ mod tests {
@@ -256,7 +256,7 @@ index a791b30fd1750d263592c4d8b321d8617a23acae..46fff8a166a35524a65af845d3a305f3
 -        let personal: i64 = sqlx::query_scalar(
 +        let service: i64 = sqlx::query_scalar(
              "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
--             VALUES ('console_user', $1, $2, now(), now()) RETURNING id",
+-             VALUES ('user', $1, $2, now(), now()) RETURNING id",
 +             VALUES ('workflow', $1, $2, now(), now()) RETURNING id",
          )
          .bind(uuid::Uuid::new_v4().to_string())
@@ -354,7 +354,7 @@ index a791b30fd1750d263592c4d8b321d8617a23acae..46fff8a166a35524a65af845d3a305f3
          let response = app
              .oneshot(
 diff --git a/crates/centaur-api-server/src/mcp.rs b/crates/centaur-api-server/src/mcp.rs
-index cd3a5975371acd5cfd2c460462dc7589ed1ca373..a0e718bf9f979fe77d5437bf2c83e96006a13541 100644
+index cd3a5975371acd5cfd2c460462dc7589ed1ca373..bb47d7000c64f2025b8ea3acd216747e4d4a4e70 100644
 --- a/crates/centaur-api-server/src/mcp.rs
 +++ b/crates/centaur-api-server/src/mcp.rs
 @@ -93,6 +93,7 @@ struct McpToolCallOutcome {
@@ -433,7 +433,7 @@ index cd3a5975371acd5cfd2c460462dc7589ed1ca373..a0e718bf9f979fe77d5437bf2c83e960
 +            .fetch_one(&pool).await.unwrap();
 +            let principal: i64 = sqlx::query_scalar(
 +                "INSERT INTO principals(kind, console_user_id, created_by_id, created_at, updated_at) \
-+                 VALUES ('console_user', $1, $1, now(), now()) RETURNING id",
++                 VALUES ('user', $1, $1, now(), now()) RETURNING id",
 +            )
 +            .bind(user).fetch_one(&pool).await.unwrap();
 +            let state = AppState::unready(crate::auth::ApiAuthConfig::testing("test-secret"))
@@ -494,7 +494,7 @@ index cd3a5975371acd5cfd2c460462dc7589ed1ca373..a0e718bf9f979fe77d5437bf2c83e960
              principal_id: "prn_test".to_owned(),
              console_user_email: None,
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index cac8b76d1698ab4a4e53f0b7dd58b1af33df5a59..9f2441ddb86652231f2630f4d38c84d8c3be9c71 100644
+index 0fdc10494c57e4aec9be8e1ffaaff4a169de84d8..5cf56ca8b367e955b8d1f5444197113da87b5498 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -945,6 +945,11 @@ async fn append_messages(
@@ -1394,7 +1394,7 @@ index 0000000000000000000000000000000000000000..facd756445aee3c514610a62a6eb3275
 +    }
 +}
 diff --git a/crates/centaur-console-db/src/api_clients.rs b/crates/centaur-console-db/src/api_clients.rs
-index 1f59fe5f5bee1f011310593a316db9b7ddd46159..9c740bed9f5cf5518417d6263d5811cfc10b8f69 100644
+index 1f59fe5f5bee1f011310593a316db9b7ddd46159..ff2987110508ee0eec5bd9d880b12f09b88ad312 100644
 --- a/crates/centaur-console-db/src/api_clients.rs
 +++ b/crates/centaur-console-db/src/api_clients.rs
 @@ -46,6 +46,7 @@ pub async fn api_client_channel_principal(
@@ -1405,7 +1405,7 @@ index 1f59fe5f5bee1f011310593a316db9b7ddd46159..9c740bed9f5cf5518417d6263d5811cf
             AND p.kind = 'slack_channel' AND p.foreign_id = $3",
      )
      .bind(team)
-@@ -97,6 +98,17 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
+@@ -97,6 +98,18 @@ pub async fn find_api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClient>
      }))
  }
  
@@ -1413,6 +1413,7 @@ index 1f59fe5f5bee1f011310593a316db9b7ddd46159..9c740bed9f5cf5518417d6263d5811cf
 +// selection time so old links and later principal edits cannot grant access.
 +pub(crate) const PERSONAL_KINDS: &[&str] = &[
 +    "console_user",
++    "external_slack_user",
 +    "user",
 +    "slack_user",
 +    "slack_dm",
@@ -1423,7 +1424,7 @@ index 1f59fe5f5bee1f011310593a316db9b7ddd46159..9c740bed9f5cf5518417d6263d5811cf
  /// The principals `api_client_id` may run sessions as.
  pub async fn api_client_principals(
      pool: &PgPool,
-@@ -105,9 +117,10 @@ pub async fn api_client_principals(
+@@ -105,9 +118,10 @@ pub async fn api_client_principals(
      let rows = sqlx::query(
          "SELECT p.id, p.foreign_id, l.\"default\" \
           FROM api_client_principals l JOIN principals p ON p.id = l.principal_id \
@@ -1502,10 +1503,10 @@ index c121f2273c8435d4c3fe6b24e48d36490e301cd7..4b5ada21264b9c422556d60da5c9247a
  
  async fn api_client_links(
 diff --git a/crates/centaur-console-db/src/areas/auth_pages.rs b/crates/centaur-console-db/src/areas/auth_pages.rs
-index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..020f2e848139ec4a8ec7321d7bbb55d17bb88f4b 100644
+index 306b312262a1f9b0c67828d3834108d09af134a0..acb0139a5faaa593aba407bf81a58a6b2f987b21 100644
 --- a/crates/centaur-console-db/src/areas/auth_pages.rs
 +++ b/crates/centaur-console-db/src/areas/auth_pages.rs
-@@ -90,6 +90,24 @@ pub struct SsoIdentity {
+@@ -85,6 +85,24 @@ pub struct SsoIdentity {
      pub team_id: Option<String>,
  }
  
@@ -1519,7 +1520,7 @@ index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..020f2e848139ec4a8ec7321d7bbb55d1
 +    };
 +    Ok(sqlx::query_scalar(
 +        "SELECT EXISTS (SELECT 1 FROM principals p JOIN users u ON u.id=p.console_user_id \
-+            WHERE p.id=$1 AND p.kind='console_user' AND u.id=$2 AND u.status='active')",
++            WHERE p.id=$1 AND p.kind='user' AND u.id=$2 AND u.status='active')",
 +    )
 +    .bind(principal_id)
 +    .bind(user_id)
@@ -1530,7 +1531,7 @@ index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..020f2e848139ec4a8ec7321d7bbb55d1
  /// `User.link_or_provision`: resolve the identity to a console user, linking a
  /// verified email to an existing account or creating an active user. A pending
  /// user is activated on login; a disabled user is never re-enabled.
-@@ -99,6 +117,11 @@ pub async fn link_or_provision_user(
+@@ -94,6 +112,11 @@ pub async fn link_or_provision_user(
      identity: &SsoIdentity,
      bootstrap_admin: bool,
  ) -> Result<ConsoleUser> {
@@ -1542,7 +1543,7 @@ index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..020f2e848139ec4a8ec7321d7bbb55d1
      let email = identity
          .email
          .as_deref()
-@@ -174,19 +197,10 @@ pub async fn link_or_provision_user(
+@@ -204,19 +227,10 @@ pub async fn link_or_provision_user(
          if email_value.eq_ignore_ascii_case(crate::SYSTEM_USER_EMAIL) {
              return Err(crate::Error::InvalidData("Email is reserved".to_owned()));
          }
@@ -1567,19 +1568,19 @@ index 3c05fb3f9be601956e3541bb9cd7e62fd14f3d36..020f2e848139ec4a8ec7321d7bbb55d1
              Some(user_id) => user_id,
              None => {
 diff --git a/crates/centaur-console-db/tests/admin.rs b/crates/centaur-console-db/tests/admin.rs
-index c9f22b1221185cd3ab05690ca6798bf702ecf2fc..740cce8d5c7535e0493f5eb099838ec9f2c06b4a 100644
+index 1dc171953993b5f946c8b063953ee25b5039235b..7171af54559bb17e21aa711033ff109365360391 100644
 --- a/crates/centaur-console-db/tests/admin.rs
 +++ b/crates/centaur-console-db/tests/admin.rs
 @@ -63,7 +63,7 @@ impl Fixture {
      async fn principal(&self, label: &str) -> i64 {
          sqlx::query_scalar(
              "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
--             VALUES ($1, 'Example', 'slack_dm', '{}', $2, now(), now()) RETURNING id",
+-             VALUES ($1, 'Example', 'unknown', '{}', $2, now(), now()) RETURNING id",
 +             VALUES ($1, 'Example', 'workflow', '{}', $2, now(), now()) RETURNING id",
          )
          .bind(self.name(label))
          .bind(self.admin)
-@@ -151,6 +151,85 @@ async fn users_read_and_every_action_follow_the_rails_writes() {
+@@ -151,6 +151,84 @@ async fn users_read_and_every_action_follow_the_rails_writes() {
      );
  }
  
@@ -1621,15 +1622,14 @@ index c9f22b1221185cd3ab05690ca6798bf702ecf2fc..740cce8d5c7535e0493f5eb099838ec9
 +    .await
 +    .unwrap();
 +    for kind in [
-+        "slack_dm",
++        "external_slack_user",
 +        "github_user",
 +        "teams_user",
-+        "console_user",
 +        "slack_user",
 +        "user",
 +    ] {
 +        let principal = fixture.principal(kind).await;
-+        sqlx::query("UPDATE principals SET kind=$1 WHERE id=$2")
++        sqlx::query("UPDATE principals SET kind=$1, console_user_id=CASE WHEN $1='user' THEN created_by_id END, foreign_id=CASE WHEN $1<>'user' THEN foreign_id END WHERE id=$2")
 +            .bind(kind)
 +            .bind(principal)
 +            .execute(pool)
@@ -1666,7 +1666,7 @@ index c9f22b1221185cd3ab05690ca6798bf702ecf2fc..740cce8d5c7535e0493f5eb099838ec9
  async fn api_clients_round_trip_through_the_shared_helpers() {
      let Some(fixture) = Fixture::new().await else {
 diff --git a/crates/centaur-console-db/tests/console_schema.rs b/crates/centaur-console-db/tests/console_schema.rs
-index d1c336ee5ca30a511ccb7ba56408fb65907a1b22..f300518e26e9375867ceb4bf7656c215ce2dd2e3 100644
+index 473f677f08f86b912a95f048818e3e27bc1eb4e9..d4cb46c78125cbebea2cd8dca88c5bfb824d0f91 100644
 --- a/crates/centaur-console-db/tests/console_schema.rs
 +++ b/crates/centaur-console-db/tests/console_schema.rs
 @@ -364,6 +364,14 @@ async fn reads_api_clients_and_their_principals() {
@@ -1744,7 +1744,7 @@ index efb3bf85010120ee133c35cc24092ef9332b095c..65238b44cce9580577d8c2ce9ea081f2
  pub fn public_user_message_metadata(fields: &Value) -> serde_json::Map<String, Value> {
      [
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 91887e92a5f3c0b4f2bdfb4d2116ab4d5a277acb..77688b581c91b9a68a28c086718d0cfb8079969b 100644
+index 3cc72f00b35bfea910722c7c6f9e8a635f71bb96..63c2ae0f0b9d154e67776da7882365d29e7e4c15 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -64,6 +64,19 @@ pub enum BrainError {
@@ -1806,10 +1806,10 @@ index 91887e92a5f3c0b4f2bdfb4d2116ab4d5a277acb..77688b581c91b9a68a28c086718d0cfb
              interrupted,
              TurnInterrupt {
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dce5e39c37 100644
+index ebe27b3a5fbe5239edd9ca3d26206e6176b5b677..cb8c68420e7dc615063ffcc7e16b2848401087f4 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
-@@ -3219,8 +3219,15 @@ impl SessionRuntime {
+@@ -3214,8 +3214,15 @@ impl SessionRuntime {
          brain: &BrainClient,
          thread_key: &ThreadKey,
          reason: &str,
@@ -1826,7 +1826,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
          Ok(InterruptExecutionOutcome {
              interrupted: interrupted.interrupted,
              execution_id: interrupted.request_id,
-@@ -3233,12 +3240,12 @@ impl SessionRuntime {
+@@ -3228,12 +3235,12 @@ impl SessionRuntime {
          &self,
          thread_key: &ThreadKey,
          mut metadata: impl Iterator<Item = &'a Value>,
@@ -1841,7 +1841,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
                  .any(|key| first.get(key) != other.get(key))
          }) {
              return Err(());
-@@ -3246,7 +3253,12 @@ impl SessionRuntime {
+@@ -3241,7 +3248,12 @@ impl SessionRuntime {
          self.iron_control
              .register_requester(thread_key.as_str(), Some(first), false)
              .await
@@ -1855,7 +1855,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
              .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
      }
  
-@@ -3290,7 +3302,7 @@ impl SessionRuntime {
+@@ -3285,7 +3297,7 @@ impl SessionRuntime {
                  execution_id: None,
              };
          };
@@ -1864,7 +1864,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
              return SteeringOutcome {
                  status: SteeringStatus::NotDelivered,
                  execution_id: Some(active_request_id),
-@@ -3328,6 +3340,9 @@ impl SessionRuntime {
+@@ -3323,6 +3335,9 @@ impl SessionRuntime {
                  .and_then(|trace| trace.remove("metadata"))
                  .unwrap_or_default();
              let mut public = centaur_session_core::public_user_message_metadata(&fields);
@@ -1874,7 +1874,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
              if let Some(id) = &requester {
                  public.insert("principal_id".into(), json!(id));
              }
-@@ -3364,6 +3379,12 @@ impl SessionRuntime {
+@@ -3359,6 +3374,12 @@ impl SessionRuntime {
                      execution_id = submitted.request_id;
                  }
                  Err(error) => {
@@ -1887,7 +1887,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
                      let status = if error.is_rejected() {
                          SteeringStatus::NotDelivered
                      } else {
-@@ -3583,7 +3604,18 @@ impl SessionRuntime {
+@@ -3578,7 +3599,18 @@ impl SessionRuntime {
              .steer_requester(thread_key, std::iter::once(&execution.metadata))
              .await;
          let incoming = self.steer_requester(thread_key, metadata).await;
@@ -1907,7 +1907,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
              return failed(SteeringStatus::NotDelivered, &execution.execution_id);
          }
          let input_lines = match self.persona_model(session) {
-@@ -3661,10 +3693,13 @@ impl SessionRuntime {
+@@ -3656,10 +3688,13 @@ impl SessionRuntime {
          &self,
          thread_key: &ThreadKey,
          reason: &str,
@@ -1922,7 +1922,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
          }
          let Some(execution) = self.store.active_execution_for_thread(thread_key).await? else {
              return Ok(InterruptExecutionOutcome {
-@@ -3672,6 +3707,11 @@ impl SessionRuntime {
+@@ -3667,6 +3702,11 @@ impl SessionRuntime {
                  execution_id: None,
              });
          };
@@ -1934,7 +1934,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
  
          let execution_span = self
              .execution_spans
-@@ -3712,6 +3752,7 @@ impl SessionRuntime {
+@@ -3707,6 +3747,7 @@ impl SessionRuntime {
                      "execution_id": execution.execution_id,
                      "thread_key": thread_key.as_str(),
                      "reason": reason,
@@ -1942,7 +1942,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
                  }),
              )
              .await?;
-@@ -8614,7 +8655,7 @@ pub enum SessionRuntimeError {
+@@ -8615,7 +8656,7 @@ pub enum SessionRuntimeError {
      SystemPrompt(String),
      #[error(transparent)]
      UserInput(#[from] UserInputError),
@@ -1951,7 +1951,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
      ForeignRequester,
      #[error("control plane is shutting down")]
      ShuttingDown,
-@@ -9521,7 +9562,7 @@ mod tests {
+@@ -9522,7 +9563,7 @@ mod tests {
  
          // Nothing running: the existing response shape, with no execution.
          let idle = runtime
@@ -1960,7 +1960,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
              .await
              .expect("interrupt idle thread");
          assert!(!idle.interrupted);
-@@ -9532,7 +9573,7 @@ mod tests {
+@@ -9533,7 +9574,7 @@ mod tests {
              "request_id": "exe_running",
          }));
          let outcome = runtime
@@ -1969,7 +1969,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
              .await
              .expect("interrupt running thread");
          assert!(outcome.interrupted);
-@@ -9708,6 +9749,41 @@ mod tests {
+@@ -9709,6 +9750,41 @@ mod tests {
          );
      }
  
@@ -2011,7 +2011,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
      #[tokio::test]
      async fn nanocode_steer_without_a_running_turn_is_not_submitted() {
          for thread_status in [
-@@ -12747,7 +12823,7 @@ mod adoption_tests {
+@@ -12748,7 +12824,7 @@ mod adoption_tests {
                  &thread_key,
                  ExecuteSessionInput {
                      idempotency_key: None,
@@ -2020,7 +2020,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
                      input_lines: vec![
                          r#"{"type":"user","model":"explicit","provider":"amazon-bedrock","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
                              .to_owned(),
-@@ -12779,7 +12855,7 @@ mod adoption_tests {
+@@ -12780,7 +12856,7 @@ mod adoption_tests {
                      client_message_id: Some("steer".to_owned()),
                      role: MessageRole::User,
                      parts: vec![json!({"type": "text", "text": "also this"})],
@@ -2029,7 +2029,7 @@ index 2b5996d49b55b300982d1c2e1797515897cd495a..94d87bf9ee9172129bbbd10f9f0686dc
                  }],
              )
              .await
-@@ -14052,6 +14128,69 @@ mod adoption_tests {
+@@ -14053,6 +14129,69 @@ mod adoption_tests {
              .expect("execute session")
      }
  
@@ -2199,7 +2199,7 @@ index 6dd2bd83ad61ad3bff14fcd23f46b1e0f1798f7f..4b811f8ebbf81203ac413dd5ac81c40d
  | `CENTAUR_CONSOLE_BOOTSTRAP_ADMINS`       | no       | Comma- or whitespace-separated email allowlist. Matching users become active admins on first SSO login. Other accepted SSO users become active non-admin operators and land on the console directly. |
  
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index afbe85df17dc55646d71f9a659520db2cdc62b51..543128dd3513d296a4b0d3bf890c6ca3ebd0235f 100644
+index 19303cdd9ffa69789d7ea1d1eac4b964f2ba63cd..aac0ae17fe69777b8a1a0ceca1694e62a1ca3a34 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -2273,7 +2273,9 @@ distinct linked SSO providers, sorted (empty for password-only accounts).
@@ -2208,7 +2208,7 @@ index afbe85df17dc55646d71f9a659520db2cdc62b51..543128dd3513d296a4b0d3bf890c6ca3
  Machine callers of the api-rs session API, such as eval runners. Each client
 -runs sessions as one of its attached principals. Admin-only. While `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` is off, every endpoint
 +runs sessions as one of its attached principals. Personal principals
-+(`console_user`, `user`, `slack_user`, `slack_dm`, `github_user`, `teams_user`) cannot be attached or selected.
++(`console_user`, `user`, `external_slack_user`, `slack_user`, `slack_dm`, `github_user`, `teams_user`) cannot be attached or selected.
 +Admin-only. While `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` is off, every endpoint
  returns `404` `{"error":{"message":"not found"}}` before authentication, so the
  feature is not advertised. Clients are addressed by `acl_…` oid (the client

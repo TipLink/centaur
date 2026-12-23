@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/Cargo.toml b/crates/centaur-api-server/Cargo.toml
-index 7f2473c4c54158f07a9f15db95c055ac8e7dfad3..f781aa706d4ac51cec44aa10d5465c2274b0d7b5 100644
+index d93482963b9704a2d8661ed60cfbffff8a7ac5ff..788a01f59a74532a2483c011b01004eabb9b7ca2 100644
 --- a/crates/centaur-api-server/Cargo.toml
 +++ b/crates/centaur-api-server/Cargo.toml
-@@ -61,6 +61,7 @@ urlencoding.workspace = true
+@@ -62,6 +62,7 @@ urlencoding.workspace = true
  uuid.workspace = true
  
  [dev-dependencies]
@@ -11,7 +11,7 @@ index 7f2473c4c54158f07a9f15db95c055ac8e7dfad3..f781aa706d4ac51cec44aa10d5465c22
  tower.workspace = true
  
 diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
-index 584a45967df8c474fa211e1d5939e50b5117c5af..fa1587d33dfef4a111e759cbdbdc7375a9eb230f 100644
+index 37dad61a979d012867285373a23a5fb0d5d14fe1..9655ed0bec5d7b6f7ff90577009d7c2e9a34bdad 100644
 --- a/crates/centaur-api-server/src/console/areas/automation.rs
 +++ b/crates/centaur-api-server/src/console/areas/automation.rs
 @@ -43,7 +43,7 @@ use crate::{
@@ -23,7 +23,7 @@ index 584a45967df8c474fa211e1d5939e50b5117c5af..fa1587d33dfef4a111e759cbdbdc7375
      },
  };
  
-@@ -816,18 +816,7 @@ async fn channel_requester(
+@@ -834,18 +834,7 @@ async fn channel_requester(
      pool: &sqlx::PgPool,
      context: &SandboxContext,
  ) -> Result<Option<Principal>, ApiError> {
@@ -42,8 +42,8 @@ index 584a45967df8c474fa211e1d5939e50b5117c5af..fa1587d33dfef4a111e759cbdbdc7375
 +    let Some(requester) = context.requester(pool).await? else {
          return Ok(None);
      };
-     if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
-@@ -2991,8 +2980,18 @@ struct CapabilitiesPayload<'a> {
+     // External Slack Connect guests are `external_slack_user`; only home-workspace
+@@ -2992,8 +2981,18 @@ struct CapabilitiesPayload<'a> {
      sandbox_workflows_write_enabled: bool,
  }
  
@@ -62,7 +62,7 @@ index 584a45967df8c474fa211e1d5939e50b5117c5af..fa1587d33dfef4a111e759cbdbdc7375
      sandbox_id: &'a str,
      proxy_id: String,
      principal_id: String,
-@@ -3027,7 +3026,22 @@ async fn sandbox_permissions_show(
+@@ -3028,7 +3027,22 @@ async fn sandbox_permissions_show(
          ));
      };
      let record = &permissions.principal;
@@ -75,7 +75,7 @@ index 584a45967df8c474fa211e1d5939e50b5117c5af..fa1587d33dfef4a111e759cbdbdc7375
 +            thread_key,
 +            execution_id,
 +            active: context.turn_active(&state).await,
-+            requester: context.attested_requester(),
++            requester: context.attested_requester(&pool).await?,
 +        })
 +    } else {
 +        None
@@ -161,12 +161,12 @@ index 7027737f43caf02c1b389406cdf8f77cd3247675..6dfe56d65ce955f497d5dfe895060bcf
      request.extensions_mut().insert(caller);
      next.run(request).await
 diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
-index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46224b6714 100644
+index 5c4f3b638de9355bfe6a2f1e07feef43bfca54a2..217baa7d5343c824b92b56bcbb6237196f220cf4 100644
 --- a/crates/centaur-api-server/src/console/sandbox.rs
 +++ b/crates/centaur-api-server/src/console/sandbox.rs
 @@ -30,6 +30,7 @@ use centaur_console_db::{
      ConsoleProxy, ConsoleUser, ConsoleUserStatus, Principal, decode_oid, find_console_proxy,
-     find_console_user, find_principal, oid, slack_bot_home_team,
+     find_console_user, find_principal, oid,
  };
 +use centaur_session_core::ThreadKey;
  use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
@@ -224,7 +224,7 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
  /// What a successfully authenticated sandbox request carries to its handler.
  #[derive(Clone, Debug)]
  pub(crate) struct SandboxBinding {
-@@ -159,9 +188,46 @@ pub(crate) struct SandboxBinding {
+@@ -159,9 +188,56 @@ pub(crate) struct SandboxBinding {
      /// token.
      pub(crate) proxy: Option<ConsoleProxy>,
      pub(crate) claims: SandboxClaims,
@@ -247,12 +247,22 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
 +        }
 +    }
 +
-+    pub(crate) fn attested_requester(&self) -> Option<TurnRequester> {
-+        self.requester.as_ref().map(|principal| TurnRequester {
++    pub(crate) async fn attested_requester(
++        &self,
++        pool: &sqlx::PgPool,
++    ) -> Result<Option<TurnRequester>, ApiError> {
++        let Some(principal) = self.requester.as_ref() else {
++            return Ok(None);
++        };
++        let (slack_user_id, slack_team_id) = principal
++            .slack_identity(pool)
++            .await
++            .map_err(|error| ApiError::Internal(error.to_string()))?;
++        Ok(Some(TurnRequester {
 +            principal_id: oid("prn", principal.id),
-+            slack_user_id: principal.slack_user_id.clone(),
-+            slack_team_id: principal.slack_team_id.clone(),
-+        })
++            slack_user_id,
++            slack_team_id,
++        }))
 +    }
 +
 +    pub(crate) async fn turn_active(&self, state: &crate::AppState) -> bool {
@@ -271,7 +281,7 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
      /// The Console principal this credential acts for.
      pub(crate) fn principal_id(&self) -> Option<i64> {
          match &self.proxy {
-@@ -223,23 +289,31 @@ pub(crate) async fn authenticate_sandbox(
+@@ -223,23 +299,31 @@ pub(crate) async fn authenticate_sandbox(
          return Ok(SandboxAuthentication::InvalidOrMissing);
      };
      let pool = state.console_session_db()?;
@@ -315,7 +325,7 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
      } else {
          let Some(proxy) = find_console_proxy(&pool, &claims.proxy_id)
              .await
-@@ -251,7 +325,7 @@ pub(crate) async fn authenticate_sandbox(
+@@ -251,7 +335,7 @@ pub(crate) async fn authenticate_sandbox(
              return Ok(SandboxAuthentication::Invalid);
          }
          let principal_id = proxy.principal_id;
@@ -324,15 +334,15 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
      };
  
      let capabilities: Vec<Capability> = claims
-@@ -281,6 +355,7 @@ pub(crate) async fn authenticate_sandbox(
-     );
+@@ -282,6 +366,7 @@ pub(crate) async fn authenticate_sandbox(
+     let dm_provenance = proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
      caller.attach_sandbox(SandboxBinding {
          proxy,
 +        requester,
          claims: claims.clone(),
      });
  
-@@ -397,7 +472,18 @@ pub(crate) fn verify_sandbox_token(
+@@ -385,7 +470,18 @@ pub(crate) fn verify_sandbox_token(
      {
          return None;
      }
@@ -352,7 +362,7 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
  }
  
  pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-@@ -542,13 +628,11 @@ mod tests {
+@@ -526,13 +622,11 @@ mod tests {
              "sub": 7,
              "sandbox_id": false,
              "proxy_id": 9,
@@ -366,7 +376,7 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
          let expired = token(json!({
              "iss": SANDBOX_TOKEN_ISSUER,
              "aud": SANDBOX_TOKEN_AUDIENCE,
-@@ -578,7 +662,9 @@ mod tests {
+@@ -562,7 +656,9 @@ mod tests {
              sandbox_id: "sandbox-name".to_owned(),
              proxy_id: oid("prx", 9),
              binding: String::new(),
@@ -377,7 +387,7 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
              capabilities: Vec::new(),
              slack: Default::default(),
              console_delegate: false,
-@@ -646,6 +732,7 @@ mod tests {
+@@ -630,6 +726,7 @@ mod tests {
          assert_eq!(
              SandboxBinding {
                  proxy: None,
@@ -386,10 +396,10 @@ index 6332a818a378e3dfc241ca096cde9a5424dbc777..bd4350d1c4629bfd9b27feacba80fe46
              }
              .principal_id(),
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d2588a6552f 100644
+index 97ee4b3515b67508d0d1262d7c50c3bb4a30b67b..ef2aefc1000cd23da2cc43902cc10069e232eac3 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -177,7 +177,11 @@ fn app(fixture: &Fixture) -> Router {
+@@ -208,7 +208,11 @@ fn app(fixture: &Fixture) -> Router {
  }
  
  fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&str>) -> Router {
@@ -402,7 +412,7 @@ index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d25
          .with_console_db(fixture.pool.clone())
          .with_console_write_db(fixture.pool.clone())
          .with_console_session(
-@@ -196,8 +200,7 @@ fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&
+@@ -227,8 +231,7 @@ fn app_with_guards(fixture: &Fixture, disable_admin: bool, create_host: Option<&
                  )
                  .unwrap(),
              ),
@@ -412,7 +422,7 @@ index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d25
  }
  
  fn request(method: Method, uri: &str, headers: &[(&str, &str)], body: Body) -> Request<Body> {
-@@ -1406,6 +1409,255 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
+@@ -1437,6 +1440,259 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
      assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
  }
  
@@ -448,7 +458,7 @@ index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d25
 +        return;
 +    };
 +    let app = app(&f);
-+    let subject = f.principal("slack_dm", None, f.admin).await;
++    let subject = f.principal("user", None, f.admin).await;
 +    let subject_oid = oid("prn", subject);
 +    let legacy = codemode_permission_claims(&subject_oid);
 +    let (status, body) = sandbox_permissions(&app, &legacy).await;
@@ -515,11 +525,6 @@ index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d25
 +        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null})
 +    );
 +
-+    sqlx::query("UPDATE principals SET slack_user_id = NULL WHERE id = $1")
-+        .bind(subject)
-+        .execute(&f.pool)
-+        .await
-+        .unwrap();
 +    claims["requester"] = json!(subject_oid);
 +    let (status, body) = sandbox_permissions(&app, &claims).await;
 +    assert_eq!(status, StatusCode::OK);
@@ -565,14 +570,23 @@ index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d25
 +        .await
 +        .unwrap();
 +
++    sqlx::query("INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at) VALUES ('T-requester', $1, 'general', 'UBOT', now(), now())")
++        .bind(f.name("channel")).execute(&f.pool).await.unwrap();
 +    let primary = oid(
 +        "prn",
-+        f.principal("slack_dm", Some("T-owner"), f.admin).await,
++        f.principal("slack_channel", Some("T-owner"), f.admin).await,
 +    );
 +    let requester = oid(
 +        "prn",
-+        f.principal("slack_dm", Some("T-requester"), f.admin).await,
++        f.principal("user", Some("T-requester"), f.admin).await,
 +    );
++    let requester_user: String = sqlx::query_scalar(
++        "SELECT subject FROM user_identities WHERE provider = 'slack' AND user_id = $1",
++    )
++    .bind(f.admin)
++    .fetch_one(&f.pool)
++    .await
++    .unwrap();
 +    let key = ThreadKey::parse(format!("slack:bot:B1:T1:D1:{}", f.unique)).unwrap();
 +    let execution = "request-42";
 +    let state = test_state(&f, false, None);
@@ -636,7 +650,7 @@ index 8e1fdcfc97dc5179eda9f79800e3f2ab4eab30d4..d1e420a9fa0e2d147ce0ab29156f4d25
 +        body["data"]["turn"],
 +        json!({
 +            "thread_key": key, "execution_id": execution, "active": true,
-+            "requester": {"principal_id": requester, "slack_user_id": "U12345678", "slack_team_id": "T-requester"}
++            "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T-requester"}
 +        })
 +    );
 +
@@ -796,11 +810,43 @@ index 48b919aa021e835ac9ee54a8c84e2fb53167c0bd..a59f465b195e21f1ad4211b29cf30b3d
      );
      // Console permissions came through the proxy, with the turn's credential.
      assert!(
+diff --git a/crates/centaur-console-db/src/principals.rs b/crates/centaur-console-db/src/principals.rs
+index 9fae2bdfc0a278d9fc1315a6171fb60a2b44f0f7..ad176d86849d29bf7c37e09b0d88108d2890eda5 100644
+--- a/crates/centaur-console-db/src/principals.rs
++++ b/crates/centaur-console-db/src/principals.rs
+@@ -25,6 +25,27 @@ pub struct Principal {
+     pub sandbox_observability_enabled: bool,
+ }
+ 
++impl Principal {
++    /// Unified users have no Slack columns. Only attest a single, complete
++    /// home-workspace identity. Guests keep their own workspace-scoped pair.
++    pub async fn slack_identity(&self, pool: &PgPool) -> Result<(Option<String>, Option<String>)> {
++        if self.kind != "user" {
++            return Ok((self.slack_user_id.clone(), self.slack_team_id.clone()));
++        }
++        Ok(sqlx::query_as(
++            "SELECT ui.subject, ui.team_id FROM user_identities ui \
++             WHERE ui.user_id = $1 AND ui.provider = 'slack' \
++               AND EXISTS (SELECT FROM slack_bot_channels c WHERE c.team_id = ui.team_id) \
++               AND NOT EXISTS (SELECT FROM user_identities other \
++                 WHERE other.user_id = ui.user_id AND other.provider = 'slack' AND other.id <> ui.id)",
++        )
++        .bind(self.console_user_id)
++        .fetch_optional(pool)
++        .await?
++        .unwrap_or_default())
++    }
++}
++
+ pub async fn find_principal(pool: &PgPool, id: i64) -> Result<Option<Principal>> {
+     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+         "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = $1"
 diff --git a/crates/centaur-proxy-sync/src/codemode.rs b/crates/centaur-proxy-sync/src/codemode.rs
-index ba67279e20d901125787bdf7abf963c41dd789ca..70cad05f409429101bcd66bd4304979cdd7a54e7 100644
+index 29f9ebb01b15b97754910984e6ec5b6ecbf520be..e92cc6f4bf3eeea14cc2bba2a94efcd6552b0984 100644
 --- a/crates/centaur-proxy-sync/src/codemode.rs
 +++ b/crates/centaur-proxy-sync/src/codemode.rs
-@@ -58,7 +58,7 @@ pub(crate) async fn tenant_config(
+@@ -60,7 +60,7 @@ pub(crate) async fn tenant_config(
      else {
          return Err(ApiError::not_found("unknown principal"));
      };
@@ -832,7 +878,7 @@ index 3b368303076c5f5978c8c308f7934ec7bcb7733f..2c641266a32a64d401c4d4c769df40f1
      Ok(config)
  }
 diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
-index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a0dfc8bb8 100644
+index 8c6747847380660570785adc3e69fa4866087970..d6bb6aeea11be8ae95ba0096309c997048fdb050 100644
 --- a/crates/centaur-proxy-sync/src/integration_tests.rs
 +++ b/crates/centaur-proxy-sync/src/integration_tests.rs
 @@ -490,7 +490,13 @@ impl Fixture {
@@ -860,7 +906,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
      assert_eq!(
          claims["capabilities"],
          json!([
-@@ -1090,6 +1099,7 @@ fn turn_token(
+@@ -1120,6 +1129,7 @@ fn turn_token(
      signer: &TurnTokenSigner,
      principal: i64,
      requester: Option<i64>,
@@ -868,7 +914,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
      now: i64,
  ) -> String {
      let (token, _) = signer
-@@ -1099,7 +1109,7 @@ fn turn_token(
+@@ -1129,7 +1139,7 @@ fn turn_token(
                  fallback_principal: None,
                  requester: requester.map(|id| centaur_console_db::oid("prn", id)),
                  thread_key: "slack:T1:C1:1.2".to_owned(),
@@ -877,7 +923,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
                  tools: ToolPolicy::default(),
                  as_of: None,
              },
-@@ -1176,6 +1186,8 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+@@ -1206,6 +1216,8 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
      assert_eq!(claims["binding"], "codemode");
      assert_eq!(claims["proxy_id"], "");
      assert_eq!(claims["sandbox_id"], "codemode");
@@ -886,7 +932,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
      assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
      assert!(claims.get("requester").is_none());
      assert_eq!(
-@@ -1183,17 +1195,22 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
+@@ -1213,17 +1225,22 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
          900
      );
  
@@ -915,7 +961,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
          centaur_console_db::oid("prn", requester)
      );
      let mut hosts = secret_hosts(&with_requester);
-@@ -1342,6 +1359,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
+@@ -1372,6 +1389,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
      // Slack channels are unioned, while sessions.read (from bot) and
      // console.delegate are NOT granted on named-bot DM tokens.
      let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
@@ -924,7 +970,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
      let caps: Vec<&str> = claims["capabilities"]
          .as_array()
          .unwrap()
-@@ -1569,7 +1588,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
+@@ -1599,7 +1618,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
      // A missing, expired, foreign-key, or malformed tenant token is refused.
      let (private, _) = testing::pair();
      let other_signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
@@ -933,7 +979,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
      let expired = f.turn_token(principal, None, now() - TTL_SECS - 120);
      for tenant_token in [
          None,
-@@ -1686,7 +1705,9 @@ async fn codemode_api_token_is_stable_within_one_window() {
+@@ -1716,7 +1735,9 @@ async fn codemode_api_token_is_stable_within_one_window() {
          return;
      };
      let principal = f.principal("codemode-window").await;
@@ -944,7 +990,7 @@ index daae7c3cab3bf2aeafc7b33e1dfda1e8a4f8389e..b0de0e3dd6efd1f4009db7f7d7aacd5a
      // Two calls can straddle a window boundary; the next pair in the new window
      // proves the property.
      for _ in 0..5 {
-@@ -1702,6 +1723,15 @@ async fn codemode_api_token_is_stable_within_one_window() {
+@@ -1732,6 +1753,15 @@ async fn codemode_api_token_is_stable_within_one_window() {
              continue;
          }
          assert_eq!(first["secrets"], second["secrets"]);
@@ -1135,7 +1181,7 @@ index 21310c372b8a4eee5f1d7c2549c2c837aafb5dbd..aff2f373f5636b1baf9c383ba3f05720
      fn the_single_token_rule_is_host_only() {
          assert_eq!(
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 328f7ca84fe8b24f4df9d299d39ffc3d6526c4e4..d18a8e88896dea5eb5da95a20d74df69134d000f 100644
+index f994672317b632289ce6ab2de56937c01510d7f4..c87b3fc08903af671d61e5814fad630bfdb70de9 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -1011,6 +1011,28 @@ impl SessionRuntime {
@@ -1168,7 +1214,7 @@ index 328f7ca84fe8b24f4df9d299d39ffc3d6526c4e4..d18a8e88896dea5eb5da95a20d74df69
          &self,
          persona_id: Option<&str>,
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index d4be2f0efe8ed44c9ba963cdded0d950c183e142..c0982a91333f049ec0aa2bc8910a533bd33d8b70 100644
+index 8341b94e00ee568435fbfa19ccd6c7d8eac53a9f..5ce46e98ed969193962c285cfeebfa6aaa6f974b 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -1206,6 +1206,29 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
@@ -1200,7 +1246,7 @@ index d4be2f0efe8ed44c9ba963cdded0d950c183e142..c0982a91333f049ec0aa2bc8910a533b
 +
  ### Sandbox-delegated console access
  
- An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
+ An active admin Console user's default-bot 1:1 Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `user` principal linked to that active admin on a default-bot Slack DM turn. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 diff --git a/services/proxy-sync/README.md b/services/proxy-sync/README.md
 index 34abf330a1688054ff6116821c7f9e2fda4b4696..84d7b3f51615f2b1bad43d6e796edb27950cfe1a 100644
 --- a/services/proxy-sync/README.md

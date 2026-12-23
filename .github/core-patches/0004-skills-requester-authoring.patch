@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index f84d389fb533131dc3fa8535b03615732be30de9..cd477175706735213cbdccde6615fae7f81a94d1 100644
+index 2ed370f0eb9174c979cfe2497c757e2d64adf341..b9808c047b7d096107b700951682e21479c2bd27 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -2725,6 +2725,307 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
+@@ -2835,6 +2835,301 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
      );
  }
  
@@ -17,26 +17,8 @@ index f84d389fb533131dc3fa8535b03615732be30de9..cd477175706735213cbdccde6615fae7
 +}
 +
 +impl Fixture {
-+    /// A principal linked to `console_user` (or to nobody).
-+    async fn linked_principal(&self, kind: &str, console_user: Option<i64>) -> i64 {
-+        sqlx::query_scalar(
-+            "INSERT INTO principals \
-+                (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
-+                 created_by_id, created_at, updated_at) \
-+             VALUES ($1, 'Example', $2, '{}', 'U12345678', 'T0123456789', $3, $4, now(), now()) \
-+             RETURNING id",
-+        )
-+        .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
-+        .bind(kind)
-+        .bind(console_user)
-+        .bind(self.admin)
-+        .fetch_one(&self.pool)
-+        .await
-+        .unwrap()
-+    }
-+
 +    async fn channel_sandbox(&self) -> ChannelSandbox {
-+        let principal = self.linked_principal("slack_channel", None).await;
++        let principal = self.principal("slack_channel", None, self.admin).await;
 +        let (proxy, name) = self.proxy(principal).await;
 +        let now = time::OffsetDateTime::now_utc().unix_timestamp();
 +        let token = sandbox_token(
@@ -51,7 +33,19 @@ index f84d389fb533131dc3fa8535b03615732be30de9..cd477175706735213cbdccde6615fae7
 +
 +    /// Bind the Slack user whose message started the proxy's current turn.
 +    async fn set_requester(&self, proxy: i64, console_user: Option<i64>) {
-+        let requester = self.linked_principal("slack_dm", console_user).await;
++        let requester = match console_user {
++            Some(id) => sqlx::query_scalar::<_, i64>(
++                "SELECT id FROM principals WHERE kind = 'user' AND console_user_id = $1",
++            )
++            .bind(id)
++            .fetch_one(&self.pool)
++            .await
++            .unwrap(),
++            None => {
++                self.principal("external_slack_user", Some("TEXTERNAL"), self.admin)
++                    .await
++            }
++        };
 +        sqlx::query(
 +            "UPDATE proxies SET requester_principal_id = $2, \
 +                requester_principal_assigned_at = now() WHERE id = $1",

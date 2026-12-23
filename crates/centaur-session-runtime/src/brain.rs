@@ -249,6 +249,21 @@ impl BrainClient {
         self.user_input_request(key, self.control.get(url)).await
     }
 
+    pub(super) async fn get_user_input_refresh_state(
+        &self,
+        key: &ThreadKey,
+        id: &str,
+    ) -> Result<UserInputRefreshState, BrainError> {
+        let url = self.thread_url(
+            key,
+            &format!(
+                "user-input/{}?include_turn_tokens=true",
+                urlencoding::encode(id)
+            ),
+        );
+        self.user_input_request(key, self.control.get(url)).await
+    }
+
     pub(super) async fn answer_user_input(
         &self,
         key: &ThreadKey,
@@ -256,16 +271,20 @@ impl BrainClient {
         execution_id: &str,
         responder_user_id: &str,
         answers: &UserInputAnswers,
+        tokens: RefreshedAnswerTokens<'_>,
     ) -> Result<SessionUserInputRequest, BrainError> {
         let url = self.thread_url(
             key,
             &format!("user-input/{}/answers", urlencoding::encode(id)),
         );
-        let request = self.control.post(url).json(&serde_json::json!({
-            "execution_id": execution_id,
-            "responder_user_id": responder_user_id,
-            "answers": answers,
-        }));
+        let request = self.control.post(url).json(&AnswerUserInputBody {
+            execution_id,
+            responder_user_id,
+            answers,
+            tool_token: tokens.tool_token,
+            bot_tool_token: tokens.bot_tool_token,
+            hands_token: tokens.hands_token,
+        });
         self.user_input_request(key, request).await
     }
 
@@ -389,6 +408,46 @@ struct ListUserInputResponse {
     requests: Vec<SessionUserInputRequest>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct TurnTokenContext {
+    #[serde(default)]
+    pub has_tool_token: bool,
+    #[serde(default)]
+    pub requester: Option<String>,
+    #[serde(default)]
+    pub has_bot_tool_token: bool,
+    #[serde(default)]
+    pub has_hands_token: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct UserInputRefreshState {
+    #[serde(flatten)]
+    pub request: SessionUserInputRequest,
+    #[serde(default)]
+    pub turn_token_context: Option<TurnTokenContext>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RefreshedAnswerTokens<'a> {
+    pub tool_token: Option<&'a str>,
+    pub bot_tool_token: Option<&'a str>,
+    pub hands_token: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AnswerUserInputBody<'a> {
+    execution_id: &'a str,
+    responder_user_id: &'a str,
+    answers: &'a UserInputAnswers,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_tool_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hands_token: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SubmitTurn<'a> {
     request_id: &'a str,
@@ -477,7 +536,7 @@ pub struct ModelRoute {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotBrainConfig {
     /// The bot's own principal OID (`prn_...`), layered as a fallback below the
-    /// user's `slack_dm` principal on named-bot DM turns.
+    /// user's `user` principal on named-bot DM turns.
     pub principal_id: Option<String>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,

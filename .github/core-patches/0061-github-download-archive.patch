@@ -1,5 +1,5 @@
 diff --git a/connectors/centaur.d.ts b/connectors/centaur.d.ts
-index 2e99c8f3be940bd12a542fb27bdb116e3de9855b..eafce25622d3364bb5eacbf3fab3f505e9884145 100644
+index 51c7a51d33da3193b469685b12db6717dfdfb911..d7d99c704157493b71f17a11d88a33cc1ab04ab3 100644
 --- a/connectors/centaur.d.ts
 +++ b/connectors/centaur.d.ts
 @@ -21,11 +21,14 @@ export type BodyPart = string | Uint8Array | ArrayBuffer | FilePart;
@@ -31,7 +31,7 @@ index 5241ec717bb55abf3d0451531e99c6386a27b684..381ef7d737f51c053e8d63527720f7bd
  # No declared secrets. As for git and gh in the sandbox, the credential is the
  # platform GITHUB_TOKEN grant: the connector sends the GITHUB_TOKEN placeholder
 diff --git a/connectors/github/index.ts b/connectors/github/index.ts
-index 5533476394de256d2698254fb00c777f3f3e3eeb..dd97c9b2c197bea16b7564c29a901490e4470a6a 100644
+index 162dada5a8e6afb51a3c040cd3b7da27749d8b54..782e69d86fdbe28e19579c500db544a2164cc5f3 100644
 --- a/connectors/github/index.ts
 +++ b/connectors/github/index.ts
 @@ -1,5 +1,6 @@
@@ -69,7 +69,7 @@ index 5533476394de256d2698254fb00c777f3f3e3eeb..dd97c9b2c197bea16b7564c29a901490
  }
  
  /** A repository file path, URL-encoded per segment with the slashes kept. */
-@@ -731,6 +741,150 @@ export async function compare_commits(
+@@ -726,6 +736,150 @@ export async function compare_commits(
    );
  }
  

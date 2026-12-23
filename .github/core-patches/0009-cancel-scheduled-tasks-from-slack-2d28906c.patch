@@ -1,8 +1,8 @@
 diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
-index cd477175706735213cbdccde6615fae7f81a94d1..3d4761193a17a42c8d867d36719d06a8560bed79 100644
+index b9808c047b7d096107b700951682e21479c2bd27..6d783ec9fafeea63b750e948b736d10947a66aa4 100644
 --- a/crates/centaur-api-server/src/console/tests_db.rs
 +++ b/crates/centaur-api-server/src/console/tests_db.rs
-@@ -2526,6 +2526,128 @@ async fn console_can_delete_oauth_token_secret() {
+@@ -2636,6 +2636,128 @@ async fn console_can_delete_oauth_token_secret() {
      assert_eq!(response.status(), StatusCode::NOT_FOUND);
  }
  
@@ -169,7 +169,7 @@ index 12181434e33ad17a9bfc67c4370ac8141cb59260..9dfcae7579314df4155032d9a53ccb52
      async fn removed_principal_api_jwt_is_rejected() {
          // The old `centaur-api` principal JWT was replaced by the single
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index cb3feafba228b77a1bb4f4a0162325bcd934c0a2..9bd076afa06ee01dc39479eb47588e843d574874 100644
+index 0474da0e3f063744b0e7c2cc9cdb753847741fe4..29725d34ba9a6aa9ad5547512e81f969516859fe 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -371,6 +371,13 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -366,14 +366,24 @@ index 60834e1a7ea5ac3c2f5b8393349e9d79d5a7f7e9..7f9646ec42e932cf545e1a9558c41488
 +    }
 +}
 diff --git a/crates/centaur-console-db/src/areas/automation.rs b/crates/centaur-console-db/src/areas/automation.rs
-index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12fe81f3dad 100644
+index 90b9ae822ac799a1316ee8c001dbfe82146d8478..bb98d0405c340acb5624770b6677e5a218fe30ed 100644
 --- a/crates/centaur-console-db/src/areas/automation.rs
 +++ b/crates/centaur-console-db/src/areas/automation.rs
-@@ -865,6 +865,42 @@ pub(crate) async fn slack_policy(
+@@ -895,8 +895,7 @@ pub struct SlackPolicy {
+     pub slack_team_id: Option<String>,
+ }
+ 
+-/// `SlackDeliveryPolicy.new(user)`, from the user's Slack identities, the
+-/// Console principals linked to the user, and their Slack credentials.
++/// `SlackDeliveryPolicy.new(user)`, from Slack sign-ins and live Slack credentials.
+ pub async fn slack_policy_for_user(pool: &PgPool, user_id: i64) -> Result<SlackPolicy> {
+     let mut connection = pool.acquire().await?;
+     slack_policy(&mut connection, user_id).await
+@@ -906,6 +905,33 @@ pub(crate) async fn slack_policy(
      connection: &mut PgConnection,
      user_id: i64,
  ) -> Result<SlackPolicy> {
-+    let (candidates, _) = slack_identity_candidates(connection, user_id).await?;
++    let candidates = slack_identity_candidates(connection, user_id).await?;
 +    Ok(match unique_slack_identity(candidates) {
 +        Some((slack_user_id, slack_team_id)) => SlackPolicy {
 +            slack_user_id: Some(slack_user_id),
@@ -383,10 +393,7 @@ index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12f
 +    })
 +}
 +
-+/// `SlackDeliveryPolicy#linked_identity_matches?`. The scheduler copies an
-+/// identity onto a Console principal when a task is saved, so a destructive
-+/// action also needs a current Slack sign-in or OAuth link: the click's
-+/// identity must be one of those, and the only identity the user resolves to.
++/// Cancellation requires a unique live identity matching both Slack IDs.
 +async fn linked_identity_matches(
 +    connection: &mut PgConnection,
 +    user_id: i64,
@@ -394,38 +401,23 @@ index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12f
 +    slack_team_id: &str,
 +) -> Result<bool> {
 +    let expected = (slack_user_id.to_owned(), slack_team_id.to_owned());
-+    let (candidates, principals) = slack_identity_candidates(connection, user_id).await?;
-+    let linked = candidates
-+        .iter()
-+        .enumerate()
-+        .any(|(index, candidate)| !principals.contains(&index) && *candidate == expected);
-+    Ok(linked && unique_slack_identity(candidates) == Some(expected))
++    let candidates = slack_identity_candidates(connection, user_id).await?;
++    Ok(unique_slack_identity(candidates) == Some(expected))
 +}
 +
-+/// Every `(Slack user, Slack team)` the user may be: their Slack sign-ins,
-+/// the Console principals linked to them, and their live Slack credentials.
-+/// The range is where the principals' candidates sit in the list.
++/// Slack sign-ins and live credentials linked to this user.
 +async fn slack_identity_candidates(
 +    connection: &mut PgConnection,
 +    user_id: i64,
-+) -> Result<(Vec<(String, String)>, std::ops::Range<usize>)> {
++) -> Result<Vec<(String, String)>> {
      let mut candidates: Vec<(String, String)> = Vec::new();
      let rows: Vec<(String, Option<String>)> = sqlx::query_as(
          "SELECT subject, team_id FROM user_identities \
-@@ -876,6 +912,7 @@ pub(crate) async fn slack_policy(
-     for (subject, team_id) in rows {
+@@ -918,12 +944,14 @@ pub(crate) async fn slack_policy(
          candidates.push((subject, team_id.unwrap_or_default()));
      }
-+    let principals_start = candidates.len();
-     let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-         "SELECT slack_user_id, slack_team_id FROM principals \
-          WHERE kind = 'console_user' AND console_user_id = $1",
-@@ -886,12 +923,15 @@ pub(crate) async fn slack_policy(
-     for (subject, team_id) in rows {
-         candidates.push((subject.unwrap_or_default(), team_id.unwrap_or_default()));
-     }
-+    let principals = principals_start..candidates.len();
-+    // A dead or disconnected credential no longer links the user to Slack.
+ 
++    // Disconnected credentials no longer link the user to Slack.
      let rows: Vec<(Option<String>, Value, Value)> = sqlx::query_as(
          "SELECT broker_credentials.provider_subject, broker_credentials.labels, \
                  oauth_apps.labels AS app_labels \
@@ -437,11 +429,11 @@ index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12f
      )
      .bind(user_id)
      .fetch_all(&mut *connection)
-@@ -910,6 +950,11 @@ pub(crate) async fn slack_policy(
+@@ -942,6 +970,11 @@ pub(crate) async fn slack_policy(
              .unwrap_or_default();
          candidates.push((subject.unwrap_or_default(), team_id.to_owned()));
      }
-+    Ok((candidates, principals))
++    Ok(candidates)
 +}
 +
 +/// The one well-formed identity among `candidates`, if they agree on one.
@@ -449,7 +441,7 @@ index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12f
      let mut valid: Vec<(String, String)> = Vec::new();
      for (subject, team_id) in candidates {
          if !slack_user_id_valid(&subject) || !slack_team_id_valid(&team_id) {
-@@ -919,13 +964,111 @@ pub(crate) async fn slack_policy(
+@@ -951,13 +984,111 @@ pub(crate) async fn slack_policy(
              valid.push((subject, team_id));
          }
      }
@@ -569,7 +561,7 @@ index 5080bf84a471dd374b24eda665f6086ef0c2a378..27eb8eff8f09450c5da3c3b57048e12f
  
  /// The Slack id format shared by user ids, team ids, and delivery
 diff --git a/crates/centaur-console-db/tests/scheduled_tasks.rs b/crates/centaur-console-db/tests/scheduled_tasks.rs
-index 9b0e90159963f47824e2693a660d92d4bac098fe..59fa2b269eb3c607804f782909e53d2d5dc4f81b 100644
+index 7acd0b3e899b263a8e866abb9c244bdb0edbb5d6..85adca46b5c6494d94267a5471de92abeec29316 100644
 --- a/crates/centaur-console-db/tests/scheduled_tasks.rs
 +++ b/crates/centaur-console-db/tests/scheduled_tasks.rs
 @@ -14,6 +14,7 @@ use std::{
@@ -578,11 +570,11 @@ index 9b0e90159963f47824e2693a660d92d4bac098fe..59fa2b269eb3c607804f782909e53d2d
  use centaur_console_db::{
 +    areas::automation::{SlackCancellation, cancel_from_slack},
      oid,
-     scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError, console_user_foreign_id},
+     scheduled_tasks::{self, ManualRun, Outcome, RunRequest, StartError},
  };
-@@ -766,3 +767,368 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
-     assert_eq!(cleared_rest.harness, None);
-     assert_eq!(cleared_rest.reasoning, None);
+@@ -1066,3 +1067,369 @@ async fn one_shot_task_validation_and_schedule_transitions() {
+     assert_eq!(manual.next_run_at, None);
+     assert_eq!(manual.schedule_preset(), "manual");
  }
 +
 +#[tokio::test]
@@ -723,9 +715,12 @@ index 9b0e90159963f47824e2693a660d92d4bac098fe..59fa2b269eb3c607804f782909e53d2d
 +    let task = fixture
 +        .task(Owner::Author, &channel, Some("*/5 * * * *"), Some(DUE))
 +        .await;
-+    let other = fixture
-+        .task(Owner::Author, &channel, Some("*/5 * * * *"), Some(DUE))
-+        .await;
++    let other = fixture.task(Owner::Author, &channel, None, Some(DUE)).await;
++    sqlx::query("UPDATE scheduled_tasks SET run_at = next_run_at WHERE id = $1")
++        .bind(other)
++        .execute(&fixture.admin_pool)
++        .await
++        .unwrap();
 +    let before: serde_json::Value = serde_json::from_str(&fixture.row(task).await).unwrap();
 +
 +    // Another Slack user, workspace or channel, or the owner's DM for a report
@@ -781,6 +776,15 @@ index 9b0e90159963f47824e2693a660d92d4bac098fe..59fa2b269eb3c607804f782909e53d2d
 +        SlackCancellation::NotFound
 +    );
 +    assert!(!fixture.stopped(other).await);
++
++    // One-shot cancellation preserves the requested time but clears dispatch.
++    assert_eq!(
++        fixture.cancel(other, &team, &user, &channel).await,
++        SlackCancellation::Cancelled
++    );
++    assert!(fixture.stopped(other).await);
++    let row: serde_json::Value = serde_json::from_str(&fixture.row(other).await).unwrap();
++    assert!(row["run_at"].is_string());
 +}
 +
 +#[tokio::test]
@@ -807,19 +811,8 @@ index 9b0e90159963f47824e2693a660d92d4bac098fe..59fa2b269eb3c607804f782909e53d2d
 +        }
 +    };
 +
-+    // The identity the scheduler copied onto the author's principal is not a
-+    // current link on its own.
-+    sqlx::query(
-+        "INSERT INTO principals (foreign_id, name, kind, console_user_id, slack_user_id, slack_team_id, labels, created_by_id, created_at, updated_at) \
-+         VALUES ($1, 'Author', 'console_user', $2, $3, $4, '{}', $2, now(), now())",
-+    )
-+    .bind(console_user_foreign_id(&fixture.author_email))
-+    .bind(fixture.author)
-+    .bind(&user)
-+    .bind(&team)
-+    .execute(&fixture.admin_pool)
-+    .await
-+    .unwrap();
++    // A user principal alone is not a current Slack link.
++    fixture.author_principal().await;
 +    assert!(denied(&fixture).await);
 +
 +    // A disconnected Slack credential does not link the author either.
@@ -1130,7 +1123,7 @@ index 883455e900c75a286a5385f701d76ad5024da5e8..06729c49c2471a2598e0f9f017b0c783
      fn parses_python_workflow_metric_notification() {
          let metric = parse_python_workflow_metric(&json!({
 diff --git a/services/console/docs/API.md b/services/console/docs/API.md
-index 2307684ecb4f2e8569f0670149ef1b35057ec795..d4be2f0efe8ed44c9ba963cdded0d950c183e142 100644
+index 5517df635d14d99036565136f77da4c5d2cc81c3..8341b94e00ee568435fbfa19ccd6c7d8eac53a9f 100644
 --- a/services/console/docs/API.md
 +++ b/services/console/docs/API.md
 @@ -1578,6 +1578,16 @@ To create a task for the requester instead, a Slack channel session sends `data.
@@ -1147,7 +1140,7 @@ index 2307684ecb4f2e8569f0670149ef1b35057ec795..d4be2f0efe8ed44c9ba963cdded0d950
 +or interrupting an already dispatched execution. Wrong owner, workspace or
 +destination returns `403`; missing tasks return `404`.
 +
- Responses include the task's optional cron expression, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit `cron_expression` when creating a manual-only task, or pass `cron_expression: ""` to `update_scheduled_task` to remove an existing recurring schedule.
+ Responses include the task's optional cron expression, optional one-shot `run_at`, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit both `cron_expression` and `run_at` when creating a manual-only task, pass `run_at` for a one-shot task, or pass `cron_expression: ""` / `run_at: ""` to `update_scheduled_task` to remove an existing schedule.
  
  ## Skills
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
@@ -1354,7 +1347,7 @@ index 12da54004dca1961a9947702798995c826b129b7..45a6e85cf1661fbe8f38f957245952c9
    options: SlackbotV2Options,
    input: Pick<ForwardSessionInput, 'afterEventId' | 'executionId' | 'onEventId' | 'threadId' | 'trace'>
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index cea04a8c95f2866abdf2582bf3d7f80afa1c0947..9b5676e600dc1332bc1629290b1eee691723f3a2 100644
+index f371e133cad6cc4ef70136045dbf09d87e64cf58..4e43968f4134d2d18cded2f5276637169cb7c8ac 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -751,6 +751,131 @@ describe('slackbotv2', () => {

@@ -894,7 +894,7 @@ mod tests {
         // An ambiguous Slack identity may still have a verified Console principal.
         let reader: i64 = sqlx::query_scalar(
             "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
-             VALUES ('console_user','console-user-reader',$1,$2,now(),now()) RETURNING id",
+             VALUES ('user',NULL,$1,$2,now(),now()) RETURNING id",
         ).bind(user).bind(admin).fetch_one(&pool).await.unwrap();
         sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
             .bind(json!({"principal_id":centaur_console_db::oid("prn",reader)}))

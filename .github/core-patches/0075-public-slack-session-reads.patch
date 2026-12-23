@@ -305,7 +305,7 @@ index e58a228f3da9412ede0e826ab23b25e80d47185b..c08c93a3efdf2007ba4331045b8b805b
      fn api_client_slack_prefixes_require_a_whole_channel() {
          for prefix in [
 diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
-index 46fff8a166a35524a65af845d3a305f31f30cac9..bcdc1217f65514111a7528d0106b640e54edac1f 100644
+index 46fff8a166a35524a65af845d3a305f31f30cac9..202d0a8a38fc9f698428709af8828039257c3144 100644
 --- a/crates/centaur-api-server/src/lib.rs
 +++ b/crates/centaur-api-server/src/lib.rs
 @@ -9,6 +9,7 @@ mod hands;
@@ -839,7 +839,7 @@ index 46fff8a166a35524a65af845d3a305f31f30cac9..bcdc1217f65514111a7528d0106b640e
 +        // An ambiguous Slack identity may still have a verified Console principal.
 +        let reader: i64 = sqlx::query_scalar(
 +            "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
-+             VALUES ('console_user','console-user-reader',$1,$2,now(),now()) RETURNING id",
++             VALUES ('user',NULL,$1,$2,now(),now()) RETURNING id",
 +        ).bind(user).bind(admin).fetch_one(&pool).await.unwrap();
 +        sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
 +            .bind(json!({"principal_id":centaur_console_db::oid("prn",reader)}))
@@ -1144,7 +1144,7 @@ index 46fff8a166a35524a65af845d3a305f31f30cac9..bcdc1217f65514111a7528d0106b640e
          store
              .set_iron_control_principal(&key, Some(&channel))
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 9f2441ddb86652231f2630f4d38c84d8c3be9c71..c4e670ecb1068fa60e621faed2f3f994321cfc3f 100644
+index 5cf56ca8b367e955b8d1f5444197113da87b5498..9743c97080fe2627f8ddd7af3ee3a1ba62261838 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -298,6 +298,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
@@ -2061,11 +2061,11 @@ index f15b727d014f908cf47fe91619e7a12dc795a509..3452a1ba2a3c6355c764d86e3410face
          let rows: Vec<CatalogRow> = sqlx::query_as(
              "SELECT channel_id, name, private, archived, active, member_user_ids, \
                 membership_error FROM slack_bot_channels ORDER BY channel_id",
-diff --git a/crates/centaur-console-db/migrations/0014_public_slack_api_client_discovery.sql b/crates/centaur-console-db/migrations/0014_public_slack_api_client_discovery.sql
+diff --git a/crates/centaur-console-db/migrations/0016_public_slack_api_client_discovery.sql b/crates/centaur-console-db/migrations/0016_public_slack_api_client_discovery.sql
 new file mode 100644
 index 0000000000000000000000000000000000000000..43b9279c6f6b1beb8f828e9237e95f7daf6d2e4f
 --- /dev/null
-+++ b/crates/centaur-console-db/migrations/0014_public_slack_api_client_discovery.sql
++++ b/crates/centaur-console-db/migrations/0016_public_slack_api_client_discovery.sql
 @@ -0,0 +1,8 @@
 +ALTER TABLE slack_bot_channels
 +    ADD COLUMN IF NOT EXISTS is_member BOOLEAN NOT NULL DEFAULT false,
@@ -2076,7 +2076,7 @@ index 0000000000000000000000000000000000000000..43b9279c6f6b1beb8f828e9237e95f7d
 +    ADD COLUMN IF NOT EXISTS excluded_channel_roles TEXT[] NOT NULL DEFAULT ARRAY['compliance']::TEXT[],
 +    ADD COLUMN IF NOT EXISTS excluded_channel_ids TEXT[] NOT NULL DEFAULT '{}'::TEXT[];
 diff --git a/crates/centaur-console-db/src/api_clients.rs b/crates/centaur-console-db/src/api_clients.rs
-index 9c740bed9f5cf5518417d6263d5811cfc10b8f69..f443d99cfde7e5cd3250a205074cad79744a514c 100644
+index ff2987110508ee0eec5bd9d880b12f09b88ad312..e5e935855bbf11d374ae4cab69eeb63ae28382ff 100644
 --- a/crates/centaur-console-db/src/api_clients.rs
 +++ b/crates/centaur-console-db/src/api_clients.rs
 @@ -12,6 +12,10 @@ pub struct ApiClient {
@@ -2175,7 +2175,7 @@ index 9c740bed9f5cf5518417d6263d5811cfc10b8f69..f443d99cfde7e5cd3250a205074cad79
 +        r"
 +        SELECT DISTINCT u.id, lower(trim(u.email)) email,p.id principal_id,p.foreign_id,ui.team_id,ui.subject,
 +               EXISTS (SELECT FROM user_identities i WHERE i.user_id=u.id AND i.provider='slack') AS has_slack_identity
-+        FROM users u LEFT JOIN principals p ON p.kind='console_user' AND p.console_user_id=u.id
++        FROM users u LEFT JOIN principals p ON p.kind='user' AND p.console_user_id=u.id
 +        LEFT JOIN user_identities ui ON ui.user_id=u.id AND ui.provider='slack'
 +          AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$' AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
 +          AND NOT EXISTS (SELECT FROM user_identities other
@@ -2378,7 +2378,7 @@ index 33f5034a42e781b871f04a3a380a8cfba646b2ab..eb9a2f257798e64c24503b53910b48ab
      make_default_api_client_principal, rotate_api_client_secret, set_api_client_disabled,
      update_api_client,
 diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
-index e6a6896020cfb1bc5ce2e043ba75cc10c8ba3208..8f5cf6dc6a262d115240db88a84724ae9233385d 100644
+index b05dba7987328c9f8c33a25aae8bcde6d82e0ba8..00ef52cade2aec5685ed47afc12ca6efb6c9c8c0 100644
 --- a/crates/centaur-console-db/src/lib.rs
 +++ b/crates/centaur-console-db/src/lib.rs
 @@ -33,8 +33,8 @@ pub mod validation;
@@ -2390,8 +2390,8 @@ index e6a6896020cfb1bc5ce2e043ba75cc10c8ba3208..8f5cf6dc6a262d115240db88a84724ae
 +    ApiClient, ApiClientChannel, ApiClientPrincipal, SessionReader, api_client_channels,
 +    api_client_principals, find_api_client, session_reader, validate_thread_prefixes,
  };
+ pub use areas::principals::find_principal_by_natural_identity;
  pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
- pub use config::{REDACTED, SecretValues, Subject, build_config};
 diff --git a/crates/centaur-console-db/src/slack_bot_channels.rs b/crates/centaur-console-db/src/slack_bot_channels.rs
 index 19d06e3a63cbacd505f73541d455922924f484bf..eb43cd79ccedffdc9f0cea85f99b674dab6b1e29 100644
 --- a/crates/centaur-console-db/src/slack_bot_channels.rs
@@ -2432,7 +2432,7 @@ index 19d06e3a63cbacd505f73541d455922924f484bf..eb43cd79ccedffdc9f0cea85f99b674d
          .await?;
      }
 diff --git a/crates/centaur-console-db/tests/admin.rs b/crates/centaur-console-db/tests/admin.rs
-index 740cce8d5c7535e0493f5eb099838ec9f2c06b4a..10cfbb97552992dc9ded2b4f681b0254d44258f8 100644
+index 7171af54559bb17e21aa711033ff109365360391..e7f0b559784b69ef787965c42e15637be8674d37 100644
 --- a/crates/centaur-console-db/tests/admin.rs
 +++ b/crates/centaur-console-db/tests/admin.rs
 @@ -181,7 +181,7 @@ async fn security_service_clients_reject_personal_principals() {
@@ -2444,7 +2444,7 @@ index 740cce8d5c7535e0493f5eb099838ec9f2c06b4a..10cfbb97552992dc9ded2b4f681b0254
          fixture.admin,
          &digest,
          None,
-@@ -219,7 +219,7 @@ async fn security_service_clients_reject_personal_principals() {
+@@ -218,7 +218,7 @@ async fn security_service_clients_reject_personal_principals() {
                  pool,
                  &fixture.name(kind),
                  &[],
@@ -2453,7 +2453,7 @@ index 740cce8d5c7535e0493f5eb099838ec9f2c06b4a..10cfbb97552992dc9ded2b4f681b0254
                  fixture.admin,
                  &digest,
                  Some(principal)
-@@ -241,7 +241,12 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
+@@ -240,7 +240,12 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
          &fixture.pool,
          &fixture.name("client"),
          &["sessions:read".to_owned()],
@@ -2467,7 +2467,7 @@ index 740cce8d5c7535e0493f5eb099838ec9f2c06b4a..10cfbb97552992dc9ded2b4f681b0254
          fixture.admin,
          &digest,
          Some(principal),
-@@ -264,20 +269,32 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
+@@ -263,20 +268,32 @@ async fn api_clients_round_trip_through_the_shared_helpers() {
          id,
          Some(&fixture.name("renamed")),
          Some(&["sessions:read".to_owned(), "sessions:write".to_owned()]),
@@ -2505,7 +2505,7 @@ index 740cce8d5c7535e0493f5eb099838ec9f2c06b4a..10cfbb97552992dc9ded2b4f681b0254
          centaur_console_db::find_api_client(&fixture.pool, id)
              .await
 diff --git a/crates/centaur-console-db/tests/console_schema.rs b/crates/centaur-console-db/tests/console_schema.rs
-index f300518e26e9375867ceb4bf7656c215ce2dd2e3..4277a9f38a815de46ae8a7217c683dd41a99fece 100644
+index d4cb46c78125cbebea2cd8dca88c5bfb824d0f91..8ae81b95f548437e8cb01254df1c108e25d928dd 100644
 --- a/crates/centaur-console-db/tests/console_schema.rs
 +++ b/crates/centaur-console-db/tests/console_schema.rs
 @@ -403,6 +403,9 @@ async fn reads_api_clients_and_their_principals() {

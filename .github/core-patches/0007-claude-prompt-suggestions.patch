@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index 00c149dabc234231162c21ce0049cf247ab7708c..b3cf7ed7a3ef92d026284cc98ca08bc2b9fdbcce 100644
+index 0bcc7dc78cb1e0368684ee7efdfe47db2c6d681b..2a9d6609649e2675c2088a7ce830f12573fe1920 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
 @@ -4,6 +4,7 @@ mod codemode;
@@ -22,7 +22,7 @@ index 00c149dabc234231162c21ce0049cf247ab7708c..b3cf7ed7a3ef92d026284cc98ca08bc2
              let persona_model = self.persona_model(&session);
              let input_lines = match persona_model {
                  Some(model) => input_lines_with_persona_model(input_lines, model),
-@@ -10670,6 +10676,31 @@ mod tests {
+@@ -10676,6 +10682,31 @@ mod tests {
          assert_eq!(state.execution_for_line(Some("exe-new"), delta), None);
      }
  
@@ -950,7 +950,7 @@ index 723f79cf180ef5dca058976faf1083d511178de1..30785708e73ca560b1791971a3ca4e7e
   * Tools declared in the conversation. Codex's WebSocket transport declares
   * them once, as an `additional_tools` input item grouped into namespaces.
 diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
-index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838d138f3a8 100644
+index ed32979e826d1ce39dbfc5058a367a22e3ceec8b..e3be6b8ddac3f8d0acbcaafb656d4c98d3e48083 100644
 --- a/e2e/lib/index.ts
 +++ b/e2e/lib/index.ts
 @@ -55,6 +55,8 @@ export type Script = {
@@ -1014,7 +1014,7 @@ index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838
    },
    /** A message as Slack holds it, with its reactions. */
    async message(channel: Channel, ts: string): Promise<SlackMessage> {
-@@ -864,14 +880,15 @@ export const apiClients = {
+@@ -875,14 +891,15 @@ export const apiClients = {
  }
  
  /**
@@ -1032,7 +1032,7 @@ index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838
    private turnsSeen = 0
    /** Brain executions an earlier nextBrainTurn already reported, so replay skips them. */
    private readonly brainTurns = new Set<string>()
-@@ -880,15 +897,16 @@ export class Thread {
+@@ -891,15 +908,16 @@ export class Thread {
      readonly channel: Channel,
      readonly ts: string,
      script?: Script,
@@ -1051,7 +1051,7 @@ index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838
    }
  
    /** Follows up with a message that mentions the bot (in a DM, any message), by USER unless `as` says otherwise. */
-@@ -907,7 +925,7 @@ export class Thread {
+@@ -918,7 +936,7 @@ export class Thread {
  
    /** Posts a reply that does not mention the bot. */
    async post(text: string, options: { as?: SlackUser } = {}): Promise<string> {
@@ -1060,7 +1060,7 @@ index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838
    }
  
    /** Waits until the latest turn's model request is in flight, held by its script's delay. */
-@@ -927,7 +945,7 @@ export class Thread {
+@@ -938,7 +956,7 @@ export class Thread {
    }
  
    private async send(text: string, script: Script | undefined, as: SlackUser = USER): Promise<string> {
@@ -1069,7 +1069,7 @@ index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838
    }
  
    /**
-@@ -1083,9 +1101,18 @@ export class Thread {
+@@ -1094,9 +1112,18 @@ export class Thread {
        where thread_key = ${this.key} order by created_at`
    }
  
@@ -1089,7 +1089,7 @@ index 036c942ef1e65f1d4ff5b117e4818c18367893ce..93648043c56d0a498057fd3f41296838
        ? await slackApi<{ messages: SlackMessage[] }>(USER, 'conversations.history', { channel: this.channel.id })
        : await slackApi<{ messages: SlackMessage[] }>(USER, 'conversations.replies', {
          channel: this.channel.id,
-@@ -1122,7 +1149,8 @@ async function registerScript(script: Script): Promise<void> {
+@@ -1133,7 +1160,8 @@ async function registerScript(script: Script): Promise<void> {
      headers: { 'content-type': 'application/json' },
      body: JSON.stringify({
        match: script.token, text: script.text, delayMs: script.delayMs, error: script.error, run: script.run,
@@ -1593,7 +1593,7 @@ index db369c9f961fb705f9541b268c01a6f20eee8c86..04e5f013e542bbd4672e9c4e5d96e4b8
    /**
     * When enabled, session.activity_summary events update Slack's assistant
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 0096495b46eec85c3bc42a68e6c03b0d5718efaa..cea04a8c95f2866abdf2582bf3d7f80afa1c0947 100644
+index 1c0ec5b03c3162e59b2a950b84e67700b84cc5e1..f371e133cad6cc4ef70136045dbf09d87e64cf58 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -254,6 +254,47 @@ describe('slackbotv2', () => {

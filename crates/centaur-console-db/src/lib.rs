@@ -36,6 +36,7 @@ pub use api_clients::{
     ApiClient, ApiClientChannel, ApiClientPrincipal, SessionReader, api_client_channels,
     api_client_principals, find_api_client, session_reader, validate_thread_prefixes,
 };
+pub use areas::principals::find_principal_by_natural_identity;
 pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
 pub use config::{REDACTED, SecretValues, Subject, build_config};
 pub use credentials::{SlackChannels, slack_channels};

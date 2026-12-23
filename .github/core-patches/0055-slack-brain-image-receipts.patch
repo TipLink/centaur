@@ -160,7 +160,7 @@ index 0cdd71ffeb7e88717ce32ebf9d54cbedf08db2be..3623e2ff543064b5b7c56a04dd8098dd
              panic!("expected content")
          };
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index 9ab548daddf2d174734f586c88909058bc98a667..f6043792cfee3f2914fcae798cf44dcbc86bf893 100644
+index 17d0ebdb11aa338b932b82d692ead054f36b36e0..b62cdc1e7c945c8df8bc3b31d87ce759aa8770d1 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
 @@ -959,6 +959,36 @@ mod tests {
@@ -201,7 +201,7 @@ index 9ab548daddf2d174734f586c88909058bc98a667..f6043792cfee3f2914fcae798cf44dcb
      async fn user_message_replays_once_with_only_public_fields() {
          let (brain, _, _) = brain_with_cells(None).await;
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index c02335ba316b73178b499457196a3d346fee0886..aa62d0c744e5a6dd5283736daded7942320e6dad 100644
+index ed69743496aba461395f2922287ba212a0b3d0d0..cbc1d74a1cab71d72188d730a2704357acb3bcdf 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
 @@ -579,6 +579,7 @@ impl Brain {
@@ -212,7 +212,7 @@ index c02335ba316b73178b499457196a3d346fee0886..aa62d0c744e5a6dd5283736daded7942
                  &thread_ref.key,
                  steer,
                  requester,
-@@ -899,6 +900,7 @@ impl Thread {
+@@ -903,6 +904,7 @@ impl Thread {
          &self,
          request_id: &str,
          prompt: Prompt,
@@ -220,7 +220,7 @@ index c02335ba316b73178b499457196a3d346fee0886..aa62d0c744e5a6dd5283736daded7942
          thread_key: &str,
          steer: bool,
          requester: Option<String>,
-@@ -979,6 +981,12 @@ impl Thread {
+@@ -983,6 +985,12 @@ impl Thread {
              "execution_id": request_id, "thread_key": thread_key,
              "text": goal_text, "steered": false,
          });
@@ -678,7 +678,7 @@ index de8bd715680dfa2149fb7831d07790dfa81a689a..fc5e030e4a7f08084cacc145bbb6e2a9
    threadId: string
    trace?: SlackbotV2Trace
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 58ea61ac7b392b5a86c48382fafcc53d5eb923ae..18fdf1c2b09056ffa2e4b7b282d11312e63a85fc 100644
+index 534c224ebaf63285d39f78aba9cf34c54974b373..1a7fe09a23ed3baa55d4c72eacc747cd22787c77 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
 @@ -2205,6 +2205,96 @@ describe('slackbotv2', () => {
