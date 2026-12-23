@@ -6,7 +6,7 @@ import unittest
 
 class WorkflowPermissions(unittest.TestCase):
     def test_read_only_and_pinned(self):
-        for name in ("console-ci", "validate-agent-plugin"):
+        for name in ("console-ci", "e2e", "validate-agent-plugin"):
             workflow = (Path(__file__).parents[1] / "workflows" / f"{name}.yml").read_text()
             self.assertIn("\npermissions:\n  contents: read\n\n", workflow)
             for action in re.findall(r"uses:\s+(\S+)", workflow):

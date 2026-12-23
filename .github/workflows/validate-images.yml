@@ -96,6 +96,12 @@ jobs:
       - name: Reject unsigned, unchecked, or unrelated release candidates
         run: python3 .github/scripts/test-reviewed-image-release.py
 
+      - name: Keep workflow permissions read-only and actions pinned
+        run: python3 .github/scripts/test-workflow-permissions.py
+
+      - name: Test the reviewed-image E2E workflow and wrapper
+        run: python3 .github/scripts/test-e2e-workflow.py
+
   rust:
     name: build (Dockerfile.rust, linux/amd64)
     needs: plan

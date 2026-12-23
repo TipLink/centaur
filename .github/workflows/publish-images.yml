@@ -14,6 +14,10 @@ on:
         description: Exact signed, ready-for-review or merged PR head to publish
         required: true
         type: string
+      run_e2e:
+        description: Run informational kind E2E scenarios against published reviewed images
+        type: boolean
+        default: true
 
 concurrency:
   # Reviewed package tags are global state. Serialize every branch, tag, and
@@ -648,3 +652,19 @@ jobs:
           path: centaur-release.tsv
           if-no-files-found: error
           retention-days: 90
+
+  # Informational: a scenario failure must not fail this run, because the next
+  # publication plans image reuse from the last successful one.
+  e2e:
+    name: E2E (informational)
+    needs: [release-gate, merge]
+    if: ${{ !cancelled() && needs.merge.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.run_e2e) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/e2e.yml
+    with:
+      image_tag: reviewed-${{ needs.release-gate.outputs.reviewed_commit }}
+      # env is unavailable here; a test keeps this equal to IMAGE_NAMESPACE.
+      image_namespace: tiplink/centaur
+      checkout_ref: ${{ needs.release-gate.outputs.reviewed_commit }}
+      informational: true
