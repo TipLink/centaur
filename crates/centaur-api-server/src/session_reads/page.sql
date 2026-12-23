@@ -49,8 +49,11 @@ LEFT JOIN LATERAL (
         FROM (VALUES (b.first_seq),(b.seq)) AS boundary(seq)
         JOIN brain_log l ON l.scope=b.scope AND boundary.seq BETWEEN l.lo AND l.hi
         CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
-        WHERE $3 IS NOT NULL AND NOT p.active AND starts_with(line,'['||boundary.seq||',')
-          AND line::json->>2=b.request_id
+        WHERE $3 IS NOT NULL AND NOT p.active
+          -- A terminated log ends in an empty field. PostgreSQL can reorder
+          -- AND predicates, so guard the cast inside CASE.
+          AND CASE WHEN starts_with(line,'['||boundary.seq||',')
+                   THEN line::json->>2=b.request_id ELSE false END
     ) times
 ) timing ON true
 CROSS JOIN LATERAL (

@@ -810,7 +810,7 @@ mod tests {
                 .execute(db)
                 .await
                 .unwrap();
-                sqlx::query(r#"INSERT INTO nanocode.log_chunks VALUES ('scope',8,8,'[8,1893456001000,"live",{}]')"#)
+                sqlx::query(r#"INSERT INTO nanocode.log_chunks VALUES ('scope',8,8,'[8,1893456001000,"live",{}]' || chr(10))"#)
                     .execute(db).await.unwrap();
                 let repeated = history_for(nano).await;
                 assert_eq!(
