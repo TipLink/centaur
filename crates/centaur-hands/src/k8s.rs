@@ -63,6 +63,54 @@ const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
 const PROXY_LOG_LEVEL: &str = "info";
 const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
+const HAND_REQUIRE_CA_ENV: &str = "CENTAUR_HAND_REQUIRE_CA";
+const HAND_CA_INIT_CONTAINER_NAME: &str = "hand-ca-init";
+/// Dedicated non-root UID/GID shared only by `hand-ca-init` and `iron-proxy`
+/// when `HandCaMode::EphemeralPod` is active. Keeping it distinct from the
+/// `hand` container (`1001:1001`) adds Unix DAC owner isolation (`0600`) on top
+/// of mount-namespace separation.
+const EPHEMERAL_CA_UID: i64 = 1002;
+const EPHEMERAL_CA_GID: i64 = 1002;
+const EPHEMERAL_CA_VOLUME_SIZE_LIMIT: &str = "1Mi";
+const EPHEMERAL_PROXY_CONFIG_SIZE_LIMIT: &str = "4Mi";
+
+/// Static POSIX shell script executed by `hand-ca-init` to mint an ephemeral
+/// per-hand ECDSA P-256 MITM CA inside memory-backed `emptyDir` volumes.
+///
+/// The script takes zero dynamic inputs so admission policies can pin the exact
+/// `command` array verbatim. Private key creation runs under `umask 077` so
+/// `/etc/iron-proxy-ca/ca-key.pem` is never world- or group-readable at any
+/// point, and only the public certificate is copied to `/etc/centaur-hand/ca.crt`.
+pub const HAND_EPHEMERAL_CA_INIT_SCRIPT: &str = "\
+set -eu
+umask 077
+key_file=/etc/iron-proxy-ca/ca-key.pem
+cert_file=/etc/iron-proxy-ca/ca-cert.pem
+hand_cert=/etc/centaur-hand/ca.crt
+for p in \"$key_file\" \"$cert_file\" \"$hand_cert\"; do
+  if [ -e \"$p\" ] || [ -L \"$p\" ]; then
+    echo \"ephemeral CA target already exists: $p\" >&2
+    exit 1
+  fi
+done
+/usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+  -days 7 \
+  -subj \"/CN=centaur-hand-ephemeral-ca\" \
+  -addext \"basicConstraints=critical,CA:TRUE,pathlen:0\" \
+  -addext \"keyUsage=critical,keyCertSign,cRLSign\" \
+  -addext \"subjectKeyIdentifier=hash\" \
+  -addext \"authorityKeyIdentifier=keyid:always\" \
+  -keyout \"$key_file\" \
+  -out \"$cert_file\"
+chmod 0600 \"$key_file\"
+chmod 0444 \"$cert_file\"
+cp \"$cert_file\" \"$hand_cert\"
+chmod 0444 \"$hand_cert\"
+test -s \"$key_file\"
+test -s \"$cert_file\"
+test -s \"$hand_cert\"
+test ! -e /etc/centaur-hand/ca-key.pem
+";
 const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
 const HAND_REPO_CACHE_VOLUME_NAME: &str = "repo-cache";
 const HAND_REPO_CACHE_MOUNT_PATH: &str = "/home/agent/github";
@@ -129,6 +177,24 @@ pub fn sandbox_repo_cache_access_from_principal(principal: &Principal) -> RepoCa
     }
 }
 
+/// How a hand pod obtains the iron-proxy MITM CA certificate and private key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HandCaMode {
+    /// Mount pre-created cluster CA Secrets (default; preserves existing
+    /// shared-CA deployment behavior unchanged).
+    SharedSecret {
+        ca_cert_secret_name: String,
+        ca_cert_secret_key: String,
+        ca_key_secret_name: String,
+        ca_key_secret_key: String,
+    },
+    /// Generate a fresh ephemeral CA inside each hand pod via `hand-ca-init`
+    /// into memory-backed `emptyDir` volumes (`medium: Memory`). The private
+    /// key never enters a Kubernetes Secret, never touches node disk, and is
+    /// never mounted into the `hand` container.
+    EphemeralPod,
+}
+
 /// Configuration for the Kubernetes hand driver.
 #[derive(Clone, Debug)]
 pub struct HandK8sConfig {
@@ -142,10 +208,7 @@ pub struct HandK8sConfig {
     /// The unprivileged runner account shared by both containers.
     pub service_account_name: String,
     pub iron_proxy_upstream_deny_cidrs: Vec<String>,
-    pub ca_cert_secret_name: String,
-    pub ca_cert_secret_key: String,
-    pub ca_key_secret_name: String,
-    pub ca_key_secret_key: String,
+    pub ca: HandCaMode,
     /// proxy-sync base URL the sidecar pulls its configuration from.
     pub control_url: String,
     /// Principal new, unleased hands register their proxy under.
@@ -319,10 +382,10 @@ impl HandInfra for KubernetesHandInfra {
             return HandObservation::Gone;
         }
         // Hand pods never restart a container (`restartPolicy: Never`), so a
-        // terminated hand or iron-proxy container is permanent: without the
-        // proxy the pod is never Ready again, and without the hand nothing
-        // serves the brain. Either way the hand is gone.
-        if any_container_terminated(&status) {
+        // failed init container or terminated hand/iron-proxy container is
+        // permanent: without the CA or proxy the pod is never Ready again, and
+        // without the hand nothing serves the brain. Either way the hand is gone.
+        if any_init_container_failed(&status) || any_container_terminated(&status) {
             return HandObservation::Gone;
         }
         let ready = status.conditions.as_ref().is_some_and(|conditions| {
@@ -501,50 +564,68 @@ fn build_hand_pod(
 ) -> Pod {
     let annotations = warm_pod_annotations(&config.pod_annotations);
     let repo_cache_source = repo_cache.then_some(config.repo_cache.as_ref()).flatten();
-    let mut volumes = vec![
-        secret_volume(
-            "hand-token",
-            secret_name,
-            &[KeyToPath {
-                key: "token".to_owned(),
-                path: "token".to_owned(),
-                ..Default::default()
-            }],
-        ),
-        // The CA comes straight from the deployment's CA Secrets:
-        // the hand container sees only the certificate, and the
-        // key never leaves the proxy container or gets copied.
-        secret_volume(
-            "hand-ca",
-            &config.ca_cert_secret_name,
-            &[KeyToPath {
-                key: config.ca_cert_secret_key.clone(),
-                path: "ca.crt".to_owned(),
-                ..Default::default()
-            }],
-        ),
-        empty_dir_volume("iron-proxy-config"),
-        empty_dir_volume("iron-proxy-certs"),
-        Volume {
-            name: "iron-proxy-ca".to_owned(),
-            projected: Some(ProjectedVolumeSource {
-                sources: Some(vec![
-                    secret_projection(
-                        &config.ca_cert_secret_name,
-                        &config.ca_cert_secret_key,
-                        "ca-cert.pem",
-                    ),
-                    secret_projection(
-                        &config.ca_key_secret_name,
-                        &config.ca_key_secret_key,
-                        "ca-key.pem",
-                    ),
-                ]),
-                ..Default::default()
-            }),
+    let mut volumes = vec![secret_volume(
+        "hand-token",
+        secret_name,
+        &[KeyToPath {
+            key: "token".to_owned(),
+            path: "token".to_owned(),
             ..Default::default()
-        },
-    ];
+        }],
+    )];
+    let init_containers = match &config.ca {
+        HandCaMode::SharedSecret {
+            ca_cert_secret_name,
+            ca_cert_secret_key,
+            ca_key_secret_name,
+            ca_key_secret_key,
+        } => {
+            // The CA comes straight from the deployment's CA Secrets:
+            // the hand container sees only the certificate, and the
+            // key never leaves the proxy container or gets copied.
+            volumes.extend([
+                secret_volume(
+                    "hand-ca",
+                    ca_cert_secret_name,
+                    &[KeyToPath {
+                        key: ca_cert_secret_key.clone(),
+                        path: "ca.crt".to_owned(),
+                        ..Default::default()
+                    }],
+                ),
+                empty_dir_volume("iron-proxy-config"),
+                empty_dir_volume("iron-proxy-certs"),
+                Volume {
+                    name: "iron-proxy-ca".to_owned(),
+                    projected: Some(ProjectedVolumeSource {
+                        sources: Some(vec![
+                            secret_projection(
+                                ca_cert_secret_name,
+                                ca_cert_secret_key,
+                                "ca-cert.pem",
+                            ),
+                            secret_projection(ca_key_secret_name, ca_key_secret_key, "ca-key.pem"),
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ]);
+            None
+        }
+        HandCaMode::EphemeralPod => {
+            // Every volume holding the ephemeral CA key (including
+            // `iron-proxy-config`, where iron-proxy's entrypoint copies
+            // `ca.key`) is backed strictly by tmpfs (`medium: Memory`).
+            volumes.extend([
+                memory_empty_dir_volume("hand-ca", EPHEMERAL_CA_VOLUME_SIZE_LIMIT),
+                memory_empty_dir_volume("iron-proxy-config", EPHEMERAL_PROXY_CONFIG_SIZE_LIMIT),
+                memory_empty_dir_volume("iron-proxy-certs", EPHEMERAL_CA_VOLUME_SIZE_LIMIT),
+                memory_empty_dir_volume("iron-proxy-ca", EPHEMERAL_CA_VOLUME_SIZE_LIMIT),
+            ]);
+            Some(vec![hand_ca_init_container(config)])
+        }
+    };
     if let Some(source) = repo_cache_source {
         volumes.push(repo_cache_volume(source));
     }
@@ -576,6 +657,7 @@ fn build_hand_pod(
                 fs_group_change_policy: Some("OnRootMismatch".to_owned()),
                 ..Default::default()
             }),
+            init_containers,
             containers: vec![
                 hand_container(config, repo_cache_source.is_some()),
                 proxy_container(config, secret_name),
@@ -583,6 +665,51 @@ fn build_hand_pod(
             volumes: Some(volumes),
             ..Default::default()
         }),
+        ..Default::default()
+    }
+}
+
+fn hand_ca_init_container(config: &HandK8sConfig) -> Container {
+    Container {
+        name: HAND_CA_INIT_CONTAINER_NAME.to_owned(),
+        image: Some(config.image.clone()),
+        image_pull_policy: config.image_pull_policy.clone(),
+        command: Some(vec![
+            "/bin/sh".to_owned(),
+            "-ec".to_owned(),
+            HAND_EPHEMERAL_CA_INIT_SCRIPT.to_owned(),
+        ]),
+        resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
+            claims: None,
+            requests: Some(BTreeMap::from([
+                ("cpu".to_owned(), Quantity("50m".to_owned())),
+                ("memory".to_owned(), Quantity("64Mi".to_owned())),
+            ])),
+            limits: Some(BTreeMap::from([
+                ("cpu".to_owned(), Quantity("200m".to_owned())),
+                ("memory".to_owned(), Quantity("128Mi".to_owned())),
+            ])),
+        }),
+        security_context: Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            capabilities: Some(Capabilities {
+                drop: Some(vec!["ALL".to_owned()]),
+                ..Default::default()
+            }),
+            read_only_root_filesystem: Some(true),
+            run_as_group: Some(EPHEMERAL_CA_GID),
+            run_as_non_root: Some(true),
+            run_as_user: Some(EPHEMERAL_CA_UID),
+            seccomp_profile: Some(SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![
+            volume_mount("iron-proxy-ca", "/etc/iron-proxy-ca", false),
+            volume_mount("hand-ca", "/etc/centaur-hand", false),
+        ]),
         ..Default::default()
     }
 }
@@ -609,6 +736,12 @@ fn hand_container(config: &HandK8sConfig, mount_repo_cache: bool) -> Container {
     }
     for (name, value) in &config.extra_env {
         env_vars.insert(name.clone(), env(name, value));
+    }
+    if matches!(config.ca, HandCaMode::EphemeralPod) {
+        env_vars.insert(
+            HAND_REQUIRE_CA_ENV.to_owned(),
+            env(HAND_REQUIRE_CA_ENV, "true"),
+        );
     }
     let mut volume_mounts = vec![
         volume_mount("hand-token", "/var/run/centaur-hand", true),
@@ -726,17 +859,34 @@ fn proxy_container(config: &HandK8sConfig, secret_name: &str) -> Container {
         ]),
         readiness_probe: Some(proxy_health_probe(Some(1), Some(150))),
         liveness_probe: Some(proxy_health_probe(None, None)),
-        security_context: Some(SecurityContext {
-            allow_privilege_escalation: Some(false),
-            capabilities: Some(Capabilities {
-                drop: Some(vec!["ALL".to_owned()]),
+        security_context: Some(match config.ca {
+            HandCaMode::SharedSecret { .. } => SecurityContext {
+                allow_privilege_escalation: Some(false),
+                capabilities: Some(Capabilities {
+                    drop: Some(vec!["ALL".to_owned()]),
+                    ..Default::default()
+                }),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_owned(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            seccomp_profile: Some(SeccompProfile {
-                type_: "RuntimeDefault".to_owned(),
+            },
+            HandCaMode::EphemeralPod => SecurityContext {
+                allow_privilege_escalation: Some(false),
+                capabilities: Some(Capabilities {
+                    drop: Some(vec!["ALL".to_owned()]),
+                    ..Default::default()
+                }),
+                run_as_group: Some(EPHEMERAL_CA_GID),
+                run_as_non_root: Some(true),
+                run_as_user: Some(EPHEMERAL_CA_UID),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_owned(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
+            },
         }),
         volume_mounts: Some(vec![
             volume_mount("iron-proxy-config", "/etc/iron-proxy", false),
@@ -950,6 +1100,18 @@ fn empty_dir_volume(name: &str) -> Volume {
     }
 }
 
+fn memory_empty_dir_volume(name: &str, size_limit: &str) -> Volume {
+    Volume {
+        name: name.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            medium: Some("Memory".to_owned()),
+            size_limit: Some(Quantity(size_limit.to_owned())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 fn secret_volume(name: &str, secret_name: &str, items: &[KeyToPath]) -> Volume {
     Volume {
         name: name.to_owned(),
@@ -1015,6 +1177,23 @@ fn lease_pod_annotation_patch(configured: &BTreeMap<String, String>) -> serde_js
             "annotations": annotations,
         }
     })
+}
+
+/// Whether any init container of the pod terminated with a non-zero exit code.
+fn any_init_container_failed(status: &k8s_openapi::api::core::v1::PodStatus) -> bool {
+    status
+        .init_container_statuses
+        .as_ref()
+        .is_some_and(|statuses| {
+            statuses.iter().any(|container| {
+                container.state.as_ref().is_some_and(|state| {
+                    state
+                        .terminated
+                        .as_ref()
+                        .is_some_and(|terminated| terminated.exit_code != 0)
+                })
+            })
+        })
 }
 
 /// Whether any container of the pod has terminated.
@@ -1156,10 +1335,12 @@ mod tests {
             iron_proxy_resources: None,
             service_account_name: "centaur-runner".to_owned(),
             iron_proxy_upstream_deny_cidrs: Vec::new(),
-            ca_cert_secret_name: "ca-cert".to_owned(),
-            ca_cert_secret_key: "ca.crt".to_owned(),
-            ca_key_secret_name: "ca-key".to_owned(),
-            ca_key_secret_key: "ca.key".to_owned(),
+            ca: HandCaMode::SharedSecret {
+                ca_cert_secret_name: "ca-cert".to_owned(),
+                ca_cert_secret_key: "ca.crt".to_owned(),
+                ca_key_secret_name: "ca-key".to_owned(),
+                ca_key_secret_key: "ca.key".to_owned(),
+            },
             control_url: "http://proxy-sync:8080".to_owned(),
             bootstrap_principal: "prn_bootstrap".to_owned(),
             resources: None,
@@ -1322,5 +1503,248 @@ mod tests {
             .expect("PVC volume source");
         assert_eq!(pvc.claim_name, "centaur-repo-cache");
         assert_eq!(pvc.read_only, Some(true));
+    }
+
+    #[test]
+    fn shared_secret_ca_mode_preserves_default_pod_spec() {
+        let config = test_config(None);
+        let labels = KubernetesHandInfra::labels("hnd_default");
+        let pod = build_hand_pod(&config, "hand-hnd-default", "hand-secret", &labels, false);
+        let spec = pod.spec.expect("pod spec");
+
+        assert!(
+            spec.init_containers.is_none(),
+            "Default SharedSecret mode must not add initContainers"
+        );
+        let volumes = spec.volumes.as_deref().unwrap_or_default();
+        assert_eq!(volumes.len(), 5);
+
+        let hand_ca = volumes
+            .iter()
+            .find(|v| v.name == "hand-ca")
+            .expect("hand-ca volume");
+        assert_eq!(
+            hand_ca
+                .secret
+                .as_ref()
+                .and_then(|s| s.secret_name.as_deref()),
+            Some("ca-cert")
+        );
+        assert!(hand_ca.empty_dir.is_none());
+
+        let proxy_ca = volumes
+            .iter()
+            .find(|v| v.name == "iron-proxy-ca")
+            .expect("iron-proxy-ca volume");
+        assert!(proxy_ca.projected.is_some());
+        assert!(proxy_ca.empty_dir.is_none());
+
+        for name in ["iron-proxy-config", "iron-proxy-certs"] {
+            let vol = volumes.iter().find(|v| v.name == name).expect(name);
+            let empty = vol.empty_dir.as_ref().expect("emptyDir");
+            assert!(empty.medium.is_none());
+            assert!(empty.size_limit.is_none());
+        }
+
+        let hand = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "hand")
+            .expect("hand");
+        assert!(
+            !hand
+                .env
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.name == HAND_REQUIRE_CA_ENV),
+            "Default SharedSecret mode must not set CENTAUR_HAND_REQUIRE_CA"
+        );
+
+        let proxy = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "iron-proxy")
+            .expect("iron-proxy");
+        let proxy_sc = proxy.security_context.as_ref().expect("proxy sc");
+        assert!(proxy_sc.run_as_user.is_none());
+        assert!(proxy_sc.run_as_group.is_none());
+        assert!(proxy_sc.run_as_non_root.is_none());
+    }
+
+    #[test]
+    fn ephemeral_pod_ca_mode_isolates_key_in_memory_and_strips_ca_secrets() {
+        let mut config = test_config(None);
+        config.ca = HandCaMode::EphemeralPod;
+        let labels = KubernetesHandInfra::labels("hnd_ephemeral");
+        let pod = build_hand_pod(&config, "hand-hnd-ephemeral", "hand-secret", &labels, false);
+        let spec = pod.spec.as_ref().expect("pod spec");
+
+        // Init container generates the CA with restricted non-root securityContext
+        // and mounts ONLY iron-proxy-ca and hand-ca (never hand-token).
+        let init_containers = spec
+            .init_containers
+            .as_deref()
+            .expect("ephemeral CA requires hand-ca-init initContainer");
+        assert_eq!(init_containers.len(), 1);
+        let init = &init_containers[0];
+        assert_eq!(init.name, HAND_CA_INIT_CONTAINER_NAME);
+        assert_eq!(init.image.as_deref(), Some("centaur-hand:test"));
+        assert_eq!(init.image_pull_policy.as_deref(), Some("IfNotPresent"));
+        assert_eq!(
+            init.command.as_deref(),
+            Some(
+                [
+                    "/bin/sh".to_owned(),
+                    "-ec".to_owned(),
+                    HAND_EPHEMERAL_CA_INIT_SCRIPT.to_owned(),
+                ]
+                .as_slice()
+            )
+        );
+        let init_sc = init.security_context.as_ref().expect("init sc");
+        assert_eq!(init_sc.allow_privilege_escalation, Some(false));
+        assert_eq!(init_sc.read_only_root_filesystem, Some(true));
+        assert_eq!(init_sc.run_as_non_root, Some(true));
+        assert_eq!(init_sc.run_as_user, Some(EPHEMERAL_CA_UID));
+        assert_eq!(init_sc.run_as_group, Some(EPHEMERAL_CA_GID));
+        assert_eq!(
+            init_sc
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.drop.as_deref()),
+            Some(["ALL".to_owned()].as_slice())
+        );
+        assert_eq!(
+            init_sc.seccomp_profile.as_ref().map(|s| s.type_.as_str()),
+            Some("RuntimeDefault")
+        );
+        let init_mounts: Vec<(&str, &str, Option<bool>)> = init
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| (m.name.as_str(), m.mount_path.as_str(), m.read_only))
+            .collect();
+        assert_eq!(
+            init_mounts,
+            vec![
+                ("iron-proxy-ca", "/etc/iron-proxy-ca", None),
+                ("hand-ca", "/etc/centaur-hand", None),
+            ]
+        );
+
+        // Volumes: ONLY hand-token is a Secret; all four CA/proxy volumes are
+        // memory-backed emptyDir with explicit sizeLimit; zero CA Secret refs.
+        let volumes = spec.volumes.as_deref().unwrap_or_default();
+        assert_eq!(volumes.len(), 5);
+        for vol in volumes {
+            if vol.name == "hand-token" {
+                assert_eq!(
+                    vol.secret.as_ref().and_then(|s| s.secret_name.as_deref()),
+                    Some("hand-secret")
+                );
+            } else {
+                assert!(
+                    vol.secret.is_none() && vol.projected.is_none(),
+                    "volume {} must not reference any Secret in ephemeral CA mode",
+                    vol.name
+                );
+                let empty = vol
+                    .empty_dir
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("volume {} must be emptyDir", vol.name));
+                assert_eq!(empty.medium.as_deref(), Some("Memory"));
+                assert!(empty.size_limit.is_some());
+            }
+        }
+
+        // Hand container mounts ONLY hand-token (ro) and hand-ca (ro); never
+        // mounts iron-proxy-ca or iron-proxy-config; requires CA fail-closed.
+        let hand = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "hand")
+            .expect("hand");
+        let hand_sc = hand.security_context.as_ref().expect("hand sc");
+        assert_eq!(hand_sc.run_as_user, Some(1001));
+        assert_ne!(hand_sc.run_as_user, Some(EPHEMERAL_CA_UID));
+        let hand_mounts: Vec<(&str, &str, Option<bool>)> = hand
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| (m.name.as_str(), m.mount_path.as_str(), m.read_only))
+            .collect();
+        assert_eq!(
+            hand_mounts,
+            vec![
+                ("hand-token", "/var/run/centaur-hand", Some(true)),
+                ("hand-ca", "/etc/centaur-hand", Some(true)),
+            ]
+        );
+        assert!(
+            hand.env
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.name == HAND_REQUIRE_CA_ENV && e.value.as_deref() == Some("true"))
+        );
+
+        // iron-proxy container runs as the dedicated ephemeral CA UID (1002),
+        // mounts iron-proxy-ca read-only, and never mounts hand-ca or hand-token.
+        let proxy = spec
+            .containers
+            .iter()
+            .find(|c| c.name == "iron-proxy")
+            .expect("iron-proxy");
+        let proxy_sc = proxy.security_context.as_ref().expect("proxy sc");
+        assert_eq!(proxy_sc.run_as_non_root, Some(true));
+        assert_eq!(proxy_sc.run_as_user, Some(EPHEMERAL_CA_UID));
+        assert_eq!(proxy_sc.run_as_group, Some(EPHEMERAL_CA_GID));
+        let proxy_mounts: Vec<(&str, &str, Option<bool>)> = proxy
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| (m.name.as_str(), m.mount_path.as_str(), m.read_only))
+            .collect();
+        assert_eq!(
+            proxy_mounts,
+            vec![
+                ("iron-proxy-config", "/etc/iron-proxy", None),
+                ("iron-proxy-certs", "/certs", None),
+                ("iron-proxy-ca", "/etc/iron-proxy-ca", Some(true)),
+            ]
+        );
+
+        // Serialized pod JSON contains zero references to shared CA secret names.
+        let serialized = serde_json::to_string(&pod).expect("serialize pod");
+        assert!(!serialized.contains("ca-cert\""));
+        assert!(!serialized.contains("ca-key\""));
+        assert!(!serialized.contains("centaur-firewall-ca"));
+    }
+
+    #[test]
+    fn failed_init_container_makes_hand_gone_while_succeeded_init_does_not() {
+        use k8s_openapi::api::core::v1::{
+            ContainerState, ContainerStateTerminated, ContainerStatus, PodStatus,
+        };
+        let init_status = |exit_code: i32| PodStatus {
+            init_container_statuses: Some(vec![ContainerStatus {
+                name: HAND_CA_INIT_CONTAINER_NAME.to_owned(),
+                state: Some(ContainerState {
+                    terminated: Some(ContainerStateTerminated {
+                        exit_code,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert!(!any_init_container_failed(&init_status(0)));
+        assert!(any_init_container_failed(&init_status(1)));
     }
 }

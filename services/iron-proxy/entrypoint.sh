@@ -16,14 +16,15 @@ log_json() {
 
 mkdir -p "$CONFIG_DIR" "$CERT_SHARE"
 
-# ── Load required CA from the pre-created Kubernetes Secret volume ─────────
-if [ ! -f "$CA_MOUNT_DIR/ca-cert.pem" ] || [ ! -f "$CA_MOUNT_DIR/ca-key.pem" ]; then
-    log_json "error" "ca_unavailable" "required CA files not found at $CA_MOUNT_DIR; refusing to start"
+# ── Load required CA from the mounted volume (Secret or ephemeral tmpfs) ───
+if [ ! -f "$CA_MOUNT_DIR/ca-cert.pem" ] || [ ! -s "$CA_MOUNT_DIR/ca-cert.pem" ] \
+    || [ ! -f "$CA_MOUNT_DIR/ca-key.pem" ] || [ ! -s "$CA_MOUNT_DIR/ca-key.pem" ]; then
+    log_json "error" "ca_unavailable" "required CA files missing or empty at $CA_MOUNT_DIR; refusing to start"
     exit 1
 fi
 
 cp "$CA_MOUNT_DIR/ca-cert.pem" "$CA_CERT"
-cp "$CA_MOUNT_DIR/ca-key.pem" "$CA_KEY"
+(umask 077 && cp "$CA_MOUNT_DIR/ca-key.pem" "$CA_KEY")
 chmod 600 "$CA_KEY"
 log_json "info" "ca_loaded" "loaded CA from mounted volume at $CA_MOUNT_DIR"
 

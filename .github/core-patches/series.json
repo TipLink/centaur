@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "9a3279896250418f770aaa6ac74f03824bd65080",
+  "result_tree": "570df991eacff233cd5a59b3ccdc9a2cd9b2c4c3",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -339,6 +339,10 @@
     {
       "file": "0084-slack-user-input-nudge.patch",
       "sha256": "1c96dc7be902e323099661b3553551099d8076751aa9644d6a38d2775ac858ce"
+    },
+    {
+      "file": "0085-hands-ephemeral-pod-ca.patch",
+      "sha256": "3327e41761832ec6ac662b5b03433392904551a9cb543fadf8d9c28feb9f8762"
     }
   ]
 }

@@ -10,6 +10,12 @@ mkdir -p "$state" "$home/workspace"
 # point every client that honors one of these variables at it.
 ca_mount="/etc/centaur-hand/ca.crt"
 if [ -s "$ca_mount" ]; then
+    if [ "${CENTAUR_HAND_REQUIRE_CA:-false}" = "true" ]; then
+        if ! grep -q "BEGIN CERTIFICATE" "$ca_mount" || grep -q "PRIVATE KEY" "$ca_mount"; then
+            echo "invalid CA certificate bundle at $ca_mount; refusing to start" >&2
+            exit 1
+        fi
+    fi
     # Always start from the image roots: hands may egress directly, not only
     # through the proxy, so public CAs must stay trusted.
     combined="$state/ca-certificates.crt"
@@ -19,6 +25,9 @@ if [ -s "$ca_mount" ]; then
     export NODE_EXTRA_CA_CERTS="$combined"
     export GIT_SSL_CAINFO="$combined"
     export CURL_CA_BUNDLE="$combined"
+elif [ "${CENTAUR_HAND_REQUIRE_CA:-false}" = "true" ]; then
+    echo "required CA certificate missing or empty at $ca_mount; refusing to start" >&2
+    exit 1
 fi
 
 exec /usr/local/bin/centaur-hand "$@"
