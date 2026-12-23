@@ -7,7 +7,7 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
                AND r.execution_id=p.execution_id AND r.status='pending') THEN 'waiting_input'
             -- Brain serializes questions per thread. Read only the last
             -- question transition for this running execution, never its answers.
-            WHEN p.harness_type='nanocode' AND status='running' AND (
+            WHEN p.harness_type='nanocode' AND p.status='running' AND (
                 SELECT event#>>'{3,type}'='session.user_input.requested'
                 FROM brain b JOIN brain_log l ON l.scope=b.scope AND l.hi>=b.first_seq
                 CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
@@ -18,14 +18,41 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
                       ('session.user_input.requested','session.user_input.resolved')
                 ORDER BY (event->>0)::bigint DESC LIMIT 1
             ) THEN 'waiting_input'
-            WHEN active OR status='failed' THEN status
-            WHEN status IN ('cancelled','interrupted') THEN 'interrupted'
+            WHEN active OR p.status='failed' THEN p.status
+            WHEN p.status IN ('cancelled','interrupted') THEN 'interrupted'
             ELSE 'idle' END AS status,
+       -- Only expose fields from the selected execution. Never pass the
+       -- raw result, usage metadata, log body or failure text to the client.
+       CASE WHEN b.request_id IS NOT NULL THEN jsonb_build_object(
+           'model', CASE WHEN jsonb_typeof(b.result#>'{ok,model}')='string'
+                         THEN b.result#>'{ok,model}' END,
+           'total_tokens', CASE WHEN jsonb_typeof(b.result#>'{ok,usage,total_tokens}')='number'
+                                THEN b.result#>'{ok,usage,total_tokens}' END,
+           'duration_ms', CASE WHEN NOT p.active AND timing.finish_ms>=timing.start_ms
+                               THEN timing.finish_ms-timing.start_ms END
+       ) END AS latest_turn,
        m.message_count,m.participants,
        (SELECT left(body,240) FROM public_messages m
         WHERE m.thread_key=p.thread_key AND body <> ''
         ORDER BY created_at DESC,id DESC LIMIT 1) preview
 FROM page p
+LEFT JOIN brain b ON p.harness_type='nanocode' AND b.thread_key=p.thread_key
+    AND b.request_id=p.execution_id
+-- Measure wall time from the turn boundaries, including any queue or input wait.
+-- A different execution may own the tail. Missing boundaries mean unknown time.
+LEFT JOIN LATERAL (
+    SELECT max(ms) FILTER (WHERE seq=b.first_seq) AS start_ms,
+           max(ms) FILTER (WHERE seq=b.seq) AS finish_ms
+    FROM (
+        SELECT boundary.seq,
+               substring(line FROM '^\[[0-9]+, *([0-9]+),')::bigint AS ms
+        FROM (VALUES (b.first_seq),(b.seq)) AS boundary(seq)
+        JOIN brain_log l ON l.scope=b.scope AND boundary.seq BETWEEN l.lo AND l.hi
+        CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
+        WHERE $3 IS NOT NULL AND NOT p.active AND starts_with(line,'['||boundary.seq||',')
+          AND line::json->>2=b.request_id
+    ) times
+) timing ON true
 CROSS JOIN LATERAL (
     SELECT count(*) AS message_count,
            jsonb_agg(DISTINCT jsonb_build_object(

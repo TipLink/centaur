@@ -1139,11 +1139,19 @@ pub(crate) mod tests {
     pub(crate) async fn model_server(
         gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        scripted_model(gate, |_| false).await
+    }
+
+    async fn scripted_model(
+        gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+        cut_stream: fn(usize) -> bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use axum::{extract::State as Shared, response::IntoResponse};
         type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
         type Gate = Option<std::sync::Arc<tokio::sync::Semaphore>>;
+        type MockState = (Bodies, Gate, fn(usize) -> bool);
         async fn responses(
-            Shared((bodies, gate)): Shared<(Bodies, Gate)>,
+            Shared((bodies, gate, cut_stream)): Shared<MockState>,
             Json(body): Json<Value>,
         ) -> impl IntoResponse {
             // Each turn calls the tool once, then answers: answered when a
@@ -1166,7 +1174,11 @@ pub(crate) mod tests {
                 .filter(|item| item["type"] == "function_call_output")
                 .count();
             let native_questions = offers_question_tool(&body);
-            bodies.lock().unwrap().push(body);
+            let request = {
+                let mut bodies = bodies.lock().unwrap();
+                bodies.push(body);
+                bodies.len()
+            };
             if !answered && let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
             }
@@ -1205,6 +1217,9 @@ pub(crate) mod tests {
             };
             let stream = events
                 .into_iter()
+                .take_while(|event| {
+                    !cut_stream(request) || event["type"] != "response.output_item.done"
+                })
                 .enumerate()
                 .map(|(sequence, mut event)| {
                     event["sequence_number"] = json!(sequence);
@@ -1219,11 +1234,65 @@ pub(crate) mod tests {
         let bodies = Bodies::default();
         let router = Router::new()
             .route("/v1/responses", post(responses))
-            .with_state((std::sync::Arc::clone(&bodies), gate));
+            .with_state((std::sync::Arc::clone(&bodies), gate, cut_stream));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
         (url, bodies)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn premature_codex_eof_resumes_without_repeating_the_cell() {
+        use crate::codemode::tests::{Seen, serve};
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 1, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+        let (url, bodies) = scripted_model(None, |request| request == 2).await;
+        let brain = brain_with(&url, &executor, None).await;
+        let thread = "slack:T:C:1";
+        let (token, _) = brain.token(thread, now());
+        assert_eq!(brain.submit(thread, "exe_eof", Some(&token)).await.0, 200);
+        let stream = events(&brain, thread, "exe_eof").await;
+        assert_eq!(
+            stream.matches("event: session.execution_completed").count(),
+            1,
+            "{stream}"
+        );
+        assert!(!stream.contains("event: session.execution_failed"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert!(
+            bodies[2]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "function_call_output"
+                    && item["call_id"] == "call_cell_1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn premature_codex_eof_exhausts_the_turn_restart_budget() {
+        let (url, bodies) = scripted_model(None, |_| true).await;
+        let brain = brain_with(&url, "http://127.0.0.1:1", None).await;
+        let thread = "slack:T:C:1";
+        assert_eq!(brain.submit(thread, "exe_eof", None).await.0, 200);
+        let stream = events(&brain, thread, "exe_eof").await;
+        assert_eq!(
+            stream.matches("event: session.execution_failed").count(),
+            1,
+            "{stream}"
+        );
+        assert!(stream.contains("giving up after"), "{stream}");
+        assert_eq!(bodies.lock().unwrap().len(), 4);
     }
 
     async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
@@ -3492,6 +3561,57 @@ pub(crate) mod tests {
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
         (url, openai_bodies, claude_bodies, gemini_bodies)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pdf_input_is_private_and_native_only_on_supported_backends() {
+        let (url, openai, claude, gemini) = multi_provider_server().await;
+        let brain = brain_with(&url, "http://127.0.0.1:1", None).await;
+        let data = "JVBERi0xLjcKJSVFT0YK";
+        for (i, model) in ["claude-sonnet-5-5", "gemini-2.5-flash", "gpt-6.3-astra"]
+            .iter()
+            .enumerate()
+        {
+            let thread = format!("slack:T:C:pdf{i}");
+            let request = format!("exe_pdf{i}");
+            let (token, _) = brain.token(&thread, now());
+            let (status, response) = brain.submit_body(&thread, json!({
+                "request_id":request,"tool_token":token,
+                "input_line":{"type":"user","model":model,"thread_key":thread,"message":{"content":[
+                    {"type":"text","text":"Read this document."},
+                    {"type":"attachment","name":"report.pdf","mimeType":"application/pdf","fileId":"Fpdf","dataBase64":data}
+                ]}}
+            })).await;
+            assert_eq!(status, 200);
+            assert!(!response.to_string().contains(data));
+            let stream = events(&brain, &thread, &request).await;
+            assert!(stream.contains("event: session.execution_completed"));
+            assert!(stream.contains("report.pdf"));
+            assert!(!stream.contains(data));
+            assert!(!stream.contains("image_file_ids"));
+        }
+        let claude = claude.lock().unwrap();
+        let gemini = gemini.lock().unwrap();
+        let codex = openai.lock().unwrap();
+        assert!(claude[0]["messages"].as_array().unwrap().iter().any(|m| {
+            m["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p["type"] == "document"
+                        && p["source"]["media_type"] == "application/pdf"
+                        && p["source"]["data"] == data
+                })
+            })
+        }));
+        assert!(gemini[0].1["contents"].as_array().unwrap().iter().any(|m| {
+            m["parts"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    p["inlineData"]["mimeType"] == "application/pdf"
+                        && p["inlineData"]["data"] == data
+                })
+            })
+        }));
+        assert!(!codex[0].to_string().contains(data));
+        assert!(codex[0].to_string().contains("PDF omitted"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -7,27 +7,56 @@ use serde_json::Value;
 
 /// Largest non-image text attachment decoded inline into a turn prompt.
 const MAX_INLINE_TEXT_BYTES: usize = 64 * 1024;
-/// Maximum number of image inputs passed to the model per turn.
-const MAX_IMAGES_PER_TURN: usize = 10;
-/// Maximum aggregate base64 image payload across a single turn (24 MiB).
-const MAX_IMAGE_BASE64_BYTES_PER_TURN: usize = 24 * 1024 * 1024;
+/// Maximum number of image and PDF inputs passed to the model per turn.
+const MAX_MEDIA_PER_TURN: usize = 10;
+/// Maximum aggregate base64 media payload across a single turn (24 MiB).
+const MAX_MEDIA_BASE64_BYTES_PER_TURN: usize = 24 * 1024 * 1024;
 
 // The pinned Claude adapter validates the *original* prompt when reconstructing a
 // durable turn, before its normal image preparation. Match its decoded-byte limit.
 const CLAUDE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
+// Match the pinned Claude adapter's document limit before durable admission.
+const CLAUDE_DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
+const PDF_PREFIX: &str = "data:application/pdf;base64,";
+
 pub async fn prepare_prompt(mut prompt: Prompt, backend: &str) -> Result<Prompt, &'static str> {
+    // Use the resolved backend, including on steers. The pinned Codex adapter
+    // disables input_file writes. Never enqueue file bytes for that route.
+    if let PromptInput::Content(items) = &mut prompt.instruction {
+        for item in items {
+            if let UserInput::File { file_data, .. } = item {
+                let reason = match backend {
+                    "antigravity" => continue,
+                    "claude" => {
+                        // push_attachment already validated canonical padded base64.
+                        if file_data.strip_prefix(PDF_PREFIX).is_some_and(|data| {
+                            data.trim_end_matches('=').len() * 3 / 4 <= CLAUDE_DOCUMENT_BYTES
+                        }) {
+                            continue;
+                        }
+                        "exceeds Claude's 10 MiB document limit"
+                    }
+                    _ => "this backend does not support inline documents",
+                };
+                *item = UserInput::Text {
+                    text: format!("[PDF omitted: {reason}]"),
+                };
+            }
+        }
+    }
     if backend == "claude"
         && let PromptInput::Content(items) = &prompt.instruction
-        && items
-            .iter()
-            .any(|item| matches!(item, UserInput::Image { .. }))
+        && (items.len() > 100
+            || items
+                .iter()
+                .any(|item| matches!(item, UserInput::Image { .. })))
     {
         prompt = nanocode_executor::spawn_blocking(move || {
             if let PromptInput::Content(items) = &mut prompt.instruction {
                 // Claude replays at most 100 content items. Keep valid prompts unchanged.
                 // Joining adjacent text as in join_or_continue leaves at most 21 items
-                // around the ten images admitted by ImageBudget.
+                // around the ten media inputs admitted by ImageBudget.
                 if items.len() > 100 {
                     items.dedup_by(|next, prior| match (next, prior) {
                         (UserInput::Text { text }, UserInput::Text { text: before }) => {
@@ -93,7 +122,7 @@ fn fit_claude_image(url: &mut String) -> Option<()> {
 
 #[derive(Debug)]
 pub enum Input {
-    User(UserTurn),
+    User(Box<UserTurn>),
     Interrupt,
     Ignored,
 }
@@ -112,17 +141,23 @@ pub struct UserTurn {
 pub struct ImageBudget {
     // Include unnamed images so the count covers every admitted input.
     files: Vec<Option<String>>,
+    pdf_count: usize,
     base64_bytes: usize,
 }
 
 impl ImageBudget {
-    fn reserve(&mut self, base64_bytes: usize, id: Option<&str>) -> Result<(), &'static str> {
-        if self.files.len() >= MAX_IMAGES_PER_TURN {
+    fn check(&self, base64_bytes: usize) -> Result<(), &'static str> {
+        if self.files.len() + self.pdf_count >= MAX_MEDIA_PER_TURN {
             return Err("per-turn image limit reached");
         }
-        if self.base64_bytes.saturating_add(base64_bytes) > MAX_IMAGE_BASE64_BYTES_PER_TURN {
+        if self.base64_bytes.saturating_add(base64_bytes) > MAX_MEDIA_BASE64_BYTES_PER_TURN {
             return Err("per-turn image payload limit exceeded");
         }
+        Ok(())
+    }
+
+    fn reserve(&mut self, base64_bytes: usize, id: Option<&str>) -> Result<(), &'static str> {
+        self.check(base64_bytes)?;
         self.files.push(id.map(sanitize_label));
         self.base64_bytes += base64_bytes;
         Ok(())
@@ -156,14 +191,14 @@ pub fn parse(line: &str) -> Result<Input, String> {
     match kind {
         "user" => {
             let (prompt, goal_text, images) = prompt(&value, thread_key.as_deref());
-            Ok(Input::User(UserTurn {
+            Ok(Input::User(Box::new(UserTurn {
                 model: string(&value, "model"),
                 reasoning: string(&value, "reasoning"),
                 prompt,
                 images,
                 goal_text,
                 client_user_message_id: string(&value, "client_user_message_id"),
-            }))
+            })))
         }
         "interrupt" => Ok(Input::Interrupt),
         _ => Ok(Input::Ignored),
@@ -340,7 +375,42 @@ fn push_attachment(
         label.push_str(" (content omitted from this message)");
     }
 
-    if let (Some(mime), Some(data)) = (image_mime(mime_type, name), data_base64) {
+    let mime = media_mime(mime_type, name);
+    if mime == Some("application/pdf") {
+        if let Some(data) = data_base64.filter(|_| fetch_error.is_none()) {
+            let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
+            if budget.check(cleaned.len()).is_err() {
+                label.push_str(" (PDF omitted: per-turn media limit exceeded)");
+            } else if base64::engine::general_purpose::STANDARD
+                .decode(&cleaned)
+                .is_ok_and(|bytes| bytes.starts_with(b"%PDF-"))
+            {
+                budget.pdf_count += 1;
+                budget.base64_bytes += cleaned.len();
+                *has_non_text = true;
+                items.push(UserInput::Text {
+                    text: label.clone(),
+                });
+                // The label already carries the name. Do not pass untrusted paths
+                // or oversized titles into a provider's filename field.
+                items.push(UserInput::File {
+                    file_data: format!("{PDF_PREFIX}{cleaned}"),
+                    filename: None,
+                });
+                goal_parts.push(label);
+                return;
+            } else {
+                label.push_str(" (PDF omitted: invalid PDF data)");
+            }
+        }
+        items.push(UserInput::Text {
+            text: label.clone(),
+        });
+        goal_parts.push(label);
+        return;
+    }
+
+    if let (Some(mime), Some(data)) = (mime, data_base64) {
         let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
         if !cleaned.is_empty() {
             match budget.reserve(cleaned.len(), file_id) {
@@ -416,7 +486,7 @@ fn attachment_label(
     format!("[attachment: {}]", fields.join(" "))
 }
 
-fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static str> {
+fn media_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static str> {
     if let Some(mime) = mime_type {
         match mime
             .split(';')
@@ -426,6 +496,7 @@ fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static st
             .to_ascii_lowercase()
             .as_str()
         {
+            "application/pdf" => return Some("application/pdf"),
             "image/png" => return Some("image/png"),
             "image/jpeg" | "image/jpg" => return Some("image/jpeg"),
             "image/gif" => return Some("image/gif"),
@@ -438,6 +509,7 @@ fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static st
         .map(|(_, e)| e.to_ascii_lowercase())
         .as_deref()
     {
+        Some("pdf") => Some("application/pdf"),
         Some("png") => Some("image/png"),
         Some("jpg" | "jpeg") => Some("image/jpeg"),
         Some("gif") => Some("image/gif"),
@@ -750,8 +822,66 @@ mod tests {
     }
 
     #[test]
+    fn pdf_validation_budget_and_receipts() {
+        let pdf = serde_json::json!({"type":"attachment","name":"report.PDF","fileId":"Fpdf","dataBase64":"JVBE Ri0="});
+        let mut parts = vec![
+            serde_json::json!({"type":"attachment","mimeType":"application/pdf","dataBase64":"!bad"}),
+            serde_json::json!({"type":"attachment","mimeType":"application/pdf","dataBase64":"YWJj"}),
+            serde_json::json!({"fetchError":"missing","type":"attachment","name":"missing.pdf","dataBase64":"JVBERi0="}),
+            serde_json::json!({"type":"attachment","name":"wrong.pdf","mimeType":"application/zip","dataBase64":"JVBERi0="}),
+            serde_json::json!({"type":"attachment","name":"pic.png","fileId":"Fpic","dataBase64":"AQID"}),
+        ];
+        parts.extend(vec![pdf; MAX_MEDIA_PER_TURN]);
+        let (prompt, goal, budget) =
+            prompt(&serde_json::json!({"message":{"content":parts}}), None);
+        assert!(!goal.contains("JVBE"));
+        assert_eq!(goal.matches("invalid PDF").count(), 2);
+        assert!(goal.contains("per-turn media limit"));
+        assert_eq!(budget.pdf_count, MAX_MEDIA_PER_TURN - 1);
+        assert_eq!(budget.base64_bytes, 4 + 8 * (MAX_MEDIA_PER_TURN - 1));
+        let almost_full = ImageBudget {
+            base64_bytes: MAX_MEDIA_BASE64_BYTES_PER_TURN - 8,
+            ..Default::default()
+        };
+        assert!(almost_full.check(8).is_ok());
+        assert!(almost_full.check(9).is_err());
+        assert_eq!(budget.confirmed_files(&prompt), ["Fpic"]);
+    }
+
+    #[test]
+    fn claude_pdf_limit_uses_decoded_bytes() {
+        nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for size in [CLAUDE_DOCUMENT_BYTES, CLAUDE_DOCUMENT_BYTES + 1] {
+                    let mut bytes = b"%PDF-1.7".to_vec();
+                    bytes.resize(size, 0);
+                    let file = UserInput::File {
+                        file_data: format!(
+                            "{PDF_PREFIX}{}",
+                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                        ),
+                        filename: None,
+                    };
+                    let prepared = prepare_prompt(Prompt::content([file]), "claude")
+                        .await
+                        .unwrap();
+                    let PromptInput::Content(items) = prepared.instruction else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        matches!(items[0], UserInput::File { .. }),
+                        size == CLAUDE_DOCUMENT_BYTES
+                    );
+                }
+            });
+    }
+
+    #[test]
     fn caps_images_per_turn() {
-        let parts: Vec<_> = (0..=MAX_IMAGES_PER_TURN)
+        let parts: Vec<_> = (0..=MAX_MEDIA_PER_TURN)
             .map(|i| serde_json::json!({"type":"attachment","attachment_type":"image","name":format!("{i}.png"),"fileId":format!("F{i}"),"mimeType":"image/png","dataBase64":"AQID"}))
             .collect();
         let line = serde_json::json!({"type":"user","message":{"content":parts}}).to_string();
@@ -759,8 +889,8 @@ mod tests {
             panic!("not a user turn")
         };
         let confirmed = turn.images.confirmed_files(&turn.prompt);
-        assert_eq!(confirmed.len(), MAX_IMAGES_PER_TURN);
-        assert!(!confirmed.contains(&format!("F{MAX_IMAGES_PER_TURN}")));
+        assert_eq!(confirmed.len(), MAX_MEDIA_PER_TURN);
+        assert!(!confirmed.contains(&format!("F{MAX_MEDIA_PER_TURN}")));
         let PromptInput::Content(items) = turn.prompt.instruction else {
             panic!("expected content")
         };
@@ -768,7 +898,7 @@ mod tests {
             .iter()
             .filter(|i| matches!(i, UserInput::Image { .. }))
             .count();
-        assert_eq!(image_count, MAX_IMAGES_PER_TURN);
+        assert_eq!(image_count, MAX_MEDIA_PER_TURN);
         assert!(
             matches!(items.last(), Some(UserInput::Text { text }) if text.contains("per-turn image limit reached"))
         );

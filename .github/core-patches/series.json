@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "a0db9e748062f911d17763d47c28fcf9134d0532",
+  "result_tree": "ee299749cfc3ec1094027b49a4848148c57a39e9",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -327,6 +327,10 @@
     {
       "file": "0081-session-authorization-and-sessions-host-routing.patch",
       "sha256": "3c5461df3bb278770815b05f294b8f0eec359f8745cc950c8e18f81c9cd97ff0"
+    },
+    {
+      "file": "0082-brain-recovery-documents-and-turn-activity.patch",
+      "sha256": "72bf305b658bff69d323a4c74c2af91d30eeb39e5648485adb04a1571248fd03"
     }
   ]
 }

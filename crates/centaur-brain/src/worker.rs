@@ -21,6 +21,9 @@ use nanocode::{
     antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::Prompt,
     claude::{ClaudeEnvironment, ClaudeTools},
+    codex::transport::host::{
+        self, ConnectedHost, HostConnectRequest, HostError, HostHttpResponse, HostTransport,
+    },
     durability::{
         InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlAccess, SqlDialect,
         SqlStatement, StateSummary, StoreError,
@@ -741,7 +744,7 @@ impl Brain {
         let line = serde_json::to_string(input_line)
             .map_err(|error| ThreadError::BadRequest(error.to_string()))?;
         let turn = match blocks::parse(&line).map_err(ThreadError::BadRequest)? {
-            Input::User(turn) => turn,
+            Input::User(turn) => *turn,
             _ => {
                 return Err(ThreadError::BadRequest(
                     "input_line must be a user line".into(),
@@ -2694,6 +2697,69 @@ pub(super) fn astra_body(
     Ok(Some(converted))
 }
 
+// Only used by Brain's durable TurnInbox. The SDK asks after selecting
+// and draining a resumable generation, never for a losing hedge or side query.
+struct CodexHost {
+    client: nanocode_http::Client,
+    proxy: Option<CodexProxy>,
+}
+
+impl http::Sender for CodexHost {
+    fn send(
+        &self,
+        request: http::Request,
+    ) -> http::BoxFuture<'_, Result<http::Response, http::Error>> {
+        Box::pin(async move {
+            let sender = nanocode_http::ClientSender::new(&self.client);
+            match &self.proxy {
+                Some(proxy) => {
+                    // Host transport bypasses the native ChatGPT zstd encoder.
+                    let mut request = request;
+                    let body = request.body.collect().await?;
+                    request.body = nanocode::platform::spawn_blocking(move || {
+                        nanocode_zstd::compress(&body, 3)
+                    })
+                    .await
+                    .map_err(|_| http::Error::new("Codex compression interrupted"))?
+                    .map_err(|_| http::Error::new("Codex compression failed"))?
+                    .into();
+                    request
+                        .headers
+                        .insert("content-encoding", "zstd".parse().unwrap());
+                    http::Layer::send(proxy, request, http::Next::new(&sender)).await
+                }
+                None => http::Sender::send(&sender, request).await,
+            }
+        })
+    }
+}
+
+impl HostTransport for CodexHost {
+    fn connect<'a>(
+        &'a self,
+        _: HostConnectRequest<'a>,
+    ) -> HostFuture<'a, Result<ConnectedHost, HostError>> {
+        Box::pin(async { Err(HostError::new("Codex requires HTTPS")) })
+    }
+
+    fn http_body<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+        body: nanocode_http::layer::RequestBody,
+    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        Box::pin(host::send_http_body(self, request, body))
+    }
+
+    fn interrupt_on_premature_generation_end(&self, _: &str) -> bool {
+        // Driven::Interrupted reopens the same turn under TURN_RESTARTS.
+        true
+    }
+
+    fn sleep<'a>(&'a self, _: &'a str, duration: Duration) -> HostFuture<'a, ()> {
+        Box::pin(nanocode_executor::sleep(duration))
+    }
+}
+
 #[derive(Clone)]
 pub struct CodexClients {
     default: OpenAi,
@@ -2706,8 +2772,10 @@ fn subscription_model(
 ) -> Result<OpenAi, Error> {
     Ok(
         OpenAi::builder(nanocode::oai::OpenAiAuth::host_managed_chatgpt())
-            .http_client(client)
-            .http_layer(CodexProxy { image_view })
+            .host_transport(CodexHost {
+                client,
+                proxy: Some(CodexProxy { image_view }),
+            })
             .transport(nanocode::oai::transport::ResponsesTransport::Https)
             .websocket_warmup(false)
             .build()?,
@@ -2746,6 +2814,10 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Code
     // Explicit HTTPS selects full history replay for stateless Responses calls.
     Ok(CodexClients {
         default: builder
+            .host_transport(CodexHost {
+                client: nanocode_http::client(),
+                proxy: None,
+            })
             .transport(nanocode::oai::transport::ResponsesTransport::Https)
             .websocket_warmup(false)
             .build()?,
@@ -3177,6 +3249,13 @@ mod tests {
         assert_eq!(config.api_base_url, "https://chatgpt.com/backend-api/codex");
         assert_eq!(config.responses_transport, ResponsesTransport::Https);
         assert_eq!(config.responses_history, ResponsesHistory::FullReplay);
+        assert!(
+            config
+                .host_transport
+                .as_ref()
+                .unwrap()
+                .interrupt_on_premature_generation_end("session")
+        );
         assert!(!config.websocket_warmup && !config.store_responses);
         assert!(
             openai_client(Some("https://other.example/v1"), CodexAuthMode::AccessToken).is_err()

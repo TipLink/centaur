@@ -8450,18 +8450,18 @@ fn harness_admission(
     Ok(())
 }
 
-/// Largest base64 image payload reassembled from `attachment.chunk` lines for a
+/// Largest base64 media payload reassembled from `attachment.chunk` lines for a
 /// `nanocode` turn (matches `centaur-brain`'s 32 MiB turn body limit with headroom).
-const MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS: usize = 24 * 1024 * 1024;
+const MAX_BRAIN_REASSEMBLED_MEDIA_B64_CHARS: usize = 24 * 1024 * 1024;
 
-struct StagedImageBuffer {
+struct StagedMediaBuffer {
     data: String,
     next_index: u64,
     complete: bool,
     invalid: bool,
 }
 
-impl StagedImageBuffer {
+impl StagedMediaBuffer {
     fn new() -> Self {
         Self {
             data: String::new(),
@@ -8475,11 +8475,11 @@ impl StagedImageBuffer {
 /// Reassemble leading `attachment.chunk` lines into the `user` line's
 /// `type: "attachment"` blocks for `nanocode` turns.
 ///
-/// Only chunks referenced by an image attachment in the turn are buffered,
+/// Only chunks referenced by an image or PDF attachment in the turn are buffered,
 /// under a single aggregate per-turn base64 budget
-/// ([`MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS`]), and each assembly must have
+/// ([`MAX_BRAIN_REASSEMBLED_MEDIA_B64_CHARS`]), and each assembly must have
 /// contiguous `chunkIndex` values starting at `0` with exactly one `final: true`
-/// chunk. Large non-image attachments drop `stagedAttachmentId` while keeping
+/// chunk. Other staged attachments drop `stagedAttachmentId` while keeping
 /// their metadata (`name`, `mimeType`, `size`, `fileId`) so the model can fetch
 /// them on demand via Code Mode without bloating the turn payload.
 fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
@@ -8489,9 +8489,10 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
     let mut chunk_lines = Vec::new();
     let mut remaining = Vec::with_capacity(input_lines.len());
     let mut parsed_remaining: Vec<Option<Value>> = Vec::with_capacity(input_lines.len());
-    let mut referenced_image_ids: std::collections::HashSet<String> =
+    let mut referenced_media_ids: std::collections::HashSet<String> =
         std::collections::HashSet::new();
 
+    let mut seen = std::collections::HashSet::new();
     for line in input_lines {
         if let Ok(value) = serde_json::from_str::<Value>(&line) {
             if value.get("type").and_then(Value::as_str) == Some("attachment.chunk") {
@@ -8510,8 +8511,11 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
                     else {
                         continue;
                     };
-                    if is_supported_brain_image_attachment(part) {
-                        referenced_image_ids.insert(staged_id.to_owned());
+                    // An ambiguous reference must never receive another file's bytes.
+                    if !seen.insert(staged_id.to_owned()) {
+                        referenced_media_ids.remove(staged_id);
+                    } else if is_supported_brain_media_attachment(part) {
+                        referenced_media_ids.insert(staged_id.to_owned());
                     }
                 }
             }
@@ -8527,7 +8531,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
         return remaining;
     }
 
-    let mut staged: HashMap<String, StagedImageBuffer> = HashMap::new();
+    let mut staged: HashMap<String, StagedMediaBuffer> = HashMap::new();
     let mut total_buffered_chars: usize = 0;
 
     for value in chunk_lines {
@@ -8539,12 +8543,12 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
         else {
             continue;
         };
-        if !referenced_image_ids.contains(id) {
+        if !referenced_media_ids.contains(id) {
             continue;
         }
         let entry = staged
             .entry(id.to_owned())
-            .or_insert_with(StagedImageBuffer::new);
+            .or_insert_with(StagedMediaBuffer::new);
         if entry.invalid {
             continue;
         }
@@ -8563,7 +8567,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
             .get("dataBase64")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if total_buffered_chars.saturating_add(chunk.len()) > MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS
+        if total_buffered_chars.saturating_add(chunk.len()) > MAX_BRAIN_REASSEMBLED_MEDIA_B64_CHARS
         {
             entry.invalid = true;
             entry.data.clear();
@@ -8618,7 +8622,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
     remaining
 }
 
-fn is_supported_brain_image_attachment(part: &Value) -> bool {
+fn is_supported_brain_media_attachment(part: &Value) -> bool {
     if let Some(mime) = part
         .get("mimeType")
         .or_else(|| part.get("mime_type"))
@@ -8631,7 +8635,12 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
                 .trim()
                 .to_ascii_lowercase()
                 .as_str(),
-            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+            "application/pdf"
+                | "image/png"
+                | "image/jpeg"
+                | "image/jpg"
+                | "image/gif"
+                | "image/webp"
         );
     }
     matches!(
@@ -8640,7 +8649,7 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
             .and_then(|n| n.rsplit_once('.'))
             .map(|(_, e)| e.to_ascii_lowercase())
             .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+        Some("pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp")
     )
 }
 
@@ -9666,6 +9675,40 @@ mod tests {
         assert_eq!(interrupts.len(), 2);
         assert_eq!(interrupts[1].thread_key, thread_key.as_str());
         assert_eq!(interrupts[1].body["reason"], "stop");
+    }
+
+    #[test]
+    fn fold_brain_input_lines_only_attaches_complete_unambiguous_pdfs() {
+        let mut lines = vec![];
+        for id in ["pdf", "ext", "wrong", "shared", "partial"] {
+            for (index, chunk) in ["JVBE", "Ri0="].iter().enumerate() {
+                lines.push(
+                    json!({"type":"attachment.chunk","attachmentId":id,
+                    "chunkIndex":index,"final":index == 1 && id != "partial","dataBase64":chunk})
+                    .to_string(),
+                );
+            }
+        }
+        lines.push(json!({"type":"user","message":{"content":[
+            {"type":"attachment","stagedAttachmentId":"pdf","mimeType":"Application/PDF; version=1.7"},
+            {"type":"attachment","stagedAttachmentId":"ext","name":"file.PDF"},
+            {"type":"attachment","stagedAttachmentId":"wrong","name":"file.pdf","mimeType":"application/zip"},
+            {"type":"attachment","stagedAttachmentId":"shared","name":"file.txt"},
+            {"type":"attachment","stagedAttachmentId":"shared","name":"file.pdf"},
+            {"type":"attachment","stagedAttachmentId":"partial","name":"file.pdf"}
+        ]}}).to_string());
+        let folded = fold_brain_input_lines(lines);
+        assert_eq!(folded.len(), 1);
+        let value: Value = serde_json::from_str(&folded[0]).unwrap();
+        for (i, part) in value["message"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(part["dataBase64"].as_str(), (i < 2).then_some("JVBERi0="));
+            assert!(part.get("stagedAttachmentId").is_none());
+        }
     }
 
     #[test]

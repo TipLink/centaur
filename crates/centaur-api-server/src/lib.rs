@@ -757,6 +757,7 @@ mod tests {
         "#).execute(db).await.unwrap();
         let waiting = history_for(nano).await;
         assert_eq!(waiting["session"]["status"], "waiting_input");
+        assert!(waiting["session"]["latest_turn"]["duration_ms"].is_null());
         assert_eq!(waiting["messages"][1]["text"], "Direct prompt");
         assert_eq!(waiting["messages"][2]["text"], "Brain answer");
         assert!(!waiting.to_string().contains("PRIVATE"));
@@ -804,12 +805,19 @@ mod tests {
                 // next turn happens to return exactly the same text.
                 sqlx::query(
                     r#"UPDATE nanocode.log_turns SET status='completed',last_seq=10,
-                              result='{"ok":{"message":"Brain answer"}}' WHERE request_id='live'"#,
+                              result='{"ok":{"message":"Brain answer","model":"example","usage":{"total_tokens":37,"extra":"PRIVATE"}}}' WHERE request_id='live'"#,
                 )
                 .execute(db)
                 .await
                 .unwrap();
+                sqlx::query(r#"INSERT INTO nanocode.log_chunks VALUES ('scope',8,8,'[8,1893456001000,"live",{}]')"#)
+                    .execute(db).await.unwrap();
                 let repeated = history_for(nano).await;
+                assert_eq!(
+                    repeated["session"]["latest_turn"],
+                    json!({"model":"example","total_tokens":37,"duration_ms":2000})
+                );
+                assert!(!repeated.to_string().contains("PRIVATE"));
                 assert_eq!(repeated["messages"].as_array().unwrap().len(), 3);
                 assert_eq!(repeated["messages"][2]["execution_id"], "live");
                 assert_eq!(repeated["last_event_id"], 10 * 64 + 63);
