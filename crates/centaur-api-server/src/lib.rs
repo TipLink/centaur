@@ -688,12 +688,14 @@ mod tests {
         sqlx::raw_sql(r#"
             CREATE SCHEMA nanocode;
             CREATE TABLE nanocode.thread_sessions(thread_key text PRIMARY KEY,session_id text UNIQUE);
+            CREATE TABLE nanocode.log_chunks(scope text,seq bigint,last bigint,body text);
             CREATE TABLE nanocode.log_turns(scope text,request_id text,status text,metadata text,
-                result text,first_seq bigint,last_seq bigint,tail text,tail_last bigint,PRIMARY KEY(scope,request_id));
+                result text,first_seq bigint,last_seq bigint,tail text,tail_last bigint,tail_first bigint,PRIMARY KEY(scope,request_id));
             INSERT INTO nanocode.log_turns VALUES
               ('scope','done','completed','{}','{"ok":{"message":"Brain answer"}}',1,7,'[7,1893456000000,"done",{}]',7),
               ('scope','live','running','{"public_input":{"payload":{"slack_user_id":"U12345678"}},"tool_token":"PRIVATE"}',
                NULL,8,NULL,E'[8,1893456001000,"live",{}]\n[9,1893456002000,"live",{}]\n',9);
+            UPDATE nanocode.log_turns SET tail_first=first_seq;
         "#).execute(db).await.unwrap();
         sqlx::query("INSERT INTO nanocode.thread_sessions VALUES ($1,'scope')")
             .bind(nano)
@@ -745,6 +747,38 @@ mod tests {
         assert_eq!(by_key(&keys[2])["preview"], "hello <@U12345678>");
         assert!(!found.to_string().contains("PRIVATE"));
         assert!(!brain.to_string().contains("PRIVATE"));
+        // A direct execution has no session_messages row. Its public prompt
+        // precedes the answer and private turn fields never reach the client.
+        sqlx::raw_sql(r#"
+            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{"text":"Direct prompt"}},"trace_input":"PRIVATE"}' WHERE request_id='done';
+            INSERT INTO nanocode.log_chunks VALUES
+              ('scope',1,1,'[1,1893455999000,"done",{}]'),
+              ('scope',10,10,'[10,1893456003000,"live",{"type":"session.user_input.requested","payload":{"question":"PRIVATE"}}]');
+        "#).execute(db).await.unwrap();
+        let waiting = history_for(nano).await;
+        assert_eq!(waiting["session"]["status"], "waiting_input");
+        assert_eq!(waiting["messages"][1]["text"], "Direct prompt");
+        assert_eq!(waiting["messages"][2]["text"], "Brain answer");
+        assert!(!waiting.to_string().contains("PRIVATE"));
+        sqlx::raw_sql(r#"
+            UPDATE nanocode.log_turns SET tail_first=11,tail_last=11,
+              tail='[11,1893456004000,"live",{"type":"session.user_input.resolved","answers":"PRIVATE"}]'
+              WHERE request_id='live';
+            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{"text":"hello"}}}' WHERE request_id='done';
+        "#).execute(db).await.unwrap();
+        let resolved = history_for(nano).await;
+        assert_eq!(resolved["session"]["status"], "running");
+        assert_eq!(resolved["messages"].as_array().unwrap().len(), 2);
+        assert!(!resolved.to_string().contains("PRIVATE"));
+        sqlx::query("UPDATE nanocode.log_turns SET metadata=jsonb_build_object('public_input',jsonb_build_object('payload',jsonb_build_object('text','different formatting','client_user_message_id',$1::text)))::text WHERE request_id='done'")
+            .bind(nano).execute(db).await.unwrap();
+        assert_eq!(
+            history_for(nano).await["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         sqlx::query(r#"UPDATE nanocode.log_turns SET metadata='{"caller":{"Slack":{"user":"U22345678","team":"T12345678"}}}'
                       WHERE request_id='live'"#).execute(db).await.unwrap();
         assert_eq!(
@@ -787,7 +821,7 @@ mod tests {
                 .unwrap();
         }
         sqlx::raw_sql(
-            "DROP TABLE nanocode.log_turns,nanocode.thread_sessions; DROP SCHEMA nanocode",
+            "DROP TABLE nanocode.log_chunks,nanocode.log_turns,nanocode.thread_sessions; DROP SCHEMA nanocode",
         )
         .execute(db)
         .await

@@ -1,0 +1,390 @@
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 202d0a8a38fc9f698428709af8828039257c3144..527263cee3a7068b379e51681ebabdc4aafc71a6 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -688,12 +688,14 @@ mod tests {
+         sqlx::raw_sql(r#"
+             CREATE SCHEMA nanocode;
+             CREATE TABLE nanocode.thread_sessions(thread_key text PRIMARY KEY,session_id text UNIQUE);
++            CREATE TABLE nanocode.log_chunks(scope text,seq bigint,last bigint,body text);
+             CREATE TABLE nanocode.log_turns(scope text,request_id text,status text,metadata text,
+-                result text,first_seq bigint,last_seq bigint,tail text,tail_last bigint,PRIMARY KEY(scope,request_id));
++                result text,first_seq bigint,last_seq bigint,tail text,tail_last bigint,tail_first bigint,PRIMARY KEY(scope,request_id));
+             INSERT INTO nanocode.log_turns VALUES
+               ('scope','done','completed','{}','{"ok":{"message":"Brain answer"}}',1,7,'[7,1893456000000,"done",{}]',7),
+               ('scope','live','running','{"public_input":{"payload":{"slack_user_id":"U12345678"}},"tool_token":"PRIVATE"}',
+                NULL,8,NULL,E'[8,1893456001000,"live",{}]\n[9,1893456002000,"live",{}]\n',9);
++            UPDATE nanocode.log_turns SET tail_first=first_seq;
+         "#).execute(db).await.unwrap();
+         sqlx::query("INSERT INTO nanocode.thread_sessions VALUES ($1,'scope')")
+             .bind(nano)
+@@ -745,6 +747,38 @@ mod tests {
+         assert_eq!(by_key(&keys[2])["preview"], "hello <@U12345678>");
+         assert!(!found.to_string().contains("PRIVATE"));
+         assert!(!brain.to_string().contains("PRIVATE"));
++        // A direct execution has no session_messages row. Its public prompt
++        // precedes the answer and private turn fields never reach the client.
++        sqlx::raw_sql(r#"
++            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{"text":"Direct prompt"}},"trace_input":"PRIVATE"}' WHERE request_id='done';
++            INSERT INTO nanocode.log_chunks VALUES
++              ('scope',1,1,'[1,1893455999000,"done",{}]'),
++              ('scope',10,10,'[10,1893456003000,"live",{"type":"session.user_input.requested","payload":{"question":"PRIVATE"}}]');
++        "#).execute(db).await.unwrap();
++        let waiting = history_for(nano).await;
++        assert_eq!(waiting["session"]["status"], "waiting_input");
++        assert_eq!(waiting["messages"][1]["text"], "Direct prompt");
++        assert_eq!(waiting["messages"][2]["text"], "Brain answer");
++        assert!(!waiting.to_string().contains("PRIVATE"));
++        sqlx::raw_sql(r#"
++            UPDATE nanocode.log_turns SET tail_first=11,tail_last=11,
++              tail='[11,1893456004000,"live",{"type":"session.user_input.resolved","answers":"PRIVATE"}]'
++              WHERE request_id='live';
++            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{"text":"hello"}}}' WHERE request_id='done';
++        "#).execute(db).await.unwrap();
++        let resolved = history_for(nano).await;
++        assert_eq!(resolved["session"]["status"], "running");
++        assert_eq!(resolved["messages"].as_array().unwrap().len(), 2);
++        assert!(!resolved.to_string().contains("PRIVATE"));
++        sqlx::query("UPDATE nanocode.log_turns SET metadata=jsonb_build_object('public_input',jsonb_build_object('payload',jsonb_build_object('text','different formatting','client_user_message_id',$1::text)))::text WHERE request_id='done'")
++            .bind(nano).execute(db).await.unwrap();
++        assert_eq!(
++            history_for(nano).await["messages"]
++                .as_array()
++                .unwrap()
++                .len(),
++            2
++        );
+         sqlx::query(r#"UPDATE nanocode.log_turns SET metadata='{"caller":{"Slack":{"user":"U22345678","team":"T12345678"}}}'
+                       WHERE request_id='live'"#).execute(db).await.unwrap();
+         assert_eq!(
+@@ -787,7 +821,7 @@ mod tests {
+                 .unwrap();
+         }
+         sqlx::raw_sql(
+-            "DROP TABLE nanocode.log_turns,nanocode.thread_sessions; DROP SCHEMA nanocode",
++            "DROP TABLE nanocode.log_chunks,nanocode.log_turns,nanocode.thread_sessions; DROP SCHEMA nanocode",
+         )
+         .execute(db)
+         .await
+diff --git a/crates/centaur-api-server/src/session_reads/brain.sql b/crates/centaur-api-server/src/session_reads/brain.sql
+index d76eee61128421cab5bac18913c0ac7813376010..ec322646b24387ae08f7d05725c73992d1ca8bcb 100644
+--- a/crates/centaur-api-server/src/session_reads/brain.sql
++++ b/crates/centaur-api-server/src/session_reads/brain.sql
+@@ -1,5 +1,11 @@
+-WITH brain AS NOT MATERIALIZED (
+-    SELECT t.thread_key,l.request_id,l.status,l.first_seq,
++-- Entries can move from a turn tail to a sealed chunk. A tail may hold
++-- events for another execution, so match the envelope's request ID too.
++WITH brain_log AS NOT MATERIALIZED (
++    SELECT scope,seq AS lo,last AS hi,body FROM nanocode.log_chunks
++    UNION ALL
++    SELECT scope,tail_first,tail_last,tail FROM nanocode.log_turns WHERE tail IS NOT NULL
++), brain AS NOT MATERIALIZED (
++    SELECT t.thread_key,l.scope,l.request_id,l.status,l.first_seq,
+            coalesce(l.last_seq,l.tail_last,0) AS seq,
+            l.metadata::jsonb AS metadata,l.result::jsonb AS result,
+            -- Nanocode appends [sequence,unix_ms,request_id,body] lines.
+diff --git a/crates/centaur-api-server/src/session_reads/no_brain.sql b/crates/centaur-api-server/src/session_reads/no_brain.sql
+index 311050c34bcfcefb4cabc90137bd3b4abeb3c84e..c6eed520068c8a06af52a1825f781ce75288b95f 100644
+--- a/crates/centaur-api-server/src/session_reads/no_brain.sql
++++ b/crates/centaur-api-server/src/session_reads/no_brain.sql
+@@ -1,4 +1,6 @@
+-WITH brain(thread_key,request_id,status,first_seq,seq,metadata,result,activity) AS (
+-    SELECT NULL::text,NULL::text,NULL::text,NULL::bigint,NULL::bigint,NULL::jsonb,
++WITH brain_log(scope,lo,hi,body) AS (
++    SELECT NULL::text,NULL::bigint,NULL::bigint,NULL::text WHERE false
++), brain(thread_key,scope,request_id,status,first_seq,seq,metadata,result,activity) AS (
++    SELECT NULL::text,NULL::text,NULL::text,NULL::text,NULL::bigint,NULL::bigint,NULL::jsonb,
+            NULL::jsonb,NULL::timestamptz WHERE false
+ ),
+diff --git a/crates/centaur-api-server/src/session_reads/page.sql b/crates/centaur-api-server/src/session_reads/page.sql
+index c128c44174a756284e15b30715091d94915f0d78..91173c3b7bf312f444231c3eb4d8df48ea809adf 100644
+--- a/crates/centaur-api-server/src/session_reads/page.sql
++++ b/crates/centaur-api-server/src/session_reads/page.sql
+@@ -5,6 +5,19 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
+        CASE WHEN active AND p.harness_type<>'nanocode' AND EXISTS (
+              SELECT FROM session_user_input_requests r WHERE r.thread_key=p.thread_key
+                AND r.execution_id=p.execution_id AND r.status='pending') THEN 'waiting_input'
++            -- Brain serializes questions per thread. Read only the last
++            -- question transition for this running execution, never its answers.
++            WHEN p.harness_type='nanocode' AND status='running' AND (
++                SELECT event#>>'{3,type}'='session.user_input.requested'
++                FROM brain b JOIN brain_log l ON l.scope=b.scope AND l.hi>=b.first_seq
++                CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
++                CROSS JOIN LATERAL (SELECT CASE WHEN line LIKE '%session.user_input.%'
++                    THEN line::json END AS event) AS parsed
++                WHERE b.thread_key=p.thread_key AND b.request_id=p.execution_id
++                  AND event->>2=b.request_id AND event#>>'{3,type}' IN
++                      ('session.user_input.requested','session.user_input.resolved')
++                ORDER BY (event->>0)::bigint DESC LIMIT 1
++            ) THEN 'waiting_input'
+             WHEN active OR status='failed' THEN status
+             WHEN status IN ('cancelled','interrupted') THEN 'interrupted'
+             ELSE 'idle' END AS status,
+diff --git a/crates/centaur-api-server/src/session_reads/public_messages.sql b/crates/centaur-api-server/src/session_reads/public_messages.sql
+index b0332e0efb4c16f780d2765fa5c3b57fb99df478..881a7adb8d6eac5a27bcc4eeb3d5b2004d87ba36 100644
+--- a/crates/centaur-api-server/src/session_reads/public_messages.sql
++++ b/crates/centaur-api-server/src/session_reads/public_messages.sql
+@@ -1,9 +1,30 @@
+ -- Project only the selected threads. Never decode raw harness output.
+ stored AS MATERIALIZED (
+-    SELECT m.thread_key,message_id AS id,role,m.metadata,m.created_at,
++    SELECT m.thread_key,message_id AS id,m.client_message_id,role,m.metadata,m.created_at,
+            m.metadata->>'execution_id' AS execution_id,public.slack_message_text(parts) AS body
+     FROM page p JOIN session_messages m USING(thread_key)
+     WHERE role='user' OR (role='assistant' AND coalesce(m.metadata->>'phase','final_answer')='final_answer')
++), prompts AS (
++    -- /execute may have no stored message. Only project public_input, never
++    -- prompt, trace_input or the containing turn metadata.
++    SELECT b.thread_key,b.request_id,b.first_seq,payload,payload->>'text' AS body,
++           coalesce((
++             SELECT to_timestamp(substring(line FROM '^\[[0-9]+, *([0-9]+),')::double precision / 1000)
++             FROM brain_log l CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
++             WHERE l.scope=b.scope AND b.first_seq BETWEEN l.lo AND l.hi
++               AND starts_with(line,'['||b.first_seq||',') LIMIT 1
++           ),b.activity,p.updated_at) AS created_at
++    FROM page p JOIN brain b USING(thread_key)
++    CROSS JOIN LATERAL (SELECT b.metadata#>'{public_input,payload}' AS payload) input
++    WHERE p.harness_type='nanocode' AND jsonb_typeof(payload->'text')='string'
++      AND payload->>'text'<>''
++      AND NOT starts_with(payload->>'text','# Requester Context')
++      AND NOT starts_with(payload->>'text','Slack requester identity')
++), missing AS (
++    SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY first_seq) AS occurrence
++    FROM prompts a WHERE NOT EXISTS (
++        SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
++          AND (s.execution_id=a.request_id OR a.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
+ ), answers AS (
+     SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body
+     FROM page p JOIN session_executions x USING(thread_key)
+@@ -22,7 +43,14 @@ stored AS MATERIALIZED (
+         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+           AND s.execution_id=a.execution_id AND s.body=a.body)
+ ), public_messages AS MATERIALIZED (
+-    SELECT * FROM stored WHERE body<>''
++    SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
++    UNION ALL
++    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
++    FROM missing a WHERE occurrence > (
++        SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
++          AND s.execution_id IS NULL AND s.body=a.body
++          AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
++              AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
+     UNION ALL
+     SELECT thread_key,id,'assistant','{}',created_at,execution_id,body
+     FROM unmatched a WHERE occurrence > (
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 190f75ba4bacb34f381b1a042844df111d5f2881..88c25e447a83e6e07ba578a4c36a965c6f3d55d6 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -4756,6 +4756,8 @@ pub(crate) mod tests {
+         assert_eq!(
+             refresh_detail["turn_token_context"],
+             json!({
++                "tool_policy": initial_policy,
++                "bot_tool_policy": null,
+                 "has_tool_token": true,
+                 "requester": "prn_alice",
+                 "has_bot_tool_token": false,
+@@ -5284,6 +5286,8 @@ pub(crate) mod tests {
+         assert_eq!(
+             dm_ctx["turn_token_context"],
+             json!({
++                "tool_policy": ToolPolicy::default(),
++                "bot_tool_policy": ToolPolicy::default(),
+                 "has_tool_token": true,
+                 "requester": null,
+                 "has_bot_tool_token": true,
+diff --git a/crates/centaur-brain/src/user_input.rs b/crates/centaur-brain/src/user_input.rs
+index 708b994adeb12d4179d1b086d6fa81016e68c6d5..681c89b5a8942dde57dcf07e348c9af2b2f507c3 100644
+--- a/crates/centaur-brain/src/user_input.rs
++++ b/crates/centaur-brain/src/user_input.rs
+@@ -441,7 +441,16 @@ impl Journal {
+                     }
+                     let meta = serde_json::from_str::<MetadataTokens>(turn.metadata.get())
+                         .unwrap_or_default();
++                    // Only expose the policy ceilings on the internal refresh lookup.
++                    // The answer endpoint independently verifies the signed replacement.
++                    let tools = |token: &TurnToken| {
++                        decode_jwt_claims(&token.token)
++                            .ok()
++                            .map(|claims| claims.tools)
++                    };
+                     body["turn_token_context"] = json!({
++                        "tool_policy": meta.tool_token.as_ref().and_then(tools),
++                        "bot_tool_policy": meta.bot_tool_token.as_ref().and_then(tools),
+                         "has_tool_token": meta.tool_token.is_some(),
+                         "requester": meta.tool_token.as_ref().and_then(|t| t.requester.clone()),
+                         "has_bot_tool_token": meta.bot_tool_token.is_some(),
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 2d2d9fa30e19ce2ba81125c6cd18969ebcbede07..1d1ff0ba84e30ce1b14ab998cfbfec545f438d02 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -410,6 +410,8 @@ struct ListUserInputResponse {
+ 
+ #[derive(Debug, Clone, Deserialize)]
+ pub(super) struct TurnTokenContext {
++    pub tool_policy: Option<centaur_codemode_protocol::token::ToolPolicy>,
++    pub bot_tool_policy: Option<centaur_codemode_protocol::token::ToolPolicy>,
+     #[serde(default)]
+     pub has_tool_token: bool,
+     #[serde(default)]
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 5d91b1d42629569a17d7d068d213f9d1fb3f6b57..7646d88e20fa931ef9c984acd8b7e6695456da04 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -2762,6 +2762,7 @@ impl SessionRuntime {
+                     bot_principal,
+                     &request_id,
+                     session.as_of.as_deref(),
++                    None,
+                 )
+                 .await
+             }
+@@ -3091,7 +3092,7 @@ impl SessionRuntime {
+         execution_id: &str,
+         requester: Option<String>,
+         fallback_principal: Option<&str>,
+-        as_of: Option<&str>,
++        original: Option<&ToolPolicy>,
+     ) -> Option<(String, TurnGrant)> {
+         self.codemode_token_signer.as_ref()?;
+         let principal = session
+@@ -3125,8 +3126,8 @@ impl SessionRuntime {
+             fallback_principal,
+             requester,
+             execution_id,
+-            policy.tool_filter().clone(),
+-            as_of,
++            user_input::refresh_policy(policy.tool_filter(), original),
++            session.as_of.as_deref(),
+         )
+     }
+ 
+@@ -3175,6 +3176,7 @@ impl SessionRuntime {
+         bot_principal: &str,
+         execution_id: &str,
+         as_of: Option<&str>,
++        original: Option<&ToolPolicy>,
+     ) -> Option<(String, TurnGrant)> {
+         let signer = self.codemode_token_signer.as_ref()?;
+         let bot_principal = bot_principal.trim();
+@@ -3204,7 +3206,7 @@ impl SessionRuntime {
+             requester: None,
+             thread_key: thread_key.as_str().to_owned(),
+             execution_id: execution_id.to_owned(),
+-            tools: policy.tool_filter().clone(),
++            tools: user_input::refresh_policy(policy.tool_filter(), original),
+             as_of: as_of.map(ToOwned::to_owned),
+         };
+         match signer.sign(&grant, unix_now_secs()) {
+diff --git a/crates/centaur-session-runtime/src/user_input.rs b/crates/centaur-session-runtime/src/user_input.rs
+index 0a92dd1367bbb8d5d830b63d039ab27e5abe2dd4..b4b971fb93865fa5d27b9c55ff13063751a1747f 100644
+--- a/crates/centaur-session-runtime/src/user_input.rs
++++ b/crates/centaur-session-runtime/src/user_input.rs
+@@ -313,7 +313,7 @@ impl SessionRuntime {
+                 execution_id,
+                 ctx.requester,
+                 fallback_principal,
+-                session.as_of.as_deref(),
++                ctx.tool_policy.as_ref(),
+             )
+             .await
+             .map(|(token, _)| token)
+@@ -328,6 +328,7 @@ impl SessionRuntime {
+                         bot_principal,
+                         execution_id,
+                         session.as_of.as_deref(),
++                        ctx.bot_tool_policy.as_ref(),
+                     )
+                     .await
+                     .map(|(token, _)| token),
+@@ -345,6 +346,30 @@ impl SessionRuntime {
+     }
+ }
+ 
++// A pending question cannot gain newly enabled tools or retain revoked ones.
++// Older Brains omit the ceiling and still validate the replacement themselves.
++pub(super) fn refresh_policy(current: &ToolPolicy, original: Option<&ToolPolicy>) -> ToolPolicy {
++    let Some(original) = original else {
++        return current.clone();
++    };
++    if let Some(names) = original.allowlist.as_ref().or(current.allowlist.as_ref()) {
++        return ToolPolicy::from_allowlist(
++            names
++                .iter()
++                .filter(|name| original.allows(name) && current.allows(name))
++                .cloned()
++                .collect(),
++        );
++    }
++    let mut policy = current.clone();
++    for name in original.blocklist.iter().flatten() {
++        if policy.allows(name) {
++            policy.blocklist.get_or_insert_default().push(name.clone());
++        }
++    }
++    policy
++}
++
+ pub(super) async fn persist_user_input_output(
+     ctx: &RuntimeContext,
+     thread_key: &ThreadKey,
+@@ -436,6 +461,25 @@ pub(super) async fn persist_user_input_output(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn refresh_intersects_original_and_current_tools() {
++        let before = ToolPolicy::from_allowlist(vec!["keep".into(), "removed".into()]);
++        let now = ToolPolicy::from_allowlist(vec!["keep".into(), "added".into()]);
++        assert_eq!(
++            refresh_policy(&now, Some(&before)),
++            ToolPolicy::from_allowlist(vec!["keep".into()])
++        );
++        let blocked = |s: &str| ToolPolicy {
++            allowlist: None,
++            blocklist: Some(vec![s.into()]),
++        };
++        let both = refresh_policy(&blocked("removed"), Some(&blocked("added")));
++        assert!(both.allows("keep"));
++        assert!(!both.allows("removed") && !both.allows("added"));
++        assert!(!refresh_policy(&now, Some(&blocked("added"))).allows("added"));
++        assert!(!refresh_policy(&blocked("removed"), Some(&before)).allows("removed"));
++    }
++
+     #[test]
+     fn native_questions_require_caller_support_and_an_identified_requester() {
+         let input = json!({"type":"user","trace_metadata":{"supports_user_input":true},
+@@ -525,6 +569,7 @@ mod tests {
+             "turn_token_context": {
+                 "has_tool_token": true,
+                 "requester": "prn_alice",
++                "tool_policy": {"allowlist": ["linear"]},
+                 "has_bot_tool_token": false,
+                 "has_hands_token": true,
+             }
+@@ -545,6 +590,7 @@ mod tests {
+             .verify(tool.as_deref().expect("refreshed tool_token"))
+             .unwrap();
+         assert_eq!(claims.sub, "prn_channel");
++        assert!(!claims.tools.allows("github"));
+         assert_eq!(claims.requester.as_deref(), Some("prn_alice"));
+         assert_eq!(claims.execution_id, "exe_1");
+         assert_eq!(claims.thread_key, ch_key.as_str());
+@@ -599,6 +645,7 @@ mod tests {
+                 "has_tool_token": true,
+                 "requester": null,
+                 "has_bot_tool_token": true,
++                "bot_tool_policy": {"allowlist": []},
+                 "has_hands_token": true,
+             }
+         }));
+@@ -619,6 +666,7 @@ mod tests {
+             .verify(bot_tool.as_deref().expect("dm bot tool"))
+             .unwrap();
+         assert_eq!(bot_claims.sub, "prn_bot_ea");
++        assert_eq!(bot_claims.tools.allowlist, Some(vec![]));
+         assert_eq!(bot_claims.fallback_principal, None);
+         assert!(hands.is_some());
+ 

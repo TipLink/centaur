@@ -313,7 +313,7 @@ impl SessionRuntime {
                 execution_id,
                 ctx.requester,
                 fallback_principal,
-                session.as_of.as_deref(),
+                ctx.tool_policy.as_ref(),
             )
             .await
             .map(|(token, _)| token)
@@ -328,6 +328,7 @@ impl SessionRuntime {
                         bot_principal,
                         execution_id,
                         session.as_of.as_deref(),
+                        ctx.bot_tool_policy.as_ref(),
                     )
                     .await
                     .map(|(token, _)| token),
@@ -343,6 +344,30 @@ impl SessionRuntime {
         };
         (tool_token, bot_tool_token, hands_token)
     }
+}
+
+// A pending question cannot gain newly enabled tools or retain revoked ones.
+// Older Brains omit the ceiling and still validate the replacement themselves.
+pub(super) fn refresh_policy(current: &ToolPolicy, original: Option<&ToolPolicy>) -> ToolPolicy {
+    let Some(original) = original else {
+        return current.clone();
+    };
+    if let Some(names) = original.allowlist.as_ref().or(current.allowlist.as_ref()) {
+        return ToolPolicy::from_allowlist(
+            names
+                .iter()
+                .filter(|name| original.allows(name) && current.allows(name))
+                .cloned()
+                .collect(),
+        );
+    }
+    let mut policy = current.clone();
+    for name in original.blocklist.iter().flatten() {
+        if policy.allows(name) {
+            policy.blocklist.get_or_insert_default().push(name.clone());
+        }
+    }
+    policy
 }
 
 pub(super) async fn persist_user_input_output(
@@ -437,6 +462,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refresh_intersects_original_and_current_tools() {
+        let before = ToolPolicy::from_allowlist(vec!["keep".into(), "removed".into()]);
+        let now = ToolPolicy::from_allowlist(vec!["keep".into(), "added".into()]);
+        assert_eq!(
+            refresh_policy(&now, Some(&before)),
+            ToolPolicy::from_allowlist(vec!["keep".into()])
+        );
+        let blocked = |s: &str| ToolPolicy {
+            allowlist: None,
+            blocklist: Some(vec![s.into()]),
+        };
+        let both = refresh_policy(&blocked("removed"), Some(&blocked("added")));
+        assert!(both.allows("keep"));
+        assert!(!both.allows("removed") && !both.allows("added"));
+        assert!(!refresh_policy(&now, Some(&blocked("added"))).allows("added"));
+        assert!(!refresh_policy(&blocked("removed"), Some(&before)).allows("removed"));
+    }
+
+    #[test]
     fn native_questions_require_caller_support_and_an_identified_requester() {
         let input = json!({"type":"user","trace_metadata":{"supports_user_input":true},
             "message":{"content":[]}})
@@ -525,6 +569,7 @@ mod tests {
             "turn_token_context": {
                 "has_tool_token": true,
                 "requester": "prn_alice",
+                "tool_policy": {"allowlist": ["linear"]},
                 "has_bot_tool_token": false,
                 "has_hands_token": true,
             }
@@ -545,6 +590,7 @@ mod tests {
             .verify(tool.as_deref().expect("refreshed tool_token"))
             .unwrap();
         assert_eq!(claims.sub, "prn_channel");
+        assert!(!claims.tools.allows("github"));
         assert_eq!(claims.requester.as_deref(), Some("prn_alice"));
         assert_eq!(claims.execution_id, "exe_1");
         assert_eq!(claims.thread_key, ch_key.as_str());
@@ -599,6 +645,7 @@ mod tests {
                 "has_tool_token": true,
                 "requester": null,
                 "has_bot_tool_token": true,
+                "bot_tool_policy": {"allowlist": []},
                 "has_hands_token": true,
             }
         }));
@@ -619,6 +666,7 @@ mod tests {
             .verify(bot_tool.as_deref().expect("dm bot tool"))
             .unwrap();
         assert_eq!(bot_claims.sub, "prn_bot_ea");
+        assert_eq!(bot_claims.tools.allowlist, Some(vec![]));
         assert_eq!(bot_claims.fallback_principal, None);
         assert!(hands.is_some());
 

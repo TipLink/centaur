@@ -410,6 +410,8 @@ struct ListUserInputResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct TurnTokenContext {
+    pub tool_policy: Option<centaur_codemode_protocol::token::ToolPolicy>,
+    pub bot_tool_policy: Option<centaur_codemode_protocol::token::ToolPolicy>,
     #[serde(default)]
     pub has_tool_token: bool,
     #[serde(default)]

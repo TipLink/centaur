@@ -1,9 +1,30 @@
 -- Project only the selected threads. Never decode raw harness output.
 stored AS MATERIALIZED (
-    SELECT m.thread_key,message_id AS id,role,m.metadata,m.created_at,
+    SELECT m.thread_key,message_id AS id,m.client_message_id,role,m.metadata,m.created_at,
            m.metadata->>'execution_id' AS execution_id,public.slack_message_text(parts) AS body
     FROM page p JOIN session_messages m USING(thread_key)
     WHERE role='user' OR (role='assistant' AND coalesce(m.metadata->>'phase','final_answer')='final_answer')
+), prompts AS (
+    -- /execute may have no stored message. Only project public_input, never
+    -- prompt, trace_input or the containing turn metadata.
+    SELECT b.thread_key,b.request_id,b.first_seq,payload,payload->>'text' AS body,
+           coalesce((
+             SELECT to_timestamp(substring(line FROM '^\[[0-9]+, *([0-9]+),')::double precision / 1000)
+             FROM brain_log l CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
+             WHERE l.scope=b.scope AND b.first_seq BETWEEN l.lo AND l.hi
+               AND starts_with(line,'['||b.first_seq||',') LIMIT 1
+           ),b.activity,p.updated_at) AS created_at
+    FROM page p JOIN brain b USING(thread_key)
+    CROSS JOIN LATERAL (SELECT b.metadata#>'{public_input,payload}' AS payload) input
+    WHERE p.harness_type='nanocode' AND jsonb_typeof(payload->'text')='string'
+      AND payload->>'text'<>''
+      AND NOT starts_with(payload->>'text','# Requester Context')
+      AND NOT starts_with(payload->>'text','Slack requester identity')
+), missing AS (
+    SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY first_seq) AS occurrence
+    FROM prompts a WHERE NOT EXISTS (
+        SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
+          AND (s.execution_id=a.request_id OR a.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
 ), answers AS (
     SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body
     FROM page p JOIN session_executions x USING(thread_key)
@@ -22,7 +43,14 @@ stored AS MATERIALIZED (
         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
           AND s.execution_id=a.execution_id AND s.body=a.body)
 ), public_messages AS MATERIALIZED (
-    SELECT * FROM stored WHERE body<>''
+    SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
+    UNION ALL
+    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
+    FROM missing a WHERE occurrence > (
+        SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
+          AND s.execution_id IS NULL AND s.body=a.body
+          AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
+              AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
     UNION ALL
     SELECT thread_key,id,'assistant','{}',created_at,execution_id,body
     FROM unmatched a WHERE occurrence > (
