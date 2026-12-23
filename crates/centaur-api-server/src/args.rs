@@ -18,8 +18,8 @@ use centaur_api_server::{
 };
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
 use centaur_hands::{
-    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, HandRepoCacheSource, KubernetesHandInfra,
-    PgHandStore,
+    HandCaMode, HandInfra, HandK8sConfig, HandPool, HandPoolConfig, HandRepoCacheSource,
+    KubernetesHandInfra, PgHandStore,
 };
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
@@ -224,10 +224,16 @@ impl Args {
                     self.sandbox.proxy_service_account_name.as_deref(),
                 )?,
                 iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
-                ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
-                ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
-                ca_key_secret_name: proxy.ca_key_secret_name.clone(),
-                ca_key_secret_key: proxy.ca_key_secret_key.clone(),
+                ca: if self.hands.ephemeral_ca {
+                    HandCaMode::EphemeralPod
+                } else {
+                    HandCaMode::SharedSecret {
+                        ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
+                        ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
+                        ca_key_secret_name: proxy.ca_key_secret_name.clone(),
+                        ca_key_secret_key: proxy.ca_key_secret_key.clone(),
+                    }
+                },
                 control_url,
                 bootstrap_principal: bootstrap_principal.to_owned(),
                 resources: resource_requirements(
@@ -258,6 +264,7 @@ impl Args {
             max_hands = self.hands.max_hands,
             lease_seconds = self.hands.lease_seconds,
             repo_cache = repo_cache.is_some(),
+            ephemeral_ca = self.hands.ephemeral_ca,
             "hand pool and lease API enabled"
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
@@ -1148,6 +1155,16 @@ struct HandsArgs {
         default_value_t = 20
     )]
     max_hands: usize,
+    /// Generate a fresh per-hand ephemeral CA inside each hand pod's
+    /// memory-backed volumes instead of mounting shared cluster CA Secrets.
+    #[arg(
+        id = "hands_ephemeral_ca",
+        long = "hands-ephemeral-ca",
+        env = "CENTAUR_HANDS_EPHEMERAL_CA",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    ephemeral_ca: bool,
 }
 
 impl HandsArgs {
@@ -5691,6 +5708,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(args.hands.lease_seconds, 259_200);
+        assert!(!args.hands.ephemeral_ca);
         assert_eq!(
             args.hands.extra_env().unwrap(),
             BTreeMap::from([
@@ -5698,6 +5716,15 @@ mod tests {
                 ("GITHUB_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()),
             ])
         );
+
+        let ephemeral = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--hands-ephemeral-ca=true",
+        ])
+        .unwrap();
+        assert!(ephemeral.hands.ephemeral_ca);
     }
 
     #[test]
@@ -5718,6 +5745,7 @@ mod tests {
             "CENTAUR_HAND_HEALTH_LISTEN",
             "CENTAUR_HAND_TOKEN_FILE",
             "CENTAUR_HAND_WORKSPACE",
+            "CENTAUR_HAND_REQUIRE_CA",
             "CENTAUR_HAND_CUSTOM",
             "HTTP_PROXY",
             "HTTPS_PROXY",
