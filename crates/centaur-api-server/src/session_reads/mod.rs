@@ -91,6 +91,7 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
         "owner": author(&fields("owner")?),
         "participants": participants,
         "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
+        "latest_turn": fields("latest_turn")?,
         "active_turn_owner": author(&fields("active_turn_owner")?),
         "last_event_id": row.try_get::<i64, _>("last_event_id")?,
         "last_activity_at": timestamp(&row,"last_activity_at")?,
