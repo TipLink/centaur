@@ -1,0 +1,31 @@
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 3e0fc779..24304aa7 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -810,7 +810,7 @@ mod tests {
+                 .execute(db)
+                 .await
+                 .unwrap();
+-                sqlx::query(r#"INSERT INTO nanocode.log_chunks VALUES ('scope',8,8,'[8,1893456001000,"live",{}]')"#)
++                sqlx::query(r#"INSERT INTO nanocode.log_chunks VALUES ('scope',8,8,'[8,1893456001000,"live",{}]' || chr(10))"#)
+                     .execute(db).await.unwrap();
+                 let repeated = history_for(nano).await;
+                 assert_eq!(
+diff --git a/crates/centaur-api-server/src/session_reads/page.sql b/crates/centaur-api-server/src/session_reads/page.sql
+index b9cf396e..7304574d 100644
+--- a/crates/centaur-api-server/src/session_reads/page.sql
++++ b/crates/centaur-api-server/src/session_reads/page.sql
+@@ -49,8 +49,11 @@ LEFT JOIN LATERAL (
+         FROM (VALUES (b.first_seq),(b.seq)) AS boundary(seq)
+         JOIN brain_log l ON l.scope=b.scope AND boundary.seq BETWEEN l.lo AND l.hi
+         CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
+-        WHERE $3 IS NOT NULL AND NOT p.active AND starts_with(line,'['||boundary.seq||',')
+-          AND line::json->>2=b.request_id
++        WHERE $3 IS NOT NULL AND NOT p.active
++          -- A terminated log ends in an empty field. PostgreSQL can reorder
++          -- AND predicates, so guard the cast inside CASE.
++          AND CASE WHEN starts_with(line,'['||boundary.seq||',')
++                   THEN line::json->>2=b.request_id ELSE false END
+     ) times
+ ) timing ON true
+ CROSS JOIN LATERAL (
