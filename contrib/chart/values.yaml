@@ -138,6 +138,10 @@ console:
   # service/centaur-centaur-console 3000:3000`); set your real origin in every
   # deployed environment (for example https://console.example.com).
   publicUrl: "http://localhost:3000"
+  # Overrides the proxy-sync URL given to api-rs and every iron-proxy. Empty uses
+  # the in-cluster Service, qualified with the release namespace when
+  # hands.namespace differs.
+  proxySyncUrl: ""
   # Break-glass email/password login. Disable when console is reachable from
   # the public internet and SSO is configured.
   passwordLoginEnabled: true
@@ -298,6 +302,15 @@ codemode:
   image:
     repository: centaur-codemode
     tag: latest
+  # Identity and Secrets of the shared tenancy iron-proxy. Its replicas,
+  # scheduling, and resources are under executor.ironProxy.
+  ironProxy:
+    # Existing ServiceAccount to run as. Empty uses the namespace default.
+    serviceAccountName: ""
+    # false omits ironProxy.envFrom, the 1Password credentials, and
+    # ironProxy.extraEnv entries that read a Secret. The firewall CA stays
+    # mounted: the proxy signs with it and refuses to start without it.
+    mountInfraSecrets: true
   # Code Mode tools for nanocode turns (crates/centaur-codemode/README.md): a
   # shared executor (`centaur-codemode serve-executor`) runs cells and
   # connector functions for the brain, and a shared tenancy iron-proxy
@@ -329,6 +342,14 @@ codemode:
 # cells. Off by default. See services/hand/README.md.
 hands:
   enabled: false
+  # Existing namespace for hand pods and their Secrets; empty uses the release
+  # namespace. The chart renders api-rs RBAC and the hands NetworkPolicy there.
+  # sandbox.serviceAccountName, global.imagePullSecrets, any repo-cache claim,
+  # and (without ephemeralCa) the firewall CA Secrets must also exist there.
+  namespace: ""
+  # Mint a CA in each hand pod's memory instead of mounting the shared firewall
+  # CA Secrets, using hand-ca-init.sh from the iron-proxy image.
+  ephemeralCa: false
   image:
     repository: centaur-hand
     tag: latest
@@ -656,6 +677,11 @@ brain:
   # SSL_CERT_DIR, so provider hostnames that resolve to a service signed by that
   # CA verify. Off by default; e2e turns it on for its fake model server.
   trustReleaseCa: false
+  # Existing Secret with a model gateway's public CA certificate. The brain and
+  # the Code Mode executor trust it in addition to their other roots. Only this
+  # key is mounted.
+  gatewayCaSecretName: ""
+  gatewayCaSecretKey: ca-cert.pem
   # Optional Postgres DSN for nanocode durability, from an existing Secret. It
   # must connect as centaur_brain, with a password you choose, to the same
   # database as api-rs. When set, an init container runs the brain's own

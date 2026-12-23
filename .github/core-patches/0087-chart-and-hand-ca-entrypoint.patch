@@ -1,0 +1,829 @@
+diff --git a/contrib/chart/templates/_helpers.tpl b/contrib/chart/templates/_helpers.tpl
+index 5b87af5..0aa6781 100644
+--- a/contrib/chart/templates/_helpers.tpl
++++ b/contrib/chart/templates/_helpers.tpl
+@@ -362,9 +362,34 @@ the logical database.
+ {{- include "centaur.componentName" (dict "root" . "component" "proxy-sync") -}}
+ {{- end -}}
+ 
++{{- /*
++console.proxySyncUrl when set. Otherwise the in-cluster Service, qualified with
++the release namespace when hands run in another one.
++*/ -}}
+ {{- define "centaur.proxySyncUrl" -}}
++{{- $console := include "centaur.consoleValues" . | fromYaml -}}
++{{- if $console.proxySyncUrl -}}
++{{- $console.proxySyncUrl | trimSuffix "/" -}}
++{{- else if include "centaur.handsSeparateNamespace" . -}}
++{{- printf "http://%s.%s.svc:%v" (include "centaur.proxySyncName" .) .Release.Namespace .Values.proxySync.port -}}
++{{- else -}}
+ {{- printf "http://%s:%v" (include "centaur.proxySyncName" .) .Values.proxySync.port -}}
+ {{- end -}}
++{{- end -}}
++
++{{- define "centaur.handsSeparateNamespace" -}}
++{{- if and .Values.hands.enabled .Values.hands.namespace (ne .Values.hands.namespace .Release.Namespace) -}}true{{- end -}}
++{{- end -}}
++
++{{- /*
++namespaceSelector for a NetworkPolicy peer between hands and the release. Empty
++when they share a namespace. Params: root, namespace (the peer's).
++*/ -}}
++{{- define "centaur.handsPeerNamespace" -}}
++{{- if include "centaur.handsSeparateNamespace" .root -}}
++{{- printf "namespaceSelector:\n  matchLabels:\n    kubernetes.io/metadata.name: %s" (.namespace | quote) | nindent 10 -}}
++{{- end -}}
++{{- end -}}
+ 
+ {{- /*
+ Code Mode connector roots: the image's baked connectors, then overlay copies in
+diff --git a/contrib/chart/templates/apirs.yaml b/contrib/chart/templates/apirs.yaml
+index f84e26f..4d8f624 100644
+--- a/contrib/chart/templates/apirs.yaml
++++ b/contrib/chart/templates/apirs.yaml
+@@ -119,7 +119,7 @@ rules:
+   - apiGroups: [""]
+     resources: ["secrets"]
+     # Hands also list hand Secrets to sweep orphans.
+-    verbs: ["create", "delete", "get"{{ if .Values.hands.enabled }}, "list"{{ end }}]
++    verbs: ["create", "delete", "get"{{ if and .Values.hands.enabled (not (include "centaur.handsSeparateNamespace" .)) }}, "list"{{ end }}]
+   - apiGroups: [""]
+     resources: ["configmaps"]
+     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+@@ -146,6 +146,40 @@ roleRef:
+   apiGroup: rbac.authorization.k8s.io
+   kind: Role
+   name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-sandbox-manager") }}
++{{- if include "centaur.handsSeparateNamespace" . }}
++---
++# api-rs manages hand pods and their Secrets in hands.namespace.
++apiVersion: rbac.authorization.k8s.io/v1
++kind: Role
++metadata:
++  name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-hand-manager") }}
++  namespace: {{ .Values.hands.namespace | quote }}
++  labels:
++{{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
++rules:
++  - apiGroups: [""]
++    resources: ["pods"]
++    verbs: ["create", "delete", "get", "list", "patch"]
++  - apiGroups: [""]
++    resources: ["secrets"]
++    verbs: ["create", "delete", "get", "list"]
++---
++apiVersion: rbac.authorization.k8s.io/v1
++kind: RoleBinding
++metadata:
++  name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-hand-manager") }}
++  namespace: {{ .Values.hands.namespace | quote }}
++  labels:
++{{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
++subjects:
++  - kind: ServiceAccount
++    name: {{ $apiRsName }}
++    namespace: {{ .Release.Namespace }}
++roleRef:
++  apiGroup: rbac.authorization.k8s.io
++  kind: Role
++  name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-hand-manager") }}
++{{- end }}
+ ---
+ apiVersion: apps/v1
+ kind: Deployment
+@@ -380,6 +414,14 @@ spec:
+               value: {{ .Values.hands.leaseSeconds | quote }}
+             - name: CENTAUR_HANDS_MAX_HANDS
+               value: {{ .Values.hands.maxHands | quote }}
++{{- with .Values.hands.namespace }}
++            - name: CENTAUR_HANDS_NAMESPACE
++              value: {{ . | quote }}
++{{- end }}
++{{- if .Values.hands.ephemeralCa }}
++            - name: CENTAUR_HANDS_EPHEMERAL_CA
++              value: "true"
++{{- end }}
+ {{- end }}
+ {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
+             - name: KUBERNETES_WORKFLOW_DIRS
+diff --git a/contrib/chart/templates/brain.yaml b/contrib/chart/templates/brain.yaml
+index 74c825a..93f8859 100644
+--- a/contrib/chart/templates/brain.yaml
++++ b/contrib/chart/templates/brain.yaml
+@@ -2,6 +2,9 @@
+ {{- $name := include "centaur.componentName" (dict "root" . "component" "brain") }}
+ {{- $brain := .Values.brain }}
+ {{- $databaseUrl := $brain.databaseUrl }}
++{{- $caDirs := list }}
++{{- if $brain.trustReleaseCa }}{{ $caDirs = append $caDirs "/etc/centaur-ca" }}{{ end }}
++{{- if $brain.gatewayCaSecretName }}{{ $caDirs = append $caDirs "/etc/centaur-gateway-ca" }}{{ end }}
+ apiVersion: v1
+ kind: ServiceAccount
+ metadata:
+@@ -112,7 +115,7 @@ spec:
+             - name: ANTHROPIC_API_KEY
+               value: ANTHROPIC_API_KEY
+ {{- end }}
+-{{- if $brain.trustReleaseCa }}
++{{- if $caDirs }}
+             # nanocode replaces its default roots with the paths in SSL_CERT_FILE
+             # and SSL_CERT_DIR, so keep the image's public bundle and add the
+             # release CA directory. See services/brain/README.md.
+@@ -122,7 +125,7 @@ spec:
+ {{- end }}
+ {{- if not (hasKey $brain.extraEnv "SSL_CERT_DIR") }}
+             - name: SSL_CERT_DIR
+-              value: /etc/centaur-ca
++              value: {{ join ":" $caDirs }}
+ {{- end }}
+ {{- end }}
+             # Code Mode tools for nanocode turns: exec, search, and load go to
+@@ -176,13 +179,20 @@ spec:
+           ports:
+             - name: http
+               containerPort: {{ $brain.port }}
+-{{- if $brain.trustReleaseCa }}
++{{- if $caDirs }}
+           volumeMounts:
++{{- if $brain.trustReleaseCa }}
+             # Only the certificate is projected; the CA private key never leaves
+             # $firewall.existingCaKeySecretName.
+             - name: release-ca
+               mountPath: /etc/centaur-ca
+               readOnly: true
++{{- end }}
++{{- if $brain.gatewayCaSecretName }}
++            - name: gateway-ca
++              mountPath: /etc/centaur-gateway-ca
++              readOnly: true
++{{- end }}
+ {{- end }}
+           readinessProbe:
+             httpGet:
+@@ -196,8 +206,9 @@ spec:
+ {{ toYaml $brain.resources | nindent 12 }}
+           securityContext:
+ {{ toYaml .Values.containerSecurityContext | nindent 12 }}
+-{{- if $brain.trustReleaseCa }}
++{{- if $caDirs }}
+       volumes:
++{{- if $brain.trustReleaseCa }}
+         - name: release-ca
+           secret:
+             secretName: {{ include "centaur.trustedCaSecretName" . }}
+@@ -205,4 +216,13 @@ spec:
+               - key: {{ .Values.firewall.existingCaSecretKey | default "ca-cert.pem" | quote }}
+                 path: ca-cert.pem
+ {{- end }}
++{{- with $brain.gatewayCaSecretName }}
++        - name: gateway-ca
++          secret:
++            secretName: {{ . | quote }}
++            items:
++              - key: {{ $brain.gatewayCaSecretKey | quote }}
++                path: ca-cert.pem
++{{- end }}
++{{- end }}
+ {{- end }}
+diff --git a/contrib/chart/templates/codemode-executor.yaml b/contrib/chart/templates/codemode-executor.yaml
+index 84bc855..5417645 100644
+--- a/contrib/chart/templates/codemode-executor.yaml
++++ b/contrib/chart/templates/codemode-executor.yaml
+@@ -13,6 +13,8 @@ client, whose turns get their only tools from Code Mode.
+ {{- $proxyName := include "centaur.codemodeIronProxyName" . -}}
+ {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
+ {{- $connectorRoots := include "centaur.codemodeConnectorRoots" . -}}
++{{- $gatewayCaSecretName := .Values.brain.gatewayCaSecretName -}}
++{{- $mountInfraSecrets := .Values.codemode.ironProxy.mountInfraSecrets -}}
+ {{- $caKey := .Values.firewall.existingCaSecretKey | default "ca-cert.pem" -}}
+ apiVersion: v1
+ kind: Service
+@@ -68,7 +70,7 @@ spec:
+             - name: CENTAUR_CODEMODE_EGRESS_PROXY
+               value: {{ printf "http://%s:8080" $proxyName | quote }}
+             - name: CENTAUR_CODEMODE_CA_FILE
+-              value: /etc/centaur-ca/ca-cert.pem
++              value: /etc/centaur-ca/ca-cert.pem{{ if $gatewayCaSecretName }}:/etc/centaur-gateway-ca/ca-cert.pem{{ end }}
+             # Connector configuration, as Code Mode sandboxes receive it. These
+             # in-cluster URLs are reached through the tenancy iron-proxy too.
+             - name: CENTAUR_CONSOLE_URL
+@@ -129,6 +131,11 @@ spec:
+             - name: release-ca
+               mountPath: /etc/centaur-ca
+               readOnly: true
++{{- if $gatewayCaSecretName }}
++            - name: gateway-ca
++              mountPath: /etc/centaur-gateway-ca
++              readOnly: true
++{{- end }}
+ {{- if contains ":" $connectorRoots }}
+             # Overlay checkouts, where Code Mode sandboxes see them. Every
+             # overlay's connectors load for every principal; the turn token's
+@@ -147,6 +154,14 @@ spec:
+             items:
+               - key: {{ $caKey | quote }}
+                 path: ca-cert.pem
++{{- with $gatewayCaSecretName }}
++        - name: gateway-ca
++          secret:
++            secretName: {{ . | quote }}
++            items:
++              - key: {{ $.Values.brain.gatewayCaSecretKey | quote }}
++                path: ca-cert.pem
++{{- end }}
+ {{- if contains ":" $connectorRoots }}
+         - name: repo-cache
+ {{- if eq (include "centaur.repoCacheStorageType" .) "persistentVolumeClaim" }}
+@@ -195,6 +210,9 @@ spec:
+       imagePullSecrets:
+ {{ toYaml . | nindent 8 }}
+       {{- end }}
++{{- with .Values.codemode.ironProxy.serviceAccountName }}
++      serviceAccountName: {{ . | quote }}
++{{- end }}
+ {{- include "centaur.podScheduling" (dict "values" $executor.ironProxy "indent" 6) }}
+       containers:
+         - name: iron-proxy
+@@ -212,6 +230,7 @@ spec:
+               value: {{ join "," . | quote }}
+ {{- end }}
+ {{- $ironProxyExtraEnv := .Values.ironProxy.extraEnv | default dict }}
++{{- if $mountInfraSecrets }}
+ {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
+ {{- if not (hasKey $ironProxyExtraEnv "OP_CONNECT_HOST") }}
+             - name: OP_CONNECT_HOST
+@@ -233,10 +252,12 @@ spec:
+                   key: OP_SERVICE_ACCOUNT_TOKEN
+ {{- end }}
+ {{- end }}
++{{- end }}
+ {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "IRON_TENANT_PUBLIC_KEYS" "key" "token-public-key") | indent 12 }}
+ {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "IRON_TENANCY_CONTROL_PLANE_TOKEN" "key" "sync-token") | indent 12 }}
+ {{- range $name := keys $ironProxyExtraEnv | sortAlpha }}
+ {{- $value := index $ironProxyExtraEnv $name }}
++{{- if or $mountInfraSecrets (not (and (kindIs "map" $value) (dig "valueFrom" "secretKeyRef" "" $value))) }}
+             - name: {{ $name }}
+ {{- if kindIs "map" $value }}
+ {{ toYaml $value | nindent 14 }}
+@@ -244,7 +265,8 @@ spec:
+               value: {{ $value | toString | quote }}
+ {{- end }}
+ {{- end }}
+-{{- with .Values.ironProxy.envFrom }}
++{{- end }}
++{{- with and $mountInfraSecrets .Values.ironProxy.envFrom }}
+           envFrom:
+ {{ toYaml . | nindent 12 }}
+ {{- end }}
+@@ -335,6 +357,7 @@ spec:
+         - podSelector:
+             matchLabels:
+               centaur.ai/workload: hand
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
+       ports:
+         - protocol: TCP
+           port: 7070
+diff --git a/contrib/chart/templates/networkpolicy.yaml b/contrib/chart/templates/networkpolicy.yaml
+index 29563c8..0678bda 100644
+--- a/contrib/chart/templates/networkpolicy.yaml
++++ b/contrib/chart/templates/networkpolicy.yaml
+@@ -357,6 +357,7 @@ spec:
+         - podSelector:
+             matchLabels:
+               centaur.ai/workload: hand
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
+       ports:
+         - protocol: TCP
+           port: 9092
+@@ -691,6 +692,9 @@ apiVersion: networking.k8s.io/v1
+ kind: NetworkPolicy
+ metadata:
+   name: {{ include "centaur.componentName" (dict "root" . "component" "hands") }}
++{{- if include "centaur.handsSeparateNamespace" . }}
++  namespace: {{ .Values.hands.namespace | quote }}
++{{- end }}
+   labels:
+ {{ include "centaur.componentLabels" (dict "root" . "component" "hands") | nindent 4 }}
+ spec:
+@@ -705,6 +709,7 @@ spec:
+         - podSelector:
+             matchLabels:
+ {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
+       ports:
+         - protocol: TCP
+           port: 7070
+@@ -714,6 +719,7 @@ spec:
+         - podSelector:
+             matchLabels:
+ {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
+       ports:
+         - protocol: TCP
+           port: 9092
+@@ -739,6 +745,7 @@ spec:
+         - podSelector:
+             matchLabels:
+ {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 14 }}
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
+       ports:
+         - protocol: TCP
+           port: {{ .Values.proxySync.port }}
+@@ -748,6 +755,7 @@ spec:
+         - podSelector:
+             matchLabels:
+               app: {{ include "centaur.onepasswordConnectAppName" . | quote }}
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
+       ports:
+         - protocol: TCP
+           port: {{ include "centaur.onepasswordConnectPort" . }}
+@@ -792,6 +800,7 @@ spec:
+         - podSelector:
+             matchLabels:
+               centaur.ai/workload: hand
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
+ {{- end }}
+       ports:
+         - protocol: TCP
+diff --git a/contrib/chart/templates/proxy-sync.yaml b/contrib/chart/templates/proxy-sync.yaml
+index 9c2b8e5..b301223 100644
+--- a/contrib/chart/templates/proxy-sync.yaml
++++ b/contrib/chart/templates/proxy-sync.yaml
+@@ -171,6 +171,7 @@ spec:
+         - podSelector:
+             matchLabels:
+               centaur.ai/workload: hand
++{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
+ {{- end }}
+ {{- range .Values.networkPolicy.apiIngressSourceNamespaces }}
+         - namespaceSelector:
+diff --git a/contrib/chart/values.schema.json b/contrib/chart/values.schema.json
+index 778e712..d4c076a 100644
+--- a/contrib/chart/values.schema.json
++++ b/contrib/chart/values.schema.json
+@@ -28,6 +28,7 @@
+       "type": "object",
+       "properties": {
+         "publicUrl": { "type": "string" },
++        "proxySyncUrl": { "type": "string" },
+         "oktaOauth": {
+           "type": "object",
+           "properties": {
+@@ -277,6 +278,13 @@
+             "tag": { "type": "string" }
+           }
+         },
++        "ironProxy": {
++          "type": "object",
++          "properties": {
++            "serviceAccountName": { "type": "string" },
++            "mountInfraSecrets": { "type": "boolean" }
++          }
++        },
+         "executor": {
+           "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+           "type": "object",
+@@ -457,6 +465,8 @@
+             "tag": { "type": "string" }
+           }
+         },
++        "namespace": { "type": "string", "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$" },
++        "ephemeralCa": { "type": "boolean" },
+         "poolSize": { "type": "integer", "minimum": 0 },
+         "resources": {
+           "type": "object",
+@@ -484,6 +494,8 @@
+         "defaultThinking": { "type": "string" },
+         "openaiBaseUrl": { "type": "string" },
+         "trustReleaseCa": { "type": "boolean" },
++        "gatewayCaSecretName": { "type": "string" },
++        "gatewayCaSecretKey": { "type": "string", "minLength": 1 },
+         "databaseUrl": {
+           "type": "object",
+           "properties": {
+diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
+index a985874..eb68ad5 100644
+--- a/contrib/chart/values.yaml
++++ b/contrib/chart/values.yaml
+@@ -138,6 +138,10 @@ console:
+   # service/centaur-centaur-console 3000:3000`); set your real origin in every
+   # deployed environment (for example https://console.example.com).
+   publicUrl: "http://localhost:3000"
++  # Overrides the proxy-sync URL given to api-rs and every iron-proxy. Empty uses
++  # the in-cluster Service, qualified with the release namespace when
++  # hands.namespace differs.
++  proxySyncUrl: ""
+   # Break-glass email/password login. Disable when console is reachable from
+   # the public internet and SSO is configured.
+   passwordLoginEnabled: true
+@@ -298,6 +302,15 @@ codemode:
+   image:
+     repository: centaur-codemode
+     tag: latest
++  # Identity and Secrets of the shared tenancy iron-proxy. Its replicas,
++  # scheduling, and resources are under executor.ironProxy.
++  ironProxy:
++    # Existing ServiceAccount to run as. Empty uses the namespace default.
++    serviceAccountName: ""
++    # false omits ironProxy.envFrom, the 1Password credentials, and
++    # ironProxy.extraEnv entries that read a Secret. The firewall CA stays
++    # mounted: the proxy signs with it and refuses to start without it.
++    mountInfraSecrets: true
+   # Code Mode tools for nanocode turns (crates/centaur-codemode/README.md): a
+   # shared executor (`centaur-codemode serve-executor`) runs cells and
+   # connector functions for the brain, and a shared tenancy iron-proxy
+@@ -329,6 +342,14 @@ codemode:
+ # cells. Off by default. See services/hand/README.md.
+ hands:
+   enabled: false
++  # Existing namespace for hand pods and their Secrets; empty uses the release
++  # namespace. The chart renders api-rs RBAC and the hands NetworkPolicy there.
++  # sandbox.serviceAccountName, global.imagePullSecrets, any repo-cache claim,
++  # and (without ephemeralCa) the firewall CA Secrets must also exist there.
++  namespace: ""
++  # Mint a CA in each hand pod's memory instead of mounting the shared firewall
++  # CA Secrets, using hand-ca-init.sh from the iron-proxy image.
++  ephemeralCa: false
+   image:
+     repository: centaur-hand
+     tag: latest
+@@ -656,6 +677,11 @@ brain:
+   # SSL_CERT_DIR, so provider hostnames that resolve to a service signed by that
+   # CA verify. Off by default; e2e turns it on for its fake model server.
+   trustReleaseCa: false
++  # Existing Secret with a model gateway's public CA certificate. The brain and
++  # the Code Mode executor trust it in addition to their other roots. Only this
++  # key is mounted.
++  gatewayCaSecretName: ""
++  gatewayCaSecretKey: ca-cert.pem
+   # Optional Postgres DSN for nanocode durability, from an existing Secret. It
+   # must connect as centaur_brain, with a password you choose, to the same
+   # database as api-rs. When set, an init container runs the brain's own
+diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
+index cf60bfb..ddde80c 100644
+--- a/crates/centaur-api-server/src/args.rs
++++ b/crates/centaur-api-server/src/args.rs
+@@ -197,9 +197,11 @@ impl Args {
+             kube,
+             iron_control_client,
+             HandK8sConfig {
+-                // Hand pods live with the release: its RBAC and
+-                // NetworkPolicies are namespace scoped.
+-                namespace: self.sandbox.k8s_namespace.clone(),
++                // Hand pods live with the release unless a dedicated namespace
++                // is set: RBAC and NetworkPolicies are namespace scoped, so the
++                // chart renders them there.
++                namespace: clean_optional_value(self.hands.namespace.as_deref())
++                    .unwrap_or_else(|| self.sandbox.k8s_namespace.clone()),
+                 image: clean_optional_value(self.hands.image.as_deref())
+                     .unwrap_or_else(|| "centaur-hand:latest".to_owned()),
+                 image_pull_policy: self.sandbox.agent_image_pull_policy.clone(),
+@@ -1108,6 +1110,14 @@ struct HandsArgs {
+     /// Hand image. Users extend the base image and select it here.
+     #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
+     image: Option<String>,
++    /// Namespace for hand pods and their Secrets. Defaults to the sandbox
++    /// namespace.
++    #[arg(
++        id = "hands_namespace",
++        long = "hands-namespace",
++        env = "CENTAUR_HANDS_NAMESPACE"
++    )]
++    namespace: Option<String>,
+     /// Ready hands the replenisher keeps.
+     #[arg(
+         id = "hands_pool_size",
+@@ -5709,6 +5719,7 @@ mod tests {
+ 
+         assert_eq!(args.hands.lease_seconds, 259_200);
+         assert!(!args.hands.ephemeral_ca);
++        assert!(args.hands.namespace.is_none());
+         assert_eq!(
+             args.hands.extra_env().unwrap(),
+             BTreeMap::from([
+@@ -5722,9 +5733,11 @@ mod tests {
+             "--database-url",
+             "postgres://postgres:postgres@localhost/centaur",
+             "--hands-ephemeral-ca=true",
++            "--hands-namespace=example-hands",
+         ])
+         .unwrap();
+         assert!(ephemeral.hands.ephemeral_ca);
++        assert_eq!(ephemeral.hands.namespace.as_deref(), Some("example-hands"));
+     }
+ 
+     #[test]
+diff --git a/crates/centaur-codemode/README.md b/crates/centaur-codemode/README.md
+index bbc106e..3c59c95 100644
+--- a/crates/centaur-codemode/README.md
++++ b/crates/centaur-codemode/README.md
+@@ -334,7 +334,7 @@ environment variable.
+ |---|---|---|---|
+ | `CENTAUR_CODEMODE_LISTEN` | `--listen` | `127.0.0.1:8790` | `serve` address. |
+ | `CENTAUR_CODEMODE_CONNECTORS` | `--connectors` | `connectors` | Connector roots, colon-separated. |
+-| `CENTAUR_CODEMODE_CA_FILE` | `--ca-file` | none | Extra PEM roots to trust, such as the proxy CA. |
++| `CENTAUR_CODEMODE_CA_FILE` | `--ca-file` | none | Extra PEM roots to trust, such as the proxy CA. Separate several files with `:`. |
+ | `CENTAUR_SANDBOX_CONTEXT_FILE` | `--context-file` | `~/.centaur/sandbox.json` | Sandbox context file. |
+ | `CENTAUR_CONSOLE_URL` | | none | Console base URL; `serve` uses it for the calling context when there is no context file. |
+ | `CENTAUR_CODEMODE_FILES_DIR` | `--files-dir` | none | Turns on the files capability, rooted here. |
+diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
+index 94cd161..4e92ca3 100644
+--- a/crates/centaur-codemode/src/engine.rs
++++ b/crates/centaur-codemode/src/engine.rs
+@@ -277,20 +277,20 @@ impl Engine {
+     /// `context_file` is the sandbox context file (`~/.centaur/sandbox.json`),
+     /// read once per cell and given to cells as `context` and to connectors
+     /// as `ctx.context`. `files_dir` turns on the files capability: connectors
+-    /// get `ctx.files`, rooted there.
++    /// get `ctx.files`, rooted there. `ca_file` may list several bundles,
++    /// separated like `PATH`.
+     pub fn new(
+         catalog: Arc<Catalog>,
+         ca_file: Option<&Path>,
+         context_file: Option<PathBuf>,
+         files_dir: Option<&Path>,
+     ) -> Result<Self> {
+-        let roots = if let Some(path) = ca_file {
+-            let pem = std::fs::read(path)
++        let mut roots = Vec::new();
++        for path in ca_file.into_iter().flat_map(std::env::split_paths) {
++            let pem = std::fs::read(&path)
+                 .wrap_err_with(|| format!("reading CA bundle {}", path.display()))?;
+-            reqwest::Certificate::from_pem_bundle(&pem)?
+-        } else {
+-            Vec::new()
+-        };
++            roots.extend(reqwest::Certificate::from_pem_bundle(&pem)?);
++        }
+         let egress = Egress::new(&roots, None)?;
+         let hand_http = reqwest::Client::builder()
+             .no_proxy()
+@@ -2766,6 +2766,27 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+             .await
+     }
+ 
++    #[test]
++    fn ca_file_loads_every_listed_bundle() {
++        let dir = tempfile::tempdir().unwrap();
++        let paths = ["proxy", "gateway"].map(|name| {
++            let cert = dir.path().join(format!("{name}.pem"));
++            let status = std::process::Command::new("openssl")
++                .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout"])
++                .arg(dir.path().join(format!("{name}.key")))
++                .args(["-subj", &format!("/CN={name}"), "-out"])
++                .arg(&cert)
++                .output()
++                .unwrap()
++                .status;
++            assert!(status.success());
++            cert
++        });
++        let list = PathBuf::from(std::env::join_paths(&paths).unwrap());
++        let engine = Engine::new(Arc::default(), Some(&list), None, None).unwrap();
++        assert_eq!(engine.roots.len(), 2);
++    }
++
+     /// A Console that serves one response and counts requests. A gate, when
+     /// set, holds the response until the test releases it.
+     #[derive(Clone)]
+diff --git a/crates/centaur-codemode/src/main.rs b/crates/centaur-codemode/src/main.rs
+index c14dd81..5d4e767 100644
+--- a/crates/centaur-codemode/src/main.rs
++++ b/crates/centaur-codemode/src/main.rs
+@@ -59,7 +59,8 @@ struct Common {
+         global = true
+     )]
+     roots: Vec<PathBuf>,
+-    /// Extra PEM roots to trust, such as the iron-proxy CA.
++    /// Extra PEM roots to trust, such as the iron-proxy CA. Separate several
++    /// files with `:`.
+     #[arg(long, env = "CENTAUR_CODEMODE_CA_FILE", global = true)]
+     ca_file: Option<PathBuf>,
+     /// Sandbox context file, given to connectors as `ctx.context`. Defaults
+diff --git a/crates/centaur-hands/src/k8s.rs b/crates/centaur-hands/src/k8s.rs
+index b9bbc2a..c0c92e4 100644
+--- a/crates/centaur-hands/src/k8s.rs
++++ b/crates/centaur-hands/src/k8s.rs
+@@ -74,43 +74,11 @@ const EPHEMERAL_CA_GID: i64 = 1002;
+ const EPHEMERAL_CA_VOLUME_SIZE_LIMIT: &str = "1Mi";
+ const EPHEMERAL_PROXY_CONFIG_SIZE_LIMIT: &str = "4Mi";
+ 
+-/// Static POSIX shell script executed by `hand-ca-init` to mint an ephemeral
+-/// per-hand ECDSA P-256 MITM CA inside memory-backed `emptyDir` volumes.
+-///
+-/// The script takes zero dynamic inputs so admission policies can pin the exact
+-/// `command` array verbatim. Private key creation runs under `umask 077` so
+-/// `/etc/iron-proxy-ca/ca-key.pem` is never world- or group-readable at any
+-/// point, and only the public certificate is copied to `/etc/centaur-hand/ca.crt`.
+-pub const HAND_EPHEMERAL_CA_INIT_SCRIPT: &str = "\
+-set -eu
+-umask 077
+-key_file=/etc/iron-proxy-ca/ca-key.pem
+-cert_file=/etc/iron-proxy-ca/ca-cert.pem
+-hand_cert=/etc/centaur-hand/ca.crt
+-for p in \"$key_file\" \"$cert_file\" \"$hand_cert\"; do
+-  if [ -e \"$p\" ] || [ -L \"$p\" ]; then
+-    echo \"ephemeral CA target already exists: $p\" >&2
+-    exit 1
+-  fi
+-done
+-/usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
+-  -days 7 \
+-  -subj \"/CN=centaur-hand-ephemeral-ca\" \
+-  -addext \"basicConstraints=critical,CA:TRUE,pathlen:0\" \
+-  -addext \"keyUsage=critical,keyCertSign,cRLSign\" \
+-  -addext \"subjectKeyIdentifier=hash\" \
+-  -addext \"authorityKeyIdentifier=keyid:always\" \
+-  -keyout \"$key_file\" \
+-  -out \"$cert_file\"
+-chmod 0600 \"$key_file\"
+-chmod 0444 \"$cert_file\"
+-cp \"$cert_file\" \"$hand_cert\"
+-chmod 0444 \"$hand_cert\"
+-test -s \"$key_file\"
+-test -s \"$cert_file\"
+-test -s \"$hand_cert\"
+-test ! -e /etc/centaur-hand/ca-key.pem
+-";
++/// Fixed entrypoint in the iron-proxy image (`services/iron-proxy/hand-ca-init.sh`)
++/// that mints an ephemeral per-hand ECDSA P-256 MITM CA inside memory-backed
++/// `emptyDir` volumes. It takes no arguments or environment, so admission
++/// policies can pin the image digest and this `command`.
++const HAND_CA_INIT_ENTRYPOINT: &str = "/usr/local/bin/hand-ca-init.sh";
+ const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
+ const HAND_REPO_CACHE_VOLUME_NAME: &str = "repo-cache";
+ const HAND_REPO_CACHE_MOUNT_PATH: &str = "/home/agent/github";
+@@ -672,13 +640,10 @@ fn build_hand_pod(
+ fn hand_ca_init_container(config: &HandK8sConfig) -> Container {
+     Container {
+         name: HAND_CA_INIT_CONTAINER_NAME.to_owned(),
+-        image: Some(config.image.clone()),
+-        image_pull_policy: config.image_pull_policy.clone(),
+-        command: Some(vec![
+-            "/bin/sh".to_owned(),
+-            "-ec".to_owned(),
+-            HAND_EPHEMERAL_CA_INIT_SCRIPT.to_owned(),
+-        ]),
++        image: Some(config.iron_proxy_image.clone()),
++        image_pull_policy: config.iron_proxy_image_pull_policy.clone(),
++        command: Some(vec![HAND_CA_INIT_ENTRYPOINT.to_owned()]),
++        args: None,
+         resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
+             claims: None,
+             requests: Some(BTreeMap::from([
+@@ -1576,6 +1541,7 @@ mod tests {
+     fn ephemeral_pod_ca_mode_isolates_key_in_memory_and_strips_ca_secrets() {
+         let mut config = test_config(None);
+         config.ca = HandCaMode::EphemeralPod;
++        config.iron_proxy_image_pull_policy = Some("Always".to_owned());
+         let labels = KubernetesHandInfra::labels("hnd_ephemeral");
+         let pod = build_hand_pod(&config, "hand-hnd-ephemeral", "hand-secret", &labels, false);
+         let spec = pod.spec.as_ref().expect("pod spec");
+@@ -1589,19 +1555,15 @@ mod tests {
+         assert_eq!(init_containers.len(), 1);
+         let init = &init_containers[0];
+         assert_eq!(init.name, HAND_CA_INIT_CONTAINER_NAME);
+-        assert_eq!(init.image.as_deref(), Some("centaur-hand:test"));
+-        assert_eq!(init.image_pull_policy.as_deref(), Some("IfNotPresent"));
++        // The entrypoint ships in the iron-proxy image, not the hand image.
++        assert_eq!(init.image.as_deref(), Some("iron-proxy:test"));
++        assert_eq!(init.image_pull_policy.as_deref(), Some("Always"));
+         assert_eq!(
+             init.command.as_deref(),
+-            Some(
+-                [
+-                    "/bin/sh".to_owned(),
+-                    "-ec".to_owned(),
+-                    HAND_EPHEMERAL_CA_INIT_SCRIPT.to_owned(),
+-                ]
+-                .as_slice()
+-            )
++            Some(["/usr/local/bin/hand-ca-init.sh".to_owned()].as_slice())
+         );
++        assert!(init.args.is_none());
++        assert!(init.env.is_none());
+         let init_sc = init.security_context.as_ref().expect("init sc");
+         assert_eq!(init_sc.allow_privilege_escalation, Some(false));
+         assert_eq!(init_sc.read_only_root_filesystem, Some(true));
+diff --git a/crates/centaur-hands/src/lib.rs b/crates/centaur-hands/src/lib.rs
+index 37b300f..2dd02f0 100644
+--- a/crates/centaur-hands/src/lib.rs
++++ b/crates/centaur-hands/src/lib.rs
+@@ -13,8 +13,8 @@ mod pool;
+ mod store;
+ 
+ pub use k8s::{
+-    HAND_EPHEMERAL_CA_INIT_SCRIPT, HandCaMode, HandInfra, HandK8sConfig, HandRepoCacheSource,
+-    KubernetesHandInfra, sandbox_repo_cache_access_from_principal,
++    HandCaMode, HandInfra, HandK8sConfig, HandRepoCacheSource, KubernetesHandInfra,
++    sandbox_repo_cache_access_from_principal,
+ };
+ pub use model::{HandLease, LeaseExpiry, LeaseRequest};
+ pub use pool::{HandPool, HandPoolConfig};
+diff --git a/docs/pages/reference/configuration.mdx b/docs/pages/reference/configuration.mdx
+index 5877dcc..503dc6b 100644
+--- a/docs/pages/reference/configuration.mdx
++++ b/docs/pages/reference/configuration.mdx
+@@ -100,6 +100,8 @@ created. Changing a default does not rewrite existing principals.
+ | `apiRs.mcpEnabled` / `CENTAUR_MCP_ENABLED` | Helm value, default `true`; unset also means enabled; override with `apiRs.extraEnv`. | `true` serves `/mcp` through Code Mode: api-rs runs a `centaur-codemode` sandbox per principal and forwards `centaur_catalog_search`, `centaur_catalog_load` and `centaur_execute` over HTTP. A principal normally has one sandbox; with several api-rs replicas or during a rolling deploy it may briefly have more, which is harmless. api-rs caches each endpoint for 30 seconds, adopts a running sandbox when its cache is cold, and otherwise creates one; readiness is the sandbox pod's readiness probe on `/healthz`, so api-rs never polls the sandbox. Replacing the engine image or changing a principal's sandbox capabilities builds a new sandbox (a new `centaur.ai/codemode-fingerprint` generation) and stops the old one after 12 minutes, longer than the longest cell. `false` (or `0`, `no`, `off`) does not serve `/mcp` or its OAuth protected-resource metadata, and api-rs starts no Code Mode sandboxes. This replaces `apiRs.mcpV2Enabled` / `CENTAUR_MCP_V2_ENABLED`, which is now ignored. Connector credentials come from the deployment's tool secret declarations, so a connector works only if a tool declares the secrets it needs. |
+ | `codemode.image` / `CENTAUR_CODEMODE_IMAGE` | Helm value (`repository:tag`), default `centaur-codemode:latest`; override with `apiRs.extraEnv`. api-rs also defaults to `centaur-codemode:latest` when the variable is unset or blank. | Dedicated slim Code Mode runtime image, used when `apiRs.mcpEnabled` is `true`. It contains the `centaur-codemode` binary and the repository connectors at `/opt/centaur/connectors`. Pull policy and pull secrets reuse `sandbox.image.pullPolicy` and `global.imagePullSecrets`. |
+ | `codemode.executor.*` | Helm values; rendered when `brain.enabled` is `true`, which then requires `codemode.executor.existingSecretName`. | Runs the Code Mode executor (`centaur-codemode serve-executor`) from `codemode.image` and a shared tenancy iron-proxy from `ironProxy.image`, giving nanocode turns the Code Mode tools. The turn token api-rs mints is the only credential on the path: the brain sends it with every exec, search, and load, and the executor sends every connector request through the tenancy iron-proxy with it as `Proxy-Authorization`. The proxy verifies it, fetches the turn principal's configuration from proxy-sync, and injects that principal's credentials. The Secret has three keys: `token-signing-key` (api-rs only), `token-public-key` (brain, executor, tenancy iron-proxy, proxy-sync), and `sync-token` (tenancy iron-proxy and proxy-sync); `just bootstrap-codemode-secret` creates it. The executor loads the image's connectors and every overlay's. See `crates/centaur-codemode/README.md`. |
++| `codemode.ironProxy.serviceAccountName`, `codemode.ironProxy.mountInfraSecrets` | Helm values, default empty and `true`. | Existing ServiceAccount for the shared tenancy iron-proxy, and whether it receives `ironProxy.envFrom`, the 1Password credentials, and `ironProxy.extraEnv` entries that read a Secret. The firewall CA is mounted either way, because the proxy cannot start without it. |
++| `brain.gatewayCaSecretName`, `brain.gatewayCaSecretKey` | Helm values, default empty and `ca-cert.pem`. | Existing Secret with a public CA certificate that the brain and the Code Mode executor trust in addition to their other roots. |
+ | `hands.enabled` / `CENTAUR_HANDS_ENABLED` | Helm value, default `false`. | Serves the turn-token-authenticated hand lease API and starts the warm pool. Disabled hides the routes (404) and starts no replenisher or sweeper. Requires `brain.enabled` and an unprivileged `sandbox.serviceAccountName` distinct from the default and proxy accounts. When `repoCache.enabled` (or `sandbox.reposPath`) is configured, hands leased to principals with `repo_cache: all` mount the repo cache read-only at `/home/agent/github`, while `public` and `none` principals receive cache-less hands. Hand pods have public egress with these exclusions: private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), and link-local (`169.254.0.0/16`) ranges are denied, as are the IPv4 entries of `ironProxy.upstreamDenyCidrs`. |
+ | `hands.image` / `CENTAUR_HANDS_IMAGE` | Helm value, default `centaur-hand:latest`. | Hand pod image. Users extend the base image and select it here; keep the `/usr/bin/tini -- /entrypoint.sh` entrypoint and uid 1001. Pull policy and pull secrets reuse `sandbox.image.pullPolicy` and `global.imagePullSecrets`. |
+ | `hands.poolSize` / `CENTAUR_HANDS_POOL_SIZE` | Helm value, default `2`. | Ready hands the replenisher keeps warm. A checkout that misses the pool creates a hand and waits for it, up to a minute. |
+@@ -107,6 +109,9 @@ created. Changing a default does not rewrite existing principals.
+ | `hands.extraEnv` / `CENTAUR_HANDS_EXTRA_ENV` | Helm value, default `{}`. | Environment for the hand container. api-rs refuses the daemon's and proxy's own variables (`CENTAUR_HAND_*`, `HTTP(S)_PROXY`, `NO_PROXY` in either case, `HOME`). Use non-secret values only. Hands inherit no room credentials. Use authorized Code Mode connectors for authenticated operations. |
+ | `hands.leaseSeconds` / `CENTAUR_HANDS_LEASE_SECONDS` | Helm value, default `259200` (72 hours). | How long a thread's hand lives without use. Checkout and cells that use the hand extend it; the sweeper deletes a hand whose lease expired. |
+ | `hands.maxHands` / `CENTAUR_HANDS_MAX_HANDS` | Helm value, default `20`. | Cap on warming + ready + leased hands. `0` leaves the pool unbounded. |
++| `hands.namespace` / `CENTAUR_HANDS_NAMESPACE` | Helm value, default empty (the release namespace). | Existing namespace for hand pods and their Secrets. The chart renders api-rs RBAC and the hands NetworkPolicy there; the runner ServiceAccount, image pull Secrets, and any repo-cache claim must already exist there. |
++| `hands.ephemeralCa` / `CENTAUR_HANDS_EPHEMERAL_CA` | Helm value, default `false`. | Mints a CA in each hand pod's memory, with `/usr/local/bin/hand-ca-init.sh` from the iron-proxy image, instead of mounting the firewall CA Secrets. |
++| `console.proxySyncUrl` / `IRON_CONTROL_PROXY_SYNC_URL` | Helm value, default empty (the in-cluster proxy-sync Service). | Overrides the proxy-sync URL that api-rs and every iron-proxy use. |
+ | `CENTAUR_HANDS_URL` | Chart-rendered on the brain when `hands.enabled`. | api-rs base URL the brain calls to check out hands and extend their leases. Cells reach hands through the Code Mode executor. |
+ | `apiRs.metrics.scrapeAnnotations` | Helm value, default `true`. | Adds Prometheus scrape annotations to the API-RS Pod template. The Service is not annotated, so collectors that scrape both pods and service endpoints scrape each pod once. |
+ | `apiRs.metrics.path` | Helm value, default `/metrics`. | Metrics scrape path for annotation-based discovery. |
+diff --git a/services/brain/README.md b/services/brain/README.md
+index 864a2ba..43a99ab 100644
+--- a/services/brain/README.md
++++ b/services/brain/README.md
+@@ -248,3 +248,4 @@ The chart renders a Deployment, Service, and NetworkPolicies when
+ projected) at `/etc/centaur-ca` and sets the two trust variables above. This is
+ how the e2e stack makes provider hostnames — which CoreDNS rewrites to its fake
+ model server — verify: that server's certificate is signed by the release CA.
++`brain.gatewayCaSecretName` adds another public CA at `/etc/centaur-gateway-ca`.
+diff --git a/services/iron-proxy/AGENTS.md b/services/iron-proxy/AGENTS.md
+index 7ea8d82..7d07e08 100644
+--- a/services/iron-proxy/AGENTS.md
++++ b/services/iron-proxy/AGENTS.md
+@@ -31,6 +31,7 @@ Build from the repository root:
+ 
+ ```bash
+ sh -n services/iron-proxy/entrypoint.sh
++sh -n services/iron-proxy/hand-ca-init.sh
+ cargo test -p centaur-iron-proxy
+ ```
+ 
+diff --git a/services/iron-proxy/Dockerfile b/services/iron-proxy/Dockerfile
+index 93df2ac..6d731c5 100644
+--- a/services/iron-proxy/Dockerfile
++++ b/services/iron-proxy/Dockerfile
+@@ -4,11 +4,12 @@ FROM ironsh/iron-proxy:0.65.0@sha256:f27364d022e255a3454f997679f1d8a0eb103eeac56
+ 
+ USER root
+ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
+-    apk add --update-cache --cache-dir /var/cache/apk curl jq
++    apk add --update-cache --cache-dir /var/cache/apk curl jq openssl
+ 
+ COPY services/iron-proxy/iron-proxy.yaml /usr/local/share/iron-proxy/proxy.yaml.default
+ COPY services/iron-proxy/iron-proxy-tenancy.yaml /usr/local/share/iron-proxy/tenancy.yaml
+ COPY --chmod=755 services/iron-proxy/entrypoint.sh /entrypoint.sh
++COPY --chmod=755 services/iron-proxy/hand-ca-init.sh /usr/local/bin/hand-ca-init.sh
+ 
+ EXPOSE 8080
+ 
+diff --git a/services/iron-proxy/hand-ca-init.sh b/services/iron-proxy/hand-ca-init.sh
+new file mode 100644
+index 0000000..ba70e8f
+--- /dev/null
++++ b/services/iron-proxy/hand-ca-init.sh
+@@ -0,0 +1,39 @@
++#!/bin/sh
++# Mints an ephemeral per-hand ECDSA P-256 MITM CA into the hand pod's
++# memory-backed emptyDir volumes. Runs as the `hand-ca-init` init container.
++#
++# It takes no arguments or environment, so an admission policy can pin the image
++# digest and this path. The private key is created under `umask 077` and stays
++# in /etc/iron-proxy-ca; only the certificate is copied to /etc/centaur-hand.
++set -eu
++umask 077
++if [ "$#" -ne 0 ]; then
++  echo "hand-ca-init.sh takes no arguments" >&2
++  exit 1
++fi
++key_file=/etc/iron-proxy-ca/ca-key.pem
++cert_file=/etc/iron-proxy-ca/ca-cert.pem
++hand_cert=/etc/centaur-hand/ca.crt
++for p in "$key_file" "$cert_file" "$hand_cert"; do
++  if [ -e "$p" ] || [ -L "$p" ]; then
++    echo "ephemeral CA target already exists: $p" >&2
++    exit 1
++  fi
++done
++/usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 \
++  -days 7 \
++  -subj "/CN=centaur-hand-ephemeral-ca" \
++  -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
++  -addext "keyUsage=critical,keyCertSign,cRLSign" \
++  -addext "subjectKeyIdentifier=hash" \
++  -addext "authorityKeyIdentifier=keyid:always" \
++  -keyout "$key_file" \
++  -out "$cert_file"
++chmod 0600 "$key_file"
++chmod 0444 "$cert_file"
++cp "$cert_file" "$hand_cert"
++chmod 0444 "$hand_cert"
++test -s "$key_file"
++test -s "$cert_file"
++test -s "$hand_cert"
++test ! -e /etc/centaur-hand/ca-key.pem

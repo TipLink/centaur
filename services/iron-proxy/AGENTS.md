@@ -31,6 +31,7 @@ Build from the repository root:
 
 ```bash
 sh -n services/iron-proxy/entrypoint.sh
+sh -n services/iron-proxy/hand-ca-init.sh
 cargo test -p centaur-iron-proxy
 ```
 

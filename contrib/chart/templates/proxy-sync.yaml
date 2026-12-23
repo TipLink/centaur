@@ -171,6 +171,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/workload: hand
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
 {{- end }}
 {{- range .Values.networkPolicy.apiIngressSourceNamespaces }}
         - namespaceSelector:

@@ -13,6 +13,8 @@ client, whose turns get their only tools from Code Mode.
 {{- $proxyName := include "centaur.codemodeIronProxyName" . -}}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $connectorRoots := include "centaur.codemodeConnectorRoots" . -}}
+{{- $gatewayCaSecretName := .Values.brain.gatewayCaSecretName -}}
+{{- $mountInfraSecrets := .Values.codemode.ironProxy.mountInfraSecrets -}}
 {{- $caKey := .Values.firewall.existingCaSecretKey | default "ca-cert.pem" -}}
 apiVersion: v1
 kind: Service
@@ -68,7 +70,7 @@ spec:
             - name: CENTAUR_CODEMODE_EGRESS_PROXY
               value: {{ printf "http://%s:8080" $proxyName | quote }}
             - name: CENTAUR_CODEMODE_CA_FILE
-              value: /etc/centaur-ca/ca-cert.pem
+              value: /etc/centaur-ca/ca-cert.pem{{ if $gatewayCaSecretName }}:/etc/centaur-gateway-ca/ca-cert.pem{{ end }}
             # Connector configuration, as Code Mode sandboxes receive it. These
             # in-cluster URLs are reached through the tenancy iron-proxy too.
             - name: CENTAUR_CONSOLE_URL
@@ -129,6 +131,11 @@ spec:
             - name: release-ca
               mountPath: /etc/centaur-ca
               readOnly: true
+{{- if $gatewayCaSecretName }}
+            - name: gateway-ca
+              mountPath: /etc/centaur-gateway-ca
+              readOnly: true
+{{- end }}
 {{- if contains ":" $connectorRoots }}
             # Overlay checkouts, where Code Mode sandboxes see them. Every
             # overlay's connectors load for every principal; the turn token's
@@ -147,6 +154,14 @@ spec:
             items:
               - key: {{ $caKey | quote }}
                 path: ca-cert.pem
+{{- with $gatewayCaSecretName }}
+        - name: gateway-ca
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: {{ $.Values.brain.gatewayCaSecretKey | quote }}
+                path: ca-cert.pem
+{{- end }}
 {{- if contains ":" $connectorRoots }}
         - name: repo-cache
 {{- if eq (include "centaur.repoCacheStorageType" .) "persistentVolumeClaim" }}
@@ -195,6 +210,9 @@ spec:
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
+{{- with .Values.codemode.ironProxy.serviceAccountName }}
+      serviceAccountName: {{ . | quote }}
+{{- end }}
 {{- include "centaur.podScheduling" (dict "values" $executor.ironProxy "indent" 6) }}
       containers:
         - name: iron-proxy
@@ -212,6 +230,7 @@ spec:
               value: {{ join "," . | quote }}
 {{- end }}
 {{- $ironProxyExtraEnv := .Values.ironProxy.extraEnv | default dict }}
+{{- if $mountInfraSecrets }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
 {{- if not (hasKey $ironProxyExtraEnv "OP_CONNECT_HOST") }}
             - name: OP_CONNECT_HOST
@@ -233,10 +252,12 @@ spec:
                   key: OP_SERVICE_ACCOUNT_TOKEN
 {{- end }}
 {{- end }}
+{{- end }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "IRON_TENANT_PUBLIC_KEYS" "key" "token-public-key") | indent 12 }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "IRON_TENANCY_CONTROL_PLANE_TOKEN" "key" "sync-token") | indent 12 }}
 {{- range $name := keys $ironProxyExtraEnv | sortAlpha }}
 {{- $value := index $ironProxyExtraEnv $name }}
+{{- if or $mountInfraSecrets (not (and (kindIs "map" $value) (dig "valueFrom" "secretKeyRef" "" $value))) }}
             - name: {{ $name }}
 {{- if kindIs "map" $value }}
 {{ toYaml $value | nindent 14 }}
@@ -244,7 +265,8 @@ spec:
               value: {{ $value | toString | quote }}
 {{- end }}
 {{- end }}
-{{- with .Values.ironProxy.envFrom }}
+{{- end }}
+{{- with and $mountInfraSecrets .Values.ironProxy.envFrom }}
           envFrom:
 {{ toYaml . | nindent 12 }}
 {{- end }}
@@ -335,6 +357,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/workload: hand
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
       ports:
         - protocol: TCP
           port: 7070

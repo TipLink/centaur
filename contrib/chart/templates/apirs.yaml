@@ -119,7 +119,7 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     # Hands also list hand Secrets to sweep orphans.
-    verbs: ["create", "delete", "get"{{ if .Values.hands.enabled }}, "list"{{ end }}]
+    verbs: ["create", "delete", "get"{{ if and .Values.hands.enabled (not (include "centaur.handsSeparateNamespace" .)) }}, "list"{{ end }}]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -146,6 +146,40 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-sandbox-manager") }}
+{{- if include "centaur.handsSeparateNamespace" . }}
+---
+# api-rs manages hand pods and their Secrets in hands.namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-hand-manager") }}
+  namespace: {{ .Values.hands.namespace | quote }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-hand-manager") }}
+  namespace: {{ .Values.hands.namespace | quote }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $apiRsName }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "centaur.componentName" (dict "root" . "component" "api-rs-hand-manager") }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -380,6 +414,14 @@ spec:
               value: {{ .Values.hands.leaseSeconds | quote }}
             - name: CENTAUR_HANDS_MAX_HANDS
               value: {{ .Values.hands.maxHands | quote }}
+{{- with .Values.hands.namespace }}
+            - name: CENTAUR_HANDS_NAMESPACE
+              value: {{ . | quote }}
+{{- end }}
+{{- if .Values.hands.ephemeralCa }}
+            - name: CENTAUR_HANDS_EPHEMERAL_CA
+              value: "true"
+{{- end }}
 {{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
             - name: KUBERNETES_WORKFLOW_DIRS

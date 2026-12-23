@@ -59,7 +59,8 @@ struct Common {
         global = true
     )]
     roots: Vec<PathBuf>,
-    /// Extra PEM roots to trust, such as the iron-proxy CA.
+    /// Extra PEM roots to trust, such as the iron-proxy CA. Separate several
+    /// files with `:`.
     #[arg(long, env = "CENTAUR_CODEMODE_CA_FILE", global = true)]
     ca_file: Option<PathBuf>,
     /// Sandbox context file, given to connectors as `ctx.context`. Defaults

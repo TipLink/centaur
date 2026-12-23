@@ -277,20 +277,20 @@ impl Engine {
     /// `context_file` is the sandbox context file (`~/.centaur/sandbox.json`),
     /// read once per cell and given to cells as `context` and to connectors
     /// as `ctx.context`. `files_dir` turns on the files capability: connectors
-    /// get `ctx.files`, rooted there.
+    /// get `ctx.files`, rooted there. `ca_file` may list several bundles,
+    /// separated like `PATH`.
     pub fn new(
         catalog: Arc<Catalog>,
         ca_file: Option<&Path>,
         context_file: Option<PathBuf>,
         files_dir: Option<&Path>,
     ) -> Result<Self> {
-        let roots = if let Some(path) = ca_file {
-            let pem = std::fs::read(path)
+        let mut roots = Vec::new();
+        for path in ca_file.into_iter().flat_map(std::env::split_paths) {
+            let pem = std::fs::read(&path)
                 .wrap_err_with(|| format!("reading CA bundle {}", path.display()))?;
-            reqwest::Certificate::from_pem_bundle(&pem)?
-        } else {
-            Vec::new()
-        };
+            roots.extend(reqwest::Certificate::from_pem_bundle(&pem)?);
+        }
         let egress = Egress::new(&roots, None)?;
         let hand_http = reqwest::Client::builder()
             .no_proxy()
@@ -2764,6 +2764,27 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 as_of: None,
             })
             .await
+    }
+
+    #[test]
+    fn ca_file_loads_every_listed_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["proxy", "gateway"].map(|name| {
+            let cert = dir.path().join(format!("{name}.pem"));
+            let status = std::process::Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout"])
+                .arg(dir.path().join(format!("{name}.key")))
+                .args(["-subj", &format!("/CN={name}"), "-out"])
+                .arg(&cert)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success());
+            cert
+        });
+        let list = PathBuf::from(std::env::join_paths(&paths).unwrap());
+        let engine = Engine::new(Arc::default(), Some(&list), None, None).unwrap();
+        assert_eq!(engine.roots.len(), 2);
     }
 
     /// A Console that serves one response and counts requests. A gate, when
