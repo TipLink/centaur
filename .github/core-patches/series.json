@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "8dec8c331384d9882768ef839c5615204dd4eb64",
+  "result_tree": "70c977ea5a567878d3735fc88c84eb4e26566aca",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -367,6 +367,10 @@
     {
       "file": "0091-harden-api-client-slack-sessions.patch",
       "sha256": "335dc9708db5a03955f5e95ab795ee36625d4f340393e22bb0f1fb479948fffb"
+    },
+    {
+      "file": "0092-validate-preprovisioned-workflow-queues.patch",
+      "sha256": "bd34005d5fcfb9c77c8d019842c67c91db8fdfad4a6cb306776f66d0224b292b"
     }
   ]
 }

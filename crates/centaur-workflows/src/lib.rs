@@ -671,6 +671,75 @@ struct SlackPostResult {
     ts: String,
 }
 
+fn pilot_queues(enclave: Option<&str>, namespace: Option<&str>) -> bool {
+    enclave == Some("true") && namespace == Some("centaur-compliance-hands")
+}
+
+async fn prepare_workflow_queue(client: &Client, queue: &str) -> Result<(), WorkflowRuntimeError> {
+    if !pilot_queues(
+        env::var("COMPLIANCE_ZDR_ENCLAVE").ok().as_deref(),
+        env::var("SESSION_SANDBOX_K8S_NAMESPACE").ok().as_deref(),
+    ) {
+        client
+            .create_queue(Some(queue), CreateQueueOptions::default())
+            .await?;
+        return Ok(());
+    }
+
+    let mut conn = client.pool().acquire().await?;
+    validate_workflow_queue(&mut conn, queue, "centaur_migrator").await
+}
+
+async fn validate_workflow_queue(
+    conn: &mut sqlx::PgConnection,
+    queue: &str,
+    expected_owner: &str,
+) -> Result<(), WorkflowRuntimeError> {
+    // Migrations 0019 and 0064 provision these unpartitioned queues and indexes.
+    // Even IF NOT EXISTS issues DDL, so validate as the runtime without repairing drift.
+    let ready = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS (
+            SELECT FROM absurd.queues WHERE queue_name = $1 AND storage_mode = 'unpartitioned'
+        ) AND NOT EXISTS (
+            SELECT FROM unnest(ARRAY['t_', 'r_', 'c_', 'w_', 'e_']) AS required(prefix)
+            WHERE NOT EXISTS (
+                SELECT FROM pg_catalog.pg_class t
+                WHERE t.relnamespace = 'absurd'::regnamespace AND t.relkind = 'r'
+                  AND t.relname = required.prefix || $1
+                  AND t.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $2)
+                  AND has_table_privilege(t.oid, 'SELECT')
+                  AND has_table_privilege(t.oid, 'INSERT')
+                  AND has_table_privilege(t.oid, 'UPDATE')
+                  AND has_table_privilege(t.oid, 'DELETE')
+            )
+        ) AND NOT EXISTS (
+            SELECT FROM (VALUES ('r_', '_sai'), ('r_', '_ti'), ('r_', '_cei'), ('t_', '_ci'),
+                                ('w_', '_eni'), ('w_', '_ti'), ('e_', '_eai')) AS req(prefix, suffix)
+            WHERE NOT EXISTS (
+                SELECT FROM pg_catalog.pg_index i
+                JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+                JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                WHERE t.relnamespace = 'absurd'::regnamespace
+                  AND t.relname = req.prefix || $1
+                  AND idx.relname = req.prefix || $1 || req.suffix
+                  AND i.indisvalid AND i.indisready
+            )
+        )
+        "#,
+    )
+    .bind(queue)
+    .bind(expected_owner)
+    .fetch_one(conn)
+    .await?;
+    if !ready {
+        return Err(WorkflowRuntimeError::Internal(format!(
+            "check migrations and runtime grants for workflow queue {queue}"
+        )));
+    }
+    Ok(())
+}
+
 impl WorkflowRuntime {
     pub async fn new(
         store: PgSessionStore,
@@ -687,9 +756,7 @@ impl WorkflowRuntime {
                 ..ClientOptions::default()
             },
         )?;
-        client
-            .create_queue(Some(WORKFLOW_QUEUE), CreateQueueOptions::default())
-            .await?;
+        prepare_workflow_queue(&client, WORKFLOW_QUEUE).await?;
         let schedule_client = Client::from_pool_with_options(
             store.pool().clone(),
             ClientOptions {
@@ -697,9 +764,7 @@ impl WorkflowRuntime {
                 ..ClientOptions::default()
             },
         )?;
-        schedule_client
-            .create_queue(Some(WORKFLOW_SCHEDULE_QUEUE), CreateQueueOptions::default())
-            .await?;
+        prepare_workflow_queue(&schedule_client, WORKFLOW_SCHEDULE_QUEUE).await?;
         let workflow_client = client.clone();
         let approval_policies = Arc::new(approvals::policies_from_env()?);
         for policy in approval_policies.values() {
@@ -4676,6 +4741,54 @@ mod tests {
         assert_eq!(task("nanocodex").unwrap().harness_type, HarnessType::Codex);
         assert_eq!(task("pi").unwrap().harness_type, HarnessType::Pi);
         assert!(task("unknown").is_err());
+    }
+
+    #[tokio::test]
+    async fn pilot_queue_validation_is_read_only() -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            assert!(
+                env::var_os("CI").is_none(),
+                "missing SESSION_RUNTIME_TEST_DATABASE_URL"
+            );
+            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+            return Ok(());
+        };
+        let store = PgSessionStore::connect(&url).await?;
+        store
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await?;
+
+        let mut tx = store.pool().begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let owner: String = sqlx::query_scalar("SELECT current_user::text")
+            .fetch_one(&mut *tx)
+            .await?;
+        for queue in [WORKFLOW_QUEUE, WORKFLOW_SCHEDULE_QUEUE] {
+            validate_workflow_queue(&mut tx, queue, &owner).await?;
+            assert!(matches!(
+                validate_workflow_queue(&mut tx, queue, "pg_database_owner").await,
+                Err(WorkflowRuntimeError::Internal(_))
+            ));
+        }
+        assert!(matches!(
+            validate_workflow_queue(&mut tx, "missing_pilot_queue", &owner).await,
+            Err(WorkflowRuntimeError::Internal(_))
+        ));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_pilot_validates_existing_queues() {
+        let namespace = Some("centaur-compliance-hands");
+        assert!(pilot_queues(Some("true"), namespace));
+        assert!(!pilot_queues(None, namespace));
+        assert!(!pilot_queues(Some("false"), namespace));
+        assert!(!pilot_queues(Some("true"), None));
+        assert!(!pilot_queues(Some("true"), Some("other")));
+        assert!(!pilot_queues(None, None));
     }
 
     #[test]
