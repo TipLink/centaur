@@ -133,7 +133,7 @@ class Wrapper(unittest.TestCase):
     def run_wrapper(self, *args, tag=TAG, namespace="", **env):
         before = self.files()
         result = subprocess.run(
-            [str(self.repo / WRAPPER), *args], cwd=self.scratch, capture_output=True, text=True,
+            ["bash", str(self.repo / WRAPPER), *args], cwd=self.scratch, capture_output=True, text=True,
             env={**os.environ, "TMPDIR": str(self.scratch), "CENTAUR_E2E_IMAGE_TAG": tag,
                  "CENTAUR_E2E_IMAGE_NAMESPACE": namespace, **env})
         self.assertEqual(self.files(), before, "the wrapper changed the working tree")
