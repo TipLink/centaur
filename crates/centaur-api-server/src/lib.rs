@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_client_slack_channel_access() {
+    async fn api_client_slack_channel_access_requires_existing_session() {
         use centaur_console_db::areas::admin::{
             ChannelPolicy, create_api_client, set_api_client_disabled, update_api_client,
         };
@@ -402,8 +402,13 @@ mod tests {
         )
         .with_brain(Some(Arc::new(brain)));
         let app = build_router_with_app_state(
-            AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), test_auth())
-                .with_console_db(pool.clone()),
+            AppState::ready_with_pool(
+                runtime,
+                None,
+                Some(store.pool().clone()),
+                test_auth_with_slack(),
+            )
+            .with_console_db(pool.clone()),
         );
         let token = async |scope: &str| {
             let form = format!(
@@ -445,20 +450,53 @@ mod tests {
         let forbidden = StatusCode::FORBIDDEN;
         let ok = StatusCode::OK;
         let slack = key.as_str();
+        // Only ingress may establish a Slack session, even under an allowed prefix.
+        let create = json!({"harness_type":"nanocode"});
+        call(&write, slack, "", Some(&create), StatusCode::NOT_FOUND).await;
+        call(&read, slack, "", None, StatusCode::NOT_FOUND).await;
+        call("test-slackbot-key", slack, "", Some(&create), ok).await;
+
         let override_owner = json!({"principal":service});
         call(&write, slack, "", Some(&override_owner), forbidden).await;
+        let native = format!("api:{client}:test");
+        call(&write, &native, "", Some(&override_owner), ok).await;
+        let restart = json!({"harness_type":"nanocode","on_harness_conflict":"restart"});
+        call(&write, slack, "", Some(&restart), forbidden).await;
         call(
             &write,
-            &format!("api:{client}:test"),
+            slack,
             "",
-            Some(&override_owner),
+            Some(&json!({"harness_type":"codex"})),
+            forbidden,
+        )
+        .await;
+        call(
+            &write,
+            slack,
+            "",
+            Some(&json!({"default_harness_type":"codex"})),
             ok,
         )
         .await;
+        let restarted = call(&write, &native, "", Some(&restart), ok).await;
+        let body = to_bytes(restarted.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["harness_switched"],
+            true
+        );
+
         let message = json!({"messages":[{
             "role":"user", "parts":[{"type":"text","text":"hello"}],
             "metadata":{"slack_user_id":"U1"}
         }]});
+        for thread in [slack, native.as_str()] {
+            for role in ["assistant", "system", "tool"] {
+                let mixed = json!({"messages":[message["messages"][0], {"role":role,"parts":[]} ]});
+                call(&write, thread, "/messages", Some(&mixed), forbidden).await;
+            }
+        }
+        assert!(store.list_messages(&key).await.unwrap().is_empty());
+        call(&write, &native, "/messages", Some(&message), ok).await;
         let line = json!({"type":"user","message":{"content":"hello"}});
         for (suffix, data) in [
             ("", Some(json!({"harness_type":"nanocode"}))),

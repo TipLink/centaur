@@ -19,10 +19,10 @@ use axum::{
     routing::{any, delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose};
-use centaur_session_core::{ChatDestination, ThreadKey};
+use centaur_session_core::{ChatDestination, MessageRole, ThreadKey};
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SandboxRuntime,
-    SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
+    CreateOrGetSessionOutcome, ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection,
+    SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -599,16 +599,17 @@ pub(crate) async fn authorize_api_client_session(
             Err(error) => Err(error.into()),
         };
     }
-    let create = match route {
-        "/api/session/{thread_key}" => method == Method::POST,
-        "/api/session/{thread_key}/messages"
+    match route {
+        "/api/session/{thread_key}"
+        | "/api/session/{thread_key}/messages"
         | "/api/session/{thread_key}/execute"
         | "/api/session/{thread_key}/interrupt"
         | "/api/session/{thread_key}/transcript"
-        | "/api/session/{thread_key}/events" => false,
-        _ => return Err(denied()),
-    };
-    client.channel_principal(state, key, create).await.map(Some)
+        | "/api/session/{thread_key}/events" => {
+            client.channel_principal(state, key).await.map(Some)
+        }
+        _ => Err(denied()),
+    }
 }
 
 async fn http_metrics(req: Request, next: Next) -> Response {
@@ -698,6 +699,47 @@ async fn create_or_get_session(
     let target = SessionTarget::from_thread_key(&thread_key);
     let mut bot_model: Option<String> = None;
     let outcome = match api_client {
+        Some(_) if thread_key.as_str().starts_with("slack:") => {
+            // A delegated POST can only load the session. Never upsert it, even
+            // if it disappeared after the channel grant was checked.
+            let session = runtime.session(&thread_key).await?;
+            let grant =
+                channel.ok_or_else(|| ApiError::Forbidden("missing Slack channel grant".into()))?;
+            if request.principal.is_some()
+                || session.iron_control_principal.as_ref() != Some(&grant.principal)
+            {
+                return Err(ApiError::Forbidden(
+                    "Slack channels have a fixed principal".into(),
+                ));
+            }
+            if on_harness_conflict == HarnessConflictPolicy::Restart
+                || matches!(&harness, HarnessSelection::Explicit(requested) if *requested != session.harness_type)
+            {
+                return Err(ApiError::Forbidden(
+                    "API clients cannot restart or switch Slack session harnesses".into(),
+                ));
+            }
+            if as_of.is_some()
+                && session.harness_type != centaur_session_core::HarnessType::Nanocode
+            {
+                return Err(ApiError::BadRequest(
+                    "as_of is only supported for nanocode sessions".into(),
+                ));
+            }
+            if as_of.is_some() && as_of != session.as_of {
+                return Err(SessionRuntimeError::Store(SessionStoreError::AsOfConflict {
+                    thread_key: thread_key.as_str().to_owned(),
+                    existing: session.as_of,
+                    requested: as_of,
+                })
+                .into());
+            }
+            CreateOrGetSessionOutcome {
+                session,
+                harness_switched: false,
+                unavailable_requested_persona_id: None,
+            }
+        }
         Some(Extension(client)) => {
             if matches!(
                 target,
@@ -708,22 +750,14 @@ async fn create_or_get_session(
                         .to_owned(),
                 ));
             }
-            let principal = if let Some(Extension(ChannelPrincipal { principal, .. })) = channel {
-                if request.principal.is_some() {
-                    return Err(ApiError::Forbidden(
-                        "Slack channels have a fixed principal".into(),
-                    ));
-                }
-                principal
-            } else {
-                let bound = match runtime.session(&thread_key).await {
-                    Ok(session) => session.iron_control_principal,
-                    Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
-                    Err(error) => return Err(error.into()),
-                };
-                let attached = client.principals(&state.console_db()?).await?;
-                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?
+            let bound = match runtime.session(&thread_key).await {
+                Ok(session) => session.iron_control_principal,
+                Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+                Err(error) => return Err(error.into()),
             };
+            let attached = client.principals(&state.console_db()?).await?;
+            let principal =
+                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
             runtime
                 .create_or_get_session_with_principal_and_as_of(
                     &thread_key,
@@ -969,6 +1003,11 @@ async fn append_messages(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     for message in &mut request.messages {
+        if caller.class() == CallerClass::ApiClient && message.role != MessageRole::User {
+            return Err(ApiError::Forbidden(
+                "API clients may only append user messages".into(),
+            ));
+        }
         if caller.class() == CallerClass::ApiClient && thread_key.as_str().starts_with("slack:") {
             message.metadata =
                 api_client_metadata(caller.identity(), Some(message.metadata.take()));

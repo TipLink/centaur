@@ -342,6 +342,8 @@ struct SlackChannel {
     is_mpim: bool,
     #[serde(default)]
     is_member: bool,
+    #[serde(default)]
+    is_ext_shared: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2330,7 +2332,7 @@ fn slack_channel_has_default_access(channel: &SlackChannel) -> bool {
 
 /// In a ZDR enclave only explicit permission grants open a channel.
 fn slack_channel_default_access(channel: &SlackChannel, zdr_enclave: bool) -> bool {
-    !zdr_enclave && !channel.is_private && channel.is_member
+    !zdr_enclave && !channel.is_private && channel.is_member && !channel.is_ext_shared
 }
 
 fn compliance_zdr_enclave_enabled(value: Option<&str>) -> bool {
@@ -2875,6 +2877,17 @@ mod tests {
         ] {
             assert!(!slack_channel_has_default_access(&inaccessible));
         }
+    }
+
+    #[test]
+    fn slack_connect_channel_has_no_default_access() {
+        let channel = test_channel(json!({
+            "id": "C123456789",
+            "is_private": false,
+            "is_member": true,
+            "is_ext_shared": true
+        }));
+        assert!(!slack_channel_default_access(&channel, false));
     }
 
     #[test]
