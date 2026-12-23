@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "e8dd5bb591b43b22c5a7a95157a5a5f826ccc79e",
+  "result_tree": "a0db9e748062f911d17763d47c28fcf9134d0532",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -326,7 +326,7 @@
     },
     {
       "file": "0081-session-authorization-and-sessions-host-routing.patch",
-      "sha256": "f26a8bc34fe9889208003c4bfbba5af175103475a32e23076bed89137cc472e1"
+      "sha256": "3c5461df3bb278770815b05f294b8f0eec359f8745cc950c8e18f81c9cd97ff0"
     }
   ]
 }
