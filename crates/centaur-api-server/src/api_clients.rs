@@ -230,8 +230,15 @@ pub(crate) async fn api_client_read_access_ended(
         let mut refreshed = caller.clone();
         match refresh_api_client(&pool, &mut refreshed).await {
             Ok(client) if refreshed.has_capability(Capability::SessionsRead) => {
-                if !client.owns_thread_key(&key)
-                    && client.channel_principal(&state, &key, false).await.is_err()
+                if crate::routes::authorize_api_client_session(
+                    &state,
+                    &client,
+                    &axum::http::Method::GET,
+                    "/api/session/{thread_key}/events",
+                    Some(&key),
+                )
+                .await
+                .is_err()
                 {
                     return;
                 }
@@ -652,7 +659,7 @@ mod tests {
             client_id: "acl_abc".to_owned(),
         };
         let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
-        let may_release = async |key: &str| {
+        let check = async |key: &str| {
             crate::routes::authorize_api_client_session(
                 &state,
                 &client,
@@ -661,12 +668,21 @@ mod tests {
                 Some(&ThreadKey::parse(key).unwrap()),
             )
             .await
-            .is_ok()
         };
 
-        assert!(may_release("api:acl_abc:eval-1").await);
-        assert!(!may_release("api:acl_other:eval-1").await);
-        assert!(!may_release("slack:T1:C1:1.2").await);
+        // Own namespace reaches the live session/principal check (503 while unready).
+        assert!(matches!(
+            check("api:acl_abc:eval-1").await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            check("api:acl_other:eval-1").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            check("slack:T1:C1:1.2").await,
+            Err(ApiError::Forbidden(_))
+        ));
     }
 
     #[test]

@@ -507,6 +507,21 @@ async fn finish(
         return ApiError::Forbidden("caller is not authorized for this session".to_owned())
             .into_response();
     }
+    if caller.principal_subject().is_some() && route.starts_with("/api/session/") {
+        let Some(thread_key) = thread_key.as_ref() else {
+            record_outcome(caller.class().as_str(), "forbidden");
+            return ApiError::Forbidden("caller is not authorized for this session".to_owned())
+                .into_response();
+        };
+        if let Err(error) =
+            crate::routes::authorize_principal_session(state, &caller, thread_key).await
+        {
+            if matches!(error, ApiError::Forbidden(_)) {
+                record_outcome(caller.class().as_str(), "forbidden");
+            }
+            return error.into_response();
+        }
+    }
     record_outcome(caller.class().as_str(), "authorized");
     if let Some(user) = caller.console_user().cloned() {
         request.extensions_mut().insert(user);
