@@ -395,6 +395,8 @@ export type SlackbotV2ThreadState = {
     | { messageIds: string[]; sandboxId: string; imageFileIds?: never }
     | { imageFileIds: string[]; sandboxId?: never; messageIds?: never }
     | null
+  /** Slack message versions confirmed in this Brain session, keyed by Slack ts. */
+  brainTextProvided?: { session: string; versions: Record<string, string> } | null
   executedMessageIds?: string[]
   forwardedMessageIds?: string[]
   /** Last thread-level harness selected by Slack flags. Null clears persisted state. */

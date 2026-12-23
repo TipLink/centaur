@@ -1,0 +1,493 @@
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 7d4ab74d..46666ec2 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -86,6 +86,7 @@ import {
+   SLACK_FILES_DISABLED_ERROR,
+   slackApiTimeoutMs,
+   slackAttachmentChannelContext,
++  slackTextVersion,
+   SCHEDULE_CANCEL_ACTION,
+   WORKFLOW_ACTION_PREFIX,
+   workflowActionFeedback,
+@@ -2750,8 +2751,9 @@ async function syncThreadMessageToSession(
+ 
+   // Only a successful turn can confirm the keys of this execution's own input.
+   let attachmentKeysSent: string[] = []
++  let brainText: SlackbotV2ThreadState['brainTextProvided']
+ 
+-  const commitAttachmentsDelivered: NonNullable<ForwardSessionInput['onInputDelivered']> = async delivery => {
++  const commitInputDelivered: NonNullable<ForwardSessionInput['onInputDelivered']> = async delivery => {
+     try {
+       const latest = (await thread.state) ?? {}
+       const turn = { executionId: forwardInput.executionId, messageId: serializedMessage.id }
+@@ -2764,12 +2766,18 @@ async function syncThreadMessageToSession(
+       const added = attachmentKeysSent.filter(key =>
+         !held.includes(key) && (!brain || delivery.imageFileIds.includes(key))
+       )
+-      if (added.length === 0 && (!recorded || same)) return
++      const text = brain && brainText && !stopRequestedFor(latest, message)
++        && latest.renderObligation?.executionId === forwardInput.executionId
++        ? { brainTextProvided: brainText } : {}
++      if (added.length === 0 && (!recorded || same)) {
++        if (text.brainTextProvided) await thread.setState(text)
++        return
++      }
+       const keys = [...new Set([...held, ...added])].slice(-1000)
+       const provided = brain
+         ? { imageFileIds: keys }
+         : { messageIds: keys, sandboxId: delivery.sandboxId }
+-      await thread.setState({ attachmentsProvided: keys.length > 0 ? provided : null })
++      await thread.setState({ ...text, attachmentsProvided: keys.length > 0 ? provided : null })
+       traceLog(input.options, 'slackbotv2_forward_attachments_delivered', trace, brain
+         ? { added_image_count: added.length, provided_image_count: keys.length }
+         : {
+@@ -2779,13 +2787,13 @@ async function syncThreadMessageToSession(
+           }
+       )
+     } catch (error) {
+-      // Unrecorded attachments are only sent again with the next turn.
++      // Unconfirmed input will be sent again on the next turn.
+       traceWarn(input.options, 'slackbotv2_forward_attachments_delivered_failed', trace, {
+         error: errorMessage(error)
+       })
+     }
+   }
+-  if (shouldStartExecution) forwardInput.onInputDelivered = commitAttachmentsDelivered
++  if (shouldStartExecution) forwardInput.onInputDelivered = commitInputDelivered
+ 
+   // The previous harness's conversation state dies with its sandbox on a
+   // restart, so re-feed the Slack thread transcript with this turn.
+@@ -2809,13 +2817,14 @@ async function syncThreadMessageToSession(
+         })
+       }
+     }
+-    forwardInput.contextPreamble = harnessRestartPreamble(history, serializedMessage.id)
++    forwardInput.contextPreamble = harnessRestartPreamble(history, serializedMessage.id, brainText?.versions)
+     // The restart preamble replays Slack messages only, so rule contexts the
+     // old harness saw are gone: forget them and resend the current one. The
+     // files it was given went with its sandbox (`sendAllThreadAttachments`
+     // has run by now).
+     await thread.setState({
+       attachmentsProvided: null,
++      brainTextProvided: null,
+       generativeUiNoteSent: null,
+       proactiveRulesSent: []
+     })
+@@ -2840,8 +2849,7 @@ async function syncThreadMessageToSession(
+ 
+   const provisionalTurnMessageId = state.renderObligation?.message.id ?? serializedMessage.id
+ 
+-  // Reuse the durable owner and its starting cursor. If this process never
+-  // recorded the execution, the execution-scoped feed can replay it from zero.
++  // Reuse the durable owner. Recovery replays only that execution from zero.
+   const keepRenderOwner = async (
+     executionId: string | undefined,
+     update: Partial<SlackbotV2ThreadState> = {}
+@@ -2925,8 +2933,14 @@ async function syncThreadMessageToSession(
+     // persisted for a message, so a retry, a recovered pending turn or a
+     // redelivery can find an earlier request there with other attachments.
+     attachmentKeysSent = attachmentKeys
++    if (execution.created !== true) brainText = undefined
+     const steeringReactionAck = input.steeringReactionAck
+     forwardInput.executionId = execution.execution_id
++    // SQL and Brain cursors are unrelated. A retry may miss harness_switched,
++    // so start every execution-scoped replay at zero. Reconnects within the
++    // same stream still resume from the last parsed event.
++    lastEventId = 0
++    forwardInput.afterEventId = 0
+     await bindPromptSuggestionExecution(
+       thread.id, serializedMessage.id, execution.execution_id,
+       forwardInput.metadataHarnessType, input.options
+@@ -3074,12 +3088,42 @@ async function syncThreadMessageToSession(
+       onMessagesAppended: commitMessagesAppended,
+       onSessionCreated: async outcome => {
+         // Trust only the harness returned by the API, never the channel default.
++        const session = outcome.sessionCreatedAt
++        const brain = outcome.harnessType === 'nanocode'
++        const previous = state.brainTextProvided
++        const sameBrain = brain && session && previous?.session === session && !outcome.harnessSwitched
++        if (previous && !sameBrain && !outcome.harnessSwitched) {
++          await thread.setState({
++            brainTextProvided: null,
++            ...(attachmentsProvided?.imageFileIds ? { attachmentsProvided: null } : {})
++          })
++        }
+         const sameDestination = attachmentsProvided?.imageFileIds
+-          ? outcome.harnessType === 'nanocode'
++          ? brain && (!previous || sameBrain)
+           : outcome.sandboxId === attachmentsProvided?.sandboxId
+         if (outcome.harnessSwitched || !sameDestination) {
+           await sendAllThreadAttachments()
+         }
++        if (brain && session) {
++          const versions = { ...(sameBrain ? previous?.versions : {}) }
++          // The restart preamble accounts for its own (possibly truncated) history.
++          if (!outcome.harnessSwitched) {
++            forwardInput.executeContextMessages = forwardInput.executeContextMessages?.flatMap(item => {
++              if (item.id === serializedMessage.id) return [item]
++              const version = slackTextVersion(item)
++              if (versions[item.id] === version) {
++                // Text delivery says nothing about files added or repaired later.
++                return item.attachments.length
++                  ? [{ ...item, text: '', displayText: undefined, links: undefined }]
++                  : []
++              }
++              versions[item.id] = version
++              return [item]
++            })
++          }
++          versions[serializedMessage.id] = slackTextVersion(serializedMessage)
++          brainText = { session, versions }
++        }
+         const fallbackNotice = personaFallbackNotice(
+           outcome.unavailableRequestedPersonaId,
+           outcome.personaId
+@@ -4074,13 +4118,11 @@ async function recoverRenderObligation(
+     startedAtMs: nowMs(),
+     threadId
+   }
+-  // Replay from the obligation's starting position, not the thread's
+-  // lastEventId: the failed render may have consumed events (including the
+-  // terminal result) past which a resumed stream would never see the final
+-  // answer again. Session events are durable, so a full replay is safe.
+-  let lastEventId = obligation.afterEventId
++  // Older obligations may carry a cursor from another harness. The execution
++  // filter isolates this replay even if the failed render consumed its result.
++  let lastEventId = 0
+   const input: ForwardSessionInput = {
+-    afterEventId: obligation.afterEventId,
++    afterEventId: 0,
+     executionId: obligation.executionId,
+     ownsRender: async () => (await thread.state)?.renderObligation?.executionId === obligation.executionId,
+     messages: [],
+@@ -4154,7 +4196,7 @@ async function recoverRenderObligation(
+         thread,
+         options,
+         {
+-          afterEventId: obligation.afterEventId,
++          afterEventId: input.afterEventId,
+           executionId: obligation.executionId,
+           plainTextOnly: isPlainTextOnlyRequest(slackMessagePromptText(obligation.message)),
+           threadId
+@@ -4226,7 +4268,7 @@ async function recoverRenderObligation(
+         thread,
+         options,
+         {
+-          afterEventId: obligation.afterEventId,
++          afterEventId: input.afterEventId,
+           executionId: obligation.executionId,
+           plainTextOnly: isPlainTextOnlyRequest(slackMessagePromptText(obligation.message)),
+           threadId
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index c662a2f6..726bb718 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -1203,7 +1203,8 @@ const RESTART_CONTEXT_MAX_CHARS = 24_000
+  */
+ export function harnessRestartPreamble(
+   history: SlackbotV2ApiMessage[],
+-  currentMessageId: string
++  currentMessageId: string,
++  includedVersions?: Record<string, string>
+ ): string | undefined {
+   const lines: string[] = []
+   for (const item of history) {
+@@ -1219,6 +1220,12 @@ export function harnessRestartPreamble(
+   let transcript = lines.join('\n')
+   if (transcript.length > RESTART_CONTEXT_MAX_CHARS) {
+     transcript = `…(earlier messages truncated)\n${transcript.slice(-RESTART_CONTEXT_MAX_CHARS)}`
++  } else if (includedVersions) {
++    for (const item of history) {
++      if (item.id !== currentMessageId && slackMessagePromptText(item).trim()) {
++        includedVersions[item.id] = slackTextVersion(item)
++      }
++    }
+   }
+   return (
+     'This Slack thread was just restarted on a different agent harness, so the previous '
+@@ -1446,6 +1453,8 @@ export function clearConversationNameCacheForTests(): void {
+ }
+ 
+ type CreateSessionOutcome = {
++  /** Stable across reuse, unlike updated_at. Thread keys can be reused. */
++  sessionCreatedAt?: string
+   /** The harness persisted by the API. */
+   harnessType?: string
+   /** The persona persisted by the API. Null means the session has no persona. */
+@@ -1603,8 +1612,11 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
+       'unavailable_requested_persona_id'
+     )
+     const personaModel = rawSlackString(payload, 'persona_model')
++    const createdAt = payloadIsObject ? payload.created_at : undefined
+     const sandboxId = rawSlackString(payload, 'reusable_sandbox_id')
+     return {
++      ...(stringValue(createdAt) || (Array.isArray(createdAt) && createdAt.length)
++        ? { sessionCreatedAt: JSON.stringify(createdAt) } : {}),
+       harnessSwitched: payloadIsObject && payload.harness_switched === true,
+       ...(sandboxId ? { sandboxId } : {}),
+       ...(harnessType ? { harnessType } : {}),
+@@ -2675,6 +2687,15 @@ function slackThreadDestination(threadId: string): SlackThreadDestination | unde
+   return undefined
+ }
+ 
++// Use Slack's source text before mention normalization and flag stripping.
++// A later replies fetch can render the same message differently from the webhook.
++export function slackTextVersion(message: SlackbotV2ApiMessage): string {
++  const raw = isJsonObject(message.raw) ? message.raw : {}
++  return createHash('sha256').update(JSON.stringify([
++    raw.text ?? slackMessagePromptText(message), raw.blocks, raw.attachments, raw.edited
++  ])).digest('base64url')
++}
++
+ function slackThreadContext(
+   currentMessage: SlackbotV2ApiMessage,
+   contextMessages: SlackbotV2ApiMessage[] | undefined
+@@ -2797,12 +2818,12 @@ async function* parseSessionEventStream(
+   >
+ ): AsyncGenerator<SlackbotV2RendererSource, void> {
+   let sandboxId: string | undefined
+-  let imageFileIds: string[] = []
++  let imageFileIds: string[] | undefined
+   // Reported before the event that shows it is yielded, so the caller has
+   // recorded the delivery by the time it sees the turn end.
+   const inputDelivered = async (): Promise<void> => {
+     if (sandboxId) await onInputDelivered?.({ sandboxId })
+-    else if (imageFileIds.length) await onInputDelivered?.({ imageFileIds })
++    else if (imageFileIds) await onInputDelivered?.({ imageFileIds })
+   }
+   for await (const event of events) {
+     if (typeof event.id === 'number') onEventId(event.id)
+@@ -2810,9 +2831,12 @@ async function* parseSessionEventStream(
+       const data = sessionEventData(event)
+       if (
+         executionId && isJsonObject(data) && data.execution_id === executionId &&
+-        data.steered !== true && Array.isArray(data.image_file_ids)
++        data.steered !== true
+       ) {
+-        imageFileIds = data.image_file_ids.filter((id): id is string => typeof id === 'string')
++        // Brain omits image_file_ids on text-only turns.
++        imageFileIds = Array.isArray(data.image_file_ids)
++          ? data.image_file_ids.filter((id): id is string => typeof id === 'string')
++          : []
+       }
+       continue
+     }
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index 4168b55e..181dd567 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -395,6 +395,8 @@ export type SlackbotV2ThreadState = {
+     | { messageIds: string[]; sandboxId: string; imageFileIds?: never }
+     | { imageFileIds: string[]; sandboxId?: never; messageIds?: never }
+     | null
++  /** Slack message versions confirmed in this Brain session, keyed by Slack ts. */
++  brainTextProvided?: { session: string; versions: Record<string, string> } | null
+   executedMessageIds?: string[]
+   forwardedMessageIds?: string[]
+   /** Last thread-level harness selected by Slack flags. Null clears persisted state. */
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 0bed93f1..a31f54f0 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -2207,6 +2207,94 @@ describe('slackbotv2', () => {
+       return sent
+     }
+ 
++    it.each([true, false])('replays low Brain events after a high cursor (switch reported: %p)', async switched => {
++      const parent = await postUserMessage('Before the switch')
++      const key = threadKey(parent.ts)
++      const stateKey = `thread-state:${key}`
++      await sharedState.set(stateKey, { lastEventId: 100000, historyForwarded: true })
++      // A retry after the first create response was lost sees an already switched session.
++      const session = { harness_type: 'nanocode', created_at: [2026, 357, 12, 34, 56, 123000000, 0, 0, 0] }
++      codexApi.queueCreateResponse({ ...session, harness_switched: switched })
++      codexApi.autoRespond = false
++      codexApi.emitSessionEvent(key, 'session.user_message', {
++        execution_id: 'exe-1', steered: false, text: 'First request'
++      }, 'exe-1')
++      codexApi.emitSessionEvent(key, 'session.execution_completed', {
++        execution_id: 'exe-1', result_text: 'Low cursor answer'
++      }, 'exe-1')
++      const first = await sendMessage(`<@${BOT_USER_ID}> First request`, { threadTs: parent.ts })
++      await waitFor(() => codexApi.eventRequests.length === 1)
++      expect(codexApi.eventRequests[0]).toEqual({ threadKey: key, executionId: 'exe-1', afterEventId: 0 })
++      await first.finished()
++      expect(await threadText(parent.ts)).toContain('Low cursor answer')
++      expect(await sharedState.get(stateKey)).toMatchObject({ lastEventId: 2, renderObligation: null })
++      codexApi.queueCreateResponse(session)
++      codexApi.autoRespond = true
++      const second = await sendMessage(`<@${BOT_USER_ID}> First request`, { threadTs: parent.ts })
++      await second.finished()
++      expect(executeInput(1)).not.toContain('Before the switch')
++      expect(executeInput(1).split('First request')).toHaveLength(2)
++    })
++
++    it('only skips confirmed, unchanged Brain text in the same session', async () => {
++      bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
++      codexApi.autoRespond = false
++      const parent = await postUserMessage('Initial context')
++      const key = threadKey(parent.ts)
++      const turn = async (prompt: string, mode = 'success', session = 'first') => {
++        const index = codexApi.executes.length
++        codexApi.queueCreateResponse({
++          harness_type: 'nanocode', created_at: session, harness_switched: mode === 'switch'
++        })
++        if (mode === 'duplicate') codexApi.queueExecuteResponse({ created: false })
++        const mention = await sendMessage(`<@${BOT_USER_ID}> ${prompt}`, { threadTs: parent.ts })
++        await waitFor(() => codexApi.eventRequests.length === index + 1, 3000)
++        const id = codexApi.eventRequests[index]!.executionId!
++        codexApi.emitSessionEvent(key, 'session.user_message', {
++          execution_id: mode === 'other' ? 'other' : id, steered: mode === 'steer'
++        }, id)
++        if (mode === 'uncertain') {
++          codexApi.nextAppendSteering = { status: 'delivery_unknown', execution_id: id }
++          const steer = await sendMessage(`<@${BOT_USER_ID}> uncertain steer`, { threadTs: parent.ts })
++          await steer.finished()
++        }
++        if (mode === 'failed' || mode === 'cancelled') {
++          codexApi.emitSessionEvent(key, `session.execution_${mode}`, { execution_id: id }, id)
++        } else {
++          codexApi.emitSessionEvent(key, 'session.execution_completed', { result_text: 'Done.' }, id)
++        }
++        await mention.finished()
++        const line = executeInput(index)
++        expect(line.split(prompt)).toHaveLength(2)
++        return line
++      }
++      expect(await turn('first question')).toContain('Initial context')
++      await postUserMessage('Missed interjection', parent.ts)
++      const followup = await turn('follow-up question')
++      expect(followup).toContain('Missed interjection')
++      expect(followup).not.toContain('Initial context')
++      expect(followup).not.toContain('first question')
++      await slack.chat.update({ channel: CHANNEL_ID, ts: parent.ts, text: 'Edited context' })
++      const edited = await turn('after edit')
++      expect(edited).toContain('Edited context')
++      expect(edited).not.toContain('Missed interjection')
++      expect(await turn('simple continuation')).not.toContain('# Slack Thread Context')
++      await postUserMessage('Still needed', parent.ts)
++      for (const mode of ['failed', 'cancelled', 'steer', 'other', 'duplicate']) {
++        expect(await turn(`question for ${mode}`, mode)).toContain('Still needed')
++      }
++      const recovered = await turn('recovered question')
++      expect(recovered).toContain('Still needed')
++      expect(recovered).toContain('question for failed')
++      expect(recovered).toContain('question for cancelled')
++      expect(await turn('after recovery')).not.toContain('Still needed')
++      await turn('active question', 'uncertain')
++      expect(await turn('check steering')).toContain('uncertain steer')
++      expect(await turn('restart question', 'switch')).toContain('Edited context')
++      expect(await turn('after restart')).not.toContain('Edited context')
++      expect(await turn('fresh question', 'success', 'second')).toContain('restart question')
++    })
++
+     it('reuses only acknowledged images on successful brain turns', async () => {
+       bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
+       const parent = await threadWithScreenshot()
+@@ -5419,9 +5507,9 @@ describe('slackbotv2', () => {
+       executedMessageIds: [mention.ts],
+       forwardedMessageIds: [mention.ts],
+       historyForwarded: true,
+-      lastEventId: 0,
++      lastEventId: 100000,
+       renderObligation: {
+-        afterEventId: 0,
++        afterEventId: 100000,
+         executionId: 'exe-long-recovery',
+         message
+       }
+@@ -5456,6 +5544,7 @@ describe('slackbotv2', () => {
+       await waitFor(() => hasLog(logs, 'slackbotv2_render_recovery_thread_timeout'))
+       await sleep(1000)
+       expect(codexApi.eventRequests.filter(request => request.threadKey === key)).toHaveLength(1)
++      expect(codexApi.eventRequests[0]?.afterEventId).toBe(0)
+       expect(await sharedState.get(leaseKey)).toBeDefined()
+       expect(hasLog(logs, 'slackbotv2_render_recovery_lease_skipped')).toBe(true)
+ 
+@@ -5647,7 +5736,7 @@ describe('slackbotv2', () => {
+       if (outcome !== 'conflict') codexApi.nextAppendSteering = { status: outcome, execution_id: 'exe-owner' }
+       const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
+       await waitFor(() => codexApi.streamCount === 1)
+-      expect(codexApi.eventRequests).toEqual([{ afterEventId: 3, executionId: 'exe-owner', threadKey: key }])
++      expect(codexApi.eventRequests).toEqual([{ afterEventId: 0, executionId: 'exe-owner', threadKey: key }])
+       expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
+         activeExecution: true, activeTurnMessageId: owner.ts, renderObligation: obligation
+       })
+@@ -6065,7 +6154,7 @@ describe('slackbotv2', () => {
+       queuedAt: Date.now()
+     })
+     await sharedState.appendToList('slackbotv2:render:index', key)
+-    codexApi.emitOutputLines(key, sampleCodexOutputLines('Undelivered answer.'))
++    codexApi.emitOutputLines(key, sampleCodexOutputLines('Undelivered answer.'), 'exe-undelivered')
+ 
+     // The sweep read the thread just before the obligation was committed, so
+     // the queue sees it first; that must not replace the obligation.
+@@ -8722,6 +8811,10 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+   })
+   await listen(server, port)
+ 
++  // Events emitted during a turn belong to that execution. Replaying the next
++  // execution from zero must not return an earlier turn's terminal event.
++  const currentExecution = (key: string) =>
++    eventRequests.findLast(request => request.threadKey === key)?.executionId
+   const api: MockSessionApi = {
+     appends,
+     creates,
+@@ -8826,7 +8919,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+       emitMockSessionEvent({
+         data: line,
+         event: 'session.output.line',
+-        executionId,
++        executionId: executionId ?? currentExecution(threadKey),
+         events,
+         id: ++eventId,
+         streams,
+@@ -8840,7 +8933,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
+       emitMockSessionEvent({
+         data: typeof data === 'string' ? data : JSON.stringify(data),
+         event,
+-        executionId,
++        executionId: executionId ?? currentExecution(threadKey),
+         events,
+         id: ++eventId,
+         streams,
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index efffabad..bd394f03 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -10,6 +10,7 @@ import {
+   forwardToSessionApi,
+   getSessionUserInput,
+   harnessRestartPreamble,
++  slackTextVersion,
+   interruptSessionExecution,
+   isRetryableEventStreamError,
+   isRetryableSessionApiError,
+@@ -1525,6 +1526,15 @@ describe('forwardToSessionApi harness restart', () => {
+   })
+ })
+ 
++test('fingerprints Slack edits independently of webhook text normalization', () => {
++  const raw = { text: '<@U1> hello', blocks: [{ type: 'section', text: 'hello' }] }
++  const original = slackTextVersion(apiMessage('hello', { raw }))
++  expect(slackTextVersion(apiMessage('@test hello', { raw }))).toBe(original)
++  expect(slackTextVersion(apiMessage('hello', { raw: { ...raw, edited: { ts: '1700000001.000001' } } })))
++    .not.toBe(original)
++  expect(slackTextVersion(apiMessage('hello', { raw: { ...raw, blocks: [] } }))).not.toBe(original)
++})
++
+ describe('harnessRestartPreamble', () => {
+   const base = apiMessage('current')
+ 
+@@ -1538,7 +1548,9 @@ describe('harnessRestartPreamble', () => {
+       { ...base, id: 'old.2', text: 'most recent line' },
+       base
+     ]
+-    const preamble = harnessRestartPreamble(history, base.id)!
++    const versions = {}
++    const preamble = harnessRestartPreamble(history, base.id, versions)!
++    expect(versions).toEqual({})
+     expect(preamble).toContain('…(earlier messages truncated)')
+     expect(preamble).toContain('most recent line')
+     expect(preamble.length).toBeLessThan(26_000)
