@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "c894fa79a7ecdd48d86da69921aeb68cef24fb77",
+  "result_tree": "9a3279896250418f770aaa6ac74f03824bd65080",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -335,6 +335,10 @@
     {
       "file": "0083-brain-codemode-runtime-hygiene.patch",
       "sha256": "af417181de0044398251edb1359c7468f3246ef2e21904716db156967eb3b280"
+    },
+    {
+      "file": "0084-slack-user-input-nudge.patch",
+      "sha256": "1c96dc7be902e323099661b3553551099d8076751aa9644d6a38d2775ac858ce"
     }
   ]
 }

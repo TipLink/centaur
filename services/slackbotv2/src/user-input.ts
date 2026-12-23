@@ -2,11 +2,13 @@ import { assertSlackOk, callSlackApi, fetchSlackThreadReplies } from '@chat-adap
 import type { StateAdapter, Thread } from 'chat'
 import {
   getSessionUserInput,
+  isTerminalCodexOutputLine,
   SESSION_USER_INPUT_REQUESTED_EVENT,
   SESSION_USER_INPUT_RESOLVED_EVENT,
   submitSessionUserInput,
   withSlackApiTimeout
 } from './session-api'
+import { isSystemSlackUserId } from './slack-events'
 import type {
   JsonObject, SessionUserInputAnswers, SessionUserInputQuestion, SessionUserInputRequest,
   SlackbotV2Options, SlackbotV2RendererSource
@@ -23,6 +25,7 @@ const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const LOCK_TTL_MS = 120_000
 const POST_RETRY_INTERVAL_MS = 30_000
 const INTERACTION_ACK_TIMEOUT_MS = 2000
+const NUDGE_DELAY_MS = 60_000
 
 export class UserInputRenderError extends Error {
   constructor(cause: unknown) {
@@ -63,16 +66,21 @@ export async function renderSessionUserInput(
     })))
   }
   const kind = 'eventKind' in event ? event.eventKind : event.event
+  const data = 'data' in event ? event.data : undefined
   if (kind !== SESSION_USER_INPUT_REQUESTED_EVENT && kind !== SESSION_USER_INPUT_RESOLVED_EVENT) {
+    // The event stream ends at the terminal output line, before the execution event.
+    if (kind === 'session.output.line' && options.state && nudges.get(options.state)?.size
+      && typeof data === 'string' && isTerminalCodexOutputLine(data)) cancelNudges(options, thread.id)
     if (typeof kind === 'string' && /^session\.execution_(completed|cancelled|failed)$/.test(kind)) {
+      cancelNudges(options, thread.id)
       const ids = await options.state?.get<string[]>(threadKey(thread.id)) ?? []
       for (const id of ids) await close(id)
     }
     return false
   }
-  const data = 'data' in event ? event.data : undefined
   if (!isJsonObject(data) || typeof data.request_id !== 'string' || !options.state) return true
   if (kind === SESSION_USER_INPUT_RESOLVED_EVENT) {
+    cancelNudges(options, thread.id, data.request_id)
     await close(data.request_id)
     return true
   }
@@ -105,6 +113,7 @@ export async function renderSessionUserInput(
       card.messageTs = await findPostedCard(card, options)
       if (card.messageTs) {
         await saveCard(card, options)
+        scheduleNudge(card, options)
         return
       }
       if (Date.now() - card.postingAt < POST_RETRY_INTERVAL_MS) {
@@ -126,6 +135,7 @@ export async function renderSessionUserInput(
     if (typeof result.ts !== 'string') throw new Error('Slack question card has no timestamp')
     card.messageTs = result.ts
     await saveCard(card, options)
+    scheduleNudge(card, options)
   })
   return true
 }
@@ -430,6 +440,50 @@ async function closeCard(id: string, options: SlackbotV2Options): Promise<void> 
   })
 }
 
+type Nudge = { threadId: string; timer: ReturnType<typeof setTimeout> }
+
+/**
+ * Reminder timers by request id, for each bot instance's state. They are in
+ * memory only: a restart drops the reminder rather than risking a second one.
+ */
+const nudges = new WeakMap<StateAdapter, Map<string, Nudge>>()
+
+/** Mentions the requester once if a newly delivered card is still unanswered after the delay. */
+function scheduleNudge(card: QuestionCard, options: SlackbotV2Options): void {
+  const { request_id: id, requester_user_id: user } = card.request
+  if (!user || !/^[UW][A-Z0-9]+$/.test(user) || isSystemSlackUserId(user) || user === options.botUserId) return
+  const pending = nudges.get(options.state!) ?? new Map<string, Nudge>()
+  nudges.set(options.state!, pending)
+  const timer = setTimeout(async () => {
+    try {
+      // Another process may have taken the answer. Check without the card lock,
+      // so a slow request here cannot fail an answer submitted at this moment.
+      const { status } = await getSessionUserInput(options, card.threadId, id)
+      if (status !== 'pending' || pending.get(id)?.timer !== timer) return
+      assertSlackOk('chat.postMessage', await slackCall(options, 'chat.postMessage', {
+        channel: card.channel, thread_ts: card.threadTs,
+        text: `<@${user}> Please answer the question above and click Submit so I can continue.`
+      }))
+    } catch (error) {
+      options.logger?.warn('slackbotv2_user_input_nudge_failed', { request_id: id, error: errorMessage(error) })
+    } finally {
+      if (pending.get(id)?.timer === timer) pending.delete(id)
+    }
+  }, NUDGE_DELAY_MS)
+  timer.unref()
+  pending.set(id, { threadId: card.threadId, timer })
+}
+
+/** Cancels the reminder for one question, or for every question in the thread. */
+export function cancelNudges(options: SlackbotV2Options, threadId: string, requestId?: string): void {
+  const pending = options.state && nudges.get(options.state)
+  for (const [id, nudge] of pending ?? []) {
+    if (nudge.threadId !== threadId || (requestId && id !== requestId)) continue
+    clearTimeout(nudge.timer)
+    pending!.delete(id)
+  }
+}
+
 async function retryCardUpdate(id: string, operation: () => Promise<void>, options: SlackbotV2Options): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try { return await operation() } catch (error) {
@@ -482,6 +536,7 @@ async function slackCall(options: SlackbotV2Options, method: string, body: JsonO
 }
 
 async function saveCard(card: QuestionCard, options: SlackbotV2Options): Promise<void> {
+  if (card.closed) cancelNudges(options, card.threadId, card.request.request_id)
   await options.state!.set(cardKey(card.request.request_id), card, STATE_TTL_MS)
 }
 

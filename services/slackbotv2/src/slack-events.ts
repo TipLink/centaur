@@ -140,7 +140,7 @@ function parseJsonObject(value: string): Record<string, unknown> | null {
 
 const SYSTEM_SLACK_USER_IDS = new Set(['USLACK', 'USLACKBOT'])
 
-function isSystemSlackUserId(value: string | undefined): boolean {
+export function isSystemSlackUserId(value: string | undefined): boolean {
   return Boolean(value && SYSTEM_SLACK_USER_IDS.has(value.trim().toUpperCase()))
 }
 

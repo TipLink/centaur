@@ -128,7 +128,9 @@ import {
   slackStreamRecipientUserId
 } from './slack-events'
 import { isSlackStopCommand } from './stop-command'
-import { handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError } from './user-input'
+import {
+  cancelNudges, handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError
+} from './user-input'
 import {
   beginPromptSuggestionMessage,
   bindPromptSuggestionExecution,
@@ -1038,6 +1040,7 @@ async function interruptThreadExecution(
     const response = await interruptSessionExecution(options, thread.id, reason)
     // With nothing interrupted, a handoff may still own this state.
     if (response.interrupted) {
+      cancelNudges(options, thread.id)
       await thread.setState({
         activeExecution: false,
         lastEventId: latest.lastEventId ?? latest.renderObligation?.afterEventId ?? 0,
