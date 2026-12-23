@@ -2250,7 +2250,9 @@ pub(crate) mod tests {
             vec![(
                 "/v1/exec",
                 200,
-                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
+                json!({"ok": true, "result": {"answer": 42}, "logs": [], "calls": [
+                    {"tool":"demo.lookup", "ok":true, "ms":14, "requests":[{"url":"private-request"}]}
+                ]}),
             )],
             &seen,
         )
@@ -2301,6 +2303,11 @@ pub(crate) mod tests {
         let completed = tool_items[1].1;
         assert_eq!(completed["server"], "centaur");
         assert_eq!(completed["tool"], "centaur_execute");
+        assert_eq!(
+            completed["codeMode"],
+            json!({"calls":[{"tool":"demo.lookup","ok":true,"ms":14}]}),
+        );
+        assert!(!stream.contains("private-request"));
         assert_eq!(completed["status"], "completed", "{completed}");
         assert_eq!(completed["id"], "call_cell_1");
         assert_eq!(completed["arguments"], json!({"code": "return 42"}));
@@ -2323,6 +2330,11 @@ pub(crate) mod tests {
         // The model sees the tools as direct functions and the instructions
         // as developer instructions.
         let bodies = bodies.lock().unwrap();
+        assert!(
+            !serde_json::to_string(&*bodies)
+                .unwrap()
+                .contains("demo.lookup")
+        );
         let developer = bodies[0]["input"]
             .as_array()
             .unwrap()
@@ -3631,6 +3643,23 @@ pub(crate) mod tests {
         let thread = "slack:T:C:same-provider-routing";
         let (token, _) = brain.token(thread, now());
 
+        let check_stream = |stream: String, effort: &str| {
+            assert!(stream.contains("Deep Astra reply."));
+            for kind in ["session.first_token", "session.execution_completed"] {
+                let frame = stream
+                    .split("\n\n")
+                    .find(|frame| frame.contains(&format!("event: {kind}")))
+                    .unwrap();
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                let payload: Value = serde_json::from_str(data).unwrap();
+                assert_eq!(payload["model"], "gpt-6.3-astra");
+                assert_eq!(payload["reasoning_effort"], effort);
+            }
+        };
+
         // Turn 1: gpt-6.3-astra / medium.
         let (status, body) = brain
             .submit_body(
@@ -3650,11 +3679,7 @@ pub(crate) mod tests {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["model"], "gpt-6.3-astra");
         assert_eq!(body["reasoning"], "medium");
-        assert!(
-            events(&brain, thread, "exe_1")
-                .await
-                .contains("Deep Astra reply.")
-        );
+        check_stream(events(&brain, thread, "exe_1").await, "medium");
 
         // Turn 2: escalate thinking to high on the same model & session.
         let (status, body) = brain
@@ -3675,11 +3700,7 @@ pub(crate) mod tests {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["model"], "gpt-6.3-astra");
         assert_eq!(body["reasoning"], "high");
-        assert!(
-            events(&brain, thread, "exe_2")
-                .await
-                .contains("Deep Astra reply.")
-        );
+        check_stream(events(&brain, thread, "exe_2").await, "high");
 
         // Turn 3: omit model/reasoning (fail-open) -> keeps gpt-6.3-astra / high.
         let (status, body) = brain
@@ -3698,11 +3719,7 @@ pub(crate) mod tests {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["model"], "gpt-6.3-astra");
         assert_eq!(body["reasoning"], "high");
-        assert!(
-            events(&brain, thread, "exe_3")
-                .await
-                .contains("Deep Astra reply.")
-        );
+        check_stream(events(&brain, thread, "exe_3").await, "high");
 
         let effective_effort = |req: &Value| -> Option<String> {
             req["input"]

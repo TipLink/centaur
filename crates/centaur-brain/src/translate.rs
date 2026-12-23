@@ -228,12 +228,22 @@ impl Turn {
                 call
             }
         };
-        let text = result_text(&payload["result"]);
+        // Gate log replay carries ToolOutputWire in result. Direct events
+        // carry the body in result and metadata alongside it.
+        let result = &payload["result"];
+        let execute = call.tool == "centaur_execute";
+        let (body, metadata) =
+            if execute && result["success"].is_boolean() && result.get("output").is_some() {
+                (&result["output"], &result["metadata"])
+            } else {
+                (result, &payload["metadata"])
+            };
+        let text = result_text(body);
         let duration_ms = payload["duration_ns"]
             .as_u64()
             .map(|nanos| nanos / 1_000_000)
             .unwrap_or_else(|| at_ms.saturating_sub(call.started_at_ms));
-        let item = if payload["status"] == "completed" {
+        let mut item = if payload["status"] == "completed" {
             self.tool_item(
                 id,
                 &call,
@@ -260,6 +270,9 @@ impl Turn {
                 Some(duration_ms),
             )
         };
+        if execute && let Some(activity) = crate::codemode::operation_metadata(metadata) {
+            item["codeMode"] = activity;
+        }
         out.push(self.item_notification("item/completed", item, at_ms));
         out
     }
@@ -475,6 +488,65 @@ mod tests {
         let (mut interrupted, _) = Turn::start("t", "turn-3", false);
         let end = interrupted.interrupt();
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "interrupted");
+    }
+
+    #[test]
+    fn execute_projects_only_valid_operations_from_the_gate_wire() {
+        let (mut turn, _) = Turn::start("t", "turn-1", false);
+        let output = nanocode::tool_contract::ToolOutput::error("cell failed")
+            .with_metadata(json!({"calls": [
+                {"tool":"hand.exec_command","ok":false,"ms":0,"requests":["secret"],"args":"secret"},
+                {"tool":"demo.echo","ok":"true","ms":1},
+                {"tool":"demo.echo","ok":true,"ms":-1},
+                {"tool":"demo.echo","ok":true,"ms":1.5},
+                {"tool":"demo.echo","ok":true},
+                {"tool":"demo.echo.extra","ok":true,"ms":0},
+                {"tool":"demo.echo secret","ok":true,"ms":0},
+                {"tool":"demo.","ok":true,"ms":1}
+            ], "logs":"secret"}));
+        let lines = turn.event(
+            "tool.result",
+            &json!({
+                "call_id":"c", "tool":"centaur_execute", "status":"failed",
+                "result":output.into_wire().unwrap()
+            }),
+            10,
+        );
+        assert_eq!(methods(&lines), ["item/started", "item/completed"]);
+        assert!(parse(&lines[0])["params"]["item"].get("codeMode").is_none());
+        let item = &parse(&lines[1])["params"]["item"];
+        assert_eq!(item["error"]["message"], "cell failed");
+        assert_eq!(
+            item["codeMode"],
+            json!({"calls":[{"tool":"hand.exec_command","ok":false,"ms":0}]})
+        );
+        assert!(!lines[1].contains("secret"));
+    }
+
+    #[test]
+    fn direct_metadata_is_scoped_to_execute_and_distinguishes_empty_from_absent() {
+        for (tool, metadata, expected) in [
+            (
+                "centaur_execute",
+                json!({"calls":[]}),
+                Some(json!({"calls":[]})),
+            ),
+            ("centaur_execute", json!({"calls":false}), None),
+            ("centaur_catalog_load", json!({"calls":[]}), None),
+        ] {
+            let (mut turn, _) = Turn::start("t", "turn-1", false);
+            let lines = turn.event(
+                "tool.result",
+                &json!({
+                    "call_id":"c", "tool":tool, "status":"completed",
+                    "result":"7", "metadata":metadata
+                }),
+                10,
+            );
+            let item = &parse(&lines[1])["params"]["item"];
+            assert_eq!(item.get("codeMode"), expected.as_ref());
+            assert_eq!(item["result"]["content"][0]["text"], "7");
+        }
     }
 
     #[test]
