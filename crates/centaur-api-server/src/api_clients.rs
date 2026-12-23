@@ -25,8 +25,6 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_console_db::{ApiClient, ApiClientPrincipal, decode_oid, oid};
 use centaur_session_core::ThreadKey;
-use centaur_session_runtime::SessionRuntimeError;
-use centaur_session_sqlx::SessionStoreError;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -111,12 +109,11 @@ impl ApiClientContext {
     }
 
     /// Recheck the public channel and the immutable stored binding on every
-    /// route. Only a create may proceed without an existing session.
+    /// route. Only Slack ingress can establish a channel session.
     pub(crate) async fn channel_principal(
         &self,
         state: &AppState,
         key: &ThreadKey,
-        create: bool,
     ) -> Result<ChannelPrincipal, ApiError> {
         let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
         let parts: Vec<_> = key.as_str().split(':').collect();
@@ -141,20 +138,13 @@ impl ApiClientContext {
         if grants.is_empty() {
             return Err(denied());
         }
-        match state.runtime()?.session(key).await {
-            // A channel may have both the legacy and workspace-qualified
-            // principal. The immutable session binding chooses between them.
-            Ok(session) => grants
-                .into_iter()
-                .find(|grant| session.iron_control_principal.as_deref() == Some(&grant.principal))
-                .ok_or_else(denied),
-            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. }))
-                if create && team.is_some() && grants.len() == 1 =>
-            {
-                Ok(grants.remove(0))
-            }
-            Err(error) => Err(error.into()),
-        }
+        // A channel may have both the legacy and workspace-qualified
+        // principal. The immutable session binding chooses between them.
+        let session = state.runtime()?.session(key).await?;
+        grants
+            .into_iter()
+            .find(|grant| session.iron_control_principal.as_deref() == Some(&grant.principal))
+            .ok_or_else(denied)
     }
 
     pub(crate) fn client_id(&self) -> &str {

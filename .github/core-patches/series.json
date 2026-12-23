@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "4cf61bc7e81679fd38edbb5af74bd9afc71c850d",
+  "result_tree": "8dec8c331384d9882768ef839c5615204dd4eb64",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -363,6 +363,10 @@
     {
       "file": "0090-brain-operation-and-model-metadata.patch",
       "sha256": "ce7785e1adef95c5d544ab48782684dccdf89ec6264c34ee4ab9172cf039b53e"
+    },
+    {
+      "file": "0091-harden-api-client-slack-sessions.patch",
+      "sha256": "335dc9708db5a03955f5e95ab795ee36625d4f340393e22bb0f1fb479948fffb"
     }
   ]
 }
