@@ -1305,6 +1305,61 @@ describe('CodexAppServerRendererEventMapper retryable errors', () => {
 })
 
 describe('background agent task cards', () => {
+  it.each([true, false])('renders only safe Brain child transitions (summarizedTasks=%s)', async summarizedTasks => {
+    const child = (id: string, status: string) => ({
+      eventKind: 'session.output.line',
+      data: JSON.stringify({
+        method: status === 'inProgress' ? 'item/started' : 'item/completed',
+        params: {
+          threadId: 't', turnId: 'turn',
+          item: {
+            type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent', id, status,
+            arguments: { description: 'private prompt' }, contentItems: [{ text: 'private output' }]
+          }
+        }
+      })
+    })
+    const chunks = await collect(codexAppServerToChatSdkStream(toAsyncIterable([
+      child('subagent-private', 'inProgress'),
+      child('subagent-1', 'inProgress'),
+      child('subagent-1', 'inProgress'),
+      child('subagent-1', 'completed'),
+      { eventKind: 'session.activity_summary', data: { summary: 'Checking files' } },
+      child('subagent-2', 'inProgress'),
+      child('subagent-2', 'failed'),
+      child('subagent-2', 'failed'),
+      { eventKind: 'session.execution_completed', data: { result_text: 'Done.' } }
+    ]), { summarizedTasks }))
+    expect(chunks.filter(chunk => chunk.type === 'task_update' && chunk.id !== 'thinking')).toEqual([
+      { type: 'task_update', id: 'subagent-1', title: 'Subagent 1', status: 'in_progress' },
+      { type: 'task_update', id: 'subagent-1', title: 'Subagent 1', status: 'complete' },
+      { type: 'task_update', id: 'subagent-2', title: 'Subagent 2', status: 'in_progress' },
+      { type: 'task_update', id: 'subagent-2', title: 'Subagent 2', status: 'error' }
+    ])
+    expect(JSON.stringify(chunks)).not.toContain('private')
+    expect(chunks.filter(chunk => chunk.type === 'markdown_text')).toHaveLength(1)
+  })
+
+  it.each([
+    { eventKind: 'session.execution_cancelled', data: {} },
+    { type: 'turn.completed', turn: { status: 'interrupted' } }
+  ])('settles every open card as unfinished on Stop without adding text', stop => {
+    const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true, silentInterrupt: true })
+    const child = (id: string, type: string, status: string) =>
+      mapper.process({ type, item: { type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent', id, status } })
+    mapper.process({ eventKind: 'session.activity_summary', data: { summary: 'Checking files' } })
+    child('subagent-1', 'item.started', 'inProgress')
+    child('subagent-1', 'item.completed', 'completed')
+    child('subagent-2', 'item.started', 'inProgress')
+    // subagent-1 already settled as complete, so Stop does not touch it.
+    expect(mapper.process(stop)).toMatchObject([
+      { type: 'renderer.task.update', task: { id: 'thinking', title: 'Checking files', status: 'error' } },
+      { type: 'renderer.task.update', task: { id: 'subagent-2', title: 'Subagent 2', status: 'error' } },
+      { type: 'renderer.done', interrupted: true, answerMarkdown: '' }
+    ])
+    expect(child('subagent-2', 'item.completed', 'completed')).toEqual([])
+  })
+
   it('tracks a Claude background agent from launch to its summary', () => {
     const mapper = new CodexAppServerRendererEventMapper()
     const item = {

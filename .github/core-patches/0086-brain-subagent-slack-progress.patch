@@ -1,0 +1,647 @@
+diff --git a/crates/centaur-brain/src/activity_summary.rs b/crates/centaur-brain/src/activity_summary.rs
+index 2eb1df1e..1b7ecc95 100644
+--- a/crates/centaur-brain/src/activity_summary.rs
++++ b/crates/centaur-brain/src/activity_summary.rs
+@@ -215,7 +215,9 @@ fn agent_input_kind(seq: u64, event: &Value) -> Option<InputKind> {
+                 fact: ActivityFact::high("commentary", one_line(text, 220)),
+             })
+         }
+-        kind @ ("tool.call" | "tool.result") => {
++        kind @ ("tool.call" | "tool.result")
++            if !crate::translate::is_coordination(&payload["tool"]) =>
++        {
+             let tool = one_line(
+                 payload["tool"].as_str().unwrap_or("tool"),
+                 MAX_TOOL_NAME_CHARS,
+@@ -957,4 +959,29 @@ mod tests {
+         drop(inputs_tx);
+         handle.await.unwrap();
+     }
++
++    #[test]
++    fn subagent_coordination_is_not_an_activity_fact() {
++        let input = |kind: &str, tool: &str| {
++            ActivityInput::from_logged(
++                "s",
++                1,
++                Some("r"),
++                &json!({"source": "agent", "event": {"type": kind, "payload": {"tool": tool}}}),
++            )
++        };
++        for kind in ["tool.call", "tool.result"] {
++            for tool in [
++                "spawn_agent",
++                "send_agent_message",
++                "list_agents",
++                "wait_agent",
++                "interrupt_agent",
++                "close_agent",
++            ] {
++                assert!(input(kind, tool).is_none(), "{kind} {tool}");
++            }
++            assert!(input(kind, "centaur_execute").is_some());
++        }
++    }
+ }
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index 55cbe659..b43ec808 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -41,12 +41,19 @@ pub struct Projector {
+     thread_announced: bool,
+     turns: HashMap<String, Running>,
+     active_turn: Option<String>,
+-    subagent_turns: HashMap<u64, String>,
++    subagent_turns: HashMap<u64, Subagent>,
+     pending_steers: HashMap<String, Value>,
+     open_user_inputs: HashMap<String, Vec<String>>,
+     resolved_user_inputs: HashSet<String>,
+ }
+ 
++struct Subagent {
++    owner: String,
++    /// 1-based position within the owning turn; the agent id is session-wide.
++    number: usize,
++    running: bool,
++}
++
+ struct Running {
+     turn: Turn,
+     started_at_ms: u64,
+@@ -201,41 +208,64 @@ impl Projector {
+ 
+     fn subagent(&mut self, entry: &Entry<'_>) -> Vec<StreamEvent> {
+         let update = &entry.body["update"];
+-        match update["type"].as_str() {
+-            Some("added") => {
+-                if let (Some(id), Some(active)) = (
+-                    update.pointer("/agent/id").and_then(Value::as_u64),
+-                    self.active_turn.as_ref(),
+-                ) {
+-                    self.subagent_turns.insert(id, active.clone());
+-                }
+-                Vec::new()
+-            }
+-            Some("event") => {
+-                let Some(id) = update["id"].as_u64() else {
+-                    return Vec::new();
+-                };
+-                let Some(parent_request_id) = self.subagent_turns.get(&id).cloned() else {
+-                    return Vec::new();
+-                };
+-                let event = &update["event"];
+-                let kind = event["type"].as_str().unwrap_or_default();
+-                if !matches!(kind, "tool.call" | "tool.result") {
+-                    return Vec::new();
+-                }
+-                let Some(running) = self.turns.get_mut(&parent_request_id) else {
+-                    return Vec::new();
+-                };
+-                let mut out = Out::new(entry.seq, &parent_request_id);
+-                out.lines(
+-                    running
+-                        .turn
+-                        .event(kind, &event["payload"], entry.created_at_ms),
+-                );
+-                out.events
+-            }
+-            _ => Vec::new(),
++        // Only project lifecycle metadata. Child events can contain private text,
++        // tool arguments, results and questions intended for the parent.
++        if !matches!(update["type"].as_str(), Some("status" | "completion")) {
++            return Vec::new();
++        }
++        let Some(id) = update["id"].as_u64() else {
++            return Vec::new();
++        };
++        let status = match update["status"]["state"].as_str() {
++            Some("running") => "inProgress",
++            Some("completed") => "completed",
++            Some("failed" | "interrupted" | "closed") => "failed",
++            _ => return Vec::new(),
++        };
++        let running = status == "inProgress";
++        if running
++            && !self.subagent_turns.contains_key(&id)
++            && let Some(owner) = self.active_turn.clone()
++        {
++            // Spawned now, or an earlier turn's child that a message resumed.
++            let number = self.subagent_turns.len() + 1;
++            self.subagent_turns.insert(
++                id,
++                Subagent {
++                    owner,
++                    number,
++                    running: false,
++                },
++            );
++        }
++        let Some(child) = self.subagent_turns.get_mut(&id) else {
++            return Vec::new();
++        };
++        if child.running == running {
++            return Vec::new();
+         }
++        child.running = running;
++        let Some(parent) = self.turns.get(&child.owner) else {
++            return Vec::new();
++        };
++        let item = json!({
++            "type": "dynamicToolCall", "namespace": "brain", "tool": "Subagent",
++            "id": format!("subagent-{}", child.number), "status": status,
++            "arguments": {}, "contentItems": null,
++            "success": (!running).then_some(status == "completed"),
++        });
++        let method = if running {
++            "item/started"
++        } else {
++            "item/completed"
++        };
++        let mut out = Out::new(entry.seq, &child.owner);
++        out.lines(vec![parent.turn.item_notification(
++            method,
++            item,
++            entry.created_at_ms,
++        )]);
++        out.events
+     }
+ 
+     fn agent(&mut self, out: &mut Out, request_id: &str, entry: &Entry<'_>) {
+@@ -279,7 +309,8 @@ impl Projector {
+         if self.active_turn.as_deref() == Some(request_id) {
+             self.active_turn = None;
+         }
+-        self.subagent_turns.retain(|_, owner| owner != request_id);
++        self.subagent_turns
++            .retain(|_, child| child.owner != request_id);
+         // Close any still-open question cards ahead of the terminal event so
+         // scoped SSE clients always dismiss cards even if a turn fails before
+         // drop cleanup writes a resolved entry.
+@@ -606,82 +637,95 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn projects_subagent_tool_calls_under_spawning_turn_without_mixing_text() {
++    fn projects_only_subagent_lifecycle_numbered_per_turn() {
+         let mut projector = Projector::new("session-1", "slack:T:C:1");
+-        let _ = projector.project(&entry(1, "exe_1", 1_000, &json!({"type": "running"})));
+-
+-        let added = json!({
+-            "source": "subagent",
+-            "update": {"type": "added", "agent": {"id": 1}}
+-        });
++        let mut seq = 0;
++        let mut step = |request_id: Option<&str>, body: Value| {
++            seq += 1;
++            projector.project(&Entry {
++                seq,
++                request_id,
++                created_at_ms: 1000 + seq,
++                body: &body,
++            })
++        };
++        let status = |id: u64, state: &str| {
++            json!({"source":"subagent","update":{"type":"status","id":id,
++                "status":{"state":state,"output":"private","error":"private"}}})
++        };
++        let card = |events: Vec<StreamEvent>| {
++            assert_eq!(events.len(), 1);
++            assert!(!events[0].data.contains("private"));
++            let item =
++                serde_json::from_str::<Value>(&events[0].data).unwrap()["params"]["item"].clone();
++            (
++                events[0].execution_id.clone(),
++                item["id"].as_str().unwrap().to_owned(),
++                item["status"].as_str().unwrap().to_owned(),
++            )
++        };
++        let want =
++            |exe: &str, id: &str, status: &str| (exe.to_owned(), id.to_owned(), status.to_owned());
+         assert!(
+-            projector
+-                .project(&Entry {
+-                    seq: 2,
+-                    request_id: None,
+-                    created_at_ms: 1_100,
+-                    body: &added,
+-                })
+-                .is_empty()
++            step(None, status(5, "running")).is_empty(),
++            "no active turn"
+         );
+-
+-        let sub_delta = json!({
+-            "source": "subagent",
+-            "update": {
+-                "type": "event",
+-                "id": 1,
+-                "event": {"type": "assistant.delta", "payload": {"item_id": "m1", "text": "internal"}}
+-            }
+-        });
++        step(Some("exe_1"), json!({"type":"running"}));
++        for update in [
++            json!({"type":"added","agent":{"id":6,"task":"private","role":"private"}}),
++            json!({"type":"event","id":6,"event":{"type":"tool.call","payload":{"text":"private"}}}),
++            json!({"type":"message","message":{"body":"private"}}),
++        ] {
++            assert!(step(None, json!({"source":"subagent","update":update})).is_empty());
++        }
++        assert_eq!(
++            card(step(None, status(6, "running"))),
++            want("exe_1", "subagent-1", "inProgress")
++        );
++        assert!(step(None, status(6, "running")).is_empty());
++        assert_eq!(
++            card(step(None, status(7, "running"))),
++            want("exe_1", "subagent-2", "inProgress")
++        );
++        assert_eq!(
++            card(step(None, status(7, "interrupted"))),
++            want("exe_1", "subagent-2", "failed")
++        );
++        assert_eq!(
++            card(step(
++                None,
++                json!({"source":"subagent","update":{"type":"completion","id":6,"revision":1,"status":{"state":"completed","output":"private"}}})
++            )),
++            want("exe_1", "subagent-1", "completed")
++        );
++        for state in ["completed", "pending", "closing", "closed"] {
++            assert!(step(None, status(6, state)).is_empty(), "{state}");
++        }
++        // `added` repeats when a child is messaged; it must not reopen the card.
+         assert!(
+-            projector
+-                .project(&entry(3, "sub_turn_1", 1_200, &sub_delta))
+-                .is_empty()
++            step(
++                None,
++                json!({"source":"subagent","update":{"type":"added","agent":{"id":6}}})
++            )
++            .is_empty()
+         );
+-
+-        let sub_call = json!({
+-            "source": "subagent",
+-            "update": {
+-                "type": "event",
+-                "id": 1,
+-                "event": {
+-                    "type": "tool.call",
+-                    "payload": {"call_id": "sub_c1", "tool": "centaur_execute", "arguments": {"code": "return 1"}}
+-                }
+-            }
+-        });
+-        let started = projector.project(&entry(4, "sub_turn_1", 1_300, &sub_call));
+-        assert_eq!(started.len(), 1);
+-        assert_eq!(started[0].execution_id, "exe_1");
+-        assert_eq!(kinds(&started), ["item/started"]);
+-
+-        let sub_result = json!({
+-            "source": "subagent",
+-            "update": {
+-                "type": "event",
+-                "id": 1,
+-                "event": {
+-                    "type": "tool.result",
+-                    "payload": {"call_id": "sub_c1", "tool": "centaur_execute", "status": "completed", "result": {"content": [{"type": "text", "text": "1"}]}}
+-                }
+-            }
+-        });
+-        let completed = projector.project(&entry(5, "sub_turn_1", 1_400, &sub_result));
+-        assert_eq!(completed.len(), 1);
+-        assert_eq!(completed[0].execution_id, "exe_1");
+-        assert_eq!(kinds(&completed), ["item/completed"]);
+-
+-        let _ = projector.project(&entry(
+-            6,
+-            "exe_1",
+-            1_500,
+-            &json!({"type": "result", "status": "completed", "ok": {"message": "done"}}),
+-        ));
+-        let _ = projector.project(&entry(7, "exe_2", 2_000, &json!({"type": "running"})));
++        assert_eq!(
++            card(step(None, status(6, "running"))),
++            want("exe_1", "subagent-1", "inProgress")
++        );
++        step(Some("exe_1"), json!({"type":"result","status":"completed"}));
+         assert!(
+-            projector
+-                .project(&entry(8, "sub_turn_1", 2_100, &sub_call))
+-                .is_empty()
++            step(None, status(6, "completed")).is_empty(),
++            "late event after the turn"
++        );
++        step(Some("exe_2"), json!({"type":"running"}));
++        assert!(
++            step(None, status(6, "closed")).is_empty(),
++            "late terminal in the next turn"
++        );
++        assert_eq!(
++            card(step(None, status(7, "running"))),
++            want("exe_2", "subagent-1", "inProgress")
+         );
+     }
+ 
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 4bf5ba2d..1fcd4ceb 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -3161,6 +3161,16 @@ pub(crate) mod tests {
+             .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+             .collect();
+ 
++        let child_statuses: Vec<_> = lines
++            .iter()
++            .map(|line| &line["params"]["item"])
++            .filter(|item| item["tool"] == "Subagent" && item["id"] == "subagent-1")
++            .filter_map(|item| item["status"].as_str())
++            .collect();
++        assert_eq!(child_statuses, ["inProgress", "completed"]);
++        assert!(!stream.contains("Compute 42 using centaur_execute"));
++        assert!(!stream.contains("return 42"));
++
+         let turn_completed_count = lines
+             .iter()
+             .filter(|line| line["method"] == "turn/completed")
+diff --git a/crates/centaur-brain/src/translate.rs b/crates/centaur-brain/src/translate.rs
+index c1d9fa6b..ee804252 100644
+--- a/crates/centaur-brain/src/translate.rs
++++ b/crates/centaur-brain/src/translate.rs
+@@ -34,6 +34,21 @@ struct ToolCall {
+     started_at_ms: u64,
+ }
+ 
++/// Subagent coordination tools; their payloads carry delegated prompts and results.
++pub(crate) fn is_coordination(tool: &Value) -> bool {
++    matches!(
++        tool.as_str(),
++        Some(
++            "spawn_agent"
++                | "send_agent_message"
++                | "list_agents"
++                | "wait_agent"
++                | "interrupt_agent"
++                | "close_agent"
++        )
++    )
++}
++
+ impl Turn {
+     /// Start a turn, returning it with its opening lines (`turn/started`,
+     /// preceded by `thread/started` when `announce_thread`).
+@@ -109,6 +124,8 @@ impl Turn {
+             // Native questions have their own durable, redacted public events.
+             // A generic tool item would copy raw arguments and answers into chat.
+             "tool.call" | "tool.result" if payload["tool"] == crate::user_input::NAME => {}
++            // Coordination calls contain delegated prompts and private child results.
++            "tool.call" | "tool.result" if is_coordination(&payload["tool"]) => {}
+             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
+             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
+             // Do not finish the turn on `run.completed` or `run.failed`: a
+@@ -275,7 +292,7 @@ impl Turn {
+     }
+ 
+     /// An `item/started` or `item/completed` notification line.
+-    fn item_notification(&self, method: &str, item: Value, at_ms: u64) -> String {
++    pub(crate) fn item_notification(&self, method: &str, item: Value, at_ms: u64) -> String {
+         let at = if method == "item/started" {
+             "startedAtMs"
+         } else {
+diff --git a/packages/rendering/src/codex-app-server.test.ts b/packages/rendering/src/codex-app-server.test.ts
+index e8b1dc36..6ecf6b42 100644
+--- a/packages/rendering/src/codex-app-server.test.ts
++++ b/packages/rendering/src/codex-app-server.test.ts
+@@ -1305,6 +1305,61 @@ describe('CodexAppServerRendererEventMapper retryable errors', () => {
+ })
+ 
+ describe('background agent task cards', () => {
++  it.each([true, false])('renders only safe Brain child transitions (summarizedTasks=%s)', async summarizedTasks => {
++    const child = (id: string, status: string) => ({
++      eventKind: 'session.output.line',
++      data: JSON.stringify({
++        method: status === 'inProgress' ? 'item/started' : 'item/completed',
++        params: {
++          threadId: 't', turnId: 'turn',
++          item: {
++            type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent', id, status,
++            arguments: { description: 'private prompt' }, contentItems: [{ text: 'private output' }]
++          }
++        }
++      })
++    })
++    const chunks = await collect(codexAppServerToChatSdkStream(toAsyncIterable([
++      child('subagent-private', 'inProgress'),
++      child('subagent-1', 'inProgress'),
++      child('subagent-1', 'inProgress'),
++      child('subagent-1', 'completed'),
++      { eventKind: 'session.activity_summary', data: { summary: 'Checking files' } },
++      child('subagent-2', 'inProgress'),
++      child('subagent-2', 'failed'),
++      child('subagent-2', 'failed'),
++      { eventKind: 'session.execution_completed', data: { result_text: 'Done.' } }
++    ]), { summarizedTasks }))
++    expect(chunks.filter(chunk => chunk.type === 'task_update' && chunk.id !== 'thinking')).toEqual([
++      { type: 'task_update', id: 'subagent-1', title: 'Subagent 1', status: 'in_progress' },
++      { type: 'task_update', id: 'subagent-1', title: 'Subagent 1', status: 'complete' },
++      { type: 'task_update', id: 'subagent-2', title: 'Subagent 2', status: 'in_progress' },
++      { type: 'task_update', id: 'subagent-2', title: 'Subagent 2', status: 'error' }
++    ])
++    expect(JSON.stringify(chunks)).not.toContain('private')
++    expect(chunks.filter(chunk => chunk.type === 'markdown_text')).toHaveLength(1)
++  })
++
++  it.each([
++    { eventKind: 'session.execution_cancelled', data: {} },
++    { type: 'turn.completed', turn: { status: 'interrupted' } }
++  ])('settles every open card as unfinished on Stop without adding text', stop => {
++    const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true, silentInterrupt: true })
++    const child = (id: string, type: string, status: string) =>
++      mapper.process({ type, item: { type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent', id, status } })
++    mapper.process({ eventKind: 'session.activity_summary', data: { summary: 'Checking files' } })
++    child('subagent-1', 'item.started', 'inProgress')
++    child('subagent-1', 'item.completed', 'completed')
++    child('subagent-2', 'item.started', 'inProgress')
++    // subagent-1 already settled as complete, so Stop does not touch it.
++    expect(mapper.process(stop)).toMatchObject([
++      { type: 'renderer.task.update', task: { id: 'thinking', title: 'Checking files', status: 'error' } },
++      { type: 'renderer.task.update', task: { id: 'subagent-2', title: 'Subagent 2', status: 'error' } },
++      { type: 'renderer.done', interrupted: true, answerMarkdown: '' }
++    ])
++    expect(child('subagent-2', 'item.completed', 'completed')).toEqual([])
++  })
++
+   it('tracks a Claude background agent from launch to its summary', () => {
+     const mapper = new CodexAppServerRendererEventMapper()
+     const item = {
+diff --git a/packages/rendering/src/codex-app-server.ts b/packages/rendering/src/codex-app-server.ts
+index 13e9ca71..99141aa0 100644
+--- a/packages/rendering/src/codex-app-server.ts
++++ b/packages/rendering/src/codex-app-server.ts
+@@ -40,6 +40,7 @@ type HarnessTask = {
+   details: RendererTaskBlock[]
+   output: RendererTaskBlock[]
+   commandIndex?: number
++  subagent?: boolean
+ }
+ 
+ type CodexMapperState = {
+@@ -216,6 +217,13 @@ export class CodexAppServerRendererEventMapper
+       if (eventContinuesTurn(event)) this.state.unphasedByItemId.clear()
+     }
+ 
++    // Brain child lifecycles are safe in summary mode. Never display tool payloads.
++    const child = brainSubagentTask(event)
++    if (child) {
++      this.state.taskByUseId.set(child.id, child)
++      this.emitActivitySummary(out)
++    }
++
+     if (!this.summarizedTasks) {
+       const structuredPlan = structuredPlanUpdate(event)
+       if (structuredPlan) {
+@@ -1079,6 +1087,22 @@ function fileChangeEvent(event: any): Record<string, any> | null {
+   return item
+ }
+ 
++function brainSubagentTask(event: any): HarnessTask | null {
++  if (event.type !== 'item.started' && event.type !== 'item.completed') return null
++  const item = event.item
++  if (item?.type !== 'dynamicToolCall' || item.namespace !== 'brain' || item.tool !== 'Subagent') return null
++  const id = item.id
++  if (typeof id !== 'string' || !/^subagent-[0-9]+$/.test(id)) return null
++  return {
++    id,
++    title: `Subagent ${id.slice('subagent-'.length)}`,
++    status: item.status === 'failed' || item.success === false ? 'error' : itemStatus(item, event.type),
++    details: [],
++    output: [],
++    subagent: true
++  }
++}
++
+ // Claude Code background subagents, projected by harness-server as
+ // `BackgroundAgent` dynamic tool items that stay in progress until the agent
+ // reports back.
+@@ -1188,7 +1212,8 @@ function setPlanTask(
+ function completeOpenTasks(state: CodexMapperState): void {
+   for (const [id, task] of state.taskByUseId) {
+     if (task.status !== 'in_progress' && task.status !== 'pending') continue
+-    state.taskByUseId.set(id, { ...task, status: 'complete' })
++    const status: RendererTaskStatus = state.interrupted ? 'error' : 'complete'
++    state.taskByUseId.set(id, { ...task, status })
+   }
+ }
+ 
+@@ -1260,6 +1285,8 @@ function holdLastFinishedTask(tasks: HarnessTask[]): HarnessTask[] {
+   for (let index = tasks.length - 1; index >= 0; index -= 1) {
+     const task = tasks[index]
+     if (!task) continue
++    // A child finishing is meaningful even while its parent is still working.
++    if (task.subagent) return tasks
+     if (task.status !== 'complete' && task.status !== 'error') continue
+     const held = [...tasks]
+     held[index] = { ...task, status: 'in_progress' }
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 855392d2..0bed93f1 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -4597,6 +4597,98 @@ describe('slackbotv2', () => {
+     expect(text).not.toContain(summary)
+   })
+ 
++  it('streams Brain subagent progress beside activity summaries in one timeline', async () => {
++    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
++    codexApi.autoRespond = false
++    const parent = await postUserMessage('Context')
++    const mention = await sendMessage(`<@${BOT_USER_ID}> investigate`, { threadTs: parent.ts })
++    expect(mention.response.status).toBe(200)
++    await waitFor(() => codexApi.streamCount === 1)
++    const key = threadKey(parent.ts)
++    const item = {
++      id: 'subagent-1', type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent',
++      arguments: {}, contentItems: null
++    }
++    codexApi.emitSessionEvent(key, 'session.activity_summary', { summary: 'Checking files' })
++    codexApi.emitOutputLine(key, JSON.stringify({
++      method: 'item/started', params: { item: { ...item, status: 'inProgress' } }
++    }))
++    await waitFor(() => slackApi.calls.some(call =>
++      streamChunks(call.body.chunks).some(chunk => chunk.id === item.id && chunk.status === 'in_progress')
++    ))
++    codexApi.emitOutputLine(key, JSON.stringify({
++      method: 'item/completed', params: { item: { ...item, status: 'completed', success: true } }
++    }))
++    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Investigation finished.' }))
++    await mention.finished()
++
++    expect(codexApi.executes).toHaveLength(1)
++    const transcripts = slackStreamTranscripts(slackApi.calls)
++    expect(transcripts).toHaveLength(1)
++    expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
++    const tasks = transcripts[0]!.chunks.filter(chunk => chunk.type === 'task_update')
++    expect(tasks.some(chunk => chunk.id === 'thinking')).toBe(true)
++    expect(tasks.filter(chunk => chunk.id === item.id)).toEqual([
++      { type: 'task_update', id: item.id, title: 'Subagent 1', status: 'in_progress' },
++      { type: 'task_update', id: item.id, title: 'Subagent 1', status: 'complete' }
++    ])
++    expect((await threadText(parent.ts)).match(/Investigation finished\./g)).toHaveLength(1)
++  })
++
++  it.each(['recovered', 'parent failed', 'stopped'] as const)(
++    'settles concurrent subagent cards in one message when the turn is %s',
++    async outcome => {
++      bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
++      codexApi.autoRespond = false
++      const parent = await postUserMessage('Context')
++      const mention = await sendMessage(`<@${BOT_USER_ID}> investigate`, { threadTs: parent.ts })
++      await waitFor(() => codexApi.streamCount === 1)
++      const key = threadKey(parent.ts)
++      const child = (number: number, status: 'inProgress' | 'completed' | 'failed') =>
++        codexApi.emitOutputLine(key, JSON.stringify({
++          method: status === 'inProgress' ? 'item/started' : 'item/completed',
++          params: { item: {
++            id: `subagent-${number}`, type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent',
++            arguments: {}, contentItems: null, status
++          } }
++        }))
++      codexApi.emitSessionEvent(key, 'session.activity_summary', { summary: 'Checking files' })
++      for (const number of [1, 2, 3]) child(number, 'inProgress')
++      child(2, 'completed')
++      child(1, 'failed')
++      if (outcome === 'recovered') {
++        child(3, 'completed')
++        codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'All checked.' }))
++      } else if (outcome === 'parent failed') {
++        codexApi.emitSessionEvent(key, 'session.execution_failed', { error: 'model unavailable' })
++      } else {
++        codexApi.emitOutputLine(key, JSON.stringify({
++          method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'interrupted' } }
++        }))
++      }
++      await mention.finished()
++
++      const transcripts = slackStreamTranscripts(slackApi.calls)
++      expect(transcripts).toHaveLength(1)
++      const settled = new Map(
++        transcripts[0]!.chunks
++          .filter(chunk => chunk.type === 'task_update')
++          .map(chunk => [chunk.id, [chunk.title, chunk.status]])
++      )
++      const open = outcome === 'recovered' ? 'complete' : 'error'
++      expect([...settled]).toEqual([
++        ['thinking', ['Checking files', open]],
++        ['subagent-1', ['Subagent 1', 'error']],
++        ['subagent-2', ['Subagent 2', 'complete']],
++        ['subagent-3', ['Subagent 3', open]]
++      ])
++      const text = await threadText(parent.ts)
++      expect(text.match(/All checked\./g) ?? []).toHaveLength(outcome === 'recovered' ? 1 : 0)
++      expect(text.match(/Execution failed: model unavailable/g) ?? []).toHaveLength(outcome === 'parent failed' ? 1 : 0)
++      expect(text).not.toContain('Execution interrupted')
++    }
++  )
++
+   it('updates a single compact task block with session activity summaries instead of raw reasoning or tool calls', async () => {
+     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
+     codexApi.autoRespond = false

@@ -215,7 +215,9 @@ fn agent_input_kind(seq: u64, event: &Value) -> Option<InputKind> {
                 fact: ActivityFact::high("commentary", one_line(text, 220)),
             })
         }
-        kind @ ("tool.call" | "tool.result") => {
+        kind @ ("tool.call" | "tool.result")
+            if !crate::translate::is_coordination(&payload["tool"]) =>
+        {
             let tool = one_line(
                 payload["tool"].as_str().unwrap_or("tool"),
                 MAX_TOOL_NAME_CHARS,
@@ -956,5 +958,30 @@ mod tests {
 
         drop(inputs_tx);
         handle.await.unwrap();
+    }
+
+    #[test]
+    fn subagent_coordination_is_not_an_activity_fact() {
+        let input = |kind: &str, tool: &str| {
+            ActivityInput::from_logged(
+                "s",
+                1,
+                Some("r"),
+                &json!({"source": "agent", "event": {"type": kind, "payload": {"tool": tool}}}),
+            )
+        };
+        for kind in ["tool.call", "tool.result"] {
+            for tool in [
+                "spawn_agent",
+                "send_agent_message",
+                "list_agents",
+                "wait_agent",
+                "interrupt_agent",
+                "close_agent",
+            ] {
+                assert!(input(kind, tool).is_none(), "{kind} {tool}");
+            }
+            assert!(input(kind, "centaur_execute").is_some());
+        }
     }
 }
