@@ -581,7 +581,23 @@ pub(crate) async fn authorize_api_client_session(
     }
     let key = thread_key.ok_or_else(denied)?;
     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
-        return Ok(None);
+        let create = route == "/api/session/{thread_key}" && method == Method::POST;
+        return match state.runtime()?.session(key).await {
+            Ok(session) => {
+                let Some(bound) = session.iron_control_principal.as_deref() else {
+                    return Err(ApiError::Forbidden(
+                        "the session has no principal attached to this API client".to_owned(),
+                    ));
+                };
+                let attached = client.principals(&state.console_db()?).await?;
+                select_principal(&attached, None, Some(bound))?;
+                Ok(None)
+            }
+            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        };
     }
     let create = match route {
         "/api/session/{thread_key}" => method == Method::POST,
@@ -854,7 +870,6 @@ async fn get_session_context(
 ) -> Result<Json<SessionContextResponse>, ApiError> {
     let runtime = state.runtime()?;
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
     SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let destination = thread_key.chat_destination();
     let platform = destination
@@ -991,9 +1006,6 @@ async fn execute_session(
         sanitize_requester_metadata(caller.class(), fields);
     }
     if let Some(Extension(client)) = api_client {
-        if client.owns_thread_key(&thread_key) {
-            admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
-        }
         metadata = Some(api_client_metadata(client.client_id(), metadata));
     }
     SessionTarget::from_thread_key(&thread_key)
@@ -1035,25 +1047,6 @@ async fn execute_session(
         reasoning,
         created: enqueued.created,
     }))
-}
-
-/// An API client may start a turn only while the session's principal is still
-/// attached to it.
-async fn admit_api_client_execution(
-    state: &AppState,
-    runtime: &SessionRuntime,
-    client: &ApiClientContext,
-    thread_key: &ThreadKey,
-) -> Result<(), ApiError> {
-    let session = runtime.session(thread_key).await?;
-    let Some(bound) = session.iron_control_principal.as_deref() else {
-        return Err(ApiError::Forbidden(
-            "the session has no principal attached to this API client".to_owned(),
-        ));
-    };
-    let attached = client.principals(&state.console_db()?).await?;
-    select_principal(&attached, None, Some(bound))?;
-    Ok(())
 }
 
 async fn get_active_slack_bots(
@@ -1255,12 +1248,10 @@ async fn interrupt_session_execution(
 
 async fn list_user_input_requests(
     State(state): State<AppState>,
-    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
     Ok(Json(
         json!({"requests": runtime.list_user_input_requests(&thread_key).await?}),
     ))
@@ -1268,12 +1259,10 @@ async fn list_user_input_requests(
 
 async fn get_user_input_request(
     State(state): State<AppState>,
-    Extension(caller): Extension<AuthenticatedCaller>,
     Path((raw_thread_key, request_id)): Path<(String, String)>,
 ) -> Result<Json<centaur_session_core::user_input::SessionUserInputRequest>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
     Ok(Json(
         runtime
             .get_user_input_request(&thread_key, &request_id)
@@ -1377,7 +1366,6 @@ async fn stream_events(
 ) -> Result<Response, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
     SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let after_event_id = query.after_event_id.unwrap_or(0);
     let access_ended = (caller.class() == CallerClass::ApiClient)
@@ -1464,15 +1452,15 @@ where
     )
 }
 
-async fn authorize_principal_session_read(
-    runtime: &SessionRuntime,
+pub(crate) async fn authorize_principal_session(
+    state: &AppState,
     caller: &AuthenticatedCaller,
     thread_key: &ThreadKey,
 ) -> Result<(), ApiError> {
     let Some(subject) = caller.principal_subject() else {
         return Ok(());
     };
-    let session = runtime.session(thread_key).await?;
+    let session = state.runtime()?.session(thread_key).await?;
     if principal_subject_owns_session(Some(subject), session.iron_control_principal.as_deref()) {
         return Ok(());
     }

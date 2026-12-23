@@ -28,6 +28,7 @@ use crate::AppState;
 /// the ordinary api-rs routes.
 const API_RS_PREFIXES: &[&str] = &[
     "/api/session",
+    "/api/sessions",
     "/api/sandboxes",
     "/api/hands",
     "/api/slack",
@@ -232,6 +233,7 @@ mod tests {
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-protected-resource/mcp",
             "/api/session/slack:1",
+            "/api/sessions",
             "/api/sandboxes/drain",
             "/api/hands/leases",
             "/api/slack/files",
@@ -253,6 +255,7 @@ mod tests {
             "/mcp",
             "/oauth/token",
             "/api/session/slack:1",
+            "/api/sessions",
             "/api/hands/leases/hls_test/touch",
             "/api/webhooks/hook",
             "/api/v1/api_keys",

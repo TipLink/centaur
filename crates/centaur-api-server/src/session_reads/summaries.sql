@@ -29,6 +29,7 @@ actors AS MATERIALIZED (
       -- Give the primary key an index range even with a parameterized prefix.
       AND thread_key >= 'api:' AND thread_key < 'apj'
       AND starts_with(thread_key,$2) AND thread_key<>$2
+      AND iron_control_principal = ANY($13)
       AND ($3 IS NULL OR thread_key=$3)
 ), owners AS MATERIALIZED (
     SELECT s.thread_key,s.channel,s.title,s.created_at,s.updated_at,s.harness_type,

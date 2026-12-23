@@ -2601,6 +2601,641 @@ mod tests {
         assert!(body.get("linear").is_none());
     }
 
+    #[tokio::test]
+    async fn principal_session_authorization_across_two_users_and_shared() {
+        use crate::auth::{SANDBOX_TOKEN_AUDIENCE, SANDBOX_TOKEN_ISSUER};
+        use crate::console::sandbox::SandboxJwtConfig;
+        use crate::console_session::ConsoleSessionConfig;
+        use centaur_console_db::oid;
+        use centaur_iron_control::{IronControlClient, SessionRegistrar};
+        use centaur_session_core::{HarnessType, ThreadKey};
+        use centaur_session_runtime::SessionRuntime;
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+
+        let Ok(session_url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            return;
+        };
+        let Ok(console_url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+            return;
+        };
+        let store = PgSessionStore::connect(&session_url).await.unwrap();
+        store
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        let pool = PgPool::connect(&console_url).await.unwrap();
+        let admin = centaur_console_db::system_user_id(&pool).await.unwrap();
+
+        let seed_principal_and_proxy =
+            |kind: &'static str, foreign_id: Option<String>, name: String, user_email: Option<String>| {
+                let pool = pool.clone();
+                async move {
+                    let console_user_id: Option<i64> = match user_email {
+                        Some(email) => Some(
+                            sqlx::query_scalar(
+                                "INSERT INTO users (email, status, created_at, updated_at)
+                                 VALUES ($1, 'active', now(), now()) RETURNING id",
+                            )
+                            .bind(&email)
+                            .fetch_one(&pool)
+                            .await
+                            .unwrap(),
+                        ),
+                        None => None,
+                    };
+                    let pid: i64 = sqlx::query_scalar(
+                        "INSERT INTO principals (kind, foreign_id, console_user_id, created_by_id, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, now(), now()) RETURNING id",
+                    )
+                    .bind(kind)
+                    .bind(&foreign_id)
+                    .bind(console_user_id)
+                    .bind(admin)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    let proxy_id: i64 = sqlx::query_scalar(
+                        "INSERT INTO proxies (name, bearer_token_hash, principal_id, created_at, updated_at)
+                         VALUES ($1, $2, $3, now(), now()) RETURNING id",
+                    )
+                    .bind(&name)
+                    .bind(format!("hash-{name}"))
+                    .bind(pid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    (oid("prn", pid), oid("prx", proxy_id), name)
+                }
+            };
+
+        let u = uuid::Uuid::new_v4();
+        let (prn_alpha, prx_alpha, sb_alpha) = seed_principal_and_proxy(
+            "user",
+            None,
+            format!("sb-alpha-{u}"),
+            Some(format!("alpha-{u}@example.org")),
+        )
+        .await;
+        let (prn_beta, prx_beta, sb_beta) = seed_principal_and_proxy(
+            "user",
+            None,
+            format!("sb-beta-{u}"),
+            Some(format!("beta-{u}@example.org")),
+        )
+        .await;
+        let (prn_shared, prx_shared, sb_shared) = seed_principal_and_proxy(
+            "slack_channel",
+            Some(format!("slack-chan-shared-{u}")),
+            format!("sb-shared-{u}"),
+            None,
+        )
+        .await;
+
+        let mint_sandbox = |prn: &str, prx: &str, sb: &str| {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            encode(
+                &Header::new(Algorithm::HS256),
+                &json!({
+                    "iss": SANDBOX_TOKEN_ISSUER,
+                    "aud": SANDBOX_TOKEN_AUDIENCE,
+                    "sub": prn,
+                    "sandbox_id": sb,
+                    "proxy_id": prx,
+                    "iat": now,
+                    "exp": now + 600,
+                    "capabilities": ["sessions.read", "sessions.write", "sessions.sandbox_release"],
+                }),
+                &EncodingKey::from_secret(b"test-jwt-secret").unwrap(),
+            )
+            .unwrap()
+        };
+
+        let tok_alpha = mint_sandbox(&prn_alpha, &prx_alpha, &sb_alpha);
+        let tok_beta = mint_sandbox(&prn_beta, &prx_beta, &sb_beta);
+        let tok_shared = mint_sandbox(&prn_shared, &prx_shared, &sb_shared);
+
+        let suffix_ts = u.as_u128() % 100000;
+        let key_alpha = ThreadKey::parse(format!("slack:T1:DALPHA:100.{suffix_ts}")).unwrap();
+        let key_beta = ThreadKey::parse(format!("slack:T1:DBETA:100.{suffix_ts}")).unwrap();
+        let key_shared = ThreadKey::parse(format!("slack:T1:CSHARED:100.{suffix_ts}")).unwrap();
+        for (key, owner) in [
+            (&key_alpha, &prn_alpha),
+            (&key_beta, &prn_beta),
+            (&key_shared, &prn_shared),
+        ] {
+            store
+                .create_or_get_session(key, &HarnessType::Codex, None, json!({}), Default::default())
+                .await
+                .unwrap();
+            store.set_iron_control_principal(key, Some(owner)).await.unwrap();
+        }
+
+        let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            registrar,
+        );
+        let console_cfg = ConsoleSessionConfig::from_settings(
+            Some("test-only-console-session-secret-000000000000000000000000000000000000000000000000"),
+            Some("https://console.example.test"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_sandbox_jwt(
+            SandboxJwtConfig::new("test-jwt-secret", SANDBOX_TOKEN_AUDIENCE, SANDBOX_TOKEN_ISSUER)
+                .unwrap(),
+        );
+        let app = build_router_with_app_state(
+            AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), test_auth())
+                .with_console_db(pool.clone())
+                .with_console_session(console_cfg),
+        );
+
+        let call = async |method: Method, uri: &str, token: &str, body: Option<Value>, host: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(h) = host {
+                b = b.header(header::HOST, h);
+            }
+            if body.is_some() {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+            }
+            let req = b
+                .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+                .unwrap();
+            app.clone().oneshot(req).await.unwrap().status()
+        };
+
+        // Owner and shared principal can read, stream, interrupt, and release their own sessions.
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_alpha}"), &tok_alpha, None, None).await, StatusCode::OK);
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_alpha}/events"), &tok_alpha, None, None).await, StatusCode::OK);
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_alpha}/user-input"), &tok_alpha, None, None).await, StatusCode::OK);
+        assert_ne!(call(Method::POST, &format!("/api/session/{key_alpha}/interrupt"), &tok_alpha, Some(json!({"reason": "stop"})), None).await, StatusCode::FORBIDDEN);
+        assert_ne!(call(Method::DELETE, &format!("/api/session/{key_alpha}/sandbox"), &tok_alpha, None, None).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_shared}"), &tok_shared, None, None).await, StatusCode::OK);
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_shared}/events"), &tok_shared, None, None).await, StatusCode::OK);
+
+        // Cross-user (beta -> alpha, alpha -> beta, alpha -> shared) denied on all session routes.
+        let msg = json!({"messages":[{"role":"user","parts":[{"type":"text","text":"hi"}]}]});
+        let exec = json!({"input_lines":["hi"]});
+        for (actor_tok, target_key, label) in [
+            (&tok_beta, &key_alpha, "beta->alpha"),
+            (&tok_alpha, &key_beta, "alpha->beta"),
+            (&tok_alpha, &key_shared, "alpha->shared"),
+        ] {
+            for (method, suffix, body) in [
+                (Method::GET, "", None),
+                (Method::GET, "/events", None),
+                (Method::GET, "/user-input", None),
+                (Method::POST, "", Some(json!({"harness_type": "codex"}))),
+                (Method::POST, "/messages", Some(msg.clone())),
+                (Method::POST, "/execute", Some(exec.clone())),
+                (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
+                (Method::DELETE, "/sandbox", None),
+            ] {
+                let status = call(method.clone(), &format!("/api/session/{target_key}{suffix}"), actor_tok, body, None).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "expected 403 for {label} {method} {suffix}, got {status}"
+                );
+            }
+        }
+
+        // Principal tokens cannot use ApiClient-only list or transcript endpoints on internal host.
+        assert_eq!(call(Method::GET, "/api/sessions?view=all_active", &tok_alpha, None, None).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_alpha}/transcript"), &tok_alpha, None, None).await, StatusCode::FORBIDDEN);
+
+        // Public Console host does not expose /api/sessions or /api/session/* (404 before auth).
+        assert_eq!(call(Method::GET, "/api/sessions?view=all_active", &tok_alpha, None, Some("console.example.test")).await, StatusCode::NOT_FOUND);
+        assert_eq!(call(Method::GET, &format!("/api/session/{key_alpha}"), &tok_alpha, None, Some("console.example.test")).await, StatusCode::NOT_FOUND);
+
+        // Principal token cannot create a nonexistent session.
+        assert_eq!(
+            call(Method::POST, &format!("/api/session/slack:T1:DNEW:999.{suffix_ts}"), &tok_alpha, Some(json!({"harness_type": "codex"})), None).await,
+            StatusCode::NOT_FOUND
+        );
+
+        sqlx::query("DELETE FROM sessions WHERE thread_key = ANY($1)")
+            .bind([key_alpha.as_str(), key_beta.as_str(), key_shared.as_str()])
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_client_session_authorization_shared_principal_slack_and_revocation() {
+        use crate::console_session::ConsoleSessionConfig;
+        use centaur_console_db::areas::admin::{ChannelPolicy, create_api_client};
+        use centaur_console_db::oid;
+        use centaur_iron_control::{IronControlClient, SessionRegistrar};
+        use centaur_session_core::{HarnessType, ThreadKey};
+        use centaur_session_runtime::SessionRuntime;
+        use futures_util::StreamExt;
+        use sha2::{Digest, Sha256};
+
+        let Ok(session_url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            return;
+        };
+        let Ok(console_url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+            return;
+        };
+        let store = PgSessionStore::connect(&session_url).await.unwrap();
+        store
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        let pool = PgPool::connect(&console_url).await.unwrap();
+        let admin = centaur_console_db::system_user_id(&pool).await.unwrap();
+        let u = uuid::Uuid::new_v4();
+
+        let seed_principal = |kind: &'static str, foreign_id: String| {
+            let pool = pool.clone();
+            async move {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO principals (kind, foreign_id, created_by_id, created_at, updated_at)
+                     VALUES ($1, $2, $3, now(), now()) RETURNING id",
+                )
+                .bind(kind)
+                .bind(&foreign_id)
+                .bind(admin)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                (id, oid("prn", id))
+            }
+        };
+
+        let (pid_shared_a, prn_shared_a) = seed_principal("workflow", format!("service-shared-a-{u}")).await;
+        let (pid_backup_a, prn_backup_a) = seed_principal("workflow", format!("service-backup-a-{u}")).await;
+        let (pid_shared_b, _prn_shared_b) = seed_principal("workflow", format!("service-shared-b-{u}")).await;
+
+        let chan_suffix = format!("{:06X}", (u.as_u128() % 0xFF_FFFF) as u32);
+        let allowed_chan = format!("C1{chan_suffix}");
+        let denied_chan = format!("C2{chan_suffix}");
+        let seed_channel = |cid: String, cname: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO principals (kind, foreign_id, slack_team_id, slack_channel_id, created_by_id, created_at, updated_at)
+                     VALUES ('slack_channel', 'slack-channel-t12345678-' || lower($1), 'T12345678', $1, $2, now(), now()) RETURNING id",
+                )
+                .bind(&cid)
+                .bind(admin)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO slack_bot_channels
+                     (team_id, channel_id, name, bot_user_id, private, active, archived, is_member, ext_shared, created_at, updated_at, last_seen_at)
+                     VALUES ('T12345678', $1, $2, 'UBOT', false, true, false, true, false, now(), now(), now())",
+                )
+                .bind(&cid)
+                .bind(cname)
+                .execute(&pool)
+                .await
+                .unwrap();
+                oid("prn", id)
+            }
+        };
+        let prn_chan_allowed = seed_channel(allowed_chan.clone(), "allowed-pub").await;
+        let prn_chan_denied = seed_channel(denied_chan.clone(), "denied-pub").await;
+
+        let scopes = vec!["sessions:read".to_owned(), "sessions:write".to_owned()];
+        let allowed_prefixes = vec![format!("slack:T12345678:{allowed_chan}:")];
+        let sec_a = format!("sec-a-{u}");
+        let sec_b = format!("sec-b-{u}");
+        let id_a = create_api_client(
+            &pool,
+            &format!("client-a-{u}"),
+            &scopes,
+            ChannelPolicy {
+                prefixes: Some(&allowed_prefixes),
+                joined: None,
+                roles: None,
+                ids: None,
+            },
+            admin,
+            &hex::encode(Sha256::digest(&sec_a)),
+            Some(pid_shared_a),
+        )
+        .await
+        .unwrap();
+        let id_b = create_api_client(
+            &pool,
+            &format!("client-b-{u}"),
+            &scopes,
+            ChannelPolicy::default(),
+            admin,
+            &hex::encode(Sha256::digest(&sec_b)),
+            Some(pid_shared_b),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO api_client_principals (api_client_id, principal_id, created_at, updated_at)
+             VALUES ($1, $2, now(), now())",
+        )
+        .bind(id_a)
+        .bind(pid_backup_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let client_a_id = oid("acl", id_a);
+        let client_b_id = oid("acl", id_b);
+
+        let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            registrar,
+        );
+        let console_cfg = ConsoleSessionConfig::from_settings(
+            Some("test-only-console-session-secret-000000000000000000000000000000000000000000000000"),
+            Some("https://console.example.test"),
+        )
+        .unwrap()
+        .unwrap();
+        let app = build_router_with_app_state(
+            AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), test_auth())
+                .with_console_db(pool.clone())
+                .with_console_session(console_cfg),
+        );
+
+        let mint_token = async |client_id: &str, secret: &str| {
+            let body = format!(
+                "grant_type=client_credentials&client_id={client_id}&client_secret={secret}&scope=sessions%3Aread+sessions%3Awrite"
+            );
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            v["access_token"].as_str().unwrap().to_owned()
+        };
+
+        let tok_a = mint_token(&client_a_id, &sec_a).await;
+        let tok_b = mint_token(&client_b_id, &sec_b).await;
+
+        let send = async |method: Method, uri: &str, token: &str, body: Option<Value>, host: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(h) = host {
+                b = b.header(header::HOST, h);
+            }
+            if body.is_some() {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+            }
+            let req = b
+                .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+                .unwrap();
+            app.clone().oneshot(req).await.unwrap()
+        };
+
+        let reader_email = format!("reader-{u}@example.org");
+        sqlx::query(
+            "INSERT INTO users (email, status, created_at, updated_at)
+             VALUES ($1, 'active', now(), now())",
+        )
+        .bind(&reader_email)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reader_q = urlencoding::encode(&reader_email);
+
+        // 1. Positive multi-principal & shared-principal coverage: default principal selection,
+        // explicit secondary principal selection, unattached principal rejection, cursor pagination
+        // on view=my, read, transcript, stream, write, interrupt, and sandbox release.
+        let key_a = format!("api:{client_a_id}:t1");
+        let resp = send(
+            Method::POST,
+            &format!("/api/session/{key_a}"),
+            &tok_a,
+            Some(json!({
+                "harness_type": "codex",
+                "metadata": {"owner_email": reader_email},
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "default principal selection should succeed");
+        let created_a: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(
+            created_a["iron_control_principal"].as_str(),
+            Some(prn_shared_a.as_str()),
+            "default principal should bind session to client default principal: {created_a}"
+        );
+
+        let key_a_backup = format!("api:{client_a_id}:t2");
+        let resp_backup = send(
+            Method::POST,
+            &format!("/api/session/{key_a_backup}"),
+            &tok_a,
+            Some(json!({
+                "harness_type": "codex",
+                "principal": prn_backup_a,
+                "metadata": {"owner_email": reader_email},
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(resp_backup.status(), StatusCode::OK, "explicit attached principal selection should succeed");
+
+        let resp_unattached = send(
+            Method::POST,
+            &format!("/api/session/api:{client_a_id}:t-unattached"),
+            &tok_a,
+            Some(json!({
+                "harness_type": "codex",
+                "principal": oid("prn", pid_shared_b),
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(resp_unattached.status(), StatusCode::FORBIDDEN, "unattached principal must be rejected");
+
+        // Paginated view=my traversal (limit=1 + next_cursor) returns both native sessions.
+        let page1 = send(Method::GET, &format!("/api/sessions?view=my&user_email={reader_q}&limit=1"), &tok_a, None, None).await;
+        assert_eq!(page1.status(), StatusCode::OK);
+        let page1_json: Value = serde_json::from_slice(&to_bytes(page1.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let p1_rows = page1_json["sessions"].as_array().unwrap();
+        assert_eq!(p1_rows.len(), 1, "limit=1 must return one session: {page1_json}");
+        let cursor = page1_json["next_cursor"].as_str().expect("expected next_cursor on paginated view=my");
+        let page2 = send(
+            Method::GET,
+            &format!("/api/sessions?view=my&user_email={reader_q}&limit=1&cursor={}", urlencoding::encode(cursor)),
+            &tok_a,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(page2.status(), StatusCode::OK);
+        let page2_json: Value = serde_json::from_slice(&to_bytes(page2.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let paged_keys: Vec<&str> = p1_rows
+            .iter()
+            .chain(page2_json["sessions"].as_array().unwrap().iter())
+            .filter_map(|s| s["thread_key"].as_str())
+            .collect();
+        assert!(paged_keys.contains(&key_a.as_str()), "default-principal native session missing from paginated view=my: {paged_keys:?}");
+        assert!(paged_keys.contains(&key_a_backup.as_str()), "secondary-principal native session missing from paginated view=my: {paged_keys:?}");
+
+        assert_eq!(send(Method::GET, &format!("/api/session/{key_a}"), &tok_a, None, None).await.status(), StatusCode::OK);
+        assert_eq!(send(Method::GET, &format!("/api/session/{key_a}/transcript"), &tok_a, None, None).await.status(), StatusCode::OK);
+        assert_eq!(send(Method::GET, &format!("/api/session/{key_a}/user-input"), &tok_a, None, None).await.status(), StatusCode::OK);
+        let msg = json!({"messages":[{"role":"user","parts":[{"type":"text","text":"hello"}]}]});
+        assert_ne!(send(Method::POST, &format!("/api/session/{key_a}/messages"), &tok_a, Some(msg.clone()), None).await.status(), StatusCode::FORBIDDEN);
+        assert_ne!(send(Method::POST, &format!("/api/session/{key_a}/interrupt"), &tok_a, Some(json!({"reason": "stop"})), None).await.status(), StatusCode::FORBIDDEN);
+        assert_ne!(send(Method::DELETE, &format!("/api/session/{key_a}/sandbox"), &tok_a, None, None).await.status(), StatusCode::FORBIDDEN);
+
+        // 2. Host routing: public Console host returns 404 on /api/sessions & /api/session/* even with valid ApiClient bearer.
+        assert_eq!(send(Method::GET, "/api/sessions?view=all_active", &tok_a, None, Some("console.example.test")).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(send(Method::GET, &format!("/api/session/{key_a}"), &tok_a, None, Some("console.example.test")).await.status(), StatusCode::NOT_FOUND);
+
+        // 3. Positive & negative Slack channel permission coverage.
+        let slack_allowed = format!("slack:T12345678:{allowed_chan}:1700000001.000100");
+        let slack_denied = format!("slack:T12345678:{denied_chan}:1700000001.000200");
+        for (sk, prn) in [(&slack_allowed, &prn_chan_allowed), (&slack_denied, &prn_chan_denied)] {
+            let tk = ThreadKey::parse(sk).unwrap();
+            store
+                .create_or_get_session(&tk, &HarnessType::Codex, None, json!({}), Default::default())
+                .await
+                .unwrap();
+            store.set_iron_control_principal(&tk, Some(prn)).await.unwrap();
+        }
+        let list_all = send(Method::GET, "/api/sessions?view=all_active", &tok_a, None, None).await;
+        assert_eq!(list_all.status(), StatusCode::OK);
+        let list_all_json: Value = serde_json::from_slice(&to_bytes(list_all.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let all_keys: Vec<&str> = list_all_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["thread_key"].as_str())
+            .collect();
+        assert!(all_keys.contains(&slack_allowed.as_str()), "allowed Slack channel missing: {all_keys:?}");
+        assert!(!all_keys.contains(&slack_denied.as_str()), "ungranted Slack channel leaked: {all_keys:?}");
+
+        assert_eq!(send(Method::GET, &format!("/api/session/{slack_allowed}"), &tok_a, None, None).await.status(), StatusCode::OK);
+        assert_eq!(send(Method::GET, &format!("/api/session/{slack_allowed}/transcript"), &tok_a, None, None).await.status(), StatusCode::OK);
+        assert_eq!(send(Method::GET, &format!("/api/session/{slack_allowed}/events"), &tok_a, None, None).await.status(), StatusCode::OK);
+        assert_eq!(send(Method::POST, &format!("/api/session/{slack_allowed}"), &tok_a, Some(json!({"harness_type": "codex"})), None).await.status(), StatusCode::OK);
+        assert_ne!(send(Method::POST, &format!("/api/session/{slack_allowed}/messages"), &tok_a, Some(msg.clone()), None).await.status(), StatusCode::FORBIDDEN);
+        assert_ne!(send(Method::POST, &format!("/api/session/{slack_allowed}/interrupt"), &tok_a, Some(json!({"reason": "stop"})), None).await.status(), StatusCode::FORBIDDEN);
+
+        for (method, suffix, body) in [
+            (Method::GET, "", None),
+            (Method::GET, "/transcript", None),
+            (Method::GET, "/events", None),
+            (Method::POST, "", Some(json!({"harness_type": "codex"}))),
+            (Method::POST, "/messages", Some(msg.clone())),
+            (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
+        ] {
+            assert_eq!(
+                send(method, &format!("/api/session/{slack_denied}{suffix}"), &tok_a, body, None).await.status(),
+                StatusCode::FORBIDDEN,
+                "ungranted Slack channel must be denied on {suffix}"
+            );
+        }
+
+        // 4. Cross-client isolation: client_b cannot see or touch client_a's native session.
+        assert_eq!(send(Method::GET, &format!("/api/session/{key_a}"), &tok_b, None, None).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(send(Method::POST, &format!("/api/session/{key_a}/messages"), &tok_b, Some(msg.clone()), None).await.status(), StatusCode::FORBIDDEN);
+        let list_b = send(Method::GET, &format!("/api/sessions?view=my&user_email={reader_q}"), &tok_b, None, None).await;
+        assert_eq!(list_b.status(), StatusCode::OK);
+        let list_b_json: Value = serde_json::from_slice(&to_bytes(list_b.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(!list_b_json["sessions"].as_array().unwrap().iter().any(|s| s["thread_key"] == key_a));
+
+        // 5. Open SSE stream on client_a's native session, then detach prn_shared_a -> live revocation!
+        let sse_resp = send(Method::GET, &format!("/api/session/{key_a}/events"), &tok_a, None, None).await;
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut stream = sse_resp.into_body().into_data_stream();
+
+        sqlx::query("DELETE FROM api_client_principals WHERE api_client_id = $1 AND principal_id = $2")
+            .bind(id_a)
+            .bind(pid_shared_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut saw_stream_error = false;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        if String::from_utf8_lossy(&bytes).contains("session.stream_error") {
+                            saw_stream_error = true;
+                        }
+                    }
+                    Err(_) => {
+                        saw_stream_error = true;
+                        break;
+                    }
+                }
+            }
+            saw_stream_error
+        })
+        .await
+        .expect("detached principal did not terminate open api:* SSE stream");
+        assert!(ended, "open api:* SSE stream must emit session.stream_error and terminate on principal detach");
+
+        // All subsequent calls on the detached session are denied (and no 409 PrincipalConflict leak).
+        for (method, suffix, body) in [
+            (Method::GET, "", None),
+            (Method::GET, "/transcript", None),
+            (Method::GET, "/events", None),
+            (Method::GET, "/user-input", None),
+            (Method::POST, "", Some(json!({"harness_type": "codex", "principal": prn_backup_a}))),
+            (Method::POST, "/messages", Some(msg)),
+            (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
+            (Method::DELETE, "/sandbox", None),
+        ] {
+            let status = send(method.clone(), &format!("/api/session/{key_a}{suffix}"), &tok_a, body, None).await.status();
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "detached principal must be 403 on {method} {suffix}, got {status}"
+            );
+        }
+
+        let list_after = send(Method::GET, &format!("/api/sessions?view=my&user_email={reader_q}"), &tok_a, None, None).await;
+        assert_eq!(list_after.status(), StatusCode::OK);
+        let list_after_json: Value = serde_json::from_slice(&to_bytes(list_after.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(
+            !list_after_json["sessions"].as_array().unwrap().iter().any(|s| s["thread_key"] == key_a),
+            "detached native session must be filtered from GET /api/sessions: {list_after_json}"
+        );
+        // Remaining attached principal session stays accessible and listed.
+        assert!(
+            list_after_json["sessions"].as_array().unwrap().iter().any(|s| s["thread_key"] == key_a_backup),
+            "still-attached secondary principal session must remain listed: {list_after_json}"
+        );
+        assert_eq!(
+            send(Method::GET, &format!("/api/session/{key_a_backup}"), &tok_a, None, None).await.status(),
+            StatusCode::OK
+        );
+
+        sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = 'T12345678' AND channel_id = ANY($1)")
+            .bind([allowed_chan.as_str(), denied_chan.as_str()])
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sessions WHERE thread_key = ANY($1)")
+            .bind([key_a.as_str(), key_a_backup.as_str(), slack_allowed.as_str(), slack_denied.as_str()])
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+
     #[derive(Default)]
     pub(super) struct TestBackend {
         next_id: AtomicU64,

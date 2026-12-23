@@ -160,11 +160,13 @@ macro_rules! with_brain {
     };
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn summaries(
     conn: &mut PgConnection,
     user: &SessionReader,
     client: &ApiClientContext,
     channels: &[ChannelPrincipal],
+    attached_principals: &[String],
     key: Option<&str>,
     query: &ListQuery,
     limit: u32,
@@ -218,6 +220,7 @@ async fn summaries(
     .bind(date)
     .bind(after)
     .bind(i64::from(limit))
+    .bind(attached_principals)
     .fetch_all(conn)
     .await?
     .into_iter()
@@ -239,13 +242,21 @@ pub(crate) async fn list(
     {
         return Err(invalid());
     }
-    let channels = client.channels(&state.console_db()?, None).await?;
+    let console_db = state.console_db()?;
+    let channels = client.channels(&console_db, None).await?;
+    let attached_principals: Vec<String> = client
+        .principals(&console_db)
+        .await?
+        .into_iter()
+        .map(|p| oid("prn", p.principal_id))
+        .collect();
     let user = reader(&state, query.user_email.as_deref(), &channels).await?;
     let mut rows = summaries(
         &mut *state.pool()?.acquire().await?,
         &user,
         &client,
         &channels,
+        &attached_principals,
         None,
         &query,
         limit + 1,
@@ -283,6 +294,16 @@ pub(crate) async fn transcript(
         return Err(invalid());
     }
     let channels = channel.map(|Extension(c)| c);
+    let attached_principals: Vec<String> = if channels.is_none() {
+        client
+            .principals(&state.console_db()?)
+            .await?
+            .into_iter()
+            .map(|p| oid("prn", p.principal_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let user = reader(&state, query.user_email.as_deref(), channels.as_slice()).await?;
     let filter = ListQuery {
         view: "single".into(),
@@ -300,6 +321,7 @@ pub(crate) async fn transcript(
         &user,
         &client,
         channels.as_slice(),
+        &attached_principals,
         Some(&key),
         &filter,
         1,
