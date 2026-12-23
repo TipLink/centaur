@@ -10,9 +10,10 @@
 //! poll. Dropping the tool's future (a cancelled turn) aborts the task.
 
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -158,15 +159,39 @@ pub fn effects() -> Effects {
         .declare("update_up_next", EffectClass::None)
 }
 
-/// One per Codex thread. Move the guard into the spawned task so a cancelled
-/// wait releases its slot only when the local task has actually stopped.
-pub(super) type ExecutionLock = Arc<tokio::sync::Mutex<crate::images::View>>;
+type Slot = Arc<tokio::sync::Mutex<crate::images::View>>;
 
+/// One per Codex thread, with a slot for each nanocode session in it.
+/// Subagents share the thread's tools and model client, but run on their own:
+/// one session's cell must not hold up another's, nor its images replace them.
+#[derive(Clone, Default)]
+pub(super) struct ExecutionLock(Arc<Mutex<HashMap<String, Slot>>>);
+
+impl ExecutionLock {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn slot(&self, session_id: &str) -> Slot {
+        Arc::clone(self.slots().entry(session_id.to_owned()).or_default())
+    }
+
+    /// Forget the sessions' images, except where a call holds or awaits a slot.
+    pub(super) fn clear(&self) {
+        self.slots().retain(|_, slot| Arc::strong_count(slot) > 1);
+    }
+}
+
+/// Move the guard into the spawned task so a cancelled wait releases its slot
+/// only when the local task has actually stopped.
 pub(super) async fn acquire(
     lock: &Option<ExecutionLock>,
+    session_id: &str,
 ) -> Option<tokio::sync::OwnedMutexGuard<crate::images::View>> {
     match lock {
-        Some(lock) => Some(lock.clone().lock_owned().await),
+        Some(lock) => Some(lock.slot(session_id).lock_owned().await),
         None => None,
     }
 }
@@ -685,7 +710,7 @@ impl Tool for CentaurTool {
         let call_id = context.call_id().to_owned();
         let args = input.decode_json::<Value>();
         Box::pin(async move {
-            let slot = acquire(&self.execution).await;
+            let slot = acquire(&self.execution, context.session_id()).await;
             // Read here, on nanocode's executor, where the session log lives.
             let running = match self.log.running().await {
                 Ok(Some(running)) => running,
@@ -781,7 +806,6 @@ pub(crate) mod tests {
         routing::post,
     };
     use serde_json::json;
-    use std::sync::Mutex;
 
     /// What a mock server saw: path, authorization, body.
     pub(crate) type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
@@ -868,12 +892,13 @@ pub(crate) mod tests {
             crate::hands::Hands::new("http://localhost", tokio::runtime::Handle::current())
                 .unwrap(),
         );
-        let slot = Arc::new(tokio::sync::Mutex::new(None));
+        let execution = ExecutionLock::default();
+        let slot = execution.slot("one");
         let active = slot.lock().await;
-        let tools = code.tools("one", &turns, None, None, false, Some(&slot));
+        let tools = code.tools("one", &turns, None, None, false, Some(&execution));
         let checkout = hands
             .thread("one", Arc::clone(&turns))
-            .tool(Some(slot.clone()));
+            .tool(Some(execution.clone()));
         let input = || ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
         let context = ToolContext::new("codex", "one", "call", &[], usize::MAX);
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -887,12 +912,29 @@ pub(crate) mod tests {
             );
         }
         let cell = tools.iter().find(|t| t.kind() == Kind::Execute).unwrap();
+        // A subagent's calls do not wait for its parent's, nor the reverse.
+        let subagent = ToolContext::new("codex", "two", "call", &[], usize::MAX);
+        for tool in [cell as &dyn Tool, &checkout] {
+            assert!(
+                tool.execute(input(), subagent)
+                    .as_mut()
+                    .poll(&mut cx)
+                    .is_ready()
+            );
+        }
         let mut next = cell.execute(input(), context);
         drop(cancelled);
         assert!(next.as_mut().poll(&mut cx).is_pending());
         drop(active);
         assert!(next.as_mut().poll(&mut cx).is_ready());
         assert!(slot.try_lock().is_ok());
+
+        // Going idle forgets free slots and keeps those a call still uses.
+        execution.clear();
+        assert!(Arc::ptr_eq(&slot, &execution.slot("one")));
+        drop(slot);
+        execution.clear();
+        assert!(execution.slots().is_empty());
     }
 
     #[tokio::test]

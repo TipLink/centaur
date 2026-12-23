@@ -80,6 +80,9 @@ const MAX_LOG_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 /// One call record's error.
 const MAX_CALL_ERROR_BYTES: usize = 4 * 1024;
+/// Explains the TypeError from using `tools.hand` in a cell without a hand.
+const NO_HAND_HINT: &str = "\nNo hand is attached to this cell, so `tools.hand` is undefined. \
+    Call `centaur_hand_checkout` first if you have it. Cells with `credentials: \"bot\"` never get a hand.";
 
 /// Set in Code Mode sandboxes: Console's base URL, behind the principal's
 /// iron-proxy, which injects the sandbox token Console authenticates.
@@ -475,7 +478,15 @@ impl Engine {
             ))),
         }
         .and_then(parse_result);
-        let response = response(&cell, started, outcome);
+        let mut response = response(&cell, started, outcome);
+        if cell.hand.is_none()
+            && request.code.contains("tools.hand")
+            && let Some(error) = &mut response.error
+            && error.tool.is_none()
+            && error.message.contains(" of undefined")
+        {
+            error.message.push_str(NO_HAND_HINT);
+        }
         if let Some(parent) = &request.trace {
             self.trace_cell(parent, &cell, started, &response);
         }
@@ -3955,7 +3966,17 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             None,
         )
         .await;
-        assert!(!missing_call.ok);
+        let error = missing_call.error.unwrap().message;
+        assert!(error.contains("'exec_command' of undefined"), "{error}");
+        assert!(error.ends_with(NO_HAND_HINT), "{error}");
+        // Other failures are not blamed on the hand.
+        for code in [
+            "return undefined.x;",
+            "tools.hand; throw new Error('boom');",
+        ] {
+            let error = exec(&engine, code, None).await.error.unwrap().message;
+            assert!(!error.contains(NO_HAND_HINT), "{error}");
+        }
 
         // Fake hand HTTP server checking bearer auth and echoing input.
         let expected_token = "hand-secret-bearer";

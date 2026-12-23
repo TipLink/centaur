@@ -537,7 +537,7 @@ struct ActiveSession {
     initial: Mutex<InitialSettings>,
     store: SessionStore,
     inbox: TurnInbox<ThreadLog>,
-    image_view: Option<codemode::ExecutionLock>,
+    execution: Option<codemode::ExecutionLock>,
     tracer: Option<Arc<otel::ThreadTracer>>,
     /// Kept alive for the inbox's lifetime.
     _runtime: Nanocode,
@@ -1083,7 +1083,7 @@ impl Brain {
         let execution = session_model
             .as_codex()
             .is_some()
-            .then(|| Arc::new(tokio::sync::Mutex::new(None)));
+            .then(codemode::ExecutionLock::default);
         let hands = self
             .hands
             .as_ref()
@@ -1108,11 +1108,9 @@ impl Brain {
             tools = tools.tool(tool);
         }
         let mut model_client = self.openai.default.clone();
-        let mut image_view = None;
         if let Some(client) = images {
             let slot = execution.clone().ok_or("Astra requires a Codex thread")?;
-            image_view = Some(slot.clone());
-            model_client = subscription_model(client.clone(), image_view.clone())?;
+            model_client = subscription_model(client.clone(), Some(slot.clone()))?;
             tools = tools.tool(crate::images::Generate {
                 turns,
                 execution: slot,
@@ -1120,7 +1118,7 @@ impl Brain {
             });
         }
         if let Some(hands) = &hands {
-            tools = tools.tool(hands.tool(execution));
+            tools = tools.tool(hands.tool(execution.clone()));
         }
         if questions_enabled {
             tools = tools.tool(questions.tool(nanocode_session_id));
@@ -1225,7 +1223,7 @@ impl Brain {
             initial: Mutex::new(initial),
             store,
             inbox,
-            image_view,
+            execution,
             tracer,
             _runtime: runtime,
         })
@@ -1427,8 +1425,8 @@ impl Brain {
             )
             .await?;
         thread.set_active_session(Arc::new(next_active));
-        if let Some(slot) = &active.image_view {
-            *slot.lock().await = None;
+        if let Some(execution) = &active.execution {
+            execution.clear();
         }
         let _ = active.inbox.shutdown().await;
         info!(
@@ -1894,8 +1892,8 @@ impl Thread {
                     }
                 }
             }
-            if let Some(slot) = &thread.active_session().image_view {
-                *slot.lock().await = None;
+            if let Some(execution) = &thread.active_session().execution {
+                execution.clear();
             }
             thread.driving.store(false, Ordering::Release);
             // A turn submitted between the last check and the flag reset.
@@ -2596,13 +2594,19 @@ impl http::Layer for CodexProxy {
         {
             return Box::pin(async { Err(http::Error::new("invalid subscription proxy request")) });
         }
+        // The SDK names the requesting session here as it does in `ToolContext`.
+        // `session-id` is the root's, even for a subagent.
+        let slot = self.image_view.as_ref().and_then(|view| {
+            let session = request.headers.get("thread-id")?;
+            Some(view.slot(std::str::from_utf8(session.as_bytes()).ok()?))
+        });
         if !request
             .headers
             .get("x-openai-internal-codex-responses-lite")
             .is_some_and(|value| value.as_bytes() == b"true")
         {
             return Box::pin(async move {
-                if let Some(slot) = &self.image_view {
+                if let Some(slot) = slot {
                     *slot.lock().await = None;
                 }
                 next.send(request).await
@@ -2620,7 +2624,7 @@ impl http::Layer for CodexProxy {
                 _ => return Err(http::Error::new("unexpected Responses Lite encoding")),
             };
             let body = request.body.collect().await?;
-            let capture = self.image_view.is_some();
+            let capture = slot.is_some();
             let (converted, view) = nanocode::platform::spawn_blocking(move || {
                 let mut view = None;
                 let converted = astra_body(&body, compressed, capture.then_some(&mut view))?;
@@ -2629,7 +2633,7 @@ impl http::Layer for CodexProxy {
             .await
             .map_err(|_| http::Error::new("Responses Lite encoding interrupted"))?
             .map_err(|_| http::Error::new("invalid Responses Lite request"))?;
-            if let Some(slot) = &self.image_view {
+            if let Some(slot) = slot {
                 *slot.lock().await = view;
             }
             if let Some(body) = converted {
@@ -3308,6 +3312,60 @@ mod tests {
         assert_ne!(send(wrong).await, "reached proxy");
     }
 
+    /// A subagent's running cell must not hold up its parent's model request,
+    /// and neither session's request may replace the other's images.
+    #[tokio::test]
+    async fn codex_proxy_keeps_each_sessions_images_apart() {
+        use nanocode::http::{self, Layer};
+        struct Accept;
+        impl http::Sender for Accept {
+            fn send(
+                &self,
+                _: http::Request,
+            ) -> http::BoxFuture<'_, Result<http::Response, http::Error>> {
+                Box::pin(async { Err(http::Error::new("sent")) })
+            }
+        }
+        let execution = codemode::ExecutionLock::default();
+        let proxy = CodexProxy {
+            image_view: Some(execution.clone()),
+        };
+        let send = async |thread: &str, content: Value| {
+            let mut request = http::Request {
+                url: "https://chatgpt.com/backend-api/codex/responses".into(),
+                method: nanocode_http::Method::POST,
+                headers: Default::default(),
+                body: serde_json::to_vec(&json!({
+                    "model": "gpt-6.3-astra", "store": false,
+                    "input": [{"type": "message", "role": "user", "content": content}]
+                }))
+                .unwrap()
+                .into(),
+            };
+            for (name, value) in [
+                ("session-id", "parent"),
+                ("thread-id", thread),
+                ("x-openai-internal-codex-responses-lite", "true"),
+            ] {
+                request.headers.insert(name, value.parse().unwrap());
+            }
+            let sent = proxy.send(request, http::Next::new(&Accept));
+            let error = tokio::time::timeout(Duration::from_secs(5), sent)
+                .await
+                .expect("the request waited for another session")
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "sent");
+        };
+        let running = execution.slot("child").lock_owned().await;
+        let image = json!([{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]);
+        send("parent", image).await;
+        drop(running);
+        send("child", json!([{"type": "input_text", "text": "hi"}])).await;
+        assert!(execution.slot("parent").lock().await.is_some());
+        assert!(execution.slot("child").lock().await.is_none());
+    }
+
     #[tokio::test]
     async fn subscription_proxy_messages_request() {
         use axum::{Router, extract::Request, http::StatusCode, routing::post};
@@ -3567,6 +3625,102 @@ mod tests {
             has_legacy_log: false,
             _tempdir: None,
         }
+    }
+
+    /// `ExecutionLock` pairs a tool call with the model request that made it by
+    /// session, so nanocode must name sessions alike in both, subagents included.
+    #[test]
+    fn nanocode_names_each_session_alike_in_tool_calls_and_requests() {
+        use nanocode::tool_contract::{
+            Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
+        };
+        type Names = Arc<Mutex<Vec<String>>>;
+        struct Probe(Names);
+        impl Tool for Probe {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition::function("centaur_execute", "", json!({"type": "object"}))
+            }
+            fn execute<'a, 'b, 'f>(
+                &'a self,
+                _: ToolInput,
+                context: ToolContext<'b>,
+            ) -> ToolCallFuture<'f, ToolResult>
+            where
+                'a: 'f,
+                'b: 'f,
+                Self: 'f,
+            {
+                self.0.lock().unwrap().push(context.session_id().into());
+                Box::pin(async { Ok(ToolOutput::text("ok")) })
+            }
+        }
+        struct Record(CodexHost, Names);
+        impl HostTransport for Record {
+            fn connect<'a>(
+                &'a self,
+                request: HostConnectRequest<'a>,
+            ) -> HostFuture<'a, Result<ConnectedHost, HostError>> {
+                self.0.connect(request)
+            }
+            fn http_body<'a>(
+                &'a self,
+                request: HostConnectRequest<'a>,
+                body: nanocode_http::layer::RequestBody,
+            ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+                let headers = request.http_headers().unwrap();
+                let name = headers["thread-id"].to_str().unwrap().to_owned();
+                self.1.lock().unwrap().push(name);
+                self.0.http_body(request, body)
+            }
+            fn sleep<'a>(&'a self, id: &'a str, duration: Duration) -> HostFuture<'a, ()> {
+                self.0.sleep(id, duration)
+            }
+        }
+
+        let server = tokio::runtime::Runtime::new().unwrap();
+        let (url, _) = server.block_on(crate::server::tests::model_server(None));
+        run_on_executor(async {
+            let (calls, requests) = (Names::default(), Names::default());
+            let client = OpenAi::builder("test")
+                .api_base_url(&url)
+                .host_transport(Record(
+                    CodexHost {
+                        client: nanocode_http::client(),
+                        proxy: None,
+                    },
+                    Arc::clone(&requests),
+                ))
+                .transport(nanocode::oai::transport::ResponsesTransport::Https)
+                .websocket_warmup(false)
+                .build()
+                .unwrap();
+            let tools = Tools::builder()
+                .without_defaults()
+                .exposure(ToolExposure::DirectOnly)
+                .tool(Probe(Arc::clone(&calls)));
+            let runtime = Nanocode::builder()
+                .openai(CodexHarness::new(client))
+                .tools(tools.build().unwrap())
+                .without_cua()
+                .runner_management(false)
+                .build_async()
+                .await
+                .unwrap();
+            let (parent, _parent_events) = runtime
+                .spawn()
+                .harness_model(parse_model("luna").unwrap())
+                .build()
+                .await
+                .unwrap();
+            let (child, _child_events) = parent.spawn().await.unwrap();
+            for agent in [&parent, &child] {
+                agent.prompt("go").await.unwrap().result().await.unwrap();
+            }
+            let (parent, child) = (parent.session_id(), child.session_id());
+            assert_ne!(parent, child);
+            assert_eq!(*calls.lock().unwrap(), [parent, child]);
+            assert_eq!(*requests.lock().unwrap(), [parent, parent, child, child]);
+        });
     }
 
     #[test]

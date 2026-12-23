@@ -136,7 +136,7 @@ A cell is the body of an async function; its return value is the result.
 | Global | Meaning |
 |---|---|
 | `tools.<connector>.<fn>(args)` | Call a connector function; the runtime passes `ctx`. |
-| `tools.hand.<name>(args)` | When a leased hand is attached to the cell, call a tool on that hand (`exec_command`, `write_stdin`, `apply_patch`, etc.) and receive `{success, output}`. Absent when no hand is attached. |
+| `tools.hand.<name>(args)` | When a leased hand is attached to the cell, call a tool on that hand (`exec_command`, `write_stdin`, `apply_patch`, etc.) and receive `{success, output}`. Absent when no hand is attached; a cell that fails by using it anyway is told so. |
 | `context` | The calling context (sandbox context file, or Console permissions in Code Mode), as connectors see it in `ctx.context`; `null` when there is none. |
 | `console.log`, `setTimeout`, `sleep`, `TextEncoder`/`TextDecoder`, `atob`/`btoa` | As usual; logs are returned. |
 

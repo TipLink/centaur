@@ -356,7 +356,7 @@ impl Tool for CheckoutTool {
     fn execute<'life0, 'life1, 'async_trait>(
         &'life0 self,
         input: ToolInput,
-        _context: ToolContext<'life1>,
+        context: ToolContext<'life1>,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -372,7 +372,7 @@ impl Tool for CheckoutTool {
                     "Invalid arguments for {CHECKOUT}: {error}"
                 )));
             }
-            let slot = acquire(&self.execution).await;
+            let slot = acquire(&self.execution, context.session_id()).await;
             let token = match self.thread.log.running().await {
                 Ok(Some(running)) => running.hands_token,
                 Ok(None) => None,
