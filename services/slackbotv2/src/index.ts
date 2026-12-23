@@ -86,6 +86,7 @@ import {
   SLACK_FILES_DISABLED_ERROR,
   slackApiTimeoutMs,
   slackAttachmentChannelContext,
+  slackTextVersion,
   SCHEDULE_CANCEL_ACTION,
   WORKFLOW_ACTION_PREFIX,
   workflowActionFeedback,
@@ -2750,8 +2751,9 @@ async function syncThreadMessageToSession(
 
   // Only a successful turn can confirm the keys of this execution's own input.
   let attachmentKeysSent: string[] = []
+  let brainText: SlackbotV2ThreadState['brainTextProvided']
 
-  const commitAttachmentsDelivered: NonNullable<ForwardSessionInput['onInputDelivered']> = async delivery => {
+  const commitInputDelivered: NonNullable<ForwardSessionInput['onInputDelivered']> = async delivery => {
     try {
       const latest = (await thread.state) ?? {}
       const turn = { executionId: forwardInput.executionId, messageId: serializedMessage.id }
@@ -2764,12 +2766,18 @@ async function syncThreadMessageToSession(
       const added = attachmentKeysSent.filter(key =>
         !held.includes(key) && (!brain || delivery.imageFileIds.includes(key))
       )
-      if (added.length === 0 && (!recorded || same)) return
+      const text = brain && brainText && !stopRequestedFor(latest, message)
+        && latest.renderObligation?.executionId === forwardInput.executionId
+        ? { brainTextProvided: brainText } : {}
+      if (added.length === 0 && (!recorded || same)) {
+        if (text.brainTextProvided) await thread.setState(text)
+        return
+      }
       const keys = [...new Set([...held, ...added])].slice(-1000)
       const provided = brain
         ? { imageFileIds: keys }
         : { messageIds: keys, sandboxId: delivery.sandboxId }
-      await thread.setState({ attachmentsProvided: keys.length > 0 ? provided : null })
+      await thread.setState({ ...text, attachmentsProvided: keys.length > 0 ? provided : null })
       traceLog(input.options, 'slackbotv2_forward_attachments_delivered', trace, brain
         ? { added_image_count: added.length, provided_image_count: keys.length }
         : {
@@ -2779,13 +2787,13 @@ async function syncThreadMessageToSession(
           }
       )
     } catch (error) {
-      // Unrecorded attachments are only sent again with the next turn.
+      // Unconfirmed input will be sent again on the next turn.
       traceWarn(input.options, 'slackbotv2_forward_attachments_delivered_failed', trace, {
         error: errorMessage(error)
       })
     }
   }
-  if (shouldStartExecution) forwardInput.onInputDelivered = commitAttachmentsDelivered
+  if (shouldStartExecution) forwardInput.onInputDelivered = commitInputDelivered
 
   // The previous harness's conversation state dies with its sandbox on a
   // restart, so re-feed the Slack thread transcript with this turn.
@@ -2809,13 +2817,14 @@ async function syncThreadMessageToSession(
         })
       }
     }
-    forwardInput.contextPreamble = harnessRestartPreamble(history, serializedMessage.id)
+    forwardInput.contextPreamble = harnessRestartPreamble(history, serializedMessage.id, brainText?.versions)
     // The restart preamble replays Slack messages only, so rule contexts the
     // old harness saw are gone: forget them and resend the current one. The
     // files it was given went with its sandbox (`sendAllThreadAttachments`
     // has run by now).
     await thread.setState({
       attachmentsProvided: null,
+      brainTextProvided: null,
       generativeUiNoteSent: null,
       proactiveRulesSent: []
     })
@@ -2840,8 +2849,7 @@ async function syncThreadMessageToSession(
 
   const provisionalTurnMessageId = state.renderObligation?.message.id ?? serializedMessage.id
 
-  // Reuse the durable owner and its starting cursor. If this process never
-  // recorded the execution, the execution-scoped feed can replay it from zero.
+  // Reuse the durable owner. Recovery replays only that execution from zero.
   const keepRenderOwner = async (
     executionId: string | undefined,
     update: Partial<SlackbotV2ThreadState> = {}
@@ -2925,8 +2933,14 @@ async function syncThreadMessageToSession(
     // persisted for a message, so a retry, a recovered pending turn or a
     // redelivery can find an earlier request there with other attachments.
     attachmentKeysSent = attachmentKeys
+    if (execution.created !== true) brainText = undefined
     const steeringReactionAck = input.steeringReactionAck
     forwardInput.executionId = execution.execution_id
+    // SQL and Brain cursors are unrelated. A retry may miss harness_switched,
+    // so start every execution-scoped replay at zero. Reconnects within the
+    // same stream still resume from the last parsed event.
+    lastEventId = 0
+    forwardInput.afterEventId = 0
     await bindPromptSuggestionExecution(
       thread.id, serializedMessage.id, execution.execution_id,
       forwardInput.metadataHarnessType, input.options
@@ -3074,11 +3088,41 @@ async function syncThreadMessageToSession(
       onMessagesAppended: commitMessagesAppended,
       onSessionCreated: async outcome => {
         // Trust only the harness returned by the API, never the channel default.
+        const session = outcome.sessionCreatedAt
+        const brain = outcome.harnessType === 'nanocode'
+        const previous = state.brainTextProvided
+        const sameBrain = brain && session && previous?.session === session && !outcome.harnessSwitched
+        if (previous && !sameBrain && !outcome.harnessSwitched) {
+          await thread.setState({
+            brainTextProvided: null,
+            ...(attachmentsProvided?.imageFileIds ? { attachmentsProvided: null } : {})
+          })
+        }
         const sameDestination = attachmentsProvided?.imageFileIds
-          ? outcome.harnessType === 'nanocode'
+          ? brain && (!previous || sameBrain)
           : outcome.sandboxId === attachmentsProvided?.sandboxId
         if (outcome.harnessSwitched || !sameDestination) {
           await sendAllThreadAttachments()
+        }
+        if (brain && session) {
+          const versions = { ...(sameBrain ? previous?.versions : {}) }
+          // The restart preamble accounts for its own (possibly truncated) history.
+          if (!outcome.harnessSwitched) {
+            forwardInput.executeContextMessages = forwardInput.executeContextMessages?.flatMap(item => {
+              if (item.id === serializedMessage.id) return [item]
+              const version = slackTextVersion(item)
+              if (versions[item.id] === version) {
+                // Text delivery says nothing about files added or repaired later.
+                return item.attachments.length
+                  ? [{ ...item, text: '', displayText: undefined, links: undefined }]
+                  : []
+              }
+              versions[item.id] = version
+              return [item]
+            })
+          }
+          versions[serializedMessage.id] = slackTextVersion(serializedMessage)
+          brainText = { session, versions }
         }
         const fallbackNotice = personaFallbackNotice(
           outcome.unavailableRequestedPersonaId,
@@ -4074,13 +4118,11 @@ async function recoverRenderObligation(
     startedAtMs: nowMs(),
     threadId
   }
-  // Replay from the obligation's starting position, not the thread's
-  // lastEventId: the failed render may have consumed events (including the
-  // terminal result) past which a resumed stream would never see the final
-  // answer again. Session events are durable, so a full replay is safe.
-  let lastEventId = obligation.afterEventId
+  // Older obligations may carry a cursor from another harness. The execution
+  // filter isolates this replay even if the failed render consumed its result.
+  let lastEventId = 0
   const input: ForwardSessionInput = {
-    afterEventId: obligation.afterEventId,
+    afterEventId: 0,
     executionId: obligation.executionId,
     ownsRender: async () => (await thread.state)?.renderObligation?.executionId === obligation.executionId,
     messages: [],
@@ -4154,7 +4196,7 @@ async function recoverRenderObligation(
         thread,
         options,
         {
-          afterEventId: obligation.afterEventId,
+          afterEventId: input.afterEventId,
           executionId: obligation.executionId,
           plainTextOnly: isPlainTextOnlyRequest(slackMessagePromptText(obligation.message)),
           threadId
@@ -4226,7 +4268,7 @@ async function recoverRenderObligation(
         thread,
         options,
         {
-          afterEventId: obligation.afterEventId,
+          afterEventId: input.afterEventId,
           executionId: obligation.executionId,
           plainTextOnly: isPlainTextOnlyRequest(slackMessagePromptText(obligation.message)),
           threadId

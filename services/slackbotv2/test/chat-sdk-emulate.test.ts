@@ -2207,6 +2207,94 @@ describe('slackbotv2', () => {
       return sent
     }
 
+    it.each([true, false])('replays low Brain events after a high cursor (switch reported: %p)', async switched => {
+      const parent = await postUserMessage('Before the switch')
+      const key = threadKey(parent.ts)
+      const stateKey = `thread-state:${key}`
+      await sharedState.set(stateKey, { lastEventId: 100000, historyForwarded: true })
+      // A retry after the first create response was lost sees an already switched session.
+      const session = { harness_type: 'nanocode', created_at: [2026, 357, 12, 34, 56, 123000000, 0, 0, 0] }
+      codexApi.queueCreateResponse({ ...session, harness_switched: switched })
+      codexApi.autoRespond = false
+      codexApi.emitSessionEvent(key, 'session.user_message', {
+        execution_id: 'exe-1', steered: false, text: 'First request'
+      }, 'exe-1')
+      codexApi.emitSessionEvent(key, 'session.execution_completed', {
+        execution_id: 'exe-1', result_text: 'Low cursor answer'
+      }, 'exe-1')
+      const first = await sendMessage(`<@${BOT_USER_ID}> First request`, { threadTs: parent.ts })
+      await waitFor(() => codexApi.eventRequests.length === 1)
+      expect(codexApi.eventRequests[0]).toEqual({ threadKey: key, executionId: 'exe-1', afterEventId: 0 })
+      await first.finished()
+      expect(await threadText(parent.ts)).toContain('Low cursor answer')
+      expect(await sharedState.get(stateKey)).toMatchObject({ lastEventId: 2, renderObligation: null })
+      codexApi.queueCreateResponse(session)
+      codexApi.autoRespond = true
+      const second = await sendMessage(`<@${BOT_USER_ID}> First request`, { threadTs: parent.ts })
+      await second.finished()
+      expect(executeInput(1)).not.toContain('Before the switch')
+      expect(executeInput(1).split('First request')).toHaveLength(2)
+    })
+
+    it('only skips confirmed, unchanged Brain text in the same session', async () => {
+      bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
+      codexApi.autoRespond = false
+      const parent = await postUserMessage('Initial context')
+      const key = threadKey(parent.ts)
+      const turn = async (prompt: string, mode = 'success', session = 'first') => {
+        const index = codexApi.executes.length
+        codexApi.queueCreateResponse({
+          harness_type: 'nanocode', created_at: session, harness_switched: mode === 'switch'
+        })
+        if (mode === 'duplicate') codexApi.queueExecuteResponse({ created: false })
+        const mention = await sendMessage(`<@${BOT_USER_ID}> ${prompt}`, { threadTs: parent.ts })
+        await waitFor(() => codexApi.eventRequests.length === index + 1, 3000)
+        const id = codexApi.eventRequests[index]!.executionId!
+        codexApi.emitSessionEvent(key, 'session.user_message', {
+          execution_id: mode === 'other' ? 'other' : id, steered: mode === 'steer'
+        }, id)
+        if (mode === 'uncertain') {
+          codexApi.nextAppendSteering = { status: 'delivery_unknown', execution_id: id }
+          const steer = await sendMessage(`<@${BOT_USER_ID}> uncertain steer`, { threadTs: parent.ts })
+          await steer.finished()
+        }
+        if (mode === 'failed' || mode === 'cancelled') {
+          codexApi.emitSessionEvent(key, `session.execution_${mode}`, { execution_id: id }, id)
+        } else {
+          codexApi.emitSessionEvent(key, 'session.execution_completed', { result_text: 'Done.' }, id)
+        }
+        await mention.finished()
+        const line = executeInput(index)
+        expect(line.split(prompt)).toHaveLength(2)
+        return line
+      }
+      expect(await turn('first question')).toContain('Initial context')
+      await postUserMessage('Missed interjection', parent.ts)
+      const followup = await turn('follow-up question')
+      expect(followup).toContain('Missed interjection')
+      expect(followup).not.toContain('Initial context')
+      expect(followup).not.toContain('first question')
+      await slack.chat.update({ channel: CHANNEL_ID, ts: parent.ts, text: 'Edited context' })
+      const edited = await turn('after edit')
+      expect(edited).toContain('Edited context')
+      expect(edited).not.toContain('Missed interjection')
+      expect(await turn('simple continuation')).not.toContain('# Slack Thread Context')
+      await postUserMessage('Still needed', parent.ts)
+      for (const mode of ['failed', 'cancelled', 'steer', 'other', 'duplicate']) {
+        expect(await turn(`question for ${mode}`, mode)).toContain('Still needed')
+      }
+      const recovered = await turn('recovered question')
+      expect(recovered).toContain('Still needed')
+      expect(recovered).toContain('question for failed')
+      expect(recovered).toContain('question for cancelled')
+      expect(await turn('after recovery')).not.toContain('Still needed')
+      await turn('active question', 'uncertain')
+      expect(await turn('check steering')).toContain('uncertain steer')
+      expect(await turn('restart question', 'switch')).toContain('Edited context')
+      expect(await turn('after restart')).not.toContain('Edited context')
+      expect(await turn('fresh question', 'success', 'second')).toContain('restart question')
+    })
+
     it('reuses only acknowledged images on successful brain turns', async () => {
       bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
       const parent = await threadWithScreenshot()
@@ -5419,9 +5507,9 @@ describe('slackbotv2', () => {
       executedMessageIds: [mention.ts],
       forwardedMessageIds: [mention.ts],
       historyForwarded: true,
-      lastEventId: 0,
+      lastEventId: 100000,
       renderObligation: {
-        afterEventId: 0,
+        afterEventId: 100000,
         executionId: 'exe-long-recovery',
         message
       }
@@ -5456,6 +5544,7 @@ describe('slackbotv2', () => {
       await waitFor(() => hasLog(logs, 'slackbotv2_render_recovery_thread_timeout'))
       await sleep(1000)
       expect(codexApi.eventRequests.filter(request => request.threadKey === key)).toHaveLength(1)
+      expect(codexApi.eventRequests[0]?.afterEventId).toBe(0)
       expect(await sharedState.get(leaseKey)).toBeDefined()
       expect(hasLog(logs, 'slackbotv2_render_recovery_lease_skipped')).toBe(true)
 
@@ -5647,7 +5736,7 @@ describe('slackbotv2', () => {
       if (outcome !== 'conflict') codexApi.nextAppendSteering = { status: outcome, execution_id: 'exe-owner' }
       const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { threadTs: parent.ts })
       await waitFor(() => codexApi.streamCount === 1)
-      expect(codexApi.eventRequests).toEqual([{ afterEventId: 3, executionId: 'exe-owner', threadKey: key }])
+      expect(codexApi.eventRequests).toEqual([{ afterEventId: 0, executionId: 'exe-owner', threadKey: key }])
       expect(await sharedState.get(`thread-state:${key}`)).toMatchObject({
         activeExecution: true, activeTurnMessageId: owner.ts, renderObligation: obligation
       })
@@ -6065,7 +6154,7 @@ describe('slackbotv2', () => {
       queuedAt: Date.now()
     })
     await sharedState.appendToList('slackbotv2:render:index', key)
-    codexApi.emitOutputLines(key, sampleCodexOutputLines('Undelivered answer.'))
+    codexApi.emitOutputLines(key, sampleCodexOutputLines('Undelivered answer.'), 'exe-undelivered')
 
     // The sweep read the thread just before the obligation was committed, so
     // the queue sees it first; that must not replace the obligation.
@@ -8722,6 +8811,10 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
   })
   await listen(server, port)
 
+  // Events emitted during a turn belong to that execution. Replaying the next
+  // execution from zero must not return an earlier turn's terminal event.
+  const currentExecution = (key: string) =>
+    eventRequests.findLast(request => request.threadKey === key)?.executionId
   const api: MockSessionApi = {
     appends,
     creates,
@@ -8826,7 +8919,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
       emitMockSessionEvent({
         data: line,
         event: 'session.output.line',
-        executionId,
+        executionId: executionId ?? currentExecution(threadKey),
         events,
         id: ++eventId,
         streams,
@@ -8840,7 +8933,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
       emitMockSessionEvent({
         data: typeof data === 'string' ? data : JSON.stringify(data),
         event,
-        executionId,
+        executionId: executionId ?? currentExecution(threadKey),
         events,
         id: ++eventId,
         streams,

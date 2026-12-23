@@ -1203,7 +1203,8 @@ const RESTART_CONTEXT_MAX_CHARS = 24_000
  */
 export function harnessRestartPreamble(
   history: SlackbotV2ApiMessage[],
-  currentMessageId: string
+  currentMessageId: string,
+  includedVersions?: Record<string, string>
 ): string | undefined {
   const lines: string[] = []
   for (const item of history) {
@@ -1219,6 +1220,12 @@ export function harnessRestartPreamble(
   let transcript = lines.join('\n')
   if (transcript.length > RESTART_CONTEXT_MAX_CHARS) {
     transcript = `…(earlier messages truncated)\n${transcript.slice(-RESTART_CONTEXT_MAX_CHARS)}`
+  } else if (includedVersions) {
+    for (const item of history) {
+      if (item.id !== currentMessageId && slackMessagePromptText(item).trim()) {
+        includedVersions[item.id] = slackTextVersion(item)
+      }
+    }
   }
   return (
     'This Slack thread was just restarted on a different agent harness, so the previous '
@@ -1446,6 +1453,8 @@ export function clearConversationNameCacheForTests(): void {
 }
 
 type CreateSessionOutcome = {
+  /** Stable across reuse, unlike updated_at. Thread keys can be reused. */
+  sessionCreatedAt?: string
   /** The harness persisted by the API. */
   harnessType?: string
   /** The persona persisted by the API. Null means the session has no persona. */
@@ -1603,8 +1612,11 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
       'unavailable_requested_persona_id'
     )
     const personaModel = rawSlackString(payload, 'persona_model')
+    const createdAt = payloadIsObject ? payload.created_at : undefined
     const sandboxId = rawSlackString(payload, 'reusable_sandbox_id')
     return {
+      ...(stringValue(createdAt) || (Array.isArray(createdAt) && createdAt.length)
+        ? { sessionCreatedAt: JSON.stringify(createdAt) } : {}),
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
       ...(sandboxId ? { sandboxId } : {}),
       ...(harnessType ? { harnessType } : {}),
@@ -2675,6 +2687,15 @@ function slackThreadDestination(threadId: string): SlackThreadDestination | unde
   return undefined
 }
 
+// Use Slack's source text before mention normalization and flag stripping.
+// A later replies fetch can render the same message differently from the webhook.
+export function slackTextVersion(message: SlackbotV2ApiMessage): string {
+  const raw = isJsonObject(message.raw) ? message.raw : {}
+  return createHash('sha256').update(JSON.stringify([
+    raw.text ?? slackMessagePromptText(message), raw.blocks, raw.attachments, raw.edited
+  ])).digest('base64url')
+}
+
 function slackThreadContext(
   currentMessage: SlackbotV2ApiMessage,
   contextMessages: SlackbotV2ApiMessage[] | undefined
@@ -2797,12 +2818,12 @@ async function* parseSessionEventStream(
   >
 ): AsyncGenerator<SlackbotV2RendererSource, void> {
   let sandboxId: string | undefined
-  let imageFileIds: string[] = []
+  let imageFileIds: string[] | undefined
   // Reported before the event that shows it is yielded, so the caller has
   // recorded the delivery by the time it sees the turn end.
   const inputDelivered = async (): Promise<void> => {
     if (sandboxId) await onInputDelivered?.({ sandboxId })
-    else if (imageFileIds.length) await onInputDelivered?.({ imageFileIds })
+    else if (imageFileIds) await onInputDelivered?.({ imageFileIds })
   }
   for await (const event of events) {
     if (typeof event.id === 'number') onEventId(event.id)
@@ -2810,9 +2831,12 @@ async function* parseSessionEventStream(
       const data = sessionEventData(event)
       if (
         executionId && isJsonObject(data) && data.execution_id === executionId &&
-        data.steered !== true && Array.isArray(data.image_file_ids)
+        data.steered !== true
       ) {
-        imageFileIds = data.image_file_ids.filter((id): id is string => typeof id === 'string')
+        // Brain omits image_file_ids on text-only turns.
+        imageFileIds = Array.isArray(data.image_file_ids)
+          ? data.image_file_ids.filter((id): id is string => typeof id === 'string')
+          : []
       }
       continue
     }

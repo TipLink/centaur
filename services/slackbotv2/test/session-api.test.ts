@@ -10,6 +10,7 @@ import {
   forwardToSessionApi,
   getSessionUserInput,
   harnessRestartPreamble,
+  slackTextVersion,
   interruptSessionExecution,
   isRetryableEventStreamError,
   isRetryableSessionApiError,
@@ -1525,6 +1526,15 @@ describe('forwardToSessionApi harness restart', () => {
   })
 })
 
+test('fingerprints Slack edits independently of webhook text normalization', () => {
+  const raw = { text: '<@U1> hello', blocks: [{ type: 'section', text: 'hello' }] }
+  const original = slackTextVersion(apiMessage('hello', { raw }))
+  expect(slackTextVersion(apiMessage('@test hello', { raw }))).toBe(original)
+  expect(slackTextVersion(apiMessage('hello', { raw: { ...raw, edited: { ts: '1700000001.000001' } } })))
+    .not.toBe(original)
+  expect(slackTextVersion(apiMessage('hello', { raw: { ...raw, blocks: [] } }))).not.toBe(original)
+})
+
 describe('harnessRestartPreamble', () => {
   const base = apiMessage('current')
 
@@ -1538,7 +1548,9 @@ describe('harnessRestartPreamble', () => {
       { ...base, id: 'old.2', text: 'most recent line' },
       base
     ]
-    const preamble = harnessRestartPreamble(history, base.id)!
+    const versions = {}
+    const preamble = harnessRestartPreamble(history, base.id, versions)!
+    expect(versions).toEqual({})
     expect(preamble).toContain('…(earlier messages truncated)')
     expect(preamble).toContain('most recent line')
     expect(preamble.length).toBeLessThan(26_000)
