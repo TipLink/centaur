@@ -3161,6 +3161,16 @@ pub(crate) mod tests {
             .filter_map(|data| serde_json::from_str::<Value>(data).ok())
             .collect();
 
+        let child_statuses: Vec<_> = lines
+            .iter()
+            .map(|line| &line["params"]["item"])
+            .filter(|item| item["tool"] == "Subagent" && item["id"] == "subagent-1")
+            .filter_map(|item| item["status"].as_str())
+            .collect();
+        assert_eq!(child_statuses, ["inProgress", "completed"]);
+        assert!(!stream.contains("Compute 42 using centaur_execute"));
+        assert!(!stream.contains("return 42"));
+
         let turn_completed_count = lines
             .iter()
             .filter(|line| line["method"] == "turn/completed")

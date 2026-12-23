@@ -40,6 +40,7 @@ type HarnessTask = {
   details: RendererTaskBlock[]
   output: RendererTaskBlock[]
   commandIndex?: number
+  subagent?: boolean
 }
 
 type CodexMapperState = {
@@ -214,6 +215,13 @@ export class CodexAppServerRendererEventMapper
     if (this.deferUnphasedAgentMessages) {
       prepareUnphasedMessage(event, this.state)
       if (eventContinuesTurn(event)) this.state.unphasedByItemId.clear()
+    }
+
+    // Brain child lifecycles are safe in summary mode. Never display tool payloads.
+    const child = brainSubagentTask(event)
+    if (child) {
+      this.state.taskByUseId.set(child.id, child)
+      this.emitActivitySummary(out)
     }
 
     if (!this.summarizedTasks) {
@@ -1079,6 +1087,22 @@ function fileChangeEvent(event: any): Record<string, any> | null {
   return item
 }
 
+function brainSubagentTask(event: any): HarnessTask | null {
+  if (event.type !== 'item.started' && event.type !== 'item.completed') return null
+  const item = event.item
+  if (item?.type !== 'dynamicToolCall' || item.namespace !== 'brain' || item.tool !== 'Subagent') return null
+  const id = item.id
+  if (typeof id !== 'string' || !/^subagent-[0-9]+$/.test(id)) return null
+  return {
+    id,
+    title: `Subagent ${id.slice('subagent-'.length)}`,
+    status: item.status === 'failed' || item.success === false ? 'error' : itemStatus(item, event.type),
+    details: [],
+    output: [],
+    subagent: true
+  }
+}
+
 // Claude Code background subagents, projected by harness-server as
 // `BackgroundAgent` dynamic tool items that stay in progress until the agent
 // reports back.
@@ -1188,7 +1212,8 @@ function setPlanTask(
 function completeOpenTasks(state: CodexMapperState): void {
   for (const [id, task] of state.taskByUseId) {
     if (task.status !== 'in_progress' && task.status !== 'pending') continue
-    state.taskByUseId.set(id, { ...task, status: 'complete' })
+    const status: RendererTaskStatus = state.interrupted ? 'error' : 'complete'
+    state.taskByUseId.set(id, { ...task, status })
   }
 }
 
@@ -1260,6 +1285,8 @@ function holdLastFinishedTask(tasks: HarnessTask[]): HarnessTask[] {
   for (let index = tasks.length - 1; index >= 0; index -= 1) {
     const task = tasks[index]
     if (!task) continue
+    // A child finishing is meaningful even while its parent is still working.
+    if (task.subagent) return tasks
     if (task.status !== 'complete' && task.status !== 'error') continue
     const held = [...tasks]
     held[index] = { ...task, status: 'in_progress' }

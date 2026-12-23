@@ -41,10 +41,17 @@ pub struct Projector {
     thread_announced: bool,
     turns: HashMap<String, Running>,
     active_turn: Option<String>,
-    subagent_turns: HashMap<u64, String>,
+    subagent_turns: HashMap<u64, Subagent>,
     pending_steers: HashMap<String, Value>,
     open_user_inputs: HashMap<String, Vec<String>>,
     resolved_user_inputs: HashSet<String>,
+}
+
+struct Subagent {
+    owner: String,
+    /// 1-based position within the owning turn; the agent id is session-wide.
+    number: usize,
+    running: bool,
 }
 
 struct Running {
@@ -201,41 +208,64 @@ impl Projector {
 
     fn subagent(&mut self, entry: &Entry<'_>) -> Vec<StreamEvent> {
         let update = &entry.body["update"];
-        match update["type"].as_str() {
-            Some("added") => {
-                if let (Some(id), Some(active)) = (
-                    update.pointer("/agent/id").and_then(Value::as_u64),
-                    self.active_turn.as_ref(),
-                ) {
-                    self.subagent_turns.insert(id, active.clone());
-                }
-                Vec::new()
-            }
-            Some("event") => {
-                let Some(id) = update["id"].as_u64() else {
-                    return Vec::new();
-                };
-                let Some(parent_request_id) = self.subagent_turns.get(&id).cloned() else {
-                    return Vec::new();
-                };
-                let event = &update["event"];
-                let kind = event["type"].as_str().unwrap_or_default();
-                if !matches!(kind, "tool.call" | "tool.result") {
-                    return Vec::new();
-                }
-                let Some(running) = self.turns.get_mut(&parent_request_id) else {
-                    return Vec::new();
-                };
-                let mut out = Out::new(entry.seq, &parent_request_id);
-                out.lines(
-                    running
-                        .turn
-                        .event(kind, &event["payload"], entry.created_at_ms),
-                );
-                out.events
-            }
-            _ => Vec::new(),
+        // Only project lifecycle metadata. Child events can contain private text,
+        // tool arguments, results and questions intended for the parent.
+        if !matches!(update["type"].as_str(), Some("status" | "completion")) {
+            return Vec::new();
         }
+        let Some(id) = update["id"].as_u64() else {
+            return Vec::new();
+        };
+        let status = match update["status"]["state"].as_str() {
+            Some("running") => "inProgress",
+            Some("completed") => "completed",
+            Some("failed" | "interrupted" | "closed") => "failed",
+            _ => return Vec::new(),
+        };
+        let running = status == "inProgress";
+        if running
+            && !self.subagent_turns.contains_key(&id)
+            && let Some(owner) = self.active_turn.clone()
+        {
+            // Spawned now, or an earlier turn's child that a message resumed.
+            let number = self.subagent_turns.len() + 1;
+            self.subagent_turns.insert(
+                id,
+                Subagent {
+                    owner,
+                    number,
+                    running: false,
+                },
+            );
+        }
+        let Some(child) = self.subagent_turns.get_mut(&id) else {
+            return Vec::new();
+        };
+        if child.running == running {
+            return Vec::new();
+        }
+        child.running = running;
+        let Some(parent) = self.turns.get(&child.owner) else {
+            return Vec::new();
+        };
+        let item = json!({
+            "type": "dynamicToolCall", "namespace": "brain", "tool": "Subagent",
+            "id": format!("subagent-{}", child.number), "status": status,
+            "arguments": {}, "contentItems": null,
+            "success": (!running).then_some(status == "completed"),
+        });
+        let method = if running {
+            "item/started"
+        } else {
+            "item/completed"
+        };
+        let mut out = Out::new(entry.seq, &child.owner);
+        out.lines(vec![parent.turn.item_notification(
+            method,
+            item,
+            entry.created_at_ms,
+        )]);
+        out.events
     }
 
     fn agent(&mut self, out: &mut Out, request_id: &str, entry: &Entry<'_>) {
@@ -279,7 +309,8 @@ impl Projector {
         if self.active_turn.as_deref() == Some(request_id) {
             self.active_turn = None;
         }
-        self.subagent_turns.retain(|_, owner| owner != request_id);
+        self.subagent_turns
+            .retain(|_, child| child.owner != request_id);
         // Close any still-open question cards ahead of the terminal event so
         // scoped SSE clients always dismiss cards even if a turn fails before
         // drop cleanup writes a resolved entry.
@@ -606,82 +637,95 @@ mod tests {
     }
 
     #[test]
-    fn projects_subagent_tool_calls_under_spawning_turn_without_mixing_text() {
+    fn projects_only_subagent_lifecycle_numbered_per_turn() {
         let mut projector = Projector::new("session-1", "slack:T:C:1");
-        let _ = projector.project(&entry(1, "exe_1", 1_000, &json!({"type": "running"})));
-
-        let added = json!({
-            "source": "subagent",
-            "update": {"type": "added", "agent": {"id": 1}}
-        });
+        let mut seq = 0;
+        let mut step = |request_id: Option<&str>, body: Value| {
+            seq += 1;
+            projector.project(&Entry {
+                seq,
+                request_id,
+                created_at_ms: 1000 + seq,
+                body: &body,
+            })
+        };
+        let status = |id: u64, state: &str| {
+            json!({"source":"subagent","update":{"type":"status","id":id,
+                "status":{"state":state,"output":"private","error":"private"}}})
+        };
+        let card = |events: Vec<StreamEvent>| {
+            assert_eq!(events.len(), 1);
+            assert!(!events[0].data.contains("private"));
+            let item =
+                serde_json::from_str::<Value>(&events[0].data).unwrap()["params"]["item"].clone();
+            (
+                events[0].execution_id.clone(),
+                item["id"].as_str().unwrap().to_owned(),
+                item["status"].as_str().unwrap().to_owned(),
+            )
+        };
+        let want =
+            |exe: &str, id: &str, status: &str| (exe.to_owned(), id.to_owned(), status.to_owned());
         assert!(
-            projector
-                .project(&Entry {
-                    seq: 2,
-                    request_id: None,
-                    created_at_ms: 1_100,
-                    body: &added,
-                })
-                .is_empty()
+            step(None, status(5, "running")).is_empty(),
+            "no active turn"
         );
-
-        let sub_delta = json!({
-            "source": "subagent",
-            "update": {
-                "type": "event",
-                "id": 1,
-                "event": {"type": "assistant.delta", "payload": {"item_id": "m1", "text": "internal"}}
-            }
-        });
-        assert!(
-            projector
-                .project(&entry(3, "sub_turn_1", 1_200, &sub_delta))
-                .is_empty()
+        step(Some("exe_1"), json!({"type":"running"}));
+        for update in [
+            json!({"type":"added","agent":{"id":6,"task":"private","role":"private"}}),
+            json!({"type":"event","id":6,"event":{"type":"tool.call","payload":{"text":"private"}}}),
+            json!({"type":"message","message":{"body":"private"}}),
+        ] {
+            assert!(step(None, json!({"source":"subagent","update":update})).is_empty());
+        }
+        assert_eq!(
+            card(step(None, status(6, "running"))),
+            want("exe_1", "subagent-1", "inProgress")
         );
-
-        let sub_call = json!({
-            "source": "subagent",
-            "update": {
-                "type": "event",
-                "id": 1,
-                "event": {
-                    "type": "tool.call",
-                    "payload": {"call_id": "sub_c1", "tool": "centaur_execute", "arguments": {"code": "return 1"}}
-                }
-            }
-        });
-        let started = projector.project(&entry(4, "sub_turn_1", 1_300, &sub_call));
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0].execution_id, "exe_1");
-        assert_eq!(kinds(&started), ["item/started"]);
-
-        let sub_result = json!({
-            "source": "subagent",
-            "update": {
-                "type": "event",
-                "id": 1,
-                "event": {
-                    "type": "tool.result",
-                    "payload": {"call_id": "sub_c1", "tool": "centaur_execute", "status": "completed", "result": {"content": [{"type": "text", "text": "1"}]}}
-                }
-            }
-        });
-        let completed = projector.project(&entry(5, "sub_turn_1", 1_400, &sub_result));
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].execution_id, "exe_1");
-        assert_eq!(kinds(&completed), ["item/completed"]);
-
-        let _ = projector.project(&entry(
-            6,
-            "exe_1",
-            1_500,
-            &json!({"type": "result", "status": "completed", "ok": {"message": "done"}}),
-        ));
-        let _ = projector.project(&entry(7, "exe_2", 2_000, &json!({"type": "running"})));
+        assert!(step(None, status(6, "running")).is_empty());
+        assert_eq!(
+            card(step(None, status(7, "running"))),
+            want("exe_1", "subagent-2", "inProgress")
+        );
+        assert_eq!(
+            card(step(None, status(7, "interrupted"))),
+            want("exe_1", "subagent-2", "failed")
+        );
+        assert_eq!(
+            card(step(
+                None,
+                json!({"source":"subagent","update":{"type":"completion","id":6,"revision":1,"status":{"state":"completed","output":"private"}}})
+            )),
+            want("exe_1", "subagent-1", "completed")
+        );
+        for state in ["completed", "pending", "closing", "closed"] {
+            assert!(step(None, status(6, state)).is_empty(), "{state}");
+        }
+        // `added` repeats when a child is messaged; it must not reopen the card.
         assert!(
-            projector
-                .project(&entry(8, "sub_turn_1", 2_100, &sub_call))
-                .is_empty()
+            step(
+                None,
+                json!({"source":"subagent","update":{"type":"added","agent":{"id":6}}})
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            card(step(None, status(6, "running"))),
+            want("exe_1", "subagent-1", "inProgress")
+        );
+        step(Some("exe_1"), json!({"type":"result","status":"completed"}));
+        assert!(
+            step(None, status(6, "completed")).is_empty(),
+            "late event after the turn"
+        );
+        step(Some("exe_2"), json!({"type":"running"}));
+        assert!(
+            step(None, status(6, "closed")).is_empty(),
+            "late terminal in the next turn"
+        );
+        assert_eq!(
+            card(step(None, status(7, "running"))),
+            want("exe_2", "subagent-1", "inProgress")
         );
     }
 

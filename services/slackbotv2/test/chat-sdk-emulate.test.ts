@@ -4597,6 +4597,98 @@ describe('slackbotv2', () => {
     expect(text).not.toContain(summary)
   })
 
+  it('streams Brain subagent progress beside activity summaries in one timeline', async () => {
+    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
+    codexApi.autoRespond = false
+    const parent = await postUserMessage('Context')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> investigate`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await waitFor(() => codexApi.streamCount === 1)
+    const key = threadKey(parent.ts)
+    const item = {
+      id: 'subagent-1', type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent',
+      arguments: {}, contentItems: null
+    }
+    codexApi.emitSessionEvent(key, 'session.activity_summary', { summary: 'Checking files' })
+    codexApi.emitOutputLine(key, JSON.stringify({
+      method: 'item/started', params: { item: { ...item, status: 'inProgress' } }
+    }))
+    await waitFor(() => slackApi.calls.some(call =>
+      streamChunks(call.body.chunks).some(chunk => chunk.id === item.id && chunk.status === 'in_progress')
+    ))
+    codexApi.emitOutputLine(key, JSON.stringify({
+      method: 'item/completed', params: { item: { ...item, status: 'completed', success: true } }
+    }))
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Investigation finished.' }))
+    await mention.finished()
+
+    expect(codexApi.executes).toHaveLength(1)
+    const transcripts = slackStreamTranscripts(slackApi.calls)
+    expect(transcripts).toHaveLength(1)
+    expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
+    const tasks = transcripts[0]!.chunks.filter(chunk => chunk.type === 'task_update')
+    expect(tasks.some(chunk => chunk.id === 'thinking')).toBe(true)
+    expect(tasks.filter(chunk => chunk.id === item.id)).toEqual([
+      { type: 'task_update', id: item.id, title: 'Subagent 1', status: 'in_progress' },
+      { type: 'task_update', id: item.id, title: 'Subagent 1', status: 'complete' }
+    ])
+    expect((await threadText(parent.ts)).match(/Investigation finished\./g)).toHaveLength(1)
+  })
+
+  it.each(['recovered', 'parent failed', 'stopped'] as const)(
+    'settles concurrent subagent cards in one message when the turn is %s',
+    async outcome => {
+      bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
+      codexApi.autoRespond = false
+      const parent = await postUserMessage('Context')
+      const mention = await sendMessage(`<@${BOT_USER_ID}> investigate`, { threadTs: parent.ts })
+      await waitFor(() => codexApi.streamCount === 1)
+      const key = threadKey(parent.ts)
+      const child = (number: number, status: 'inProgress' | 'completed' | 'failed') =>
+        codexApi.emitOutputLine(key, JSON.stringify({
+          method: status === 'inProgress' ? 'item/started' : 'item/completed',
+          params: { item: {
+            id: `subagent-${number}`, type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent',
+            arguments: {}, contentItems: null, status
+          } }
+        }))
+      codexApi.emitSessionEvent(key, 'session.activity_summary', { summary: 'Checking files' })
+      for (const number of [1, 2, 3]) child(number, 'inProgress')
+      child(2, 'completed')
+      child(1, 'failed')
+      if (outcome === 'recovered') {
+        child(3, 'completed')
+        codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'All checked.' }))
+      } else if (outcome === 'parent failed') {
+        codexApi.emitSessionEvent(key, 'session.execution_failed', { error: 'model unavailable' })
+      } else {
+        codexApi.emitOutputLine(key, JSON.stringify({
+          method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'interrupted' } }
+        }))
+      }
+      await mention.finished()
+
+      const transcripts = slackStreamTranscripts(slackApi.calls)
+      expect(transcripts).toHaveLength(1)
+      const settled = new Map(
+        transcripts[0]!.chunks
+          .filter(chunk => chunk.type === 'task_update')
+          .map(chunk => [chunk.id, [chunk.title, chunk.status]])
+      )
+      const open = outcome === 'recovered' ? 'complete' : 'error'
+      expect([...settled]).toEqual([
+        ['thinking', ['Checking files', open]],
+        ['subagent-1', ['Subagent 1', 'error']],
+        ['subagent-2', ['Subagent 2', 'complete']],
+        ['subagent-3', ['Subagent 3', open]]
+      ])
+      const text = await threadText(parent.ts)
+      expect(text.match(/All checked\./g) ?? []).toHaveLength(outcome === 'recovered' ? 1 : 0)
+      expect(text.match(/Execution failed: model unavailable/g) ?? []).toHaveLength(outcome === 'parent failed' ? 1 : 0)
+      expect(text).not.toContain('Execution interrupted')
+    }
+  )
+
   it('updates a single compact task block with session activity summaries instead of raw reasoning or tool calls', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false

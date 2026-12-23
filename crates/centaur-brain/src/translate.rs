@@ -34,6 +34,21 @@ struct ToolCall {
     started_at_ms: u64,
 }
 
+/// Subagent coordination tools; their payloads carry delegated prompts and results.
+pub(crate) fn is_coordination(tool: &Value) -> bool {
+    matches!(
+        tool.as_str(),
+        Some(
+            "spawn_agent"
+                | "send_agent_message"
+                | "list_agents"
+                | "wait_agent"
+                | "interrupt_agent"
+                | "close_agent"
+        )
+    )
+}
+
 impl Turn {
     /// Start a turn, returning it with its opening lines (`turn/started`,
     /// preceded by `thread/started` when `announce_thread`).
@@ -109,6 +124,8 @@ impl Turn {
             // Native questions have their own durable, redacted public events.
             // A generic tool item would copy raw arguments and answers into chat.
             "tool.call" | "tool.result" if payload["tool"] == crate::user_input::NAME => {}
+            // Coordination calls contain delegated prompts and private child results.
+            "tool.call" | "tool.result" if is_coordination(&payload["tool"]) => {}
             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
             // Do not finish the turn on `run.completed` or `run.failed`: a
@@ -275,7 +292,7 @@ impl Turn {
     }
 
     /// An `item/started` or `item/completed` notification line.
-    fn item_notification(&self, method: &str, item: Value, at_ms: u64) -> String {
+    pub(crate) fn item_notification(&self, method: &str, item: Value, at_ms: u64) -> String {
         let at = if method == "item/started" {
             "startedAtMs"
         } else {
