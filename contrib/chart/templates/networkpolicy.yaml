@@ -357,6 +357,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/workload: hand
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
       ports:
         - protocol: TCP
           port: 9092
@@ -691,6 +692,9 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "centaur.componentName" (dict "root" . "component" "hands") }}
+{{- if include "centaur.handsSeparateNamespace" . }}
+  namespace: {{ .Values.hands.namespace | quote }}
+{{- end }}
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "hands") | nindent 4 }}
 spec:
@@ -705,6 +709,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
       ports:
         - protocol: TCP
           port: 7070
@@ -714,6 +719,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
       ports:
         - protocol: TCP
           port: 9092
@@ -739,6 +745,7 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 14 }}
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
       ports:
         - protocol: TCP
           port: {{ .Values.proxySync.port }}
@@ -748,6 +755,7 @@ spec:
         - podSelector:
             matchLabels:
               app: {{ include "centaur.onepasswordConnectAppName" . | quote }}
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Release.Namespace) }}
       ports:
         - protocol: TCP
           port: {{ include "centaur.onepasswordConnectPort" . }}
@@ -792,6 +800,7 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/workload: hand
+{{- include "centaur.handsPeerNamespace" (dict "root" . "namespace" .Values.hands.namespace) }}
 {{- end }}
       ports:
         - protocol: TCP

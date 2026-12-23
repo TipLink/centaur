@@ -28,6 +28,7 @@
       "type": "object",
       "properties": {
         "publicUrl": { "type": "string" },
+        "proxySyncUrl": { "type": "string" },
         "oktaOauth": {
           "type": "object",
           "properties": {
@@ -277,6 +278,13 @@
             "tag": { "type": "string" }
           }
         },
+        "ironProxy": {
+          "type": "object",
+          "properties": {
+            "serviceAccountName": { "type": "string" },
+            "mountInfraSecrets": { "type": "boolean" }
+          }
+        },
         "executor": {
           "allOf": [{ "$ref": "#/definitions/podScheduling" }],
           "type": "object",
@@ -457,6 +465,8 @@
             "tag": { "type": "string" }
           }
         },
+        "namespace": { "type": "string", "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$" },
+        "ephemeralCa": { "type": "boolean" },
         "poolSize": { "type": "integer", "minimum": 0 },
         "resources": {
           "type": "object",
@@ -484,6 +494,8 @@
         "defaultThinking": { "type": "string" },
         "openaiBaseUrl": { "type": "string" },
         "trustReleaseCa": { "type": "boolean" },
+        "gatewayCaSecretName": { "type": "string" },
+        "gatewayCaSecretKey": { "type": "string", "minLength": 1 },
         "databaseUrl": {
           "type": "object",
           "properties": {

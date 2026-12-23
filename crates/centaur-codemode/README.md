@@ -334,7 +334,7 @@ environment variable.
 |---|---|---|---|
 | `CENTAUR_CODEMODE_LISTEN` | `--listen` | `127.0.0.1:8790` | `serve` address. |
 | `CENTAUR_CODEMODE_CONNECTORS` | `--connectors` | `connectors` | Connector roots, colon-separated. |
-| `CENTAUR_CODEMODE_CA_FILE` | `--ca-file` | none | Extra PEM roots to trust, such as the proxy CA. |
+| `CENTAUR_CODEMODE_CA_FILE` | `--ca-file` | none | Extra PEM roots to trust, such as the proxy CA. Separate several files with `:`. |
 | `CENTAUR_SANDBOX_CONTEXT_FILE` | `--context-file` | `~/.centaur/sandbox.json` | Sandbox context file. |
 | `CENTAUR_CONSOLE_URL` | | none | Console base URL; `serve` uses it for the calling context when there is no context file. |
 | `CENTAUR_CODEMODE_FILES_DIR` | `--files-dir` | none | Turns on the files capability, rooted here. |

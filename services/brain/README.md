@@ -248,3 +248,4 @@ The chart renders a Deployment, Service, and NetworkPolicies when
 projected) at `/etc/centaur-ca` and sets the two trust variables above. This is
 how the e2e stack makes provider hostnames — which CoreDNS rewrites to its fake
 model server — verify: that server's certificate is signed by the release CA.
+`brain.gatewayCaSecretName` adds another public CA at `/etc/centaur-gateway-ca`.

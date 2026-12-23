@@ -13,8 +13,8 @@ mod pool;
 mod store;
 
 pub use k8s::{
-    HAND_EPHEMERAL_CA_INIT_SCRIPT, HandCaMode, HandInfra, HandK8sConfig, HandRepoCacheSource,
-    KubernetesHandInfra, sandbox_repo_cache_access_from_principal,
+    HandCaMode, HandInfra, HandK8sConfig, HandRepoCacheSource, KubernetesHandInfra,
+    sandbox_repo_cache_access_from_principal,
 };
 pub use model::{HandLease, LeaseExpiry, LeaseRequest};
 pub use pool::{HandPool, HandPoolConfig};

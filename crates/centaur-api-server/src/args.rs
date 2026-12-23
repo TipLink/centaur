@@ -197,9 +197,11 @@ impl Args {
             kube,
             iron_control_client,
             HandK8sConfig {
-                // Hand pods live with the release: its RBAC and
-                // NetworkPolicies are namespace scoped.
-                namespace: self.sandbox.k8s_namespace.clone(),
+                // Hand pods live with the release unless a dedicated namespace
+                // is set: RBAC and NetworkPolicies are namespace scoped, so the
+                // chart renders them there.
+                namespace: clean_optional_value(self.hands.namespace.as_deref())
+                    .unwrap_or_else(|| self.sandbox.k8s_namespace.clone()),
                 image: clean_optional_value(self.hands.image.as_deref())
                     .unwrap_or_else(|| "centaur-hand:latest".to_owned()),
                 image_pull_policy: self.sandbox.agent_image_pull_policy.clone(),
@@ -1108,6 +1110,14 @@ struct HandsArgs {
     /// Hand image. Users extend the base image and select it here.
     #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
     image: Option<String>,
+    /// Namespace for hand pods and their Secrets. Defaults to the sandbox
+    /// namespace.
+    #[arg(
+        id = "hands_namespace",
+        long = "hands-namespace",
+        env = "CENTAUR_HANDS_NAMESPACE"
+    )]
+    namespace: Option<String>,
     /// Ready hands the replenisher keeps.
     #[arg(
         id = "hands_pool_size",
@@ -5709,6 +5719,7 @@ mod tests {
 
         assert_eq!(args.hands.lease_seconds, 259_200);
         assert!(!args.hands.ephemeral_ca);
+        assert!(args.hands.namespace.is_none());
         assert_eq!(
             args.hands.extra_env().unwrap(),
             BTreeMap::from([
@@ -5722,9 +5733,11 @@ mod tests {
             "--database-url",
             "postgres://postgres:postgres@localhost/centaur",
             "--hands-ephemeral-ca=true",
+            "--hands-namespace=example-hands",
         ])
         .unwrap();
         assert!(ephemeral.hands.ephemeral_ca);
+        assert_eq!(ephemeral.hands.namespace.as_deref(), Some("example-hands"));
     }
 
     #[test]

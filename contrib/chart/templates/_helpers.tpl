@@ -362,8 +362,33 @@ the logical database.
 {{- include "centaur.componentName" (dict "root" . "component" "proxy-sync") -}}
 {{- end -}}
 
+{{- /*
+console.proxySyncUrl when set. Otherwise the in-cluster Service, qualified with
+the release namespace when hands run in another one.
+*/ -}}
 {{- define "centaur.proxySyncUrl" -}}
+{{- $console := include "centaur.consoleValues" . | fromYaml -}}
+{{- if $console.proxySyncUrl -}}
+{{- $console.proxySyncUrl | trimSuffix "/" -}}
+{{- else if include "centaur.handsSeparateNamespace" . -}}
+{{- printf "http://%s.%s.svc:%v" (include "centaur.proxySyncName" .) .Release.Namespace .Values.proxySync.port -}}
+{{- else -}}
 {{- printf "http://%s:%v" (include "centaur.proxySyncName" .) .Values.proxySync.port -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "centaur.handsSeparateNamespace" -}}
+{{- if and .Values.hands.enabled .Values.hands.namespace (ne .Values.hands.namespace .Release.Namespace) -}}true{{- end -}}
+{{- end -}}
+
+{{- /*
+namespaceSelector for a NetworkPolicy peer between hands and the release. Empty
+when they share a namespace. Params: root, namespace (the peer's).
+*/ -}}
+{{- define "centaur.handsPeerNamespace" -}}
+{{- if include "centaur.handsSeparateNamespace" .root -}}
+{{- printf "namespaceSelector:\n  matchLabels:\n    kubernetes.io/metadata.name: %s" (.namespace | quote) | nindent 10 -}}
+{{- end -}}
 {{- end -}}
 
 {{- /*
