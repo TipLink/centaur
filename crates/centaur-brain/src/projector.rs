@@ -58,6 +58,19 @@ struct Running {
     turn: Turn,
     started_at_ms: u64,
     first_token: bool,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+impl Running {
+    fn add_settings(&self, payload: &mut Value) {
+        if let Some(model) = &self.model {
+            payload["model"] = json!(model);
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            payload["reasoning_effort"] = json!(effort);
+        }
+    }
 }
 
 impl Projector {
@@ -202,6 +215,8 @@ impl Projector {
                 turn,
                 started_at_ms: at_ms,
                 first_token: false,
+                model: None,
+                reasoning_effort: None,
             },
         );
     }
@@ -275,6 +290,18 @@ impl Projector {
         let event = &entry.body["event"];
         let kind = event["type"].as_str().unwrap_or_default();
         let payload = &event["payload"];
+        // The backend reports what it actually applied after "running".
+        // Queued settings can differ if a session switch failed.
+        if kind == "run.started" {
+            let label = |key: &str| {
+                payload[key]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            running.model = label("model");
+            running.reasoning_effort = label("effort");
+        }
         out.lines(running.turn.event(kind, payload, entry.created_at_ms));
         if !running.first_token
             && kind == "assistant.delta"
@@ -285,17 +312,14 @@ impl Projector {
                 .is_some_and(|text| !text.is_empty())
         {
             running.first_token = true;
-            out.push(
-                "session.first_token",
-                json!({
-                    "execution_id": request_id,
-                    "thread_key": self.thread_key,
-                    "harness_type": "nanocode",
-                    "latency_ms": entry.created_at_ms.saturating_sub(running.started_at_ms),
-                })
-                .to_string(),
-                false,
-            );
+            let mut first_token = json!({
+                "execution_id": request_id,
+                "thread_key": self.thread_key,
+                "harness_type": "nanocode",
+                "latency_ms": entry.created_at_ms.saturating_sub(running.started_at_ms),
+            });
+            running.add_settings(&mut first_token);
+            out.push("session.first_token", first_token.to_string(), false);
         }
     }
 
@@ -334,7 +358,10 @@ impl Projector {
                 }
             }
         }
-        let base = json!({"execution_id": request_id, "thread_key": self.thread_key});
+        let mut base = json!({"execution_id": request_id, "thread_key": self.thread_key});
+        if let Some(running) = &running {
+            running.add_settings(&mut base);
+        }
         match status {
             "completed" => {
                 if let Some(running) = &mut running {
@@ -469,6 +496,78 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn backend_settings_enrich_existing_events_without_moving_cursors() {
+        let mut projector = Projector::new("sess", "thread");
+        let running = json!({"type": "running"});
+        projector.project(&entry(1, "a", 0, &running));
+        let started = agent(
+            "run.started",
+            json!({
+                "model": "gpt-5.4", "effort": "xhigh", "workspace": "private"
+            }),
+        );
+        assert!(projector.project(&entry(2, "a", 1, &started)).is_empty());
+        let child = json!({"source": "subagent", "update": {
+            "type": "event", "event": {"type": "run.started", "payload": {
+                "model": "child", "effort": "low"
+            }}
+        }});
+        projector.project(&entry(3, "a", 2, &child));
+        assert!(projector.project(&entry(4, "a", 3, &running)).is_empty());
+
+        let delta = agent("assistant.delta", json!({"item_id": "m", "text": "Hi"}));
+        let streamed = projector.project(&entry(5, "a", 4, &delta));
+        let result = json!({"type": "result", "status": "completed"});
+        let end = projector.project(&entry(6, "a", 5, &result));
+        assert_eq!(streamed[2].event_type, "session.first_token");
+        assert_eq!(streamed[2].id, 5 * EVENTS_PER_ENTRY + 2);
+        assert_eq!(end[1].event_type, "session.execution_completed");
+        assert_eq!(end[1].id, 6 * EVENTS_PER_ENTRY + 1);
+        for event in [&streamed[2], &end[1]] {
+            let data: Value = serde_json::from_str(&event.data).unwrap();
+            assert_eq!(data["model"], "gpt-5.4");
+            assert_eq!(data["reasoning_effort"], "xhigh");
+            assert!(data.get("workspace").is_none());
+        }
+
+        projector.project(&entry(7, "b", 6, &running));
+        let failed = json!({"type": "result", "status": "failed"});
+        let end = projector.project(&entry(8, "b", 7, &failed));
+        let data: Value = serde_json::from_str(&end.last().unwrap().data).unwrap();
+        assert!(data.get("model").is_none());
+        assert!(data.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn terminal_settings_are_independently_optional_without_a_first_token() {
+        for (status, labels, expected, absent) in [
+            (
+                "failed",
+                json!({"model": "gemini", "effort": null}),
+                ("model", "gemini"),
+                "reasoning_effort",
+            ),
+            (
+                "cancelled",
+                json!({"model": " ", "effort": "8192"}),
+                ("reasoning_effort", "8192"),
+                "model",
+            ),
+        ] {
+            let mut projector = Projector::new("sess", "thread");
+            projector.project(&entry(1, "a", 0, &json!({"type": "running"})));
+            projector.project(&entry(2, "a", 1, &agent("run.started", labels)));
+            let result = json!({"type": "result", "status": status});
+            let end = projector.project(&entry(3, "a", 2, &result));
+            let event = end.last().unwrap();
+            assert!(event.terminal);
+            let data: Value = serde_json::from_str(&event.data).unwrap();
+            assert_eq!(data[expected.0], expected.1);
+            assert!(data.get(absent).is_none());
+        }
     }
 
     #[test]

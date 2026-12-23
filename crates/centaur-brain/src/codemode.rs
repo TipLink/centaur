@@ -305,7 +305,7 @@ impl CodeMode {
         call_id: &str,
         args: Value,
         slot: Option<tokio::sync::OwnedMutexGuard<crate::images::View>>,
-    ) -> Rendered {
+    ) -> (Rendered, Option<Value>) {
         let this = Arc::clone(self);
         let call_id = call_id.to_owned();
         let task = self.runtime.spawn(async move {
@@ -314,22 +314,31 @@ impl CodeMode {
         });
         match AbortOnDrop(task).await {
             Ok(rendered) => rendered,
-            Err(error) => Rendered::error(format!("The Code Mode call did not finish: {error}")),
+            Err(error) => (
+                Rendered::error(format!("The Code Mode call did not finish: {error}")),
+                None,
+            ),
         }
     }
 
     /// One call, on the tokio runtime.
-    async fn call(&self, kind: Kind, turn: &Turn, call_id: &str, args: Value) -> Rendered {
+    async fn call(
+        &self,
+        kind: Kind,
+        turn: &Turn,
+        call_id: &str,
+        args: Value,
+    ) -> (Rendered, Option<Value>) {
         let thread_key = turn.thread_key.as_str();
         let request_id = turn.request_id.as_str();
         let credentials = if kind == Kind::Execute {
             match parse_execute_credentials(&args) {
                 Ok(credentials) => credentials,
                 Err(error) => {
-                    return Rendered::error(format!(
-                        "Invalid arguments for {}: {error}",
-                        kind.name()
-                    ));
+                    return (
+                        Rendered::error(format!("Invalid arguments for {}: {error}", kind.name())),
+                        None,
+                    );
                 }
             }
         } else {
@@ -338,18 +347,18 @@ impl CodeMode {
         let token = match credentials {
             ExecuteCredentials::User => match &turn.token {
                 Some(token) => token,
-                None => return Rendered::error(UNAVAILABLE),
+                None => return (Rendered::error(UNAVAILABLE), None),
             },
             ExecuteCredentials::Bot => match &turn.bot_token {
                 Some(token) => token,
-                None => return Rendered::error(BOT_CREDENTIALS_UNAVAILABLE),
+                None => return (Rendered::error(BOT_CREDENTIALS_UNAVAILABLE), None),
             },
         };
         if token.expires_at <= now_secs() {
-            return Rendered::error(EXPIRED);
+            return (Rendered::error(EXPIRED), None);
         }
         let started = std::time::Instant::now();
-        let rendered = self.request(kind, turn, &token.token, call_id, args).await;
+        let (rendered, metadata) = self.request(kind, turn, &token.token, call_id, args).await;
         info!(
             thread_key,
             request_id,
@@ -360,7 +369,7 @@ impl CodeMode {
             ms = started.elapsed().as_millis() as u64,
             "Code Mode tool call"
         );
-        rendered
+        (rendered, metadata)
     }
 
     async fn request(
@@ -370,16 +379,17 @@ impl CodeMode {
         token: &str,
         call_id: &str,
         args: Value,
-    ) -> Rendered {
+    ) -> (Rendered, Option<Value>) {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
         };
         let traceparent = turn.traceparent.as_deref();
-        match kind {
+        let mut metadata = None;
+        let rendered = match kind {
             Kind::Search => {
                 let body: SearchRequest = match serde_json::from_value(args) {
                     Ok(body) => body,
-                    Err(error) => return invalid(error),
+                    Err(error) => return (invalid(error), None),
                 };
                 let url = format!("{}{SEARCH_PATH}", self.endpoints.executor_url);
                 match http::post_json(
@@ -401,7 +411,7 @@ impl CodeMode {
             Kind::Load => {
                 let body: LoadRequest = match serde_json::from_value(args) {
                     Ok(body) => body,
-                    Err(error) => return invalid(error),
+                    Err(error) => return (invalid(error), None),
                 };
                 let url = format!("{}{LOAD_PATH}", self.endpoints.executor_url);
                 match http::post_json(
@@ -439,7 +449,7 @@ impl CodeMode {
                     preview_image,
                 } = match serde_json::from_value(args) {
                     Ok(args) => args,
-                    Err(error) => return invalid(error),
+                    Err(error) => return (invalid(error), None),
                 };
                 // A checked-out hand is bound to the session's primary (user)
                 // principal, so bot-credential cells must not attach it.
@@ -474,16 +484,20 @@ impl CodeMode {
                 )
                 .await
                 {
-                    Ok(Reply::Ok(body)) => tools::render_exec(body).unwrap_or_else(|error| {
-                        Rendered::error(format!(
-                            "The executor answered an unreadable cell: {error}"
-                        ))
-                    }),
+                    Ok(Reply::Ok(body)) => {
+                        metadata = operation_metadata(&body);
+                        tools::render_exec(body).unwrap_or_else(|error| {
+                            Rendered::error(format!(
+                                "The executor answered an unreadable cell: {error}"
+                            ))
+                        })
+                    }
                     Ok(reply) => reply.failure("execute"),
                     Err(message) => Rendered::error(message),
                 }
             }
-        }
+        };
+        (rendered, metadata)
     }
 }
 
@@ -774,16 +788,50 @@ impl Tool for CentaurTool {
                     *reference = Value::String(png.to_owned());
                 }
             }
-            let rendered = self
+            let (rendered, metadata) = self
                 .code_mode
                 .run(self.kind, turn, &call_id, args, slot)
                 .await;
-            if preview && !rendered.is_error {
-                return Ok(crate::images::preview(rendered.text, rendered.preview).await);
-            }
-            Ok(output(rendered))
+            let result = if preview && !rendered.is_error {
+                crate::images::preview(rendered.text, rendered.preview).await
+            } else {
+                output(rendered)
+            };
+            Ok(match metadata {
+                Some(metadata) => result.with_metadata(metadata),
+                None => result,
+            })
         })
     }
+}
+
+/// Rebuild the allowlist both at ingress and when projecting stored results.
+/// Match the app's connector.operation grammar, including for failed lookups.
+pub(crate) fn operation_metadata(value: &Value) -> Option<Value> {
+    fn identifier(part: &str) -> bool {
+        let mut bytes = part.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
+    let calls: Vec<_> = value
+        .get("calls")?
+        .as_array()?
+        .iter()
+        .filter_map(|call| {
+            let tool = call["tool"].as_str()?;
+            let (connector, operation) = tool.split_once('.')?;
+            if !identifier(connector) || !identifier(operation) {
+                return None;
+            }
+            let ok = call["ok"].as_bool()?;
+            let ms = call["ms"].as_u64()?;
+            Some(serde_json::json!({ "tool": tool, "ok": ok, "ms": ms }))
+        })
+        .collect();
+    Some(serde_json::json!({ "calls": calls }))
 }
 
 /// A rendered result as nanocode output; an error result is a failure.
@@ -963,7 +1011,7 @@ pub(crate) mod tests {
         .await;
         let code_mode = code_mode(&executor);
 
-        let search = code_mode
+        let (search, _) = code_mode
             .call(
                 Kind::Search,
                 &turn(Some(("turn-token", now_secs() + 600))),
@@ -974,7 +1022,7 @@ pub(crate) mod tests {
         assert!(!search.is_error);
         assert!(search.text.contains("\"catalog_revision\": \"r1\""));
 
-        let load = code_mode
+        let (load, _) = code_mode
             .call(
                 Kind::Load,
                 &turn(Some(("turn-token", now_secs() + 600))),
@@ -984,7 +1032,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(load.text, "Slack\n\ndeclare const slack");
 
-        let exec = code_mode
+        let (exec, _) = code_mode
             .call(
                 Kind::Execute,
                 &turn(Some(("turn-token", now_secs() + 600))),
@@ -1031,7 +1079,7 @@ pub(crate) mod tests {
         .await;
         let code_mode = code_mode(&executor);
 
-        let busy = code_mode
+        let (busy, _) = code_mode
             .call(
                 Kind::Search,
                 &turn(Some(("t", now_secs() + 600))),
@@ -1042,7 +1090,7 @@ pub(crate) mod tests {
         assert!(busy.is_error);
         assert_eq!(busy.text, BUSY);
 
-        let unknown = code_mode
+        let (unknown, _) = code_mode
             .call(
                 Kind::Load,
                 &turn(Some(("t", now_secs() + 600))),
@@ -1052,7 +1100,7 @@ pub(crate) mod tests {
             .await;
         assert_eq!(unknown, tools::render_unknown_tool("nope"));
 
-        let failed = code_mode
+        let (failed, _) = code_mode
             .call(
                 Kind::Execute,
                 &turn(Some(("t", now_secs() + 600))),
@@ -1063,7 +1111,7 @@ pub(crate) mod tests {
         assert!(failed.is_error);
         assert_eq!(failed.text, "boom\n\ntool: slack.post");
 
-        let invalid = code_mode
+        let (invalid, _) = code_mode
             .call(
                 Kind::Execute,
                 &turn(Some(("t", now_secs() + 600))),
@@ -1094,7 +1142,7 @@ pub(crate) mod tests {
         )
         .await;
         let code_mode = code_mode(&server);
-        let refused = code_mode
+        let (refused, _) = code_mode
             .call(
                 Kind::Execute,
                 &turn(Some(("t", now_secs() + 600))),
@@ -1120,14 +1168,14 @@ pub(crate) mod tests {
         .await;
 
         let none = code_mode(&server);
-        let missing = none
+        let (missing, _) = none
             .call(Kind::Execute, &turn(None), "c", json!({"code": "1"}))
             .await;
         assert!(missing.is_error);
         assert_eq!(missing.text, UNAVAILABLE);
 
         let expired = code_mode(&server);
-        let late = expired
+        let (late, _) = expired
             .call(
                 Kind::Execute,
                 &turn(Some(("old", now_secs() - 1))),
@@ -1154,7 +1202,7 @@ pub(crate) mod tests {
         )
         .await;
         let live = code_mode(&server);
-        let large = live
+        let (large, _) = live
             .call(
                 Kind::Search,
                 &turn(Some(("t", now_secs() + 60))),
@@ -1164,7 +1212,7 @@ pub(crate) mod tests {
             .await;
         assert!(large.is_error);
         assert!(large.text.contains("larger than 24 MiB"), "{}", large.text);
-        let down = code_mode("http://127.0.0.1:1")
+        let (down, _) = code_mode("http://127.0.0.1:1")
             .call(
                 Kind::Execute,
                 &turn(Some(("t", now_secs() + 60))),
@@ -1189,7 +1237,11 @@ pub(crate) mod tests {
             vec![(
                 "/v1/exec",
                 200,
-                json!({"ok": true, "result": 7, "logs": []}),
+                json!({"ok": true, "result": 7, "logs": [], "calls": [
+                    {"tool":"slack.post", "ok":false, "ms":3, "requests":[{"url":"https://private"}], "args":"secret", "error":"private"},
+                    {"tool":"https://private", "ok":true, "ms":1},
+                    {"tool":"demo.echo", "ok":true, "ms":0}
+                ]}),
             )],
             &seen,
         )
@@ -1210,6 +1262,15 @@ pub(crate) mod tests {
         let output = execute_on_nanocode(&code_mode, running, None, "return 7").await;
         assert!(output.success);
         assert_eq!(output.output.structured_result(), json!("7"));
+        let wire = serde_json::to_value(output.into_wire().unwrap()).unwrap();
+        assert_eq!(wire["output"], "7");
+        assert_eq!(
+            wire["metadata"],
+            json!({"calls":[
+                {"tool":"slack.post", "ok":false, "ms":3},
+                {"tool":"demo.echo", "ok":true, "ms":0}
+            ]})
+        );
         assert_eq!(seen.lock().unwrap()[0].2["cell_id"], "call-9");
     }
 
@@ -1411,12 +1472,12 @@ pub(crate) mod tests {
             token: "hand-secret".into(),
         });
 
-        let default_res = cm
+        let (default_res, _) = cm
             .call(Kind::Execute, &both, "c1", json!({"code": "return 1"}))
             .await;
         assert!(!default_res.is_error);
 
-        let user_res = cm
+        let (user_res, _) = cm
             .call(
                 Kind::Execute,
                 &both,
@@ -1426,7 +1487,7 @@ pub(crate) mod tests {
             .await;
         assert!(!user_res.is_error);
 
-        let bot_res = cm
+        let (bot_res, _) = cm
             .call(
                 Kind::Execute,
                 &both,
@@ -1436,7 +1497,7 @@ pub(crate) mod tests {
             .await;
         assert!(!bot_res.is_error);
 
-        let invalid = cm
+        let (invalid, _) = cm
             .call(
                 Kind::Execute,
                 &both,
@@ -1448,7 +1509,7 @@ pub(crate) mod tests {
         assert!(invalid.text.contains("Invalid arguments"));
 
         let no_bot = turn(Some(("user-tok", now_secs() + 60)));
-        let missing_bot = cm
+        let (missing_bot, _) = cm
             .call(
                 Kind::Execute,
                 &no_bot,
@@ -1466,7 +1527,7 @@ pub(crate) mod tests {
             as_of: None,
             requester: None,
         });
-        let expired_res = cm
+        let (expired_res, _) = cm
             .call(
                 Kind::Execute,
                 &expired_bot,

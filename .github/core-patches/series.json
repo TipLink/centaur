@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "fbf44bd4772de7b9517639644afcffd0810a0648",
+  "result_tree": "4cf61bc7e81679fd38edbb5af74bd9afc71c850d",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -359,6 +359,10 @@
     {
       "file": "0089-confirm-slack-brain-history.patch",
       "sha256": "39cf2d2cf342fdedeac583cd15b6fad7000cdf0843e609e03cb26a8c616854c6"
+    },
+    {
+      "file": "0090-brain-operation-and-model-metadata.patch",
+      "sha256": "ce7785e1adef95c5d544ab48782684dccdf89ec6264c34ee4ab9172cf039b53e"
     }
   ]
 }

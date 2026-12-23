@@ -1,0 +1,770 @@
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 40a68c6e..48d0c42e 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -305,7 +305,7 @@ impl CodeMode {
+         call_id: &str,
+         args: Value,
+         slot: Option<tokio::sync::OwnedMutexGuard<crate::images::View>>,
+-    ) -> Rendered {
++    ) -> (Rendered, Option<Value>) {
+         let this = Arc::clone(self);
+         let call_id = call_id.to_owned();
+         let task = self.runtime.spawn(async move {
+@@ -314,22 +314,31 @@ impl CodeMode {
+         });
+         match AbortOnDrop(task).await {
+             Ok(rendered) => rendered,
+-            Err(error) => Rendered::error(format!("The Code Mode call did not finish: {error}")),
++            Err(error) => (
++                Rendered::error(format!("The Code Mode call did not finish: {error}")),
++                None,
++            ),
+         }
+     }
+ 
+     /// One call, on the tokio runtime.
+-    async fn call(&self, kind: Kind, turn: &Turn, call_id: &str, args: Value) -> Rendered {
++    async fn call(
++        &self,
++        kind: Kind,
++        turn: &Turn,
++        call_id: &str,
++        args: Value,
++    ) -> (Rendered, Option<Value>) {
+         let thread_key = turn.thread_key.as_str();
+         let request_id = turn.request_id.as_str();
+         let credentials = if kind == Kind::Execute {
+             match parse_execute_credentials(&args) {
+                 Ok(credentials) => credentials,
+                 Err(error) => {
+-                    return Rendered::error(format!(
+-                        "Invalid arguments for {}: {error}",
+-                        kind.name()
+-                    ));
++                    return (
++                        Rendered::error(format!("Invalid arguments for {}: {error}", kind.name())),
++                        None,
++                    );
+                 }
+             }
+         } else {
+@@ -338,18 +347,18 @@ impl CodeMode {
+         let token = match credentials {
+             ExecuteCredentials::User => match &turn.token {
+                 Some(token) => token,
+-                None => return Rendered::error(UNAVAILABLE),
++                None => return (Rendered::error(UNAVAILABLE), None),
+             },
+             ExecuteCredentials::Bot => match &turn.bot_token {
+                 Some(token) => token,
+-                None => return Rendered::error(BOT_CREDENTIALS_UNAVAILABLE),
++                None => return (Rendered::error(BOT_CREDENTIALS_UNAVAILABLE), None),
+             },
+         };
+         if token.expires_at <= now_secs() {
+-            return Rendered::error(EXPIRED);
++            return (Rendered::error(EXPIRED), None);
+         }
+         let started = std::time::Instant::now();
+-        let rendered = self.request(kind, turn, &token.token, call_id, args).await;
++        let (rendered, metadata) = self.request(kind, turn, &token.token, call_id, args).await;
+         info!(
+             thread_key,
+             request_id,
+@@ -360,7 +369,7 @@ impl CodeMode {
+             ms = started.elapsed().as_millis() as u64,
+             "Code Mode tool call"
+         );
+-        rendered
++        (rendered, metadata)
+     }
+ 
+     async fn request(
+@@ -370,16 +379,17 @@ impl CodeMode {
+         token: &str,
+         call_id: &str,
+         args: Value,
+-    ) -> Rendered {
++    ) -> (Rendered, Option<Value>) {
+         let invalid = |error: serde_json::Error| {
+             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
+         };
+         let traceparent = turn.traceparent.as_deref();
+-        match kind {
++        let mut metadata = None;
++        let rendered = match kind {
+             Kind::Search => {
+                 let body: SearchRequest = match serde_json::from_value(args) {
+                     Ok(body) => body,
+-                    Err(error) => return invalid(error),
++                    Err(error) => return (invalid(error), None),
+                 };
+                 let url = format!("{}{SEARCH_PATH}", self.endpoints.executor_url);
+                 match http::post_json(
+@@ -401,7 +411,7 @@ impl CodeMode {
+             Kind::Load => {
+                 let body: LoadRequest = match serde_json::from_value(args) {
+                     Ok(body) => body,
+-                    Err(error) => return invalid(error),
++                    Err(error) => return (invalid(error), None),
+                 };
+                 let url = format!("{}{LOAD_PATH}", self.endpoints.executor_url);
+                 match http::post_json(
+@@ -439,7 +449,7 @@ impl CodeMode {
+                     preview_image,
+                 } = match serde_json::from_value(args) {
+                     Ok(args) => args,
+-                    Err(error) => return invalid(error),
++                    Err(error) => return (invalid(error), None),
+                 };
+                 // A checked-out hand is bound to the session's primary (user)
+                 // principal, so bot-credential cells must not attach it.
+@@ -474,16 +484,20 @@ impl CodeMode {
+                 )
+                 .await
+                 {
+-                    Ok(Reply::Ok(body)) => tools::render_exec(body).unwrap_or_else(|error| {
+-                        Rendered::error(format!(
+-                            "The executor answered an unreadable cell: {error}"
+-                        ))
+-                    }),
++                    Ok(Reply::Ok(body)) => {
++                        metadata = operation_metadata(&body);
++                        tools::render_exec(body).unwrap_or_else(|error| {
++                            Rendered::error(format!(
++                                "The executor answered an unreadable cell: {error}"
++                            ))
++                        })
++                    }
+                     Ok(reply) => reply.failure("execute"),
+                     Err(message) => Rendered::error(message),
+                 }
+             }
+-        }
++        };
++        (rendered, metadata)
+     }
+ }
+ 
+@@ -774,18 +788,52 @@ impl Tool for CentaurTool {
+                     *reference = Value::String(png.to_owned());
+                 }
+             }
+-            let rendered = self
++            let (rendered, metadata) = self
+                 .code_mode
+                 .run(self.kind, turn, &call_id, args, slot)
+                 .await;
+-            if preview && !rendered.is_error {
+-                return Ok(crate::images::preview(rendered.text, rendered.preview).await);
+-            }
+-            Ok(output(rendered))
++            let result = if preview && !rendered.is_error {
++                crate::images::preview(rendered.text, rendered.preview).await
++            } else {
++                output(rendered)
++            };
++            Ok(match metadata {
++                Some(metadata) => result.with_metadata(metadata),
++                None => result,
++            })
+         })
+     }
+ }
+ 
++/// Rebuild the allowlist both at ingress and when projecting stored results.
++/// Match the app's connector.operation grammar, including for failed lookups.
++pub(crate) fn operation_metadata(value: &Value) -> Option<Value> {
++    fn identifier(part: &str) -> bool {
++        let mut bytes = part.bytes();
++        bytes
++            .next()
++            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
++            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
++    }
++
++    let calls: Vec<_> = value
++        .get("calls")?
++        .as_array()?
++        .iter()
++        .filter_map(|call| {
++            let tool = call["tool"].as_str()?;
++            let (connector, operation) = tool.split_once('.')?;
++            if !identifier(connector) || !identifier(operation) {
++                return None;
++            }
++            let ok = call["ok"].as_bool()?;
++            let ms = call["ms"].as_u64()?;
++            Some(serde_json::json!({ "tool": tool, "ok": ok, "ms": ms }))
++        })
++        .collect();
++    Some(serde_json::json!({ "calls": calls }))
++}
++
+ /// A rendered result as nanocode output; an error result is a failure.
+ fn output(rendered: Rendered) -> ToolOutput {
+     if rendered.is_error {
+@@ -963,7 +1011,7 @@ pub(crate) mod tests {
+         .await;
+         let code_mode = code_mode(&executor);
+ 
+-        let search = code_mode
++        let (search, _) = code_mode
+             .call(
+                 Kind::Search,
+                 &turn(Some(("turn-token", now_secs() + 600))),
+@@ -974,7 +1022,7 @@ pub(crate) mod tests {
+         assert!(!search.is_error);
+         assert!(search.text.contains("\"catalog_revision\": \"r1\""));
+ 
+-        let load = code_mode
++        let (load, _) = code_mode
+             .call(
+                 Kind::Load,
+                 &turn(Some(("turn-token", now_secs() + 600))),
+@@ -984,7 +1032,7 @@ pub(crate) mod tests {
+             .await;
+         assert_eq!(load.text, "Slack\n\ndeclare const slack");
+ 
+-        let exec = code_mode
++        let (exec, _) = code_mode
+             .call(
+                 Kind::Execute,
+                 &turn(Some(("turn-token", now_secs() + 600))),
+@@ -1031,7 +1079,7 @@ pub(crate) mod tests {
+         .await;
+         let code_mode = code_mode(&executor);
+ 
+-        let busy = code_mode
++        let (busy, _) = code_mode
+             .call(
+                 Kind::Search,
+                 &turn(Some(("t", now_secs() + 600))),
+@@ -1042,7 +1090,7 @@ pub(crate) mod tests {
+         assert!(busy.is_error);
+         assert_eq!(busy.text, BUSY);
+ 
+-        let unknown = code_mode
++        let (unknown, _) = code_mode
+             .call(
+                 Kind::Load,
+                 &turn(Some(("t", now_secs() + 600))),
+@@ -1052,7 +1100,7 @@ pub(crate) mod tests {
+             .await;
+         assert_eq!(unknown, tools::render_unknown_tool("nope"));
+ 
+-        let failed = code_mode
++        let (failed, _) = code_mode
+             .call(
+                 Kind::Execute,
+                 &turn(Some(("t", now_secs() + 600))),
+@@ -1063,7 +1111,7 @@ pub(crate) mod tests {
+         assert!(failed.is_error);
+         assert_eq!(failed.text, "boom\n\ntool: slack.post");
+ 
+-        let invalid = code_mode
++        let (invalid, _) = code_mode
+             .call(
+                 Kind::Execute,
+                 &turn(Some(("t", now_secs() + 600))),
+@@ -1094,7 +1142,7 @@ pub(crate) mod tests {
+         )
+         .await;
+         let code_mode = code_mode(&server);
+-        let refused = code_mode
++        let (refused, _) = code_mode
+             .call(
+                 Kind::Execute,
+                 &turn(Some(("t", now_secs() + 600))),
+@@ -1120,14 +1168,14 @@ pub(crate) mod tests {
+         .await;
+ 
+         let none = code_mode(&server);
+-        let missing = none
++        let (missing, _) = none
+             .call(Kind::Execute, &turn(None), "c", json!({"code": "1"}))
+             .await;
+         assert!(missing.is_error);
+         assert_eq!(missing.text, UNAVAILABLE);
+ 
+         let expired = code_mode(&server);
+-        let late = expired
++        let (late, _) = expired
+             .call(
+                 Kind::Execute,
+                 &turn(Some(("old", now_secs() - 1))),
+@@ -1154,7 +1202,7 @@ pub(crate) mod tests {
+         )
+         .await;
+         let live = code_mode(&server);
+-        let large = live
++        let (large, _) = live
+             .call(
+                 Kind::Search,
+                 &turn(Some(("t", now_secs() + 60))),
+@@ -1164,7 +1212,7 @@ pub(crate) mod tests {
+             .await;
+         assert!(large.is_error);
+         assert!(large.text.contains("larger than 24 MiB"), "{}", large.text);
+-        let down = code_mode("http://127.0.0.1:1")
++        let (down, _) = code_mode("http://127.0.0.1:1")
+             .call(
+                 Kind::Execute,
+                 &turn(Some(("t", now_secs() + 60))),
+@@ -1189,7 +1237,11 @@ pub(crate) mod tests {
+             vec![(
+                 "/v1/exec",
+                 200,
+-                json!({"ok": true, "result": 7, "logs": []}),
++                json!({"ok": true, "result": 7, "logs": [], "calls": [
++                    {"tool":"slack.post", "ok":false, "ms":3, "requests":[{"url":"https://private"}], "args":"secret", "error":"private"},
++                    {"tool":"https://private", "ok":true, "ms":1},
++                    {"tool":"demo.echo", "ok":true, "ms":0}
++                ]}),
+             )],
+             &seen,
+         )
+@@ -1210,6 +1262,15 @@ pub(crate) mod tests {
+         let output = execute_on_nanocode(&code_mode, running, None, "return 7").await;
+         assert!(output.success);
+         assert_eq!(output.output.structured_result(), json!("7"));
++        let wire = serde_json::to_value(output.into_wire().unwrap()).unwrap();
++        assert_eq!(wire["output"], "7");
++        assert_eq!(
++            wire["metadata"],
++            json!({"calls":[
++                {"tool":"slack.post", "ok":false, "ms":3},
++                {"tool":"demo.echo", "ok":true, "ms":0}
++            ]})
++        );
+         assert_eq!(seen.lock().unwrap()[0].2["cell_id"], "call-9");
+     }
+ 
+@@ -1411,12 +1472,12 @@ pub(crate) mod tests {
+             token: "hand-secret".into(),
+         });
+ 
+-        let default_res = cm
++        let (default_res, _) = cm
+             .call(Kind::Execute, &both, "c1", json!({"code": "return 1"}))
+             .await;
+         assert!(!default_res.is_error);
+ 
+-        let user_res = cm
++        let (user_res, _) = cm
+             .call(
+                 Kind::Execute,
+                 &both,
+@@ -1426,7 +1487,7 @@ pub(crate) mod tests {
+             .await;
+         assert!(!user_res.is_error);
+ 
+-        let bot_res = cm
++        let (bot_res, _) = cm
+             .call(
+                 Kind::Execute,
+                 &both,
+@@ -1436,7 +1497,7 @@ pub(crate) mod tests {
+             .await;
+         assert!(!bot_res.is_error);
+ 
+-        let invalid = cm
++        let (invalid, _) = cm
+             .call(
+                 Kind::Execute,
+                 &both,
+@@ -1448,7 +1509,7 @@ pub(crate) mod tests {
+         assert!(invalid.text.contains("Invalid arguments"));
+ 
+         let no_bot = turn(Some(("user-tok", now_secs() + 60)));
+-        let missing_bot = cm
++        let (missing_bot, _) = cm
+             .call(
+                 Kind::Execute,
+                 &no_bot,
+@@ -1466,7 +1527,7 @@ pub(crate) mod tests {
+             as_of: None,
+             requester: None,
+         });
+-        let expired_res = cm
++        let (expired_res, _) = cm
+             .call(
+                 Kind::Execute,
+                 &expired_bot,
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index b43ec808..6725af13 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -58,6 +58,19 @@ struct Running {
+     turn: Turn,
+     started_at_ms: u64,
+     first_token: bool,
++    model: Option<String>,
++    reasoning_effort: Option<String>,
++}
++
++impl Running {
++    fn add_settings(&self, payload: &mut Value) {
++        if let Some(model) = &self.model {
++            payload["model"] = json!(model);
++        }
++        if let Some(effort) = &self.reasoning_effort {
++            payload["reasoning_effort"] = json!(effort);
++        }
++    }
+ }
+ 
+ impl Projector {
+@@ -202,6 +215,8 @@ impl Projector {
+                 turn,
+                 started_at_ms: at_ms,
+                 first_token: false,
++                model: None,
++                reasoning_effort: None,
+             },
+         );
+     }
+@@ -275,6 +290,18 @@ impl Projector {
+         let event = &entry.body["event"];
+         let kind = event["type"].as_str().unwrap_or_default();
+         let payload = &event["payload"];
++        // The backend reports what it actually applied after "running".
++        // Queued settings can differ if a session switch failed.
++        if kind == "run.started" {
++            let label = |key: &str| {
++                payload[key]
++                    .as_str()
++                    .filter(|s| !s.trim().is_empty())
++                    .map(str::to_owned)
++            };
++            running.model = label("model");
++            running.reasoning_effort = label("effort");
++        }
+         out.lines(running.turn.event(kind, payload, entry.created_at_ms));
+         if !running.first_token
+             && kind == "assistant.delta"
+@@ -285,17 +312,14 @@ impl Projector {
+                 .is_some_and(|text| !text.is_empty())
+         {
+             running.first_token = true;
+-            out.push(
+-                "session.first_token",
+-                json!({
+-                    "execution_id": request_id,
+-                    "thread_key": self.thread_key,
+-                    "harness_type": "nanocode",
+-                    "latency_ms": entry.created_at_ms.saturating_sub(running.started_at_ms),
+-                })
+-                .to_string(),
+-                false,
+-            );
++            let mut first_token = json!({
++                "execution_id": request_id,
++                "thread_key": self.thread_key,
++                "harness_type": "nanocode",
++                "latency_ms": entry.created_at_ms.saturating_sub(running.started_at_ms),
++            });
++            running.add_settings(&mut first_token);
++            out.push("session.first_token", first_token.to_string(), false);
+         }
+     }
+ 
+@@ -334,7 +358,10 @@ impl Projector {
+                 }
+             }
+         }
+-        let base = json!({"execution_id": request_id, "thread_key": self.thread_key});
++        let mut base = json!({"execution_id": request_id, "thread_key": self.thread_key});
++        if let Some(running) = &running {
++            running.add_settings(&mut base);
++        }
+         match status {
+             "completed" => {
+                 if let Some(running) = &mut running {
+@@ -471,6 +498,78 @@ mod tests {
+             .collect()
+     }
+ 
++    #[test]
++    fn backend_settings_enrich_existing_events_without_moving_cursors() {
++        let mut projector = Projector::new("sess", "thread");
++        let running = json!({"type": "running"});
++        projector.project(&entry(1, "a", 0, &running));
++        let started = agent(
++            "run.started",
++            json!({
++                "model": "gpt-5.4", "effort": "xhigh", "workspace": "private"
++            }),
++        );
++        assert!(projector.project(&entry(2, "a", 1, &started)).is_empty());
++        let child = json!({"source": "subagent", "update": {
++            "type": "event", "event": {"type": "run.started", "payload": {
++                "model": "child", "effort": "low"
++            }}
++        }});
++        projector.project(&entry(3, "a", 2, &child));
++        assert!(projector.project(&entry(4, "a", 3, &running)).is_empty());
++
++        let delta = agent("assistant.delta", json!({"item_id": "m", "text": "Hi"}));
++        let streamed = projector.project(&entry(5, "a", 4, &delta));
++        let result = json!({"type": "result", "status": "completed"});
++        let end = projector.project(&entry(6, "a", 5, &result));
++        assert_eq!(streamed[2].event_type, "session.first_token");
++        assert_eq!(streamed[2].id, 5 * EVENTS_PER_ENTRY + 2);
++        assert_eq!(end[1].event_type, "session.execution_completed");
++        assert_eq!(end[1].id, 6 * EVENTS_PER_ENTRY + 1);
++        for event in [&streamed[2], &end[1]] {
++            let data: Value = serde_json::from_str(&event.data).unwrap();
++            assert_eq!(data["model"], "gpt-5.4");
++            assert_eq!(data["reasoning_effort"], "xhigh");
++            assert!(data.get("workspace").is_none());
++        }
++
++        projector.project(&entry(7, "b", 6, &running));
++        let failed = json!({"type": "result", "status": "failed"});
++        let end = projector.project(&entry(8, "b", 7, &failed));
++        let data: Value = serde_json::from_str(&end.last().unwrap().data).unwrap();
++        assert!(data.get("model").is_none());
++        assert!(data.get("reasoning_effort").is_none());
++    }
++
++    #[test]
++    fn terminal_settings_are_independently_optional_without_a_first_token() {
++        for (status, labels, expected, absent) in [
++            (
++                "failed",
++                json!({"model": "gemini", "effort": null}),
++                ("model", "gemini"),
++                "reasoning_effort",
++            ),
++            (
++                "cancelled",
++                json!({"model": " ", "effort": "8192"}),
++                ("reasoning_effort", "8192"),
++                "model",
++            ),
++        ] {
++            let mut projector = Projector::new("sess", "thread");
++            projector.project(&entry(1, "a", 0, &json!({"type": "running"})));
++            projector.project(&entry(2, "a", 1, &agent("run.started", labels)));
++            let result = json!({"type": "result", "status": status});
++            let end = projector.project(&entry(3, "a", 2, &result));
++            let event = end.last().unwrap();
++            assert!(event.terminal);
++            let data: Value = serde_json::from_str(&event.data).unwrap();
++            assert_eq!(data[expected.0], expected.1);
++            assert!(data.get(absent).is_none());
++        }
++    }
++
+     #[test]
+     fn a_completed_turn_projects_the_client_stream() {
+         let mut projector = Projector::new("sess", "slack:T:C:1");
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 1fcd4ceb..14477f2d 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -2250,7 +2250,9 @@ pub(crate) mod tests {
+             vec![(
+                 "/v1/exec",
+                 200,
+-                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
++                json!({"ok": true, "result": {"answer": 42}, "logs": [], "calls": [
++                    {"tool":"demo.lookup", "ok":true, "ms":14, "requests":[{"url":"private-request"}]}
++                ]}),
+             )],
+             &seen,
+         )
+@@ -2301,6 +2303,11 @@ pub(crate) mod tests {
+         let completed = tool_items[1].1;
+         assert_eq!(completed["server"], "centaur");
+         assert_eq!(completed["tool"], "centaur_execute");
++        assert_eq!(
++            completed["codeMode"],
++            json!({"calls":[{"tool":"demo.lookup","ok":true,"ms":14}]}),
++        );
++        assert!(!stream.contains("private-request"));
+         assert_eq!(completed["status"], "completed", "{completed}");
+         assert_eq!(completed["id"], "call_cell_1");
+         assert_eq!(completed["arguments"], json!({"code": "return 42"}));
+@@ -2323,6 +2330,11 @@ pub(crate) mod tests {
+         // The model sees the tools as direct functions and the instructions
+         // as developer instructions.
+         let bodies = bodies.lock().unwrap();
++        assert!(
++            !serde_json::to_string(&*bodies)
++                .unwrap()
++                .contains("demo.lookup")
++        );
+         let developer = bodies[0]["input"]
+             .as_array()
+             .unwrap()
+@@ -3631,6 +3643,23 @@ pub(crate) mod tests {
+         let thread = "slack:T:C:same-provider-routing";
+         let (token, _) = brain.token(thread, now());
+ 
++        let check_stream = |stream: String, effort: &str| {
++            assert!(stream.contains("Deep Astra reply."));
++            for kind in ["session.first_token", "session.execution_completed"] {
++                let frame = stream
++                    .split("\n\n")
++                    .find(|frame| frame.contains(&format!("event: {kind}")))
++                    .unwrap();
++                let data = frame
++                    .lines()
++                    .find_map(|line| line.strip_prefix("data: "))
++                    .unwrap();
++                let payload: Value = serde_json::from_str(data).unwrap();
++                assert_eq!(payload["model"], "gpt-6.3-astra");
++                assert_eq!(payload["reasoning_effort"], effort);
++            }
++        };
++
+         // Turn 1: gpt-6.3-astra / medium.
+         let (status, body) = brain
+             .submit_body(
+@@ -3650,11 +3679,7 @@ pub(crate) mod tests {
+         assert_eq!(status, 200, "{body}");
+         assert_eq!(body["model"], "gpt-6.3-astra");
+         assert_eq!(body["reasoning"], "medium");
+-        assert!(
+-            events(&brain, thread, "exe_1")
+-                .await
+-                .contains("Deep Astra reply.")
+-        );
++        check_stream(events(&brain, thread, "exe_1").await, "medium");
+ 
+         // Turn 2: escalate thinking to high on the same model & session.
+         let (status, body) = brain
+@@ -3675,11 +3700,7 @@ pub(crate) mod tests {
+         assert_eq!(status, 200, "{body}");
+         assert_eq!(body["model"], "gpt-6.3-astra");
+         assert_eq!(body["reasoning"], "high");
+-        assert!(
+-            events(&brain, thread, "exe_2")
+-                .await
+-                .contains("Deep Astra reply.")
+-        );
++        check_stream(events(&brain, thread, "exe_2").await, "high");
+ 
+         // Turn 3: omit model/reasoning (fail-open) -> keeps gpt-6.3-astra / high.
+         let (status, body) = brain
+@@ -3698,11 +3719,7 @@ pub(crate) mod tests {
+         assert_eq!(status, 200, "{body}");
+         assert_eq!(body["model"], "gpt-6.3-astra");
+         assert_eq!(body["reasoning"], "high");
+-        assert!(
+-            events(&brain, thread, "exe_3")
+-                .await
+-                .contains("Deep Astra reply.")
+-        );
++        check_stream(events(&brain, thread, "exe_3").await, "high");
+ 
+         let effective_effort = |req: &Value| -> Option<String> {
+             req["input"]
+diff --git a/crates/centaur-brain/src/translate.rs b/crates/centaur-brain/src/translate.rs
+index ee804252..585318b8 100644
+--- a/crates/centaur-brain/src/translate.rs
++++ b/crates/centaur-brain/src/translate.rs
+@@ -228,12 +228,22 @@ impl Turn {
+                 call
+             }
+         };
+-        let text = result_text(&payload["result"]);
++        // Gate log replay carries ToolOutputWire in result. Direct events
++        // carry the body in result and metadata alongside it.
++        let result = &payload["result"];
++        let execute = call.tool == "centaur_execute";
++        let (body, metadata) =
++            if execute && result["success"].is_boolean() && result.get("output").is_some() {
++                (&result["output"], &result["metadata"])
++            } else {
++                (result, &payload["metadata"])
++            };
++        let text = result_text(body);
+         let duration_ms = payload["duration_ns"]
+             .as_u64()
+             .map(|nanos| nanos / 1_000_000)
+             .unwrap_or_else(|| at_ms.saturating_sub(call.started_at_ms));
+-        let item = if payload["status"] == "completed" {
++        let mut item = if payload["status"] == "completed" {
+             self.tool_item(
+                 id,
+                 &call,
+@@ -260,6 +270,9 @@ impl Turn {
+                 Some(duration_ms),
+             )
+         };
++        if execute && let Some(activity) = crate::codemode::operation_metadata(metadata) {
++            item["codeMode"] = activity;
++        }
+         out.push(self.item_notification("item/completed", item, at_ms));
+         out
+     }
+@@ -477,6 +490,65 @@ mod tests {
+         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "interrupted");
+     }
+ 
++    #[test]
++    fn execute_projects_only_valid_operations_from_the_gate_wire() {
++        let (mut turn, _) = Turn::start("t", "turn-1", false);
++        let output = nanocode::tool_contract::ToolOutput::error("cell failed")
++            .with_metadata(json!({"calls": [
++                {"tool":"hand.exec_command","ok":false,"ms":0,"requests":["secret"],"args":"secret"},
++                {"tool":"demo.echo","ok":"true","ms":1},
++                {"tool":"demo.echo","ok":true,"ms":-1},
++                {"tool":"demo.echo","ok":true,"ms":1.5},
++                {"tool":"demo.echo","ok":true},
++                {"tool":"demo.echo.extra","ok":true,"ms":0},
++                {"tool":"demo.echo secret","ok":true,"ms":0},
++                {"tool":"demo.","ok":true,"ms":1}
++            ], "logs":"secret"}));
++        let lines = turn.event(
++            "tool.result",
++            &json!({
++                "call_id":"c", "tool":"centaur_execute", "status":"failed",
++                "result":output.into_wire().unwrap()
++            }),
++            10,
++        );
++        assert_eq!(methods(&lines), ["item/started", "item/completed"]);
++        assert!(parse(&lines[0])["params"]["item"].get("codeMode").is_none());
++        let item = &parse(&lines[1])["params"]["item"];
++        assert_eq!(item["error"]["message"], "cell failed");
++        assert_eq!(
++            item["codeMode"],
++            json!({"calls":[{"tool":"hand.exec_command","ok":false,"ms":0}]})
++        );
++        assert!(!lines[1].contains("secret"));
++    }
++
++    #[test]
++    fn direct_metadata_is_scoped_to_execute_and_distinguishes_empty_from_absent() {
++        for (tool, metadata, expected) in [
++            (
++                "centaur_execute",
++                json!({"calls":[]}),
++                Some(json!({"calls":[]})),
++            ),
++            ("centaur_execute", json!({"calls":false}), None),
++            ("centaur_catalog_load", json!({"calls":[]}), None),
++        ] {
++            let (mut turn, _) = Turn::start("t", "turn-1", false);
++            let lines = turn.event(
++                "tool.result",
++                &json!({
++                    "call_id":"c", "tool":tool, "status":"completed",
++                    "result":"7", "metadata":metadata
++                }),
++                10,
++            );
++            let item = &parse(&lines[1])["params"]["item"];
++            assert_eq!(item.get("codeMode"), expected.as_ref());
++            assert_eq!(item["result"]["content"][0]["text"], "7");
++        }
++    }
++
+     #[test]
+     fn tool_calls_become_mcp_tool_call_items() {
+         let (mut turn, _) = Turn::start("thread-1", "turn-1", false);
