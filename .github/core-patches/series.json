@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "398799eb88349e9f23f519c9d99986d056232423",
+  "result_tree": "f9913cb642e05b0fa73d95cda94b5ef7759f8634",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -419,6 +419,10 @@
     {
       "file": "0107-scheduled-tasks-follow-brain-channels.patch",
       "sha256": "94f0b408ee89224ae9a38793bfb15ec7cf24cd3d340d4bb6e289348cd0bfe4e4"
+    },
+    {
+      "file": "0108-nanocode-4492fcd4.patch",
+      "sha256": "c78cf5249daae175b999aa215784d6f6e44dedb72e0a4729aca5326021cf0b8d"
     }
   ]
 }
