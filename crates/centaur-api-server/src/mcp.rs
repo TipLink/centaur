@@ -70,6 +70,8 @@ struct McpToolCallParams {
 #[serde(deny_unknown_fields)]
 struct CentaurCatalogLoadArguments {
     tool: String,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -369,7 +371,10 @@ async fn mcp_codemode_load_result(
     mcp_codemode_result(
         state,
         principal,
-        codemode::CodemodeRequest::Load { tool: args.tool },
+        codemode::CodemodeRequest::Load {
+            tool: args.tool,
+            offset: args.offset,
+        },
     )
     .await
 }

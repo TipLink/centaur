@@ -1805,8 +1805,44 @@ async fn check_brain_automation(
     let dm = auth(&codemode_permission_claims(
         claims["requester"].as_str().unwrap(),
     ));
-    assert_eq!(call(app, M::GET, &path, &token, None).await.0, S::NOT_FOUND);
-    assert_eq!(call(app, M::GET, &path, &dm, None).await.0, S::OK);
+    assert_eq!(call(app, M::GET, &path, &token, None).await.0, S::OK);
+    let (status, listed) = call(app, M::GET, tasks, &token, None).await;
+    assert_eq!(status, S::OK);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 2);
+    let (other, _) = f.user("other-scheduler", "active", false).await;
+    let mut alternate = claims.clone();
+    alternate["requester"] = json!(oid(
+        "prn",
+        f.principal("user", Some("T98765432"), other).await
+    ));
+    let other_token = auth(&alternate);
+    let (status, listed) = call(app, M::GET, tasks, &other_token, None).await;
+    assert_eq!(status, S::OK);
+    assert_eq!(listed["data"], json!([]));
+    let disable = Some(json!({"data":{"enabled":false}}));
+    for (method, target, body) in [
+        (M::GET, path.clone(), None),
+        (M::PATCH, path.clone(), disable.clone()),
+        (M::DELETE, path.clone(), None),
+        (M::POST, format!("{path}/run"), None),
+    ] {
+        assert_eq!(
+            call(app, method, &target, &other_token, body).await.0,
+            S::NOT_FOUND
+        );
+    }
+    let spoof = Some(json!({"data":{"owner":"someone-else","enabled":false}}));
+    assert_eq!(
+        call(app, M::PATCH, &path, &token, spoof).await.0,
+        S::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(call(app, M::PATCH, &path, &token, disable).await.0, S::OK);
+    assert_eq!(
+        call(app, M::POST, &format!("{path}/run"), &token, None)
+            .await
+            .0,
+        S::UNPROCESSABLE_ENTITY
+    );
 
     // One-shot task via `run_at` (with timezone offset) sets `run_at` and
     // `next_run_at` and leaves `cron_expression` null; sending both returns 422.
@@ -1852,7 +1888,10 @@ async fn check_brain_automation(
     );
 
     let current = running.send_replace(json!({"running":null,"queued":[]}));
-    assert_eq!(call(app, M::GET, &task_path, &token, None).await.0, S::OK);
+    assert_eq!(
+        call(app, M::GET, &task_path, &token, None).await.0,
+        S::FORBIDDEN
+    );
     for (method, path) in [
         (M::POST, tasks),
         (M::PATCH, &task_path),
@@ -1965,8 +2004,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
         format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
     };
 
-    // An inactive home-workspace requester can list schedules. Only a live
-    // turn can create one, as exercised by check_brain_automation.
+    // Even reads expose personal prompts, so they need a live requester.
     let home_auth = token_for(Some(oid("prn", home_requester)));
     let list_response = send(
         &app,
@@ -1978,7 +2016,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
         ),
     )
     .await;
-    assert_eq!(list_response.status(), StatusCode::OK);
+    assert_eq!(list_response.status(), StatusCode::FORBIDDEN);
 
     let create_body = json!({
         "data": {

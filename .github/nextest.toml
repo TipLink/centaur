@@ -27,8 +27,8 @@ filter = """
   | (package(centaur-session-runtime) & test(/^(adoption_tests|retention)::/))
   | (package(centaur-hands) & test(/^store::tests::/))
   | (package(centaur-sandbox-manager) & test(/^(warm_pool|reaper)::tests::/))
-  | (package(centaur-api-server) & test(/^(tests|console::tests_db)::/))
-  | (package(centaur-workflows) & test(/^(slack_button_feedback::|tests::pilot_queue_validation_is_read_only$)/))
+  | (package(centaur-api-server) & test(/^(tests|delegation_tests|console::tests_db)::/))
+  | (package(centaur-workflows) & test(/^(slack_button_feedback::|tests::(pilot_queue_validation|active_task_queries)_)/))
 """
 test-group = 'session-sqlx-cluster'
 

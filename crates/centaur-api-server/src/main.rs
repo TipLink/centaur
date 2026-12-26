@@ -2,9 +2,9 @@ mod activity_summary;
 mod args;
 
 use centaur_api_server::{
-    ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    ApiAuthConfig, AppState, SessionAdmission, UserAssertions, build_router_with_app_state,
+    partition_slack_external_team_ids, spawn_scheduled_task_scheduler,
+    spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{
     BotBrainConfig, ModelRoute, ModelRoutingConfig, PromptSkill, SessionRuntime, SystemPromptSource,
@@ -45,7 +45,10 @@ async fn main() -> Result<(), ServerError> {
         "starting centaur api-rs server"
     );
 
-    let mut app_state = AppState::unready(api_auth).with_hands_enabled(args.hands_enabled());
+    let mut app_state = AppState::unready(api_auth)
+        .with_hands_enabled(args.hands_enabled())
+        .with_user_assertions(UserAssertions::from_env().map_err(ServerError::Config)?)
+        .with_session_admission(SessionAdmission::from_env().map_err(ServerError::Config)?);
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }
@@ -416,6 +419,8 @@ async fn shutdown_signal() {
 
 #[derive(Debug, Error)]
 pub(crate) enum ServerError {
+    #[error("invalid configuration: {0}")]
+    Config(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

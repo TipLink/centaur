@@ -1,0 +1,237 @@
+diff --git a/crates/centaur-api-server/src/mcp.rs b/crates/centaur-api-server/src/mcp.rs
+index bb47d7000c64f2025b8ea3acd216747e4d4a4e70..34ffa2425417613ded36e14bd18f6efaac2c67ee 100644
+--- a/crates/centaur-api-server/src/mcp.rs
++++ b/crates/centaur-api-server/src/mcp.rs
+@@ -70,6 +70,8 @@ struct McpToolCallParams {
+ #[serde(deny_unknown_fields)]
+ struct CentaurCatalogLoadArguments {
+     tool: String,
++    #[serde(default)]
++    offset: usize,
+ }
+ 
+ #[derive(Debug, Deserialize)]
+@@ -369,7 +371,10 @@ async fn mcp_codemode_load_result(
+     mcp_codemode_result(
+         state,
+         principal,
+-        codemode::CodemodeRequest::Load { tool: args.tool },
++        codemode::CodemodeRequest::Load {
++            tool: args.tool,
++            offset: args.offset,
++        },
+     )
+     .await
+ }
+diff --git a/crates/centaur-api-server/src/mcp/codemode.rs b/crates/centaur-api-server/src/mcp/codemode.rs
+index a99b8b122435afa24b6ec413e3ebaf96fe81601a..996b0e149488395b716ddd9643708025fb5e8ab2 100644
+--- a/crates/centaur-api-server/src/mcp/codemode.rs
++++ b/crates/centaur-api-server/src/mcp/codemode.rs
+@@ -56,7 +56,7 @@ fn policy_json(filter: &ToolHostToolFilter) -> Value {
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub(super) enum CodemodeRequest {
+     Search { query: String, limit: u32 },
+-    Load { tool: String },
++    Load { tool: String, offset: usize },
+     Exec { code: String },
+ }
+ 
+@@ -81,7 +81,7 @@ impl CodemodeRequest {
+             Self::Search { query, limit } => {
+                 json!({"query": query, "limit": limit, "policy": policy})
+             }
+-            Self::Load { tool } => json!({"tool": tool, "policy": policy}),
++            Self::Load { tool, .. } => json!({"tool": tool, "policy": policy}),
+             Self::Exec { code } => json!({"code": code, "policy": policy}),
+         }
+     }
+@@ -173,7 +173,7 @@ async fn decode_response(
+         ));
+     }
+     if status == reqwest::StatusCode::NOT_FOUND
+-        && let CodemodeRequest::Load { tool } = request
++        && let CodemodeRequest::Load { tool, .. } = request
+     {
+         return Ok(unknown_tool(tool));
+     }
+@@ -194,7 +194,7 @@ async fn decode_response(
+     })?;
+     match request {
+         CodemodeRequest::Search { .. } => search_result(body),
+-        CodemodeRequest::Load { .. } => load_result(body),
++        CodemodeRequest::Load { offset, .. } => Ok(rendered(tools::render_load(&body, *offset))),
+         CodemodeRequest::Exec { .. } => exec_result(body),
+     }
+ }
+@@ -229,10 +229,6 @@ fn search_result(body: Value) -> Result<McpToolCallOutcome, ApiError> {
+     Ok(rendered(tools::render_search(body)))
+ }
+ 
+-fn load_result(body: Value) -> Result<McpToolCallOutcome, ApiError> {
+-    Ok(rendered(tools::render_load(&body)))
+-}
+-
+ fn exec_result(body: Value) -> Result<McpToolCallOutcome, ApiError> {
+     let rendered_cell = tools::render_exec(body).map_err(|error| {
+         ApiError::Internal(format!("decoding Code Mode cell response: {error}"))
+@@ -410,6 +406,7 @@ mod tests {
+         let outcome = forward(
+             &endpoint,
+             CodemodeRequest::Load {
++                offset: 0,
+                 tool: "slack".to_owned(),
+             },
+             &policy(None, None),
+@@ -426,6 +423,7 @@ mod tests {
+         let unknown = forward(
+             &endpoint,
+             CodemodeRequest::Load {
++                offset: 0,
+                 tool: "nope".to_owned(),
+             },
+             &policy(None, None),
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 48d0c42e54e48bb1d1cfaa98ee10ca72de798193..0cc785edbb17b6d8e87bfa84614de016b86104cf 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -409,7 +409,14 @@ impl CodeMode {
+                 }
+             }
+             Kind::Load => {
+-                let body: LoadRequest = match serde_json::from_value(args) {
++                #[derive(Deserialize)]
++                struct LoadArgs {
++                    #[serde(flatten)]
++                    body: LoadRequest,
++                    #[serde(default)]
++                    offset: usize,
++                }
++                let LoadArgs { body, offset } = match serde_json::from_value(args) {
+                     Ok(body) => body,
+                     Err(error) => return (invalid(error), None),
+                 };
+@@ -425,7 +432,7 @@ impl CodeMode {
+                 )
+                 .await
+                 {
+-                    Ok(Reply::Ok(reply)) => tools::render_load(&reply),
++                    Ok(Reply::Ok(reply)) => tools::render_load(&reply, offset),
+                     Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
+                         tools::render_unknown_tool(&body.tool)
+                     }
+@@ -985,6 +992,38 @@ pub(crate) mod tests {
+         assert!(execution.slots().is_empty());
+     }
+ 
++    #[tokio::test]
++    async fn catalog_load_recovers_a_declaration_in_the_missing_middle() {
++        let seen = Seen::default();
++        let brief = format!(
++            "{}🦀interface Middle {{}}{}",
++            "x".repeat(39_999),
++            "z".repeat(45_000)
++        );
++        let executor = serve(
++            vec![("/v1/load", 200, json!({"tool": "demo", "brief": brief}))],
++            &seen,
++        )
++        .await;
++        let cm = code_mode(&executor);
++        let turn = turn(Some(("turn-token", now_secs() + 600)));
++        let (first, _) = cm
++            .call(Kind::Load, &turn, "first", json!({"tool": "demo"}))
++            .await;
++        assert!(first.text.contains("offset=39999"));
++        let (middle, _) = cm
++            .call(
++                Kind::Load,
++                &turn,
++                "middle",
++                json!({"tool": "demo", "offset": 39999}),
++            )
++            .await;
++        assert!(middle.text.contains("🦀interface Middle {}"));
++        assert!(middle.text.contains("offset=79999"));
++        assert_eq!(seen.lock().unwrap()[1].2, json!({"tool":"demo"}));
++    }
++
+     #[tokio::test]
+     async fn forwards_the_tokens_and_renders_results() {
+         let seen = Seen::default();
+diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
+index 395182aa6e7d1cc569840fb0eb045b795cb0c62c..039db3fabac8a9df28259ce65c1a213f3eb7b1a8 100644
+--- a/crates/centaur-codemode-protocol/src/tools.rs
++++ b/crates/centaur-codemode-protocol/src/tools.rs
+@@ -134,6 +134,11 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
+                 "required": ["tool"],
+                 "additionalProperties": false,
+                 "properties": {
++                    "offset": {
++                        "type": "integer",
++                        "minimum": 0,
++                        "description": "To continue a truncated declaration, use the byte offset printed in the previous result.",
++                    },
+                     "tool": {
+                         "type": "string",
+                         "minLength": 1,
+@@ -255,14 +260,29 @@ pub fn render_search(body: Value) -> Rendered {
+ /// A load response (`{tool, description, brief}`): the description, then the
+ /// declarations.
+ #[must_use]
+-pub fn render_load(body: &Value) -> Rendered {
++pub fn render_load(body: &Value, offset: usize) -> Rendered {
+     let raw = ["description", "brief"]
+         .iter()
+         .filter_map(|field| body.get(field).and_then(Value::as_str).map(str::trim))
+         .filter(|text| !text.is_empty())
+         .collect::<Vec<_>>()
+         .join("\n\n");
+-    let (text, _) = limit_output(raw, MAX_OUTPUT_TOKENS);
++    // Keep the existing budget, but let callers read every declaration in order.
++    let Some(rest) = raw.get(offset..) else {
++        return Rendered::error("Invalid catalog offset. Use the offset from the previous result.");
++    };
++    let budget = MAX_OUTPUT_TOKENS * APPROX_BYTES_PER_TOKEN;
++    let text = if rest.len() > budget {
++        let end = rest.floor_char_boundary(budget);
++        format!(
++            "Warning: truncated output (original token count: {})\nContinue with the same tool and offset={}.\n\n{}",
++            approx_tokens(raw.len()),
++            offset + end,
++            &rest[..end]
++        )
++    } else {
++        rest.to_owned()
++    };
+     Rendered {
+         text,
+         is_error: false,
+@@ -407,10 +427,18 @@ mod tests {
+ 
+     #[test]
+     fn renders_loads() {
+-        let rendered = render_load(&json!({"description": "Slack", "brief": "declare ..."}));
++        let rendered = render_load(&json!({"description": "Slack", "brief": "declare ..."}), 0);
+         assert_eq!(rendered.text, "Slack\n\ndeclare ...");
+     }
+ 
++    #[test]
++    fn catalog_offsets_must_be_valid_utf8_boundaries() {
++        let body = json!({"brief": "a🦀b"});
++        assert_eq!(render_load(&body, 1).text, "🦀b");
++        assert!(render_load(&body, 2).is_error);
++        assert!(render_load(&body, usize::MAX).is_error);
++    }
++
+     #[test]
+     fn limit_output_leaves_within_budget_untouched() {
+         let exact = "a".repeat(10 * APPROX_BYTES_PER_TOKEN);
+@@ -520,7 +548,7 @@ mod tests {
+                 .starts_with("Warning: truncated output (original token count: ")
+         );
+ 
+-        let load = render_load(&json!({"description": "Desc", "brief": huge}));
++        let load = render_load(&json!({"description": "Desc", "brief": huge}), 0);
+         assert!(
+             load.text
+                 .starts_with("Warning: truncated output (original token count: ")

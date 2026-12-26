@@ -1,0 +1,977 @@
+//! API clients that act for a verified person, through the real router.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::Path,
+    http::{Method, Request, StatusCode, Uri, header},
+    routing::{get, post},
+};
+use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, testing::pair};
+use centaur_console_db::{
+    areas::admin::{ChannelPolicy, create_api_client},
+    oid,
+};
+use centaur_iron_control::{IronControlClient, SessionRegistrar};
+use centaur_sandbox_core::SandboxSpec;
+use centaur_session_core::{HarnessType, ThreadKey};
+use centaur_session_runtime::{BrainClient, SandboxRuntime, SessionRuntime};
+use centaur_session_sqlx::PgSessionStore;
+use jsonwebtoken::Algorithm;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
+use tower::ServiceExt;
+
+use crate::{
+    ApiAuthConfig, AppState, SessionAdmission, build_router_with_app_state,
+    user_assertion::tests::TestIssuer,
+};
+
+const TEAM: &str = "T12345678";
+const OK: StatusCode = StatusCode::OK;
+const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
+const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
+
+#[derive(Clone)]
+struct Person {
+    email: String,
+    slack: String,
+    principal: String,
+}
+
+struct Fixture {
+    state: AppState,
+    app: Router,
+    store: PgSessionStore,
+    console: PgPool,
+    issuer: TestIssuer,
+    /// A delegating client and a machine client: their IDs and access tokens.
+    client: (String, String),
+    machine: (String, String),
+    shared_principal: String,
+    channel: String,
+    channel_principal: String,
+    slack_key: String,
+    ada: Person,
+    grace: Person,
+    /// Requests the Brain received, as (path suffix, body).
+    brain: Arc<Mutex<Vec<(String, Value)>>>,
+    questions: Arc<Mutex<Vec<Value>>>,
+    grants: TurnTokenVerifier,
+    suffix: String,
+}
+
+/// A Console database of its own: other tests count every public channel in the
+/// shared one. Sessions stay shared, so its object IDs must not repeat.
+async fn private_console(url: &str, id: &uuid::Uuid) -> PgPool {
+    let name = format!("delegation_{}", id.simple());
+    let mut server = PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {name} TEMPLATE template0"
+    )))
+    .execute(&mut server)
+    .await
+    .unwrap();
+    let options = url.parse::<PgConnectOptions>().unwrap();
+    let pool = PgPool::connect_with(options.database(&name)).await.unwrap();
+    centaur_console_db::migrate(&pool).await.unwrap();
+    sqlx::query("SELECT setval('principals_id_seq', $1), setval('api_clients_id_seq', $1)")
+        .bind(i64::from(id.as_fields().0) + 1_000_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+async fn person(pool: &PgPool, name: &str, suffix: &str) -> Person {
+    let email = format!("{name}-{suffix}@example.test").to_lowercase();
+    let slack = format!("U{}{}", name.to_uppercase(), &suffix[..8]);
+    let user: i64 = sqlx::query_scalar(
+        "INSERT INTO users(email,name,status,created_at,updated_at)
+         VALUES ($1,$2,'active',now(),now()) RETURNING id",
+    )
+    .bind(&email)
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
+         VALUES ($1,'slack',$2,$3,now(),now())",
+    )
+    .bind(user)
+    .bind(TEAM)
+    .bind(&slack)
+    .execute(pool)
+    .await
+    .unwrap();
+    let principal = SessionRegistrar::new(IronControlClient::new(pool.clone()))
+        .register_session(
+            &format!("slack:{TEAM}:D12345678:1.2"),
+            Some(&json!({"slack_user_id":slack,"slack_team_id":TEAM,"slack_home_team_id":TEAM})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(principal.kind, "user");
+    Person {
+        email,
+        slack,
+        principal: principal.id,
+    }
+}
+
+impl Fixture {
+    async fn new() -> Option<Self> {
+        let sessions = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL").ok()?;
+        let console = std::env::var("CONSOLE_DB_TEST_DATABASE_URL").ok()?;
+        let store = PgSessionStore::connect(&sessions).await.unwrap();
+        store
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        let suffix = id.simple().to_string().to_uppercase();
+        let console = private_console(&console, &id).await;
+        let admin = centaur_console_db::system_user_id(&console).await.unwrap();
+        let channel = format!("C{}", &suffix[..12]);
+        let insert_principal = async |kind: &str, foreign_id: String, channel: Option<&str>| {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO principals(kind,foreign_id,slack_team_id,slack_channel_id,
+                                        created_by_id,created_at,updated_at)
+                 VALUES ($1,$2,CASE WHEN $3::text IS NOT NULL THEN $4 END,$3,$5,now(),now())
+                 RETURNING id",
+            )
+            .bind(kind)
+            .bind(foreign_id)
+            .bind(channel)
+            .bind(TEAM)
+            .bind(admin)
+            .fetch_one(&console)
+            .await
+            .unwrap()
+        };
+        let foreign_id = format!("slack-channel-{TEAM}-{channel}").to_lowercase();
+        let channel_id = insert_principal("slack_channel", foreign_id, Some(&channel)).await;
+        let shared = insert_principal("workflow", format!("shared-{suffix}"), None).await;
+        sqlx::query(
+            "INSERT INTO slack_bot_channels(team_id,channel_id,name,bot_user_id,private,active,
+                 archived,is_member,ext_shared,created_at,updated_at,last_seen_at)
+             VALUES ($1,$2,'demo','UBOT',false,true,false,true,false,now(),now(),now())",
+        )
+        .bind(TEAM)
+        .bind(&channel)
+        .execute(&console)
+        .await
+        .unwrap();
+        let auth = ApiAuthConfig::testing_with_slack_ingress("test-slackbot-key", "test-secret")
+            .with_test_admin("test-admin-key");
+        let mut clients = vec![];
+        for name in ["delegated", "machine"] {
+            let id = create_api_client(
+                &console,
+                &format!("{name}-{suffix}"),
+                &["sessions:read".into(), "sessions:write".into()],
+                ChannelPolicy {
+                    prefixes: Some(&[format!("slack:{TEAM}:{channel}:")]),
+                    ..Default::default()
+                },
+                admin,
+                &hex::encode(Sha256::digest(format!("{name}-{suffix}"))),
+                Some(shared),
+            )
+            .await
+            .unwrap();
+            clients.push(oid("acl", id));
+        }
+
+        let slack_key = format!("slack:{TEAM}:{channel}:1700000000.000100");
+        let brain = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let questions = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let record = |suffix: &'static str, reply: Value| {
+            let brain = brain.clone();
+            post(move |Json(body): Json<Value>| async move {
+                let mut calls = brain.lock().unwrap();
+                let mut reply = reply;
+                if suffix == "turns" {
+                    reply["created"] = json!(!calls.iter().any(|(name, prior)| {
+                        name == suffix && prior["request_id"] == body["request_id"]
+                    }));
+                }
+                calls.push((suffix.to_owned(), body));
+                Json(reply)
+            })
+        };
+        let fake = Router::new()
+            .route("/v1/threads/{key}", get(async || Json(json!({}))))
+            .route(
+                "/v1/threads/{key}/turns",
+                record(
+                    "turns",
+                    json!({"request_id":"exe_1","status":"running","created":true}),
+                ),
+            )
+            .route(
+                "/v1/threads/{key}/interrupt",
+                record("interrupt", json!({"interrupted":true})),
+            )
+            .route(
+                "/v1/threads/{key}/events",
+                get(async || {
+                    let frame = Ok::<_, std::io::Error>("data: ready\n\n");
+                    use futures_util::{StreamExt, stream};
+                    Body::from_stream(stream::iter([frame]).chain(stream::pending()))
+                }),
+            )
+            .route(
+                "/v1/threads/{key}/user-input",
+                get({
+                    let questions = questions.clone();
+                    async move || Json(json!({"requests":*questions.lock().unwrap()}))
+                }),
+            )
+            .route(
+                "/v1/threads/{key}/user-input/{id}",
+                get({
+                    let questions = questions.clone();
+                    async move |Path((_, id)): Path<(String, String)>| {
+                        let questions = questions.lock().unwrap();
+                        Json(questions.iter().find(|q| q["request_id"] == id).cloned())
+                    }
+                }),
+            )
+            .route(
+                "/v1/threads/{key}/user-input/{id}/answers",
+                post({
+                    let (questions, brain) = (questions.clone(), brain.clone());
+                    async move |Path((_, id)): Path<(String, String)>, Json(body): Json<Value>| {
+                        brain.lock().unwrap().push(("answers".to_owned(), body));
+                        let questions = questions.lock().unwrap();
+                        Json(questions.iter().find(|q| q["request_id"] == id).cloned())
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+        let (private, public) = pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        let runtime = SessionRuntime::new(
+            store.clone(),
+            SandboxRuntime::backend(
+                Arc::new(crate::tests::TestBackend::default()),
+                SandboxSpec::new("test"),
+            ),
+            SessionRegistrar::new(IronControlClient::new(console.clone())),
+        )
+        .with_brain(Some(Arc::new(
+            BrainClient::new(url, signer.clone()).unwrap(),
+        )))
+        .with_codemode_token_signer(Some(signer));
+        let issuer = TestIssuer::new("k1", Algorithm::ES256);
+        let state =
+            AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), auth.clone())
+                .with_console_db(console.clone())
+                .with_user_assertions(issuer.assertions(&clients[0]));
+        let app = build_router_with_app_state(state.clone());
+        let mut credentials = vec![];
+        for (id, secret) in clients.iter().zip(["delegated", "machine"]) {
+            let request = Request::post("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=client_credentials&client_id={id}&client_secret={secret}-{suffix}"
+                )))
+                .unwrap();
+            let body = json_body(app.clone().oneshot(request).await.unwrap()).await;
+            let token = body["access_token"].as_str().unwrap().to_owned();
+            credentials.push((id.clone(), token));
+        }
+        let machine = credentials.pop().unwrap();
+        let fixture = Self {
+            ada: person(&console, "Ada", &suffix).await,
+            grace: person(&console, "Grace", &suffix).await,
+            state,
+            app,
+            store,
+            console,
+            issuer,
+            client: credentials.pop().unwrap(),
+            machine,
+            shared_principal: oid("prn", shared),
+            channel_principal: oid("prn", channel_id),
+            channel,
+            slack_key,
+            brain,
+            questions,
+            grants: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            suffix,
+        };
+        // Only Slack ingress creates the channel's session.
+        let create = json!({"harness_type":"nanocode"});
+        let path = format!("/api/session/{}", fixture.slack_key);
+        fixture
+            .send(&path, "test-slackbot-key", &[], Some(&create), OK)
+            .await;
+        Some(fixture)
+    }
+
+    fn with_admission(mut self, settings: &[(&str, &str)]) -> Self {
+        let admission = SessionAdmission::from_settings(|name| {
+            settings
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        });
+        self.state = self.state.with_session_admission(admission.unwrap());
+        self.app = build_router_with_app_state(self.state.clone());
+        self
+    }
+
+    async fn response(
+        &self,
+        path: &str,
+        token: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> axum::response::Response {
+        let uri: Uri = path.parse().unwrap();
+        let mut request = Request::builder()
+            .method(if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            })
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = Body::from(body.map(Value::to_string).unwrap_or_default());
+        let request = request.body(body).unwrap();
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn send(
+        &self,
+        path: &str,
+        token: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+        expected: StatusCode,
+    ) -> Value {
+        let response = self.response(path, token, headers, body).await;
+        let status = response.status();
+        let body = json_body(response).await;
+        assert_eq!(status, expected, "{path} {body}");
+        body
+    }
+
+    /// A request the delegating client makes for `person`.
+    async fn as_person(
+        &self,
+        person: &Person,
+        path: &str,
+        body: Option<&Value>,
+        expected: StatusCode,
+    ) -> Value {
+        let assertion = self.issuer.token(&person.email);
+        let headers = [("x-centaur-user-assertion", assertion.as_str())];
+        self.send(path, &self.client.1, &headers, body, expected)
+            .await
+    }
+
+    fn slack(&self, suffix: &str) -> String {
+        format!("/api/session/{}{suffix}", self.slack_key)
+    }
+
+    fn native(&self, name: &str, suffix: &str) -> String {
+        format!("/api/session/api:{}:{name}{suffix}", self.client.0)
+    }
+
+    fn last_brain_call(&self, kind: &str) -> Value {
+        let calls = self.brain.lock().unwrap();
+        let call = calls.iter().rev().find(|(name, _)| name == kind);
+        call.unwrap_or_else(|| panic!("no {kind} call")).1.clone()
+    }
+}
+
+async fn json_body(response: axum::response::Response) -> Value {
+    // An event stream never ends, and only its status matters here.
+    if response.headers().get(header::CONTENT_TYPE) == Some(&"text/event-stream".parse().unwrap()) {
+        return Value::Null;
+    }
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap_or_default()
+}
+
+fn execute() -> Value {
+    let line = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+    json!({"input_lines":[line.to_string()]})
+}
+
+fn message(metadata: Value) -> Value {
+    json!({"messages":[{"role":"user","parts":[{"type":"text","text":"hi"}],"metadata":metadata}]})
+}
+
+#[tokio::test]
+async fn delegated_requests_need_a_valid_assertion_for_a_known_active_user() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let ada = f.issuer.token(&f.ada.email);
+    let grace = f.issuer.token(&f.grace.email);
+    let stranger = f.issuer.token("stranger@example.test");
+    const OURS: &str = "x-centaur-user-assertion";
+    const ACCESS: &str = "cf-access-jwt-assertion";
+    let list = "/api/sessions?view=all_active";
+    let slack = f.slack("");
+    let (client, machine) = (f.client.1.as_str(), f.machine.1.as_str());
+    for path in [list, &slack] {
+        for (token, headers, expected) in [
+            (client, vec![(OURS, &*ada)], OK),
+            (client, vec![(ACCESS, &*ada)], OK),
+            (client, vec![(OURS, &*ada), (ACCESS, &*ada)], OK),
+            (client, vec![(OURS, &*ada), (ACCESS, &*grace)], UNAUTHORIZED),
+            (client, vec![], UNAUTHORIZED),
+            (client, vec![(OURS, "a.b.c")], UNAUTHORIZED),
+            (client, vec![(OURS, &*stranger)], FORBIDDEN),
+            (machine, vec![], OK),
+            (machine, vec![(OURS, &*ada)], FORBIDDEN),
+            (machine, vec![(ACCESS, &*ada)], OK),
+            ("test-admin-key", vec![(OURS, &*ada)], FORBIDDEN),
+        ] {
+            f.send(path, token, &headers, None, expected).await;
+        }
+    }
+    let set_status = async |status: &str| {
+        sqlx::query("UPDATE users SET status=$1 WHERE email=$2")
+            .bind(status)
+            .bind(&f.ada.email)
+            .execute(&f.console)
+            .await
+            .unwrap();
+    };
+    for status in ["disabled", "pending"] {
+        set_status(status).await;
+        f.as_person(&f.ada, list, None, FORBIDDEN).await;
+    }
+    set_status("active").await;
+    f.as_person(&f.ada, list, None, OK).await;
+    // An active user without a principal is not provisioned one.
+    let email = format!("new-{}@example.test", f.suffix).to_lowercase();
+    sqlx::query(
+        "INSERT INTO users(email,status,created_at,updated_at) VALUES ($1,'active',now(),now())",
+    )
+    .bind(&email)
+    .execute(&f.console)
+    .await
+    .unwrap();
+    let new = Person {
+        email,
+        ..f.ada.clone()
+    };
+    f.as_person(&new, list, None, FORBIDDEN).await;
+}
+
+#[tokio::test]
+async fn native_sessions_belong_to_one_verified_person() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let create = |principal: Option<&str>| {
+        json!({"harness_type":"nanocode","principal":principal,
+            "metadata":{"user_email":f.grace.email,"requester_principal_foreign_id":f.grace.principal}})
+    };
+    let mine = f.native("mine", "");
+    for other in [&f.grace.principal, &f.shared_principal] {
+        f.as_person(&f.ada, &mine, Some(&create(Some(other))), FORBIDDEN)
+            .await;
+    }
+    let session = f.as_person(&f.ada, &mine, Some(&create(None)), OK).await;
+    assert_eq!(session["iron_control_principal"], json!(f.ada.principal));
+    f.as_person(&f.ada, &mine, Some(&create(Some(&f.ada.principal))), OK)
+        .await;
+    f.as_person(
+        &f.ada,
+        &f.native("mine", "/messages"),
+        Some(&message(json!({}))),
+        OK,
+    )
+    .await;
+    f.as_person(&f.ada, &f.native("mine", "/execute"), Some(&execute()), OK)
+        .await;
+    let turn = f.last_brain_call("turns");
+    let grant = f
+        .grants
+        .verify(turn["tool_token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(grant.sub, f.ada.principal);
+    assert_eq!(grant.requester.as_ref(), Some(&f.ada.principal));
+
+    // Every route refuses the other person, and the machine's own sessions stay apart.
+    let shared = format!("api:{}:shared", f.client.0);
+    f.store
+        .create_or_get_session(
+            &ThreadKey::parse(&shared).unwrap(),
+            &HarnessType::Nanocode,
+            None,
+            json!({}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET iron_control_principal=$1 WHERE thread_key=$2")
+        .bind(&f.shared_principal)
+        .bind(&shared)
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    f.questions
+        .lock()
+        .unwrap()
+        .push(json!({"request_id":"q1","execution_id":"exe_1",
+        "requester_user_id":f.ada.principal,"questions":[],"status":"pending"}));
+    let answer = json!({"execution_id":"exe_1","answers":{}});
+    for (suffix, body) in [
+        ("", Some(create(None))),
+        ("", None),
+        ("/transcript", None),
+        ("/events", None),
+        ("/messages", Some(message(json!({})))),
+        ("/execute", Some(execute())),
+        ("/interrupt", Some(json!({}))),
+        ("/user-input", None),
+        ("/user-input/q1", None),
+        ("/user-input/q1", Some(answer)),
+    ] {
+        f.as_person(
+            &f.grace,
+            &f.native("mine", suffix),
+            body.as_ref(),
+            FORBIDDEN,
+        )
+        .await;
+        f.as_person(
+            &f.ada,
+            &f.native("shared", suffix),
+            body.as_ref(),
+            FORBIDDEN,
+        )
+        .await;
+        f.as_person(&f.ada, &f.native("mine", suffix), body.as_ref(), OK)
+            .await;
+    }
+    let my = "/api/sessions?view=my";
+    let keys = async |person: &Person| {
+        let list = f.as_person(person, my, None, OK).await;
+        let rows = list["sessions"].as_array().unwrap().clone();
+        assert!(
+            rows.iter()
+                .all(|row| row["user_relation"]["is_owner"] == true)
+        );
+        rows.len()
+    };
+    assert_eq!((keys(&f.ada).await, keys(&f.grace).await), (1, 0));
+    let as_grace = format!("{my}&user_email={}", f.grace.email);
+    f.as_person(&f.ada, &as_grace, None, FORBIDDEN).await;
+    // A machine client still cannot bind anyone's personal principal.
+    let path = format!("/api/session/api:{}:steal", f.machine.0);
+    let steal = create(Some(&f.ada.principal));
+    f.send(&path, &f.machine.1, &[], Some(&steal), FORBIDDEN)
+        .await;
+}
+
+#[tokio::test]
+async fn slack_turns_carry_the_verified_requester_and_never_client_claims() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let forged = json!({"slack_user_id":f.grace.slack,"slack_team_id":TEAM,"user_id":f.grace.slack,
+        "slack_display_name":"Grace","requester_principal_foreign_id":f.grace.principal,
+        "api_client_id":"acl_forged","supports_user_input":true});
+    let mut turn = execute();
+    turn["metadata"] = forged.clone();
+    f.as_person(&f.ada, &f.slack("/execute"), Some(&turn), OK)
+        .await;
+    f.as_person(
+        &f.ada,
+        &f.slack("/messages"),
+        Some(&message(forged.clone())),
+        OK,
+    )
+    .await;
+    let key = ThreadKey::parse(&f.slack_key).unwrap();
+    let submitted = f.last_brain_call("turns");
+    let grant = f
+        .grants
+        .verify(submitted["tool_token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(grant.sub, f.channel_principal);
+    assert_eq!(grant.requester.as_ref(), Some(&f.ada.principal));
+    assert_eq!(submitted["requester_user_id"], json!(f.ada.slack));
+    let stored = f.store.list_messages(&key).await.unwrap();
+    // Client claims survive only as an untrusted, nested copy.
+    let mut untrusted = forged.clone();
+    for key in ["requester_principal_foreign_id", "api_client_id"] {
+        untrusted.as_object_mut().unwrap().remove(key);
+    }
+    for (metadata, untrusted) in [
+        (&submitted["metadata"], untrusted),
+        (&stored.last().unwrap().metadata, forged),
+    ] {
+        assert_eq!(
+            *metadata,
+            json!({"api_client_id":f.client.0,"client_metadata":untrusted,
+                "requester_principal_foreign_id":f.ada.principal,"principal_id":f.ada.principal,
+                "slack_user_id":f.ada.slack,"user_id":f.ada.slack,"slack_team_id":TEAM,
+                "slack_home_team_id":TEAM,"slack_display_name":"Ada","user_name":"Ada",
+                "supports_user_input":true})
+        );
+    }
+    let session = f.store.get_session(&key).await.unwrap();
+    assert_eq!(
+        session.iron_control_principal.as_ref(),
+        Some(&f.channel_principal)
+    );
+
+    // Either surface names the person asking to stop.
+    f.as_person(&f.ada, &f.slack("/interrupt"), Some(&json!({})), OK)
+        .await;
+    let stop = f.last_brain_call("interrupt");
+    assert_eq!(stop["api_client_id"], json!(f.client.0));
+    assert_eq!(stop["requester"], json!(f.ada.principal));
+    let slack = |user: &str| {
+        json!({"metadata":{"slack_user_id":user,"slack_team_id":TEAM,"slack_home_team_id":TEAM,
+            "requester_principal_foreign_id":f.grace.principal}})
+    };
+    for (body, requester) in [
+        (slack(&f.ada.slack), json!(f.ada.principal)),
+        (slack("UNOBODY123"), json!("")),
+        (json!({}), json!("")),
+    ] {
+        f.send(
+            &f.slack("/interrupt"),
+            "test-slackbot-key",
+            &[],
+            Some(&body),
+            OK,
+        )
+        .await;
+        let stop = f.last_brain_call("interrupt");
+        assert_eq!(stop["requester"], requester);
+        assert!(stop.get("api_client_id").is_none());
+    }
+    f.send(
+        &f.slack("/interrupt"),
+        "test-admin-key",
+        &[],
+        Some(&json!({})),
+        OK,
+    )
+    .await;
+    assert!(f.last_brain_call("interrupt").get("requester").is_none());
+}
+
+#[tokio::test]
+async fn a_person_without_slack_uses_their_own_and_channel_sessions() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let email = format!("noslack-{}@example.test", f.suffix).to_lowercase();
+    let principal: i64 = sqlx::query_scalar(
+        "WITH person AS (INSERT INTO users(email,status,created_at,updated_at)
+             VALUES ($1,'active',now(),now()) RETURNING id)
+         INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
+         SELECT 'user',id,id,now(),now() FROM person RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(&f.console)
+    .await
+    .unwrap();
+    let person = Person {
+        email,
+        slack: String::new(),
+        principal: oid("prn", principal),
+    };
+    let create = json!({"harness_type":"nanocode"});
+    f.as_person(&person, &f.native("own", ""), Some(&create), OK)
+        .await;
+    let mut turn = execute();
+    turn["metadata"] = json!({"supports_user_input":true});
+    for (key, session_principal) in [
+        (f.native("own", ""), &person.principal),
+        (f.slack(""), &f.channel_principal),
+    ] {
+        let message = message(json!({}));
+        f.as_person(&person, &format!("{key}/messages"), Some(&message), OK)
+            .await;
+        f.as_person(&person, &format!("{key}/execute"), Some(&turn), OK)
+            .await;
+        let submitted = f.last_brain_call("turns");
+        let token = submitted["tool_token"].as_str().unwrap();
+        let grant = f.grants.verify(token).unwrap();
+        assert_eq!(&grant.sub, session_principal);
+        assert_eq!(grant.requester.as_ref(), Some(&person.principal));
+        // Questions name the principal, which only this person can answer as.
+        assert_eq!(submitted["requester_user_id"], json!(person.principal));
+        assert!(submitted["metadata"].get("slack_user_id").is_none());
+    }
+}
+
+#[tokio::test]
+async fn questions_are_answered_only_by_the_person_who_was_asked() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let ask = |id: &str, requester: &str| {
+        json!({"request_id":id,"execution_id":"exe_1","requester_user_id":requester,
+            "questions":[],"status":"pending"})
+    };
+    *f.questions.lock().unwrap() = vec![
+        ask("slack", &f.ada.slack),
+        ask("principal", &f.ada.principal),
+        ask("grace", &f.grace.slack),
+        json!({"request_id":"nobody","execution_id":"exe_1","requester_user_id":null,
+            "questions":[],"status":"pending"}),
+    ];
+    let listed = f.as_person(&f.ada, &f.slack("/user-input"), None, OK).await;
+    assert_eq!(listed["requests"].as_array().unwrap().len(), 2);
+    let forged = json!({"execution_id":"exe_1","answers":{},"responder_user_id":f.grace.slack});
+    for (id, responder) in [("slack", &f.ada.slack), ("principal", &f.ada.principal)] {
+        let path = f.slack(&format!("/user-input/{id}"));
+        f.as_person(&f.ada, &path, None, OK).await;
+        f.as_person(&f.ada, &path, Some(&forged), OK).await;
+        assert_eq!(
+            f.last_brain_call("answers")["responder_user_id"],
+            json!(responder)
+        );
+        f.as_person(&f.grace, &path, None, FORBIDDEN).await;
+        f.as_person(&f.grace, &path, Some(&forged), FORBIDDEN).await;
+    }
+    for id in ["grace", "nobody"] {
+        let path = f.slack(&format!("/user-input/{id}"));
+        f.as_person(&f.ada, &path, None, FORBIDDEN).await;
+        f.as_person(&f.ada, &path, Some(&forged), FORBIDDEN).await;
+    }
+    // Machine clients still have no question routes on Slack threads.
+    f.send(&f.slack("/user-input"), &f.machine.1, &[], None, FORBIDDEN)
+        .await;
+    // Trusted ingress must still name the responder.
+    let unnamed = json!({"execution_id":"exe_1","answers":{}});
+    let bad = StatusCode::BAD_REQUEST;
+    f.send(
+        &f.slack("/user-input/slack"),
+        "test-slackbot-key",
+        &[],
+        Some(&unnamed),
+        bad,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn channel_policy_and_zdr_apply_to_api_clients() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let policy = json!({&f.channel:{"team_id":TEAM,"allowed_user_ids":[f.ada.slack]}}).to_string();
+    let shared = ("SLACKBOTV2_CHANNEL_USER_POLICY", policy.as_str());
+    let f = f.with_admission(&[shared]);
+    let list = "/api/sessions?view=all_active";
+    for (suffix, body) in [
+        ("", None),
+        ("/transcript", None),
+        ("/events", None),
+        ("/user-input", None),
+        ("/messages", Some(message(json!({})))),
+        ("/execute", Some(execute())),
+        ("/interrupt", Some(json!({}))),
+    ] {
+        let path = f.slack(suffix);
+        f.as_person(&f.ada, &path, body.as_ref(), OK).await;
+        f.as_person(&f.grace, &path, body.as_ref(), FORBIDDEN).await;
+        // A machine has no verified user to match the allowlist.
+        f.send(&path, &f.machine.1, &[], body.as_ref(), FORBIDDEN)
+            .await;
+    }
+    for (person, count) in [(&f.ada, 1), (&f.grace, 0)] {
+        let listed = f.as_person(person, list, None, OK).await;
+        assert_eq!(listed["eligible_channel_count"], count);
+    }
+    let create = json!({"harness_type":"nanocode"});
+    f.as_person(&f.ada, &f.native("open", ""), Some(&create), OK)
+        .await;
+
+    let zdr = ("COMPLIANCE_ZDR_ENCLAVE", "true");
+    let f = f.with_admission(&[shared, zdr, ("API_RS_DISABLE_FILES", "true")]);
+    f.as_person(&f.ada, &f.slack(""), None, OK).await;
+    f.as_person(&f.grace, &f.slack(""), None, FORBIDDEN).await;
+    f.as_person(&f.ada, &f.native("open", ""), None, FORBIDDEN)
+        .await;
+    f.as_person(&f.ada, &f.native("new", ""), Some(&create), FORBIDDEN)
+        .await;
+    let mine = f.as_person(&f.ada, "/api/sessions?view=my", None, OK).await;
+    assert!(!mine.to_string().contains("api:acl_"));
+    f.as_person(&f.ada, &f.slack("/execute"), Some(&execute()), OK)
+        .await;
+    let line = json!({"type":"user","message":{"content":[
+        {"type":"attachment","mimeType":"application/pdf","dataBase64":"JVBERi0="}]}});
+    let file = json!({"input_lines":[line.to_string()]});
+    f.as_person(&f.ada, &f.slack("/execute"), Some(&file), FORBIDDEN)
+        .await;
+    let upload = json!({"messages":[{"role":"user","metadata":{},"parts":[{"type":"image"}]}]});
+    f.as_person(&f.ada, &f.slack("/messages"), Some(&upload), FORBIDDEN)
+        .await;
+
+    // Without a policy the enclave approves nobody.
+    let f = f.with_admission(&[zdr]);
+    f.as_person(&f.ada, &f.slack(""), None, FORBIDDEN).await;
+    f.send(&f.slack(""), &f.machine.1, &[], None, FORBIDDEN)
+        .await;
+}
+
+#[tokio::test]
+async fn open_event_streams_end_with_the_persons_access() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let create = json!({"harness_type":"nanocode"});
+    f.as_person(&f.ada, &f.native("live", ""), Some(&create), OK)
+        .await;
+    let paths = [f.native("live", "/events"), f.slack("/events")];
+    let open = async |assertion: &str| {
+        let mut streams = vec![];
+        for path in &paths {
+            let headers = [("x-centaur-user-assertion", assertion)];
+            let response = f.response(path, &f.client.1, &headers, None).await;
+            assert_eq!(response.status(), OK);
+            streams.push(tokio::spawn(to_bytes(response.into_body(), usize::MAX)));
+        }
+        streams
+    };
+    let ended = async |streams: Vec<tokio::task::JoinHandle<Result<_, axum::Error>>>| {
+        for stream in streams {
+            let body: axum::body::Bytes = tokio::time::timeout(Duration::from_secs(10), stream)
+                .await
+                .expect("the stream ends")
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("access ended"));
+        }
+    };
+    let streams = open(&f.issuer.token(&f.ada.email)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(streams.iter().all(|stream| !stream.is_finished()));
+    sqlx::query("UPDATE users SET status='disabled' WHERE email=$1")
+        .bind(&f.ada.email)
+        .execute(&f.console)
+        .await
+        .unwrap();
+    ended(streams).await;
+
+    // The assertion's own expiry ends a stream too.
+    sqlx::query("UPDATE users SET status='active' WHERE email=$1")
+        .bind(&f.ada.email)
+        .execute(&f.console)
+        .await
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let brief = f.issuer.sign(
+        &json!({"iss":crate::user_assertion::tests::ISSUER,"aud":"aud-1",
+        "email":f.ada.email,"exp":now + 2}),
+    );
+    ended(open(&brief).await).await;
+}
+
+#[tokio::test]
+async fn only_new_delegated_slack_turns_notify_the_mirror_without_waiting_for_it() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mirror = Router::new().route(
+        "/mirror",
+        post(
+            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                let slow = body["prompt_preview"] == "slow";
+                sent.send((headers, body)).unwrap();
+                if slow {
+                    std::future::pending().await
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mirror", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mirror).await.unwrap() });
+    let endpoint = ("API_RS_SLACK_MIRROR_URL", url.as_str());
+    let auth = ("SLACKBOT_API_KEY", "test-slackbot-key");
+    let path = f.slack("/execute");
+    let mut turn = execute();
+    turn["metadata"] = json!({"slack_user_id":f.grace.slack, "user_name":"Grace",
+        "requester_principal_foreign_id":f.grace.principal});
+    let f = f.with_admission(&[auth]);
+    f.as_person(&f.ada, &path, Some(&turn), OK).await;
+    let f = f.with_admission(&[endpoint]);
+    f.as_person(&f.ada, &path, Some(&turn), OK).await;
+    let policy = json!({&f.channel:{"team_id":TEAM,"allowed_user_ids":[f.ada.slack]}}).to_string();
+    let f = f.with_admission(&[
+        endpoint,
+        auth,
+        ("COMPLIANCE_ZDR_ENCLAVE", "true"),
+        ("API_RS_CHANNEL_USER_POLICY", &policy),
+    ]);
+    f.as_person(&f.ada, &path, Some(&turn), OK).await;
+    let f = f.with_admission(&[endpoint, auth]);
+    f.send(&path, &f.machine.1, &[], Some(&turn), OK).await;
+    f.send(&path, "test-slackbot-key", &[], Some(&execute()), OK)
+        .await;
+    let create = json!({"harness_type":"nanocode"});
+    f.as_person(&f.ada, &f.native("own", ""), Some(&create), OK)
+        .await;
+    f.as_person(&f.ada, &f.native("own", "/execute"), Some(&turn), OK)
+        .await;
+
+    turn["idempotency_key"] = json!("once");
+    let started = f.as_person(&f.ada, &path, Some(&turn), OK).await;
+    let wait = Duration::from_secs(2);
+    let (headers, body) = tokio::time::timeout(wait, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-slackbot-key");
+    assert_eq!(
+        body,
+        json!({
+            "thread_key": f.slack_key, "execution_id": started["execution_id"],
+            "requester_principal_foreign_id": f.ada.principal,
+            "requester_display_name": "Ada", "requester_slack_user_id": f.ada.slack,
+            "prompt_preview": "hi",
+        })
+    );
+    let replay = f.as_person(&f.ada, &path, Some(&turn), OK).await;
+    assert_eq!(replay["created"], false);
+    let line = json!({"type":"user","message":{"content":"slow"}});
+    let slow = json!({"input_lines":[line.to_string()]});
+    tokio::time::timeout(wait, f.as_person(&f.ada, &path, Some(&slow), OK))
+        .await
+        .unwrap();
+    let (_, body) = tokio::time::timeout(wait, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body["prompt_preview"], "slow");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), received.recv())
+            .await
+            .is_err()
+    );
+}

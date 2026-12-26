@@ -569,6 +569,19 @@ impl TurnCaller {
             _ => false,
         }
     }
+
+    /// Whether the person `requester` may stop a turn. `strict` callers may stop
+    /// only their own. Slack may stop any turn except one that an API client
+    /// runs for someone else.
+    pub fn may_interrupt(
+        running: Option<&str>,
+        owner: Option<&Self>,
+        requester: &str,
+        strict: bool,
+    ) -> bool {
+        running == Some(requester)
+            || (!strict && (running.is_none() || !matches!(owner, Some(Self::ApiClient(_)))))
+    }
 }
 
 /// The only caller fields that may appear in a replayable session.user_message.

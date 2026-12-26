@@ -67,15 +67,15 @@ impl SessionSandboxCleanupWorker {
         &mut self,
     ) -> Result<SessionSandboxCleanupReport, SessionRuntimeError> {
         let mut report = SessionSandboxCleanupReport::default();
-        self.reap_unreferenced_sandboxes(&mut report).await?;
-        self.pause_idle_sandboxes(&mut report).await?;
+        let observed = self.reap_unreferenced_sandboxes(&mut report).await?;
+        self.pause_idle_sandboxes(&observed, &mut report).await?;
         Ok(report)
     }
 
     async fn reap_unreferenced_sandboxes(
         &mut self,
         report: &mut SessionSandboxCleanupReport,
-    ) -> Result<(), SessionRuntimeError> {
+    ) -> Result<Vec<ObservedSandbox>, SessionRuntimeError> {
         let referenced = self
             .ctx
             .store
@@ -111,22 +111,38 @@ impl SessionSandboxCleanupWorker {
             }
         }
 
-        Ok(())
+        Ok(observed)
     }
 
     async fn pause_idle_sandboxes(
         &self,
+        observed: &[ObservedSandbox],
         report: &mut SessionSandboxCleanupReport,
     ) -> Result<(), SessionRuntimeError> {
         let Some(idle_backstop) = self.config.idle_backstop else {
             return Ok(());
         };
+        // A session keeps its sandbox id after the sandbox is gone, so most
+        // candidates have nothing left to pause.
+        let live = observed
+            .iter()
+            .filter(|sandbox| {
+                matches!(
+                    sandbox.status,
+                    SandboxStatus::Running | SandboxStatus::Created
+                )
+            })
+            .map(|sandbox| sandbox.id.as_str())
+            .collect::<BTreeSet<_>>();
         for candidate in self
             .ctx
             .store
             .list_idle_sandbox_candidates(idle_backstop)
             .await?
         {
+            if !live.contains(candidate.sandbox_id.as_str()) {
+                continue;
+            }
             // Code Mode sandboxes never appear here: the query starts from
             // `sessions`, and a Code Mode sandbox has no session row.
             report.idle_pause_attempts += 1;
