@@ -12596,6 +12596,56 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_sweep_checks_only_live_idle_sandboxes() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        reset_test_store(&store).await;
+        // Sandboxes the backend does not list are gone.
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Gone, Vec::new()));
+        for (sandbox_id, status) in [
+            ("sbx-running", Some(SandboxStatus::Running)),
+            ("sbx-created", Some(SandboxStatus::Created)),
+            ("sbx-suspended", Some(SandboxStatus::Suspended)),
+            ("sbx-stopped", Some(SandboxStatus::Stopped)),
+            (
+                "sbx-unknown",
+                Some(SandboxStatus::Unknown("lost".to_owned())),
+            ),
+            ("sbx-gone", None),
+        ] {
+            let thread_key = ThreadKey::parse(format!("test:cleanup-{sandbox_id}")).unwrap();
+            let execution_id =
+                orphaned_execution(&store, &thread_key, Some(sandbox_id), true).await;
+            store.complete_execution(&execution_id).await.unwrap();
+            if let Some(status) = status {
+                backend.set_observed_status(sandbox_id, status);
+            }
+        }
+        let mut worker = cleanup::SessionSandboxCleanupWorker::new(
+            runtime_with(&store, backend.clone()).context(),
+            SessionSandboxCleanupConfig {
+                interval: None,
+                idle_backstop: Some(Duration::ZERO),
+            },
+        );
+
+        let report = worker.reap_once().await.expect("sweep");
+
+        for sandbox_id in ["sbx-running", "sbx-created"] {
+            assert_eq!(
+                backend.status_of(sandbox_id),
+                Some(SandboxStatus::Suspended),
+                "{sandbox_id}"
+            );
+        }
+        assert_eq!(report.idle_pause_attempts, 2);
+        assert_eq!(report.failed_idle_pauses, 0);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_messages_reports_no_active_execution_to_steer() {
         let Some(store) = test_store().await else {
             return;
