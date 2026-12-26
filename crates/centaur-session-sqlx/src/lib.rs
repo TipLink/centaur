@@ -595,6 +595,7 @@ impl PgSessionStore {
                     {
                         return Err(SessionStoreError::ExecutionActive {
                             thread_key: thread_key.as_str().to_owned(),
+                            started_by_api_client: active.metadata["api_client_id"].is_string(),
                             execution_id: active.execution_id,
                         });
                     }
@@ -1762,9 +1763,9 @@ impl PgSessionStore {
                 thread_key: thread_key.as_str().to_owned(),
             });
         }
-        let active = sqlx::query_scalar::<_, String>(
+        let active = sqlx::query_as::<_, (String, bool)>(
             r#"
-            select execution_id
+            select execution_id, metadata ? 'api_client_id'
             from session_executions
             where thread_key = $1 and status in ($2, $3)
             limit 1
@@ -1775,10 +1776,11 @@ impl PgSessionStore {
         .bind(ExecutionStatus::Running.as_ref())
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(execution_id) = active {
+        if let Some((execution_id, started_by_api_client)) = active {
             return Err(SessionStoreError::ExecutionActive {
                 thread_key: thread_key.as_str().to_owned(),
                 execution_id,
+                started_by_api_client,
             });
         }
         let Some(sandbox_id) = sandbox_id else {
@@ -2199,6 +2201,7 @@ pub enum SessionStoreError {
     ExecutionActive {
         thread_key: String,
         execution_id: String,
+        started_by_api_client: bool,
     },
     #[error("session {thread_key} sandbox is owned by its workflow run")]
     WorkflowOwnedSandbox { thread_key: String },

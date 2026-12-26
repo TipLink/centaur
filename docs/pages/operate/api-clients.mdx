@@ -62,9 +62,42 @@ within the past 15 minutes. Shared channels are excluded.
 Event streams recheck the grant every 30 seconds. Clients can steer or
 interrupt only turns they started. The canonical channel principal
 must already exist and match any existing session binding. Omit `principal`.
-The client cannot act as a speaker, answer user input or release the channel's
+Unless it [acts for a signed-in person](#act-for-a-signed-in-person), the client
+cannot act as a speaker or answer user input. It can never release the channel's
 sandbox. If the brain restricts `BRAIN_ALLOWED_SLACK_CHANNELS`, include the
 channel ID there too.
+
+## Act for a signed-in person
+
+A backend behind Cloudflare Access can run sessions as the person using it.
+Set these on api-rs. Everything is off, and assertions are refused, until you do.
+
+| Setting | Value |
+| --- | --- |
+| `API_CLIENT_USER_ASSERTION_ISSUER` | Access team URL, such as `https://team.example.com` |
+| `API_CLIENT_USER_ASSERTION_AUDIENCE` | Accepted audiences, comma-separated |
+| `API_CLIENT_USER_ASSERTION_ALLOWED_CLIENT_IDS` | Client IDs that act for people, comma-separated |
+| `API_CLIENT_USER_ASSERTION_JWKS_URL` | Optional. Defaults to `<issuer>/cdn-cgi/access/certs` |
+| `API_CLIENT_USER_ASSERTION_JWKS_JSON` | Optional inline key set, used instead of the URL |
+
+A listed client must send the person's Access JWT as `X-Centaur-User-Assertion`
+on every session request. The email must belong to an active Console user with
+a personal principal. Users are never created this way.
+
+A listed client may send `Cf-Access-Jwt-Assertion` instead. If it sends both, they
+must match. For any other client, `X-Centaur-User-Assertion` is refused and
+`Cf-Access-Jwt-Assertion` is ignored, because Access adds it to every request it proxies.
+
+- Client-owned sessions run as that person, and only they can use them.
+- Slack sessions keep the channel's principal. The person is the turn's
+  requester, so they can steer, stop and answer questions for their own turn
+  from Slack or the client.
+
+`API_RS_CHANNEL_USER_POLICY` limits listed Slack channels to named users for
+API clients. It takes the same JSON as `SLACKBOTV2_CHANNEL_USER_POLICY`, which
+api-rs reads when it is unset. `COMPLIANCE_ZDR_ENCLAVE=true` denies API clients
+every other session. `API_RS_DISABLE_FILES=true` or
+`SLACKBOTV2_DISABLE_FILES=true` rejects files in messages and turns.
 
 ## Discover sessions and read history
 
@@ -155,4 +188,5 @@ It returns `409` while a turn is queued or running. The transcript and events
 remain; a later turn starts in a fresh sandbox.
 
 Metadata a client sends with a session or turn is stored under
-`client_metadata`. It is never treated as a Slack user or requester identity.
+`client_metadata`. It is never treated as a Slack user or requester identity,
+even for a client that acts for people.

@@ -229,6 +229,43 @@ async fn summaries(
     .collect()
 }
 
+/// The email to read as. A verified person is always themselves.
+fn reader_email<'a>(
+    client: &'a ApiClientContext,
+    requested: Option<&'a str>,
+) -> Result<Option<&'a str>, ApiError> {
+    let Some(user) = client.user() else {
+        return Ok(requested);
+    };
+    if requested.is_some_and(|email| !email.trim().eq_ignore_ascii_case(&user.email)) {
+        return Err(ApiError::Forbidden(
+            "user_email is not the verified user".into(),
+        ));
+    }
+    Ok(Some(&user.email))
+}
+
+/// The principals whose native sessions this request may read.
+async fn native_principals(
+    state: &AppState,
+    client: &ApiClientContext,
+) -> Result<Vec<String>, ApiError> {
+    if !state.session_admission().native_sessions_allowed() {
+        return Ok(Vec::new());
+    }
+    if let Some(user) = client.user() {
+        return Ok(std::iter::once(user.principal.clone())
+            .chain(user.foreign_id.clone())
+            .collect());
+    }
+    Ok(client
+        .principals(&state.console_db()?)
+        .await?
+        .into_iter()
+        .map(|p| oid("prn", p.principal_id))
+        .collect())
+}
+
 pub(crate) async fn list(
     State(state): State<AppState>,
     client: Option<Extension<ApiClientContext>>,
@@ -239,19 +276,17 @@ pub(crate) async fn list(
     if !(1..=100).contains(&limit)
         || !(1..=720).contains(&query.active_within_hours.unwrap_or(168))
         || !matches!(query.view.as_str(), "my" | "all_active")
-        || (query.view == "my" && query.user_email.is_none())
+        || (query.view == "my" && query.user_email.is_none() && client.user().is_none())
     {
         return Err(invalid());
     }
     let console_db = state.console_db()?;
-    let channels = client.channels(&console_db, None).await?;
-    let attached_principals: Vec<String> = client
-        .principals(&console_db)
-        .await?
-        .into_iter()
-        .map(|p| oid("prn", p.principal_id))
-        .collect();
-    let user = reader(&state, query.user_email.as_deref(), &channels).await?;
+    let user_email = reader_email(&client, query.user_email.as_deref())?;
+    let channels = client
+        .channels(&console_db, state.session_admission(), None)
+        .await?;
+    let attached_principals = native_principals(&state, &client).await?;
+    let user = reader(&state, user_email, &channels).await?;
     let mut rows = summaries(
         &mut *state.pool()?.acquire().await?,
         &user,
@@ -294,18 +329,14 @@ pub(crate) async fn transcript(
     if !(1..=200).contains(&limit) {
         return Err(invalid());
     }
+    let user_email = reader_email(&client, query.user_email.as_deref())?;
     let channels = channel.map(|Extension(c)| c);
     let attached_principals: Vec<String> = if channels.is_none() {
-        client
-            .principals(&state.console_db()?)
-            .await?
-            .into_iter()
-            .map(|p| oid("prn", p.principal_id))
-            .collect()
+        native_principals(&state, &client).await?
     } else {
         Vec::new()
     };
-    let user = reader(&state, query.user_email.as_deref(), channels.as_slice()).await?;
+    let user = reader(&state, user_email, channels.as_slice()).await?;
     let filter = ListQuery {
         view: "single".into(),
         user_email: None,

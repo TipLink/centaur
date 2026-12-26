@@ -79,6 +79,8 @@ const options: SlackbotV2Options = {
   agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
   promptSuggestionsEnabled: booleanEnv('SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED', false),
   apiKey: optionalEnv('SLACKBOT_API_KEY'),
+  mirrorDelegatedTurns: booleanEnv('SLACKBOTV2_MIRROR_DELEGATED_TURNS', false),
+  complianceZdrEnclave: booleanEnv('COMPLIANCE_ZDR_ENCLAVE', false),
   assistantStatus: optionalEnv('SLACKBOTV2_ASSISTANT_STATUS'),
   activitySummaryStatusEnabled: booleanEnv('SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED', false),
   autoJoinCreatedChannels: booleanEnv('SLACKBOTV2_AUTO_JOIN_CREATED_CHANNELS', false),

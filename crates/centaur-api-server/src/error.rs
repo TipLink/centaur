@@ -224,11 +224,15 @@ impl IntoResponse for ApiError {
         }
         if let Self::Runtime(SessionRuntimeError::Store(SessionStoreError::ExecutionActive {
             execution_id,
+            started_by_api_client,
             ..
         })) = &self
         {
             body["code"] = json!("execution_active");
             body["execution_id"] = json!(execution_id);
+            if *started_by_api_client {
+                body["started_by_api_client"] = json!(true);
+            }
         }
         if matches!(&self, Self::BotAccessDenied(_)) {
             body["code"] = json!("bot_access_denied");

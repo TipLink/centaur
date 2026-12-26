@@ -3823,6 +3823,146 @@ describe('slackbotv2', () => {
     )).toHaveLength(1)
   })
 
+  describe('delegated Slack mirror', () => {
+    const enabled = { mirrorDelegatedTurns: true, slackHomeTeamId: TEAM_ID }
+    const executionId = 'exe_0123456789abcdef0123456789abcdef'
+    const notify = (key: string, auth = 'Bearer slackbotv2-api-key', fields = {}) =>
+      bot.app.request('/api/internal/slack/mirror', {
+        method: 'POST',
+        headers: auth ? { authorization: auth } : {},
+        body: JSON.stringify({
+          execution_id: executionId, thread_key: key, requester_principal_foreign_id: 'prn_aBcDeF12',
+          requester_slack_user_id: USER_ID, requester_display_name: 'Test User',
+          prompt_preview: 'How far along are we?', ...fields
+        })
+      })
+
+    it('claims and streams one answer across redeliveries', async () => {
+      const state = createMemoryState()
+      bot = createTestBot({ ...enabled, state })
+      const parent = await postUserMessage('Existing thread')
+      const key = threadKey(parent.ts)
+      const responses = await Promise.all([notify(key), notify(key)])
+      expect(responses.every(r => r.ok)).toBe(true)
+      await waitFor(() => codexApi.eventRequests.length === 1)
+      expect(await state.get(`thread-state:${key}`)).toMatchObject({
+        activeExecution: true, renderObligation: { executionId, afterEventId: 0 }
+      })
+      expect(await state.getList('slackbotv2:render:index')).toContain(key)
+      codexApi.emitOutputLines(key, sampleCodexOutputLines('Mirrored answer.'), executionId)
+      expect(await bot.drain(3000)).toBe(0)
+      expect(await state.get(`thread-state:${key}`)).toMatchObject({ renderObligation: null })
+      bot = createTestBot({ ...enabled, state })
+      expect((await notify(key)).ok).toBe(true)
+      expect(await bot.drain(3000)).toBe(0)
+      expect(codexApi.eventRequests).toEqual([{ afterEventId: 0, executionId, threadKey: key }])
+      expect(codexApi.executes).toHaveLength(0)
+      expect(slackApi.calls.filter(call => call.method === 'chat.startStream')).toHaveLength(1)
+      const text = await threadText(parent.ts)
+      expect(text.match(/Test User/g)).toHaveLength(1)
+      expect(text).toContain('How far along are we?')
+      expect(text.match(/Mirrored answer/g)).toHaveLength(1)
+    })
+
+    it('keeps an existing render and rechecks policy before recovering a delegated one', async () => {
+      const state = createMemoryState()
+      await state.connect()
+      const key = threadKey('1700000000.000001')
+      const message = apiMessageFromSlackEvent({ isMention: true, text: 'hello', threadId: key, ts: '1.1' })
+      const owner = { afterEventId: 0, executionId: 'exe-owner', message }
+      await state.set(`thread-state:${key}`, { activeExecution: true, renderObligation: owner })
+      bot = createTestBot({ ...enabled, state, recoverRenderObligationsOnStart: false })
+      expect((await notify(key)).status).toBe(409)
+      expect(await state.get(`thread-state:${key}`)).toMatchObject({ renderObligation: owner })
+      await state.set(`thread-state:${key}`, {
+        activeExecution: true, renderObligation: { ...owner, executionId, mirrored: true }
+      })
+      await state.appendToList('slackbotv2:render:index', key)
+      bot = createTestBot({ ...enabled, state, complianceZdrEnclave: true })
+      expect(await bot.drain(3000)).toBe(0)
+      expect(await state.get(`thread-state:${key}`)).toMatchObject({ activeExecution: false, renderObligation: null })
+      expect(codexApi.eventRequests).toHaveLength(0)
+      expect(slackApi.calls).toHaveLength(0)
+    })
+
+    it('delivers the final answer without impersonating an unlinked Slack recipient', async () => {
+      const parent = await postUserMessage('Existing thread')
+      const key = threadKey(parent.ts)
+      bot = createTestBot(enabled)
+      codexApi.emitOutputLines(key, sampleCodexOutputLines('Unlinked answer.'), executionId)
+      expect((await notify(key, undefined, { requester_slack_user_id: null })).ok).toBe(true)
+      expect(await bot.drain(3000)).toBe(0)
+      expect(slackApi.calls.some(call => call.method === 'chat.startStream')).toBe(false)
+      expect(await threadText(parent.ts)).toContain('Unlinked answer.')
+    })
+
+    it('quotes the person without pinging anyone', async () => {
+      const posts: Record<string, unknown>[] = []
+      bot = createTestBot({ ...enabled, fetch: async (input, init) => {
+        if (String(input).endsWith('/chat.postMessage')) posts.push(await requestBody(new Request(input, init)))
+        return fetch(input, init)
+      } })
+      const parent = await postUserMessage('Existing thread')
+      const key = threadKey(parent.ts)
+      codexApi.emitOutputLines(key, sampleCodexOutputLines('Done.'), executionId)
+      expect((await notify(key, undefined, {
+        requester_display_name: 'Ada <!here>', prompt_preview: `<!channel> @everyone\n<@${USER_B_ID}> & go`
+      })).ok).toBe(true)
+      expect(await bot.drain(3000)).toBe(0)
+      expect(posts[0]).toMatchObject({
+        channel: CHANNEL_ID, thread_ts: parent.ts, parse: 'none',
+        text: `Ada &lt;!here&gt; via Magnify: &lt;!channel&gt; @everyone &lt;@${USER_B_ID}&gt; &amp; go`
+      })
+    })
+
+    it.each(['delivered', 'not_delivered'] as const)(
+      'finishes a claimed mirror when its owner writes from Slack (steer %s)', async status => {
+        const state = createMemoryState()
+        bot = createTestBot({ ...enabled, state })
+        const parent = await postUserMessage('Existing thread')
+        const key = threadKey(parent.ts)
+        expect((await notify(key)).ok).toBe(true)
+        await waitFor(() => codexApi.eventRequests.length === 1)
+        codexApi.nextAppendSteering = { status, execution_id: executionId, started_by_api_client: true }
+        const steer = await sendMessage(`<@${BOT_USER_ID}> also check costs`, { threadTs: parent.ts })
+        await steer.finished()
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({ renderObligation: { executionId } })
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Mirrored answer.'), executionId)
+        await waitFor(async () => (await threadText(parent.ts)).includes('Mirrored answer.'), 3000)
+        expect((await threadText(parent.ts)).split('Mirrored answer.')).toHaveLength(2)
+        expect(codexApi.eventRequests.filter(request => request.executionId === executionId)).toHaveLength(1)
+        expect(await bot.drain(5000)).toBe(0)
+        // An undelivered steer waits for the mirror and then gets its own turn.
+        expect(codexApi.executes).toHaveLength(status === 'delivered' ? 0 : 1)
+      }
+    )
+
+    it('requires opt-in, shared internal auth, a public home channel and an admitted actor', async () => {
+      const key = threadKey('1700000000.000001')
+      expect((await notify(key)).status).toBe(404)
+      bot = createTestBot(enabled)
+      expect((await notify(key, '')).status).toBe(401)
+      expect((await notify(key, 'Bearer wrong')).status).toBe(401)
+      for (const other of [`slack:${TEAM_ID}:C1:1.2`, 'slack:bot:helper:C1:1.2', 'api:acl_1:chat']) {
+        expect((await notify(other)).status).toBe(403)
+      }
+      expect((await notify('slack:D1:1.2')).status).toBe(403)
+      expect((await notify(key, undefined, { requester_principal_foreign_id: '' })).status).toBe(400)
+      bot = createTestBot({ ...enabled, apiKey: undefined })
+      expect((await notify(key)).status).toBe(401)
+      bot = createTestBot({ ...enabled, complianceZdrEnclave: true })
+      expect((await notify(key)).status).toBe(403)
+      const policy = { [CHANNEL_ID]: { team_id: TEAM_ID, allowed_user_ids: [USER_B_ID] } }
+      bot = createTestBot({ ...enabled, channelUserPolicy: policy, failClosedChannels: true })
+      expect((await notify(key)).status).toBe(403)
+      expect((await notify('slack:COTHER:1.2')).status).toBe(403)
+      bot = createTestBot({ ...enabled, channelUserPolicy: policy, threadAdmissionUrl: 'https://owner.test' })
+      expect((await notify(key, undefined, { requester_slack_user_id: USER_B_ID })).status).toBe(403)
+      expect(codexApi.eventRequests).toHaveLength(0)
+      expect(slackApi.calls).toHaveLength(0)
+    })
+  })
+
   it('recovers the final answer when thread state already advanced past the terminal event', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
@@ -5813,6 +5953,42 @@ describe('slackbotv2', () => {
       } finally {
         lookup.mockRestore()
       }
+    }
+  )
+
+  it.each(['delivered', 'delivery_unknown', 'not_delivered', 'conflict'])(
+    'never renders an active API client turn when a mention encounters %s', async outcome => {
+      const state = createMemoryState()
+      let attempts = 0
+      bot = createTestBot({ mirrorDelegatedTurns: true, handoffRetryDelaysMs: [100], state, fetch: async (input, init) => {
+        // The API client's turn stays active for the first two execute attempts.
+        if (String(input).endsWith('/execute') && ++attempts <= 2 && outcome === 'conflict') {
+          return Response.json(
+            { code: 'execution_active', execution_id: 'exe-client', started_by_api_client: true },
+            { status: 409 }
+          )
+        }
+        return fetch(input, init)
+      } })
+      const parent = await postUserMessage('History of a thread another client is using.')
+      const key = threadKey(parent.ts)
+      if (outcome !== 'conflict') {
+        codexApi.nextAppendSteering = { status: outcome, execution_id: 'exe-client', started_by_api_client: true }
+      }
+      const mention = await sendMessage(`<@${BOT_USER_ID}> asked from Slack`, { threadTs: parent.ts })
+      await mention.finished()
+      const ownTurn = outcome === 'not_delivered' || outcome === 'conflict'
+      if (ownTurn) {
+        await waitFor(async () => (await threadText(parent.ts)).includes('Executed request 1.'), 3000)
+        await waitFor(async () => (await pendingTurnIds(state, key)).length === 0, 3000)
+      }
+      expect(await bot.drain(3000)).toBe(0)
+      expect(codexApi.eventRequests.some(request => request.executionId === 'exe-client')).toBe(false)
+      expect(codexApi.executes).toHaveLength(ownTurn ? 1 : 0)
+      expect(attempts).toBe(outcome === 'conflict' ? 3 : ownTurn ? 1 : 0)
+      const final = await state.get<Record<string, unknown>>(`thread-state:${key}`)
+      expect(final?.activeExecution).toBe(false)
+      expect(final?.renderObligation ?? null).toBeNull()
     }
   )
 

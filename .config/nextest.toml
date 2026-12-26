@@ -14,6 +14,7 @@ filter = """
   package(centaur-session-sqlx)
   | (package(centaur-session-runtime) & test(/^(adoption_tests|retention)::/))
   | (package(centaur-hands) & test(/^store::tests::/))
+  | (package(centaur-workflows) & test(/^tests::(pilot_queue_validation|active_task_queries)_/))
   | (package(centaur-sandbox-manager) & test(/^warm_pool::tests::/))
 """
 test-group = 'session-sqlx-cluster'

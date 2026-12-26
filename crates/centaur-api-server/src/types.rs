@@ -173,12 +173,17 @@ pub struct ExecuteSessionResponse {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InterruptSessionExecutionRequest {
     pub reason: Option<String>,
+    /// The chat user asking, as trusted ingress names them. Ignored from others.
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AnswerUserInputRequest {
     pub execution_id: String,
-    pub responder_user_id: String,
+    /// Required from trusted ingress. Ignored for a verified API client user.
+    #[serde(default)]
+    pub responder_user_id: Option<String>,
     pub answers: centaur_session_core::user_input::UserInputAnswers,
 }
 

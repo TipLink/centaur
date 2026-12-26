@@ -1,0 +1,167 @@
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 296c9a4aca64806f3eb998d138ff6009f4d42f62..ec7d2d7e30da4671eb8de53b4e31b49202d9e2b3 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -794,6 +794,15 @@ async fn sandbox_owner(
+     data: Option<&SandboxTaskData>,
+     creating: bool,
+ ) -> Result<Result<(db::TaskOwner, bool), Response>, ApiError> {
++    // A scheduled run uses the author's credentials but may not manage jobs.
++    if context
++        .claims
++        .thread_key
++        .as_ref()
++        .is_some_and(|key| key.as_str().starts_with("wf:"))
++    {
++        return Ok(Err(sandbox_forbidden()));
++    }
+     let personal = match requested_owner(data, creating) {
+         Ok(personal) => personal,
+         Err(error) => return Ok(Err(no_store(error.into_response()))),
+@@ -802,16 +811,36 @@ async fn sandbox_owner(
+         return Ok(Err(sandbox_forbidden()));
+     };
+     if principal.kind == "slack_channel" {
+-        if personal {
+-            return Ok(match personal_channel_author(pool, context).await? {
+-                Some(author_id) => Ok((db::TaskOwner::Author(author_id), true)),
+-                None => Err(sandbox_forbidden()),
+-            });
++        // A channel is only the conversation. Never default to a shared owner.
++        // Keep the DM-only create rule, but preserve delivery on personal edits.
++        if context.proxy.is_none()
++            && !matches!(
++                context.claims.thread_key.as_ref().and_then(|key| key.chat_destination()),
++                Some(centaur_session_core::ChatDestination::Slack { channel_id, .. })
++                    if Some(&channel_id) == principal.slack_channel_id.as_ref()
++            )
++        {
++            return Ok(Err(sandbox_forbidden()));
+         }
+-        if channel_requester(pool, context).await?.is_none() {
++        let Some(author_id) = personal_channel_author(pool, context).await? else {
+             return Ok(Err(sandbox_forbidden()));
++        };
++        let policy = db::slack_policy_for_user(pool, author_id)
++            .await
++            .map_err(internal)?;
++        if policy.slack_user_id.is_none()
++            || policy.slack_team_id.is_none()
++            || policy.slack_team_id != principal.slack_team_id
++        {
++            return Ok(Err(sandbox_forbidden()));
++        }
++        if !creating && data.is_some_and(|d| d.delivery_channel.is_some()) {
++            return Ok(Err(no_store(
++                ConsoleError::unprocessable("change delivery from your personal session")
++                    .into_response(),
++            )));
+         }
+-        return Ok(Ok((db::TaskOwner::Channel(principal.id), false)));
++        return Ok(Ok((db::TaskOwner::Author(author_id), creating)));
+     }
+     let Some(user_id) = principal.console_user_id else {
+         return Ok(Err(sandbox_forbidden()));
+diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
+index cd5ff97a4a3a2c670f848912d451ad6b405c194d..8df3d50d476e2f87dd05c891c63f75c0e2dbb714 100644
+--- a/crates/centaur-api-server/src/console/guard.rs
++++ b/crates/centaur-api-server/src/console/guard.rs
+@@ -273,12 +273,10 @@ async fn authorize_bearer(
+         .or_else(SandboxJwtConfig::from_env);
+     match authenticate_sandbox(&guard.state, request.headers(), sandbox_config).await {
+         Ok(SandboxAuthentication::Authenticated(caller)) => {
+-            // Code Mode credentials outlive individual brain turns. Check all
+-            // task and skill mutations, including runs and access management.
+-            if matches!(
+-                required,
+-                Capability::SandboxTasks | Capability::SandboxSkills
+-            ) && !request.method().is_safe()
++            // Task reads now include personal prompts. Bind them to the active
++            // turn just like task writes and skill mutations.
++            if (required == Capability::SandboxTasks
++                || (required == Capability::SandboxSkills && !request.method().is_safe()))
+                 && caller.has_capability(required)
+                 && let Some(binding) = caller.sandbox()
+                 && binding.proxy.is_none()
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index 8d31f367268788b39b3e6cc08bc7b5e1d8b86d4e..f99a4458c896d1eb7d904f4aefb02e1300ad012a 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -1805,8 +1805,44 @@ async fn check_brain_automation(
+     let dm = auth(&codemode_permission_claims(
+         claims["requester"].as_str().unwrap(),
+     ));
+-    assert_eq!(call(app, M::GET, &path, &token, None).await.0, S::NOT_FOUND);
+-    assert_eq!(call(app, M::GET, &path, &dm, None).await.0, S::OK);
++    assert_eq!(call(app, M::GET, &path, &token, None).await.0, S::OK);
++    let (status, listed) = call(app, M::GET, tasks, &token, None).await;
++    assert_eq!(status, S::OK);
++    assert_eq!(listed["data"].as_array().unwrap().len(), 2);
++    let (other, _) = f.user("other-scheduler", "active", false).await;
++    let mut alternate = claims.clone();
++    alternate["requester"] = json!(oid(
++        "prn",
++        f.principal("user", Some("T98765432"), other).await
++    ));
++    let other_token = auth(&alternate);
++    let (status, listed) = call(app, M::GET, tasks, &other_token, None).await;
++    assert_eq!(status, S::OK);
++    assert_eq!(listed["data"], json!([]));
++    let disable = Some(json!({"data":{"enabled":false}}));
++    for (method, target, body) in [
++        (M::GET, path.clone(), None),
++        (M::PATCH, path.clone(), disable.clone()),
++        (M::DELETE, path.clone(), None),
++        (M::POST, format!("{path}/run"), None),
++    ] {
++        assert_eq!(
++            call(app, method, &target, &other_token, body).await.0,
++            S::NOT_FOUND
++        );
++    }
++    let spoof = Some(json!({"data":{"owner":"someone-else","enabled":false}}));
++    assert_eq!(
++        call(app, M::PATCH, &path, &token, spoof).await.0,
++        S::UNPROCESSABLE_ENTITY
++    );
++    assert_eq!(call(app, M::PATCH, &path, &token, disable).await.0, S::OK);
++    assert_eq!(
++        call(app, M::POST, &format!("{path}/run"), &token, None)
++            .await
++            .0,
++        S::UNPROCESSABLE_ENTITY
++    );
+ 
+     // One-shot task via `run_at` (with timezone offset) sets `run_at` and
+     // `next_run_at` and leaves `cron_expression` null; sending both returns 422.
+@@ -1852,7 +1888,10 @@ async fn check_brain_automation(
+     );
+ 
+     let current = running.send_replace(json!({"running":null,"queued":[]}));
+-    assert_eq!(call(app, M::GET, &task_path, &token, None).await.0, S::OK);
++    assert_eq!(
++        call(app, M::GET, &task_path, &token, None).await.0,
++        S::FORBIDDEN
++    );
+     for (method, path) in [
+         (M::POST, tasks),
+         (M::PATCH, &task_path),
+@@ -1965,8 +2004,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+         format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
+     };
+ 
+-    // An inactive home-workspace requester can list schedules. Only a live
+-    // turn can create one, as exercised by check_brain_automation.
++    // Even reads expose personal prompts, so they need a live requester.
+     let home_auth = token_for(Some(oid("prn", home_requester)));
+     let list_response = send(
+         &app,
+@@ -1978,7 +2016,7 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+         ),
+     )
+     .await;
+-    assert_eq!(list_response.status(), StatusCode::OK);
++    assert_eq!(list_response.status(), StatusCode::FORBIDDEN);
+ 
+     let create_body = json!({
+         "data": {

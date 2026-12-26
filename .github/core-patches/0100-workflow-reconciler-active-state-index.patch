@@ -1,0 +1,181 @@
+diff --git a/.config/nextest.toml b/.config/nextest.toml
+index f3f57094..8ef3b059 100644
+--- a/.config/nextest.toml
++++ b/.config/nextest.toml
+@@ -14,6 +14,7 @@ filter = """
+   package(centaur-session-sqlx)
+   | (package(centaur-session-runtime) & test(/^(adoption_tests|retention)::/))
+   | (package(centaur-hands) & test(/^store::tests::/))
++  | (package(centaur-workflows) & test(/^tests::(pilot_queue_validation|active_task_queries)_/))
+   | (package(centaur-sandbox-manager) & test(/^warm_pool::tests::/))
+ """
+ test-group = 'session-sqlx-cluster'
+diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
+index 4bc5b01a..803c5897 100644
+--- a/crates/centaur-workflows/src/lib.rs
++++ b/crates/centaur-workflows/src/lib.rs
+@@ -78,7 +78,9 @@ const MAX_LIST_RUNS_LIMIT: i64 = 1_000;
+ /// discovery before its active tasks are cancelled. 0 disables reaping.
+ const WORKFLOW_REAP_REMOVED_AFTER_TICKS_ENV: &str = "WORKFLOW_REAP_REMOVED_AFTER_TICKS";
+ const DEFAULT_WORKFLOW_REAP_REMOVED_AFTER_TICKS: u32 = 3;
+-const ABSURD_TERMINAL_TASK_STATES: &str = "('completed', 'failed', 'cancelled')";
++/// Kept as SQL literals in this form so Postgres can use the partial
++/// `idx_t_<queue>_active_state` indexes. `not in` over the other states cannot.
++const ABSURD_ACTIVE_TASK_STATES: &str = "('pending', 'sleeping', 'running')";
+ 
+ pub fn python_workflow_event_name(event_type: &str, correlation_id: &str) -> String {
+     // JSON string encoding is unambiguous even when either component contains a delimiter.
+@@ -2196,7 +2198,7 @@ async fn fetch_workflow_queue_metric_rows(
+             )::float8 as oldest_age_seconds
+         from {task_table} t
+         where t.task_name = $1
+-          and t.state not in {ABSURD_TERMINAL_TASK_STATES}
++          and t.state in {ABSURD_ACTIVE_TASK_STATES}
+         group by 1, 2
+         "#,
+     )))
+@@ -2328,7 +2330,7 @@ async fn fetch_active_named_tasks(
+         select t.task_id::text as task_id, t.params->>'{params_name_field}' as name
+         from {task_table} t
+         where t.task_name = $1
+-          and t.state not in {ABSURD_TERMINAL_TASK_STATES}
++          and t.state in {ABSURD_ACTIVE_TASK_STATES}
+         "#,
+     )))
+     .bind(task_name)
+@@ -2488,7 +2490,7 @@ async fn has_active_schedule_tick(
+         from {task_table} t
+         where t.task_name = $1
+           and t.params->>'schedule_id' = $2
+-          and t.state not in {ABSURD_TERMINAL_TASK_STATES}
++          and t.state in {ABSURD_ACTIVE_TASK_STATES}
+         limit 1
+         "#,
+     )))
+@@ -4780,6 +4782,126 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn active_task_queries_use_the_active_state_index()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let Ok(url) = env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
++            assert!(
++                env::var_os("CI").is_none(),
++                "missing SESSION_RUNTIME_TEST_DATABASE_URL"
++            );
++            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
++            return Ok(());
++        };
++        PgSessionStore::connect(&url)
++            .await?
++            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
++            .await?;
++        // One connection, so the queries under test run inside this transaction
++        // and see its planner settings. Closing the connection rolls it back.
++        let pool = sqlx::postgres::PgPoolOptions::new()
++            .max_connections(1)
++            .connect(&url)
++            .await?;
++        sqlx::raw_sql(
++            "begin;
++             set local enable_seqscan = off;
++             set local plan_cache_mode = force_generic_plan;",
++        )
++        .execute(&pool)
++        .await?;
++
++        // Every state the table accepts, so a new one has to be classified here.
++        let states: Vec<String> = sqlx::query_scalar(
++            r"select (regexp_matches(pg_get_constraintdef(oid), '''(\w+)''', 'g'))[1]
++              from pg_constraint
++              where conrelid = 'absurd.t_centaur_workflows'::regclass and contype = 'c'",
++        )
++        .fetch_all(&pool)
++        .await?;
++        let name = |state: &str| format!("active-index-{state}");
++        let active: BTreeSet<String> = states
++            .iter()
++            .filter(|state| !["completed", "failed", "cancelled"].contains(&state.as_str()))
++            .map(|state| name(state))
++            .collect();
++        assert_eq!(active.len(), 3, "states: {states:?}");
++
++        // Same definition as the production indexes.
++        for (queue, task) in [
++            (WORKFLOW_QUEUE, WORKFLOW_TASK),
++            (WORKFLOW_SCHEDULE_QUEUE, WORKFLOW_SCHEDULE_TASK),
++        ] {
++            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
++                "create index if not exists idx_t_{queue}_active_state on absurd.t_{queue} (task_id)
++                 where state = any (array['pending', 'sleeping', 'running'])"
++            )))
++            .execute(&pool)
++            .await?;
++            sqlx::query(sqlx::AssertSqlSafe(format!(
++                "insert into absurd.t_{queue} (task_id, task_name, params, state)
++                 select gen_random_uuid(), $1,
++                        jsonb_build_object('workflow_name', 'active-index-' || state,
++                                           'schedule_id', 'active-index-' || state),
++                        state
++                 from unnest($2::text[]) state"
++            )))
++            .bind(task)
++            .bind(&states)
++            .execute(&pool)
++            .await?;
++        }
++
++        let client = Client::from_pool(pool.clone())?;
++        let ours = |names: Vec<String>| -> BTreeSet<String> {
++            names
++                .into_iter()
++                .filter(|name| name.starts_with("active-index-"))
++                .collect()
++        };
++        let metrics = fetch_workflow_queue_metric_rows(&client, WORKFLOW_QUEUE).await?;
++        assert_eq!(
++            ours(metrics.into_iter().map(|row| row.workflow_name).collect()),
++            active
++        );
++        for (queue, task, field) in [
++            (WORKFLOW_QUEUE, WORKFLOW_TASK, "workflow_name"),
++            (
++                WORKFLOW_SCHEDULE_QUEUE,
++                WORKFLOW_SCHEDULE_TASK,
++                "schedule_id",
++            ),
++        ] {
++            let tasks = fetch_active_named_tasks(&client, queue, task, field).await?;
++            assert_eq!(
++                ours(tasks.into_iter().map(|(_, name)| name).collect()),
++                active
++            );
++        }
++        for state in &states {
++            assert_eq!(
++                has_active_schedule_tick(&client, &name(state)).await?,
++                active.contains(&name(state)),
++                "{state}"
++            );
++        }
++
++        // Every call above must have gone through the index.
++        for (queue, calls) in [
++            (WORKFLOW_QUEUE, 2),
++            (WORKFLOW_SCHEDULE_QUEUE, 1 + states.len() as i64),
++        ] {
++            let scans: i64 =
++                sqlx::query_scalar("select pg_stat_get_xact_numscans($1::text::regclass)")
++                    .bind(format!("absurd.idx_t_{queue}_active_state"))
++                    .fetch_one(&pool)
++                    .await?;
++            assert_eq!(scans, calls, "{queue}");
++        }
++        pool.close().await;
++        Ok(())
++    }
++
+     #[test]
+     fn only_the_pilot_validates_existing_queues() {
+         let namespace = Some("centaur-compliance-hands");

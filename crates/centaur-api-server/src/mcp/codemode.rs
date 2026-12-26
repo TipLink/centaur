@@ -56,7 +56,7 @@ fn policy_json(filter: &ToolHostToolFilter) -> Value {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum CodemodeRequest {
     Search { query: String, limit: u32 },
-    Load { tool: String },
+    Load { tool: String, offset: usize },
     Exec { code: String },
 }
 
@@ -81,7 +81,7 @@ impl CodemodeRequest {
             Self::Search { query, limit } => {
                 json!({"query": query, "limit": limit, "policy": policy})
             }
-            Self::Load { tool } => json!({"tool": tool, "policy": policy}),
+            Self::Load { tool, .. } => json!({"tool": tool, "policy": policy}),
             Self::Exec { code } => json!({"code": code, "policy": policy}),
         }
     }
@@ -173,7 +173,7 @@ async fn decode_response(
         ));
     }
     if status == reqwest::StatusCode::NOT_FOUND
-        && let CodemodeRequest::Load { tool } = request
+        && let CodemodeRequest::Load { tool, .. } = request
     {
         return Ok(unknown_tool(tool));
     }
@@ -194,7 +194,7 @@ async fn decode_response(
     })?;
     match request {
         CodemodeRequest::Search { .. } => search_result(body),
-        CodemodeRequest::Load { .. } => load_result(body),
+        CodemodeRequest::Load { offset, .. } => Ok(rendered(tools::render_load(&body, *offset))),
         CodemodeRequest::Exec { .. } => exec_result(body),
     }
 }
@@ -227,10 +227,6 @@ fn error_detail(body: &str) -> String {
 
 fn search_result(body: Value) -> Result<McpToolCallOutcome, ApiError> {
     Ok(rendered(tools::render_search(body)))
-}
-
-fn load_result(body: Value) -> Result<McpToolCallOutcome, ApiError> {
-    Ok(rendered(tools::render_load(&body)))
 }
 
 fn exec_result(body: Value) -> Result<McpToolCallOutcome, ApiError> {
@@ -410,6 +406,7 @@ mod tests {
         let outcome = forward(
             &endpoint,
             CodemodeRequest::Load {
+                offset: 0,
                 tool: "slack".to_owned(),
             },
             &policy(None, None),
@@ -426,6 +423,7 @@ mod tests {
         let unknown = forward(
             &endpoint,
             CodemodeRequest::Load {
+                offset: 0,
                 tool: "nope".to_owned(),
             },
             &policy(None, None),

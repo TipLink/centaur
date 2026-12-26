@@ -4,16 +4,20 @@ mod auth;
 pub mod client;
 mod console;
 mod console_session;
+#[cfg(test)]
+mod delegation_tests;
 mod error;
 mod hands;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
+mod session_admission;
 mod session_reads;
 mod slack_external_teams;
 mod slack_proxy;
 mod tool_discovery;
 pub mod types;
+mod user_assertion;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
 pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
@@ -27,12 +31,14 @@ pub use routes::{
     build_router_with_session_and_workflow_runtime, build_router_with_session_runtime,
 };
 pub use scheduled_tasks::spawn_scheduled_task_scheduler;
+pub use session_admission::SessionAdmission;
 pub use slack_external_teams::partition_slack_external_team_ids;
 pub use slack_proxy::spawn_slack_channel_catalog_refresh;
 pub use tool_discovery::{
     DiscoveredToolProxyFragment, ToolDiscoveryConfig, ToolDiscoveryError,
     discover_persona_registry, discover_tool_proxy_fragment,
 };
+pub use user_assertion::UserAssertions;
 
 #[doc(hidden)]
 pub fn warm_slack_public_channel_cache() {

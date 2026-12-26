@@ -1,0 +1,81 @@
+diff --git a/services/workflow-python/tests/test_workflow_host.py b/services/workflow-python/tests/test_workflow_host.py
+index b68043d88f8e1ceb310eedf38d9081581eb060ed..089349266c8a797801c1872d4b5540f06dd77524 100644
+--- a/services/workflow-python/tests/test_workflow_host.py
++++ b/services/workflow-python/tests/test_workflow_host.py
+@@ -1080,6 +1080,40 @@ class WorkflowHostTests(unittest.TestCase):
+             self.assertFalse(blocked_marker.exists())
+             self.assertFalse(sibling_marker.exists())
+ 
++    def test_discover_workflows_only_parses_files_that_mention_the_name(self) -> None:
++        host = load_workflow_host()
++        with tempfile.TemporaryDirectory() as tmp:
++            tmp_path = Path(tmp)
++            target = (
++                "WORKFLOW_NAME = 'target_workflow'\n"
++                "def handler(inp, ctx):\n"
++                "    return None\n"
++            )
++            mention = target.replace("target", "mention") + "CHILD = 'target_workflow'\n"
++            sibling = target.replace("target", "sibling")
++            (tmp_path / "target.py").write_text(target)
++            (tmp_path / "mention.py").write_text(mention)
++            (tmp_path / "sibling.py").write_text(sibling)
++            (tmp_path / "not_utf8.py").write_bytes(b"# target_workflow \xff\n")
++            with patch.dict(
++                os.environ,
++                {
++                    "WORKFLOW_DIRS": tmp,
++                    "WORKFLOW_ENABLE_MODE": "all",
++                },
++                clear=False,
++            ), patch.object(host.ast, "parse", wraps=host.ast.parse) as parse:
++                discovered = host.discover_workflows(only="target_workflow")
++                self.assertEqual(set(discovered), {"target_workflow"})
++                self.assertEqual([call.args[0] for call in parse.call_args_list], [mention, target])
++
++                parse.reset_mock()
++                self.assertEqual(
++                    set(host.discover_workflows()),
++                    {"target_workflow", "mention_workflow", "sibling_workflow"},
++                )
++                self.assertEqual(parse.call_count, 3)
++
+     def test_run_workflow_rejects_unknown_or_disabled_without_importing_siblings(self) -> None:
+         host = load_workflow_host()
+         rpc = FakeRpc()
+diff --git a/services/workflow-python/workflow_host.py b/services/workflow-python/workflow_host.py
+index c3ed309a8d12e485f9a44d3baa42cabeda07c2e2..439f01bfdff835cd2a40be008b93f49b0d39db48 100644
+--- a/services/workflow-python/workflow_host.py
++++ b/services/workflow-python/workflow_host.py
+@@ -185,14 +185,19 @@ def _constant_string(node: ast.AST | None) -> str | None:
+     return None
+ 
+ 
+-def workflow_name_from_source(path: Path) -> str | None:
++def workflow_name_from_source(path: Path, *, only: str | None = None) -> str | None:
+     """Return ``WORKFLOW_NAME`` when it is a top-level string constant.
+ 
+     Discovery uses this so ``WORKFLOW_ENABLE_MODE=allowlist`` can reject modules
+-    before ``exec_module`` runs their top-level code.
++    before ``exec_module`` runs their top-level code. With ``only``, a file that
++    never contains that name is skipped without parsing, so ``WORKFLOW_NAME``
++    must be written as one plain literal.
+     """
+     try:
+-        tree = ast.parse(path.read_text())
++        source = path.read_text()
++        if only is not None and only not in source:
++            return None
++        tree = ast.parse(source)
+     except Exception:
+         return None
+     name: str | None = None
+@@ -228,7 +233,7 @@ def discover_workflows(
+         for path in sorted(directory.rglob("*.py")):
+             if path.name == "__init__.py" or path.name.startswith("_"):
+                 continue
+-            workflow_name = workflow_name_from_source(path)
++            workflow_name = workflow_name_from_source(path, only=only)
+             if workflow_name is None:
+                 continue
+             if only is not None and workflow_name != only:

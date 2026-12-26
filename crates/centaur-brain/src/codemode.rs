@@ -409,7 +409,14 @@ impl CodeMode {
                 }
             }
             Kind::Load => {
-                let body: LoadRequest = match serde_json::from_value(args) {
+                #[derive(Deserialize)]
+                struct LoadArgs {
+                    #[serde(flatten)]
+                    body: LoadRequest,
+                    #[serde(default)]
+                    offset: usize,
+                }
+                let LoadArgs { body, offset } = match serde_json::from_value(args) {
                     Ok(body) => body,
                     Err(error) => return (invalid(error), None),
                 };
@@ -425,7 +432,7 @@ impl CodeMode {
                 )
                 .await
                 {
-                    Ok(Reply::Ok(reply)) => tools::render_load(&reply),
+                    Ok(Reply::Ok(reply)) => tools::render_load(&reply, offset),
                     Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
                         tools::render_unknown_tool(&body.tool)
                     }
@@ -628,6 +635,7 @@ pub struct Turn {
 /// The thread's running turn, as a tool call sees it.
 #[derive(Clone, Debug)]
 pub struct Running {
+    pub cancel_requested: bool,
     pub caller: Option<centaur_session_core::TurnCaller>,
     pub request_id: String,
     /// The turn's Code Mode token, for the executor and proxy.
@@ -674,6 +682,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
             let metadata =
                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
             Ok(Some(Running {
+                cancel_requested: record.cancel_requested,
                 request_id: record.request_id,
                 caller: metadata.caller,
                 token: metadata.tool_token,
@@ -986,6 +995,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_load_recovers_a_declaration_in_the_missing_middle() {
+        let seen = Seen::default();
+        let brief = format!(
+            "{}🦀interface Middle {{}}{}",
+            "x".repeat(39_999),
+            "z".repeat(45_000)
+        );
+        let executor = serve(
+            vec![("/v1/load", 200, json!({"tool": "demo", "brief": brief}))],
+            &seen,
+        )
+        .await;
+        let cm = code_mode(&executor);
+        let turn = turn(Some(("turn-token", now_secs() + 600)));
+        let (first, _) = cm
+            .call(Kind::Load, &turn, "first", json!({"tool": "demo"}))
+            .await;
+        assert!(first.text.contains("offset=39999"));
+        let (middle, _) = cm
+            .call(
+                Kind::Load,
+                &turn,
+                "middle",
+                json!({"tool": "demo", "offset": 39999}),
+            )
+            .await;
+        assert!(middle.text.contains("🦀interface Middle {}"));
+        assert!(middle.text.contains("offset=79999"));
+        assert_eq!(seen.lock().unwrap()[1].2, json!({"tool":"demo"}));
+    }
+
+    #[tokio::test]
     async fn forwards_the_tokens_and_renders_results() {
         let seen = Seen::default();
         let executor = serve(
@@ -1248,6 +1289,7 @@ pub(crate) mod tests {
         .await;
         let code_mode = code_mode(&server);
         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            cancel_requested: false,
             caller: None,
             request_id: "exe_1".into(),
             token: Some(TurnToken {
@@ -1313,6 +1355,7 @@ pub(crate) mod tests {
         for turns in [
             Fixed(None),
             Fixed(Some(Running {
+                cancel_requested: false,
                 caller: None,
                 request_id: "exe_2".into(),
                 token: None,
@@ -1407,6 +1450,7 @@ pub(crate) mod tests {
             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
         );
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            cancel_requested: false,
             caller: None,
             request_id: "exe_1".into(),
             token: Some(TurnToken {

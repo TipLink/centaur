@@ -141,7 +141,7 @@ const BAKED_DEFAULT_SERVICE_TIERS: Record<string, string | undefined> = {
 }
 
 /** Slack mrkdwn requires `&`, `<`, `>` to be escaped in free text. */
-function escapeSlackMrkdwn(text: string): string {
+export function escapeSlackMrkdwn(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 

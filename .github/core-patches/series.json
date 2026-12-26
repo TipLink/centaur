@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "70c977ea5a567878d3735fc88c84eb4e26566aca",
+  "result_tree": "f9913cb642e05b0fa73d95cda94b5ef7759f8634",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -371,6 +371,58 @@
     {
       "file": "0092-validate-preprovisioned-workflow-queues.patch",
       "sha256": "bd34005d5fcfb9c77c8d019842c67c91db8fdfad4a6cb306776f66d0224b292b"
+    },
+    {
+      "file": "0093-scope-api-client-idempotency-and-turn-adoption.patch",
+      "sha256": "53e5d5bfab853c85d72e13efae770eb104136a75933f8d09af902e4a96027427"
+    },
+    {
+      "file": "0094-api-client-verified-user-identity.patch",
+      "sha256": "2f34a57c1fcd56003c08efec77c4863f8ed7c33a9944df00282dc7fee417c7d5"
+    },
+    {
+      "file": "0096-mirror-api-client-turns-to-slack.patch",
+      "sha256": "943bec878cba31beefd2c33d951c4786be2fdf0de6df1983fbf435d12f90cbe1"
+    },
+    {
+      "file": "0099-workflow-host-parse-one.patch",
+      "sha256": "8fcb5027567047da8434d82c34f974f0e88413e5f4e5e576d14b8fcd20c0637e"
+    },
+    {
+      "file": "0100-workflow-reconciler-active-state-index.patch",
+      "sha256": "f4ffa43b4685901efc02dd7b3f470bd53a86d0567a273d548dbbf4db0db8c3e3"
+    },
+    {
+      "file": "0101-idle-sweep-live-only.patch",
+      "sha256": "b4f0c6f78038bd9a7aa6efcced18cf8deb3e49ed6935d84293eefe91bd7c704d"
+    },
+    {
+      "file": "0102-workflow-host-light-entrypoint.patch",
+      "sha256": "44748d5214ceecc3d8e7339ab6cee98da04c16c39ba1730b7960e39ccfc0d31a"
+    },
+    {
+      "file": "0103-decline-unavailable-steers.patch",
+      "sha256": "2dfab15be40a4ac775648b2b9f324adaa3914eaf4ba9a929cf345fc0fe97cb86"
+    },
+    {
+      "file": "0104-page-catalog-declarations.patch",
+      "sha256": "2dea30817d50552f7070f60b3f453b30c205756fa1767e187d6b63a9b9695f6c"
+    },
+    {
+      "file": "0105-brain-admit-scheduled-task-threads.patch",
+      "sha256": "70982b2bbc24fdf5add01945343d2e7b776747debf4939388a9886cb413b0aa5"
+    },
+    {
+      "file": "0106-personal-schedules-from-slack.patch",
+      "sha256": "78d4edea6e5b494d74adbc98747d92d1902235b9dd29de5d6c4d49fb74035ed9"
+    },
+    {
+      "file": "0107-scheduled-tasks-follow-brain-channels.patch",
+      "sha256": "94f0b408ee89224ae9a38793bfb15ec7cf24cd3d340d4bb6e289348cd0bfe4e4"
+    },
+    {
+      "file": "0108-nanocode-4492fcd4.patch",
+      "sha256": "c78cf5249daae175b999aa215784d6f6e44dedb72e0a4729aca5326021cf0b8d"
     }
   ]
 }
