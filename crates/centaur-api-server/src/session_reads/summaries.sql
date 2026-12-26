@@ -71,8 +71,19 @@ actors AS MATERIALIZED (
                    'slack_display_name',coalesce(metadata#>'{turn_metadata,slack_display_name}',
                        metadata->'slack_display_name'),
                    'principal_id',metadata->'principal_id')) AS metadata,
-               max(activity) OVER () AS updated_at,max(seq) OVER () * 64 + 63 AS watermark
-        FROM brain WHERE s.harness_type='nanocode' AND thread_key=s.thread_key
+               newest.activity AS updated_at,newest.seq * 64 + 63 AS watermark
+        FROM brain b CROSS JOIN LATERAL (
+            -- The highest sequence can be sealed or held by another turn.
+            -- Fall back if that row lacks the latest usable tail.
+            SELECT seq,coalesce(
+                CASE WHEN tail_last=(SELECT max(tail_last) FROM brain WHERE thread_key=s.thread_key)
+                     THEN activity END,
+                (SELECT max(activity) FROM brain WHERE thread_key=s.thread_key)
+            ) AS activity
+            FROM brain WHERE thread_key=s.thread_key
+              AND seq=(SELECT max(seq) FROM brain WHERE thread_key=s.thread_key) LIMIT 1
+        ) newest
+        WHERE s.harness_type='nanocode' AND b.thread_key=s.thread_key
         ORDER BY (status='running') DESC,(status='queued') DESC,first_seq DESC LIMIT 1)
         UNION ALL
         (SELECT execution_id,status,metadata,updated_at,NULL::bigint

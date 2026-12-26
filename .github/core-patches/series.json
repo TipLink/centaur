@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "f9913cb642e05b0fa73d95cda94b5ef7759f8634",
+  "result_tree": "9c88a330900f53e390c458485e2e0c5c3ed26af9",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -383,6 +383,14 @@
     {
       "file": "0096-mirror-api-client-turns-to-slack.patch",
       "sha256": "943bec878cba31beefd2c33d951c4786be2fdf0de6df1983fbf435d12f90cbe1"
+    },
+    {
+      "file": "0097-optimize-session-list-sql.patch",
+      "sha256": "144885275b7c4b626a67cfb855f3d84ede81fe90b78b7adcc5c90e6b90df4bf5"
+    },
+    {
+      "file": "0098-brain-bounded-stream-replay.patch",
+      "sha256": "78c3f0f88d1bd52cd7b60ff860b138b4428700b9ed9c646d77a7db9d6f285f3a"
     },
     {
       "file": "0099-workflow-host-parse-one.patch",

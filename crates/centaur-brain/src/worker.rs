@@ -64,6 +64,7 @@ const LOG_WINDOW: Duration = Duration::from_millis(20);
 /// How long an idle driver waits before checking for more work.
 const DRIVE_POLL: Duration = Duration::from_millis(50);
 pub const PAGE_LIMIT: usize = 500;
+const PAGE_BYTES: usize = 1024 * 1024;
 /// How many times a turn interrupted by a crash is resumed before it fails,
 /// so a turn that crashes the brain cannot crash-loop it.
 const TURN_RESTARTS: u64 = 3;
@@ -226,7 +227,7 @@ pub enum Command {
     },
     Page {
         thread: ThreadRef,
-        after: u64,
+        cursor: PageCursor,
         reply: oneshot::Sender<Result<Page, String>>,
     },
     Status {
@@ -294,8 +295,14 @@ impl std::fmt::Display for LegacySession {
 
 impl std::error::Error for LegacySession {}
 
+pub enum PageCursor {
+    Resume(u64), // Centaur event ID
+    After(u64),  // Nanocode log sequence
+}
+
 pub struct Page {
     pub session_id: String,
+    pub thread_announced: bool,
     pub events: Vec<LoggedEvent>,
     pub next_cursor: u64,
     pub has_more: bool,
@@ -694,20 +701,24 @@ impl Brain {
             }
             Command::Page {
                 thread,
-                after,
+                cursor,
                 reply,
             } => {
                 // Subscribed first, so a thread opening after the lookup
                 // still wakes the stream.
                 let opened = self.opened.subscribe();
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(open)) => open.page(after).await,
+                    Ok(Some(open)) => open.page(cursor).await,
                     // No turn yet, so no events. The stream looks again when
                     // a thread opens.
                     Ok(None) => Ok(Page {
                         session_id: thread.session_id.clone(),
                         events: Vec::new(),
-                        next_cursor: after,
+                        thread_announced: false,
+                        next_cursor: match cursor {
+                            PageCursor::After(seq) => seq,
+                            PageCursor::Resume(_) => 0,
+                        },
                         has_more: false,
                         wake: opened,
                     }),
@@ -1818,10 +1829,19 @@ impl Thread {
         Ok(())
     }
 
-    async fn page(&self, after: u64) -> Result<Page, String> {
+    async fn page(&self, cursor: PageCursor) -> Result<Page, String> {
+        let after = match cursor {
+            PageCursor::After(seq) => seq,
+            PageCursor::Resume(id) => {
+                let durable = *self.wake.borrow();
+                replay_boundary(&self.log, id, durable)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        };
         let page = self
             .log
-            .page(after, PAGE_LIMIT)
+            .page_bounded(after, PAGE_LIMIT, PAGE_BYTES)
             .await
             .map_err(|error| error.to_string())?;
         // Serve only committed events: a client must never see an event that
@@ -1840,6 +1860,7 @@ impl Thread {
             .map_err(|error| error.to_string())?;
         Ok(Page {
             session_id: self.session_id.clone(),
+            thread_announced: after != 0,
             next_cursor: events.last().map_or(after, |event| event.seq),
             has_more: complete && page.has_more,
             events,
@@ -2334,6 +2355,70 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
             );
         }
     }
+}
+
+/// Only skip a prefix of whole, settled turns. A queued request (including
+/// a steer) may overlap an earlier turn, so keep the entire overlapping group
+/// if any member is still open at the cursor. Never skip a partial event slot.
+async fn replay_boundary(log: &ThreadLog, id: u64, durable: u64) -> Result<u64, Error> {
+    use crate::projector::EVENTS_PER_ENTRY;
+    let through = (id.saturating_add(1) / EVENTS_PER_ENTRY)
+        .saturating_sub(1)
+        .min(durable);
+    if through == 0 {
+        return Ok(0);
+    }
+    // Return just one sequence, without transferring turn bodies or history.
+    // NULL/unknown bounds fence off the rest of the prefix. Both PostgreSQL
+    // and SQLite accept numbered $ parameters, bound here as text.
+    let through = through.to_string();
+    let select = SqlStatement {
+        sql: "WITH spans AS (
+                SELECT lead(first_seq) OVER w AS next_start,
+                       max(CASE WHEN first_seq > 0 AND last_seq > first_seq
+                                AND status IN ('completed','failed','cancelled')
+                           THEN last_seq ELSE 9223372036854775807 END) OVER w AS high
+                FROM log_turns WHERE scope = $1
+                WINDOW w AS (ORDER BY first_seq)
+              )
+              SELECT CAST(max(high) AS TEXT) FROM spans
+              WHERE high <= CAST(CAST($2 AS TEXT) AS BIGINT)
+                AND (next_start IS NULL OR high < next_start)",
+        params: vec![log.scope(), &through],
+    };
+    let rows = log
+        .host()
+        .run(SqlAccess::Read, "read replay boundaries", &[select])
+        .await?;
+    let Some(end) = &rows[0][0][0] else {
+        return Ok(0);
+    };
+    let end = end.parse::<u64>()?;
+
+    // Queued turns can finish without running. Confirm the announcement
+    // before skipping. Normally the first two entries are queued, running.
+    let mut after = 0;
+    while after < end {
+        let limit = if after == 0 { 2 } else { PAGE_LIMIT };
+        let page = log.page_bounded(after, limit, PAGE_BYTES).await?;
+        for event in page.events {
+            if event.seq > end {
+                return Ok(0);
+            }
+            let body: Value = serde_json::from_str(event.event.get())?;
+            if body["type"] == "running"
+                && body["source"] != "subagent"
+                && (event.request_id.is_some() || body["request_id"].is_string())
+            {
+                return Ok(end);
+            }
+        }
+        if !page.has_more || page.next_cursor <= after {
+            break;
+        }
+        after = page.next_cursor;
+    }
+    Ok(0)
 }
 
 /// Read only the public input, in one scoped lookup per page containing
@@ -3841,6 +3926,200 @@ mod tests {
     }
 
     #[test]
+    fn bounded_replay_matches_full_projection_at_every_cursor() {
+        use crate::projector::{EVENTS_PER_ENTRY, Entry, Projector, StreamEvent};
+
+        async fn project(log: &ThreadLog, start: u64, bounded: bool) -> (Vec<StreamEvent>, usize) {
+            let mut projector = Projector::resume(log.scope(), "thread", start != 0);
+            let mut after = start;
+            let mut events = Vec::new();
+            let mut pages = 0;
+            loop {
+                let mut page = if bounded {
+                    log.page_bounded(after, PAGE_LIMIT, PAGE_BYTES)
+                        .await
+                        .unwrap()
+                } else {
+                    log.page(after, PAGE_LIMIT).await.unwrap()
+                };
+                pages += 1;
+                project_inputs(log, &mut page.events).await.unwrap();
+                for item in page.events {
+                    let item = item.expanded(log.scope()).unwrap();
+                    events.extend(projector.project(&Entry {
+                        seq: item.seq,
+                        request_id: item.request_id.as_deref(),
+                        created_at_ms: item.created_at,
+                        body: &serde_json::from_str(item.event.get()).unwrap(),
+                    }));
+                }
+                if !page.has_more {
+                    return (events, pages);
+                }
+                assert!(page.next_cursor > after);
+                after = page.next_cursor;
+            }
+        }
+
+        run_on_executor(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = test_storage(&dir.path().join("resume.sqlite")).await;
+            let log = ThreadLog::new(storage.sql, "resume", &storage.session_log_migrated);
+            let submit = async |id: &str, steer: bool| {
+                let submission = Submission {
+                    request_id: id.into(),
+                    prompt: Prompt::new(id),
+                    hand: None,
+                    metadata: to_raw_value(&json!({"public_input":{
+                        "type":"session.user_message","payload":{"text":id},"await_steer":steer
+                    }}))
+                    .unwrap(),
+                };
+                log.submit(&submission).await.unwrap();
+            };
+            let append = async |id: &str, body: Value| {
+                log.append(&[LogEntry {
+                    request_id: Some(id.into()),
+                    event: to_raw_value(&body).unwrap(),
+                }])
+                .await
+                .unwrap()[0]
+                    .seq
+            };
+            let finish = async |id: &str, state| {
+                log.finish(id, state, &Map::new())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .seq
+            };
+            let last_id = |seq| (seq + 1) * EVENTS_PER_ENTRY - 1;
+            let boundary = async |id| replay_boundary(&log, id, u64::MAX).await.unwrap();
+
+            submit("never-started", false).await;
+            let cancelled = finish("never-started", TurnState::Cancelled).await;
+            assert_eq!(boundary(last_id(cancelled)).await, 0);
+            for turn in ["one", "two"] {
+                submit(turn, false).await;
+                log.start(turn).await.unwrap();
+                finish(turn, TurnState::Completed).await;
+            }
+            let settled = log.turn("two").await.unwrap().unwrap().last_seq.unwrap();
+            assert_eq!(boundary(0).await, 0);
+            assert_eq!(boundary(last_id(settled)).await, settled);
+            assert!(boundary(settled * EVENTS_PER_ENTRY).await < settled);
+            assert!(replay_boundary(&log, u64::MAX, settled - 1).await.unwrap() < settled);
+
+            submit("active", false).await;
+            log.start("active").await.unwrap();
+            let child = |id, state: &str| {
+                json!({"source":"subagent","update":{
+                    "type":"status","id":id,"status":{"state":state}
+                }})
+            };
+            let question = |kind: &str, id: &str| {
+                json!({"type":format!("session.user_input.{kind}"),
+                "payload":{"request_id":id,"execution_id":"active"}})
+            };
+            append("active", child(8, "running")).await;
+            append("active", child(9, "running")).await;
+            append("active", question("requested", "q1")).await;
+            submit("steer", true).await;
+            let mid = append(
+                "active",
+                json!({"source":"agent","event":{
+                    "type":"assistant.delta","payload":{"text":"hello"}
+                }}),
+            )
+            .await;
+            assert_eq!(boundary(last_id(mid)).await, settled);
+            let (mut live, _) = project(&log, 0, false).await;
+            let cursor = mid * EVENTS_PER_ENTRY;
+            let (mut replay, _) = project(&log, boundary(cursor).await, true).await;
+            live.retain(|e| e.id > cursor);
+            replay.retain(|e| e.id > cursor);
+            assert!(!live.is_empty());
+            assert_eq!(live, replay);
+            append(
+                "steer",
+                json!({"type":"session.steer_outcome","payload":{"steered":true}}),
+            )
+            .await;
+            let digest = log.turn("steer").await.unwrap().unwrap().digest;
+            log.withdraw_steered("steer", &digest)
+                .await
+                .unwrap()
+                .unwrap();
+            append("active", question("resolved", "q1")).await;
+            append("active", question("resolved", "q1")).await;
+            append("active", child(9, "completed")).await;
+            append("active", child(8, "completed")).await;
+            append("active", question("requested", "q2")).await;
+            submit("next", true).await;
+            let terminal = finish("active", TurnState::Failed).await;
+            // The queued request overlaps the failed turn. Its pending
+            // public input must survive until running resolves the steer.
+            assert_eq!(boundary(last_id(terminal)).await, settled);
+            log.start("next").await.unwrap();
+            let (full, _) = project(&log, 0, false).await;
+            assert!(full.iter().any(|e| e.data.contains("subagent-2")));
+            assert!(full.iter().any(|e| e.data.contains("\"steered\":true")));
+            assert_eq!(
+                full.iter()
+                    .filter(|e| e.event_type == "session.user_input.resolved")
+                    .count(),
+                2
+            );
+            for cursor in
+                full.iter()
+                    .map(|e| e.id)
+                    .chain([last_id(settled), last_id(mid), last_id(terminal)])
+            {
+                let start = boundary(cursor).await;
+                let (mut resumed, _) = project(&log, start, true).await;
+                resumed.retain(|e| e.id > cursor);
+                assert_eq!(
+                    resumed,
+                    full.iter()
+                        .filter(|e| e.id > cursor)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    "cursor {cursor}"
+                );
+            }
+
+            // Fewer than 500 entries but more than two byte budgets, with
+            // distinct progress on both sides of each sealed chunk boundary.
+            let entries: Vec<_> = (0..160)
+                .map(|n| LogEntry {
+                    request_id: Some("next".into()),
+                    event: to_raw_value(&json!({"type":"session.progress_update",
+                    "payload":{"index":n},"padding":"x".repeat(14000)}))
+                    .unwrap(),
+                })
+                .collect();
+            log.append(&entries).await.unwrap();
+            finish("next", TurnState::Completed).await;
+            let (mut expected, pages) = project(&log, 0, false).await;
+            assert_eq!(pages, 1);
+            let cursor = last_id(terminal);
+            expected.retain(|e| e.id > cursor);
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|e| e.event_type == "session.progress_update")
+                    .count(),
+                160
+            );
+            let (mut resumed, pages) = project(&log, boundary(cursor).await, true).await;
+            assert!(pages >= 3);
+            resumed.retain(|e| e.id > cursor);
+            assert_eq!(resumed, expected);
+        });
+    }
+
+    #[test]
     fn committed_input_survives_reopen_without_a_second_append() {
         run_on_executor(async {
             let dir = tempfile::tempdir().unwrap();
@@ -4286,7 +4565,7 @@ mod tests {
                 thread.log.turn("first").await.unwrap().unwrap().state,
                 TurnState::Completed
             );
-            let page = thread.page(0).await.unwrap();
+            let page = thread.page(PageCursor::After(0)).await.unwrap();
             let mut withdrawn = false;
             for event in page
                 .events

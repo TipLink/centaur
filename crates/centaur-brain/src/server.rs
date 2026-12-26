@@ -24,7 +24,7 @@ use crate::{
     codemode::{HandsToken, TurnToken},
     projector::{Entry, Projector, StreamEvent},
     sessions::SessionIds,
-    worker::{Command, Page, ThreadError, ThreadRef},
+    worker::{Command, Page, PageCursor, ThreadError, ThreadRef},
 };
 
 /// Re-read the log at least this often, in case a wake-up was missed.
@@ -599,8 +599,7 @@ async fn events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// Replay the thread's log from the start (the projection is stateful per
-/// turn), sending events after the cursor, then tail it.
+/// Replay from a settled turn boundary, then tail the log by sequence.
 async fn follow(
     state: AppState,
     thread_key: String,
@@ -624,7 +623,7 @@ async fn follow(
         }
     };
     let mut projector: Option<Projector> = None;
-    let mut cursor = 0;
+    let mut cursor = PageCursor::Resume(after_event_id);
     loop {
         // Until its first turn pins a prompt the thread has no events; look
         // again each round so the stream picks that turn up.
@@ -646,12 +645,14 @@ async fn follow(
         };
         let Page {
             session_id,
+            thread_announced,
             events,
             next_cursor,
             has_more,
             mut wake,
         } = page;
-        let projector = projector.get_or_insert_with(|| Projector::new(&session_id, &thread_key));
+        let projector = projector
+            .get_or_insert_with(|| Projector::resume(&session_id, &thread_key, thread_announced));
         for logged in &events {
             let body: Value = serde_json::from_str(logged.event.get()).unwrap_or_default();
             let entry = Entry {
@@ -677,7 +678,7 @@ async fn follow(
                 }
             }
         }
-        cursor = next_cursor;
+        cursor = PageCursor::After(next_cursor);
         if !has_more {
             tokio::select! {
                 changed = wake.changed() => {
@@ -692,10 +693,14 @@ async fn follow(
     }
 }
 
-async fn page(state: &AppState, thread: &ThreadRef, after: u64) -> Option<Result<Page, String>> {
+async fn page(
+    state: &AppState,
+    thread: &ThreadRef,
+    cursor: PageCursor,
+) -> Option<Result<Page, String>> {
     ask(state, |reply| Command::Page {
         thread: thread.clone(),
-        after,
+        cursor,
         reply,
     })
     .await
@@ -2005,6 +2010,30 @@ pub(crate) mod tests {
         let replay = events_after(&brain, thread, "exe_1", ids[0]).await;
         assert_eq!(event_ids(&replay), ids[1..]);
         assert!(!replay.contains("event: session.user_message"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resumed_sse_matches_the_full_stream_byte_for_byte() {
+        let (brain, _, _) = brain_with_cells(None).await;
+        let thread = "api:acl_abc:resume";
+        let mut previous = 0;
+        for id in ["one", "two", "three"] {
+            assert_eq!(brain.submit(thread, id, None).await.0, 200);
+            let full = events(&brain, thread, id).await;
+            let ids: Vec<u64> = full
+                .lines()
+                .filter_map(|line| line.strip_prefix("id: "))
+                .map(|s| s.parse().unwrap())
+                .collect();
+            assert!(ids.len() > 2);
+            if previous != 0 {
+                assert_eq!(events_after(&brain, thread, id, previous).await, full);
+                // Resume inside the multi-event opening of this execution.
+                let suffix = full.splitn(3, "\n\n").nth(2).unwrap();
+                assert_eq!(events_after(&brain, thread, id, ids[1]).await, suffix);
+            }
+            previous = ids.last().unwrap() | (crate::projector::EVENTS_PER_ENTRY - 1);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

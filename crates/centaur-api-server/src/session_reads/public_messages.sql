@@ -1,5 +1,7 @@
 -- Project only the selected threads. Never decode raw harness output.
-stored AS MATERIALIZED (
+public_messages AS MATERIALIZED (
+    SELECT x.* FROM page pg CROSS JOIN LATERAL (
+    WITH page AS (SELECT pg.*), stored AS MATERIALIZED (
     SELECT m.thread_key,message_id AS id,m.client_message_id,role,m.metadata,m.created_at,
            m.metadata->>'execution_id' AS execution_id,public.slack_message_text(parts) AS body
     FROM page p JOIN session_messages m USING(thread_key)
@@ -42,7 +44,7 @@ stored AS MATERIALIZED (
     FROM answers a WHERE body<>'' AND NOT EXISTS (
         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
           AND s.execution_id=a.execution_id AND s.body=a.body)
-), public_messages AS MATERIALIZED (
+)
     SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
     UNION ALL
     SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
@@ -56,4 +58,5 @@ stored AS MATERIALIZED (
     FROM unmatched a WHERE occurrence > (
         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
           AND s.execution_id IS NULL AND s.body=a.body)
+    ) x
 )

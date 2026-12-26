@@ -19,6 +19,7 @@ const NANOCODE_SERVER: &str = "nanocode";
 
 /// One turn's translation state.
 pub struct Turn {
+    pub(crate) started_at_ms: u64,
     normalizer: CodexTurnNormalizer,
     agent_messages: HashSet<String>,
     /// Tool calls started and not yet completed, by call id.
@@ -52,37 +53,55 @@ pub(crate) fn is_coordination(tool: &Value) -> bool {
 impl Turn {
     /// Start a turn, returning it with its opening lines (`turn/started`,
     /// preceded by `thread/started` when `announce_thread`).
-    pub fn start(thread_id: &str, turn_id: &str, announce_thread: bool) -> (Self, Vec<String>) {
+    pub fn start(
+        thread_id: &str,
+        turn_id: &str,
+        announce_thread: bool,
+        at_ms: u64,
+    ) -> (Self, Vec<String>) {
         let mut config = BridgeConfig::new(thread_id, turn_id);
         config.cli_version = "centaur-brain".to_owned();
         config.model_provider = "nanocode".to_owned();
         let mut normalizer = CodexTurnNormalizer::new(config);
         let opening = normalizer.start_notifications(announce_thread);
         let turn = Self {
+            started_at_ms: at_ms,
             normalizer,
             agent_messages: HashSet::new(),
             tool_calls: HashMap::new(),
             tools_done: HashSet::new(),
             finished: false,
         };
-        (turn, lines(opening.map_err(|error| error.to_string())))
+        (
+            turn,
+            lines(opening.map_err(|error| error.to_string()), at_ms, at_ms),
+        )
     }
 
     /// Translate one nanocode agent event of this turn, given its wire type
     /// (`assistant.delta`, `run.completed`, ...), payload, and log time.
     pub fn event(&mut self, kind: &str, payload: &Value, at_ms: u64) -> Vec<String> {
+        let mut process = |event: &NormalizedEvent| {
+            lines(
+                self.normalizer
+                    .process_event(event)
+                    .map_err(|error| error.to_string()),
+                self.started_at_ms,
+                at_ms,
+            )
+        };
         let text = |key: &str| payload[key].as_str().unwrap_or_default().to_owned();
         let mut out = Vec::new();
         match kind {
             "assistant.delta" => {
                 let item_id = text("item_id");
                 if self.agent_messages.insert(item_id.clone()) {
-                    out.extend(self.process(&NormalizedEvent::AgentMessageStarted {
+                    out.extend(process(&NormalizedEvent::AgentMessageStarted {
                         item_id: item_id.clone(),
                         stop_reason: stop_reason(payload),
                     }));
                 }
-                out.extend(self.process(&NormalizedEvent::AgentTextDelta {
+                out.extend(process(&NormalizedEvent::AgentTextDelta {
                     item_id,
                     delta: text("text"),
                 }));
@@ -90,7 +109,7 @@ impl Turn {
             "assistant.message" => {
                 let item_id = text("item_id");
                 self.agent_messages.insert(item_id.clone());
-                out.extend(self.process(&NormalizedEvent::AssistantMessage {
+                out.extend(process(&NormalizedEvent::AssistantMessage {
                     partial: false,
                     stop_reason: stop_reason(payload),
                     content: vec![NormalizedContent::AgentText {
@@ -104,7 +123,7 @@ impl Turn {
                     || format!("reasoning-{}", payload["model_call_index"]),
                     str::to_owned,
                 );
-                out.extend(self.process(&NormalizedEvent::ReasoningTextDelta {
+                out.extend(process(&NormalizedEvent::ReasoningTextDelta {
                     item_id,
                     delta: text("text"),
                 }));
@@ -117,7 +136,7 @@ impl Turn {
                     .or_else(|| payload["error"].as_str())
                     .unwrap_or("run error")
                     .to_owned();
-                out.extend(self.process(&NormalizedEvent::Result {
+                out.extend(process(&NormalizedEvent::Result {
                     error: Some(message),
                 }));
             }
@@ -138,22 +157,22 @@ impl Turn {
     }
 
     /// End the turn as completed, unless it already ended.
-    pub fn complete(&mut self) -> Vec<String> {
-        self.finish(Ok(None))
+    pub fn complete(&mut self, at_ms: u64) -> Vec<String> {
+        self.finish(at_ms, Ok(None))
     }
 
     /// End the turn as failed, unless it already ended.
-    pub fn fail(&mut self, error: &str) -> Vec<String> {
-        self.finish(Ok(Some(error.to_owned())))
+    pub fn fail(&mut self, error: &str, at_ms: u64) -> Vec<String> {
+        self.finish(at_ms, Ok(Some(error.to_owned())))
     }
 
     /// End the turn as interrupted, unless it already ended.
-    pub fn interrupt(&mut self) -> Vec<String> {
-        self.finish(Err(()))
+    pub fn interrupt(&mut self, at_ms: u64) -> Vec<String> {
+        self.finish(at_ms, Err(()))
     }
 
     /// `Ok(error)` completes (or fails, with an error); `Err(())` interrupts.
-    fn finish(&mut self, outcome: Result<Option<String>, ()>) -> Vec<String> {
+    fn finish(&mut self, at_ms: u64, outcome: Result<Option<String>, ()>) -> Vec<String> {
         if self.finished {
             return Vec::new();
         }
@@ -161,7 +180,8 @@ impl Turn {
         // A call the turn ended during never completes on its own.
         let mut out = Vec::new();
         let mut open = self.tool_calls.drain().collect::<Vec<_>>();
-        open.sort_by_key(|(_, call)| call.started_at_ms);
+        // Calls may share a log timestamp. Never assign their event IDs in hash order.
+        open.sort_by(|(a, x), (b, y)| (x.started_at_ms, a).cmp(&(y.started_at_ms, b)));
         for (id, call) in open {
             let at_ms = call.started_at_ms;
             let item = self.tool_item(
@@ -182,6 +202,8 @@ impl Turn {
             finished
                 .map(|notification| notification.into_iter().collect())
                 .map_err(|error| error.to_string()),
+            self.started_at_ms,
+            at_ms,
         ));
         out
     }
@@ -322,14 +344,6 @@ impl Turn {
         })
         .to_string()
     }
-
-    fn process(&mut self, event: &NormalizedEvent) -> Vec<String> {
-        lines(
-            self.normalizer
-                .process_event(event)
-                .map_err(|error| error.to_string()),
-        )
-    }
 }
 
 /// A tool call's arguments: the model's JSON object, also when nanocode
@@ -365,20 +379,49 @@ fn stop_reason(payload: &Value) -> Option<String> {
     }
 }
 
-fn lines(notifications: Result<Vec<ServerNotification>, String>) -> Vec<String> {
+fn lines(
+    notifications: Result<Vec<ServerNotification>, String>,
+    started_at_ms: u64,
+    at_ms: u64,
+) -> Vec<String> {
     match notifications {
-        Ok(notifications) => notifications
-            .iter()
-            .filter_map(
-                |notification| match notification_to_wire_value(notification) {
-                    Ok(value) => Some(value.to_string()),
-                    Err(error) => {
-                        warn!(%error, "cannot encode a notification");
-                        None
+        Ok(mut notifications) => {
+            // The live harness stamps notifications with the wall clock. A
+            // durable replay must reproduce the log time on every connection.
+            let start = (started_at_ms / 1000) as i64;
+            let at = (at_ms / 1000) as i64;
+            for notification in &mut notifications {
+                match notification {
+                    ServerNotification::ThreadStarted(n) => {
+                        n.thread.created_at = start;
+                        n.thread.updated_at = start;
                     }
-                },
-            )
-            .collect(),
+                    ServerNotification::TurnStarted(n) => n.turn.started_at = Some(start),
+                    ServerNotification::TurnCompleted(n) => {
+                        n.turn.started_at = Some(start);
+                        n.turn.completed_at = Some(at);
+                        n.turn.duration_ms = Some(
+                            i64::try_from(at_ms.saturating_sub(started_at_ms)).unwrap_or(i64::MAX),
+                        );
+                    }
+                    ServerNotification::ItemStarted(n) => n.started_at_ms = at_ms as i64,
+                    ServerNotification::ItemCompleted(n) => n.completed_at_ms = at_ms as i64,
+                    _ => {}
+                }
+            }
+            notifications
+                .iter()
+                .filter_map(
+                    |notification| match notification_to_wire_value(notification) {
+                        Ok(value) => Some(value.to_string()),
+                        Err(error) => {
+                            warn!(%error, "cannot encode a notification");
+                            None
+                        }
+                    },
+                )
+                .collect()
+        }
         Err(error) => {
             warn!(%error, "cannot translate a nanocode event");
             Vec::new()
@@ -404,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_streamed_answer_becomes_an_app_server_turn() {
-        let (mut turn, opening) = Turn::start("thread-1", "turn-1", true);
+        let (mut turn, opening) = Turn::start("thread-1", "turn-1", true, 0);
         assert_eq!(methods(&opening), ["thread/started", "turn/started"]);
         assert_eq!(parse(&opening[0])["params"]["thread"]["id"], "thread-1");
 
@@ -446,16 +489,16 @@ mod tests {
             ["item/started", "item/agentMessage/delta"]
         );
 
-        let end = turn.complete();
+        let end = turn.complete(0);
         assert_eq!(methods(&end), ["turn/completed"]);
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "completed");
-        assert!(turn.fail("late").is_empty());
-        assert!(turn.complete().is_empty());
+        assert!(turn.fail("late", 0).is_empty());
+        assert!(turn.complete(0).is_empty());
     }
 
     #[test]
     fn failures_and_cancellations_end_the_turn_once() {
-        let (mut failed, _) = Turn::start("t", "turn-1", false);
+        let (mut failed, _) = Turn::start("t", "turn-1", false, 0);
         assert!(
             failed
                 .event("run.error", &json!({"message": "rate limited"}), 0)
@@ -470,29 +513,29 @@ mod tests {
                 )
                 .is_empty()
         );
-        let end = failed.fail("boom");
+        let end = failed.fail("boom", 0);
         let turn = &parse(&end[0])["params"]["turn"];
         assert_eq!(turn["status"], "failed");
         assert_eq!(turn["error"]["message"], "boom");
 
-        let (mut cancelled, _) = Turn::start("t", "turn-2", false);
+        let (mut cancelled, _) = Turn::start("t", "turn-2", false, 0);
         assert!(
             cancelled
                 .event("run.failed", &json!({"status": "cancelled"}), 0)
                 .is_empty()
         );
-        let end = cancelled.interrupt();
+        let end = cancelled.interrupt(0);
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "interrupted");
-        assert!(cancelled.interrupt().is_empty());
+        assert!(cancelled.interrupt(0).is_empty());
 
-        let (mut interrupted, _) = Turn::start("t", "turn-3", false);
-        let end = interrupted.interrupt();
+        let (mut interrupted, _) = Turn::start("t", "turn-3", false, 0);
+        let end = interrupted.interrupt(0);
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "interrupted");
     }
 
     #[test]
     fn execute_projects_only_valid_operations_from_the_gate_wire() {
-        let (mut turn, _) = Turn::start("t", "turn-1", false);
+        let (mut turn, _) = Turn::start("t", "turn-1", false, 0);
         let output = nanocode::tool_contract::ToolOutput::error("cell failed")
             .with_metadata(json!({"calls": [
                 {"tool":"hand.exec_command","ok":false,"ms":0,"requests":["secret"],"args":"secret"},
@@ -534,7 +577,7 @@ mod tests {
             ("centaur_execute", json!({"calls":false}), None),
             ("centaur_catalog_load", json!({"calls":[]}), None),
         ] {
-            let (mut turn, _) = Turn::start("t", "turn-1", false);
+            let (mut turn, _) = Turn::start("t", "turn-1", false, 0);
             let lines = turn.event(
                 "tool.result",
                 &json!({
@@ -551,7 +594,7 @@ mod tests {
 
     #[test]
     fn tool_calls_become_mcp_tool_call_items() {
-        let (mut turn, _) = Turn::start("thread-1", "turn-1", false);
+        let (mut turn, _) = Turn::start("thread-1", "turn-1", false, 0);
         let started = turn.event(
             "tool.call",
             &json!({
@@ -641,14 +684,52 @@ mod tests {
     }
 
     #[test]
+    fn log_times_and_call_ids_determine_replayed_notifications() {
+        let (mut turn, opening) = Turn::start("t", "turn", true, 1_234);
+        assert_eq!(parse(&opening[0])["params"]["thread"]["createdAt"], 1);
+        assert_eq!(parse(&opening[1])["params"]["turn"]["startedAt"], 1);
+        let message = turn.event(
+            "assistant.message",
+            &json!({"item_id":"m","text":"hi"}),
+            1_567,
+        );
+        assert_eq!(parse(&message[0])["params"]["startedAtMs"], 1_567);
+        assert_eq!(
+            parse(message.last().unwrap())["params"]["completedAtMs"],
+            1_567
+        );
+        for id in ["b", "a"] {
+            turn.event(
+                "tool.call",
+                &json!({"call_id":id,"tool":"centaur_execute","arguments":{}}),
+                1_999,
+            );
+        }
+        let end = turn.interrupt(3_456);
+        assert_eq!(parse(&end[0])["params"]["item"]["id"], "a");
+        assert_eq!(parse(&end[1])["params"]["item"]["id"], "b");
+        assert_eq!(parse(&end[2])["params"]["turn"]["completedAt"], 3);
+        assert_eq!(parse(&end[2])["params"]["turn"]["durationMs"], 2_222);
+    }
+
+    #[test]
+    fn replay_duration_preserves_short_turns_and_clamps_clock_skew() {
+        for (end_ms, expected) in [(1_950, 50), (2_050, 150), (1_800, 0)] {
+            let (mut turn, _) = Turn::start("t", "turn", false, 1_900);
+            let end = turn.interrupt(end_ms);
+            assert_eq!(parse(&end[0])["params"]["turn"]["durationMs"], expected);
+        }
+    }
+
+    #[test]
     fn a_turn_ending_mid_call_fails_the_call_first() {
-        let (mut turn, _) = Turn::start("t", "turn-1", false);
+        let (mut turn, _) = Turn::start("t", "turn-1", false, 0);
         turn.event(
             "tool.call",
             &json!({"call_id": "c", "tool": "centaur_catalog_search", "arguments": {"query": "x"}}),
             10,
         );
-        let end = turn.interrupt();
+        let end = turn.interrupt(0);
         assert_eq!(methods(&end), ["item/completed", "turn/completed"]);
         let item = &parse(&end[0])["params"]["item"];
         assert_eq!(item["status"], "failed");
@@ -665,7 +746,7 @@ mod tests {
 
     #[test]
     fn other_events_are_dropped() {
-        let (mut turn, _) = Turn::start("t", "turn-1", false);
+        let (mut turn, _) = Turn::start("t", "turn-1", false, 0);
         assert!(turn.event("model.call.started", &json!({}), 0).is_empty());
         assert!(
             turn.event(
@@ -679,7 +760,7 @@ mod tests {
 
     #[test]
     fn user_input_tool_events_do_not_emit_generic_tool_items() {
-        let (mut turn, _) = Turn::start("thread-1", "turn-1", false);
+        let (mut turn, _) = Turn::start("thread-1", "turn-1", false, 0);
         assert!(
             turn.event(
                 "tool.call",
