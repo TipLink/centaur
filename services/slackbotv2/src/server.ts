@@ -6,6 +6,7 @@ import {
   type SlackbotV2Options
 } from './index'
 import { createBotRegistry } from './bot-registry'
+import { drainForShutdown } from './shutdown'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -186,9 +187,8 @@ console.log(
 // Kubernetes removes a terminating pod from its Service while SIGTERM is
 // delivered, so keep accepting requests for a moment before draining.
 const SHUTDOWN_LINGER_MS = 5_000
-// How long SIGTERM then waits for in-flight replies; linger plus drain stays
-// under the pod's termination grace period (30s by default). A reply still
-// running then is recovered by the next process from its render obligation.
+// Budget after linger for HTTP handoffs and replies. An unfinished reply
+// needs a recovery scan after its render obligation is recorded.
 const shutdownDrainMs = numberEnv('SLACKBOTV2_SHUTDOWN_DRAIN_MS', 20_000)
 let shuttingDown = false
 const shutdown = async (signal: string): Promise<void> => {
@@ -196,13 +196,7 @@ const shutdown = async (signal: string): Promise<void> => {
   shuttingDown = true
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
-  const [defaultUnfinished, botsUnfinished] = await Promise.all([
-    drain(shutdownDrainMs),
-    botRegistry.drain(shutdownDrainMs)
-  ])
-  const unfinished = defaultUnfinished + botsUnfinished
-  // Lets requests still in progress send their responses.
-  await server.stop()
+  const unfinished = await drainForShutdown(server, drain, botRegistry, shutdownDrainMs)
   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })
   process.exit(0)
 }
