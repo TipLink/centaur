@@ -90,6 +90,7 @@ pub async fn api_client_channels(
 #[derive(Default, sqlx::FromRow)]
 pub struct SessionReader {
     pub email: Option<String>,
+    pub name: Option<String>,
     pub has_slack_identity: bool,
     pub principal_id: Option<i64>,
     pub foreign_id: Option<String>,
@@ -101,7 +102,7 @@ pub struct SessionReader {
 pub async fn session_reader(pool: &PgPool, email: &str) -> Result<SessionReader> {
     let mut rows = sqlx::query_as::<_, SessionReader>(
         r"
-        SELECT DISTINCT u.id, lower(trim(u.email)) email,p.id principal_id,p.foreign_id,ui.team_id,ui.subject,
+        SELECT DISTINCT u.id, lower(trim(u.email)) email,nullif(trim(u.name),'') AS name,p.id principal_id,p.foreign_id,ui.team_id,ui.subject,
                EXISTS (SELECT FROM user_identities i WHERE i.user_id=u.id AND i.provider='slack') AS has_slack_identity
         FROM users u LEFT JOIN principals p ON p.kind='user' AND p.console_user_id=u.id
         LEFT JOIN user_identities ui ON ui.user_id=u.id AND ui.provider='slack'

@@ -24,7 +24,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use centaur_console_db::{ApiClient, ApiClientPrincipal, decode_oid, oid};
-use centaur_session_core::ThreadKey;
+use centaur_session_core::{SessionExecution, ThreadKey};
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,7 +36,9 @@ use crate::{
     ApiError,
     auth::{API_CLIENT_TOKEN_TTL_SECONDS, AuthenticatedCaller, Capability},
     routes::AppState,
+    session_admission::SessionAdmission,
     types::stream_error_sse,
+    user_assertion::UserAssertion,
 };
 
 const API_CLIENT_OID_PREFIX: &str = "acl";
@@ -53,6 +55,67 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
 pub(crate) struct ApiClientContext {
     id: i64,
     client_id: String,
+    /// The verified person this request acts for.
+    user: Option<DelegatedUser>,
+}
+
+/// A person whose identity Cloudflare Access proved and Console knows.
+#[derive(Clone, Debug)]
+pub(crate) struct DelegatedUser {
+    /// Their unified `user` principal.
+    pub principal: String,
+    pub foreign_id: Option<String>,
+    pub email: String,
+    name: Option<String>,
+    slack: Option<(String, String)>,
+    expires_at: i64,
+}
+
+impl DelegatedUser {
+    /// Console's active user for a verified email. Never provisions one.
+    async fn resolve(pool: &PgPool, assertion: &UserAssertion) -> Result<Self, ApiError> {
+        let reader = centaur_console_db::session_reader(pool, &assertion.email).await?;
+        let (Some(email), Some(principal)) = (reader.email, reader.principal_id) else {
+            return Err(ApiError::Forbidden(
+                "the asserted user has no active account".to_owned(),
+            ));
+        };
+        Ok(Self {
+            principal: oid(PRINCIPAL_OID_PREFIX, principal),
+            foreign_id: reader.foreign_id,
+            email,
+            name: reader.name,
+            slack: reader.team_id.zip(reader.subject),
+            expires_at: assertion.expires_at,
+        })
+    }
+
+    pub(crate) fn owns(&self, principal: &str) -> bool {
+        principal == self.principal || self.foreign_id.as_deref() == Some(principal)
+    }
+
+    pub(crate) fn slack(&self) -> Option<(&str, &str)> {
+        self.slack
+            .as_ref()
+            .map(|(team, user)| (team.as_str(), user.as_str()))
+    }
+
+    /// Their linked Slack user, when it belongs to the channel's workspace.
+    fn slack_in(&self, channel: Option<&ChannelPrincipal>) -> Option<(&str, &str)> {
+        let team = channel?.channel["team_id"].as_str()?;
+        self.slack().filter(|(home, _)| *home == team)
+    }
+
+    /// The requester ID to answer a question as, when they were asked it.
+    pub(crate) fn responder<'a>(
+        &self,
+        channel: Option<&ChannelPrincipal>,
+        requester: Option<&'a str>,
+    ) -> Option<&'a str> {
+        requester.filter(|id| {
+            *id == self.principal || self.slack_in(channel).is_some_and(|(_, user)| user == *id)
+        })
+    }
 }
 
 /// A channel grant fixes the session principal independently of the client's
@@ -65,6 +128,59 @@ pub(crate) struct ChannelPrincipal {
 }
 
 impl ApiClientContext {
+    pub(crate) fn user(&self) -> Option<&DelegatedUser> {
+        self.user.as_ref()
+    }
+
+    /// Bind the request to the person its assertion names, if this client
+    /// delegates. Fails closed on any doubt about who that is.
+    pub(crate) async fn verify_user(
+        &mut self,
+        state: &AppState,
+        pool: &PgPool,
+        headers: &HeaderMap,
+    ) -> Result<(), ApiError> {
+        if let Some(assertion) = state
+            .user_assertions()
+            .verify(headers, &self.client_id)
+            .await?
+        {
+            self.user = Some(DelegatedUser::resolve(pool, &assertion).await?);
+        }
+        Ok(())
+    }
+
+    /// Metadata for a write by this client. The caller's own fields stay nested,
+    /// and only Console supplies the person's identity.
+    pub(crate) fn metadata(
+        &self,
+        channel: Option<&ChannelPrincipal>,
+        metadata: Option<Value>,
+    ) -> Value {
+        let mut wrapped = api_client_metadata(&self.client_id, metadata);
+        let Some(user) = &self.user else {
+            return wrapped;
+        };
+        if wrapped["client_metadata"]["supports_user_input"] == true {
+            wrapped["supports_user_input"] = json!(true);
+        }
+        wrapped["requester_principal_foreign_id"] = json!(user.principal);
+        wrapped["principal_id"] = json!(user.principal);
+        if let Some(name) = &user.name {
+            wrapped["user_name"] = json!(name);
+        }
+        if let Some((team, id)) = user.slack_in(channel) {
+            wrapped["slack_team_id"] = json!(team);
+            wrapped["slack_home_team_id"] = json!(team);
+            wrapped["slack_user_id"] = json!(id);
+            wrapped["user_id"] = json!(id);
+            if let Some(name) = &user.name {
+                wrapped["slack_display_name"] = json!(name);
+            }
+        }
+        wrapped
+    }
+
     /// The client's own namespace.
     pub(crate) fn thread_key_prefix(&self) -> String {
         thread_key_prefix(&self.client_id)
@@ -81,11 +197,14 @@ impl ApiClientContext {
     pub(crate) async fn channels(
         &self,
         pool: &PgPool,
+        admission: &SessionAdmission,
         only: Option<(Option<&str>, &str)>,
     ) -> Result<Vec<ChannelPrincipal>, ApiError> {
         let rows = centaur_console_db::api_client_channels(pool, self.id, only).await?;
+        let slack = self.user().and_then(DelegatedUser::slack);
         Ok(rows
             .into_iter()
+            .filter(|row| admission.channel_allowed(&row.channel_id, slack))
             .filter_map(|row| {
                 let prefix = format!("slack:{}:{}:", row.team_id, row.channel_id);
                 centaur_console_db::validate_thread_prefixes(std::slice::from_ref(&prefix)).ok()?;
@@ -130,7 +249,11 @@ impl ApiClientContext {
             return Err(denied());
         }
         let mut grants = self
-            .channels(&state.console_db()?, Some((team, channel)))
+            .channels(
+                &state.console_db()?,
+                state.session_admission(),
+                Some((team, channel)),
+            )
             .await?;
         if team.is_none() {
             grants.retain(|grant| grant.teamless);
@@ -147,10 +270,6 @@ impl ApiClientContext {
             .ok_or_else(denied)
     }
 
-    pub(crate) fn client_id(&self) -> &str {
-        &self.client_id
-    }
-
     pub(crate) async fn principals(
         &self,
         pool: &PgPool,
@@ -159,6 +278,95 @@ impl ApiClientContext {
             .await
             .map_err(|error| ApiError::Internal(format!("failed to read API client: {error}")))
     }
+}
+
+/// Optional one-way handoff to Slack ingress. Only the ingress writes to Slack.
+#[derive(Clone)]
+pub(crate) struct SlackMirror {
+    http: reqwest::Client,
+    url: reqwest::Url,
+    key: Arc<str>,
+}
+
+impl SlackMirror {
+    pub(crate) fn from_settings(setting: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let url = reqwest::Url::parse(setting("API_RS_SLACK_MIRROR_URL")?.trim()).ok()?;
+        let key = setting("SLACKBOT_API_KEY")?;
+        let key = key.trim();
+        if key.is_empty()
+            || !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        Some(Self {
+            http,
+            url,
+            key: key.into(),
+        })
+    }
+
+    pub(crate) fn notify(
+        &self,
+        execution: &SessionExecution,
+        user: &DelegatedUser,
+        channel: &ChannelPrincipal,
+        preview: String,
+    ) {
+        let request = self
+            .http
+            .post(self.url.clone())
+            .bearer_auth(&*self.key)
+            .json(&json!({
+                "thread_key": execution.thread_key,
+                "execution_id": execution.execution_id,
+                "requester_principal_foreign_id": user.principal,
+                "requester_display_name": user.name,
+                "requester_slack_user_id": user.slack_in(Some(channel)).map(|(_, id)| id),
+                "prompt_preview": preview,
+            }));
+        tokio::spawn(async move {
+            if !request
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                tracing::warn!("Slack ingress did not acknowledge the delegated turn");
+            }
+        });
+    }
+}
+
+/// Only the final user text, before the runtime adds thread history. Match the
+/// session list preview length and never fall back to raw input or file data.
+pub(crate) fn prompt_preview(lines: &[String]) -> String {
+    let Some(line) = lines
+        .last()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["type"] == "user")
+    else {
+        return String::new();
+    };
+    let content = &line["message"]["content"];
+    let text = content.as_str().or_else(|| {
+        content
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|block| block["type"] == "text")?["text"]
+            .as_str()
+    });
+    let text = text.unwrap_or_default().trim();
+    if text.starts_with("# Requester Context") || text.starts_with("Slack requester identity") {
+        return String::new();
+    }
+    text.chars().take(240).collect()
 }
 
 fn thread_key_prefix(client_id: &str) -> String {
@@ -196,21 +404,28 @@ pub(crate) async fn refresh_api_client(
     Ok(ApiClientContext {
         id: client.id,
         client_id: caller.identity().to_owned(),
+        user: None,
     })
 }
 
 /// Resolves once the API client behind `caller` may no longer read session
 /// events: its token expired, or the client was disabled, deleted, or lost
-/// `sessions:read`, its channel grant ended, or its secret was rotated.
+/// `sessions:read`, its channel grant ended, or its secret was rotated. For a
+/// verified person, also once their assertion expired, their account changed,
+/// or they may no longer read this session.
 pub(crate) async fn api_client_read_access_ended(
     state: AppState,
     caller: AuthenticatedCaller,
+    user: Option<DelegatedUser>,
     key: ThreadKey,
 ) {
     let Ok(pool) = state.console_db() else { return };
-    let Some(expires_at) = caller.api_client_token().map(|token| token.expires_at) else {
+    let Some(mut expires_at) = caller.api_client_token().map(|token| token.expires_at) else {
         return;
     };
+    if let Some(user) = &user {
+        expires_at = expires_at.min(user.expires_at);
+    }
     loop {
         let remaining = expires_at - time::OffsetDateTime::now_utc().unix_timestamp();
         let Ok(remaining @ 1..) = u64::try_from(remaining) else {
@@ -219,7 +434,17 @@ pub(crate) async fn api_client_read_access_ended(
         tokio::time::sleep(EVENT_STREAM_RECHECK_INTERVAL.min(Duration::from_secs(remaining))).await;
         let mut refreshed = caller.clone();
         match refresh_api_client(&pool, &mut refreshed).await {
-            Ok(client) if refreshed.has_capability(Capability::SessionsRead) => {
+            Ok(mut client) if refreshed.has_capability(Capability::SessionsRead) => {
+                if let Some(user) = &user {
+                    let assertion = UserAssertion {
+                        email: user.email.clone(),
+                        expires_at: user.expires_at,
+                    };
+                    match DelegatedUser::resolve(&pool, &assertion).await {
+                        Ok(live) if live.principal == user.principal => client.user = Some(live),
+                        _ => return,
+                    }
+                }
                 if crate::routes::authorize_api_client_session(
                     &state,
                     &client,
@@ -236,7 +461,7 @@ pub(crate) async fn api_client_read_access_ended(
             Ok(_) | Err(ApiError::Unauthorized(_)) => return,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to re-check API client on an event stream");
-                if key.as_str().starts_with("slack:") {
+                if user.is_some() || key.as_str().starts_with("slack:") {
                     return;
                 }
             }
@@ -627,6 +852,7 @@ mod tests {
         let client = ApiClientContext {
             id: 1,
             client_id: "acl_abc".to_owned(),
+            user: None,
         };
         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
 
@@ -647,6 +873,7 @@ mod tests {
         let client = ApiClientContext {
             id: 1,
             client_id: "acl_abc".to_owned(),
+            user: None,
         };
         let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
         let check = async |key: &str| {
@@ -673,6 +900,30 @@ mod tests {
             check("slack:T1:C1:1.2").await,
             Err(ApiError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn mirror_preview_only_uses_public_user_text() {
+        let line = |kind: &str, content: Value| {
+            json!({"type":kind,"message":{"content":content}, "metadata":{"text":"hidden"}})
+                .to_string()
+        };
+        let parts = json!([
+            {"type":"text","text":"# Requester Context"},
+            {"type":"text","text":"😃".repeat(241)},
+            {"type":"image","text":"hidden"}
+        ]);
+        assert_eq!(prompt_preview(&[line("user", parts)]), "😃".repeat(240));
+        assert_eq!(prompt_preview(&[line("assistant", json!("hidden"))]), "");
+        assert_eq!(
+            prompt_preview(&[line("user", json!([{"type":"file","text":"hidden"}]))]),
+            ""
+        );
+        assert_eq!(
+            prompt_preview(&[line("user", json!("# Requester Context private"))]),
+            ""
+        );
+        assert_eq!(prompt_preview(&["malformed".into()]), "");
     }
 
     #[test]

@@ -1080,6 +1080,40 @@ class WorkflowHostTests(unittest.TestCase):
             self.assertFalse(blocked_marker.exists())
             self.assertFalse(sibling_marker.exists())
 
+    def test_discover_workflows_only_parses_files_that_mention_the_name(self) -> None:
+        host = load_workflow_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target = (
+                "WORKFLOW_NAME = 'target_workflow'\n"
+                "def handler(inp, ctx):\n"
+                "    return None\n"
+            )
+            mention = target.replace("target", "mention") + "CHILD = 'target_workflow'\n"
+            sibling = target.replace("target", "sibling")
+            (tmp_path / "target.py").write_text(target)
+            (tmp_path / "mention.py").write_text(mention)
+            (tmp_path / "sibling.py").write_text(sibling)
+            (tmp_path / "not_utf8.py").write_bytes(b"# target_workflow \xff\n")
+            with patch.dict(
+                os.environ,
+                {
+                    "WORKFLOW_DIRS": tmp,
+                    "WORKFLOW_ENABLE_MODE": "all",
+                },
+                clear=False,
+            ), patch.object(host.ast, "parse", wraps=host.ast.parse) as parse:
+                discovered = host.discover_workflows(only="target_workflow")
+                self.assertEqual(set(discovered), {"target_workflow"})
+                self.assertEqual([call.args[0] for call in parse.call_args_list], [mention, target])
+
+                parse.reset_mock()
+                self.assertEqual(
+                    set(host.discover_workflows()),
+                    {"target_workflow", "mention_workflow", "sibling_workflow"},
+                )
+                self.assertEqual(parse.call_count, 3)
+
     def test_run_workflow_rejects_unknown_or_disabled_without_importing_siblings(self) -> None:
         host = load_workflow_host()
         rpc = FakeRpc()

@@ -18,6 +18,7 @@ use centaur_console_db::{
     model::{ConsoleModel, ScheduledTask as ScheduledTaskModel},
     scheduled_tasks::{self, Outcome, RunRequest, StartError},
 };
+use centaur_session_core::HarnessType;
 use centaur_workflows::{CreateWorkflowRunRequest, WorkflowRuntime, WorkflowRuntimeError};
 use chrono::Utc;
 use serde::Deserialize;
@@ -68,13 +69,19 @@ fn log_outcome(outcome: &Outcome) {
     }
 }
 
-async fn start_run(workflows: &WorkflowRuntime, request: RunRequest) -> Result<String, StartError> {
+/// Starts one run of a task, for the scheduler and for "Run now".
+pub(crate) async fn start_run(
+    workflows: &WorkflowRuntime,
+    request: RunRequest,
+) -> Result<String, StartError> {
+    let served = std::env::var("BRAIN_ALLOWED_SLACK_CHANNELS").ok();
+    let harness_type = run_harness(&request.input, served.as_deref())?;
     workflows
         .create_run(CreateWorkflowRunRequest {
             workflow_name: request.workflow_name.to_owned(),
             input: request.input,
             idempotency_key: Some(request.idempotency_key),
-            harness_type: None,
+            harness_type,
             max_attempts: Some(request.max_attempts),
         })
         .await
@@ -88,6 +95,28 @@ async fn start_run(workflows: &WorkflowRuntime, request: RunRequest) -> Result<S
             ),
             message: error.to_string(),
         })
+}
+
+/// The harness for a task that names none. `None` keeps the deployment's.
+///
+/// `served` is Brain's own `BRAIN_ALLOWED_SLACK_CHANNELS`, when api-rs has it
+/// too. Brain checks a Slack thread's channel against that list, but a scheduled
+/// run's thread names no channel. So the delivery channel is checked here: a
+/// task runs on Brain only where Brain also serves Slack.
+fn run_harness(input: &Value, served: Option<&str>) -> Result<Option<HarnessType>, StartError> {
+    let Some(served) = served else {
+        return Ok(None);
+    };
+    let lists = |wanted: &str| served.split(',').any(|entry| entry.trim() == wanted);
+    let on_brain = lists("wf:console_workflow") && input["channel"].as_str().is_some_and(lists);
+    match input["harness"].as_str() {
+        None => Ok(on_brain.then_some(HarnessType::Nanocode)),
+        Some("nanocode") if !on_brain => Err(StartError {
+            retryable: false,
+            message: "Nanocode is not available for this delivery channel".to_owned(),
+        }),
+        Some(_) => Ok(None),
+    }
 }
 
 /// How long a cancellation may hold the Slack click before it is retried.
@@ -222,5 +251,50 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<CancelScheduledTaskRequest>(body).is_err());
         }
+    }
+
+    /// What a task does: `Ok(None)` keeps the deployment's harness or its own.
+    fn harness(
+        channel: &str,
+        harness: Option<&str>,
+        served: Option<&str>,
+    ) -> Result<Option<HarnessType>, String> {
+        let mut input = json!({ "channel": channel });
+        if let Some(harness) = harness {
+            input["harness"] = json!(harness);
+        }
+        run_harness(&input, served).map_err(|error| {
+            assert!(!error.retryable);
+            error.message
+        })
+    }
+
+    const SERVED: Option<&str> = Some("C0BRAIN, wf:console_workflow,api:acl_a:");
+
+    #[test]
+    fn a_task_without_a_harness_runs_on_brain_where_brain_serves_its_channel() {
+        let brain = Ok(Some(HarnessType::Nanocode));
+        assert_eq!(harness("C0BRAIN", None, SERVED), brain);
+        for other in ["C0OTHER", "U0PERSON", "", "C0BRAI"] {
+            assert_eq!(harness(other, None, SERVED), Ok(None), "{other}");
+        }
+        // Brain takes no scheduled runs, or api-rs does not know its list.
+        for served in [Some("C0BRAIN"), Some(""), None] {
+            assert_eq!(harness("C0BRAIN", None, served), Ok(None), "{served:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_may_name_brain_only_where_brain_serves_its_channel() {
+        let refused = Err("Nanocode is not available for this delivery channel".to_owned());
+        let named = |channel, served| harness(channel, Some("nanocode"), served);
+        assert_eq!(named("C0BRAIN", SERVED), Ok(None));
+        for other in ["C0OTHER", "U0PERSON"] {
+            assert_eq!(named(other, SERVED), refused, "{other}");
+            assert_eq!(harness(other, Some("claudecode"), SERVED), Ok(None));
+        }
+        assert_eq!(named("C0BRAIN", Some("C0BRAIN")), refused);
+        assert_eq!(named("C0OTHER", None), Ok(None));
+        assert_eq!(harness("C0BRAIN", Some("codex"), SERVED), Ok(None));
     }
 }

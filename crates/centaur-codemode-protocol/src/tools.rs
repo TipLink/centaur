@@ -134,6 +134,11 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
                 "required": ["tool"],
                 "additionalProperties": false,
                 "properties": {
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "To continue a truncated declaration, use the byte offset printed in the previous result.",
+                    },
                     "tool": {
                         "type": "string",
                         "minLength": 1,
@@ -255,14 +260,29 @@ pub fn render_search(body: Value) -> Rendered {
 /// A load response (`{tool, description, brief}`): the description, then the
 /// declarations.
 #[must_use]
-pub fn render_load(body: &Value) -> Rendered {
+pub fn render_load(body: &Value, offset: usize) -> Rendered {
     let raw = ["description", "brief"]
         .iter()
         .filter_map(|field| body.get(field).and_then(Value::as_str).map(str::trim))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let (text, _) = limit_output(raw, MAX_OUTPUT_TOKENS);
+    // Keep the existing budget, but let callers read every declaration in order.
+    let Some(rest) = raw.get(offset..) else {
+        return Rendered::error("Invalid catalog offset. Use the offset from the previous result.");
+    };
+    let budget = MAX_OUTPUT_TOKENS * APPROX_BYTES_PER_TOKEN;
+    let text = if rest.len() > budget {
+        let end = rest.floor_char_boundary(budget);
+        format!(
+            "Warning: truncated output (original token count: {})\nContinue with the same tool and offset={}.\n\n{}",
+            approx_tokens(raw.len()),
+            offset + end,
+            &rest[..end]
+        )
+    } else {
+        rest.to_owned()
+    };
     Rendered {
         text,
         is_error: false,
@@ -407,8 +427,16 @@ mod tests {
 
     #[test]
     fn renders_loads() {
-        let rendered = render_load(&json!({"description": "Slack", "brief": "declare ..."}));
+        let rendered = render_load(&json!({"description": "Slack", "brief": "declare ..."}), 0);
         assert_eq!(rendered.text, "Slack\n\ndeclare ...");
+    }
+
+    #[test]
+    fn catalog_offsets_must_be_valid_utf8_boundaries() {
+        let body = json!({"brief": "a🦀b"});
+        assert_eq!(render_load(&body, 1).text, "🦀b");
+        assert!(render_load(&body, 2).is_error);
+        assert!(render_load(&body, usize::MAX).is_error);
     }
 
     #[test]
@@ -520,7 +548,7 @@ mod tests {
                 .starts_with("Warning: truncated output (original token count: ")
         );
 
-        let load = render_load(&json!({"description": "Desc", "brief": huge}));
+        let load = render_load(&json!({"description": "Desc", "brief": huge}), 0);
         assert!(
             load.text
                 .starts_with("Warning: truncated output (original token count: ")

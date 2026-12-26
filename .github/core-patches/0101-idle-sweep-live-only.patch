@@ -1,0 +1,124 @@
+diff --git a/crates/centaur-session-runtime/src/cleanup.rs b/crates/centaur-session-runtime/src/cleanup.rs
+index 619a01e9142703abf1e768eebc5f5d6160193014..e358896ef4661284fc42f016c1244588746ea592 100644
+--- a/crates/centaur-session-runtime/src/cleanup.rs
++++ b/crates/centaur-session-runtime/src/cleanup.rs
+@@ -67,15 +67,15 @@ impl SessionSandboxCleanupWorker {
+         &mut self,
+     ) -> Result<SessionSandboxCleanupReport, SessionRuntimeError> {
+         let mut report = SessionSandboxCleanupReport::default();
+-        self.reap_unreferenced_sandboxes(&mut report).await?;
+-        self.pause_idle_sandboxes(&mut report).await?;
++        let observed = self.reap_unreferenced_sandboxes(&mut report).await?;
++        self.pause_idle_sandboxes(&observed, &mut report).await?;
+         Ok(report)
+     }
+ 
+     async fn reap_unreferenced_sandboxes(
+         &mut self,
+         report: &mut SessionSandboxCleanupReport,
+-    ) -> Result<(), SessionRuntimeError> {
++    ) -> Result<Vec<ObservedSandbox>, SessionRuntimeError> {
+         let referenced = self
+             .ctx
+             .store
+@@ -111,22 +111,38 @@ impl SessionSandboxCleanupWorker {
+             }
+         }
+ 
+-        Ok(())
++        Ok(observed)
+     }
+ 
+     async fn pause_idle_sandboxes(
+         &self,
++        observed: &[ObservedSandbox],
+         report: &mut SessionSandboxCleanupReport,
+     ) -> Result<(), SessionRuntimeError> {
+         let Some(idle_backstop) = self.config.idle_backstop else {
+             return Ok(());
+         };
++        // A session keeps its sandbox id after the sandbox is gone, so most
++        // candidates have nothing left to pause.
++        let live = observed
++            .iter()
++            .filter(|sandbox| {
++                matches!(
++                    sandbox.status,
++                    SandboxStatus::Running | SandboxStatus::Created
++                )
++            })
++            .map(|sandbox| sandbox.id.as_str())
++            .collect::<BTreeSet<_>>();
+         for candidate in self
+             .ctx
+             .store
+             .list_idle_sandbox_candidates(idle_backstop)
+             .await?
+         {
++            if !live.contains(candidate.sandbox_id.as_str()) {
++                continue;
++            }
+             // Code Mode sandboxes never appear here: the query starts from
+             // `sessions`, and a Code Mode sandbox has no session row.
+             report.idle_pause_attempts += 1;
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 6c66bf94de937aa4a1478fa15a9e88e03c255fb0..fffaf450bfba976e025af9c9772f6e0e121b921a 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -13454,6 +13454,56 @@ mod adoption_tests {
+         reset_test_store(&store).await;
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn cleanup_sweep_checks_only_live_idle_sandboxes() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        reset_test_store(&store).await;
++        // Sandboxes the backend does not list are gone.
++        let backend = Arc::new(MockBackend::new(SandboxStatus::Gone, Vec::new()));
++        for (sandbox_id, status) in [
++            ("sbx-running", Some(SandboxStatus::Running)),
++            ("sbx-created", Some(SandboxStatus::Created)),
++            ("sbx-suspended", Some(SandboxStatus::Suspended)),
++            ("sbx-stopped", Some(SandboxStatus::Stopped)),
++            (
++                "sbx-unknown",
++                Some(SandboxStatus::Unknown("lost".to_owned())),
++            ),
++            ("sbx-gone", None),
++        ] {
++            let thread_key = ThreadKey::parse(format!("test:cleanup-{sandbox_id}")).unwrap();
++            let execution_id =
++                orphaned_execution(&store, &thread_key, Some(sandbox_id), true).await;
++            store.complete_execution(&execution_id).await.unwrap();
++            if let Some(status) = status {
++                backend.set_observed_status(sandbox_id, status);
++            }
++        }
++        let mut worker = cleanup::SessionSandboxCleanupWorker::new(
++            runtime_with(&store, backend.clone()).context(),
++            SessionSandboxCleanupConfig {
++                interval: None,
++                idle_backstop: Some(Duration::ZERO),
++            },
++        );
++
++        let report = worker.reap_once().await.expect("sweep");
++
++        for sandbox_id in ["sbx-running", "sbx-created"] {
++            assert_eq!(
++                backend.status_of(sandbox_id),
++                Some(SandboxStatus::Suspended),
++                "{sandbox_id}"
++            );
++        }
++        assert_eq!(report.idle_pause_attempts, 2);
++        assert_eq!(report.failed_idle_pauses, 0);
++        reset_test_store(&store).await;
++    }
++
+     #[tokio::test]
+     async fn concurrent_replayed_messages_steer_only_once() {
+         let Some(store) = test_store().await else {

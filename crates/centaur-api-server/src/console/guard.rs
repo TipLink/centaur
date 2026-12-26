@@ -45,6 +45,7 @@ use crate::{
         session_cookie::ConsoleSession,
     },
     console_session::ConsoleSessionConfig,
+    user_assertion::USER_ASSERTION_HEADER,
 };
 
 /// The effective Console user a cookie session or delegated sandbox token
@@ -272,12 +273,10 @@ async fn authorize_bearer(
         .or_else(SandboxJwtConfig::from_env);
     match authenticate_sandbox(&guard.state, request.headers(), sandbox_config).await {
         Ok(SandboxAuthentication::Authenticated(caller)) => {
-            // Code Mode credentials outlive individual brain turns. Check all
-            // task and skill mutations, including runs and access management.
-            if matches!(
-                required,
-                Capability::SandboxTasks | Capability::SandboxSkills
-            ) && !request.method().is_safe()
+            // Task reads now include personal prompts. Bind them to the active
+            // turn just like task writes and skill mutations.
+            if (required == Capability::SandboxTasks
+                || (required == Capability::SandboxSkills && !request.method().is_safe()))
                 && caller.has_capability(required)
                 && let Some(binding) = caller.sandbox()
                 && binding.proxy.is_none()
@@ -354,7 +353,14 @@ async fn authorize_bearer(
                     Err(error) => return error.into_response(),
                 };
                 match crate::api_clients::refresh_api_client(&pool, &mut caller).await {
-                    Ok(client) => {
+                    Ok(mut client) => {
+                        if let Err(error) = client
+                            .verify_user(&guard.state, &pool, request.headers())
+                            .await
+                        {
+                            record_outcome(caller.class().as_str(), "forbidden");
+                            return error.into_response();
+                        }
                         request.extensions_mut().insert(client);
                     }
                     Err(error) => {
@@ -475,10 +481,15 @@ async fn finish(
     let route = matched_route(&request);
     let thread_key = crate::routes::session_thread_key_from_request(&request);
 
-    if let Some(client) = request
+    let client = request
         .extensions()
-        .get::<crate::api_clients::ApiClientContext>()
-    {
+        .get::<crate::api_clients::ApiClientContext>();
+    if client.is_none() && request.headers().contains_key(USER_ASSERTION_HEADER) {
+        record_outcome(caller.class().as_str(), "forbidden");
+        return ApiError::Forbidden("only an API client may act for a user".to_owned())
+            .into_response();
+    }
+    if let Some(client) = client {
         match crate::routes::authorize_api_client_session(
             state,
             client,

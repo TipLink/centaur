@@ -26,7 +26,7 @@ use centaur_console_db::{
         self, ConsoleModel, ScheduledTask as ScheduledTaskModel, Skill as SkillModel,
         User as UserModel,
     },
-    scheduled_tasks::{self, ManualRun, RunRequest, StartError},
+    scheduled_tasks::{self, ManualRun, StartError},
     // Shared with the bearer `ssh_key_secrets` area so the two Console SSH key
     // paths cannot drift.
     ssh_key::{derive_public_key, fingerprint},
@@ -794,6 +794,15 @@ async fn sandbox_owner(
     data: Option<&SandboxTaskData>,
     creating: bool,
 ) -> Result<Result<(db::TaskOwner, bool), Response>, ApiError> {
+    // A scheduled run uses the author's credentials but may not manage jobs.
+    if context
+        .claims
+        .thread_key
+        .as_ref()
+        .is_some_and(|key| key.as_str().starts_with("wf:"))
+    {
+        return Ok(Err(sandbox_forbidden()));
+    }
     let personal = match requested_owner(data, creating) {
         Ok(personal) => personal,
         Err(error) => return Ok(Err(no_store(error.into_response()))),
@@ -802,16 +811,36 @@ async fn sandbox_owner(
         return Ok(Err(sandbox_forbidden()));
     };
     if principal.kind == "slack_channel" {
-        if personal {
-            return Ok(match personal_channel_author(pool, context).await? {
-                Some(author_id) => Ok((db::TaskOwner::Author(author_id), true)),
-                None => Err(sandbox_forbidden()),
-            });
-        }
-        if channel_requester(pool, context).await?.is_none() {
+        // A channel is only the conversation. Never default to a shared owner.
+        // Keep the DM-only create rule, but preserve delivery on personal edits.
+        if context.proxy.is_none()
+            && !matches!(
+                context.claims.thread_key.as_ref().and_then(|key| key.chat_destination()),
+                Some(centaur_session_core::ChatDestination::Slack { channel_id, .. })
+                    if Some(&channel_id) == principal.slack_channel_id.as_ref()
+            )
+        {
             return Ok(Err(sandbox_forbidden()));
         }
-        return Ok(Ok((db::TaskOwner::Channel(principal.id), false)));
+        let Some(author_id) = personal_channel_author(pool, context).await? else {
+            return Ok(Err(sandbox_forbidden()));
+        };
+        let policy = db::slack_policy_for_user(pool, author_id)
+            .await
+            .map_err(internal)?;
+        if policy.slack_user_id.is_none()
+            || policy.slack_team_id.is_none()
+            || policy.slack_team_id != principal.slack_team_id
+        {
+            return Ok(Err(sandbox_forbidden()));
+        }
+        if !creating && data.is_some_and(|d| d.delivery_channel.is_some()) {
+            return Ok(Err(no_store(
+                ConsoleError::unprocessable("change delivery from your personal session")
+                    .into_response(),
+            )));
+        }
+        return Ok(Ok((db::TaskOwner::Author(author_id), creating)));
     }
     let Some(user_id) = principal.console_user_id else {
         return Ok(Err(sandbox_forbidden()));
@@ -1656,30 +1685,7 @@ async fn start_run(
         Ok(workflows) => workflows,
         Err(_) => return Err(RunFailure::Unavailable),
     };
-    let start = |request: RunRequest| {
-        let workflows = workflows.clone();
-        async move {
-            workflows
-                .create_run(CreateWorkflowRunRequest {
-                    workflow_name: request.workflow_name.to_owned(),
-                    input: request.input,
-                    idempotency_key: Some(request.idempotency_key),
-                    harness_type: None,
-                    max_attempts: Some(request.max_attempts),
-                })
-                .await
-                .map(|run| run.run_id)
-                .map_err(|error| StartError {
-                    retryable: !matches!(
-                        error,
-                        centaur_workflows::WorkflowRuntimeError::BadRequest(_)
-                            | centaur_workflows::WorkflowRuntimeError::Disabled(_)
-                            | centaur_workflows::WorkflowRuntimeError::NotFound(_)
-                    ),
-                    message: error.to_string(),
-                })
-        }
-    };
+    let start = |request| crate::scheduled_tasks::start_run(&workflows, request);
     match scheduled_tasks::run_now(pool, task_id, None, Utc::now(), start).await {
         Ok(ManualRun::Started { run_id }) => Ok(run_id),
         Ok(ManualRun::NotFound) => Err(RunFailure::Refused(StartError {

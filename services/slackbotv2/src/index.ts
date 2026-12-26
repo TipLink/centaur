@@ -1,3 +1,4 @@
+import { delegatedMirror, mirrorAllowed, mirrorReceipt, postMirrorHeader } from './delegated-mirror'
 import { admitSlackThread } from './thread-admission'
 import { complianceActorAllowed } from './channel-user-policy'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -58,7 +59,7 @@ import { slackUserIdForMessage } from './slack-user'
 import {
   attachmentAlreadyProvided,
   collectInitialContext,
-  conflictingExecutionId,
+  conflictingExecution,
   dispatchSlackBlockAction,
   fetchWithTimeout,
   forwardToSessionApi,
@@ -889,6 +890,32 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
   app.post('/api/slack/options', handleSlackWebhook)
   app.post('/api/slack/commands', handleSlackWebhook)
 
+  if (options.mirrorDelegatedTurns) app.post('/api/internal/slack/mirror', async c => {
+    const mirror = await delegatedMirror(c.req.raw, options)
+    if (mirror instanceof Response) return mirror
+    await stateConnected
+    await chat.initialize()
+    const thread = chat.thread(mirror.message.threadId)
+    const claim = await claimThreadTurn(thread, state)
+    if (!claim) return c.body(null, 409)
+    try {
+      const current = await thread.state
+      if (current?.renderObligation?.executionId === mirror.executionId
+        || await state.get(mirrorReceipt(mirror.executionId))) return c.body(null, 204)
+      if (!claim.claimed || current?.activeExecution || current?.renderObligation) return c.body(null, 409)
+      await thread.setState({
+        activeExecution: true, activeTurnMessageId: mirror.message.id, renderObligation: mirror
+      })
+      await indexRenderObligation(state, { threadId: thread.id, options })
+      requestContext.run({ waitUntil: background.track }, () =>
+        background.track(recoverRenderObligationsWithRetry(thread, { options, state, steeringReactions }))
+      )
+      return c.body(null, 202)
+    } finally {
+      await claim.release()
+    }
+  })
+
   if (options.recoverRenderObligationsOnStart !== false) {
     // Startup recovery can render and advance a queue without a webhook.
     requestContext.run({ waitUntil: background.track }, () =>
@@ -1038,7 +1065,7 @@ async function interruptThreadExecution(
     // has started is visible to the interrupt below. A stop also ends
     // proactive replies until the next mention.
     await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
-    const response = await interruptSessionExecution(options, thread.id, reason)
+    const response = await interruptSessionExecution(options, thread.id, reason, trace.slackUserId)
     // With nothing interrupted, a handoff may still own this state.
     if (response.interrupted) {
       cancelNudges(options, thread.id)
@@ -2253,6 +2280,27 @@ async function runPendingTurns(
 type SyncOutcome = 'deferred' | undefined
 
 /**
+ * The turn stays queued, and the retry runs through the queue so it holds the
+ * turn claim. Its budget and backoff are stored with the message (before the
+ * runner lets go of the claim), so a restart or another trigger honours them too.
+ */
+function deferPendingTurn(
+  thread: Thread<SlackbotV2ThreadState>,
+  message: ChatMessage,
+  input: SyncThreadMessageInput,
+  attempt: number,
+  delayMs: number,
+  trace: SlackbotV2Trace
+): void {
+  const retry: PendingTurnRetry = { attempt, notBefore: Date.now() + delayMs }
+  input.pendingRetryRecorded = input.state
+    .set(pendingTurnRetryKey(thread.id, message.id), retry, PENDING_TURN_TTL_MS)
+    .then(() => {
+      backgroundWaitUntil(sleep(delayMs).then(() => schedulePendingTurns(thread, input, trace)))
+    })
+}
+
+/**
  * Schedules an in-process retry of a Slack→session handoff after a retryable
  * session API failure. Slack's own webhook redelivery cannot drive retries:
  * Slack times deliveries out after ~3s, so its redelivery races the
@@ -2283,17 +2331,8 @@ function scheduleHandoffRetry(
     pending_turn: input.pendingTurn === true
   })
   if (input.pendingTurn) {
-    // The turn stays queued, and the retry runs through the queue so it
-    // holds the turn claim. Its budget and backoff are stored with the
-    // message (before the runner lets go of the claim), so a restart or
-    // another trigger honours them too.
     finishSteeringReaction(input, trace)
-    const retry: PendingTurnRetry = { attempt: attempt + 1, notBefore: Date.now() + delayMs }
-    input.pendingRetryRecorded = input.state
-      .set(pendingTurnRetryKey(thread.id, message.id), retry, PENDING_TURN_TTL_MS)
-      .then(() => {
-        backgroundWaitUntil(sleep(delayMs).then(() => schedulePendingTurns(thread, input, trace)))
-      })
+    deferPendingTurn(thread, message, input, attempt + 1, delayMs, trace)
     return true
   }
   backgroundWaitUntil(
@@ -2908,7 +2947,8 @@ async function syncThreadMessageToSession(
     const detached = steering?.execution_id && latest.renderObligation?.executionId === steering.execution_id
       && !(await input.state.get(renderRecoveryLeaseKey(thread.id)))
     if (skipExecute && (shouldStartExecution || detached)) {
-      await keepRenderOwner(steering?.execution_id, update)
+      // An API client's answer belongs to that client, never to this thread's render.
+      await keepRenderOwner(steering?.started_by_api_client ? undefined : steering?.execution_id, update)
     } else {
       await thread.setState(update)
     }
@@ -3250,11 +3290,20 @@ async function syncThreadMessageToSession(
     // The live render is not happening; let the recovery sweep claim the
     // obligation (if one was committed) as soon as it scans.
     await renderLease.release?.()
-    const executionId = conflictingExecutionId(error)
-    if (executionId) {
+    const conflict = conflictingExecution(error)
+    if (conflict) {
       await enqueuePendingTurn(thread, message, input, trace)
-      await keepRenderOwner(executionId)
-      schedulePendingTurns(thread, input, trace)
+      if (conflict.startedByApiClient) {
+        // No Slack render will finish and run the queue, so poll for the end of
+        // the client's turn. Waiting does not spend the message's retry budget.
+        await keepRenderOwner(undefined)
+        const delayMs = (input.options.handoffRetryDelaysMs ?? HANDOFF_RETRY_DELAYS_MS)[0] ?? 5_000
+        deferPendingTurn(thread, message, input, input.retryAttempt ?? 0, delayMs, trace)
+        await input.pendingRetryRecorded
+      } else {
+        await keepRenderOwner(conflict.executionId)
+        schedulePendingTurns(thread, input, trace)
+      }
       finishSteeringReaction(input, trace)
       recordForward(input.mode, 'execution_active', traceStartedAtMs)
       return input.pendingTurn ? 'deferred' : undefined
@@ -3944,7 +3993,9 @@ async function recoverRenderObligations(
       activeObligationCount += 1
 
       const obligationAgeMs = renderObligationAgeMs(obligation)
-      if (obligationAgeMs !== undefined && obligationAgeMs > maxObligationAgeMs) {
+      const deniedMirror = obligation.mirrored
+        && !mirrorAllowed(thread.id, obligation.message.author.userId, options)
+      if (deniedMirror || (obligationAgeMs !== undefined && obligationAgeMs > maxObligationAgeMs)) {
         staleSkippedCount += 1
         recordRecoveryThreadEvent('stale_skipped')
         traceLog(options, 'slackbotv2_render_recovery_stale_obligation_skipped', undefined, {
@@ -4110,6 +4161,7 @@ async function recoverRenderObligation(
   // A live renderer may have finished after the sweep read its obligation
   // and before this attempt acquired the lease.
   if ((await thread.state)?.renderObligation?.executionId !== obligation.executionId) return false
+  if (obligation.mirrored) await postMirrorHeader(obligation, runner.state, options)
   const trace: SlackbotV2Trace = {
     includeContext: false,
     messageId: obligation.message.id,
@@ -4565,7 +4617,8 @@ async function renderRecoveredExecutionStream(
 ): Promise<{ diverged: boolean; messageId?: string }> {
   stream = withPromptSuggestions(stream, thread.id, message.id, executionId, options, backgroundWaitUntil)
   const promptText = slackMessagePromptText(message)
-  if (isPlainTextOnlyRequest(promptText)) {
+  // Channel streams require a Slack recipient. Unlinked Console users get the final answer.
+  if (!message.author.userId || isPlainTextOnlyRequest(promptText)) {
     await renderPlainTextExecutionStream(thread, stream, message, options, trace)
     return { diverged: false }
   }

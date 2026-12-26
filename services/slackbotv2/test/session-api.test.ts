@@ -1609,6 +1609,29 @@ describe('session principal display name', () => {
     }
   }
 
+  test.each([
+    ['T_HOME', { slack_team_id: 'T_HOME' }],
+    ['T_PARTNER', { slack_team_id: 'T_PARTNER' }],
+    [undefined, {}]
+  ])('names who asked to stop with their verified team %s', async (team, verified) => {
+    const { fetchFn, requests } = fakeApi()
+    await withSlackStub(
+      () => Response.json(team ? { ok: true, user: { team_id: team } } : { ok: false }),
+      async () => {
+        await interruptSessionExecution(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'T_HOME' },
+          'slack:C1:1700000000.000100',
+          'Interrupted from Slack by U1',
+          'U1'
+        )
+      }
+    )
+    expect(requests.at(-1)?.body).toEqual({
+      metadata: { slack_home_team_id: 'T_HOME', slack_user_id: 'U1', ...verified },
+      reason: 'Interrupted from Slack by U1'
+    })
+  })
+
   test('continues creating the session when the channel lookup never settles', async () => {
     const { fetchFn, requests } = fakeApi()
     let slackCalls = 0

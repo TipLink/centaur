@@ -20,11 +20,12 @@ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
     if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    metadata
-        .get("user_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+    // A verified person who has no Slack ID here is known by their principal.
+    speaker_field(metadata, "user_id").or_else(|| {
+        is_delegated(Some(metadata))
+            .then(|| speaker_field(metadata, "requester_principal_foreign_id"))
+            .flatten()
+    })
 }
 
 fn map_brain_user_input_error(error: BrainError) -> SessionRuntimeError {

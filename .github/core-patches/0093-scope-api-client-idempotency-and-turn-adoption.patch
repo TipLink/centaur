@@ -1,0 +1,672 @@
+diff --git a/crates/centaur-api-server/src/error.rs b/crates/centaur-api-server/src/error.rs
+index 1a088ea9..c5cd2664 100644
+--- a/crates/centaur-api-server/src/error.rs
++++ b/crates/centaur-api-server/src/error.rs
+@@ -224,11 +224,15 @@ impl IntoResponse for ApiError {
+         }
+         if let Self::Runtime(SessionRuntimeError::Store(SessionStoreError::ExecutionActive {
+             execution_id,
++            started_by_api_client,
+             ..
+         })) = &self
+         {
+             body["code"] = json!("execution_active");
+             body["execution_id"] = json!(execution_id);
++            if *started_by_api_client {
++                body["started_by_api_client"] = json!(true);
++            }
+         }
+         if matches!(&self, Self::BotAccessDenied(_)) {
+             body["code"] = json!("bot_access_denied");
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 14477f2d..17222b25 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -506,11 +506,13 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
+         Err(response) => return *response,
+     };
+     match ask(&state, |reply| Command::Status { thread, reply }).await {
+-        Some(Ok(status)) => Json(json!({
+-            "running": status.running,
+-            "queued": status.queued,
+-        }))
+-        .into_response(),
++        Some(Ok(status)) => {
++            let mut body = json!({"running": status.running, "queued": status.queued});
++            if status.started_by_api_client {
++                body["started_by_api_client"] = json!(true);
++            }
++            Json(body).into_response()
++        }
+         Some(Err(error)) => error.into_response(),
+         None => unavailable(),
+     }
+@@ -2020,6 +2022,18 @@ pub(crate) mod tests {
+                 });
+                 brain.submit_body(thread, body).await.0
+             };
++            let status: Value = brain
++                .client
++                .get(format!("{}/v1/threads/{thread}", brain.url))
++                .header(AUTHORIZATION, brain.auth_header(thread))
++                .send()
++                .await
++                .unwrap()
++                .json()
++                .await
++                .unwrap();
++            assert_eq!(status["running"], "exe_owner");
++            assert_eq!(status["started_by_api_client"] == true, owner.is_some());
+             assert_eq!(steer(Some("acl_b")).await, 409);
+             assert_eq!(steer(None).await, 409);
+             if owner.is_some() {
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 66236373..d9118b2d 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -248,6 +248,8 @@ pub enum Command {
+ pub struct ThreadStatus {
+     pub running: Option<String>,
+     pub queued: Vec<String>,
++    /// Whether an API client submitted the running turn.
++    pub started_by_api_client: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -682,6 +684,7 @@ impl Brain {
+                     Ok(None) => Ok(ThreadStatus {
+                         running: None,
+                         queued: Vec::new(),
++                        started_by_api_client: false,
+                     }),
+                     Err(error) => Err(error.into()),
+                 };
+@@ -1704,10 +1707,16 @@ impl Thread {
+         let mut status = ThreadStatus {
+             running: None,
+             queued: Vec::new(),
++            started_by_api_client: false,
+         };
+         for record in pending {
+             match record.state {
+-                TurnState::Running => status.running = Some(record.request_id),
++                TurnState::Running => {
++                    let metadata: Value =
++                        serde_json::from_str(record.metadata.get()).unwrap_or_default();
++                    status.started_by_api_client = metadata["caller"]["ApiClient"].is_string();
++                    status.running = Some(record.request_id);
++                }
+                 TurnState::Queued => status.queued.push(record.request_id),
+                 _ => {}
+             }
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 1d1ff0ba..765574c1 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -102,6 +102,19 @@ pub fn request_id(thread_key: &ThreadKey, idempotency_key: Option<&str>) -> Stri
+     }
+ }
+ 
++/// Keep API client keys out of the ingress key space, so a client that reuses a
++/// Slack timestamp cannot replay Slack's turn or another client's. Every other
++/// caller's key passes through unchanged.
++pub(crate) fn caller_idempotency_key(
++    metadata: Option<&Value>,
++    idempotency_key: Option<String>,
++) -> Option<String> {
++    match metadata.and_then(|metadata| metadata["api_client_id"].as_str()) {
++        Some(client) => idempotency_key.map(|key| format!("api_client:{client}\n{key}")),
++        None => idempotency_key,
++    }
++}
++
+ /// A fresh request id, for turns with no idempotency key and for steers.
+ pub fn new_request_id() -> String {
+     format!("exe_{}", uuid::Uuid::new_v4().simple())
+@@ -580,6 +593,9 @@ pub struct ThreadStatus {
+     pub running: Option<String>,
+     #[serde(default)]
+     pub queued: Vec<String>,
++    /// Whether an API client, not Slack ingress, submitted the running turn.
++    #[serde(default)]
++    pub started_by_api_client: bool,
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+@@ -725,6 +741,12 @@ mod tests {
+             request_id(&thread_key, Some("1712345678.000100")),
+             "a retried execute must map to the same turn"
+         );
++        // Pinned: Slack redeliveries and stored turns depend on these bytes.
++        let slack = ThreadKey::try_from("slack:T123:C456:1773364194.179929".to_owned()).unwrap();
++        assert_eq!(
++            request_id(&slack, Some("1773364194.179929")),
++            "exe_3c6c4e7c5773a68d944b04366644552f"
++        );
+         assert!(first.starts_with("exe_"));
+         assert_eq!(first.len(), 4 + 32);
+         assert!(first[4..].chars().all(|ch| ch.is_ascii_hexdigit()));
+@@ -759,6 +781,7 @@ mod tests {
+         brain.set_thread_status(json!({
+             "running": "exe_running",
+             "queued": ["exe_queued_a", "exe_queued_b"],
++            "started_by_api_client": true,
+         }));
+         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
+ 
+@@ -768,6 +791,7 @@ mod tests {
+             ThreadStatus {
+                 running: Some("exe_running".to_owned()),
+                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
++                started_by_api_client: true,
+             }
+         );
+ 
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index f39d7eca..f08166fa 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -597,6 +597,10 @@ pub struct SteeringOutcome {
+     pub status: SteeringStatus,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub execution_id: Option<String>,
++    /// An API client started `execution_id`, so its answer belongs to that
++    /// client. Slack must not adopt the render.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub started_by_api_client: bool,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -2572,11 +2576,13 @@ impl SessionRuntime {
+     pub async fn enqueue_session_execution_request(
+         &self,
+         thread_key: &ThreadKey,
+-        input: ExecuteSessionInput,
++        mut input: ExecuteSessionInput,
+     ) -> Result<EnqueuedSessionExecution, SessionRuntimeError> {
+         if self.shutting_down.load(Ordering::SeqCst) {
+             return Err(SessionRuntimeError::ShuttingDown);
+         }
++        input.idempotency_key =
++            brain::caller_idempotency_key(input.metadata.as_ref(), input.idempotency_key);
+         let session = self.store.get_session(thread_key).await?;
+         self.check_personal_owner(&session, input.metadata.iter())
+             .await?;
+@@ -3343,9 +3349,11 @@ impl SessionRuntime {
+                 return SteeringOutcome {
+                     status: SteeringStatus::NotDelivered,
+                     execution_id: None,
++                    started_by_api_client: false,
+                 };
+             }
+         };
++        let mut started_by_api_client = status.started_by_api_client;
+         let Some(active_request_id) = status.running else {
+             info!(
+                 component = COMPONENT_SESSION_RUNTIME,
+@@ -3358,12 +3366,14 @@ impl SessionRuntime {
+             return SteeringOutcome {
+                 status: SteeringStatus::NoActiveExecution,
+                 execution_id: None,
++                started_by_api_client: false,
+             };
+         };
+         let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
+             return SteeringOutcome {
+                 status: SteeringStatus::NotDelivered,
+                 execution_id: Some(active_request_id),
++                started_by_api_client,
+             };
+         };
+         let input_lines = fold_brain_input_lines(input_lines);
+@@ -3388,6 +3398,7 @@ impl SessionRuntime {
+                     return SteeringOutcome {
+                         status: SteeringStatus::NotDelivered,
+                         execution_id: Some(execution_id),
++                        started_by_api_client,
+                     };
+                 }
+             };
+@@ -3435,12 +3446,15 @@ impl SessionRuntime {
+                         "brain queued a steer as a new turn"
+                     );
+                     execution_id = submitted.request_id;
++                    started_by_api_client =
++                        matches!(caller, Some(centaur_session_core::TurnCaller::ApiClient(_)));
+                 }
+                 Err(error) => {
+                     if error.no_running_turn() {
+                         return SteeringOutcome {
+                             status: SteeringStatus::NoActiveExecution,
+                             execution_id: None,
++                            started_by_api_client: false,
+                         };
+                     }
+                     let status = if error.is_rejected() {
+@@ -3459,6 +3473,7 @@ impl SessionRuntime {
+                     return SteeringOutcome {
+                         status,
+                         execution_id: Some(execution_id),
++                        started_by_api_client,
+                     };
+                 }
+             }
+@@ -3466,6 +3481,7 @@ impl SessionRuntime {
+         SteeringOutcome {
+             status: SteeringStatus::Delivered,
+             execution_id: Some(execution_id),
++            started_by_api_client,
+         }
+     }
+ 
+@@ -3636,6 +3652,7 @@ impl SessionRuntime {
+                 return Some(SteeringOutcome {
+                     status: SteeringStatus::NotDelivered,
+                     execution_id: None,
++                    started_by_api_client: false,
+                 });
+             }
+         }) else {
+@@ -3649,12 +3666,15 @@ impl SessionRuntime {
+             return Some(SteeringOutcome {
+                 status: SteeringStatus::NoActiveExecution,
+                 execution_id: None,
++                started_by_api_client: false,
+             });
+         };
++        let started_by_api_client = execution.metadata["api_client_id"].is_string();
+         let failed = |status, execution_id: &str| {
+             Some(SteeringOutcome {
+                 status,
+                 execution_id: Some(execution_id.to_owned()),
++                started_by_api_client,
+             })
+         };
+ 
+@@ -3744,6 +3764,7 @@ impl SessionRuntime {
+         Some(SteeringOutcome {
+             status: SteeringStatus::Delivered,
+             execution_id: Some(execution.execution_id),
++            started_by_api_client,
+         })
+     }
+ 
+@@ -13384,6 +13405,7 @@ mod adoption_tests {
+             Some(SteeringOutcome {
+                 status: SteeringStatus::NoActiveExecution,
+                 execution_id: None,
++                started_by_api_client: false,
+             })
+         );
+ 
+@@ -13838,6 +13860,88 @@ mod adoption_tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn api_client_idempotency_keys_never_reach_another_callers_turn() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let fake = crate::fake_brain::FakeBrain::start().await;
++        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
++        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
++        // Sandbox creation never finishes, so a SQL execution stays active.
++        let _create_gate = backend.hold_create();
++        let runtime = runtime_with(&store, backend).with_brain(Some(Arc::new(brain)));
++        let key = "1773364194.179929";
++        let request = |client: Option<&str>| ExecuteSessionInput {
++            idempotency_key: Some(key.to_owned()),
++            metadata: client.map(|id| json!({"api_client_id": id})),
++            input_lines: vec![
++                json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}})
++                    .to_string(),
++            ],
++            idle_timeout_ms: None,
++            max_duration_ms: None,
++        };
++        for harness in [HarnessType::Nanocode, HarnessType::Codex] {
++            let thread =
++                ThreadKey::parse(format!("slack:T123:C123:{}", uuid::Uuid::new_v4())).unwrap();
++            store
++                .create_or_get_session(&thread, &harness, None, json!({}), Default::default())
++                .await
++                .unwrap();
++            let execute = async |client: Option<&str>| {
++                runtime
++                    .enqueue_session_execution_request(&thread, request(client))
++                    .await
++            };
++            let slack = execute(None).await.unwrap();
++            assert!(slack.created);
++            if harness == HarnessType::Nanocode {
++                assert_eq!(
++                    slack.execution.execution_id,
++                    brain::request_id(&thread, Some(key))
++                );
++                let a = execute(Some("acl_a")).await.unwrap();
++                let b = execute(Some("acl_b")).await.unwrap();
++                assert!(a.created && b.created);
++                assert_ne!(a.execution.execution_id, slack.execution.execution_id);
++                assert_ne!(b.execution.execution_id, slack.execution.execution_id);
++                assert_ne!(a.execution.execution_id, b.execution.execution_id);
++                let replay = execute(Some("acl_a")).await.unwrap();
++                assert!(!replay.created);
++                assert_eq!(replay.execution.execution_id, a.execution.execution_id);
++                continue;
++            }
++            // The SQL path admits one turn, so another caller's same key conflicts.
++            let conflicts = |result: Result<EnqueuedSessionExecution, SessionRuntimeError>| {
++                let Err(SessionRuntimeError::Store(SessionStoreError::ExecutionActive {
++                    execution_id,
++                    started_by_api_client,
++                    ..
++                })) = result
++                else {
++                    panic!("another caller's key replayed this turn");
++                };
++                (execution_id, started_by_api_client)
++            };
++            let slack = slack.execution.execution_id;
++            assert_eq!(
++                conflicts(execute(Some("acl_a")).await),
++                (slack.clone(), false)
++            );
++            assert_eq!(execute(None).await.unwrap().execution.execution_id, slack);
++            store.complete_execution(&slack).await.unwrap();
++            let a = execute(Some("acl_a")).await.unwrap();
++            assert!(a.created);
++            let a = a.execution.execution_id;
++            assert_eq!(conflicts(execute(Some("acl_b")).await), (a.clone(), true));
++            let replay = execute(Some("acl_a")).await.unwrap();
++            assert_eq!(replay.execution.execution_id, a);
++            store.complete_execution(&a).await.unwrap();
++        }
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn capability_mismatch_replaces_existing_sandbox() {
+         let Some(store) = test_store().await else {
+@@ -14300,6 +14404,16 @@ mod adoption_tests {
+             SteeringStatus::NotDelivered
+         );
+         assert_eq!(steer(&[message("acl_a")]).await, SteeringStatus::Delivered);
++        let mut slack = message("acl_a");
++        slack.metadata = json!({"slack_user_id":"U12345678","slack_team_id":"T123"});
++        let refused = runtime
++            .append_messages_with_steering(&key, &[slack])
++            .await
++            .unwrap()
++            .steering
++            .unwrap();
++        assert_eq!(refused.status, SteeringStatus::NotDelivered);
++        assert!(refused.started_by_api_client);
+         assert!(matches!(
+             runtime
+                 .interrupt_active_execution(&key, "stop", Some("acl_b"))
+@@ -14375,6 +14489,7 @@ mod adoption_tests {
+         let refused = |id: &str| SteeringOutcome {
+             status: SteeringStatus::NotDelivered,
+             execution_id: Some(id.to_owned()),
++            started_by_api_client: false,
+         };
+         // Neither author has a principal. Comparing only resolved ids would fold them together.
+         let mixed = [grace.clone(), message("U98765432")];
+@@ -14397,12 +14512,21 @@ mod adoption_tests {
+                 "slack_user_id":"U12345678","slack_team_id":team})
+         );
+         assert!(!turn.to_string().contains("private"));
++        fake.set_thread_status(
++            json!({"running":"exe_active","queued":[],"started_by_api_client":true}),
++        );
++        assert!(
++            steer(std::slice::from_ref(&ada))
++                .await
++                .started_by_api_client
++        );
++        fake.set_thread_status(json!({"running":"exe_active","queued":[]}));
+         fake.reject_turns(409, "different requester");
+         assert_eq!(
+             steer(std::slice::from_ref(&grace)).await,
+             refused("exe_active")
+         );
+-        assert_eq!(fake.recorded_turns().len(), 2);
++        assert_eq!(fake.recorded_turns().len(), 3);
+         assert!(
+             registrar
+                 .resolve_requester(key.as_str(), Some(&grace.metadata), false)
+diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
+index 69027dc3..e94fdb88 100644
+--- a/crates/centaur-session-sqlx/src/lib.rs
++++ b/crates/centaur-session-sqlx/src/lib.rs
+@@ -595,6 +595,7 @@ impl PgSessionStore {
+                     {
+                         return Err(SessionStoreError::ExecutionActive {
+                             thread_key: thread_key.as_str().to_owned(),
++                            started_by_api_client: active.metadata["api_client_id"].is_string(),
+                             execution_id: active.execution_id,
+                         });
+                     }
+@@ -1762,9 +1763,9 @@ impl PgSessionStore {
+                 thread_key: thread_key.as_str().to_owned(),
+             });
+         }
+-        let active = sqlx::query_scalar::<_, String>(
++        let active = sqlx::query_as::<_, (String, bool)>(
+             r#"
+-            select execution_id
++            select execution_id, metadata ? 'api_client_id'
+             from session_executions
+             where thread_key = $1 and status in ($2, $3)
+             limit 1
+@@ -1775,10 +1776,11 @@ impl PgSessionStore {
+         .bind(ExecutionStatus::Running.as_ref())
+         .fetch_optional(&mut *tx)
+         .await?;
+-        if let Some(execution_id) = active {
++        if let Some((execution_id, started_by_api_client)) = active {
+             return Err(SessionStoreError::ExecutionActive {
+                 thread_key: thread_key.as_str().to_owned(),
+                 execution_id,
++                started_by_api_client,
+             });
+         }
+         let Some(sandbox_id) = sandbox_id else {
+@@ -2199,6 +2201,7 @@ pub enum SessionStoreError {
+     ExecutionActive {
+         thread_key: String,
+         execution_id: String,
++        started_by_api_client: bool,
+     },
+     #[error("session {thread_key} sandbox is owned by its workflow run")]
+     WorkflowOwnedSandbox { thread_key: String },
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 46666ec2..b690671e 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -58,7 +58,7 @@ import { slackUserIdForMessage } from './slack-user'
+ import {
+   attachmentAlreadyProvided,
+   collectInitialContext,
+-  conflictingExecutionId,
++  conflictingExecution,
+   dispatchSlackBlockAction,
+   fetchWithTimeout,
+   forwardToSessionApi,
+@@ -2252,6 +2252,27 @@ async function runPendingTurns(
+ /** `deferred`: a pending turn stays queued (the thread went active, or a retry is due). */
+ type SyncOutcome = 'deferred' | undefined
+ 
++/**
++ * The turn stays queued, and the retry runs through the queue so it holds the
++ * turn claim. Its budget and backoff are stored with the message (before the
++ * runner lets go of the claim), so a restart or another trigger honours them too.
++ */
++function deferPendingTurn(
++  thread: Thread<SlackbotV2ThreadState>,
++  message: ChatMessage,
++  input: SyncThreadMessageInput,
++  attempt: number,
++  delayMs: number,
++  trace: SlackbotV2Trace
++): void {
++  const retry: PendingTurnRetry = { attempt, notBefore: Date.now() + delayMs }
++  input.pendingRetryRecorded = input.state
++    .set(pendingTurnRetryKey(thread.id, message.id), retry, PENDING_TURN_TTL_MS)
++    .then(() => {
++      backgroundWaitUntil(sleep(delayMs).then(() => schedulePendingTurns(thread, input, trace)))
++    })
++}
++
+ /**
+  * Schedules an in-process retry of a Slack→session handoff after a retryable
+  * session API failure. Slack's own webhook redelivery cannot drive retries:
+@@ -2283,17 +2304,8 @@ function scheduleHandoffRetry(
+     pending_turn: input.pendingTurn === true
+   })
+   if (input.pendingTurn) {
+-    // The turn stays queued, and the retry runs through the queue so it
+-    // holds the turn claim. Its budget and backoff are stored with the
+-    // message (before the runner lets go of the claim), so a restart or
+-    // another trigger honours them too.
+     finishSteeringReaction(input, trace)
+-    const retry: PendingTurnRetry = { attempt: attempt + 1, notBefore: Date.now() + delayMs }
+-    input.pendingRetryRecorded = input.state
+-      .set(pendingTurnRetryKey(thread.id, message.id), retry, PENDING_TURN_TTL_MS)
+-      .then(() => {
+-        backgroundWaitUntil(sleep(delayMs).then(() => schedulePendingTurns(thread, input, trace)))
+-      })
++    deferPendingTurn(thread, message, input, attempt + 1, delayMs, trace)
+     return true
+   }
+   backgroundWaitUntil(
+@@ -2908,7 +2920,8 @@ async function syncThreadMessageToSession(
+     const detached = steering?.execution_id && latest.renderObligation?.executionId === steering.execution_id
+       && !(await input.state.get(renderRecoveryLeaseKey(thread.id)))
+     if (skipExecute && (shouldStartExecution || detached)) {
+-      await keepRenderOwner(steering?.execution_id, update)
++      // An API client's answer belongs to that client, never to this thread's render.
++      await keepRenderOwner(steering?.started_by_api_client ? undefined : steering?.execution_id, update)
+     } else {
+       await thread.setState(update)
+     }
+@@ -3250,11 +3263,20 @@ async function syncThreadMessageToSession(
+     // The live render is not happening; let the recovery sweep claim the
+     // obligation (if one was committed) as soon as it scans.
+     await renderLease.release?.()
+-    const executionId = conflictingExecutionId(error)
+-    if (executionId) {
++    const conflict = conflictingExecution(error)
++    if (conflict) {
+       await enqueuePendingTurn(thread, message, input, trace)
+-      await keepRenderOwner(executionId)
+-      schedulePendingTurns(thread, input, trace)
++      if (conflict.startedByApiClient) {
++        // No Slack render will finish and run the queue, so poll for the end of
++        // the client's turn. Waiting does not spend the message's retry budget.
++        await keepRenderOwner(undefined)
++        const delayMs = (input.options.handoffRetryDelaysMs ?? HANDOFF_RETRY_DELAYS_MS)[0] ?? 5_000
++        deferPendingTurn(thread, message, input, input.retryAttempt ?? 0, delayMs, trace)
++        await input.pendingRetryRecorded
++      } else {
++        await keepRenderOwner(conflict.executionId)
++        schedulePendingTurns(thread, input, trace)
++      }
+       finishSteeringReaction(input, trace)
+       recordForward(input.mode, 'execution_active', traceStartedAtMs)
+       return input.pendingTurn ? 'deferred' : undefined
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index 726bb718..1f3f49e2 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -97,11 +97,17 @@ export function renderRetryDelayMs(attempt: number): number {
+   return Math.min(250 * 2 ** attempt, 5_000)
+ }
+ 
+-export function conflictingExecutionId(error: unknown): string | undefined {
++export function conflictingExecution(
++  error: unknown
++): { executionId: string; startedByApiClient: boolean } | undefined {
+   if (!(error instanceof SessionApiError) || error.action !== 'execute session' || error.status !== 409) return
+   try {
+     const body: unknown = JSON.parse(error.body)
+-    if (isJsonObject(body) && body.code === 'execution_active') return stringValue(body.execution_id)
++    if (!isJsonObject(body) || body.code !== 'execution_active') return
++    const executionId = stringValue(body.execution_id)
++    return executionId
++      ? { executionId, startedByApiClient: body.started_by_api_client === true }
++      : undefined
+   } catch {
+     // Other conflicts follow the ordinary handoff error path.
+   }
+@@ -2086,7 +2092,8 @@ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
+   const executionId = stringValue(body.steering.execution_id)
+   return {
+     status: status as SlackbotV2AppendSteering['status'],
+-    ...(executionId ? { execution_id: executionId } : {})
++    ...(executionId ? { execution_id: executionId } : {}),
++    ...(body.steering.started_by_api_client === true ? { started_by_api_client: true } : {})
+   }
+ }
+ 
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index 181dd567..f0b20816 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -85,6 +85,8 @@ export type SlackbotV2AppendMessagesRequest = {
+ export type SlackbotV2AppendSteering = {
+   status: 'delivered' | 'delivery_unknown' | 'no_active_execution' | 'not_delivered'
+   execution_id?: string
++  /** An API client owns `execution_id`; Slack must not render its answer. */
++  started_by_api_client?: boolean
+ }
+ 
+ export type SlackbotV2CreateSessionRequest = {
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index a31f54f0..137faf8b 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -5816,6 +5816,42 @@ describe('slackbotv2', () => {
+     }
+   )
+ 
++  it.each(['delivered', 'delivery_unknown', 'not_delivered', 'conflict'])(
++    'never renders an active API client turn when a mention encounters %s', async outcome => {
++      const state = createMemoryState()
++      let attempts = 0
++      bot = createTestBot({ handoffRetryDelaysMs: [100], state, fetch: async (input, init) => {
++        // The API client's turn stays active for the first two execute attempts.
++        if (String(input).endsWith('/execute') && ++attempts <= 2 && outcome === 'conflict') {
++          return Response.json(
++            { code: 'execution_active', execution_id: 'exe-client', started_by_api_client: true },
++            { status: 409 }
++          )
++        }
++        return fetch(input, init)
++      } })
++      const parent = await postUserMessage('History of a thread another client is using.')
++      const key = threadKey(parent.ts)
++      if (outcome !== 'conflict') {
++        codexApi.nextAppendSteering = { status: outcome, execution_id: 'exe-client', started_by_api_client: true }
++      }
++      const mention = await sendMessage(`<@${BOT_USER_ID}> asked from Slack`, { threadTs: parent.ts })
++      await mention.finished()
++      const ownTurn = outcome === 'not_delivered' || outcome === 'conflict'
++      if (ownTurn) {
++        await waitFor(async () => (await threadText(parent.ts)).includes('Executed request 1.'), 3000)
++        await waitFor(async () => (await pendingTurnIds(state, key)).length === 0, 3000)
++      }
++      expect(await bot.drain(3000)).toBe(0)
++      expect(codexApi.eventRequests.some(request => request.executionId === 'exe-client')).toBe(false)
++      expect(codexApi.executes).toHaveLength(ownTurn ? 1 : 0)
++      expect(attempts).toBe(outcome === 'conflict' ? 3 : ownTurn ? 1 : 0)
++      const final = await state.get<Record<string, unknown>>(`thread-state:${key}`)
++      expect(final?.activeExecution).toBe(false)
++      expect(final?.renderObligation ?? null).toBeNull()
++    }
++  )
++
+   it('reconstructs a missing render obligation from a delivered receipt and the original Slack message', async () => {
+     const state = createMemoryState()
+     bot = createTestBot({ state, recoverRenderObligationsOnStart: false })

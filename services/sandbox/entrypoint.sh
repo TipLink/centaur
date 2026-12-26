@@ -5,6 +5,14 @@ HOME_DIR="$(eval echo ~)"
 FIREWALL_HOSTNAME="${FIREWALL_HOST:-firewall}"
 STATE_DIR="${CENTAUR_STATE_DIR:-$HOME_DIR/state}"
 
+# api-rs sets CENTAUR_WORKLOAD=workflow-host on sandboxes that only run
+# workflow_host.py. Agent turns a workflow starts get their own sandbox, so the
+# Codex, system prompt and GitHub credential steps below are skipped there.
+AGENT_SETUP=1
+if [ "${CENTAUR_WORKLOAD:-}" = "workflow-host" ]; then
+    AGENT_SETUP=0
+fi
+
 append_tool_dirs() {
     if [ -z "${1:-}" ]; then
         return
@@ -183,7 +191,9 @@ elif [ ! -f "$HOME_DIR/.codex/auth.json" ] && [ -f /etc/centaur/codex-auth.defau
     chmod 600 "$HOME_DIR/.codex/auth.json"
 fi
 HARNESS_CONFIG_DIR="${CENTAUR_HARNESS_CONFIG_DIR:-$HOME_DIR/harness}"
-if [ -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
+if [ "$AGENT_SETUP" = "0" ]; then
+    :
+elif [ -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
     cp "$HARNESS_CONFIG_DIR/codex/config.toml" "$HOME_DIR/.codex/config.toml"
     CODEX_CONFIG_PATH="$HOME_DIR/.codex/config.toml" python3 - <<'PYEOF'
 from pathlib import Path
@@ -486,9 +496,11 @@ unset _centaur_tools_auto_reload
 # credentials are bound, to add overlay session-prompt.sh hook output and pick
 # up overlay prompt changes made since a warm sandbox booted.
 TARGET_PROMPT="$WORKSPACE_DIR/AGENTS.md"
-compose-system-prompt \
-    --home-dir "$HOME_DIR" \
-    --target-prompt "$TARGET_PROMPT"
+if [ "$AGENT_SETUP" = "1" ]; then
+    compose-system-prompt \
+        --home-dir "$HOME_DIR" \
+        --target-prompt "$TARGET_PROMPT"
+fi
 
 # Switch to workspace so the harness reads workspace/AGENTS.md (with persona overlay)
 cd "$WORKSPACE_DIR"
@@ -502,7 +514,7 @@ fi
 # signaling readiness, otherwise warm pods can be claimed with no auth loaded.
 # Skipped under access_token mode — that path relies on the chatgpt auth.json
 # installed above plus iron-proxy injecting the real Bearer at request time.
-if [ "$CODEX_AUTH_MODE" != "access_token" ]; then
+if [ "$AGENT_SETUP" = "1" ] && [ "$CODEX_AUTH_MODE" != "access_token" ]; then
     CODEX_KEY="${CODEX_API_KEY:-${OPENAI_API_KEY:-}}"
     if [ -n "$CODEX_KEY" ]; then
         echo "$CODEX_KEY" | codex login --with-api-key 2>/dev/null || true
@@ -526,7 +538,7 @@ fi
 # credential helper before signalling readiness so Git can present that
 # placeholder as the HTTP Basic password for iron-proxy to replace. setup-git is
 # local-only; unlike `gh auth login`, it does not verify or persist the token.
-if [ -n "${GITHUB_TOKEN:-}" ]; then
+if [ "$AGENT_SETUP" = "1" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
     if ! gh auth setup-git >/dev/null 2>&1; then
         echo "failed to configure the GitHub credential helper" >&2
         exit 1

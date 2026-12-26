@@ -85,6 +85,8 @@ export type SlackbotV2AppendMessagesRequest = {
 export type SlackbotV2AppendSteering = {
   status: 'delivered' | 'delivery_unknown' | 'no_active_execution' | 'not_delivered'
   execution_id?: string
+  /** An API client owns `execution_id`; Slack must not render its answer. */
+  started_by_api_client?: boolean
 }
 
 export type SlackbotV2CreateSessionRequest = {
@@ -184,6 +186,10 @@ export type SlackbotV2Options = {
   disableFiles?: boolean
   allowedExternalTeamIds?: readonly string[]
   apiKey?: string
+  /** Show turns that verified people start from an API client in their Slack thread. */
+  mirrorDelegatedTurns?: boolean
+  /** A ZDR enclave never mirrors turns, whatever the channel policy says. */
+  complianceZdrEnclave?: boolean
   apiUrl: string
   /** Enable Slack's Agent messaging experience. Must match the app manifest. */
   agentViewEnabled?: boolean
@@ -447,6 +453,8 @@ export type SlackbotV2PendingTurn = {
 }
 
 export type SlackbotV2RenderObligation = {
+  /** An API client's turn that api-rs announced. Its admission is rechecked on recovery. */
+  mirrored?: true
   afterEventId: number
   executionId: string
   message: SlackbotV2ApiMessage

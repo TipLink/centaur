@@ -221,6 +221,7 @@ pub enum Command {
     Interrupt {
         thread: ThreadRef,
         api_client_id: Option<String>,
+        requester: Option<String>,
         reply: oneshot::Sender<Result<Option<String>, ThreadError>>,
     },
     Page {
@@ -248,6 +249,8 @@ pub enum Command {
 pub struct ThreadStatus {
     pub running: Option<String>,
     pub queued: Vec<String>,
+    /// Whether an API client submitted the running turn.
+    pub started_by_api_client: bool,
 }
 
 #[derive(Debug)]
@@ -667,10 +670,11 @@ impl Brain {
             Command::Interrupt {
                 thread,
                 api_client_id,
+                requester,
                 reply,
             } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(thread)) => thread.interrupt(api_client_id).await,
+                    Ok(Some(thread)) => thread.interrupt(api_client_id, requester).await,
                     Ok(None) => Ok(None),
                     Err(error) => Err(error.into()),
                 };
@@ -682,6 +686,7 @@ impl Brain {
                     Ok(None) => Ok(ThreadStatus {
                         running: None,
                         queued: Vec::new(),
+                        started_by_api_client: false,
                     }),
                     Err(error) => Err(error.into()),
                 };
@@ -1528,6 +1533,19 @@ impl Thread {
                     "steer requester differs from running turn".into(),
                 ));
             }
+            // Waiting for children keeps the log running even when the root
+            // has no control. Nanocode cannot steer that turn or a cancelled
+            // one. Reject before persisting a tokenless standalone request.
+            if running.cancel_requested
+                || !active
+                    .inbox
+                    .agent()
+                    .turn_controls()
+                    .iter()
+                    .any(|(id, _)| id == &running.request_id)
+            {
+                return Err(ThreadError::Conflict("no running turn to steer".into()));
+            }
             Some(running.request_id)
         } else {
             None
@@ -1704,10 +1722,16 @@ impl Thread {
         let mut status = ThreadStatus {
             running: None,
             queued: Vec::new(),
+            started_by_api_client: false,
         };
         for record in pending {
             match record.state {
-                TurnState::Running => status.running = Some(record.request_id),
+                TurnState::Running => {
+                    let metadata: Value =
+                        serde_json::from_str(record.metadata.get()).unwrap_or_default();
+                    status.started_by_api_client = metadata["caller"]["ApiClient"].is_string();
+                    status.running = Some(record.request_id);
+                }
                 TurnState::Queued => status.queued.push(record.request_id),
                 _ => {}
             }
@@ -1718,11 +1742,25 @@ impl Thread {
     async fn interrupt(
         &self,
         api_client_id: Option<String>,
+        requester: Option<String>,
     ) -> Result<Option<String>, ThreadError> {
         let Some(turn) = self.log.running().await.map_err(ThreadError::Internal)? else {
             return Ok(None);
         };
-        if let Some(id) = api_client_id {
+        if let Some(requester) = requester {
+            let running = turn
+                .token
+                .as_ref()
+                .and_then(|token| token.requester.as_deref());
+            if !centaur_session_core::TurnCaller::may_interrupt(
+                running,
+                turn.caller.as_ref(),
+                &requester,
+                api_client_id.is_some(),
+            ) {
+                return Err(ThreadError::Forbidden);
+            }
+        } else if let Some(id) = api_client_id {
             if turn.caller != Some(centaur_session_core::TurnCaller::ApiClient(id.clone())) {
                 return Err(ThreadError::Forbidden);
             }
@@ -4081,7 +4119,7 @@ mod tests {
         check_steer_with_queued_turn(true);
     }
 
-    fn check_steer_with_queued_turn(queue_first: bool) {
+    fn with_steer_brain(test: impl AsyncFnOnce(Arc<Brain>, ThreadRef)) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (url, code_mode) = runtime.block_on(async {
             let (url, _) = crate::server::tests::model_server(None).await;
@@ -4113,6 +4151,74 @@ mod tests {
                 session_id: uuid::Uuid::now_v7().to_string(),
                 system_prompt: Some(String::new()),
             };
+            test(brain, root).await;
+        });
+    }
+
+    #[test]
+    fn a_steer_without_a_root_control_leaves_no_queued_turn() {
+        with_steer_brain(async |brain, root| {
+            let thread = brain
+                .thread(
+                    &root,
+                    Open::Create {
+                        model: None,
+                        thinking: None,
+                        as_of: None,
+                        questions_enabled: false,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            nanocode_executor::timeout(Duration::from_secs(5), async {
+                while thread.driving.load(Ordering::Acquire) {
+                    nanocode_executor::sleep(DRIVE_POLL).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Between the root pass and child completion the log is still
+            // running, but there is no root control for move_queued to steer.
+            thread
+                .log
+                .submit(&Submission {
+                    request_id: "parent".into(),
+                    prompt: Prompt::new("delegate"),
+                    hand: None,
+                    metadata: to_raw_value(&json!({"tool_token": {
+                        "requester":"prn_ada", "token":"test", "expires_at":i64::MAX
+                    }}))
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            thread.log.start("parent").await.unwrap().unwrap();
+            let result = brain
+                .submit(
+                    &root,
+                    "follow",
+                    &json!({"type":"user","message":{"content":[{"type":"text","text":"follow"}]}}),
+                    true,
+                    Some("prn_ada".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ThreadError::Conflict(ref message)) if message == "no running turn to steer"),
+                "{result:?}"
+            );
+            assert!(thread.log.turn("follow").await.unwrap().is_none());
+        });
+    }
+
+    fn check_steer_with_queued_turn(queue_first: bool) {
+        with_steer_brain(async |brain, root| {
             let submit = async |id: &str, text: &str, steer: bool| {
                 let input =
                     json!({"type":"user","message":{"content":[{"type":"text","text":text}]}});

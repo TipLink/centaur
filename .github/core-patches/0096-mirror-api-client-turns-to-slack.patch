@@ -1,0 +1,713 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 01864416..e16dffe6 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -24,7 +24,7 @@ use axum::{
+ };
+ use base64::{Engine as _, engine::general_purpose};
+ use centaur_console_db::{ApiClient, ApiClientPrincipal, decode_oid, oid};
+-use centaur_session_core::ThreadKey;
++use centaur_session_core::{SessionExecution, ThreadKey};
+ use futures_util::{Stream, StreamExt, stream};
+ use serde::Deserialize;
+ use serde_json::{Value, json};
+@@ -280,6 +280,95 @@ impl ApiClientContext {
+     }
+ }
+ 
++/// Optional one-way handoff to Slack ingress. Only the ingress writes to Slack.
++#[derive(Clone)]
++pub(crate) struct SlackMirror {
++    http: reqwest::Client,
++    url: reqwest::Url,
++    key: Arc<str>,
++}
++
++impl SlackMirror {
++    pub(crate) fn from_settings(setting: impl Fn(&str) -> Option<String>) -> Option<Self> {
++        let url = reqwest::Url::parse(setting("API_RS_SLACK_MIRROR_URL")?.trim()).ok()?;
++        let key = setting("SLACKBOT_API_KEY")?;
++        let key = key.trim();
++        if key.is_empty()
++            || !matches!(url.scheme(), "http" | "https")
++            || !url.username().is_empty()
++            || url.password().is_some()
++        {
++            return None;
++        }
++        let http = reqwest::Client::builder()
++            .timeout(Duration::from_secs(3))
++            .redirect(reqwest::redirect::Policy::none())
++            .build()
++            .ok()?;
++        Some(Self {
++            http,
++            url,
++            key: key.into(),
++        })
++    }
++
++    pub(crate) fn notify(
++        &self,
++        execution: &SessionExecution,
++        user: &DelegatedUser,
++        channel: &ChannelPrincipal,
++        preview: String,
++    ) {
++        let request = self
++            .http
++            .post(self.url.clone())
++            .bearer_auth(&*self.key)
++            .json(&json!({
++                "thread_key": execution.thread_key,
++                "execution_id": execution.execution_id,
++                "requester_principal_foreign_id": user.principal,
++                "requester_display_name": user.name,
++                "requester_slack_user_id": user.slack_in(Some(channel)).map(|(_, id)| id),
++                "prompt_preview": preview,
++            }));
++        tokio::spawn(async move {
++            if !request
++                .send()
++                .await
++                .is_ok_and(|response| response.status().is_success())
++            {
++                tracing::warn!("Slack ingress did not acknowledge the delegated turn");
++            }
++        });
++    }
++}
++
++/// Only the final user text, before the runtime adds thread history. Match the
++/// session list preview length and never fall back to raw input or file data.
++pub(crate) fn prompt_preview(lines: &[String]) -> String {
++    let Some(line) = lines
++        .last()
++        .and_then(|line| serde_json::from_str::<Value>(line).ok())
++        .filter(|line| line["type"] == "user")
++    else {
++        return String::new();
++    };
++    let content = &line["message"]["content"];
++    let text = content.as_str().or_else(|| {
++        content
++            .as_array()?
++            .iter()
++            .rev()
++            .find(|block| block["type"] == "text")?["text"]
++            .as_str()
++    });
++    let text = text.unwrap_or_default().trim();
++    if text.starts_with("# Requester Context") || text.starts_with("Slack requester identity") {
++        return String::new();
++    }
++    text.chars().take(240).collect()
++}
++
+ fn thread_key_prefix(client_id: &str) -> String {
+     format!("api:{client_id}:")
+ }
+@@ -813,6 +902,30 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn mirror_preview_only_uses_public_user_text() {
++        let line = |kind: &str, content: Value| {
++            json!({"type":kind,"message":{"content":content}, "metadata":{"text":"hidden"}})
++                .to_string()
++        };
++        let parts = json!([
++            {"type":"text","text":"# Requester Context"},
++            {"type":"text","text":"😃".repeat(241)},
++            {"type":"image","text":"hidden"}
++        ]);
++        assert_eq!(prompt_preview(&[line("user", parts)]), "😃".repeat(240));
++        assert_eq!(prompt_preview(&[line("assistant", json!("hidden"))]), "");
++        assert_eq!(
++            prompt_preview(&[line("user", json!([{"type":"file","text":"hidden"}]))]),
++            ""
++        );
++        assert_eq!(
++            prompt_preview(&[line("user", json!("# Requester Context private"))]),
++            ""
++        );
++        assert_eq!(prompt_preview(&["malformed".into()]), "");
++    }
++
+     #[test]
+     fn api_client_metadata_nests_caller_keys() {
+         assert_eq!(
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index cee942ee..b796819b 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -196,7 +196,14 @@ impl Fixture {
+         let record = |suffix: &'static str, reply: Value| {
+             let brain = brain.clone();
+             post(move |Json(body): Json<Value>| async move {
+-                brain.lock().unwrap().push((suffix.to_owned(), body));
++                let mut calls = brain.lock().unwrap();
++                let mut reply = reply;
++                if suffix == "turns" {
++                    reply["created"] = json!(!calls.iter().any(|(name, prior)| {
++                        name == suffix && prior["request_id"] == body["request_id"]
++                    }));
++                }
++                calls.push((suffix.to_owned(), body));
+                 Json(reply)
+             })
+         };
+@@ -1001,3 +1008,90 @@ async fn open_event_streams_end_with_the_persons_access() {
+     );
+     ended(open(&brief).await).await;
+ }
++
++#[tokio::test]
++async fn only_new_delegated_slack_turns_notify_the_mirror_without_waiting_for_it() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
++    let mirror = Router::new().route(
++        "/mirror",
++        post(
++            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
++                let slow = body["prompt_preview"] == "slow";
++                sent.send((headers, body)).unwrap();
++                if slow {
++                    std::future::pending().await
++                } else {
++                    StatusCode::SERVICE_UNAVAILABLE
++                }
++            },
++        ),
++    );
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let url = format!("http://{}/mirror", listener.local_addr().unwrap());
++    tokio::spawn(async move { axum::serve(listener, mirror).await.unwrap() });
++    let endpoint = ("API_RS_SLACK_MIRROR_URL", url.as_str());
++    let auth = ("SLACKBOT_API_KEY", "test-slackbot-key");
++    let path = f.slack("/execute");
++    let mut turn = execute();
++    turn["metadata"] = json!({"slack_user_id":f.grace.slack, "user_name":"Grace",
++        "requester_principal_foreign_id":f.grace.principal});
++    let f = f.with_admission(&[auth]);
++    f.as_person(&f.ada, &path, Some(&turn), OK).await;
++    let f = f.with_admission(&[endpoint]);
++    f.as_person(&f.ada, &path, Some(&turn), OK).await;
++    let policy = json!({&f.channel:{"team_id":TEAM,"allowed_user_ids":[f.ada.slack]}}).to_string();
++    let f = f.with_admission(&[
++        endpoint,
++        auth,
++        ("COMPLIANCE_ZDR_ENCLAVE", "true"),
++        ("API_RS_CHANNEL_USER_POLICY", &policy),
++    ]);
++    f.as_person(&f.ada, &path, Some(&turn), OK).await;
++    let f = f.with_admission(&[endpoint, auth]);
++    f.send(&path, &f.machine.1, &[], Some(&turn), OK).await;
++    f.send(&path, "test-slackbot-key", &[], Some(&execute()), OK)
++        .await;
++    let create = json!({"harness_type":"nanocode"});
++    f.as_person(&f.ada, &f.native("own", ""), Some(&create), OK)
++        .await;
++    f.as_person(&f.ada, &f.native("own", "/execute"), Some(&turn), OK)
++        .await;
++
++    turn["idempotency_key"] = json!("once");
++    let started = f.as_person(&f.ada, &path, Some(&turn), OK).await;
++    let wait = Duration::from_secs(2);
++    let (headers, body) = tokio::time::timeout(wait, received.recv())
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-slackbot-key");
++    assert_eq!(
++        body,
++        json!({
++            "thread_key": f.slack_key, "execution_id": started["execution_id"],
++            "requester_principal_foreign_id": f.ada.principal,
++            "requester_display_name": "Ada", "requester_slack_user_id": f.ada.slack,
++            "prompt_preview": "hi",
++        })
++    );
++    let replay = f.as_person(&f.ada, &path, Some(&turn), OK).await;
++    assert_eq!(replay["created"], false);
++    let line = json!({"type":"user","message":{"content":"slow"}});
++    let slow = json!({"input_lines":[line.to_string()]});
++    tokio::time::timeout(wait, f.as_person(&f.ada, &path, Some(&slow), OK))
++        .await
++        .unwrap();
++    let (_, body) = tokio::time::timeout(wait, received.recv())
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(body["prompt_preview"], "slow");
++    assert!(
++        tokio::time::timeout(Duration::from_millis(150), received.recv())
++            .await
++            .is_err()
++    );
++}
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 0c69e553..9ddb24b2 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -45,7 +45,7 @@ use crate::{
+     ApiError,
+     api_clients::{
+         ApiClientContext, ChannelPrincipal, api_client_read_access_ended, end_events_when,
+-        issue_api_client_token, select_principal,
++        issue_api_client_token, prompt_preview, select_principal,
+     },
+     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
+     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
+@@ -1111,12 +1111,24 @@ async fn execute_session(
+     if let Some(fields) = &mut metadata {
+         sanitize_requester_metadata(caller.class(), fields);
+     }
+-    if let Some(Extension(client)) = api_client {
++    if let Some(client) = api_client.as_deref() {
+         metadata = Some(client.metadata(channel.as_deref(), metadata));
+     }
+     SessionTarget::from_thread_key(&thread_key)
+         .admit(&state, &caller, &thread_key, metadata.as_ref())
+         .await?;
++    // Both extensions come from authentication. Never infer delegation or
++    // a channel grant from caller-supplied metadata.
++    let mirror = match (
++        &state.session_admission().slack_mirror,
++        api_client.as_deref().and_then(ApiClientContext::user),
++        channel.as_deref(),
++    ) {
++        (Some(target), Some(user), Some(channel)) if thread_key.as_str().starts_with("slack:") => {
++            Some((target, user, channel, prompt_preview(&request.input_lines)))
++        }
++        _ => None,
++    };
+     let enqueued = runtime
+         .enqueue_session_execution_request(
+             &thread_key,
+@@ -1130,6 +1142,11 @@ async fn execute_session(
+         )
+         .await?;
+     let execution = enqueued.execution;
++    if enqueued.created
++        && let Some((target, user, channel, preview)) = mirror
++    {
++        target.notify(&execution, user, channel, preview);
++    }
+     let model = execution
+         .metadata
+         .get("model")
+diff --git a/crates/centaur-api-server/src/session_admission.rs b/crates/centaur-api-server/src/session_admission.rs
+index a992852a..db0b93aa 100644
+--- a/crates/centaur-api-server/src/session_admission.rs
++++ b/crates/centaur-api-server/src/session_admission.rs
+@@ -10,13 +10,14 @@ use centaur_console_db::validation::rules::matches;
+ use serde::Deserialize;
+ use serde_json::Value;
+ 
+-use crate::ApiError;
++use crate::{ApiError, api_clients::SlackMirror};
+ 
+ #[derive(Clone, Default)]
+ pub struct SessionAdmission {
+     channels: BTreeMap<String, ChannelRule>,
+     zdr_enclave: bool,
+     files_disabled: bool,
++    pub(crate) slack_mirror: Option<SlackMirror>,
+ }
+ 
+ #[derive(Clone, Deserialize)]
+@@ -34,13 +35,19 @@ impl SessionAdmission {
+     pub(crate) fn from_settings(setting: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+         let policy = setting("API_RS_CHANNEL_USER_POLICY")
+             .or_else(|| setting("SLACKBOTV2_CHANNEL_USER_POLICY"));
++        let zdr_enclave = flag(&setting, "COMPLIANCE_ZDR_ENCLAVE")?;
+         Ok(Self {
+             channels: policy
+                 .as_deref()
+                 .map(parse_policy)
+                 .transpose()?
+                 .unwrap_or_default(),
+-            zdr_enclave: flag(&setting, "COMPLIANCE_ZDR_ENCLAVE")?,
++            zdr_enclave,
++            slack_mirror: if zdr_enclave {
++                None
++            } else {
++                SlackMirror::from_settings(&setting)
++            },
+             files_disabled: flag(&setting, "API_RS_DISABLE_FILES")?
+                 || flag(&setting, "SLACKBOTV2_DISABLE_FILES")?,
+         })
+diff --git a/services/slackbotv2/src/delegated-mirror.ts b/services/slackbotv2/src/delegated-mirror.ts
+new file mode 100644
+index 00000000..24dbb406
+--- /dev/null
++++ b/services/slackbotv2/src/delegated-mirror.ts
+@@ -0,0 +1,83 @@
++import { timingSafeEqual } from 'node:crypto'
++import { assertSlackOk, callSlackApi } from '@chat-adapter/slack/api'
++import type { StateAdapter } from 'chat'
++import { z } from 'zod'
++import { channelUserAllowed, complianceActorAllowed } from './channel-user-policy'
++import { escapeSlackMrkdwn } from './response-context'
++import { withSlackApiTimeout } from './session-api'
++import { isSystemSlackUserId } from './slack-events'
++import type { SlackbotV2Options, SlackbotV2RenderObligation } from './types'
++import { traceWarn } from './utils'
++
++const notification = z.object({
++  thread_key: z.string(),
++  execution_id: z.string().regex(/^exe_[a-f0-9]{32}$/),
++  requester_principal_foreign_id: z.string().regex(/^prn_[A-Za-z0-9]{8,}$/),
++  requester_slack_user_id: z.string().regex(/^[UW][A-Z0-9]+$/).nullable(),
++  requester_display_name: z.string().nullable(),
++  prompt_preview: z.string()
++})
++
++const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000
++
++// api-rs verifies the person and channel grant. Recheck local admission on
++// both ingress and restart. Only the default bot's public threads qualify, and
++// a mirror has no signed Slack event to prove who owns a fixed-owner thread.
++export function mirrorAllowed(threadId: string, user: string, options: SlackbotV2Options): boolean {
++  const channel = /^slack:(C[A-Z0-9]+):\d+\.\d+$/.exec(threadId)?.[1]
++  const team = options.slackHomeTeamId
++  return !!options.mirrorDelegatedTurns && !options.complianceZdrEnclave && !options.botSlug
++    && !!team && !!channel && !isSystemSlackUserId(user) && user !== options.botUserId
++    && channelUserAllowed(options.channelUserPolicy, channel, team, user)
++    && complianceActorAllowed(options, { channel, team, user })
++    && !(options.threadAdmissionUrl && Object.hasOwn(options.channelUserPolicy ?? {}, channel))
++}
++
++export async function delegatedMirror(
++  request: Request, options: SlackbotV2Options
++): Promise<Response | SlackbotV2RenderObligation> {
++  const supplied = Buffer.from(request.headers.get('authorization') ?? '')
++  const expected = Buffer.from(`Bearer ${options.apiKey}`)
++  if (!options.apiKey || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
++    return new Response(null, { status: 401 })
++  }
++  const parsed = notification.safeParse(await request.json().catch(() => null))
++  if (!parsed.success) return new Response(null, { status: 400 })
++  const data = parsed.data
++  const userId = data.requester_slack_user_id ?? ''
++  if (!mirrorAllowed(data.thread_key, userId, options)) return new Response(null, { status: 403 })
++  const name = data.requester_display_name?.trim() || userId || data.requester_principal_foreign_id
++  return {
++    executionId: data.execution_id, afterEventId: 0, mirrored: true,
++    message: {
++      threadId: data.thread_key, teamId: options.slackHomeTeamId!, timestamp: new Date().toISOString(),
++      id: data.execution_id, raw: {}, isMention: false, attachments: [], text: data.prompt_preview,
++      author: { userId, userName: name, fullName: name, isBot: false, isMe: false }
++    }
++  }
++}
++
++export function mirrorReceipt(executionId: string): string {
++  return `slackbotv2:mirror:${executionId}`
++}
++
++export async function postMirrorHeader(
++  { executionId, message }: SlackbotV2RenderObligation, state: StateAdapter, options: SlackbotV2Options
++): Promise<void> {
++  // Recovery and duplicate notifications must never repost the attribution,
++  // even after a Slack timeout.
++  if (!await state.setIfNotExists(mirrorReceipt(executionId), true, RECEIPT_TTL_MS)) return
++  const [, channel, thread_ts] = message.threadId.split(':')
++  // Escaping keeps `<!channel>` and `<@U…>` literal. `parse: none` does the same for `@here`.
++  const text = escapeSlackMrkdwn(`${message.author.fullName} via Magnify: ${message.text}`)
++    .replace(/\s+/g, ' ').trim()
++  try {
++    assertSlackOk('chat.postMessage', await withSlackApiTimeout(options, 'mirror attribution', () =>
++      callSlackApi('chat.postMessage', {
++        channel, thread_ts, text, mrkdwn: false, parse: 'none', unfurl_links: false, unfurl_media: false
++      }, { token: options.botToken, apiUrl: options.slackApiUrl, fetch: options.fetch as typeof fetch | undefined })
++    ))
++  } catch {
++    traceWarn(options, 'slackbotv2_mirror_header_failed', undefined, { execution_id: executionId })
++  }
++}
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 547c923d..ab474991 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -1,3 +1,4 @@
++import { delegatedMirror, mirrorAllowed, mirrorReceipt, postMirrorHeader } from './delegated-mirror'
+ import { admitSlackThread } from './thread-admission'
+ import { complianceActorAllowed } from './channel-user-policy'
+ import { AsyncLocalStorage } from 'node:async_hooks'
+@@ -897,6 +898,32 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+   app.post('/api/slack/options', handleSlackWebhook)
+   app.post('/api/slack/commands', handleSlackWebhook)
+ 
++  if (options.mirrorDelegatedTurns) app.post('/api/internal/slack/mirror', async c => {
++    const mirror = await delegatedMirror(c.req.raw, options)
++    if (mirror instanceof Response) return mirror
++    await stateConnected
++    await chat.initialize()
++    const thread = chat.thread(mirror.message.threadId)
++    const claim = await claimThreadTurn(thread, state)
++    if (!claim) return c.body(null, 409)
++    try {
++      const current = await thread.state
++      if (current?.renderObligation?.executionId === mirror.executionId
++        || await state.get(mirrorReceipt(mirror.executionId))) return c.body(null, 204)
++      if (!claim.claimed || current?.activeExecution || current?.renderObligation) return c.body(null, 409)
++      await thread.setState({
++        activeExecution: true, activeTurnMessageId: mirror.message.id, renderObligation: mirror
++      })
++      await indexRenderObligation(state, { threadId: thread.id, options })
++      requestContext.run({ waitUntil: background.track }, () =>
++        background.track(recoverRenderObligationsWithRetry(thread, { options, state, steeringReactions }))
++      )
++      return c.body(null, 202)
++    } finally {
++      await claim.release()
++    }
++  })
++
+   if (options.recoverRenderObligationsOnStart !== false) {
+     // Startup recovery can render and advance a queue without a webhook.
+     requestContext.run({ waitUntil: background.track }, () =>
+@@ -3941,7 +3968,9 @@ async function recoverRenderObligations(
+       activeObligationCount += 1
+ 
+       const obligationAgeMs = renderObligationAgeMs(obligation)
+-      if (obligationAgeMs !== undefined && obligationAgeMs > maxObligationAgeMs) {
++      const deniedMirror = obligation.mirrored
++        && !mirrorAllowed(thread.id, obligation.message.author.userId, options)
++      if (deniedMirror || (obligationAgeMs !== undefined && obligationAgeMs > maxObligationAgeMs)) {
+         staleSkippedCount += 1
+         recordRecoveryThreadEvent('stale_skipped')
+         traceLog(options, 'slackbotv2_render_recovery_stale_obligation_skipped', undefined, {
+@@ -4107,6 +4136,7 @@ async function recoverRenderObligation(
+   // A live renderer may have finished after the sweep read its obligation
+   // and before this attempt acquired the lease.
+   if ((await thread.state)?.renderObligation?.executionId !== obligation.executionId) return false
++  if (obligation.mirrored) await postMirrorHeader(obligation, runner.state, options)
+   const trace: SlackbotV2Trace = {
+     includeContext: false,
+     messageId: obligation.message.id,
+@@ -4562,7 +4592,8 @@ async function renderRecoveredExecutionStream(
+ ): Promise<{ diverged: boolean; messageId?: string }> {
+   stream = withPromptSuggestions(stream, thread.id, message.id, executionId, options, backgroundWaitUntil)
+   const promptText = slackMessagePromptText(message)
+-  if (isPlainTextOnlyRequest(promptText)) {
++  // Channel streams require a Slack recipient. Unlinked Console users get the final answer.
++  if (!message.author.userId || isPlainTextOnlyRequest(promptText)) {
+     await renderPlainTextExecutionStream(thread, stream, message, options, trace)
+     return { diverged: false }
+   }
+diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
+index 8592594a..737ade57 100644
+--- a/services/slackbotv2/src/response-context.ts
++++ b/services/slackbotv2/src/response-context.ts
+@@ -141,7 +141,7 @@ const BAKED_DEFAULT_SERVICE_TIERS: Record<string, string | undefined> = {
+ }
+ 
+ /** Slack mrkdwn requires `&`, `<`, `>` to be escaped in free text. */
+-function escapeSlackMrkdwn(text: string): string {
++export function escapeSlackMrkdwn(text: string): string {
+   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+ }
+ 
+diff --git a/services/slackbotv2/src/server.ts b/services/slackbotv2/src/server.ts
+index d20a004e..903e6dbe 100644
+--- a/services/slackbotv2/src/server.ts
++++ b/services/slackbotv2/src/server.ts
+@@ -79,6 +79,8 @@ const options: SlackbotV2Options = {
+   agentViewEnabled: booleanEnv('SLACKBOTV2_AGENT_VIEW_ENABLED', false),
+   promptSuggestionsEnabled: booleanEnv('SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED', false),
+   apiKey: optionalEnv('SLACKBOT_API_KEY'),
++  mirrorDelegatedTurns: booleanEnv('SLACKBOTV2_MIRROR_DELEGATED_TURNS', false),
++  complianceZdrEnclave: booleanEnv('COMPLIANCE_ZDR_ENCLAVE', false),
+   assistantStatus: optionalEnv('SLACKBOTV2_ASSISTANT_STATUS'),
+   activitySummaryStatusEnabled: booleanEnv('SLACKBOTV2_ACTIVITY_SUMMARY_STATUS_ENABLED', false),
+   autoJoinCreatedChannels: booleanEnv('SLACKBOTV2_AUTO_JOIN_CREATED_CHANNELS', false),
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index 7b5cc74b..db6ef969 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -187,6 +187,10 @@ export type SlackbotV2Options = {
+   disableFiles?: boolean
+   allowedExternalTeamIds?: readonly string[]
+   apiKey?: string
++  /** Show turns that verified people start from an API client in their Slack thread. */
++  mirrorDelegatedTurns?: boolean
++  /** A ZDR enclave never mirrors turns, whatever the channel policy says. */
++  complianceZdrEnclave?: boolean
+   apiUrl: string
+   /** Enable Slack's Agent messaging experience. Must match the app manifest. */
+   agentViewEnabled?: boolean
+@@ -448,6 +452,8 @@ export type SlackbotV2PendingTurn = {
+ }
+ 
+ export type SlackbotV2RenderObligation = {
++  /** An API client's turn that api-rs announced. Its admission is rechecked on recovery. */
++  mirrored?: true
+   afterEventId: number
+   executionId: string
+   message: SlackbotV2ApiMessage
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 9107747f..3319bbbb 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -3836,6 +3836,146 @@ describe('slackbotv2', () => {
+     )).toHaveLength(1)
+   })
+ 
++  describe('delegated Slack mirror', () => {
++    const enabled = { mirrorDelegatedTurns: true, slackHomeTeamId: TEAM_ID }
++    const executionId = 'exe_0123456789abcdef0123456789abcdef'
++    const notify = (key: string, auth = 'Bearer slackbotv2-api-key', fields = {}) =>
++      bot.app.request('/api/internal/slack/mirror', {
++        method: 'POST',
++        headers: auth ? { authorization: auth } : {},
++        body: JSON.stringify({
++          execution_id: executionId, thread_key: key, requester_principal_foreign_id: 'prn_aBcDeF12',
++          requester_slack_user_id: USER_ID, requester_display_name: 'Test User',
++          prompt_preview: 'How far along are we?', ...fields
++        })
++      })
++
++    it('claims and streams one answer across redeliveries', async () => {
++      const state = createMemoryState()
++      bot = createTestBot({ ...enabled, state })
++      const parent = await postUserMessage('Existing thread')
++      const key = threadKey(parent.ts)
++      const responses = await Promise.all([notify(key), notify(key)])
++      expect(responses.every(r => r.ok)).toBe(true)
++      await waitFor(() => codexApi.eventRequests.length === 1)
++      expect(await state.get(`thread-state:${key}`)).toMatchObject({
++        activeExecution: true, renderObligation: { executionId, afterEventId: 0 }
++      })
++      expect(await state.getList('slackbotv2:render:index')).toContain(key)
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Mirrored answer.'), executionId)
++      expect(await bot.drain(3000)).toBe(0)
++      expect(await state.get(`thread-state:${key}`)).toMatchObject({ renderObligation: null })
++      bot = createTestBot({ ...enabled, state })
++      expect((await notify(key)).ok).toBe(true)
++      expect(await bot.drain(3000)).toBe(0)
++      expect(codexApi.eventRequests).toEqual([{ afterEventId: 0, executionId, threadKey: key }])
++      expect(codexApi.executes).toHaveLength(0)
++      expect(slackApi.calls.filter(call => call.method === 'chat.startStream')).toHaveLength(1)
++      const text = await threadText(parent.ts)
++      expect(text.match(/Test User/g)).toHaveLength(1)
++      expect(text).toContain('How far along are we?')
++      expect(text.match(/Mirrored answer/g)).toHaveLength(1)
++    })
++
++    it('keeps an existing render and rechecks policy before recovering a delegated one', async () => {
++      const state = createMemoryState()
++      await state.connect()
++      const key = threadKey('1700000000.000001')
++      const message = apiMessageFromSlackEvent({ isMention: true, text: 'hello', threadId: key, ts: '1.1' })
++      const owner = { afterEventId: 0, executionId: 'exe-owner', message }
++      await state.set(`thread-state:${key}`, { activeExecution: true, renderObligation: owner })
++      bot = createTestBot({ ...enabled, state, recoverRenderObligationsOnStart: false })
++      expect((await notify(key)).status).toBe(409)
++      expect(await state.get(`thread-state:${key}`)).toMatchObject({ renderObligation: owner })
++      await state.set(`thread-state:${key}`, {
++        activeExecution: true, renderObligation: { ...owner, executionId, mirrored: true }
++      })
++      await state.appendToList('slackbotv2:render:index', key)
++      bot = createTestBot({ ...enabled, state, complianceZdrEnclave: true })
++      expect(await bot.drain(3000)).toBe(0)
++      expect(await state.get(`thread-state:${key}`)).toMatchObject({ activeExecution: false, renderObligation: null })
++      expect(codexApi.eventRequests).toHaveLength(0)
++      expect(slackApi.calls).toHaveLength(0)
++    })
++
++    it('delivers the final answer without impersonating an unlinked Slack recipient', async () => {
++      const parent = await postUserMessage('Existing thread')
++      const key = threadKey(parent.ts)
++      bot = createTestBot(enabled)
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Unlinked answer.'), executionId)
++      expect((await notify(key, undefined, { requester_slack_user_id: null })).ok).toBe(true)
++      expect(await bot.drain(3000)).toBe(0)
++      expect(slackApi.calls.some(call => call.method === 'chat.startStream')).toBe(false)
++      expect(await threadText(parent.ts)).toContain('Unlinked answer.')
++    })
++
++    it('quotes the person without pinging anyone', async () => {
++      const posts: Record<string, unknown>[] = []
++      bot = createTestBot({ ...enabled, fetch: async (input, init) => {
++        if (String(input).endsWith('/chat.postMessage')) posts.push(await requestBody(new Request(input, init)))
++        return fetch(input, init)
++      } })
++      const parent = await postUserMessage('Existing thread')
++      const key = threadKey(parent.ts)
++      codexApi.emitOutputLines(key, sampleCodexOutputLines('Done.'), executionId)
++      expect((await notify(key, undefined, {
++        requester_display_name: 'Ada <!here>', prompt_preview: `<!channel> @everyone\n<@${USER_B_ID}> & go`
++      })).ok).toBe(true)
++      expect(await bot.drain(3000)).toBe(0)
++      expect(posts[0]).toMatchObject({
++        channel: CHANNEL_ID, thread_ts: parent.ts, parse: 'none',
++        text: `Ada &lt;!here&gt; via Magnify: &lt;!channel&gt; @everyone &lt;@${USER_B_ID}&gt; &amp; go`
++      })
++    })
++
++    it.each(['delivered', 'not_delivered'] as const)(
++      'finishes a claimed mirror when its owner writes from Slack (steer %s)', async status => {
++        const state = createMemoryState()
++        bot = createTestBot({ ...enabled, state })
++        const parent = await postUserMessage('Existing thread')
++        const key = threadKey(parent.ts)
++        expect((await notify(key)).ok).toBe(true)
++        await waitFor(() => codexApi.eventRequests.length === 1)
++        codexApi.nextAppendSteering = { status, execution_id: executionId, started_by_api_client: true }
++        const steer = await sendMessage(`<@${BOT_USER_ID}> also check costs`, { threadTs: parent.ts })
++        await steer.finished()
++        expect(await state.get(`thread-state:${key}`)).toMatchObject({ renderObligation: { executionId } })
++        codexApi.emitOutputLines(key, sampleCodexOutputLines('Mirrored answer.'), executionId)
++        await waitFor(async () => (await threadText(parent.ts)).includes('Mirrored answer.'), 3000)
++        expect((await threadText(parent.ts)).split('Mirrored answer.')).toHaveLength(2)
++        expect(codexApi.eventRequests.filter(request => request.executionId === executionId)).toHaveLength(1)
++        expect(await bot.drain(5000)).toBe(0)
++        // An undelivered steer waits for the mirror and then gets its own turn.
++        expect(codexApi.executes).toHaveLength(status === 'delivered' ? 0 : 1)
++      }
++    )
++
++    it('requires opt-in, shared internal auth, a public home channel and an admitted actor', async () => {
++      const key = threadKey('1700000000.000001')
++      expect((await notify(key)).status).toBe(404)
++      bot = createTestBot(enabled)
++      expect((await notify(key, '')).status).toBe(401)
++      expect((await notify(key, 'Bearer wrong')).status).toBe(401)
++      for (const other of [`slack:${TEAM_ID}:C1:1.2`, 'slack:bot:helper:C1:1.2', 'api:acl_1:chat']) {
++        expect((await notify(other)).status).toBe(403)
++      }
++      expect((await notify('slack:D1:1.2')).status).toBe(403)
++      expect((await notify(key, undefined, { requester_principal_foreign_id: '' })).status).toBe(400)
++      bot = createTestBot({ ...enabled, apiKey: undefined })
++      expect((await notify(key)).status).toBe(401)
++      bot = createTestBot({ ...enabled, complianceZdrEnclave: true })
++      expect((await notify(key)).status).toBe(403)
++      const policy = { [CHANNEL_ID]: { team_id: TEAM_ID, allowed_user_ids: [USER_B_ID] } }
++      bot = createTestBot({ ...enabled, channelUserPolicy: policy, failClosedChannels: true })
++      expect((await notify(key)).status).toBe(403)
++      expect((await notify('slack:COTHER:1.2')).status).toBe(403)
++      bot = createTestBot({ ...enabled, channelUserPolicy: policy, threadAdmissionUrl: 'https://owner.test' })
++      expect((await notify(key, undefined, { requester_slack_user_id: USER_B_ID })).status).toBe(403)
++      expect(codexApi.eventRequests).toHaveLength(0)
++      expect(slackApi.calls).toHaveLength(0)
++    })
++  })
++
+   it('recovers the final answer when thread state already advanced past the terminal event', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+@@ -5833,7 +5973,7 @@ describe('slackbotv2', () => {
+     'never renders an active API client turn when a mention encounters %s', async outcome => {
+       const state = createMemoryState()
+       let attempts = 0
+-      bot = createTestBot({ handoffRetryDelaysMs: [100], state, fetch: async (input, init) => {
++      bot = createTestBot({ mirrorDelegatedTurns: true, handoffRetryDelaysMs: [100], state, fetch: async (input, init) => {
+         // The API client's turn stays active for the first two execute attempts.
+         if (String(input).endsWith('/execute') && ++attempts <= 2 && outcome === 'conflict') {
+           return Response.json(

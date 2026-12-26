@@ -24,7 +24,9 @@ actors AS MATERIALIZED (
         OR (s.thread_key ~ '^slack:C[A-Z0-9]+:[0-9]+\.[0-9]+$' AND (($1->s.iron_control_principal)->>'teamless')::boolean))
     UNION ALL
     SELECT thread_key,title,harness_type,created_at,updated_at,
-           coalesce(metadata->'client_metadata',metadata),NULL
+           -- A verified person's identity is ours, not the client's.
+           CASE WHEN metadata ? 'requester_principal_foreign_id' THEN metadata
+                ELSE coalesce(metadata->'client_metadata',metadata) END,NULL
     FROM sessions WHERE $4 <> 'all_active'
       -- Give the primary key an index range even with a parameterized prefix.
       AND thread_key >= 'api:' AND thread_key < 'apj'

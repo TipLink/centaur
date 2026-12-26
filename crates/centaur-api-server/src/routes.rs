@@ -22,7 +22,7 @@ use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{ChatDestination, MessageRole, ThreadKey};
 use centaur_session_runtime::{
     CreateOrGetSessionOutcome, ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection,
-    SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
+    SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError, UserInputError,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -44,14 +44,15 @@ use tracing::Span;
 use crate::{
     ApiError,
     api_clients::{
-        ApiClientContext, ChannelPrincipal, api_client_metadata, api_client_read_access_ended,
-        end_events_when, issue_api_client_token, select_principal,
+        ApiClientContext, ChannelPrincipal, api_client_read_access_ended, end_events_when,
+        issue_api_client_token, prompt_preview, select_principal,
     },
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
     hands::{create_hand_lease, touch_hand_lease},
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
+    session_admission::SessionAdmission,
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
     types::{
@@ -62,6 +63,7 @@ use crate::{
         LinearThreadContext, ListWorkflowRunsQuery, OnHarnessConflict, SessionContextResponse,
         SessionSseEvent, SlackThreadContext, stream_error_sse,
     },
+    user_assertion::UserAssertions,
 };
 
 #[derive(Clone)]
@@ -82,6 +84,9 @@ pub struct AppState {
     /// with the rest of the runtime, so routes can be mounted before it is
     /// ready.
     hands_enabled: bool,
+    /// Verifies the person an API client acts for. Disabled by default.
+    user_assertions: UserAssertions,
+    session_admission: SessionAdmission,
 }
 
 #[derive(Clone)]
@@ -102,7 +107,29 @@ impl AppState {
             console_write_db: None,
             console_session: None,
             hands_enabled: false,
+            user_assertions: UserAssertions::default(),
+            session_admission: SessionAdmission::default(),
         }
+    }
+
+    /// Lets allowlisted API clients act for a verified person.
+    pub fn with_user_assertions(mut self, assertions: UserAssertions) -> Self {
+        self.user_assertions = assertions;
+        self
+    }
+
+    pub(crate) fn user_assertions(&self) -> &UserAssertions {
+        &self.user_assertions
+    }
+
+    /// Applies the deployment's channel, enclave, and file rules.
+    pub fn with_session_admission(mut self, admission: SessionAdmission) -> Self {
+        self.session_admission = admission;
+        self
+    }
+
+    pub(crate) fn session_admission(&self) -> &SessionAdmission {
+        &self.session_admission
     }
 
     /// Mount the hand lease routes. They answer once the runtime, with its
@@ -567,7 +594,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// Channel grants do not delegate sandbox management or user-input routes.
+/// Channel grants do not delegate sandbox management. They delegate user-input
+/// routes only to a verified person, who reaches just their own questions.
 pub(crate) async fn authorize_api_client_session(
     state: &AppState,
     client: &ApiClientContext,
@@ -581,6 +609,9 @@ pub(crate) async fn authorize_api_client_session(
     }
     let key = thread_key.ok_or_else(denied)?;
     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
+        if !state.session_admission().native_sessions_allowed() {
+            return Err(denied());
+        }
         let create = route == "/api/session/{thread_key}" && method == Method::POST;
         return match state.runtime()?.session(key).await {
             Ok(session) => {
@@ -589,6 +620,10 @@ pub(crate) async fn authorize_api_client_session(
                         "the session has no principal attached to this API client".to_owned(),
                     ));
                 };
+                // A verified person reaches only sessions bound to them.
+                if let Some(user) = client.user() {
+                    return user.owns(bound).then_some(None).ok_or_else(denied);
+                }
                 let attached = client.principals(&state.console_db()?).await?;
                 select_principal(&attached, None, Some(bound))?;
                 Ok(None)
@@ -606,6 +641,12 @@ pub(crate) async fn authorize_api_client_session(
         | "/api/session/{thread_key}/interrupt"
         | "/api/session/{thread_key}/transcript"
         | "/api/session/{thread_key}/events" => {
+            client.channel_principal(state, key).await.map(Some)
+        }
+        "/api/session/{thread_key}/user-input"
+        | "/api/session/{thread_key}/user-input/{request_id}"
+            if client.user().is_some() =>
+        {
             client.channel_principal(state, key).await.map(Some)
         }
         _ => Err(denied()),
@@ -750,20 +791,33 @@ async fn create_or_get_session(
                         .to_owned(),
                 ));
             }
-            let bound = match runtime.session(&thread_key).await {
-                Ok(session) => session.iron_control_principal,
-                Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
-                Err(error) => return Err(error.into()),
+            let principal = if let Some(user) = client.user() {
+                // The guard checked an existing binding. A new session takes theirs.
+                if request
+                    .principal
+                    .as_deref()
+                    .is_some_and(|p| !user.owns(p.trim()))
+                {
+                    return Err(ApiError::Forbidden(
+                        "principal is not the verified user".to_owned(),
+                    ));
+                }
+                user.principal.clone()
+            } else {
+                let bound = match runtime.session(&thread_key).await {
+                    Ok(session) => session.iron_control_principal,
+                    Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let attached = client.principals(&state.console_db()?).await?;
+                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?
             };
-            let attached = client.principals(&state.console_db()?).await?;
-            let principal =
-                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
             runtime
                 .create_or_get_session_with_principal_and_as_of(
                     &thread_key,
                     harness,
                     request.persona_id.as_deref(),
-                    Some(api_client_metadata(client.client_id(), request.metadata)),
+                    Some(client.metadata(None, request.metadata)),
                     on_harness_conflict,
                     Some(&principal),
                     as_of.as_deref(),
@@ -997,20 +1051,25 @@ async fn get_session_context(
 async fn append_messages(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
     Json(mut request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
+    let delegate = api_client
+        .as_deref()
+        .filter(|client| client.user().is_some() || thread_key.as_str().starts_with("slack:"));
     for message in &mut request.messages {
+        state.session_admission().check_parts(&message.parts)?;
         if caller.class() == CallerClass::ApiClient && message.role != MessageRole::User {
             return Err(ApiError::Forbidden(
                 "API clients may only append user messages".into(),
             ));
         }
-        if caller.class() == CallerClass::ApiClient && thread_key.as_str().starts_with("slack:") {
-            message.metadata =
-                api_client_metadata(caller.identity(), Some(message.metadata.take()));
+        if let Some(client) = delegate {
+            message.metadata = client.metadata(channel.as_deref(), Some(message.metadata.take()));
         } else {
             sanitize_requester_metadata(caller.class(), &mut message.metadata);
             if caller.class() == CallerClass::ApiClient
@@ -1035,21 +1094,37 @@ async fn execute_session(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<ExecuteSessionRequest>,
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
+    state
+        .session_admission()
+        .check_input_lines(&request.input_lines)?;
     let mut metadata = request.metadata;
     if let Some(fields) = &mut metadata {
         sanitize_requester_metadata(caller.class(), fields);
     }
-    if let Some(Extension(client)) = api_client {
-        metadata = Some(api_client_metadata(client.client_id(), metadata));
+    if let Some(client) = api_client.as_deref() {
+        metadata = Some(client.metadata(channel.as_deref(), metadata));
     }
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
+    // Both extensions come from authentication. Never infer delegation or
+    // a channel grant from caller-supplied metadata.
+    let mirror = match (
+        &state.session_admission().slack_mirror,
+        api_client.as_deref().and_then(ApiClientContext::user),
+        channel.as_deref(),
+    ) {
+        (Some(target), Some(user), Some(channel)) if thread_key.as_str().starts_with("slack:") => {
+            Some((target, user, channel, prompt_preview(&request.input_lines)))
+        }
+        _ => None,
+    };
     let enqueued = runtime
         .enqueue_session_execution_request(
             &thread_key,
@@ -1063,6 +1138,11 @@ async fn execute_session(
         )
         .await?;
     let execution = enqueued.execution;
+    if enqueued.created
+        && let Some((target, user, channel, preview)) = mirror
+    {
+        target.notify(&execution, user, channel, preview);
+    }
     let model = execution
         .metadata
         .get("model")
@@ -1259,6 +1339,8 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) 
 async fn interrupt_session_execution(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<InterruptSessionExecutionRequest>,
 ) -> Result<Json<InterruptSessionExecutionResponse>, ApiError> {
@@ -1273,9 +1355,20 @@ async fn interrupt_session_execution(
     let client = (caller.class() == CallerClass::ApiClient
         && thread_key.as_str().starts_with("slack:"))
     .then(|| caller.identity());
+    // Who is asking: a verified person, or the chat user ingress names.
+    let requester = match (&api_client, caller.class()) {
+        (Some(Extension(client)), _) => (channel.is_some() && client.user().is_some())
+            .then(|| client.metadata(channel.as_deref(), None)),
+        (None, CallerClass::Ingress) => {
+            let mut metadata = request.metadata.unwrap_or_else(|| json!({}));
+            sanitize_requester_metadata(caller.class(), &mut metadata);
+            Some(metadata)
+        }
+        _ => None,
+    };
     let outcome = state
         .runtime()?
-        .interrupt_active_execution(&thread_key, reason, client)
+        .interrupt_active_execution(&thread_key, reason, client, requester.as_ref())
         .await?;
     Ok(Json(InterruptSessionExecutionResponse {
         ok: true,
@@ -1287,31 +1380,48 @@ async fn interrupt_session_execution(
 
 async fn list_user_input_requests(
     State(state): State<AppState>,
+    api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    Ok(Json(
-        json!({"requests": runtime.list_user_input_requests(&thread_key).await?}),
-    ))
+    let mut requests = runtime.list_user_input_requests(&thread_key).await?;
+    if let Some(user) = api_client.as_deref().and_then(ApiClientContext::user) {
+        requests.retain(|request| {
+            user.responder(channel.as_deref(), request.requester_user_id.as_deref())
+                .is_some()
+        });
+    }
+    Ok(Json(json!({"requests": requests})))
 }
 
 async fn get_user_input_request(
     State(state): State<AppState>,
+    api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path((raw_thread_key, request_id)): Path<(String, String)>,
 ) -> Result<Json<centaur_session_core::user_input::SessionUserInputRequest>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let runtime = state.runtime()?;
-    Ok(Json(
-        runtime
-            .get_user_input_request(&thread_key, &request_id)
-            .await?,
-    ))
+    let request = state
+        .runtime()?
+        .get_user_input_request(&thread_key, &request_id)
+        .await?;
+    if let Some(user) = api_client.as_deref().and_then(ApiClientContext::user)
+        && user
+            .responder(channel.as_deref(), request.requester_user_id.as_deref())
+            .is_none()
+    {
+        return Err(SessionRuntimeError::from(UserInputError::Forbidden).into());
+    }
+    Ok(Json(request))
 }
 
 async fn answer_user_input(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
+    channel: Option<Extension<ChannelPrincipal>>,
     Path((raw_thread_key, request_id)): Path<(String, String)>,
     Json(request): Json<AnswerUserInputRequest>,
 ) -> Result<Json<Value>, ApiError> {
@@ -1324,13 +1434,27 @@ async fn answer_user_input(
             "a trusted ingress must submit user answers".to_owned(),
         ));
     }
-    let response = state
-        .runtime()?
+    let runtime = state.runtime()?;
+    // A verified person answers as themselves, whatever the body says.
+    let responder = match api_client.as_deref().and_then(ApiClientContext::user) {
+        Some(user) => {
+            let asked = runtime
+                .get_user_input_request(&thread_key, &request_id)
+                .await?;
+            user.responder(channel.as_deref(), asked.requester_user_id.as_deref())
+                .map(str::to_owned)
+                .ok_or(SessionRuntimeError::from(UserInputError::Forbidden))?
+        }
+        None => request
+            .responder_user_id
+            .ok_or_else(|| ApiError::BadRequest("responder_user_id is required".to_owned()))?,
+    };
+    let response = runtime
         .answer_user_input(
             &thread_key,
             &request.execution_id,
             &request_id,
-            &request.responder_user_id,
+            &responder,
             &request.answers,
         )
         .await?;
@@ -1400,6 +1524,7 @@ async fn release_session_sandbox(
 async fn stream_events(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
@@ -1407,8 +1532,12 @@ async fn stream_events(
     let runtime = state.runtime()?;
     SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let after_event_id = query.after_event_id.unwrap_or(0);
+    let user = api_client
+        .as_deref()
+        .and_then(ApiClientContext::user)
+        .cloned();
     let access_ended = (caller.class() == CallerClass::ApiClient)
-        .then(|| api_client_read_access_ended(state, caller, thread_key.clone()));
+        .then(|| api_client_read_access_ended(state, caller, user, thread_key.clone()));
     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
     // byte: the framing is already the api-rs framing.
     if let Some(body) = runtime

@@ -394,6 +394,36 @@ pub mod testing {
             pem("PUBLIC KEY", spki.as_ref()),
         )
     }
+
+    /// A fresh RS256 or ES256 key: its private PEM and its public JWK.
+    #[must_use]
+    pub fn jwk_pair(kid: &str, rsa: bool) -> (String, serde_json::Value) {
+        use aws_lc_rs::{encoding::Pkcs8V1Der, rsa, signature};
+        let url = |bytes: &[u8]| {
+            let pem = pem("X", bytes).replace('+', "-").replace('/', "_");
+            let lines: Vec<_> = pem.lines().collect();
+            lines[1..lines.len() - 1]
+                .concat()
+                .trim_end_matches('=')
+                .to_owned()
+        };
+        if rsa {
+            let pair = rsa::KeyPair::generate(rsa::KeySize::Rsa2048).expect("generate key");
+            let der = AsDer::<Pkcs8V1Der>::as_der(&pair).expect("private key der");
+            let public = pair.public_key();
+            let jwk = serde_json::json!({"kty":"RSA","kid":kid,"alg":"RS256","use":"sig",
+                "n":url(public.modulus().big_endian_without_leading_zero()),
+                "e":url(public.exponent().big_endian_without_leading_zero())});
+            return (pem("PRIVATE KEY", der.as_ref()), jwk);
+        }
+        let algorithm = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pair = signature::EcdsaKeyPair::generate(algorithm).expect("generate key");
+        let der = pair.to_pkcs8v1().expect("private key der");
+        let point = pair.public_key().as_ref();
+        let jwk = serde_json::json!({"kty":"EC","crv":"P-256","kid":kid,"alg":"ES256","use":"sig",
+            "x":url(&point[1..33]),"y":url(&point[33..])});
+        (pem("PRIVATE KEY", der.as_ref()), jwk)
+    }
 }
 
 #[cfg(test)]

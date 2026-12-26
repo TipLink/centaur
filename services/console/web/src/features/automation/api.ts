@@ -49,7 +49,7 @@ export interface ScheduledTaskInput {
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
-  /** Blank runs the deployment's default harness. */
+  /** Blank runs Nanocode where it serves the delivery channel, else the deployment's default. */
   harness: HarnessType | "";
   /** Blank runs the harness's default model. */
   model: string;

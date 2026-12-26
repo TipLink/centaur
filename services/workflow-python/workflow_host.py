@@ -185,14 +185,19 @@ def _constant_string(node: ast.AST | None) -> str | None:
     return None
 
 
-def workflow_name_from_source(path: Path) -> str | None:
+def workflow_name_from_source(path: Path, *, only: str | None = None) -> str | None:
     """Return ``WORKFLOW_NAME`` when it is a top-level string constant.
 
     Discovery uses this so ``WORKFLOW_ENABLE_MODE=allowlist`` can reject modules
-    before ``exec_module`` runs their top-level code.
+    before ``exec_module`` runs their top-level code. With ``only``, a file that
+    never contains that name is skipped without parsing, so ``WORKFLOW_NAME``
+    must be written as one plain literal.
     """
     try:
-        tree = ast.parse(path.read_text())
+        source = path.read_text()
+        if only is not None and only not in source:
+            return None
+        tree = ast.parse(source)
     except Exception:
         return None
     name: str | None = None
@@ -228,7 +233,7 @@ def discover_workflows(
         for path in sorted(directory.rglob("*.py")):
             if path.name == "__init__.py" or path.name.startswith("_"):
                 continue
-            workflow_name = workflow_name_from_source(path)
+            workflow_name = workflow_name_from_source(path, only=only)
             if workflow_name is None:
                 continue
             if only is not None and workflow_name != only:

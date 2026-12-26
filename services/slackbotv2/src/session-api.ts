@@ -97,11 +97,17 @@ export function renderRetryDelayMs(attempt: number): number {
   return Math.min(250 * 2 ** attempt, 5_000)
 }
 
-export function conflictingExecutionId(error: unknown): string | undefined {
+export function conflictingExecution(
+  error: unknown
+): { executionId: string; startedByApiClient: boolean } | undefined {
   if (!(error instanceof SessionApiError) || error.action !== 'execute session' || error.status !== 409) return
   try {
     const body: unknown = JSON.parse(error.body)
-    if (isJsonObject(body) && body.code === 'execution_active') return stringValue(body.execution_id)
+    if (!isJsonObject(body) || body.code !== 'execution_active') return
+    const executionId = stringValue(body.execution_id)
+    return executionId
+      ? { executionId, startedByApiClient: body.started_by_api_client === true }
+      : undefined
   } catch {
     // Other conflicts follow the ordinary handoff error path.
   }
@@ -1180,14 +1186,28 @@ export async function openSessionEventStream(
   }
 }
 
+/**
+ * `slackUserId` names who asked to stop. An API client's verified turn accepts
+ * a stop only from its own person, so their team comes from users.info.
+ */
 export async function interruptSessionExecution(
   options: SlackbotV2Options,
   threadId: string,
-  reason: string
+  reason: string,
+  slackUserId?: string
 ): Promise<SlackbotV2InterruptSessionResponse> {
+  let metadata: JsonObject | undefined
+  if (slackUserId && options.slackHomeTeamId) {
+    const team = stringValue((await fetchSlackUserProfile(options, slackUserId))?.team_id)
+    metadata = {
+      ...slackHomeTeamMetadata(options),
+      slack_user_id: slackUserId,
+      ...(team ? { slack_team_id: team } : {})
+    }
+  }
   return recordSessionApiOperation(
     'interrupt_session',
-    () => postInterruptSessionExecution(options, threadId, reason),
+    () => postInterruptSessionExecution(options, threadId, reason, metadata),
     sessionApiTimeoutMs(options),
     'interrupt session'
   )
@@ -2086,7 +2106,8 @@ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
   const executionId = stringValue(body.steering.execution_id)
   return {
     status: status as SlackbotV2AppendSteering['status'],
-    ...(executionId ? { execution_id: executionId } : {})
+    ...(executionId ? { execution_id: executionId } : {}),
+    ...(body.steering.started_by_api_client === true ? { started_by_api_client: true } : {})
   }
 }
 
@@ -2165,7 +2186,8 @@ async function executeSession(
 async function postInterruptSessionExecution(
   options: SlackbotV2Options,
   threadId: string,
-  reason: string
+  reason: string,
+  metadata?: JsonObject
 ): Promise<SlackbotV2InterruptSessionResponse> {
   const fetchFn = options.fetch ?? fetch
   const response = await fetchWithTimeout(
@@ -2174,7 +2196,7 @@ async function postInterruptSessionExecution(
     {
       method: 'POST',
       headers: apiHeaders(options),
-      body: JSON.stringify({ reason })
+      body: JSON.stringify({ reason, metadata })
     },
     sessionApiTimeoutMs(options),
     'interrupt session'

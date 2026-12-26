@@ -102,6 +102,26 @@ pub fn request_id(thread_key: &ThreadKey, idempotency_key: Option<&str>) -> Stri
     }
 }
 
+/// Keep API client keys out of the ingress key space, so a client that reuses a
+/// Slack timestamp cannot replay Slack's turn or another client's. Keys of
+/// different verified people stay apart too. Every other caller's key passes
+/// through unchanged.
+pub(crate) fn caller_idempotency_key(
+    metadata: Option<&Value>,
+    idempotency_key: Option<String>,
+) -> Option<String> {
+    let field = |name: &str| metadata.and_then(|metadata| metadata[name].as_str());
+    let Some(client) = field("api_client_id") else {
+        return idempotency_key;
+    };
+    // Neither ID can contain a colon or a newline.
+    let scope = match field("requester_principal_foreign_id") {
+        Some(person) => format!("{client}:{person}"),
+        None => client.to_owned(),
+    };
+    idempotency_key.map(|key| format!("api_client:{scope}\n{key}"))
+}
+
 /// A fresh request id, for turns with no idempotency key and for steers.
 pub fn new_request_id() -> String {
     format!("exe_{}", uuid::Uuid::new_v4().simple())
@@ -309,6 +329,7 @@ impl BrainClient {
         thread_key: &ThreadKey,
         reason: &str,
         api_client_id: Option<&str>,
+        requester: Option<&str>,
     ) -> Result<TurnInterrupt, BrainError> {
         let response = self
             .control
@@ -320,6 +341,7 @@ impl BrainClient {
             .json(&InterruptTurn {
                 reason,
                 api_client_id,
+                requester,
             })
             .send()
             .await?;
@@ -556,6 +578,8 @@ pub struct PromptSkill {
 struct InterruptTurn<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_client_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester: Option<&'a str>,
     reason: &'a str,
 }
 
@@ -580,6 +604,9 @@ pub struct ThreadStatus {
     pub running: Option<String>,
     #[serde(default)]
     pub queued: Vec<String>,
+    /// Whether an API client, not Slack ingress, submitted the running turn.
+    #[serde(default)]
+    pub started_by_api_client: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -725,6 +752,12 @@ mod tests {
             request_id(&thread_key, Some("1712345678.000100")),
             "a retried execute must map to the same turn"
         );
+        // Pinned: Slack redeliveries and stored turns depend on these bytes.
+        let slack = ThreadKey::try_from("slack:T123:C456:1773364194.179929".to_owned()).unwrap();
+        assert_eq!(
+            request_id(&slack, Some("1773364194.179929")),
+            "exe_3c6c4e7c5773a68d944b04366644552f"
+        );
         assert!(first.starts_with("exe_"));
         assert_eq!(first.len(), 4 + 32);
         assert!(first[4..].chars().all(|ch| ch.is_ascii_hexdigit()));
@@ -737,6 +770,20 @@ mod tests {
         assert!(generated.starts_with("exe_"));
         assert_eq!(generated.len(), 4 + 32);
         assert_ne!(generated, request_id(&thread_key, None));
+    }
+
+    #[test]
+    fn idempotency_keys_are_scoped_to_the_client_and_the_person() {
+        let key = |metadata: Value| caller_idempotency_key(Some(&metadata), Some("k".to_owned()));
+        let person =
+            |id: &str| json!({"api_client_id":"acl_a","requester_principal_foreign_id":id});
+        // Only an API client changes the key.
+        let console = json!({"requester_principal_foreign_id":"prn_ada"});
+        assert_eq!(key(console).as_deref(), Some("k"));
+        let ada = key(person("prn_ada"));
+        assert_eq!(ada, key(person("prn_ada")));
+        assert_ne!(ada, key(person("prn_grace")));
+        assert_ne!(ada, key(json!({"api_client_id":"acl_a"})));
     }
 
     #[test]
@@ -759,6 +806,7 @@ mod tests {
         brain.set_thread_status(json!({
             "running": "exe_running",
             "queued": ["exe_queued_a", "exe_queued_b"],
+            "started_by_api_client": true,
         }));
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
@@ -768,6 +816,7 @@ mod tests {
             ThreadStatus {
                 running: Some("exe_running".to_owned()),
                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
+                started_by_api_client: true,
             }
         );
 
@@ -910,7 +959,10 @@ mod tests {
         }));
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
-        let interrupted = client.interrupt(&thread_key(), "stop", None).await.unwrap();
+        let interrupted = client
+            .interrupt(&thread_key(), "stop", None, None)
+            .await
+            .unwrap();
         assert_eq!(
             interrupted,
             TurnInterrupt {

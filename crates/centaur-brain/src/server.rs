@@ -138,7 +138,7 @@ async fn require_auth(
     {
         return error(
             StatusCode::FORBIDDEN,
-            "thread outside the allowed Slack channels or API clients",
+            "thread outside the allowed Slack channels, API clients or workflows",
         );
     }
     next.run(request).await
@@ -146,9 +146,28 @@ async fn require_auth(
 
 fn in_allowed_scope(thread_key: &str, entries: &str) -> bool {
     in_slack_channel(thread_key, entries)
-        || entries
-            .split(',')
-            .any(|entry| in_api_client_namespace(thread_key, entry.trim()))
+        || entries.split(',').any(|entry| {
+            in_api_client_namespace(thread_key, entry.trim())
+                || is_workflow_agent_thread(thread_key, entry.trim())
+        })
+}
+
+/// Whether `entry` is `wf:<workflow_name>` and `thread_key` is the
+/// `wf:<task>:agent:<workflow_name>` key core generates for that workflow.
+fn is_workflow_agent_thread(thread_key: &str, entry: &str) -> bool {
+    let Some(name) = entry.strip_prefix("wf:") else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains(':')
+        && thread_key
+            .strip_prefix("wf:")
+            .and_then(|rest| rest.split_once(":agent:"))
+            .is_some_and(|(task, workflow)| {
+                task.len() == 32
+                    && task.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && workflow == name
+            })
 }
 
 /// Whether `entry` is one whole `api:<client_id>:` prefix that owns `thread_key`.
@@ -506,11 +525,13 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
         Err(response) => return *response,
     };
     match ask(&state, |reply| Command::Status { thread, reply }).await {
-        Some(Ok(status)) => Json(json!({
-            "running": status.running,
-            "queued": status.queued,
-        }))
-        .into_response(),
+        Some(Ok(status)) => {
+            let mut body = json!({"running": status.running, "queued": status.queued});
+            if status.started_by_api_client {
+                body["started_by_api_client"] = json!(true);
+            }
+            Json(body).into_response()
+        }
         Some(Err(error)) => error.into_response(),
         None => unavailable(),
     }
@@ -519,6 +540,8 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
 #[derive(Deserialize)]
 struct InterruptRequest {
     api_client_id: Option<String>,
+    /// The person asking, as a principal. Empty when they could not be resolved.
+    requester: Option<String>,
 }
 
 async fn interrupt(
@@ -526,7 +549,9 @@ async fn interrupt(
     Path(thread_key): Path<String>,
     request: Option<Json<InterruptRequest>>,
 ) -> Response {
-    let api_client_id = request.and_then(|Json(request)| request.api_client_id);
+    let (api_client_id, requester) = request
+        .map(|Json(request)| (request.api_client_id, request.requester))
+        .unwrap_or_default();
     let thread = match state.thread(thread_key, None).await {
         Ok(thread) => thread,
         Err(response) => return *response,
@@ -534,6 +559,7 @@ async fn interrupt(
     match ask(&state, |reply| Command::Interrupt {
         thread,
         api_client_id,
+        requester,
         reply,
     })
     .await
@@ -981,6 +1007,35 @@ pub(crate) mod tests {
             );
         }
         assert!(!in_allowed_scope("api::eval-1", "api:,api::"));
+    }
+
+    #[test]
+    fn workflow_entries_admit_only_that_workflows_generated_threads() {
+        let task = "0123456789abcdef0123456789abcdef";
+        let key = format!("wf:{task}:agent:console_workflow");
+        assert!(in_allowed_scope(&key, "C123, wf:console_workflow "));
+        for other in [
+            format!("wf:{task}:agent:console_workflow2"),
+            format!("wf:{task}:agent:fineas_notepad_capture"),
+            format!("wf:{task}:agent:console_workflow:x"),
+            format!("wf:{task}:agent-batch:1:0:console_workflow"),
+            format!("api:acl_abc:{key}"),
+            "wf:short:agent:console_workflow".to_owned(),
+            "wf::agent:console_workflow".to_owned(),
+            "slack:T1:C999:10.5".to_owned(),
+        ] {
+            assert!(!in_allowed_scope(&other, "wf:console_workflow"), "{other}");
+        }
+        for entries in [
+            "",
+            "wf:",
+            "wf:*",
+            "wf",
+            "console_workflow",
+            "C123,api:acl_abc:",
+        ] {
+            assert!(!in_allowed_scope(&key, entries), "{entries}");
+        }
     }
 
     /// A token that does not verify is dropped: the turn still runs, and its
@@ -2020,6 +2075,18 @@ pub(crate) mod tests {
                 });
                 brain.submit_body(thread, body).await.0
             };
+            let status: Value = brain
+                .client
+                .get(format!("{}/v1/threads/{thread}", brain.url))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(status["running"], "exe_owner");
+            assert_eq!(status["started_by_api_client"] == true, owner.is_some());
             assert_eq!(steer(Some("acl_b")).await, 409);
             assert_eq!(steer(None).await, 409);
             if owner.is_some() {
@@ -2029,6 +2096,73 @@ pub(crate) mod tests {
             if let Some(id) = owner {
                 assert_eq!(interrupt(id).await, 200);
             }
+            gate.add_permits(10);
+        }
+    }
+
+    /// One person owns a turn from both surfaces, and nobody else can touch it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_verified_requester_controls_their_turn_from_slack_and_an_api_client() {
+        let slack = json!({"slack_team_id":"T1","slack_user_id":"U1"});
+        let client = json!({"api_client_id":"acl_a"});
+        for (owner, other) in [(&slack, &client), (&client, &slack)] {
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+            let thread = "slack:T1:C1:8";
+            let grant = TurnGrant {
+                principal: "prn_channel".into(),
+                fallback_principal: None,
+                requester: Some("prn_ada".into()),
+                thread_key: thread.into(),
+                execution_id: "exe_1".into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            let (token, _) = brain.signer.sign(&grant, now()).unwrap();
+            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+            let turn = json!({"request_id":"exe_1","tool_token":token,"metadata":owner,"input_line":input});
+            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while bodies.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let steer = async |id: &str, requester: &str| {
+                let body = json!({"request_id":id,"steer":true,"requester":requester,
+                    "metadata":other,"input_line":input});
+                brain.submit_body(thread, body).await.0
+            };
+            assert_eq!(steer("exe_2", "prn_grace").await, 409);
+            assert_eq!(steer("exe_2", "prn_ada").await, 200);
+
+            let interrupt = async |body: Value| {
+                brain
+                    .client
+                    .post(format!("{}/v1/threads/{thread}/interrupt", brain.url))
+                    .header(AUTHORIZATION, brain.auth_header(thread))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            };
+            let grace = json!({"api_client_id":"acl_a","requester":"prn_grace"});
+            assert_eq!(interrupt(grace).await, 403);
+            // Slack keeps its shared stop for turns Slack started.
+            let slack_owned = owner == &slack;
+            for stranger in ["prn_grace", ""] {
+                if !slack_owned {
+                    assert_eq!(interrupt(json!({"requester":stranger})).await, 403);
+                }
+            }
+            let ada = if slack_owned {
+                json!({"api_client_id":"acl_a","requester":"prn_ada"})
+            } else {
+                json!({"requester":"prn_ada"})
+            };
+            assert_eq!(interrupt(ada).await, 200);
             gate.add_permits(10);
         }
     }
