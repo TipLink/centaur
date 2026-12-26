@@ -56,7 +56,6 @@ struct Subagent {
 
 struct Running {
     turn: Turn,
-    started_at_ms: u64,
     first_token: bool,
     model: Option<String>,
     reasoning_effort: Option<String>,
@@ -85,6 +84,15 @@ impl Projector {
             pending_steers: HashMap::new(),
             open_user_inputs: HashMap::new(),
             resolved_user_inputs: HashSet::new(),
+        }
+    }
+
+    /// At a settled boundary children, steers and questions have closed.
+    /// Question IDs are unique per request. Only the thread opening persists.
+    pub fn resume(session_id: &str, thread_key: &str, thread_announced: bool) -> Self {
+        Self {
+            thread_announced,
+            ..Self::new(session_id, thread_key)
         }
     }
 
@@ -132,7 +140,7 @@ impl Projector {
                 }
             }
             Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
-            Some("result") => self.finish(&mut out, request_id, entry.body),
+            Some("result") => self.finish(&mut out, request_id, entry.body, entry.created_at_ms),
             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
                 if self.turns.contains_key(request_id)
                     && let Some(payload) = entry.body.get("payload")
@@ -205,7 +213,8 @@ impl Projector {
             json!({"execution_id": request_id, "thread_key": self.thread_key}).to_string(),
             false,
         );
-        let (turn, opening) = Turn::start(&self.session_id, request_id, !self.thread_announced);
+        let (turn, opening) =
+            Turn::start(&self.session_id, request_id, !self.thread_announced, at_ms);
         self.thread_announced = true;
         out.lines(opening);
         self.active_turn = Some(request_id.to_owned());
@@ -213,7 +222,6 @@ impl Projector {
             request_id.to_owned(),
             Running {
                 turn,
-                started_at_ms: at_ms,
                 first_token: false,
                 model: None,
                 reasoning_effort: None,
@@ -316,14 +324,14 @@ impl Projector {
                 "execution_id": request_id,
                 "thread_key": self.thread_key,
                 "harness_type": "nanocode",
-                "latency_ms": entry.created_at_ms.saturating_sub(running.started_at_ms),
+                "latency_ms": entry.created_at_ms.saturating_sub(running.turn.started_at_ms),
             });
             running.add_settings(&mut first_token);
             out.push("session.first_token", first_token.to_string(), false);
         }
     }
 
-    fn finish(&mut self, out: &mut Out, request_id: &str, body: &Value) {
+    fn finish(&mut self, out: &mut Out, request_id: &str, body: &Value, at_ms: u64) {
         let status = body["status"].as_str().unwrap_or_default();
         if status == "cancelled" && body["steered"] == true {
             // Folded into the running turn: there is no separate execution.
@@ -365,7 +373,7 @@ impl Projector {
         match status {
             "completed" => {
                 if let Some(running) = &mut running {
-                    out.lines(running.turn.complete());
+                    out.lines(running.turn.complete(at_ms));
                 }
                 let mut payload = base;
                 payload["completion_reason"] = json!("turn_completed");
@@ -376,7 +384,7 @@ impl Projector {
             }
             "cancelled" => {
                 if let Some(running) = &mut running {
-                    out.lines(running.turn.interrupt());
+                    out.lines(running.turn.interrupt(at_ms));
                 }
                 let mut payload = base;
                 payload["reason"] = json!("turn_interrupted");
@@ -387,7 +395,7 @@ impl Projector {
                     .as_str()
                     .map_or_else(|| format!("turn ended as {status}"), str::to_owned);
                 if let Some(running) = &mut running {
-                    out.lines(running.turn.fail(&error));
+                    out.lines(running.turn.fail(&error, at_ms));
                 }
                 let mut payload = base;
                 payload["error"] = json!(error);

@@ -31,7 +31,7 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
            'duration_ms', CASE WHEN NOT p.active AND timing.finish_ms>=timing.start_ms
                                THEN timing.finish_ms-timing.start_ms END
        ) END AS latest_turn,
-       m.message_count,m.participants,
+       coalesce(m.message_count,0) AS message_count,m.participants,
        (SELECT left(body,240) FROM public_messages m
         WHERE m.thread_key=p.thread_key AND body <> ''
         ORDER BY created_at DESC,id DESC LIMIT 1) preview
@@ -56,12 +56,12 @@ LEFT JOIN LATERAL (
                    THEN line::json->>2=b.request_id ELSE false END
     ) times
 ) timing ON true
-CROSS JOIN LATERAL (
-    SELECT count(*) AS message_count,
+LEFT JOIN (
+    SELECT thread_key,count(*) AS message_count,
            jsonb_agg(DISTINCT jsonb_build_object(
               'slack_user_id',coalesce(metadata->'slack_user_id',metadata->'user_id'),'principal_id',metadata->'principal_id',
               'slack_display_name',metadata->'slack_display_name','user_name',metadata->'user_name'
            )) FILTER (WHERE role='user') participants
-    FROM public_messages WHERE thread_key=p.thread_key
-) m
-ORDER BY last_activity_at DESC,thread_key DESC
+    FROM public_messages GROUP BY thread_key
+) m ON m.thread_key=p.thread_key
+ORDER BY last_activity_at DESC,p.thread_key DESC

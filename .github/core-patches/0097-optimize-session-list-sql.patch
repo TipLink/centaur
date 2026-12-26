@@ -1,0 +1,482 @@
+diff --git a/crates/centaur-api-server/src/session_reads/brain.sql b/crates/centaur-api-server/src/session_reads/brain.sql
+index ec322646..ade6e960 100644
+--- a/crates/centaur-api-server/src/session_reads/brain.sql
++++ b/crates/centaur-api-server/src/session_reads/brain.sql
+@@ -3,10 +3,10 @@
+ WITH brain_log AS NOT MATERIALIZED (
+     SELECT scope,seq AS lo,last AS hi,body FROM nanocode.log_chunks
+     UNION ALL
+-    SELECT scope,tail_first,tail_last,tail FROM nanocode.log_turns WHERE tail IS NOT NULL
++    SELECT scope,tail_first,tail_last,tail FROM nanocode.log_turns
+ ), brain AS NOT MATERIALIZED (
+     SELECT t.thread_key,l.scope,l.request_id,l.status,l.first_seq,
+-           coalesce(l.last_seq,l.tail_last,0) AS seq,
++           coalesce(l.last_seq,l.tail_last,0) AS seq,l.tail_last,
+            l.metadata::jsonb AS metadata,l.result::jsonb AS result,
+            -- Nanocode appends [sequence,unix_ms,request_id,body] lines.
+            -- Parse only the timestamp, never the private event body.
+diff --git a/crates/centaur-api-server/src/session_reads/mod.rs b/crates/centaur-api-server/src/session_reads/mod.rs
+index 319f7153..bdf256da 100644
+--- a/crates/centaur-api-server/src/session_reads/mod.rs
++++ b/crates/centaur-api-server/src/session_reads/mod.rs
+@@ -403,3 +403,6 @@ pub(crate) async fn transcript(
+         "next_cursor": next,
+     })))
+ }
++
++#[cfg(test)]
++mod tests_db;
+diff --git a/crates/centaur-api-server/src/session_reads/no_brain.sql b/crates/centaur-api-server/src/session_reads/no_brain.sql
+index c6eed520..633d5a6c 100644
+--- a/crates/centaur-api-server/src/session_reads/no_brain.sql
++++ b/crates/centaur-api-server/src/session_reads/no_brain.sql
+@@ -1,6 +1,6 @@
+ WITH brain_log(scope,lo,hi,body) AS (
+     SELECT NULL::text,NULL::bigint,NULL::bigint,NULL::text WHERE false
+-), brain(thread_key,scope,request_id,status,first_seq,seq,metadata,result,activity) AS (
+-    SELECT NULL::text,NULL::text,NULL::text,NULL::text,NULL::bigint,NULL::bigint,NULL::jsonb,
++), brain(thread_key,scope,request_id,status,first_seq,seq,tail_last,metadata,result,activity) AS (
++    SELECT NULL::text,NULL::text,NULL::text,NULL::text,NULL::bigint,NULL::bigint,NULL::bigint,NULL::jsonb,
+            NULL::jsonb,NULL::timestamptz WHERE false
+ ),
+diff --git a/crates/centaur-api-server/src/session_reads/page.sql b/crates/centaur-api-server/src/session_reads/page.sql
+index 7304574d..2a71bd13 100644
+--- a/crates/centaur-api-server/src/session_reads/page.sql
++++ b/crates/centaur-api-server/src/session_reads/page.sql
+@@ -31,7 +31,7 @@ SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.las
+            'duration_ms', CASE WHEN NOT p.active AND timing.finish_ms>=timing.start_ms
+                                THEN timing.finish_ms-timing.start_ms END
+        ) END AS latest_turn,
+-       m.message_count,m.participants,
++       coalesce(m.message_count,0) AS message_count,m.participants,
+        (SELECT left(body,240) FROM public_messages m
+         WHERE m.thread_key=p.thread_key AND body <> ''
+         ORDER BY created_at DESC,id DESC LIMIT 1) preview
+@@ -56,12 +56,12 @@ LEFT JOIN LATERAL (
+                    THEN line::json->>2=b.request_id ELSE false END
+     ) times
+ ) timing ON true
+-CROSS JOIN LATERAL (
+-    SELECT count(*) AS message_count,
++LEFT JOIN (
++    SELECT thread_key,count(*) AS message_count,
+            jsonb_agg(DISTINCT jsonb_build_object(
+               'slack_user_id',coalesce(metadata->'slack_user_id',metadata->'user_id'),'principal_id',metadata->'principal_id',
+               'slack_display_name',metadata->'slack_display_name','user_name',metadata->'user_name'
+            )) FILTER (WHERE role='user') participants
+-    FROM public_messages WHERE thread_key=p.thread_key
+-) m
+-ORDER BY last_activity_at DESC,thread_key DESC
++    FROM public_messages GROUP BY thread_key
++) m ON m.thread_key=p.thread_key
++ORDER BY last_activity_at DESC,p.thread_key DESC
+diff --git a/crates/centaur-api-server/src/session_reads/public_messages.sql b/crates/centaur-api-server/src/session_reads/public_messages.sql
+index 881a7adb..659cfad3 100644
+--- a/crates/centaur-api-server/src/session_reads/public_messages.sql
++++ b/crates/centaur-api-server/src/session_reads/public_messages.sql
+@@ -1,5 +1,7 @@
+ -- Project only the selected threads. Never decode raw harness output.
+-stored AS MATERIALIZED (
++public_messages AS MATERIALIZED (
++    SELECT x.* FROM page pg CROSS JOIN LATERAL (
++    WITH page AS (SELECT pg.*), stored AS MATERIALIZED (
+     SELECT m.thread_key,message_id AS id,m.client_message_id,role,m.metadata,m.created_at,
+            m.metadata->>'execution_id' AS execution_id,public.slack_message_text(parts) AS body
+     FROM page p JOIN session_messages m USING(thread_key)
+@@ -42,7 +44,7 @@ stored AS MATERIALIZED (
+     FROM answers a WHERE body<>'' AND NOT EXISTS (
+         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+           AND s.execution_id=a.execution_id AND s.body=a.body)
+-), public_messages AS MATERIALIZED (
++)
+     SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
+     UNION ALL
+     SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
+@@ -56,4 +58,5 @@ stored AS MATERIALIZED (
+     FROM unmatched a WHERE occurrence > (
+         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+           AND s.execution_id IS NULL AND s.body=a.body)
++    ) x
+ )
+diff --git a/crates/centaur-api-server/src/session_reads/summaries.sql b/crates/centaur-api-server/src/session_reads/summaries.sql
+index 2181527a..fef5b075 100644
+--- a/crates/centaur-api-server/src/session_reads/summaries.sql
++++ b/crates/centaur-api-server/src/session_reads/summaries.sql
+@@ -71,8 +71,19 @@ actors AS MATERIALIZED (
+                    'slack_display_name',coalesce(metadata#>'{turn_metadata,slack_display_name}',
+                        metadata->'slack_display_name'),
+                    'principal_id',metadata->'principal_id')) AS metadata,
+-               max(activity) OVER () AS updated_at,max(seq) OVER () * 64 + 63 AS watermark
+-        FROM brain WHERE s.harness_type='nanocode' AND thread_key=s.thread_key
++               newest.activity AS updated_at,newest.seq * 64 + 63 AS watermark
++        FROM brain b CROSS JOIN LATERAL (
++            -- The highest sequence can be sealed or held by another turn.
++            -- Fall back if that row lacks the latest usable tail.
++            SELECT seq,coalesce(
++                CASE WHEN tail_last=(SELECT max(tail_last) FROM brain WHERE thread_key=s.thread_key)
++                     THEN activity END,
++                (SELECT max(activity) FROM brain WHERE thread_key=s.thread_key)
++            ) AS activity
++            FROM brain WHERE thread_key=s.thread_key
++              AND seq=(SELECT max(seq) FROM brain WHERE thread_key=s.thread_key) LIMIT 1
++        ) newest
++        WHERE s.harness_type='nanocode' AND b.thread_key=s.thread_key
+         ORDER BY (status='running') DESC,(status='queued') DESC,first_seq DESC LIMIT 1)
+         UNION ALL
+         (SELECT execution_id,status,metadata,updated_at,NULL::bigint
+diff --git a/crates/centaur-api-server/src/session_reads/summaries_0096.sql b/crates/centaur-api-server/src/session_reads/summaries_0096.sql
+new file mode 100644
+index 00000000..76786b46
+--- /dev/null
++++ b/crates/centaur-api-server/src/session_reads/summaries_0096.sql
+@@ -0,0 +1,236 @@
++-- Entries can move from a turn tail to a sealed chunk. A tail may hold
++-- events for another execution, so match the envelope's request ID too.
++WITH brain_log AS NOT MATERIALIZED (
++    SELECT scope,seq AS lo,last AS hi,body FROM nanocode.log_chunks
++    UNION ALL
++    SELECT scope,tail_first,tail_last,tail FROM nanocode.log_turns WHERE tail IS NOT NULL
++), brain AS NOT MATERIALIZED (
++    SELECT t.thread_key,l.scope,l.request_id,l.status,l.first_seq,
++           coalesce(l.last_seq,l.tail_last,0) AS seq,
++           l.metadata::jsonb AS metadata,l.result::jsonb AS result,
++           -- Nanocode appends [sequence,unix_ms,request_id,body] lines.
++           -- Parse only the timestamp, never the private event body.
++           to_timestamp(substring(split_part(rtrim(l.tail,E'\n'),E'\n',-1)
++              FROM '^\[[0-9]+, *([0-9]+),')::double precision / 1000) AS activity
++    FROM nanocode.thread_sessions t JOIN nanocode.log_turns l ON l.scope=t.session_id
++),
++-- Resolve actor hits once with the partial GIN index. Only matching rows
++-- need their public text rechecked to distinguish mentions from authorship.
++actors AS MATERIALIZED (
++    SELECT thread_key,
++           bool_or(role='user' AND coalesce(metadata->>'slack_user_id',metadata->>'user_id')=$6
++               AND coalesce(metadata->>'slack_team_id',$5)=$5) AS participant,
++           bool_or(role='user' AND metadata->>'principal_id'=ANY($7)) AS by_principal,
++           bool_or(strpos(public.slack_message_text(parts),'<@'||$6||'>')>0) AS mentioned
++    FROM session_messages
++    WHERE ($6 IS NOT NULL OR cardinality($7)>0) AND starts_with(thread_key,'slack:')
++      AND ($3::text IS NULL OR thread_key=$3)
++      AND public.extract_slack_actor_ids(metadata,parts) && array_remove(array_append($7::text[],$6::text),NULL)
++      AND (role='user' OR (role='assistant' AND coalesce(metadata->>'phase','final_answer')='final_answer'))
++    GROUP BY thread_key
++), scoped AS (
++    SELECT s.thread_key,s.title,s.harness_type,s.created_at,s.updated_at,s.metadata,
++           ($1::jsonb->s.iron_control_principal)->'channel' AS channel
++    FROM sessions s
++    WHERE s.iron_control_principal=ANY(ARRAY(SELECT jsonb_object_keys($1)))
++      AND starts_with(s.thread_key,'slack:') AND ($3 IS NULL OR s.thread_key=$3)
++      AND split_part(s.thread_key,':',-2)=($1->s.iron_control_principal)#>>'{channel,channel_id}'
++      AND ((s.thread_key ~ '^slack:T[A-Z0-9]+:C[A-Z0-9_]+:[0-9]+\.[0-9]+$'
++            AND split_part(s.thread_key,':',2)=($1->s.iron_control_principal)#>>'{channel,team_id}')
++        OR (s.thread_key ~ '^slack:C[A-Z0-9]+:[0-9]+\.[0-9]+$' AND (($1->s.iron_control_principal)->>'teamless')::boolean))
++    UNION ALL
++    SELECT thread_key,title,harness_type,created_at,updated_at,
++           -- A verified person's identity is ours, not the client's.
++           CASE WHEN metadata ? 'requester_principal_foreign_id' THEN metadata
++                ELSE coalesce(metadata->'client_metadata',metadata) END,NULL
++    FROM sessions WHERE $4 <> 'all_active'
++      -- Give the primary key an index range even with a parameterized prefix.
++      AND thread_key >= 'api:' AND thread_key < 'apj'
++      AND starts_with(thread_key,$2) AND thread_key<>$2
++      AND iron_control_principal = ANY($13)
++      AND ($3 IS NULL OR thread_key=$3)
++), owners AS MATERIALIZED (
++    SELECT s.thread_key,s.channel,s.title,s.created_at,s.updated_at,s.harness_type,
++           CASE WHEN s.metadata ?| ARRAY['slack_user_id','user_id','principal_id','user_email','owner_email']
++                THEN s.metadata ELSE coalesce(s.metadata->'owner',
++                 (SELECT metadata FROM session_messages WHERE thread_key=s.thread_key AND role='user'
++                  ORDER BY created_at, message_id LIMIT 1)) END AS owner
++    FROM scoped s
++), related AS (
++    SELECT s.*,
++        ((s.channel->>'team_id'=$5 AND coalesce(owner->>'slack_user_id',owner->>'user_id')=$6
++            AND coalesce(owner->>'slack_team_id',$5)=$5)
++          OR owner->>'principal_id'=ANY($7)
++          OR (channel IS NULL AND lower(trim(coalesce(owner->>'user_email',owner->>'owner_email',owner->>'email')))=$8)
++        ) IS TRUE AS is_owner,
++        (a.by_principal OR (s.channel->>'team_id'=$5 AND a.participant)
++          OR (channel IS NULL AND EXISTS (SELECT FROM session_messages m
++              WHERE m.thread_key=s.thread_key AND role='user' AND m.metadata->>'principal_id'=ANY($7)))
++        ) IS TRUE AS is_participant,
++        (s.channel->>'team_id'=$5 AND a.mentioned) IS TRUE AS is_mentioned
++    FROM owners s LEFT JOIN actors a USING(thread_key)
++), activity AS (
++    SELECT s.*,e.execution_id,e.status,e.metadata AS turn_owner,
++           e.status IN ('running','queued','waiting_input') AS active,
++           coalesce(e.watermark,v.event_id,0) AS last_event_id,
++           greatest(s.updated_at,e.updated_at,v.created_at,
++               (SELECT max(created_at) FROM session_messages WHERE thread_key=s.thread_key)
++           ) AS last_activity_at
++    FROM related s
++    LEFT JOIN LATERAL (
++        (SELECT request_id AS execution_id,status,
++               -- Older turns predate public_input. Never return private turn
++               -- metadata (including tool credentials) to the API process.
++               coalesce(metadata#>'{public_input,payload}',jsonb_build_object(
++                   'slack_user_id',coalesce(metadata#>'{caller,Slack,user}',
++                       metadata#>'{turn_metadata,slack_user_id}',metadata->'slack_user_id'),
++                   'slack_display_name',coalesce(metadata#>'{turn_metadata,slack_display_name}',
++                       metadata->'slack_display_name'),
++                   'principal_id',metadata->'principal_id')) AS metadata,
++               max(activity) OVER () AS updated_at,max(seq) OVER () * 64 + 63 AS watermark
++        FROM brain WHERE s.harness_type='nanocode' AND thread_key=s.thread_key
++        ORDER BY (status='running') DESC,(status='queued') DESC,first_seq DESC LIMIT 1)
++        UNION ALL
++        (SELECT execution_id,status,metadata,updated_at,NULL::bigint
++         FROM session_executions WHERE s.harness_type<>'nanocode' AND thread_key=s.thread_key
++         ORDER BY (status IN ('running','waiting_input')) DESC,(status='queued') DESC,
++                  created_at DESC,execution_id DESC LIMIT 1)
++    ) e ON true
++    LEFT JOIN LATERAL (
++        SELECT event_id,created_at FROM session_events
++        WHERE s.harness_type<>'nanocode' AND thread_key=s.thread_key
++        ORDER BY event_id DESC LIMIT 1
++    ) v ON true
++    WHERE $4 <> 'my' OR is_owner OR is_participant OR is_mentioned
++), page AS MATERIALIZED (
++    SELECT * FROM activity
++    WHERE ($4 <> 'all_active' OR active OR last_activity_at >= now()-make_interval(hours=>$9))
++      AND ($10::timestamptz IS NULL OR (last_activity_at,thread_key)<($10,$11))
++    ORDER BY last_activity_at DESC,thread_key DESC LIMIT $12
++),
++-- Project only the selected threads. Never decode raw harness output.
++stored AS MATERIALIZED (
++    SELECT m.thread_key,message_id AS id,m.client_message_id,role,m.metadata,m.created_at,
++           m.metadata->>'execution_id' AS execution_id,public.slack_message_text(parts) AS body
++    FROM page p JOIN session_messages m USING(thread_key)
++    WHERE role='user' OR (role='assistant' AND coalesce(m.metadata->>'phase','final_answer')='final_answer')
++), prompts AS (
++    -- /execute may have no stored message. Only project public_input, never
++    -- prompt, trace_input or the containing turn metadata.
++    SELECT b.thread_key,b.request_id,b.first_seq,payload,payload->>'text' AS body,
++           coalesce((
++             SELECT to_timestamp(substring(line FROM '^\[[0-9]+, *([0-9]+),')::double precision / 1000)
++             FROM brain_log l CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
++             WHERE l.scope=b.scope AND b.first_seq BETWEEN l.lo AND l.hi
++               AND starts_with(line,'['||b.first_seq||',') LIMIT 1
++           ),b.activity,p.updated_at) AS created_at
++    FROM page p JOIN brain b USING(thread_key)
++    CROSS JOIN LATERAL (SELECT b.metadata#>'{public_input,payload}' AS payload) input
++    WHERE p.harness_type='nanocode' AND jsonb_typeof(payload->'text')='string'
++      AND payload->>'text'<>''
++      AND NOT starts_with(payload->>'text','# Requester Context')
++      AND NOT starts_with(payload->>'text','Slack requester identity')
++), missing AS (
++    SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY first_seq) AS occurrence
++    FROM prompts a WHERE NOT EXISTS (
++        SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
++          AND (s.execution_id=a.request_id OR a.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
++), answers AS (
++    SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body
++    FROM page p JOIN session_executions x USING(thread_key)
++    JOIN session_events e ON e.execution_id=x.execution_id AND e.thread_key=x.thread_key
++    WHERE p.harness_type<>'nanocode' AND e.event_type='session.execution_completed'
++      AND jsonb_typeof(e.payload->'result_text')='string'
++    UNION ALL
++    SELECT p.thread_key,'brain:'||b.request_id,coalesce(b.activity,p.updated_at),b.request_id,b.result#>>'{ok,message}'
++    FROM page p JOIN brain b USING(thread_key)
++    WHERE p.harness_type='nanocode' AND b.status='completed' AND jsonb_typeof(b.result#>'{ok,message}')='string'
++), unmatched AS (
++    -- Match explicit execution IDs first. Slack backfills without an ID
++    -- consume one occurrence each, so identical answers on later turns survive.
++    SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY created_at,id) AS occurrence
++    FROM answers a WHERE body<>'' AND NOT EXISTS (
++        SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
++          AND s.execution_id=a.execution_id AND s.body=a.body)
++), public_messages AS MATERIALIZED (
++    SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
++    UNION ALL
++    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
++    FROM missing a WHERE occurrence > (
++        SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
++          AND s.execution_id IS NULL AND s.body=a.body
++          AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
++              AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
++    UNION ALL
++    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body
++    FROM unmatched a WHERE occurrence > (
++        SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
++          AND s.execution_id IS NULL AND s.body=a.body)
++)
++SELECT p.last_event_id,p.thread_key,p.title,p.created_at,p.channel,p.owner,p.last_activity_at,
++       p.is_owner,p.is_participant,p.is_mentioned,
++       CASE WHEN active THEN execution_id END active_execution_id,
++       CASE WHEN active THEN turn_owner END active_turn_owner,
++       CASE WHEN active AND p.harness_type<>'nanocode' AND EXISTS (
++             SELECT FROM session_user_input_requests r WHERE r.thread_key=p.thread_key
++               AND r.execution_id=p.execution_id AND r.status='pending') THEN 'waiting_input'
++            -- Brain serializes questions per thread. Read only the last
++            -- question transition for this running execution, never its answers.
++            WHEN p.harness_type='nanocode' AND p.status='running' AND (
++                SELECT event#>>'{3,type}'='session.user_input.requested'
++                FROM brain b JOIN brain_log l ON l.scope=b.scope AND l.hi>=b.first_seq
++                CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
++                CROSS JOIN LATERAL (SELECT CASE WHEN line LIKE '%session.user_input.%'
++                    THEN line::json END AS event) AS parsed
++                WHERE b.thread_key=p.thread_key AND b.request_id=p.execution_id
++                  AND event->>2=b.request_id AND event#>>'{3,type}' IN
++                      ('session.user_input.requested','session.user_input.resolved')
++                ORDER BY (event->>0)::bigint DESC LIMIT 1
++            ) THEN 'waiting_input'
++            WHEN active OR p.status='failed' THEN p.status
++            WHEN p.status IN ('cancelled','interrupted') THEN 'interrupted'
++            ELSE 'idle' END AS status,
++       -- Only expose fields from the selected execution. Never pass the
++       -- raw result, usage metadata, log body or failure text to the client.
++       CASE WHEN b.request_id IS NOT NULL THEN jsonb_build_object(
++           'model', CASE WHEN jsonb_typeof(b.result#>'{ok,model}')='string'
++                         THEN b.result#>'{ok,model}' END,
++           'total_tokens', CASE WHEN jsonb_typeof(b.result#>'{ok,usage,total_tokens}')='number'
++                                THEN b.result#>'{ok,usage,total_tokens}' END,
++           'duration_ms', CASE WHEN NOT p.active AND timing.finish_ms>=timing.start_ms
++                               THEN timing.finish_ms-timing.start_ms END
++       ) END AS latest_turn,
++       m.message_count,m.participants,
++       (SELECT left(body,240) FROM public_messages m
++        WHERE m.thread_key=p.thread_key AND body <> ''
++        ORDER BY created_at DESC,id DESC LIMIT 1) preview
++FROM page p
++LEFT JOIN brain b ON p.harness_type='nanocode' AND b.thread_key=p.thread_key
++    AND b.request_id=p.execution_id
++-- Measure wall time from the turn boundaries, including any queue or input wait.
++-- A different execution may own the tail. Missing boundaries mean unknown time.
++LEFT JOIN LATERAL (
++    SELECT max(ms) FILTER (WHERE seq=b.first_seq) AS start_ms,
++           max(ms) FILTER (WHERE seq=b.seq) AS finish_ms
++    FROM (
++        SELECT boundary.seq,
++               substring(line FROM '^\[[0-9]+, *([0-9]+),')::bigint AS ms
++        FROM (VALUES (b.first_seq),(b.seq)) AS boundary(seq)
++        JOIN brain_log l ON l.scope=b.scope AND boundary.seq BETWEEN l.lo AND l.hi
++        CROSS JOIN LATERAL string_to_table(l.body,E'\n') AS lines(line)
++        WHERE $3 IS NOT NULL AND NOT p.active
++          -- A terminated log ends in an empty field. PostgreSQL can reorder
++          -- AND predicates, so guard the cast inside CASE.
++          AND CASE WHEN starts_with(line,'['||boundary.seq||',')
++                   THEN line::json->>2=b.request_id ELSE false END
++    ) times
++) timing ON true
++CROSS JOIN LATERAL (
++    SELECT count(*) AS message_count,
++           jsonb_agg(DISTINCT jsonb_build_object(
++              'slack_user_id',coalesce(metadata->'slack_user_id',metadata->'user_id'),'principal_id',metadata->'principal_id',
++              'slack_display_name',metadata->'slack_display_name','user_name',metadata->'user_name'
++           )) FILTER (WHERE role='user') participants
++    FROM public_messages WHERE thread_key=p.thread_key
++) m
++ORDER BY last_activity_at DESC,thread_key DESC
+diff --git a/crates/centaur-api-server/src/session_reads/tests_db.rs b/crates/centaur-api-server/src/session_reads/tests_db.rs
+new file mode 100644
+index 00000000..2da21024
+--- /dev/null
++++ b/crates/centaur-api-server/src/session_reads/tests_db.rs
+@@ -0,0 +1,108 @@
++use super::*;
++use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
++
++#[tokio::test]
++async fn summary_rows_match_before_and_after_optimization() {
++    let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
++        .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
++    else {
++        return;
++    };
++    let store = PgSessionStore::connect(&url).await.unwrap();
++    store
++        .run_migrations(TextSearchBackend::Postgres)
++        .await
++        .unwrap();
++    let mut tx = store.pool().begin().await.unwrap();
++    // Keep the Brain fixture local to this connection. Other tests create
++    // and drop the nanocode schema in the same database.
++    sqlx::raw_sql(r#"
++        CREATE TEMP TABLE thread_sessions(thread_key text PRIMARY KEY,session_id text UNIQUE);
++        CREATE TEMP TABLE log_chunks(scope text,seq bigint,last bigint,body text);
++        CREATE TEMP TABLE log_turns(scope text,request_id text,status text,metadata text,
++            result text,first_seq bigint,last_seq bigint,tail text,tail_last bigint,tail_first bigint);
++        INSERT INTO sessions(thread_key,harness_type,status,iron_control_principal,metadata) VALUES
++          ('slack:T1:C1:1.1','nanocode','idle','channel','{"slack_user_id":"U1"}'),
++          ('slack:T1:C1:1.2','claudecode','idle','channel','{}'),
++          ('slack:T1:C1:1.3','nanocode','idle','channel','{}'),
++          ('slack:T1:C2:1.4','codex','idle','channel','{"slack_user_id":"U1"}'),
++          ('api:parity:mine','nanocode','idle','native','{"principal_id":"reader","requester_principal_foreign_id":"reader"}'),
++          ('api:parity:other','codex','idle','foreign','{"principal_id":"reader"}');
++        INSERT INTO thread_sessions VALUES
++          ('slack:T1:C1:1.1','live'),('slack:T1:C1:1.3','empty'),('api:parity:mine','mine');
++        INSERT INTO log_turns VALUES
++          ('live','a','completed','{}','{"ok":{"message":"answer"}}',1,2,'[2,2000000000000,"a",{}]',2,1),
++          ('live','b','running','{"public_input":{"payload":{"slack_user_id":"U1"}}}',NULL,3,NULL,NULL,NULL,NULL),
++          ('live','c','queued','{"public_input":{"payload":{"slack_user_id":"U2"}}}',NULL,4,NULL,
++           '[4,2000000000001,"c",{}]',4,4),
++          ('empty','q','queued','{"principal_id":"waiting"}',NULL,1,NULL,NULL,NULL,NULL),
++          ('mine','e','completed','{}',NULL,3,4,NULL,NULL,NULL),
++          ('mine','d','completed','{"public_input":{"payload":{"text":"ask"}}}','{"ok":{"message":"answer"}}',
++           1,2,'[2,2000000000010,"d",{}]',2,2);
++        INSERT INTO log_chunks VALUES ('live',3,3,'[3,2000000000000,"b",{"type":"session.user_input.requested"}]');
++        INSERT INTO session_messages(message_id,thread_key,role,parts,metadata) VALUES
++          ('parity1','slack:T1:C1:1.1','user','[{"type":"text","text":"ask"}]','{"slack_user_id":"U1"}'),
++          ('parity2','slack:T1:C1:1.1','assistant','[{"type":"text","text":"answer"}]','{}'),
++          ('parity3','slack:T1:C1:1.2','user','[{"type":"text","text":"ask <@U1>"}]','{"slack_user_id":"U2"}');
++        INSERT INTO session_executions(execution_id,thread_key,status)
++            VALUES ('parity-old','slack:T1:C1:1.2','completed');
++        INSERT INTO session_events(thread_key,execution_id,event_type,payload,created_at)
++            VALUES ('slack:T1:C1:1.2','parity-old','session.execution_completed','{"result_text":"answer"}',now()+interval '1 second');
++    "#).execute(&mut *tx).await.unwrap();
++
++    // Compare ordered, complete database rows before any API conversion.
++    let current = with_brain!(
++        true,
++        include_str!("summaries.sql"),
++        include_str!("public_messages.sql"),
++        include_str!("page.sql")
++    );
++    for (view, limit, expected) in [("all_active", 50, 3), ("my", 50, 3), ("my", 1, 1)] {
++        let mut results = Vec::new();
++        for sql in [include_str!("summaries_0096.sql"), current] {
++            let sql = format!(
++                "SELECT to_jsonb(r) FROM ({}) r",
++                sql.replace("nanocode.", "pg_temp.")
++            );
++            let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
++                .bind(json!({"channel":{"channel":{"team_id":"T1","channel_id":"C1"}}}))
++                .bind("api:parity:")
++                .bind(None::<String>)
++                .bind(view)
++                .bind("T1")
++                .bind("U1")
++                .bind(vec!["reader"])
++                .bind("reader@example.org")
++                .bind(168_i32)
++                .bind(None::<OffsetDateTime>)
++                .bind(None::<String>)
++                .bind(i64::from(limit))
++                .bind(vec!["native"])
++                .fetch_all(&mut *tx)
++                .await
++                .unwrap();
++            assert_eq!(rows.len(), expected);
++            results.push(rows);
++        }
++        assert_eq!(results[0], results[1], "{view} limit {limit}");
++        let rows = &results[1];
++        let find = |key: &str| rows.iter().find(|r| r["thread_key"] == key).unwrap();
++        if limit > 1 {
++            let live = find("slack:T1:C1:1.1");
++            assert_eq!(live["active_execution_id"], "b");
++            assert_eq!(live["active_turn_owner"]["slack_user_id"], "U1");
++            assert_eq!(live["status"], "waiting_input");
++            assert_eq!(live["last_event_id"], 4 * 64 + 63);
++            assert_eq!(find("slack:T1:C1:1.2")["preview"], "answer");
++            if view == "all_active" {
++                let queued = find("slack:T1:C1:1.3");
++                assert_eq!(queued["message_count"], 0);
++                assert_eq!(queued["status"], "queued");
++                assert_eq!(queued["last_event_id"], 63);
++            } else {
++                assert_eq!(find("api:parity:mine")["message_count"], 2);
++            }
++        }
++    }
++    tx.rollback().await.unwrap();
++}
