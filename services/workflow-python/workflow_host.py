@@ -183,14 +183,19 @@ def _constant_string(node: ast.AST | None) -> str | None:
     return None
 
 
-def workflow_name_from_source(path: Path) -> str | None:
+def workflow_name_from_source(path: Path, *, only: str | None = None) -> str | None:
     """Return ``WORKFLOW_NAME`` when it is a top-level string constant.
 
     Discovery uses this so ``WORKFLOW_ENABLE_MODE=allowlist`` can reject modules
-    before ``exec_module`` runs their top-level code.
+    before ``exec_module`` runs their top-level code. With ``only``, a file that
+    never contains that name is skipped without parsing, so ``WORKFLOW_NAME``
+    must be written as one plain literal.
     """
     try:
-        tree = ast.parse(path.read_text())
+        source = path.read_text()
+        if only is not None and only not in source:
+            return None
+        tree = ast.parse(source)
     except Exception:
         return None
     name: str | None = None
@@ -214,7 +219,11 @@ def workflow_name_from_source(path: Path) -> str | None:
     return name
 
 
-def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkflow]:
+def discover_workflows(
+    raw_dirs: str | None = None, *, only: str | None = None
+) -> dict[str, RegisteredWorkflow]:
+    if only is not None and (not only.strip() or not workflow_enabled(only)):
+        return {}
     dirs = workflow_dirs(raw_dirs)
     configure_workflow_import_paths(dirs)
     discovered: dict[str, RegisteredWorkflow] = {}
@@ -222,8 +231,10 @@ def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkf
         for path in sorted(directory.rglob("*.py")):
             if path.name == "__init__.py" or path.name.startswith("_"):
                 continue
-            workflow_name = workflow_name_from_source(path)
+            workflow_name = workflow_name_from_source(path, only=only)
             if workflow_name is None:
+                continue
+            if only is not None and workflow_name != only:
                 continue
             if not workflow_enabled(workflow_name):
                 continue
@@ -403,8 +414,8 @@ def normalize_starters(workflow: RegisteredWorkflow) -> list[str] | None:
 
 
 async def run_workflow(message: dict[str, Any], rpc: RpcClient) -> dict[str, Any]:
-    workflows = discover_workflows()
     workflow_name = str(message.get("workflow_name") or "")
+    workflows = discover_workflows(only=workflow_name) if workflow_name.strip() else {}
     registered = workflows.get(workflow_name)
     if registered is None:
         raise RuntimeError(f"unknown workflow_name {workflow_name!r}")
