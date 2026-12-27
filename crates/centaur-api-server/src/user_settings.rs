@@ -112,7 +112,7 @@ async fn view(pool: &sqlx::PgPool, uid: i64) -> Result<Response, ApiError> {
     let schedules = db::console_payloads(pool,&tasks).await?.into_iter().map(|t| json!({
         "id":t.id,"name":t.name.unwrap_or_else(||"Scheduled task".into()),"prompt":t.prompt,"cronExpression":t.cron_expression,
         "timezone":t.timezone,"deliveryChannel":t.delivery_name.or(t.delivery_channel).unwrap_or_else(||"Direct message".into()),
-        "enabled":t.enabled,"nextRunAt":t.next_run_at.map(|v|centaur_console_db::timestamp::format_primitive(v)),"lastRunAt":t.last_run_at.map(|v|centaur_console_db::timestamp::format_primitive(v)),"lastError":t.last_error.map(|_|"Last run failed")
+        "enabled":t.enabled,"nextRunAt":t.next_run_at.map(centaur_console_db::timestamp::format_primitive),"lastRunAt":t.last_run_at.map(centaur_console_db::timestamp::format_primitive),"lastError":t.last_error.map(|_|"Last run failed")
     })).collect::<Vec<_>>();
     Ok((
         [("cache-control", "private, no-store")],

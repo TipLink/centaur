@@ -234,7 +234,7 @@ index 8d160c9a..d9d51698 100644
              ])
 diff --git a/crates/centaur-api-server/src/user_settings.rs b/crates/centaur-api-server/src/user_settings.rs
 new file mode 100644
-index 00000000..230473e0
+index 00000000..0ffac22c
 --- /dev/null
 +++ b/crates/centaur-api-server/src/user_settings.rs
 @@ -0,0 +1,122 @@
@@ -352,7 +352,7 @@ index 00000000..230473e0
 +    let schedules = db::console_payloads(pool,&tasks).await?.into_iter().map(|t| json!({
 +        "id":t.id,"name":t.name.unwrap_or_else(||"Scheduled task".into()),"prompt":t.prompt,"cronExpression":t.cron_expression,
 +        "timezone":t.timezone,"deliveryChannel":t.delivery_name.or(t.delivery_channel).unwrap_or_else(||"Direct message".into()),
-+        "enabled":t.enabled,"nextRunAt":t.next_run_at.map(|v|centaur_console_db::timestamp::format_primitive(v)),"lastRunAt":t.last_run_at.map(|v|centaur_console_db::timestamp::format_primitive(v)),"lastError":t.last_error.map(|_|"Last run failed")
++        "enabled":t.enabled,"nextRunAt":t.next_run_at.map(centaur_console_db::timestamp::format_primitive),"lastRunAt":t.last_run_at.map(centaur_console_db::timestamp::format_primitive),"lastError":t.last_error.map(|_|"Last run failed")
 +    })).collect::<Vec<_>>();
 +    Ok((
 +        [("cache-control", "private, no-store")],
