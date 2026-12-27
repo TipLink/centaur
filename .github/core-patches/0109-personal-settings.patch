@@ -1,0 +1,362 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index e16dffe6..7e464676 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -128,6 +128,14 @@ pub(crate) struct ChannelPrincipal {
+ }
+ 
+ impl ApiClientContext {
++    pub(crate) fn settings_user(&self, state: &AppState) -> Option<&DelegatedUser> {
++        self.user().filter(|u| {
++            state
++                .user_assertions()
++                .settings_allowed(&self.client_id, &u.principal)
++        })
++    }
++
+     pub(crate) fn user(&self) -> Option<&DelegatedUser> {
+         self.user.as_ref()
+     }
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 0581187e..c0b20b89 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -273,11 +273,15 @@ impl Fixture {
+             BrainClient::new(url, signer.clone()).unwrap(),
+         )))
+         .with_codemode_token_signer(Some(signer));
++        let ada = person(&console, "Ada", &suffix).await;
+         let issuer = TestIssuer::new("k1", Algorithm::ES256);
+         let state =
+             AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), auth.clone())
+                 .with_console_db(console.clone())
+-                .with_user_assertions(issuer.assertions(&clients[0]));
++                .with_user_assertions(issuer.assertions_with_settings(
++                    &clients[0],
++                    &format!("{}:{}", clients[0], ada.principal),
++                ));
+         let app = build_router_with_app_state(state.clone());
+         let mut credentials = vec![];
+         for (id, secret) in clients.iter().zip(["delegated", "machine"]) {
+@@ -293,7 +297,7 @@ impl Fixture {
+         }
+         let machine = credentials.pop().unwrap();
+         let fixture = Self {
+-            ada: person(&console, "Ada", &suffix).await,
++            ada,
+             grace: person(&console, "Grace", &suffix).await,
+             state,
+             app,
+@@ -975,3 +979,88 @@ async fn only_new_delegated_slack_turns_notify_the_mirror_without_waiting_for_it
+             .is_err()
+     );
+ }
++
++#[tokio::test]
++async fn settings_require_a_client_and_person_pair() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let path = "/api/me/settings";
++    f.send(path, &f.machine.1, &[], None, FORBIDDEN).await;
++    f.as_person(&f.grace, path, None, FORBIDDEN).await;
++    use centaur_console_db::areas::automation as db;
++    let mut ids = vec![];
++    let mut tasks = vec![];
++    for person in [&f.ada, &f.grace] {
++        let uid: i64 = sqlx::query_scalar("select id from users where email=$1")
++            .bind(&person.email)
++            .fetch_one(&f.console)
++            .await
++            .unwrap();
++        let skill = db::create_skill(
++            &f.console,
++            uid,
++            db::SkillDraft {
++                name: Some(format!("example-{uid}")),
++                description: Some("Test skill".into()),
++                content: Some("Private instructions".into()),
++                visibility: Some("private".into()),
++                ..Default::default()
++            },
++            &[],
++            &[],
++        )
++        .await
++        .unwrap();
++        ids.push(skill.oid());
++        let task: i64=sqlx::query_scalar("insert into scheduled_tasks(name,prompt,author_id,delivery_channel,cron_expression,timezone,enabled,next_run_at,created_at,updated_at) values ('demo','test',$1,$2,'0 9 * * *','UTC',true,now()+interval '1 hour',now(),now()) returning id").bind(uid).bind(&person.slack).fetch_one(&f.console).await.unwrap();
++        tasks.push(oid("tsk", task));
++    }
++    let own = f.as_person(&f.ada, path, None, OK).await;
++    assert_eq!(own["skills"].as_array().unwrap().len(), 1);
++    assert_eq!(own["skills"][0]["id"], ids[0]);
++    assert!(!own.to_string().contains("Private instructions"));
++    assert_eq!(own["schedules"].as_array().unwrap().len(), 1);
++    assert_eq!(own["schedules"][0]["id"], tasks[0]);
++    assert!(own["schedules"][0]["nextRunAt"].is_string());
++    assert!(own["integrations"].is_array());
++    let other = f
++        .as_person(
++            &f.ada,
++            &format!("{path}?user_email={}", f.grace.email),
++            None,
++            OK,
++        )
++        .await;
++    let change =
++        json!({"kind":"skill","id":ids[0],"enabled":true,"version":own["skills"][0]["version"]});
++    f.as_person(&f.grace, path, Some(&change), FORBIDDEN).await;
++    let mut foreign = change.clone();
++    foreign["id"] = json!(ids[1]);
++    f.as_person(&f.ada, path, Some(&foreign), StatusCode::BAD_REQUEST)
++        .await;
++    let result = f.as_person(&f.ada, path, Some(&change), OK).await;
++    assert_eq!(result["skills"][0]["listed"], true);
++    f.as_person(&f.ada, path, Some(&change), StatusCode::BAD_REQUEST)
++        .await;
++    assert_eq!(own, other);
++    let change = |index: usize, enabled: bool| json!({"kind":"schedule","id":tasks[index],"enabled":enabled});
++    f.as_person(
++        &f.ada,
++        path,
++        Some(&change(1, false)),
++        StatusCode::BAD_REQUEST,
++    )
++    .await;
++    for enabled in [false, true] {
++        let saved = f
++            .as_person(&f.ada, path, Some(&change(0, enabled)), OK)
++            .await;
++        assert_eq!(saved["schedules"][0]["enabled"], enabled);
++    }
++    assert!(
++        !f.issuer
++            .assertions(&f.client.0)
++            .settings_allowed(&f.client.0, &f.ada.principal)
++    );
++}
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index a26ce3b8..944e2972 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -3821,3 +3821,5 @@ mod tests {
+         }
+     }
+ }
++
++mod user_settings;
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index f62155cf..cfeb770f 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -325,6 +325,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+     // so a route cannot be added without one.
+     use crate::console::guard::GuardedRoutes;
+     let protected = GuardedRoutes::new(state.clone())
++        .methods(
++            "/api/me/settings",
++            get(crate::user_settings::show).post(crate::user_settings::change),
++            [
++                (Method::GET, Capability::SessionsRead),
++                (Method::POST, Capability::SessionsWrite),
++            ],
++        )
+         .methods(
+             "/api/sessions",
+             get(crate::session_reads::list),
+@@ -607,6 +615,12 @@ pub(crate) async fn authorize_api_client_session(
+     if route == "/api/sessions" && method == Method::GET {
+         return Ok(None);
+     }
++    if route == "/api/me/settings"
++        && (method == Method::GET || method == Method::POST)
++        && client.settings_user(state).is_some()
++    {
++        return Ok(None);
++    }
+     let key = thread_key.ok_or_else(denied)?;
+     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
+         if !state.session_admission().native_sessions_allowed() {
+diff --git a/crates/centaur-api-server/src/user_assertion.rs b/crates/centaur-api-server/src/user_assertion.rs
+index 8d160c9a..d9d51698 100644
+--- a/crates/centaur-api-server/src/user_assertion.rs
++++ b/crates/centaur-api-server/src/user_assertion.rs
+@@ -44,6 +44,7 @@ struct Verifier {
+     issuer: String,
+     audiences: Vec<String>,
+     client_ids: BTreeSet<String>,
++    settings_access: BTreeSet<String>,
+     keys: Keys,
+ }
+ 
+@@ -71,6 +72,14 @@ struct Claims {
+ }
+ 
+ impl UserAssertions {
++    pub(crate) fn settings_allowed(&self, client_id: &str, principal: &str) -> bool {
++        self.0.as_ref().is_some_and(|v| {
++            v.client_ids.contains(client_id)
++                && v.settings_access
++                    .contains(&format!("{client_id}:{principal}"))
++        })
++    }
++
+     pub fn from_env() -> Result<Self, String> {
+         Self::from_settings(|name| std::env::var(name).ok())
+     }
+@@ -121,6 +130,7 @@ impl UserAssertions {
+             issuer,
+             audiences,
+             client_ids,
++            settings_access: list("SETTINGS_ACCESS").into_iter().collect(),
+             keys,
+         }))))
+     }
+@@ -360,9 +370,18 @@ pub(crate) mod tests {
+         }
+ 
+         pub(crate) fn assertions(&self, clients: &str) -> UserAssertions {
++            self.assertions_with_settings(clients, "")
++        }
++
++        pub(crate) fn assertions_with_settings(
++            &self,
++            clients: &str,
++            access: &str,
++        ) -> UserAssertions {
+             settings(&[
+                 ("ISSUER", ISSUER),
+                 ("AUDIENCE", "aud-other, aud-1"),
++                ("SETTINGS_ACCESS", access),
+                 ("ALLOWED_CLIENT_IDS", clients),
+                 ("JWKS_JSON", &json!({"keys":[self.jwk]}).to_string()),
+             ])
+diff --git a/crates/centaur-api-server/src/user_settings.rs b/crates/centaur-api-server/src/user_settings.rs
+new file mode 100644
+index 00000000..0ffac22c
+--- /dev/null
++++ b/crates/centaur-api-server/src/user_settings.rs
+@@ -0,0 +1,122 @@
++//! Self-service projections. Never serialize a Console record or OAuth credential.
++use crate::{ApiError, AppState, api_clients::ApiClientContext};
++use axum::{
++    Extension, Json,
++    extract::State,
++    response::{IntoResponse, Response},
++};
++use centaur_console_db::{
++    areas::{automation as db, oauth::DISCONNECTED_DEAD_REASON},
++    decode_oid,
++};
++use serde_json::json;
++
++pub(crate) async fn show(
++    State(state): State<AppState>,
++    client: Option<Extension<ApiClientContext>>,
++) -> Result<Response, ApiError> {
++    let (pool, uid) = owner(&state, client).await?;
++    view(&pool, uid).await
++}
++
++async fn owner(
++    state: &AppState,
++    client: Option<Extension<ApiClientContext>>,
++) -> Result<(sqlx::PgPool, i64), ApiError> {
++    let denied = || ApiError::Forbidden("personal settings unavailable".into());
++    let viewer = client
++        .as_deref()
++        .and_then(|c| c.settings_user(state))
++        .ok_or_else(denied)?;
++    let principal = decode_oid("prn", &viewer.principal).ok_or_else(denied)?;
++    let pool = state.console_db()?;
++    let uid: i64 = sqlx::query_scalar("select u.id from users u join principals p on p.console_user_id=u.id where p.id=$1 and p.kind='user' and u.status='active' and lower(trim(u.email))=lower(trim($2))")
++        .bind(principal).bind(&viewer.email).fetch_optional(&pool).await?.ok_or_else(denied)?;
++    Ok((pool, uid))
++}
++
++#[derive(serde::Deserialize)]
++#[serde(tag = "kind", deny_unknown_fields)]
++pub(crate) enum Change {
++    #[serde(rename = "schedule")]
++    Schedule { id: String, enabled: bool },
++    #[serde(rename = "skill")]
++    Skill {
++        id: String,
++        enabled: bool,
++        version: i32,
++    },
++}
++
++pub(crate) async fn change(
++    State(state): State<AppState>,
++    client: Option<Extension<ApiClientContext>>,
++    Json(change): Json<Change>,
++) -> Result<Response, ApiError> {
++    let (pool, uid) = owner(&state, client).await?;
++    let rejected = || ApiError::BadRequest("Unable to update. Refresh settings.".into());
++    match change {
++        Change::Schedule { id, enabled } => {
++            let id = decode_oid("tsk", &id).ok_or_else(rejected)?;
++            let saved = db::update_task(
++                &pool,
++                db::TaskOwner::Author(uid),
++                id,
++                db::TaskDraft {
++                    enabled: Some(enabled),
++                    ..Default::default()
++                },
++            )
++            .await?;
++            saved.and_then(|write| write.task).ok_or_else(rejected)?;
++        }
++        Change::Skill {
++            id,
++            enabled,
++            version,
++        } => {
++            let skill = db::owned_skill(&pool, uid, &id)
++                .await?
++                .ok_or_else(rejected)?;
++            db::update_skill(
++                &pool,
++                &skill,
++                db::SkillDraft {
++                    listed_in_prompt: Some(enabled),
++                    lock_version: Some(version),
++                    lock_version_supplied: true,
++                    ..Default::default()
++                },
++                None,
++                None,
++            )
++            .await
++            .map_err(|_| rejected())?;
++        }
++    }
++    view(&pool, uid).await
++}
++
++async fn view(pool: &sqlx::PgPool, uid: i64) -> Result<Response, ApiError> {
++    let integrations = sqlx::query_as::<_,(String,bool,Option<bool>)>(
++        "select a.slug,a.enabled,b.dead from oauth_apps a left join lateral
++        (select dead from broker_credentials where oauth_app_id=a.id and created_by_id=$1
++         and dead_reason is distinct from $2 order by updated_at desc,id desc limit 1) b on true
++         where not a.shared and a.slug in ('google-gmail-drafts','slack') and (a.enabled or b.dead is not null) order by a.slug")
++        .bind(uid).bind(DISCONNECTED_DEAD_REASON).fetch_all(pool).await?.into_iter().map(|(slug,enabled,dead)| json!({
++            "slug":slug,"enabled":enabled,"status": match dead {Some(false)=>"connected",Some(true)=>"needs_reconnect",None=>"available"}
++        })).collect::<Vec<_>>();
++    let skills = db::list_skills(pool,Some(uid),db::SkillsTab::Mine,None).await?.into_iter().filter(|s|s.user_id==uid)
++        .map(|s| json!({"id":s.oid(),"name":s.name,"description":s.description,"visibility":s.visibility,"updatedAt":s.updated_at,"listed":s.listed_in_prompt,"version":s.lock_version})).collect::<Vec<_>>();
++    let tasks = db::list_author_tasks(pool, uid).await?;
++    let schedules = db::console_payloads(pool,&tasks).await?.into_iter().map(|t| json!({
++        "id":t.id,"name":t.name.unwrap_or_else(||"Scheduled task".into()),"prompt":t.prompt,"cronExpression":t.cron_expression,
++        "timezone":t.timezone,"deliveryChannel":t.delivery_name.or(t.delivery_channel).unwrap_or_else(||"Direct message".into()),
++        "enabled":t.enabled,"nextRunAt":t.next_run_at.map(centaur_console_db::timestamp::format_primitive),"lastRunAt":t.last_run_at.map(centaur_console_db::timestamp::format_primitive),"lastError":t.last_error.map(|_|"Last run failed")
++    })).collect::<Vec<_>>();
++    Ok((
++        [("cache-control", "private, no-store")],
++        Json(json!({"skills":skills,"schedules":schedules,"integrations":integrations})),
++    )
++        .into_response())
++}

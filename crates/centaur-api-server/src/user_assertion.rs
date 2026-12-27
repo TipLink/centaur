@@ -44,6 +44,7 @@ struct Verifier {
     issuer: String,
     audiences: Vec<String>,
     client_ids: BTreeSet<String>,
+    settings_access: BTreeSet<String>,
     keys: Keys,
 }
 
@@ -71,6 +72,14 @@ struct Claims {
 }
 
 impl UserAssertions {
+    pub(crate) fn settings_allowed(&self, client_id: &str, principal: &str) -> bool {
+        self.0.as_ref().is_some_and(|v| {
+            v.client_ids.contains(client_id)
+                && v.settings_access
+                    .contains(&format!("{client_id}:{principal}"))
+        })
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_settings(|name| std::env::var(name).ok())
     }
@@ -121,6 +130,7 @@ impl UserAssertions {
             issuer,
             audiences,
             client_ids,
+            settings_access: list("SETTINGS_ACCESS").into_iter().collect(),
             keys,
         }))))
     }
@@ -360,9 +370,18 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn assertions(&self, clients: &str) -> UserAssertions {
+            self.assertions_with_settings(clients, "")
+        }
+
+        pub(crate) fn assertions_with_settings(
+            &self,
+            clients: &str,
+            access: &str,
+        ) -> UserAssertions {
             settings(&[
                 ("ISSUER", ISSUER),
                 ("AUDIENCE", "aud-other, aud-1"),
+                ("SETTINGS_ACCESS", access),
                 ("ALLOWED_CLIENT_IDS", clients),
                 ("JWKS_JSON", &json!({"keys":[self.jwk]}).to_string()),
             ])

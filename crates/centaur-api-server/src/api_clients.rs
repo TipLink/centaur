@@ -128,6 +128,14 @@ pub(crate) struct ChannelPrincipal {
 }
 
 impl ApiClientContext {
+    pub(crate) fn settings_user(&self, state: &AppState) -> Option<&DelegatedUser> {
+        self.user().filter(|u| {
+            state
+                .user_assertions()
+                .settings_allowed(&self.client_id, &u.principal)
+        })
+    }
+
     pub(crate) fn user(&self) -> Option<&DelegatedUser> {
         self.user.as_ref()
     }

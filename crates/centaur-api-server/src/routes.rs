@@ -326,6 +326,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
     use crate::console::guard::GuardedRoutes;
     let protected = GuardedRoutes::new(state.clone())
         .methods(
+            "/api/me/settings",
+            get(crate::user_settings::show).post(crate::user_settings::change),
+            [
+                (Method::GET, Capability::SessionsRead),
+                (Method::POST, Capability::SessionsWrite),
+            ],
+        )
+        .methods(
             "/api/sessions",
             get(crate::session_reads::list),
             [(Method::GET, Capability::SessionsRead)],
@@ -605,6 +613,12 @@ pub(crate) async fn authorize_api_client_session(
 ) -> Result<Option<ChannelPrincipal>, ApiError> {
     let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
     if route == "/api/sessions" && method == Method::GET {
+        return Ok(None);
+    }
+    if route == "/api/me/settings"
+        && (method == Method::GET || method == Method::POST)
+        && client.settings_user(state).is_some()
+    {
         return Ok(None);
     }
     let key = thread_key.ok_or_else(denied)?;

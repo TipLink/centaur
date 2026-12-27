@@ -273,11 +273,15 @@ impl Fixture {
             BrainClient::new(url, signer.clone()).unwrap(),
         )))
         .with_codemode_token_signer(Some(signer));
+        let ada = person(&console, "Ada", &suffix).await;
         let issuer = TestIssuer::new("k1", Algorithm::ES256);
         let state =
             AppState::ready_with_pool(runtime, None, Some(store.pool().clone()), auth.clone())
                 .with_console_db(console.clone())
-                .with_user_assertions(issuer.assertions(&clients[0]));
+                .with_user_assertions(issuer.assertions_with_settings(
+                    &clients[0],
+                    &format!("{}:{}", clients[0], ada.principal),
+                ));
         let app = build_router_with_app_state(state.clone());
         let mut credentials = vec![];
         for (id, secret) in clients.iter().zip(["delegated", "machine"]) {
@@ -293,7 +297,7 @@ impl Fixture {
         }
         let machine = credentials.pop().unwrap();
         let fixture = Self {
-            ada: person(&console, "Ada", &suffix).await,
+            ada,
             grace: person(&console, "Grace", &suffix).await,
             state,
             app,
@@ -973,5 +977,90 @@ async fn only_new_delegated_slack_turns_notify_the_mirror_without_waiting_for_it
         tokio::time::timeout(Duration::from_millis(150), received.recv())
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn settings_require_a_client_and_person_pair() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let path = "/api/me/settings";
+    f.send(path, &f.machine.1, &[], None, FORBIDDEN).await;
+    f.as_person(&f.grace, path, None, FORBIDDEN).await;
+    use centaur_console_db::areas::automation as db;
+    let mut ids = vec![];
+    let mut tasks = vec![];
+    for person in [&f.ada, &f.grace] {
+        let uid: i64 = sqlx::query_scalar("select id from users where email=$1")
+            .bind(&person.email)
+            .fetch_one(&f.console)
+            .await
+            .unwrap();
+        let skill = db::create_skill(
+            &f.console,
+            uid,
+            db::SkillDraft {
+                name: Some(format!("example-{uid}")),
+                description: Some("Test skill".into()),
+                content: Some("Private instructions".into()),
+                visibility: Some("private".into()),
+                ..Default::default()
+            },
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        ids.push(skill.oid());
+        let task: i64=sqlx::query_scalar("insert into scheduled_tasks(name,prompt,author_id,delivery_channel,cron_expression,timezone,enabled,next_run_at,created_at,updated_at) values ('demo','test',$1,$2,'0 9 * * *','UTC',true,now()+interval '1 hour',now(),now()) returning id").bind(uid).bind(&person.slack).fetch_one(&f.console).await.unwrap();
+        tasks.push(oid("tsk", task));
+    }
+    let own = f.as_person(&f.ada, path, None, OK).await;
+    assert_eq!(own["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(own["skills"][0]["id"], ids[0]);
+    assert!(!own.to_string().contains("Private instructions"));
+    assert_eq!(own["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(own["schedules"][0]["id"], tasks[0]);
+    assert!(own["schedules"][0]["nextRunAt"].is_string());
+    assert!(own["integrations"].is_array());
+    let other = f
+        .as_person(
+            &f.ada,
+            &format!("{path}?user_email={}", f.grace.email),
+            None,
+            OK,
+        )
+        .await;
+    let change =
+        json!({"kind":"skill","id":ids[0],"enabled":true,"version":own["skills"][0]["version"]});
+    f.as_person(&f.grace, path, Some(&change), FORBIDDEN).await;
+    let mut foreign = change.clone();
+    foreign["id"] = json!(ids[1]);
+    f.as_person(&f.ada, path, Some(&foreign), StatusCode::BAD_REQUEST)
+        .await;
+    let result = f.as_person(&f.ada, path, Some(&change), OK).await;
+    assert_eq!(result["skills"][0]["listed"], true);
+    f.as_person(&f.ada, path, Some(&change), StatusCode::BAD_REQUEST)
+        .await;
+    assert_eq!(own, other);
+    let change = |index: usize, enabled: bool| json!({"kind":"schedule","id":tasks[index],"enabled":enabled});
+    f.as_person(
+        &f.ada,
+        path,
+        Some(&change(1, false)),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    for enabled in [false, true] {
+        let saved = f
+            .as_person(&f.ada, path, Some(&change(0, enabled)), OK)
+            .await;
+        assert_eq!(saved["schedules"][0]["enabled"], enabled);
+    }
+    assert!(
+        !f.issuer
+            .assertions(&f.client.0)
+            .settings_allowed(&f.client.0, &f.ada.principal)
     );
 }
