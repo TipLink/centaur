@@ -7,7 +7,7 @@
 //! api-rs token bound to `codemode`.
 
 use axum::{Json, extract::State, http::HeaderMap};
-use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier};
+use centaur_codemode_protocol::token::TurnTokenVerifier;
 use centaur_console_db::decode_oid;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -26,7 +26,29 @@ pub(crate) async fn tenant_config(
     Json(request): Json<SyncRequest>,
 ) -> Result<Json<Value>, ApiError> {
     authenticate_proxy(&state, &headers)?;
-    let claims = verify_tenant_token(&state, &headers)?;
+    let (verifier, token) = tenant_token(&state, &headers)?;
+    // Approved calls have no turn grant. The subject belongs only to this
+    // approval, so no tenant can reuse a cached machine or user config.
+    let Ok(claims) = verifier.verify(token) else {
+        let claims = verifier
+            .verify_approval(token)
+            .map_err(|_| ApiError::codemode_forbidden("invalid or missing tenant token"))?;
+        use sha2::{Digest, Sha256};
+        let denied = || ApiError::codemode_forbidden("account approval no longer valid");
+        let principal = decode_oid("prn", &claims.owner).ok_or_else(denied)?;
+        let credential = centaur_console_db::approved_account_config(
+            &state.pool,
+            centaur_console_db::SecretValues::Live(&state.encryption),
+            principal,
+            &claims.binding,
+        )
+        .await?
+        .ok_or_else(denied)?;
+        let hash = hex::encode(Sha256::digest(credential.to_string().as_bytes()));
+        return Ok(Json(
+            json!({"config_hash":format!("sha256:{hash}"),"secrets":[credential],"transforms":[]}),
+        ));
+    };
     let Some(principal_id) = decode_oid("prn", claims.principal()) else {
         return Err(ApiError::not_found("unknown principal"));
     };
@@ -124,7 +146,10 @@ fn authenticate_proxy(state: &AppState, headers: &HeaderMap) -> Result<(), ApiEr
 /// The tenant token only selects whose config comes back; the proxy credential
 /// above proves the caller. A missing, tampered, or expired token is a refused
 /// tenant.
-fn verify_tenant_token(state: &AppState, headers: &HeaderMap) -> Result<TurnClaims, ApiError> {
+fn tenant_token<'a>(
+    state: &'a AppState,
+    headers: &'a HeaderMap,
+) -> Result<(&'a TurnTokenVerifier, &'a str), ApiError> {
     let Some(verifier) = state.codemode_token_verifier.as_ref() else {
         return Err(ApiError::codemode_forbidden(
             "turn token verification is not configured",
@@ -140,9 +165,7 @@ fn verify_tenant_token(state: &AppState, headers: &HeaderMap) -> Result<TurnClai
             "invalid or missing tenant token",
         ));
     };
-    verifier
-        .verify(token)
-        .map_err(|_| ApiError::codemode_forbidden("invalid or missing tenant token"))
+    Ok((verifier, token))
 }
 
 /// The turn token's public key, when configured. A deployment that enables the

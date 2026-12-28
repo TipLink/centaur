@@ -156,6 +156,29 @@ pub struct BrainRequestClaims {
     pub exp: i64,
 }
 
+/// The tenancy proxy verifies this audience. A call has a unique tenant
+/// subject and no execution_id, so even a previous executor or proxy-sync
+/// cannot interpret it as the owner's unrestricted turn grant.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovedCall {
+    pub iss: String,
+    pub aud: String,
+    pub sub: String,
+    pub thread_key: String,
+    pub owner: String,
+    pub binding: String,
+    pub payload_hash: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+impl ApprovedCall {
+    pub fn id(&self) -> &str {
+        self.sub.strip_prefix("approval:").unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TokenError {
     #[error("invalid token key: {0}")]
@@ -239,6 +262,32 @@ impl TurnTokenSigner {
         Ok((token, claims))
     }
 
+    /// Only the internal authorization response carries the token. Keep
+    /// the payload, account identifiers and credential values out of it.
+    pub fn sign_approval(
+        &self,
+        thread: &str,
+        owner: &str,
+        id: &str,
+        binding: &str,
+        payload_hash: &str,
+        now: i64,
+    ) -> Result<String, TokenError> {
+        let grant = ApprovedCall {
+            iss: ISSUER.into(),
+            aud: AUDIENCE.into(),
+            sub: format!("approval:{id}"),
+            thread_key: thread.into(),
+            owner: owner.into(),
+            binding: binding.into(),
+            payload_hash: payload_hash.into(),
+            iat: now,
+            exp: now + BRAIN_TTL_SECS,
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &grant, &self.key)
+            .map_err(|error| TokenError::Sign(error.to_string()))
+    }
+
     /// Mint a short-lived bearer token authenticating one api-rs request to
     /// `centaur-brain` for `thread_key`, valid from `now` (unix seconds) for
     /// [`BRAIN_TTL_SECS`].
@@ -305,6 +354,34 @@ impl TurnTokenVerifier {
             ));
         }
         Ok(data.claims)
+    }
+
+    pub fn verify_approval(&self, token: &str) -> Result<ApprovedCall, TokenError> {
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[AUDIENCE]);
+        validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
+        validation.leeway = 0;
+        let grant = jsonwebtoken::decode::<ApprovedCall>(token, &self.key, &validation)
+            .map_err(|_| TokenError::Invalid("invalid account approval".into()))?
+            .claims;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if self.audience != AUDIENCE
+            || grant.id().is_empty()
+            || !grant.owner.starts_with("prn_")
+            || grant.iat > now + LEEWAY_SECS as i64
+            || grant.exp <= now
+            || grant.exp != grant.iat.saturating_add(BRAIN_TTL_SECS)
+            || [&grant.payload_hash, &grant.binding]
+                .iter()
+                .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(TokenError::Invalid("invalid account approval".into()));
+        }
+        Ok(grant)
     }
 
     /// Verify a brain request token's signature, issuer, audience, issued-at
@@ -572,6 +649,55 @@ mod tests {
         assert!(verifier.verify(&brain_token).is_err());
         let (turn_token, _) = signer.sign(&grant(), now()).expect("sign");
         assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
+    }
+    #[test]
+    fn approved_operations_are_not_turns_or_hand_leases() {
+        let (pem, _) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(pem.as_bytes()).unwrap();
+        let sign = |at| {
+            signer
+                .sign_approval(
+                    "thread",
+                    "prn_1",
+                    "call",
+                    &"a".repeat(64),
+                    &"b".repeat(64),
+                    at,
+                )
+                .unwrap()
+        };
+        let verifier = signer.verifier_for(AUDIENCE);
+        let token = sign(now());
+        let verified = verifier.verify_approval(&token).unwrap();
+        assert_eq!(verified.id(), "call");
+        assert!(verifier.verify(&token).is_err());
+        assert!(
+            verifier
+                .verify_approval(&sign(now() - BRAIN_TTL_SECS - 1))
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify_approval(&sign(now() + LEEWAY_SECS as i64 + 1_000))
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify_approval(&signer.sign(&grant(), now()).unwrap().0)
+                .is_err()
+        );
+        assert!(
+            signer
+                .verifier_for(HANDS_AUDIENCE)
+                .verify_approval(&token)
+                .is_err()
+        );
+        assert!(
+            signer
+                .verifier_for(BRAIN_AUDIENCE)
+                .verify_brain_request(&token, "thread")
+                .is_err()
+        );
     }
 }
 #[cfg(test)]

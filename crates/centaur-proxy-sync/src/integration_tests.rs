@@ -1161,6 +1161,85 @@ fn codemode_sandbox_secret(body: &Value) -> &Value {
 }
 
 #[tokio::test]
+async fn approved_account_rechecks_only_the_chosen_credential() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let actor = f.principal("personal").await;
+    sqlx::query("UPDATE users SET status = 'active', admin = false WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE principals SET kind = 'user', foreign_id = NULL, console_user_id = $1 WHERE id = $2")
+        .bind(f.admin).bind(actor).execute(&f.pool).await.unwrap();
+    // The provider slug is fixed. Every run uses a different owner, grant and broker.
+    sqlx::query("INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,created_at,updated_at)
+                 VALUES ('google-gmail-drafts','google','synthetic',$1,true,now(),now())
+                 ON CONFLICT (slug) DO NOTHING")
+        .bind(f.admin).execute(&f.pool).await.unwrap();
+    let app: i64 = sqlx::query_scalar("SELECT id FROM oauth_apps WHERE slug='google-gmail-drafts'")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let selected = f.broker_credential("selected", Some(app), true).await;
+    sqlx::query("UPDATE broker_credentials SET provider_email=u.email,provider_subject=$1,
+                 scopes=jsonb_build_array('https://www.googleapis.com/auth/gmail.compose')
+                 FROM users u WHERE broker_credentials.id=$2 AND u.id=broker_credentials.created_by_id")
+        .bind(f.name("subject")).bind(selected).execute(&f.pool).await.unwrap();
+    let wrapper = f
+        .wrapper_secret("approved", selected, selected, "drafts.example.test")
+        .await;
+    let other = f
+        .static_secret("not-approved", "X-Other", "other.example.test")
+        .await;
+    for secret in [wrapper, other] {
+        f.grant(
+            Grantee::Principal(actor),
+            "static_secret_id",
+            secret,
+            DIRECT,
+        )
+        .await;
+    }
+    let grants = centaur_console_db::account_grants(&f.pool, actor)
+        .await
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    let permit = f
+        .turn_signer
+        .sign_approval(
+            "api:acl_test:s:room",
+            &centaur_console_db::oid("prn", actor),
+            "ap_1",
+            grants[0]["binding"].as_str().unwrap(),
+            &"b".repeat(64),
+            now(),
+        )
+        .unwrap();
+    let fetch = async || {
+        f.codemode(Some(CODEMODE_SYNC_TOKEN), Some(&permit), json!({}))
+            .await
+    };
+    let (status, body) = fetch().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(secret_hosts(&body), vec!["drafts.example.test"]);
+    assert_eq!(body["secrets"][0]["source"]["value"], "known secret");
+    assert_eq!(body["transforms"], json!([]));
+    assert!(body.get("postgres").is_none());
+
+    // The decision is still within its validity period. A revoked connection wins.
+    sqlx::query("UPDATE broker_credentials SET dead=true WHERE id=$1")
+        .bind(selected)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, response) = fetch().await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.get("secrets").is_none());
+}
+
+#[tokio::test]
 async fn tenant_config_serves_a_principal_without_a_proxy() {
     let Some(f) = Fixture::with_jwt(true).await else {
         return;

@@ -53,6 +53,7 @@ pub struct Projector {
 struct Running {
     turn: Turn,
     first_token: bool,
+    pending_account_call: bool,
     open_agents: std::collections::BTreeMap<String, Value>,
     model: Option<String>,
     reasoning_effort: Option<String>,
@@ -314,6 +315,13 @@ impl Projector {
                 }
             }
             Some("result") => self.finish(&mut out, request_id, entry.body, entry.created_at_ms),
+            Some(crate::account_calls::EVENT) => {
+                if let Some(running) = self.turns.get_mut(request_id) {
+                    running.pending_account_call = entry.body["payload"]["pending"] == true;
+                    // Only signal a refresh. Private fields never belong in the room stream.
+                    out.push(crate::account_calls::EVENT, "{}".to_string(), false);
+                }
+            }
             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
                 if self.turns.contains_key(request_id)
                     && let Some(payload) = entry.body.get("payload")
@@ -396,6 +404,7 @@ impl Projector {
             Running {
                 turn,
                 first_token: false,
+                pending_account_call: false,
                 open_agents: Default::default(),
                 model: None,
                 reasoning_effort: None,
@@ -479,6 +488,11 @@ impl Projector {
             }
         }
         if let Some(running) = &mut running {
+            // Interrupting a paused tool drops its future before it can emit
+            // the second invalidation. Let viewers fetch the terminal status.
+            if running.pending_account_call {
+                out.push(crate::account_calls::EVENT, "{}".to_string(), false);
+            }
             for id in running.open_agents.keys().cloned().collect::<Vec<_>>() {
                 let mut node = running.open_agents[&id].clone();
                 node["state"] = json!(if status == "cancelled" {
@@ -587,6 +601,47 @@ mod tests {
             request_id: Some(request_id),
             created_at_ms: at,
             body,
+        }
+    }
+
+    #[test]
+    fn account_approval_refresh_never_projects_private_details() {
+        let mut projector = Projector::new("session", "thread");
+        let private = json!({"type":crate::account_calls::EVENT,
+            "payload":{"request":"private","payload_hash":"private"}});
+        assert!(projector.project(&entry(1, "turn", 0, &private)).is_empty());
+        projector.project(&entry(2, "turn", 1, &json!({"type":"running"})));
+        let events = projector.project(&entry(3, "turn", 2, &private));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, crate::account_calls::EVENT);
+        assert_eq!(events[0].data, "{}");
+        assert!(!events[0].terminal);
+    }
+
+    #[test]
+    fn an_interrupted_account_call_refreshes_views_before_the_stream_ends() {
+        for status in ["cancelled", "failed"] {
+            for settled in [false, true] {
+                let mut projector = Projector::new("session", "thread");
+                let change = |pending: bool| json!({"type":crate::account_calls::EVENT,"payload":{"pending":pending}});
+                projector.project(&entry(1, "turn", 0, &json!({"type":"running"})));
+                projector.project(&entry(2, "turn", 1, &change(true)));
+                if settled {
+                    projector.project(&entry(3, "turn", 2, &change(false)));
+                }
+                let result = json!({"type":"result","status":status});
+                let events = projector.project(&entry(4, "turn", 3, &result));
+                assert!(events.last().unwrap().terminal);
+                let mut refreshes = events
+                    .iter()
+                    .filter(|e| e.event_type == crate::account_calls::EVENT);
+                if !settled {
+                    let refresh = refreshes.next().expect("pending decision must close");
+                    assert!(!refresh.terminal);
+                    assert_eq!(refresh.data, "{}");
+                }
+                assert!(refreshes.next().is_none());
+            }
         }
     }
 

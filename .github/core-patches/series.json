@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "7e6a500a5a1db69252d6155f956f2c2280c45f66",
+  "result_tree": "d3fba3fab0718f20bc671238f7693d90e284077f",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -455,6 +455,10 @@
     {
       "file": "0114-speaker-steering-tests.patch",
       "sha256": "16ba842f4827f3b775c73ae44a6fc0188af78536a993ba4a907f4c25c0733424"
+    },
+    {
+      "file": "0115-single-use-account-calls.patch",
+      "sha256": "5bffadbb7564fd16ed6ca18263790d901b753ca628acd6f20bf370b3f2cff518"
     }
   ]
 }

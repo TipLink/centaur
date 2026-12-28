@@ -1,0 +1,4275 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5f631aa30c1ed568ecf6b1b6fa98e81ecf1196c6..895bdeb405f12218d2f776b95c209e7df3d84be8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -672,6 +672,7 @@ name = "centaur-codemode-protocol"
+ version = "0.1.0"
+ dependencies = [
+  "aws-lc-rs",
++ "base64 0.23.1",
+  "jsonwebtoken",
+  "serde",
+  "serde_json",
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 7e46467690a8f3b89211190894bb8d464acbd090..30e4df15e6b1f5f9db8abd2db4a6ce685ca860ba 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -68,7 +68,7 @@ pub(crate) struct DelegatedUser {
+     pub email: String,
+     name: Option<String>,
+     slack: Option<(String, String)>,
+-    expires_at: i64,
++    pub(crate) expires_at: i64,
+ }
+ 
+ impl DelegatedUser {
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 2699090a3852045199884de894dc808d37eee921..bc8d344132df6a7350eab529977ebd0319200ec8 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -63,6 +63,7 @@ struct Fixture {
+     /// Requests the Brain received, as (path suffix, body).
+     brain: Arc<Mutex<Vec<(String, Value)>>>,
+     questions: Arc<Mutex<Vec<Value>>>,
++    approvals: Arc<Mutex<Vec<Value>>>,
+     grants: TurnTokenVerifier,
+     suffix: String,
+ }
+@@ -193,6 +194,7 @@ impl Fixture {
+         let slack_key = format!("slack:{TEAM}:{channel}:1700000000.000100");
+         let brain = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+         let questions = Arc::new(Mutex::new(Vec::<Value>::new()));
++        let approvals = Arc::new(Mutex::new(Vec::<Value>::new()));
+         let record = |suffix: &'static str, reply: Value| {
+             let brain = brain.clone();
+             post(move |Json(body): Json<Value>| async move {
+@@ -208,6 +210,16 @@ impl Fixture {
+             })
+         };
+         let fake = Router::new()
++            .route(
++                "/v1/threads/{key}/account-approvals",
++                post({
++                    let (approvals, brain)=(approvals.clone(),brain.clone());
++                    async move |Json(body):Json<Value>|{
++                        brain.lock().unwrap().push(("account-approvals".into(),body));
++                        Json(json!(approvals.lock().unwrap().clone()))
++                    }
++                }),
++            )
+             .route("/v1/threads/{key}", get(async || Json(json!({}))))
+             .route("/v1/threads/{key}/dispatch",get(async || Json(json!(["compare","swarm"])))
+                 .post({
+@@ -325,6 +337,7 @@ impl Fixture {
+             slack_key,
+             brain,
+             questions,
++            approvals,
+             grants: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+             suffix,
+         };
+@@ -1036,7 +1049,53 @@ async fn settings_require_a_client_and_person_pair() {
+     assert_eq!(own["schedules"].as_array().unwrap().len(), 1);
+     assert_eq!(own["schedules"][0]["id"], tasks[0]);
+     assert!(own["schedules"][0]["nextRunAt"].is_string());
+-    assert!(own["integrations"].is_array());
++    // Grace has the opposite states and newer rows for both providers.
++    sqlx::query(
++        "insert into oauth_apps(slug,provider,client_id,created_by_id,created_at,updated_at)
++         select slug,provider,'example',u.id,now(),now() from users u
++         cross join (values ('google-gmail-drafts','google'),('slack','slack')) a(slug,provider)
++         where u.email=$1",
++    )
++    .bind(&f.ada.email)
++    .execute(&f.console)
++    .await
++    .unwrap();
++    sqlx::query(
++        "insert into broker_credentials(oauth_app_id,created_by_id,token_endpoint,dead,created_at,updated_at)
++         select a.id,u.id,'https://example.invalid/token',(a.slug='slack')=(u.email=$1),
++                now(),now()+case when u.email=$2 then interval '1 second' else interval '0 seconds' end
++         from oauth_apps a cross join users u where u.email in ($1,$2)
++         and a.slug in ('slack','google-gmail-drafts')",
++    )
++    .bind(&f.ada.email)
++    .bind(&f.grace.email)
++    .execute(&f.console)
++    .await
++    .unwrap();
++    let states = f.as_person(&f.ada, path, None, OK).await;
++    assert_eq!(
++        states["integrations"],
++        json!([
++            {"slug":"google-gmail-drafts","enabled":true,"status":"connected"},
++            {"slug":"slack","enabled":true,"status":"needs_reconnect"}
++        ])
++    );
++    sqlx::query(
++        "update broker_credentials set dead=true,dead_reason='disconnected'
++         where created_by_id=(select id from users where email=$1)",
++    )
++    .bind(&f.ada.email)
++    .execute(&f.console)
++    .await
++    .unwrap();
++    let disconnected = f.as_person(&f.ada, path, None, OK).await;
++    assert_eq!(
++        disconnected["integrations"],
++        json!([
++            {"slug":"google-gmail-drafts","enabled":true,"status":"available"},
++            {"slug":"slack","enabled":true,"status":"available"}
++        ])
++    );
+     let other = f
+         .as_person(
+             &f.ada,
+@@ -1056,7 +1115,7 @@ async fn settings_require_a_client_and_person_pair() {
+     assert_eq!(result["skills"][0]["listed"], true);
+     f.as_person(&f.ada, path, Some(&change), StatusCode::BAD_REQUEST)
+         .await;
+-    assert_eq!(own, other);
++    assert_eq!(disconnected, other);
+     let change = |index: usize, enabled: bool| json!({"kind":"schedule","id":tasks[index],"enabled":enabled});
+     f.as_person(
+         &f.ada,
+@@ -1148,3 +1207,274 @@ async fn dispatch_uses_only_the_attached_machine_session_and_a_dedicated_command
+             .any(|(name, _)| name == "turns")
+     );
+ }
++
++#[tokio::test]
++async fn account_decisions_need_both_room_authority_and_verified_person() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let room = format!(
++        "/api/session/api:{}:s:{}",
++        f.machine.0,
++        uuid::Uuid::new_v4()
++    );
++    f.send(
++        &room,
++        &f.machine.1,
++        &[],
++        Some(&json!({"harness_type":"nanocode","principal":f.shared_principal})),
++        OK,
++    )
++    .await;
++    let path = format!("{room}/account-approvals");
++    let jwt = f.issuer.token(&f.ada.email);
++    let delegated = format!("Bearer {}", f.client.1);
++    let headers = [
++        ("x-centaur-account-authorization", delegated.as_str()),
++        ("x-centaur-account-assertion", jwt.as_str()),
++    ];
++    for incomplete in [&headers[..1], &headers[1..], &headers[..0]] {
++        f.send(&path, &f.machine.1, incomplete, None, FORBIDDEN)
++            .await;
++    }
++    let mut duplicate = headers.to_vec();
++    duplicate.push(headers[1]);
++    f.send(&path, &f.machine.1, &duplicate, None, FORBIDDEN)
++        .await;
++    let other_jwt = f.issuer.token(&f.grace.email);
++    let other = [
++        headers[0],
++        ("x-centaur-account-assertion", other_jwt.as_str()),
++    ];
++    // Even a stale private response for a former pilot must become a status-only row.
++    let public = json!({"approval_id":"a","execution_id":"e","owner_principal":f.grace.principal,
++        "status":"pending","expires_at":"2030-01-01T00:00:00Z"});
++    let mut pending = public.clone();
++    pending["request"] = json!({"details":"synthetic-private"});
++    pending["payload_hash"] = json!("bound-hash");
++    pending["binding"] = json!("private-binding");
++    f.approvals.lock().unwrap().push(pending);
++    for auth in [&other, &headers] {
++        let view = f.send(&path, &f.machine.1, auth, None, OK).await;
++        assert_eq!(view["approvals"], json!([public]));
++        assert_eq!(view["can_request"], false);
++    }
++    f.approvals.lock().unwrap().clear();
++    f.send(
++        &path,
++        &f.machine.1,
++        &other,
++        Some(&json!({"id":"a","choice":"allow","payload_hash":"bound-hash"})),
++        FORBIDDEN,
++    )
++    .await;
++    f.send(
++        &format!("{room}/execute"),
++        &f.machine.1,
++        &other,
++        Some(&execute()),
++        FORBIDDEN,
++    )
++    .await;
++    let response = f.send(&path, &f.machine.1, &headers, None, OK).await;
++    assert_eq!(response["viewer"], f.ada.principal);
++    let mut input = execute();
++    input["metadata"] = json!({"account_approver":{"principal":f.grace.principal}});
++    f.send(
++        &format!("{room}/execute"),
++        &f.machine.1,
++        &headers,
++        Some(&input),
++        OK,
++    )
++    .await;
++    let turn = f.last_brain_call("turns");
++    // An opted-in room without an active personal grant is an ordinary turn.
++    assert!(turn["metadata"].get("account_approver").is_none());
++    assert!(turn["metadata"]["api_client_id"].is_string());
++    let grant = f
++        .grants
++        .verify(turn["tool_token"].as_str().unwrap())
++        .unwrap();
++    assert_eq!(grant.sub, f.shared_principal);
++    assert_eq!(grant.requester, None);
++    assert!(!turn.to_string().contains(&jwt));
++    let decision = json!({"id":"a","choice":"allow","payload_hash":"h"});
++    f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
++        .await;
++    assert_eq!(
++        f.last_brain_call("account-approvals"),
++        json!({"decision":decision,"viewer":f.ada.principal})
++    );
++}
++
++#[tokio::test]
++async fn approved_binding_follows_the_live_user_and_direct_grant() {
++    use centaur_console_db::{SecretValues, account_grants, approved_account_config, decode_oid};
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let pool = &f.console;
++    let id = decode_oid("prn", &f.ada.principal).unwrap();
++    let grace = decode_oid("prn", &f.grace.principal).unwrap();
++    sqlx::query("WITH person AS (SELECT id,email FROM users WHERE email=$1),
++        apps AS (INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,created_at,updated_at)
++        SELECT slug,provider,'synthetic',person.id,provider='slack',now(),now() FROM person
++        CROSS JOIN (VALUES ('google-gmail-drafts','google'),('slack','slack')) a(slug,provider)
++        RETURNING id,provider),
++        creds AS (INSERT INTO broker_credentials(oauth_app_id,created_by_id,token_endpoint,provider_subject,
++                        provider_email,labels,scopes,access_token,created_at,updated_at)
++        SELECT a.id,u.id,'https://example.invalid',case when a.provider='slack' then $2::text else 'account-1' end,
++            u.email,jsonb_build_object('slack_team_id',$3::text),
++            case when a.provider='slack' then jsonb_build_array('channels:read','channels:history')
++                 else jsonb_build_array('https://www.googleapis.com/auth/gmail.compose') end,
++            'not-a-live-credential',now(),now() FROM apps a,person u RETURNING id,created_by_id),
++        wrappers AS (INSERT INTO static_secrets(broker_credential_id,created_by_id,inject_config,created_at,updated_at)
++        SELECT id,created_by_id,jsonb_build_object('header','Authorization'),now(),now() FROM creds RETURNING *),
++        sources AS (INSERT INTO secret_sources(static_secret_id,source_type,broker_credential_id,created_at,updated_at)
++        SELECT id,'token_broker',broker_credential_id,now(),now() FROM wrappers),
++        rules AS (INSERT INTO request_rules(static_secret_id,host,created_at,updated_at)
++        SELECT id,'example.invalid',now(),now() FROM wrappers)
++        INSERT INTO grants(principal_id,static_secret_id,created_by_id,priority,created_at,updated_at)
++        SELECT $4,id,created_by_id,0,now(),now() FROM wrappers")
++        .bind(&f.ada.email).bind(&f.ada.slack).bind(TEAM).bind(id).execute(pool).await.unwrap();
++    let accounts = account_grants(pool, id).await.unwrap();
++    assert_eq!(accounts.len(), 2);
++    assert_eq!(accounts[0]["app"], "google-gmail-drafts");
++    assert_eq!(accounts[1]["team"], TEAM);
++    assert_eq!(accounts[1]["member"], f.ada.slack);
++    assert!(account_grants(pool, grace).await.unwrap().is_empty());
++    assert!(
++        !json!(accounts)
++            .to_string()
++            .contains("not-a-live-credential")
++    );
++    let binding = accounts[0]["binding"].as_str().unwrap();
++    let lookup =
++        |principal| approved_account_config(pool, SecretValues::Redacted, principal, binding);
++    assert!(lookup(id).await.unwrap().is_some());
++    assert!(lookup(grace).await.unwrap().is_none());
++
++    let room = format!(
++        "/api/session/api:{}:s:{}",
++        f.machine.0,
++        uuid::Uuid::new_v4()
++    );
++    f.send(
++        &room,
++        &f.machine.1,
++        &[],
++        Some(&json!({"harness_type":"nanocode","principal":f.shared_principal})),
++        OK,
++    )
++    .await;
++    let path = format!("{room}/account-approvals");
++    let jwt = f.issuer.token(&f.ada.email);
++    let delegated = format!("Bearer {}", f.client.1);
++    let headers = [
++        ("x-centaur-account-authorization", delegated.as_str()),
++        ("x-centaur-account-assertion", jwt.as_str()),
++    ];
++    f.send(
++        &format!("{room}/execute"),
++        &f.machine.1,
++        &headers,
++        Some(&execute()),
++        OK,
++    )
++    .await;
++    let turn = f.last_brain_call("turns");
++    assert_eq!(
++        turn["metadata"]["account_approver"]["principal"],
++        f.ada.principal
++    );
++    assert!(
++        turn["metadata"]["account_approver"]["expires_at"]
++            .as_i64()
++            .unwrap()
++            > time::OffsetDateTime::now_utc().unix_timestamp()
++    );
++    assert_eq!(
++        turn["metadata"]["account_approver"]["accounts"],
++        json!(accounts)
++    );
++    let hash = "b".repeat(64);
++    *f.approvals.lock().unwrap() = vec![
++        json!({"approval_id":"a","owner_principal":f.ada.principal,"binding":binding,
++        "status":"pending","payload_hash":hash}),
++    ];
++
++    let decision = json!({"id":"a","choice":"allow","payload_hash":hash});
++    let result = f
++        .send(&path, &f.machine.1, &headers, Some(&decision), OK)
++        .await;
++    assert!(!result.to_string().contains(binding));
++    assert!(!result.to_string().contains("permit"));
++    let request = f.last_brain_call("account-approvals");
++    let permit = request["permit"].as_str().unwrap();
++    let claim = f.grants.verify_approval(permit).unwrap();
++    assert_eq!(claim.binding, binding);
++    assert_eq!(claim.owner, f.ada.principal);
++    assert_eq!(claim.id(), "a");
++    assert_eq!(claim.payload_hash, hash);
++    assert!(f.grants.verify(permit).is_err());
++    f.send(
++        &path,
++        &f.machine.1,
++        &headers,
++        Some(&json!({"id":"a","choice":"decline","payload_hash":hash})),
++        OK,
++    )
++    .await;
++    assert!(
++        f.last_brain_call("account-approvals")
++            .get("permit")
++            .is_none()
++    );
++    f.send(
++        &path,
++        &f.machine.1,
++        &headers,
++        Some(&json!({"id":"a","choice":"allow","payload_hash":"other"})),
++        OK,
++    )
++    .await;
++    assert!(
++        f.last_brain_call("account-approvals")
++            .get("permit")
++            .is_none()
++    );
++
++    sqlx::query("UPDATE broker_credentials SET provider_subject='a-different-account' WHERE provider_subject='account-1'")
++        .execute(pool).await.unwrap();
++    assert!(lookup(id).await.unwrap().is_none());
++    f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
++        .await;
++    assert!(
++        f.last_brain_call("account-approvals")
++            .get("permit")
++            .is_none()
++    );
++    sqlx::query("UPDATE broker_credentials SET provider_subject='account-1' WHERE provider_subject='a-different-account'")
++        .execute(pool).await.unwrap();
++    assert!(lookup(id).await.unwrap().is_some());
++    sqlx::query("UPDATE broker_credentials SET labels='{}'::jsonb WHERE provider_subject=$1")
++        .bind(&f.ada.slack)
++        .execute(pool)
++        .await
++        .unwrap();
++    assert_eq!(account_grants(pool, id).await.unwrap().len(), 1);
++    sqlx::query("DELETE FROM grants WHERE principal_id=$1 AND static_secret_id IS NOT NULL")
++        .bind(id)
++        .execute(pool)
++        .await
++        .unwrap();
++    assert!(lookup(id).await.unwrap().is_none());
++    f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
++        .await;
++    assert!(
++        f.last_brain_call("account-approvals")
++            .get("permit")
++            .is_none()
++    );
++}
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 787da62ec012dc0906fe8d0314a960fe7a309310..fe06c3a58b6734adf132c3bda34f93a5bad89597 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -387,6 +387,14 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+                 (Method::HEAD, Capability::SessionsRead),
+             ],
+         )
++        .methods(
++            "/api/session/{thread_key}/account-approvals",
++            get(account_approvals).post(account_approvals),
++            [
++                (Method::GET, Capability::SessionsRead),
++                (Method::POST, Capability::SessionsWrite),
++            ],
++        )
+         .methods(
+             "/api/session/{thread_key}/user-input",
+             get(list_user_input_requests),
+@@ -1173,6 +1181,7 @@ async fn execute_session(
+     api_client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path(raw_thread_key): Path<String>,
++    headers: HeaderMap,
+     Json(request): Json<ExecuteSessionRequest>,
+ ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+@@ -1187,6 +1196,26 @@ async fn execute_session(
+     if let Some(client) = api_client.as_deref() {
+         metadata = Some(client.metadata(channel.as_deref(), metadata));
+     }
++    if headers.contains_key("x-centaur-account-authorization")
++        || headers.contains_key("x-centaur-account-assertion")
++    {
++        let (viewer, _) = account_viewer(
++            &state,
++            api_client.as_deref(),
++            &thread_key,
++            &headers,
++            Method::POST,
++        )
++        .await?;
++        let accounts = current_account_grants(&state, &viewer).await?;
++        // Keep the approver separate from requester_principal_foreign_id. The latter
++        // would grant an entire shared turn access to personal credentials.
++        if !accounts.is_empty() {
++            metadata
++                .as_mut()
++                .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
++        }
++    }
+     SessionTarget::from_thread_key(&thread_key)
+         .admit(&state, &caller, &thread_key, metadata.as_ref())
+         .await?;
+@@ -1407,6 +1436,7 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
+     if let Value::Object(fields) = metadata {
+         fields.remove("api_client_id");
++        fields.remove("account_approver");
+         if caller_class != CallerClass::Console {
+             fields.remove("requester_principal_foreign_id");
+         }
+@@ -1455,6 +1485,148 @@ async fn interrupt_session_execution(
+     }))
+ }
+ 
++async fn current_account_grants(
++    state: &AppState,
++    viewer: &crate::api_clients::DelegatedUser,
++) -> Result<Vec<Value>, ApiError> {
++    let id = centaur_console_db::decode_oid("prn", &viewer.principal)
++        .ok_or_else(|| ApiError::Forbidden("unknown approver".into()))?;
++    centaur_console_db::account_grants(&state.console_db()?, id)
++        .await
++        .map_err(|_| ApiError::Forbidden("account approval unavailable".into()))
++}
++
++async fn account_viewer(
++    state: &AppState,
++    shared: Option<&ApiClientContext>,
++    key: &ThreadKey,
++    headers: &HeaderMap,
++    method: Method,
++) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
++    let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
++    let denied = || ApiError::Forbidden("account approval unavailable".into());
++    if shared.user().is_some()
++        || !key
++            .as_str()
++            .starts_with(&format!("{}s:", shared.thread_key_prefix()))
++    {
++        return Err(denied());
++    }
++    let mut secondary = HeaderMap::new();
++    for (source, target) in [
++        ("x-centaur-account-authorization", "authorization"),
++        (
++            "x-centaur-account-assertion",
++            crate::user_assertion::USER_ASSERTION_HEADER,
++        ),
++    ] {
++        let mut entries = headers.get_all(source).iter();
++        let value = entries.next().ok_or_else(denied)?;
++        if entries.next().is_some() {
++            return Err(denied());
++        }
++        secondary.insert(target, value.clone());
++    }
++    let mut caller = state.auth().authenticate(&secondary)?;
++    if caller.api_client_token().is_none() {
++        return Err(denied());
++    }
++    let pool = state.console_db()?;
++    let mut client = crate::api_clients::refresh_api_client(&pool, &mut caller).await?;
++    if !caller.has_capability(Capability::SessionsRead)
++        || (method == Method::POST && !caller.has_capability(Capability::SessionsWrite))
++    {
++        return Err(denied());
++    }
++    client.verify_user(state, &pool, &secondary).await?;
++    // A verified room member can see that a turn is waiting. Sending with
++    // an account and deciding still require the configured client/user pair.
++    let enrolled = client.settings_user(state).is_some();
++    if !enrolled && method != Method::GET {
++        return Err(denied());
++    }
++    Ok((client.user().ok_or_else(denied)?.clone(), enrolled))
++}
++
++// The primary bearer proves access to the shared room. The second, separately
++// scoped client and Access assertion prove the viewer without changing the
++// session principal or making private credentials available to shared tools.
++async fn account_approvals(
++    State(state): State<AppState>,
++    shared: Option<Extension<ApiClientContext>>,
++    Path(raw): Path<String>,
++    method: Method,
++    headers: HeaderMap,
++    body: Bytes,
++) -> Result<Response, ApiError> {
++    let key = ThreadKey::try_from(raw)?;
++    let (viewer, enrolled) =
++        account_viewer(&state, shared.as_deref(), &key, &headers, method.clone()).await?;
++    let decision = if method == Method::POST {
++        let value: Value = serde_json::from_slice(&body)
++            .map_err(|_| ApiError::BadRequest("invalid decision".into()))?;
++        if !value.is_object() {
++            return Err(ApiError::BadRequest("invalid decision".into()));
++        }
++        Some(value)
++    } else {
++        None
++    };
++    let accounts = if enrolled && decision.as_ref().is_none_or(|d| d["choice"] == "allow") {
++        current_account_grants(&state, &viewer).await?
++    } else {
++        Vec::new()
++    };
++    match state
++        .runtime()?
++        .account_approvals(&key, &viewer.principal, decision, &accounts)
++        .await
++    {
++        Ok(mut rows) => {
++            // Fail closed if the enrollment changed while a card was open.
++            // Room metadata carries neither the operation nor its proof.
++            for row in rows.as_array_mut().into_iter().flatten() {
++                if (!enrolled
++                    || row["owner_principal"] != viewer.principal
++                    || row["status"] != "pending")
++                    && let Some(fields) = row.as_object_mut()
++                {
++                    fields.retain(|key, _| {
++                        matches!(
++                            key.as_str(),
++                            "approval_id"
++                                | "execution_id"
++                                | "owner_principal"
++                                | "expires_at"
++                                | "status"
++                        )
++                    });
++                }
++            }
++            Ok((
++                [(axum::http::header::CACHE_CONTROL, "private, no-store")],
++                Json(json!({"viewer":viewer.principal,"can_request":!accounts.is_empty(),"approvals":rows})),
++            ).into_response())
++        }
++        Err(SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Status {
++            status,
++            ..
++        })) if matches!(
++            status,
++            StatusCode::FORBIDDEN
++                | StatusCode::NOT_FOUND
++                | StatusCode::CONFLICT
++                | StatusCode::UNPROCESSABLE_ENTITY
++        ) =>
++        {
++            Ok(status.into_response())
++        }
++        Err(_) => Err(ApiError::ServiceUnavailable(
++            "account approval unavailable".into(),
++        )),
++    }
++}
++
+ async fn list_user_input_requests(
+     State(state): State<AppState>,
+     api_client: Option<Extension<ApiClientContext>>,
+diff --git a/crates/centaur-brain/migrations/0004_account_call_approvals.sql b/crates/centaur-brain/migrations/0004_account_call_approvals.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..61faa74a538e982480dd8379ef2ead1ff46e7824
+--- /dev/null
++++ b/crates/centaur-brain/migrations/0004_account_call_approvals.sql
+@@ -0,0 +1,21 @@
++-- The trusted adapter supplies the immutable operation, including the resolved
++-- account, target, defaults and complete display. Never store OAuth tokens here.
++create table nanocode.account_call_approvals (
++    approval_id text primary key,
++    thread_key text not null references nanocode.thread_sessions(thread_key) on delete cascade,
++    execution_id text not null,
++    input_id text not null check (input_id <> ''),
++    call_id text not null check (call_id <> ''),
++    owner_principal text not null check (owner_principal <> ''),
++    operation jsonb not null check (jsonb_typeof(operation) = 'object'),
++    expires_at timestamptz not null,
++    status text not null default 'pending'
++        check (status in ('pending','allowed','declined','expired','cancelled')),
++    claimed_at timestamptz,
++    check (claimed_at is null or status = 'allowed'),
++    unique (thread_key, execution_id, input_id, call_id)
++);
++revoke all on nanocode.account_call_approvals from public;
++
++revoke all privileges on nanocode.account_call_approvals from centaur_brain;
++grant select, insert, update (status, claimed_at) on nanocode.account_call_approvals to centaur_brain;
+diff --git a/crates/centaur-brain/src/account_calls.rs b/crates/centaur-brain/src/account_calls.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc9eb40c0e37182bceb5d8331a314d894ef62fdb
+--- /dev/null
++++ b/crates/centaur-brain/src/account_calls.rs
+@@ -0,0 +1,859 @@
++//! Private per-call authorization. The owner comes from verified identity,
++//! never a decision body. Only a trusted adapter may construct the operation.
++use crate::worker::Command;
++pub use centaur_codemode_protocol::account as operation;
++use operation::Operation;
++use tokio::sync::{mpsc, oneshot};
++pub const EVENT: &str = "session.account_approval";
++#[derive(Clone)]
++pub struct AccountCalls {
++    pub pool: sqlx::PgPool,
++}
++use serde_json::Value;
++use time::OffsetDateTime;
++
++#[derive(Clone, Copy)]
++pub struct Proposal<'a> {
++    pub thread: &'a str,
++    pub execution: &'a str,
++    pub input: &'a str,
++    pub call: &'a str,
++    pub owner: &'a str,
++    pub operation: &'a Operation,
++    pub expires_at: OffsetDateTime,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Decision {
++    Allow,
++    Decline,
++}
++
++#[derive(Debug, PartialEq)]
++pub enum Outcome {
++    Accepted,
++    Forbidden,
++    Conflict,
++    Missing,
++}
++
++/// Only the live tool that presented the approval receives this decision.
++/// Nothing in the log or table can be replayed to obtain a bearer.
++pub struct Review {
++    pub id: String,
++    result: oneshot::Receiver<Option<String>>,
++}
++impl Review {
++    pub fn channel() -> (oneshot::Sender<Option<String>>, Self) {
++        let (tx, result) = oneshot::channel();
++        (
++            tx,
++            Self {
++                id: uuid::Uuid::new_v4().to_string(),
++                result,
++            },
++        )
++    }
++}
++
++pub trait Connector {
++    /// Return the operation rebuilt from the current verified account, or None
++    /// if the person lost membership, permission, or access to the target.
++    async fn authorize(&self, proposal: Proposal<'_>) -> Option<Operation>;
++    async fn execute(&self, owner: &str, operation: &str, permit: &str) -> Result<Value, ()>;
++}
++
++#[derive(PartialEq, Debug)]
++pub enum Dispatch {
++    Denied,
++    NotClaimed,
++    Complete(Value),
++    Uncertain,
++}
++
++impl AccountCalls {
++    /// Run on the Brain Tokio runtime, outside the shared tool sandbox.
++    /// An invalidation carries no owner, arguments, result or approval hash.
++    pub async fn request<C: Connector>(
++        &self,
++        p: Proposal<'_>,
++        scope: &str,
++        commands: &mpsc::UnboundedSender<Command>,
++        connector: &C,
++        review: Review,
++    ) -> Result<Dispatch, sqlx::Error> {
++        if !connector
++            .authorize(p)
++            .await
++            .is_some_and(|op| op.value() == p.operation.value())
++        {
++            return Ok(Dispatch::Denied);
++        }
++        let Some(id) = self.insert_approval(p, scope, &review.id).await? else {
++            return Ok(Dispatch::NotClaimed);
++        };
++        let invalidate = async |pending: bool| {
++            let (reply, answer) = oneshot::channel();
++            commands
++                .send(Command::AppendEvent {
++                    session_id: scope.to_owned(),
++                    request_id: p.execution.to_owned(),
++                    event_type: EVENT,
++                    payload: serde_json::json!({"pending":pending}),
++                    reply,
++                })
++                .is_ok()
++                && matches!(answer.await, Ok(Ok(true)))
++        };
++        if !invalidate(true).await {
++            sqlx::query(
++                "update nanocode.account_call_approvals set status='cancelled'
++                where approval_id=$1 and status='pending'",
++            )
++            .bind(&id)
++            .execute(&self.pool)
++            .await?;
++            return Ok(Dispatch::NotClaimed);
++        }
++        // This wait holds no network request, pooled connection or database lock.
++        let remaining = std::time::Duration::try_from(p.expires_at - OffsetDateTime::now_utc())
++            .unwrap_or_default();
++        let decision = tokio::time::timeout(remaining, review.result).await;
++        if decision.is_err() {
++            // A finished turn otherwise makes an expired card look cancelled on reload.
++            sqlx::query(
++                "update nanocode.account_call_approvals set status='expired'
++                 where approval_id=$1 and status='pending'",
++            )
++            .bind(&id)
++            .execute(&self.pool)
++            .await?;
++        }
++        if !invalidate(false).await {
++            return Ok(Dispatch::NotClaimed);
++        }
++        let Ok(Ok(Some(permit))) = decision else {
++            return Ok(Dispatch::NotClaimed);
++        };
++        self.dispatch(&id, p, scope, connector, &permit).await
++    }
++
++    #[cfg(test)]
++    async fn propose_account_call(
++        &self,
++        p: Proposal<'_>,
++        scope: &str,
++    ) -> Result<Option<String>, sqlx::Error> {
++        self.insert_approval(p, scope, &uuid::Uuid::new_v4().to_string())
++            .await
++    }
++
++    async fn insert_approval(
++        &self,
++        p: Proposal<'_>,
++        scope: &str,
++        id: &str,
++    ) -> Result<Option<String>, sqlx::Error> {
++        sqlx::query_scalar("with live as (
++            select l.request_id as execution_id,
++            to_timestamp((l.metadata::jsonb #>> '{account_approver,expires_at}')::bigint) as valid_until
++            from nanocode.log_turns l
++            join nanocode.thread_sessions t on l.scope=t.session_id
++            where t.thread_key=$1 and l.request_id=$2 and l.scope=$3
++            and l.metadata::jsonb #>> '{account_approver,principal}'=$6
++            and l.metadata::jsonb #>> '{public_input,payload,client_user_message_id}'=$4
++            and l.status='running' and l.cancel_requested=0 for update of l)
++            insert into nanocode.account_call_approvals
++            (approval_id,thread_key,execution_id,input_id,call_id,owner_principal,operation,expires_at)
++            select $9,$1,execution_id,$4,$5,$6,$7,least($8,valid_until) from live
++            where $8 > clock_timestamp() and valid_until > clock_timestamp()
++            on conflict (thread_key,execution_id,input_id,call_id) do nothing returning approval_id")
++            .bind(p.thread).bind(p.execution).bind(scope).bind(p.input).bind(p.call)
++            .bind(p.owner).bind(p.operation.value()).bind(p.expires_at).bind(id).fetch_optional(&self.pool).await
++    }
++
++    #[cfg(test)]
++    pub async fn decide_account_call(
++        &self,
++        thread: &str,
++        id: &str,
++        viewer: &str,
++        payload_hash: &str,
++        decision: Decision,
++    ) -> Result<Outcome, sqlx::Error> {
++        self.resolve(thread, id, viewer, payload_hash, decision, |_| true)
++            .await
++    }
++
++    pub async fn resolve(
++        &self,
++        thread: &str,
++        id: &str,
++        viewer: &str,
++        payload_hash: &str,
++        decision: Decision,
++        authorize: impl FnOnce(Option<&str>) -> bool,
++    ) -> Result<Outcome, sqlx::Error> {
++        let mut tx = self.pool.begin().await?;
++        // Take the turn lock before the approval row, in the same order as dispatch.
++        let live = sqlx::query_scalar::<_, String>(
++            "select l.request_id from nanocode.log_turns l
++             join nanocode.thread_sessions t on l.scope=t.session_id
++             join nanocode.account_call_approvals a on a.thread_key=t.thread_key and a.execution_id=l.request_id
++             where a.thread_key=$1 and a.approval_id=$2 and a.owner_principal=$3
++             and l.status='running' and l.cancel_requested=0 for update of l")
++            .bind(thread).bind(id).bind(viewer).fetch_optional(&mut *tx).await?;
++        let row = sqlx::query_as::<_, (String, String, bool, bool, Option<String>)>(
++            "select owner_principal,status,expires_at<=clock_timestamp(),
++             encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3,
++             operation #>> '{grant,binding}' from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
++        )
++        .bind(thread)
++        .bind(id)
++        .bind(payload_hash)
++        .fetch_optional(&mut *tx)
++        .await?;
++        let Some((owner, status, expired, matches, binding)) = row else {
++            return Ok(Outcome::Missing);
++        };
++        if owner != viewer {
++            return Ok(Outcome::Forbidden);
++        }
++        if !matches {
++            return Ok(Outcome::Conflict);
++        }
++        let target = match decision {
++            Decision::Allow => "allowed",
++            Decision::Decline => "declined",
++        };
++        if status == target {
++            return Ok(Outcome::Accepted);
++        }
++        if status != "pending" || live.is_none() {
++            return Ok(Outcome::Conflict);
++        }
++        // A repeat of the same terminal decision is harmless. A pending
++        // Allow needs a fresh matching grant even on a previously loaded card.
++        if decision == Decision::Allow && !expired && !authorize(binding.as_deref()) {
++            return Ok(Outcome::Forbidden);
++        }
++        let updated = sqlx::query_scalar::<_, String>(
++            "update nanocode.account_call_approvals set status=case when expires_at<=clock_timestamp()
++             then 'expired' else $2 end where approval_id=$1 returning status",
++        )
++        .bind(id)
++        .bind(if expired { "expired" } else { target })
++        .fetch_one(&mut *tx)
++        .await?;
++        tx.commit().await?;
++        Ok(if updated == target {
++            Outcome::Accepted
++        } else {
++            Outcome::Conflict
++        })
++    }
++
++    /// Re-resolve membership, grant and provider account just before claiming.
++    /// The connector consumes the checked request once. No transaction spans network I/O.
++    async fn dispatch<C: Connector>(
++        &self,
++        id: &str,
++        p: Proposal<'_>,
++        scope: &str,
++        connector: &C,
++        permit: &str,
++    ) -> Result<Dispatch, sqlx::Error> {
++        let Some(authorized) = connector.authorize(p).await else {
++            return Ok(Dispatch::Denied);
++        };
++        if authorized.value() != p.operation.value() {
++            return Ok(Dispatch::Denied);
++        }
++        let Some(raw) = self.claim_account_call(id, p, scope).await? else {
++            return Ok(Dispatch::NotClaimed);
++        };
++        Ok(match connector.execute(p.owner, &raw, permit).await {
++            Ok(value) => Dispatch::Complete(value),
++            Err(()) => Dispatch::Uncertain,
++        })
++    }
++
++    /// Commit the claim before touching the connector. A crash after this point
++    /// is an uncertain outcome, never permission to retry a write.
++    async fn claim_account_call(
++        &self,
++        id: &str,
++        p: Proposal<'_>,
++        scope: &str,
++    ) -> Result<Option<String>, sqlx::Error> {
++        sqlx::query_scalar(
++            "with live as (
++            select l.request_id as execution_id,
++            to_timestamp((l.metadata::jsonb #>> '{account_approver,expires_at}')::bigint) as valid_until
++            from nanocode.log_turns l
++            join nanocode.thread_sessions t on l.scope=t.session_id
++            where t.thread_key=$1 and l.request_id=$2 and l.scope=$3
++            and l.metadata::jsonb #>> '{account_approver,principal}'=$6
++            and l.metadata::jsonb #>> '{public_input,payload,client_user_message_id}'=$4
++            and l.status='running' and l.cancel_requested=0 for update of l)
++            update nanocode.account_call_approvals a set claimed_at=clock_timestamp() from live
++            where live.valid_until>clock_timestamp() and a.execution_id=live.execution_id and a.thread_key=$1 and a.input_id=$4
++            and a.call_id=$5 and a.owner_principal=$6 and a.operation=$7 and a.approval_id=$8
++            and a.claimed_at is null and a.status='allowed' and a.expires_at>clock_timestamp()
++            returning a.operation::text",
++        )
++        .bind(p.thread)
++        .bind(p.execution)
++        .bind(scope)
++        .bind(p.input)
++        .bind(p.call)
++        .bind(p.owner)
++        .bind(p.operation.value())
++        .bind(id)
++        .fetch_optional(&self.pool)
++        .await
++    }
++}
++
++#[derive(sqlx::FromRow, serde::Serialize)]
++pub struct AccountCallView {
++    pub approval_id: String,
++    pub execution_id: String,
++    pub owner_principal: String,
++    #[serde(with = "time::serde::rfc3339")]
++    pub expires_at: OffsetDateTime,
++    pub status: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub request: Option<Value>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub payload_hash: Option<String>,
++    // Internal only. api-rs consumes it and removes it at the HTTP boundary.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub binding: Option<String>,
++}
++
++impl AccountCalls {
++    /// Only project the adapter's display object, never its executable arguments.
++    /// Callers must verify current room membership first.
++    pub async fn account_calls_for_viewer(
++        &self,
++        thread: &str,
++        viewer: &str,
++    ) -> Result<Vec<AccountCallView>, sqlx::Error> {
++        sqlx::query_as("with visible as (
++            select *, case when status in ('pending','allowed') and claimed_at is null and not exists (
++            select 1 from nanocode.log_turns l join nanocode.thread_sessions t on l.scope=t.session_id
++            where t.thread_key=$1 and l.request_id=execution_id and l.status='running' and l.cancel_requested=0)
++            then 'cancelled' when status in ('pending','allowed') and claimed_at is null and expires_at<=statement_timestamp()
++            then 'expired' else status end as effective_status
++            from nanocode.account_call_approvals where thread_key=$1)
++            select approval_id,execution_id,owner_principal,expires_at,effective_status as status,
++            case when owner_principal=$2 and effective_status='pending' then operation->'display' end as request,
++            case when owner_principal=$2 and effective_status='pending' then
++            encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex') end as payload_hash,
++            case when owner_principal=$2 and effective_status='pending' then operation->'grant'->>'binding' end as binding
++            from visible order by expires_at,approval_id")
++            .bind(thread).bind(viewer).fetch_all(&self.pool).await
++    }
++}
++
++mod tool;
++pub use tool::{AccountTool, Host, NAME, spec};
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    use time::Duration;
++
++    struct CountingConnector {
++        current: Option<Operation>,
++        calls: std::sync::atomic::AtomicUsize,
++        lose_reply: bool,
++    }
++
++    impl Connector for CountingConnector {
++        async fn authorize(&self, p: Proposal<'_>) -> Option<Operation> {
++            assert_eq!((p.thread, p.owner), ("room", "alice"));
++            self.current.clone()
++        }
++
++        async fn execute(&self, owner: &str, operation: &str, permit: &str) -> Result<Value, ()> {
++            assert_eq!(owner, "alice");
++            assert_eq!(permit, "test permit");
++            assert_eq!(
++                &serde_json::from_str::<Value>(operation).unwrap(),
++                self.current.as_ref().unwrap().value()
++            );
++            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            if self.lose_reply {
++                Err(())
++            } else {
++                Ok(json!("ok"))
++            }
++        }
++    }
++
++    #[tokio::test]
++    #[ignore = "requires an empty disposable ACCOUNT_CALL_TEST_DATABASE_URL"]
++    async fn private_single_use() -> Result<(), Box<dyn std::error::Error>> {
++        use nanocode::{
++            backend::Prompt,
++            session_host::{SessionLog, Submission},
++        };
++        use nanocode_store_sql::{PgOptions, PgPool, PgSql};
++        let admin = std::env::var("ACCOUNT_CALL_TEST_DATABASE_URL")?;
++        let mut url = url::Url::parse(&admin)?;
++        assert_eq!(url.host_str(), Some("127.0.0.1"));
++        assert_eq!(url.path(), "/account_calls");
++        url.set_username("centaur_brain").unwrap();
++        url.set_password(Some("synthetic")).unwrap();
++        crate::migrate::run(&admin, Some(url.as_str()))
++            .await
++            .unwrap();
++        let admin_pool = sqlx::PgPool::connect(&admin).await?;
++        let pool = sqlx::PgPool::connect(url.as_str()).await?;
++        sqlx::query(
++            "insert into nanocode.thread_sessions(thread_key,session_id) values ('room','worker')",
++        )
++        .execute(&pool)
++        .await?;
++        tokio::task::spawn_blocking(move || {
++            nanocode_executor::Builder::new_multi_thread()
++                .enable_all()
++                .build()
++                .unwrap()
++                .block_on(async move {
++                    let pg_pool = PgPool::new(PgOptions::parse(url.as_str()).unwrap(), 2);
++                    let pg = PgSql::reading(pg_pool.clone(), pg_pool);
++                    let migrated = SessionLog::migrate(&pg).await.unwrap();
++                    let log = SessionLog::new(std::sync::Arc::new(pg), "worker", &migrated);
++                    log.submit(&Submission {
++                        request_id: "exec".into(),
++                        prompt: Prompt::new("synthetic"),
++                        hand: None,
++                        metadata: serde_json::value::to_raw_value(&json!({"thread_key":"room",
++                            "account_approver":{"principal":"alice","expires_at":OffsetDateTime::now_utc().unix_timestamp()+3600},
++                            "public_input":{"payload":{"client_user_message_id":"input"}}
++                        }))
++                            .unwrap(),
++                    })
++                    .await
++                    .unwrap();
++                    log.start("exec").await.unwrap().unwrap();
++                })
++        })
++        .await?;
++        let store = AccountCalls { pool: pool.clone() };
++        let op = Operation::gmail(
++            "alice@example.org",
++            operation::Action::ReadDraft {
++                draft_id: "one".into(),
++            },
++        )
++        .unwrap();
++        let p = Proposal {
++            thread: "room",
++            execution: "exec",
++            input: "input",
++            call: "one",
++            owner: "alice",
++            operation: &op,
++            expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
++        };
++        assert!(store.propose_account_call(p, "other").await?.is_none());
++        for altered in [
++            Proposal { owner: "bob", ..p },
++            Proposal {
++                input: "other-input",
++                ..p
++            },
++        ] {
++            assert!(
++                store
++                    .propose_account_call(altered, "worker")
++                    .await?
++                    .is_none()
++            );
++        }
++        let id = store.propose_account_call(p, "worker").await?.unwrap();
++        assert!(store.propose_account_call(p, "worker").await?.is_none());
++        let other = &store.account_calls_for_viewer("room", "bob").await?[0];
++        assert!(other.request.is_none() && other.payload_hash.is_none());
++        let owner = &store.account_calls_for_viewer("room", "alice").await?[0];
++        assert_eq!(owner.request.as_ref(), Some(&op.value()["display"]));
++        let hash = owner.payload_hash.as_deref().unwrap();
++        assert!(store.claim_account_call(&id, p, "worker").await?.is_none());
++        assert_eq!(
++            store
++                .decide_account_call("room", &id, "bob", hash, Decision::Allow)
++                .await?,
++            Outcome::Forbidden
++        );
++        assert_eq!(
++            store
++                .decide_account_call("room", &id, "alice", "changed", Decision::Allow)
++                .await?,
++            Outcome::Conflict
++        );
++        let allow = || store.decide_account_call("room", &id, "alice", hash, Decision::Allow);
++        let (a, b) = tokio::join!(allow(), allow());
++        assert_eq!((a?, b?), (Outcome::Accepted, Outcome::Accepted));
++        assert_eq!(
++            store
++                .decide_account_call("room", &id, "alice", hash, Decision::Decline)
++                .await?,
++            Outcome::Conflict
++        );
++        assert!(
++            store
++                .claim_account_call(
++                    &id,
++                    Proposal {
++                        operation: &Operation::gmail(
++                            "alice@example.org",
++                            operation::Action::ReadDraft {
++                                draft_id: "two".into()
++                            }
++                        )
++                        .unwrap(),
++                        ..p
++                    },
++                    "worker"
++                )
++                .await?
++                .is_none()
++        );
++        let claim = || store.claim_account_call(&id, p, "worker");
++        let (a, b) = tokio::join!(claim(), claim());
++        assert_eq!(
++            [a?, b?]
++                .into_iter()
++                .flatten()
++                .map(|v| serde_json::from_str::<Value>(&v).unwrap())
++                .collect::<Vec<_>>(),
++            vec![op.value().clone()]
++        );
++        let draft = |account| {
++            Operation::gmail(
++                account,
++                operation::Action::CreateDraft {
++                    to: "to@example.org".into(),
++                    subject: "Test".into(),
++                    body: "Synthetic".into(),
++                },
++            )
++            .unwrap()
++        };
++        for (call, operation, changed, lose_reply) in [
++            (
++                "gmail",
++                draft("alice@example.org"),
++                draft("other@example.org"),
++                true,
++            ),
++            (
++                "slack",
++                Operation::slack(
++                    "T1",
++                    "U1",
++                    operation::Action::SlackHistory {
++                        channel: "C1".into(),
++                    },
++                )
++                .unwrap(),
++                Operation::slack(
++                    "T1",
++                    "U2",
++                    operation::Action::SlackHistory {
++                        channel: "C1".into(),
++                    },
++                )
++                .unwrap(),
++                false,
++            ),
++        ] {
++            let proposal = Proposal {
++                call,
++                operation: &operation,
++                ..p
++            };
++            let request = store
++                .propose_account_call(proposal, "worker")
++                .await?
++                .unwrap();
++            let mut connector = CountingConnector {
++                current: Some(operation.clone()),
++                calls: Default::default(),
++                lose_reply,
++            };
++            assert_eq!(
++                store
++                    .dispatch(&request, proposal, "worker", &connector, "test permit")
++                    .await?,
++                Dispatch::NotClaimed
++            );
++            let row = store
++                .account_calls_for_viewer("room", "alice")
++                .await?
++                .into_iter()
++                .find(|r| r.approval_id == request)
++                .unwrap();
++            let hash = row.payload_hash.unwrap();
++            assert_eq!(
++                store
++                    .decide_account_call("room", &request, "alice", &hash, Decision::Allow)
++                    .await?,
++                Outcome::Accepted
++            );
++            for current in [None, Some(changed)] {
++                connector.current = current;
++                assert_eq!(
++                    store
++                        .dispatch(&request, proposal, "worker", &connector, "test permit")
++                        .await?,
++                    Dispatch::Denied
++                );
++            }
++            assert_eq!(*connector.calls.get_mut(), 0);
++            connector.current = Some(operation.clone());
++            let run = || store.dispatch(&request, proposal, "worker", &connector, "test permit");
++            let (first, second) = tokio::join!(run(), run());
++            let results = [first?, second?];
++            assert!(results.contains(&Dispatch::NotClaimed));
++            let expected = if lose_reply {
++                Dispatch::Uncertain
++            } else {
++                Dispatch::Complete(json!("ok"))
++            };
++            assert!(results.contains(&expected));
++            let restarted = AccountCalls { pool: pool.clone() };
++            assert_eq!(
++                restarted
++                    .dispatch(&request, proposal, "worker", &connector, "test permit")
++                    .await?,
++                Dispatch::NotClaimed
++            );
++            assert_eq!(*connector.calls.get_mut(), 1);
++        }
++        let (offline, receiver) = mpsc::unbounded_channel();
++        drop(receiver);
++        let mut unavailable = CountingConnector {
++            current: None,
++            calls: Default::default(),
++            lose_reply: false,
++        };
++        let unpublished = Proposal {
++            call: "unpublished",
++            ..p
++        };
++        assert_eq!(
++            store
++                .request(
++                    unpublished,
++                    "worker",
++                    &offline,
++                    &unavailable,
++                    Review::channel().1
++                )
++                .await?,
++            Dispatch::Denied
++        );
++        let before = store.account_calls_for_viewer("room", "alice").await?.len();
++        unavailable.current = Some(op.clone());
++        assert_eq!(
++            store
++                .request(
++                    unpublished,
++                    "worker",
++                    &offline,
++                    &unavailable,
++                    Review::channel().1
++                )
++                .await?,
++            Dispatch::NotClaimed
++        );
++        let after = store.account_calls_for_viewer("room", "alice").await?;
++        assert_eq!(after.len(), before + 1);
++        assert!(
++            after
++                .iter()
++                .any(|r| r.status == "cancelled" && r.request.is_none())
++        );
++        assert_eq!(*unavailable.calls.get_mut(), 0);
++        let mut timeout_id = None;
++        for (call, decision) in [
++            ("resume", Some(Decision::Allow)),
++            ("skip", Some(Decision::Decline)),
++            ("timeout", None),
++        ] {
++            let mut proposal = Proposal { call, ..p };
++            let (commands, mut worker) = mpsc::unbounded_channel();
++            let mut connector = CountingConnector {
++                current: Some(op.clone()),
++                calls: Default::default(),
++                lose_reply: false,
++            };
++            let permit = decision == Some(Decision::Allow);
++            let (notify, waiting) = Review::channel();
++            if decision.is_none() {
++                proposal.expires_at = OffsetDateTime::now_utc() + Duration::seconds(1);
++                timeout_id = Some(waiting.id.clone());
++            }
++            let review = async {
++                let mut notify = Some(notify);
++                for initial in [true, false] {
++                    let Some(Command::AppendEvent {
++                        session_id,
++                        request_id,
++                        event_type,
++                        payload,
++                        reply,
++                    }) = worker.recv().await
++                    else {
++                        panic!("expected approval invalidation")
++                    };
++                    assert_eq!(session_id, "worker");
++                    assert_eq!(request_id, "exec");
++                    assert_eq!(event_type, EVENT);
++                    assert_eq!(payload, json!({"pending": initial}));
++                    reply.send(Ok(true)).unwrap();
++                    if initial && let Some(choice) = decision {
++                        let rows = store
++                            .account_calls_for_viewer("room", "alice")
++                            .await
++                            .unwrap();
++                        let active = rows.iter().find(|r| r.status == "pending").unwrap();
++                        assert_eq!(
++                            store
++                                .decide_account_call(
++                                    "room",
++                                    &active.approval_id,
++                                    "alice",
++                                    active.payload_hash.as_deref().unwrap(),
++                                    choice
++                                )
++                                .await
++                                .unwrap(),
++                            Outcome::Accepted
++                        );
++                        notify
++                            .take()
++                            .unwrap()
++                            .send(permit.then(|| "test permit".to_string()))
++                            .unwrap();
++                    }
++                }
++            };
++            let (outcome, ()) = tokio::join!(
++                store.request(proposal, "worker", &commands, &connector, waiting),
++                review
++            );
++            assert_eq!(
++                outcome?,
++                if permit {
++                    Dispatch::Complete(json!("ok"))
++                } else {
++                    Dispatch::NotClaimed
++                }
++            );
++            assert_eq!(*connector.calls.get_mut(), usize::from(permit));
++        }
++        for call in ["decline", "expire", "expire_after_allow", "cancel"] {
++            let proposal = Proposal { call, ..p };
++            let request = store
++                .propose_account_call(proposal, "worker")
++                .await?
++                .unwrap();
++            let row = store
++                .account_calls_for_viewer("room", "alice")
++                .await?
++                .into_iter()
++                .find(|r| r.approval_id == request)
++                .unwrap();
++            assert_eq!(row.execution_id, "exec");
++            assert_eq!(row.owner_principal, "alice");
++            assert!(row.expires_at > OffsetDateTime::now_utc());
++            let binding = row.payload_hash.unwrap();
++            if call == "expire_after_allow" {
++                assert_eq!(
++                    store
++                        .decide_account_call("room", &request, "alice", &binding, Decision::Allow)
++                        .await?,
++                    Outcome::Accepted
++                );
++            }
++            if call.starts_with("expire") {
++                sqlx::query("update nanocode.account_call_approvals set expires_at=now() where approval_id=$1").bind(&request).execute(&admin_pool).await?;
++            } else if call == "cancel" {
++                sqlx::query("update nanocode.log_turns set cancel_requested=1")
++                    .execute(&pool)
++                    .await?;
++            }
++            if call.starts_with("expire") {
++                let visible = store.account_calls_for_viewer("room", "alice").await?;
++                assert!(visible.iter().any(|r| r.approval_id == request
++                    && r.status == "expired"
++                    && r.request.is_none()));
++            }
++            let outcome = store
++                .decide_account_call("room", &request, "alice", &binding, Decision::Decline)
++                .await?;
++            assert_eq!(
++                outcome,
++                if call == "decline" {
++                    Outcome::Accepted
++                } else {
++                    Outcome::Conflict
++                }
++            );
++            assert!(
++                store
++                    .claim_account_call(&request, proposal, "worker")
++                    .await?
++                    .is_none()
++            );
++        }
++        sqlx::query("update nanocode.log_turns set cancel_requested=0")
++            .execute(&pool)
++            .await?;
++        let second = store
++            .propose_account_call(Proposal { call: "two", ..p }, "worker")
++            .await?
++            .unwrap();
++        sqlx::query("update nanocode.log_turns set status='cancelled'")
++            .execute(&pool)
++            .await?;
++        let rows = store.account_calls_for_viewer("room", "alice").await?;
++        assert!(rows.iter().all(|r| r.request.is_none()));
++        let timeout_id = timeout_id.unwrap();
++        assert!(
++            rows.iter()
++                .any(|r| r.approval_id == timeout_id && r.status == "expired")
++        );
++        assert!(
++            rows.iter()
++                .any(|r| r.approval_id == second && r.status == "cancelled")
++        );
++        sqlx::query(
++            "update nanocode.log_turns set status='running',
++            metadata=jsonb_set(metadata::jsonb, '{account_approver,expires_at}', '0')::text",
++        )
++        .execute(&admin_pool)
++        .await?;
++        assert!(
++            store
++                .propose_account_call(
++                    Proposal {
++                        call: "expired-session",
++                        ..p
++                    },
++                    "worker"
++                )
++                .await?
++                .is_none()
++        );
++        Ok(())
++    }
++}
+diff --git a/crates/centaur-brain/src/account_calls/tool.rs b/crates/centaur-brain/src/account_calls/tool.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..03e023e193760d9ea435c31393f10cd5a35612de
+--- /dev/null
++++ b/crates/centaur-brain/src/account_calls/tool.rs
+@@ -0,0 +1,166 @@
++//! The only bridge from an account-bound shared input to an approved
++//! request. The decision and the operation never enter the ordinary cell.
++use super::{
++    AccountCalls, Connector, Dispatch, Proposal,
++    operation::{Action, Operation},
++};
++use crate::{
++    codemode::{self, CodeMode, Turns},
++    user_input::Questions,
++    worker::Command,
++};
++use centaur_codemode_protocol::tools::ToolSpec;
++use nanocode::tool_contract::{
++    Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
++};
++use serde_json::{Value, json};
++use std::sync::Arc;
++use time::OffsetDateTime;
++use tokio::sync::mpsc;
++
++pub const NAME: &str = "request_account_call";
++pub fn spec() -> ToolSpec {
++    ToolSpec {
++        name: NAME,
++        description: "Ask the initiating person to approve one exact call to their connected account. Gmail supports reading by draft_id and creating or replacing an unsent draft with to, subject and body. Replacing overwrites the full draft. Slack can list public channels or read public history by channel ID. Use only when the person requests their own account. Wait for the result. Never repeat an uncertain call. The final answer is shared with everyone in this chat.",
++        input_schema: json!({
++            "type":"object","additionalProperties":false,"required":["action"],
++            "properties":{
++                 "action":{"type":"string","enum":["read_draft","create_draft","replace_draft","slack_channels","slack_history"]},
++                 "draft_id":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},
++                 "body":{"type":"string"},"channel":{"type":"string"}
++            }
++        }),
++    }
++}
++
++#[derive(Clone)]
++pub struct Host {
++    pub store: AccountCalls,
++    pub commands: mpsc::WeakUnboundedSender<Command>,
++}
++
++pub struct AccountTool {
++    pub mode: Arc<CodeMode>,
++    pub host: Host,
++    pub log: Arc<dyn Turns>,
++    pub questions: Questions,
++    pub thread: String,
++    pub scope: String,
++    pub session: String,
++}
++
++struct Approved {
++    mode: Arc<CodeMode>,
++    grant: Value,
++    action: Action,
++}
++
++impl Connector for Approved {
++    async fn authorize(&self, p: Proposal<'_>) -> Option<Operation> {
++        if p.expires_at <= OffsetDateTime::now_utc() {
++            return None;
++        }
++        Operation::propose(&self.grant, self.action.clone())
++    }
++    async fn execute(&self, _owner: &str, raw: &str, permit: &str) -> Result<Value, ()> {
++        // The executor checks the hash and rebuilds the typed request. The
++        // proxy rechecks the exact direct grant before attaching credentials.
++        self.mode.approved(raw, permit).await
++    }
++}
++
++impl AccountTool {
++    async fn run(&self, action: Action, call: String) -> Option<Dispatch> {
++        let running = self.log.running().await.ok()??;
++        if running.cancel_requested
++            || !running.token.as_ref().is_some_and(|t| {
++                t.requester.is_none() && t.as_of.is_none() && t.expires_at > codemode::now_secs()
++            })
++        {
++            return None;
++        }
++        let binding = running.account_approver?;
++        let grant = binding["accounts"]
++            .as_array()?
++            .iter()
++            .find(|g| g["app"] == action.app())?
++            .clone();
++        let operation = Operation::propose(&grant, action.clone())?;
++        let owner = binding["principal"].as_str()?.to_owned();
++        let input = binding["input"].as_str()?.to_owned();
++        let expires_at = OffsetDateTime::from_unix_timestamp(
++            binding["expires_at"]
++                .as_i64()?
++                .min(running.token?.expires_at),
++        )
++        .ok()?;
++        let commands = self.host.commands.upgrade()?;
++        let (_gate, review) = self.questions.approval().await.ok()?;
++        let approved = Approved {
++            mode: self.mode.clone(),
++            grant,
++            action,
++        };
++        let scope = self.scope.clone();
++        let thread = self.thread.clone();
++        let store = self.host.store.clone();
++        let task = self.mode.runtime.spawn(async move {
++            let request = Proposal {
++                thread: &thread,
++                execution: &running.request_id,
++                input: &input,
++                call: &call,
++                owner: &owner,
++                operation: &operation,
++                expires_at,
++            };
++            store
++                .request(request, &scope, &commands, &approved, review)
++                .await
++        });
++        codemode::AbortOnDrop(task).await.ok()?.ok()
++    }
++}
++
++impl Tool for AccountTool {
++    fn definition(&self) -> ToolDefinition {
++        let spec = spec();
++        ToolDefinition::function(spec.name, spec.description, spec.input_schema)
++    }
++    fn supports_parallel_tool_calls(&self) -> bool {
++        false
++    }
++    fn execute<'a, 'b, 'f>(
++        &'a self,
++        input: ToolInput,
++        context: ToolContext<'b>,
++    ) -> ToolCallFuture<'f, ToolResult>
++    where
++        'a: 'f,
++        'b: 'f,
++        Self: 'f,
++    {
++        Box::pin(async move {
++            if context.session_id() != self.session || context.call_id().is_empty() {
++                return Ok(ToolOutput::error(
++                    "Only the initiating chat can request an account call.",
++                ));
++            }
++            let Ok(action) = input.decode_json::<Action>() else {
++                return Ok(ToolOutput::error(
++                    "Invalid personal account operation. No request was sent.",
++                ));
++            };
++            Ok(match self.run(action, context.call_id().to_owned()).await {
++                Some(Dispatch::Complete(value)) => ToolOutput::text(value.to_string()),
++                Some(Dispatch::Uncertain) => ToolOutput::error(
++                    "The account call may have run. Do not retry. Ask the owner to check first.",
++                ),
++                _ => ToolOutput::error(
++                    "The account call was unavailable or not approved. Continue without this account.",
++                ),
++            })
++        })
++    }
++}
+diff --git a/crates/centaur-brain/src/astra.rs b/crates/centaur-brain/src/astra.rs
+index 6a0ad9fc164c1b7a7a5d1b167f2d61f8d0585802..b85a1b3ec490815977aec522c2416d45a58e1c51 100644
+--- a/crates/centaur-brain/src/astra.rs
++++ b/crates/centaur-brain/src/astra.rs
+@@ -52,6 +52,7 @@ fn definitions(
+     credential_selector: bool,
+     with_subagents: bool,
+     with_user_input: bool,
++    with_account: bool,
+ ) -> Vec<nanocode::oai::ToolDefinition> {
+     // Match the SDK's direct-tool order and canonicalization in both the Lite
+     // inventory and ordinary requests.
+@@ -68,6 +69,9 @@ fn definitions(
+     if with_user_input {
+         specs.push(crate::user_input::spec());
+     }
++    if with_account {
++        specs.push(crate::account_calls::spec());
++    }
+     let mut defs: Vec<nanocode::oai::ToolDefinition> = specs
+         .into_iter()
+         .map(|s| nanocode::oai::ToolDefinition::function(s.name, s.description, s.input_schema))
+@@ -111,6 +115,7 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
+     let saved_images = has(crate::images::GENERATE);
+     let with_subagents = has("spawn_agent");
+     let with_user_input = has(crate::user_input::NAME);
++    let with_account = has(crate::account_calls::NAME);
+     let credential_selector = declared.is_some_and(|items| {
+         items.iter().any(|t| {
+             t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
+@@ -122,6 +127,7 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
+         credential_selector,
+         with_subagents,
+         with_user_input,
++        with_account,
+     );
+     let inventory = json!({
+         "id": received["id"], "type": "additional_tools", "role": "developer",
+@@ -161,6 +167,7 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
+             credential_selector,
+             with_subagents,
+             with_user_input,
++            with_account,
+         )
+     };
+     let parallel = RawValue::from_string("true".into())?;
+@@ -222,6 +229,7 @@ mod tests {
+             credential_selector,
+             with_subagents,
+             with_user_input,
++            false,
+         ));
+         inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
+         let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
+@@ -284,6 +292,7 @@ mod tests {
+             credential_selector,
+             with_subagents,
+             with_user_input,
++            false,
+         ));
+         let body = crate::worker::astra_body(raw.as_bytes(), false, (!images).then_some(&mut view))
+             .unwrap()
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 916b28db64b45bf9d1de42b9505a9d674aac451c..96311bf82ffbb4cf2ad909fbb29e8089d058fba2 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -152,6 +152,7 @@ pub fn effects() -> Effects {
+         .declare(tools::LOAD, EffectClass::None)
+         .declare(tools::EXECUTE, EffectClass::External)
+         .declare(crate::user_input::NAME, EffectClass::External)
++        .declare(crate::account_calls::NAME, EffectClass::External)
+         .declare("list_agents", EffectClass::None)
+         .declare("list_agent_models", EffectClass::None)
+         .declare("wait_agent", EffectClass::None)
+@@ -200,10 +201,30 @@ pub(super) async fn acquire(
+ pub struct CodeMode {
+     endpoints: Endpoints,
+     client: reqwest::Client,
+-    runtime: tokio::runtime::Handle,
++    pub(crate) runtime: tokio::runtime::Handle,
++    pub(crate) account_host: Option<crate::account_calls::Host>,
+ }
+ 
+ impl CodeMode {
++    pub(crate) async fn approved(&self, raw: &str, permit: &str) -> Result<Value, ()> {
++        let url = format!(
++            "{}{}",
++            self.endpoints.executor_url,
++            centaur_codemode_protocol::ACCOUNT_CALL_PATH
++        );
++        // Build this client separately to disable both redirects and protocol retries.
++        let client = reqwest::Client::builder()
++            .no_proxy()
++            .redirect(reqwest::redirect::Policy::none())
++            .retry(reqwest::retry::never())
++            .build()
++            .map_err(|_| ())?;
++        match http::post_json(&client, &SERVICE, &url, permit, &raw, EXEC_TIMEOUT, None).await {
++            Ok(Reply::Ok(value)) => Ok(value),
++            _ => Err(()),
++        }
++    }
++
+     pub fn new(
+         endpoints: Endpoints,
+         runtime: tokio::runtime::Handle,
+@@ -217,6 +238,7 @@ impl CodeMode {
+             endpoints,
+             client,
+             runtime,
++            account_host: None,
+         })
+     }
+ 
+@@ -635,6 +657,7 @@ pub struct Turn {
+ /// The thread's running turn, as a tool call sees it.
+ #[derive(Clone, Debug)]
+ pub struct Running {
++    pub account_approver: Option<Value>,
+     pub cancel_requested: bool,
+     pub caller: Option<centaur_session_core::TurnCaller>,
+     pub request_id: String,
+@@ -663,6 +686,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+         Box::pin(async move {
+             #[derive(Default, Deserialize)]
+             struct Metadata {
++                account_approver: Option<serde_json::Value>,
+                 caller: Option<centaur_session_core::TurnCaller>,
+                 #[serde(default)]
+                 tool_token: Option<TurnToken>,
+@@ -682,6 +706,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+             let metadata =
+                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
+             Ok(Some(Running {
++                account_approver: metadata.account_approver,
+                 cancel_requested: record.cancel_requested,
+                 request_id: record.request_id,
+                 caller: metadata.caller,
+@@ -1289,6 +1314,7 @@ pub(crate) mod tests {
+         .await;
+         let code_mode = code_mode(&server);
+         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            account_approver: None,
+             cancel_requested: false,
+             caller: None,
+             request_id: "exe_1".into(),
+@@ -1355,6 +1381,7 @@ pub(crate) mod tests {
+         for turns in [
+             Fixed(None),
+             Fixed(Some(Running {
++                account_approver: None,
+                 cancel_requested: false,
+                 caller: None,
+                 request_id: "exe_2".into(),
+@@ -1450,6 +1477,7 @@ pub(crate) mod tests {
+             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
+         );
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            account_approver: None,
+             cancel_requested: false,
+             caller: None,
+             request_id: "exe_1".into(),
+diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
+index 55d6f4971394eb1dcffa0060997ff07bf1853a00..58dd072b049edd3d06bc73b422662931f202a4d9 100644
+--- a/crates/centaur-brain/src/images.rs
++++ b/crates/centaur-brain/src/images.rs
+@@ -450,6 +450,7 @@ mod tests {
+         };
+         let turns = |token| {
+             Arc::new(Fixed(Some(Running {
++                account_approver: None,
+                 cancel_requested: false,
+                 caller: None,
+                 request_id: "run".into(),
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 864c174f5c0d5dd909b8cb0aa52f915f820782c1..5be2edba2a9ac3b406f4068ecc4c7e4aa6e343a6 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -1,5 +1,6 @@
+ //! centaur-brain: runs agent loops for harness `nanocode` outside sandboxes.
+ 
++mod account_calls;
+ mod activity_summary;
+ mod astra;
+ mod blocks;
+@@ -135,16 +136,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     let sessions = sessions::SessionIds::new(args.database_url.as_deref())?;
+     let setup = codemode::Setup::from_env()?;
+     tracing::info!(executor = %setup.endpoints.executor_url, "Code Mode executor");
+-    let code_mode = std::sync::Arc::new(codemode::CodeMode::new(
+-        setup.endpoints,
+-        tokio::runtime::Handle::current(),
+-    )?);
++    let (commands, receiver) = mpsc::unbounded_channel();
++    let mut code_mode =
++        codemode::CodeMode::new(setup.endpoints, tokio::runtime::Handle::current())?;
++    code_mode.account_host = sessions.account_calls().map(|store| account_calls::Host {
++        store,
++        commands: commands.downgrade(),
++    });
++    let code_mode = std::sync::Arc::new(code_mode);
+     let hands = hands::from_env()?;
+     match &hands {
+         Some(_) => tracing::info!("hand tools are on"),
+         None => tracing::info!("hand tools are off"),
+     }
+-    let (commands, receiver) = mpsc::unbounded_channel();
++
+     let activity_events = if allowed.codex
+         && let Some(config) = activity_summary::from_env(args.openai_base_url.as_deref())
+     {
+diff --git a/crates/centaur-brain/src/otel.rs b/crates/centaur-brain/src/otel.rs
+index af39e7aa188b5ff368e44ba8618153dbf74cca3c..8eaf1894fcac756a98b26224c57acf23d9d7b096 100644
+--- a/crates/centaur-brain/src/otel.rs
++++ b/crates/centaur-brain/src/otel.rs
+@@ -345,6 +345,10 @@ impl ThreadTracer {
+         } else {
+             return;
+         };
++        // Private tool arguments and results never belong in a shared span.
++        if event["payload"]["tool"] == crate::account_calls::NAME {
++            return;
++        }
+         match event["type"].as_str() {
+             Some("tool.call") if self.capture_tool_traces => {
+                 self.record_tool_call(request_id, subagent_id, &event["payload"]);
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index 216dc11840e6bbd8461dba927a61d9a4c9497cc6..b04f2a202b8987711e8ccd05a8e4813e3d0f92d1 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -53,6 +53,7 @@ pub struct Projector {
+ struct Running {
+     turn: Turn,
+     first_token: bool,
++    pending_account_call: bool,
+     open_agents: std::collections::BTreeMap<String, Value>,
+     model: Option<String>,
+     reasoning_effort: Option<String>,
+@@ -314,6 +315,13 @@ impl Projector {
+                 }
+             }
+             Some("result") => self.finish(&mut out, request_id, entry.body, entry.created_at_ms),
++            Some(crate::account_calls::EVENT) => {
++                if let Some(running) = self.turns.get_mut(request_id) {
++                    running.pending_account_call = entry.body["payload"]["pending"] == true;
++                    // Only signal a refresh. Private fields never belong in the room stream.
++                    out.push(crate::account_calls::EVENT, "{}".to_string(), false);
++                }
++            }
+             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
+                 if self.turns.contains_key(request_id)
+                     && let Some(payload) = entry.body.get("payload")
+@@ -396,6 +404,7 @@ impl Projector {
+             Running {
+                 turn,
+                 first_token: false,
++                pending_account_call: false,
+                 open_agents: Default::default(),
+                 model: None,
+                 reasoning_effort: None,
+@@ -479,6 +488,11 @@ impl Projector {
+             }
+         }
+         if let Some(running) = &mut running {
++            // Interrupting a paused tool drops its future before it can emit
++            // the second invalidation. Let viewers fetch the terminal status.
++            if running.pending_account_call {
++                out.push(crate::account_calls::EVENT, "{}".to_string(), false);
++            }
+             for id in running.open_agents.keys().cloned().collect::<Vec<_>>() {
+                 let mut node = running.open_agents[&id].clone();
+                 node["state"] = json!(if status == "cancelled" {
+@@ -590,6 +604,47 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn account_approval_refresh_never_projects_private_details() {
++        let mut projector = Projector::new("session", "thread");
++        let private = json!({"type":crate::account_calls::EVENT,
++            "payload":{"request":"private","payload_hash":"private"}});
++        assert!(projector.project(&entry(1, "turn", 0, &private)).is_empty());
++        projector.project(&entry(2, "turn", 1, &json!({"type":"running"})));
++        let events = projector.project(&entry(3, "turn", 2, &private));
++        assert_eq!(events.len(), 1);
++        assert_eq!(events[0].event_type, crate::account_calls::EVENT);
++        assert_eq!(events[0].data, "{}");
++        assert!(!events[0].terminal);
++    }
++
++    #[test]
++    fn an_interrupted_account_call_refreshes_views_before_the_stream_ends() {
++        for status in ["cancelled", "failed"] {
++            for settled in [false, true] {
++                let mut projector = Projector::new("session", "thread");
++                let change = |pending: bool| json!({"type":crate::account_calls::EVENT,"payload":{"pending":pending}});
++                projector.project(&entry(1, "turn", 0, &json!({"type":"running"})));
++                projector.project(&entry(2, "turn", 1, &change(true)));
++                if settled {
++                    projector.project(&entry(3, "turn", 2, &change(false)));
++                }
++                let result = json!({"type":"result","status":status});
++                let events = projector.project(&entry(4, "turn", 3, &result));
++                assert!(events.last().unwrap().terminal);
++                let mut refreshes = events
++                    .iter()
++                    .filter(|e| e.event_type == crate::account_calls::EVENT);
++                if !settled {
++                    let refresh = refreshes.next().expect("pending decision must close");
++                    assert!(!refresh.terminal);
++                    assert_eq!(refresh.data, "{}");
++                }
++                assert!(refreshes.next().is_none());
++            }
++        }
++    }
++
+     #[test]
+     fn steer_replay_resolves_once_at_the_first_definitive_entry() {
+         let input =
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 5d4473eab8bc7ed49b87726f37933680bfc70d1c..acfd389d48d7a3a9fdae3ab123954fe5179bd835 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -29,7 +29,7 @@ use crate::{
+ };
+ 
+ /// Re-read the log at least this often, in case a wake-up was missed.
+-const TAIL_POLL: Duration = Duration::from_secs(5);
++pub(crate) const TAIL_POLL: Duration = Duration::from_secs(5);
+ /// Maximum turn submission body size (allows inline base64 image attachments).
+ const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
+ 
+@@ -97,6 +97,10 @@ pub fn router(state: AppState) -> Router {
+         )
+         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
+         .route("/v1/threads/{thread_key}/events", get(events))
++        .route(
++            "/v1/threads/{thread_key}/account-approvals",
++            post(account_approvals),
++        )
+         .route("/v1/threads/{thread_key}/user-input", get(list_questions))
+         .route(
+             "/v1/threads/{thread_key}/user-input/{request_id}",
+@@ -534,6 +538,103 @@ async fn questions(state: AppState, key: String, op: crate::user_input::Operatio
+     }
+ }
+ 
++// Only api-rs can mint the scoped Brain bearer required by this router.
++// The viewer is the verified Console principal resolved by api-rs.
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ApprovalQuery {
++    viewer: String,
++    decision: Option<ApprovalDecision>,
++    permit: Option<String>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ApprovalDecision {
++    id: String,
++    payload_hash: String,
++    choice: crate::account_calls::Decision,
++}
++
++async fn account_approvals(
++    State(state): State<AppState>,
++    Path(key): Path<String>,
++    Json(query): Json<ApprovalQuery>,
++) -> Response {
++    use crate::account_calls::Outcome;
++    let mut parts = key.split(':');
++    if parts.next() != Some("api")
++        || !parts.next().is_some_and(|client| !client.is_empty())
++        || parts.next() != Some("s")
++        || !parts
++            .next()
++            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
++        || parts.next().is_some()
++        || !query.viewer.starts_with("prn_")
++    {
++        return error(StatusCode::FORBIDDEN, "invalid account approval scope");
++    }
++    let Some(store) = state.sessions.account_calls() else {
++        return unavailable();
++    };
++    if let Some(d) = query.decision {
++        let ticket = query
++            .permit
++            .as_deref()
++            .and_then(|token| state.verifier.verify_approval(token).ok())
++            .filter(|grant| {
++                d.choice == crate::account_calls::Decision::Allow
++                    && grant.id() == d.id
++                    && grant.thread_key == key
++                    && grant.owner == query.viewer
++                    && grant.payload_hash == d.payload_hash
++            });
++        let permit = query.permit.filter(|_| ticket.is_some());
++        match store
++            .resolve(
++                &key,
++                &d.id,
++                &query.viewer,
++                &d.payload_hash,
++                d.choice,
++                |binding| {
++                    ticket
++                        .as_ref()
++                        .is_some_and(|grant| Some(grant.binding.as_str()) == binding)
++                },
++            )
++            .await
++        {
++            Ok(Outcome::Accepted) => {
++                if d.choice == crate::account_calls::Decision::Decline || permit.is_some() {
++                    let Ok(thread) = state.thread(key.clone(), None).await else {
++                        return unavailable();
++                    };
++                    let op = crate::user_input::Operation::AccountDecision { id: d.id, permit };
++                    if !matches!(
++                        ask(&state, |reply| Command::Questions { thread, op, reply }).await,
++                        Some(Ok(_))
++                    ) {
++                        return unavailable();
++                    }
++                }
++            }
++            Ok(Outcome::Conflict) => return error(StatusCode::CONFLICT, "approval changed"),
++            Ok(Outcome::Forbidden) => return error(StatusCode::FORBIDDEN, "not the account owner"),
++            Ok(Outcome::Missing) => return error(StatusCode::NOT_FOUND, "unknown approval"),
++            Err(_) => return unavailable(),
++        }
++    }
++    match store.account_calls_for_viewer(&key, &query.viewer).await {
++        Ok(rows) => (
++            [(axum::http::header::CACHE_CONTROL, "no-store")],
++            Json(rows),
++        )
++            .into_response(),
++        Err(_) => unavailable(),
++    }
++}
++
+ async fn list_questions(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+     questions(state, key, crate::user_input::Operation::List).await
+ }
+@@ -815,6 +916,7 @@ fn unavailable() -> Response {
+ 
+ #[cfg(test)]
+ pub(crate) mod tests {
++    mod account;
+     mod dispatch;
+     use super::*;
+     use crate::{codemode::tests::keys, worker};
+@@ -852,15 +954,35 @@ pub(crate) mod tests {
+         hands: Option<std::sync::Arc<crate::hands::Hands>>,
+         tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+         allowed: worker::AllowedBackends,
++    ) -> Brain {
++        brain_with_storage(model_url, code_mode_url, hands, tracer, allowed, None).await
++    }
++
++    async fn brain_with_storage(
++        model_url: &str,
++        code_mode_url: &str,
++        hands: Option<std::sync::Arc<crate::hands::Hands>>,
++        tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
++        allowed: worker::AllowedBackends,
++        database_url: Option<String>,
+     ) -> Brain {
+         let (private, public) = keys::pair();
+         let (commands, receiver) = mpsc::unbounded_channel();
+-        let code_mode = crate::codemode::tests::code_mode(code_mode_url);
++        let sessions = SessionIds::new(database_url.as_deref()).unwrap();
++        let mut code_mode = crate::codemode::tests::code_mode(code_mode_url);
++        std::sync::Arc::get_mut(&mut code_mode)
++            .unwrap()
++            .account_host = sessions
++            .account_calls()
++            .map(|store| crate::account_calls::Host {
++                store,
++                commands: commands.downgrade(),
++            });
+         worker::spawn(
+             worker::Config {
+                 allowed,
+                 hands,
+-                database_url: None,
++                database_url,
+                 default_model: "luna".into(),
+                 thinking: "low".into(),
+                 codex_fast_models: Vec::new(),
+@@ -878,7 +1000,6 @@ pub(crate) mod tests {
+             receiver,
+         )
+         .unwrap();
+-        let sessions = SessionIds::new(None).unwrap();
+         let state = AppState {
+             allowed,
+             allowed_slack_channels: None,
+@@ -1236,6 +1357,10 @@ pub(crate) mod tests {
+     }
+ 
+     fn offers_question_tool(body: &Value) -> bool {
++        offers_tool(body, crate::user_input::NAME)
++    }
++
++    fn offers_tool(body: &Value, name: &str) -> bool {
+         // Ordinary Responses declares tools at the top level. Lite puts a
+         // functions namespace in a developer additional_tools input item.
+         let tools = body.get("tools").or_else(|| {
+@@ -1245,11 +1370,7 @@ pub(crate) mod tests {
+                 .find(|item| item["type"] == "additional_tools")?
+                 .get("tools")
+         });
+-        tools.is_some_and(|tools| {
+-            tools
+-                .to_string()
+-                .contains("\"name\":\"request_user_input\"")
+-        })
++        tools.is_some_and(|tools| tools.to_string().contains(&format!("\"name\":\"{name}\"")))
+     }
+ 
+     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
+@@ -1293,6 +1414,9 @@ pub(crate) mod tests {
+                 .filter(|item| item["type"] == "function_call_output")
+                 .count();
+             let native_questions = offers_question_tool(&body);
++            let account = input
++                .get(last_user)
++                .is_some_and(|v| v.to_string().contains("approve a test draft"));
+             let request = {
+                 let mut bodies = bodies.lock().unwrap();
+                 bodies.push(body);
+@@ -1320,8 +1444,10 @@ pub(crate) mod tests {
+             } else {
+                 let call = json!({
+                     "type": "function_call", "id": format!("fc_{turn}"), "call_id": format!("call_cell_{turn}"), "status": "completed",
+-                    "name": if native_questions { crate::user_input::NAME } else { "centaur_execute" },
+-                    "arguments": if native_questions {
++                    "name": if account { crate::account_calls::NAME } else if native_questions { crate::user_input::NAME } else { "centaur_execute" },
++                    "arguments": if account {
++                        json!({"action":"create_draft","to":"friend@example.test","subject":"Proposal","body":"private body"}).to_string()
++                    } else if native_questions {
+                         json!({"questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[{"label":"UI"},{"label":"API"}]}]}).to_string()
+                     } else {
+                         json!({"code":"return 42"}).to_string()
+diff --git a/crates/centaur-brain/src/server/tests/account.rs b/crates/centaur-brain/src/server/tests/account.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4c1d3c0aa0fe6a6d58eb4fdf3af409530bb7cdc
+--- /dev/null
++++ b/crates/centaur-brain/src/server/tests/account.rs
+@@ -0,0 +1,209 @@
++//! Real session log and model protocol. The model and connector are loopback fixtures.
++use super::*;
++use crate::codemode::tests::{Seen, serve};
++use centaur_codemode_protocol::ACCOUNT_CALL_PATH;
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore = "requires an empty ACCOUNT_CALL_TEST_DATABASE_URL on a disposable cluster"]
++async fn shared_account_call_parks_and_resumes_only_once() {
++    let admin = std::env::var("ACCOUNT_CALL_TEST_DATABASE_URL").unwrap();
++    let mut url = url::Url::parse(&admin).unwrap();
++    assert_eq!(url.host_str(), Some("127.0.0.1"));
++    assert_eq!(url.path(), "/approvals_native");
++    url.set_username("centaur_brain").unwrap();
++    url.set_password(Some("cutover-test-pw")).unwrap();
++    crate::migrate::run(&admin, Some(url.as_ref()))
++        .await
++        .unwrap();
++    let seen = Seen::default();
++    let executor = serve(
++        vec![(ACCOUNT_CALL_PATH, 200, json!({"draft_id":"saved-draft"}))],
++        &seen,
++    )
++    .await;
++    let (model, bodies) = model_server(None).await;
++    let brain = brain_with_storage(
++        &model,
++        &executor,
++        None,
++        None,
++        worker::AllowedBackends::ALL,
++        Some(url.to_string()),
++    )
++    .await;
++    let binding = "a".repeat(64);
++    for allow in [true, false] {
++        let thread = format!("api:acl_test:s:{}", uuid::Uuid::new_v4());
++        let thread = thread.as_str();
++        let root = format!("{}/v1/threads/{thread}", brain.url);
++        let request = async |body: Value| {
++            let reply = brain
++                .client
++                .post(format!("{root}/account-approvals"))
++                .header(AUTHORIZATION, brain.auth_header(thread))
++                .json(&body)
++                .send()
++                .await
++                .unwrap();
++            (
++                reply.status().as_u16(),
++                reply.json::<Value>().await.unwrap(),
++            )
++        };
++        // A shared session may be used by an old client, a pilot and an
++        // ordinary room member in succession. The model's tool menu must follow.
++        let plain = async |id: &str| {
++            let (token, _) = brain.token(thread, now());
++            let (status, response) = brain.submit_body(thread, json!({
++                "request_id":id, "tool_token":token,
++                "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
++                "metadata":{"api_client_id":"acl_test"}
++            })).await;
++            assert_eq!(status, 200, "{response}");
++            assert!(
++                events(&brain, thread, id)
++                    .await
++                    .contains("The answer is 42.")
++            );
++            assert!(!offers_tool(
++                bodies.lock().unwrap().last().unwrap(),
++                crate::account_calls::NAME
++            ));
++        };
++        plain("before").await;
++        let owner = "prn_ada";
++        let (token, valid) = brain.token(thread, now());
++        let (status,response)=brain.submit_body(thread,json!({
++            "request_id":"exe_1","tool_token":token,
++            "input_line":{"type":"user","client_user_message_id":"input-1","message":{"content":[{"type":"text","text":"approve a test draft"}]}},
++            "metadata":{"api_client_id":"acl_test","account_approver":{"principal":owner,"expires_at":valid,
++             "accounts":[{"app":"google-gmail-drafts","email":"ada@example.test","binding":binding}]}}
++        })).await;
++        assert_eq!(status, 200, "{response}");
++        tokio::time::timeout(Duration::from_secs(15), async {
++            let mut stream = brain
++                .client
++                .get(format!("{root}/events?execution_id=exe_1"))
++                .header(AUTHORIZATION, brain.auth_header(thread))
++                .send()
++                .await
++                .unwrap()
++                .error_for_status()
++                .unwrap();
++            let mut bytes = Vec::new();
++            while let Some(chunk) = stream.chunk().await.unwrap() {
++                bytes.extend_from_slice(&chunk);
++                if String::from_utf8_lossy(&bytes).contains(crate::account_calls::EVENT) {
++                    return;
++                }
++            }
++            panic!(
++                "no approval before stream ended: {}",
++                String::from_utf8_lossy(&bytes)
++            );
++        })
++        .await
++        .expect("pending approval during live turn");
++        assert_eq!(seen.lock().unwrap().len(), usize::from(!allow));
++        let (status, list) = request(json!({"viewer":owner})).await;
++        assert_eq!(status, 200);
++        let row = &list[0];
++        let id = row["approval_id"].as_str().unwrap();
++        let hash = row["payload_hash"].as_str().unwrap();
++        assert_eq!(row["status"], "pending");
++        assert_eq!(row["binding"], binding);
++        assert!(row["request"].to_string().contains("private body"));
++        let (status, other) = request(json!({"viewer":"prn_other"})).await;
++        assert_eq!(status, 200);
++        assert_eq!(other[0]["approval_id"], id);
++        for key in ["request", "payload_hash", "binding"] {
++            assert!(other[0].get(key).is_none());
++        }
++        let signed = brain
++            .signer
++            .sign_approval(thread, owner, id, &binding, hash, now())
++            .unwrap();
++        let answer = |viewer: &str, choice: &str, hash: &str, permit: Option<&str>| {
++            json!({
++                "viewer":viewer,"decision":{"id":id,"choice":choice,"payload_hash":hash},"permit":permit
++            })
++        };
++        assert_eq!(
++            request(answer("prn_other", "allow", hash, Some(&signed)))
++                .await
++                .0,
++            403
++        );
++        assert_eq!(
++            request(answer(owner, "allow", "stale", Some(&signed)))
++                .await
++                .0,
++            409
++        );
++        assert_eq!(request(answer(owner, "allow", hash, None)).await.0, 403);
++        let different_account = brain
++            .signer
++            .sign_approval(thread, owner, id, &"b".repeat(64), hash, now())
++            .unwrap();
++        assert_eq!(
++            request(answer(owner, "allow", hash, Some(&different_account)))
++                .await
++                .0,
++            403
++        );
++        assert_eq!(
++            request(json!({"viewer":owner})).await.1[0]["status"],
++            "pending"
++        );
++        let (choice, opposite) = if allow {
++            ("allow", "decline")
++        } else {
++            ("decline", "allow")
++        };
++        let vote = answer(owner, choice, hash, allow.then_some(signed.as_str()));
++        let ((first, replied), (second, _)) = tokio::join!(request(vote.clone()), request(vote));
++        assert_eq!((first, second), (200, 200));
++        assert_eq!(
++            replied[0]["status"],
++            if allow { "allowed" } else { "declined" }
++        );
++        assert!(replied[0].get("request").is_none());
++        let log = events(&brain, thread, "exe_1").await;
++        assert!(log.contains("The answer is 42."));
++        assert_eq!(log.matches(crate::account_calls::EVENT).count(), 2);
++        for private in [
++            "private body",
++            "ada@example.test",
++            "friend@example.test",
++            "saved-draft",
++            "request_account_call",
++            hash,
++            &binding,
++            &signed,
++        ] {
++            assert!(!log.contains(private), "account data in public replay");
++        }
++        assert_eq!(request(answer(owner, choice, hash, None)).await.0, 200);
++        assert_eq!(request(answer(owner, opposite, hash, None)).await.0, 409);
++        let sent = bodies.lock().unwrap().clone();
++        let last = sent.last().unwrap().to_string();
++        assert_eq!(last.contains("saved-draft"), allow);
++        assert!(!last.contains(&signed));
++        assert!(!last.contains(&binding));
++        assert!(offers_tool(
++            sent.last().unwrap(),
++            crate::account_calls::NAME
++        ));
++        plain("after").await;
++        let observed = seen.lock().unwrap();
++        assert_eq!(observed.len(), 1);
++        if allow {
++            assert_eq!(observed[0].0, ACCOUNT_CALL_PATH);
++            assert!(observed[0].1 == format!("Bearer {signed}"));
++            let raw = observed[0].2.as_str().unwrap();
++            assert!(
++                centaur_codemode_protocol::account::Operation::resolve(raw, &binding).is_some()
++            );
++        }
++    }
++}
+diff --git a/crates/centaur-brain/src/sessions.rs b/crates/centaur-brain/src/sessions.rs
+index d132afdfecd0b75c78af09345fa2213990f192bb..0779bd58dcfd4e778b451145657f51969487e19a 100644
+--- a/crates/centaur-brain/src/sessions.rs
++++ b/crates/centaur-brain/src/sessions.rs
+@@ -31,6 +31,12 @@ pub struct SessionIds {
+ }
+ 
+ impl SessionIds {
++    pub(crate) fn account_calls(&self) -> Option<crate::account_calls::AccountCalls> {
++        Some(crate::account_calls::AccountCalls {
++            pool: self.store.clone()?,
++        })
++    }
++
+     /// Lazily connected: the brain serves health checks while its database is
+     /// still coming up.
+     pub fn new(database_url: Option<&str>) -> Result<Self, sqlx::Error> {
+diff --git a/crates/centaur-brain/src/translate.rs b/crates/centaur-brain/src/translate.rs
+index 1bd06d163a5c06889620b72ef39d5c15c8e2de8c..de605f5585f461a477c2a394c5b6e2f04535ec0a 100644
+--- a/crates/centaur-brain/src/translate.rs
++++ b/crates/centaur-brain/src/translate.rs
+@@ -40,7 +40,8 @@ pub(crate) fn is_coordination(tool: &Value) -> bool {
+     matches!(
+         tool.as_str(),
+         Some(
+-            "spawn_agent"
++            crate::account_calls::NAME
++                | "spawn_agent"
+                 | "send_agent_message"
+                 | "list_agents"
+                 | "wait_agent"
+diff --git a/crates/centaur-brain/src/user_input.rs b/crates/centaur-brain/src/user_input.rs
+index 681c89b5a8942dde57dcf07e348c9af2b2f507c3..96fc0fa357e8c54e75f0497344358b6efe8a225e 100644
+--- a/crates/centaur-brain/src/user_input.rs
++++ b/crates/centaur-brain/src/user_input.rs
+@@ -157,12 +157,18 @@ pub enum Operation {
+         include_turn_tokens: bool,
+     },
+     Answer(Box<AnswerSubmission>),
++    // Delivered only by the authenticated Brain decision endpoint.
++    AccountDecision {
++        id: String,
++        permit: Option<String>,
++    },
+ }
+ 
+ type Waiter = oneshot::Sender<Result<UserInputAnswers, String>>;
+ 
+ enum Message {
+     Open(String, Vec<UserInputQuestion>, Waiter),
++    AwaitApproval(String, oneshot::Sender<Option<String>>),
+     Api(Operation, oneshot::Sender<Result<Value, ThreadError>>),
+     Cancel(String),
+     CancelTurn(String, String, oneshot::Sender<Result<(), String>>),
+@@ -255,6 +261,7 @@ struct Journal {
+     as_of: Option<String>,
+     history: History,
+     waiters: HashMap<String, Waiter>,
++    approval: Option<(String, oneshot::Sender<Option<String>>)>,
+ }
+ 
+ impl Journal {
+@@ -394,6 +401,17 @@ impl Journal {
+                 .ok_or(ThreadError::NotFound)
+         };
+         match op {
++            Operation::AccountDecision { id, permit } => {
++                if self
++                    .approval
++                    .as_ref()
++                    .is_some_and(|(waiting, _)| waiting == &id)
++                    && let Some((_, tx)) = self.approval.take()
++                {
++                    let _ = tx.send(permit);
++                }
++                Ok(Value::Null)
++            }
+             Operation::List => {
+                 let pending: Vec<&Request> = self
+                     .history
+@@ -735,6 +753,25 @@ fn wake_at(wake: &watch::Sender<u64>, seq: u64) {
+ }
+ 
+ impl Questions {
++    /// Reuse the question gate so only one card can ask for a decision.
++    /// Register before publishing, including for an immediate Allow.
++    pub async fn approval(
++        &self,
++    ) -> Result<
++        (
++            tokio::sync::OwnedMutexGuard<()>,
++            crate::account_calls::Review,
++        ),
++        (),
++    > {
++        let gate = self.gate.clone().lock_owned().await;
++        let (tx, review) = crate::account_calls::Review::channel();
++        self.tx
++            .send(Message::AwaitApproval(review.id.clone(), tx))
++            .map_err(|_| ())?;
++        Ok((gate, review))
++    }
++
+     pub fn tool(&self, session_id: &str) -> impl Tool {
+         QuestionTool {
+             session_id: session_id.into(),
+@@ -754,6 +791,7 @@ impl Questions {
+             as_of,
+             history,
+             waiters: HashMap::new(),
++            approval: None,
+         };
+         // A previous process's tool futures cannot consume answers.
+         journal
+@@ -763,6 +801,9 @@ impl Questions {
+         nanocode_executor::spawn(async move {
+             while let Some(msg) = rx.recv().await {
+                 match msg {
++                    Message::AwaitApproval(id, reply) => {
++                        journal.approval = Some((id, reply));
++                    }
+                     Message::Open(id, questions, reply) => {
+                         if reply.is_closed() {
+                             continue;
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 0e0c3a439af6b80fd0b416cbfdabbb802be5b9b0..7ed3c7846568a3fe81165a84df59d316af4e84f6 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -530,6 +530,23 @@ enum NextTurn {
+     Run(String),
+ }
+ 
++/// The interactive tools are part of the Nanocode session. A new turn in a
++/// shared room may have a different speaker, client version or grant set.
++#[derive(Clone, Copy, Default, Eq, PartialEq)]
++struct InteractiveTools {
++    questions: bool,
++    accounts: bool,
++}
++
++impl InteractiveTools {
++    fn has_accounts(metadata: Option<&Value>) -> bool {
++        metadata
++            .and_then(|m| m.get("account_approver"))
++            .and_then(|a| a["accounts"].as_array())
++            .is_some_and(|accounts| !accounts.is_empty())
++    }
++}
++
+ /// How [`Brain::thread`] may open a thread that is not open yet.
+ enum Open {
+     /// Only a thread whose nanocode session exists: reads never create one.
+@@ -541,7 +558,7 @@ enum Open {
+         model: Option<ModelSelection>,
+         thinking: Option<Thinking>,
+         as_of: Option<String>,
+-        questions_enabled: bool,
++        interactive: InteractiveTools,
+     },
+ }
+ 
+@@ -552,7 +569,7 @@ enum Open {
+ /// nanocode session carrying the inherited transcript (when switching models or
+ /// native question tool exposure).
+ struct ActiveSession {
+-    questions_enabled: bool,
++    interactive: InteractiveTools,
+     session_id: String,
+     model: ModelSelection,
+     initial: Mutex<InitialSettings>,
+@@ -816,7 +833,10 @@ impl Brain {
+                 model: model.clone(),
+                 thinking,
+                 as_of,
+-                questions_enabled: requester_user_id.is_some(),
++                interactive: InteractiveTools {
++                    questions: requester_user_id.is_some(),
++                    accounts: InteractiveTools::has_accounts(caller_metadata),
++                },
+             }
+         };
+         let Some(thread) = self
+@@ -921,13 +941,10 @@ impl Brain {
+         open: Open,
+         pinned_prompt: Option<String>,
+     ) -> Result<Option<Thread>, Error> {
+-        let new_questions_enabled = matches!(
+-            &open,
+-            Open::Create {
+-                questions_enabled: true,
+-                ..
+-            }
+-        );
++        let interactive = match &open {
++            Open::Create { interactive, .. } => *interactive,
++            Open::Existing => InteractiveTools::default(),
++        };
+         let initial_as_of = match &open {
+             Open::Create { as_of, .. } => as_of.clone(),
+             Open::Existing => None,
+@@ -1030,7 +1047,7 @@ impl Brain {
+                 wake.clone(),
+                 Arc::clone(&last_forwarded_seq),
+                 &questions,
+-                new_questions_enabled,
++                interactive,
+                 None,
+             )
+             .await?;
+@@ -1082,7 +1099,7 @@ impl Brain {
+         wake: watch::Sender<u64>,
+         last_forwarded_seq: Arc<AtomicU64>,
+         questions: &user_input::Questions,
+-        questions_enabled: bool,
++        interactive: InteractiveTools,
+         override_record: Option<SessionRecord>,
+     ) -> Result<ActiveSession, Error> {
+         self.allowed.check(&session_model)?;
+@@ -1092,13 +1109,21 @@ impl Brain {
+             return Err("resuming a Fast thread requires Codex subscription auth".into());
+         }
+         let existing = load_record(self.storage.sql.as_ref(), nanocode_session_id).await?;
+-        let questions_enabled = existing.as_ref().map_or(questions_enabled, |record| {
+-            record
+-                .metadata
+-                .get("centaur.supports_user_input")
+-                .and_then(Value::as_bool)
+-                == Some(true)
+-        });
++        let interactive = existing
++            .as_ref()
++            .map_or(interactive, |record| InteractiveTools {
++                questions: record
++                    .metadata
++                    .get("centaur.supports_user_input")
++                    .and_then(Value::as_bool)
++                    == Some(true),
++                accounts: record
++                    .metadata
++                    .get("centaur.supports_account_calls")
++                    .and_then(Value::as_bool)
++                    == Some(true),
++            });
++        let questions_enabled = interactive.questions;
+         let (facts, store) = self.storage.open_session_store(&session_model)?;
+         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
+         let hands_on = self.hands.is_some() && as_of.is_none();
+@@ -1152,6 +1177,22 @@ impl Brain {
+             }
+             tools = tools.tool(tool);
+         }
++        if interactive.accounts
++            && as_of.is_none()
++            && thread_key.starts_with("api:")
++            && thread_key.contains(":s:")
++            && let Some(host) = self.code_mode.account_host.clone()
++        {
++            tools = tools.tool(crate::account_calls::AccountTool {
++                mode: self.code_mode.clone(),
++                host,
++                log: turns.clone(),
++                questions: questions.clone(),
++                thread: thread_key.to_owned(),
++                scope: thread_session_id.to_owned(),
++                session: nanocode_session_id.to_owned(),
++            });
++        }
+         let mut model_client = self.openai.default.clone();
+         if let Some(client) = images {
+             let slot = execution.clone().ok_or("Astra requires a Codex thread")?;
+@@ -1248,6 +1289,11 @@ impl Brain {
+                 .metadata
+                 .insert("centaur.supports_user_input".into(), json!(true));
+         }
++        if interactive.accounts {
++            record
++                .metadata
++                .insert("centaur.supports_account_calls".into(), json!(true));
++        }
+         if let Some(as_of) = as_of {
+             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
+         }
+@@ -1262,7 +1308,7 @@ impl Brain {
+             TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
+         nanocode_executor::spawn(pump);
+         Ok(ActiveSession {
+-            questions_enabled,
++            interactive,
+             session_id: nanocode_session_id.to_owned(),
+             model: session_model,
+             initial: Mutex::new(initial),
+@@ -1331,7 +1377,12 @@ impl Brain {
+             }
+         }
+         let active_initial = active.initial_settings();
+-        let questions_enabled = user_input::requester(next.metadata.get()).is_some();
++        let interactive = InteractiveTools {
++            questions: user_input::requester(next.metadata.get()).is_some(),
++            accounts: InteractiveTools::has_accounts(
++                serde_json::from_str(next.metadata.get()).ok().as_ref(),
++            ),
++        };
+         let bridge = match dispatch::bridge(thread).await {
+             Ok(messages) => messages,
+             Err(error) => {
+@@ -1344,10 +1395,7 @@ impl Brain {
+                 .await;
+             }
+         };
+-        if bridge.is_empty()
+-            && target_model == active.model
+-            && active.questions_enabled == questions_enabled
+-        {
++        if bridge.is_empty() && target_model == active.model && active.interactive == interactive {
+             if target_initial.thinking != active_initial.thinking {
+                 match active
+                     .inbox
+@@ -1403,13 +1451,13 @@ impl Brain {
+                 &active,
+                 &next_id,
+                 (&target_model, target_initial),
+-                questions_enabled,
++                interactive,
+                 &bridge,
+             )
+             .await
+         {
+             if !bridge.is_empty()
+-                || questions_enabled != active.questions_enabled
++                || interactive != active.interactive
+                 || self.allowed.check(&target_model).is_err()
+             {
+                 // Never run a denied queued model on the previous session.
+@@ -1447,7 +1495,7 @@ impl Brain {
+         active: &ActiveSession,
+         request_id: &str,
+         (target_model, target_initial): (&ModelSelection, InitialSettings),
+-        questions_enabled: bool,
++        interactive: InteractiveTools,
+         bridge: &[nanocode_types_core::PromptMessage],
+     ) -> Result<(), Error> {
+         let sql = self.storage.sql.as_ref();
+@@ -1488,7 +1536,7 @@ impl Brain {
+                 thread.wake.clone(),
+                 Arc::clone(&thread.last_forwarded_seq),
+                 &thread.questions,
+-                questions_enabled,
++                interactive,
+                 override_record,
+             )
+             .await?;
+@@ -1583,6 +1631,11 @@ impl Thread {
+                 .await
+                 .map_err(|error| internal(&error))?
+                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
++            if running.account_approver.is_some() {
++                return Err(ThreadError::Conflict(
++                    "account turns require a separate input".into(),
++                ));
++            }
+             if !centaur_session_core::TurnCaller::same_speaker(
+                 running
+                     .token
+@@ -1624,6 +1677,27 @@ impl Thread {
+                 "service_tier": turn_initial.service_tier,
+             },
+         });
++        if let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
++            let client = caller_metadata
++                .and_then(|m| m.get("api_client_id"))
++                .and_then(Value::as_str);
++            if steer
++                || requester.is_some()
++                || self.as_of.is_some()
++                || !client.is_some_and(|id| {
++                    !id.is_empty() && thread_key.starts_with(&format!("api:{id}:s:"))
++                })
++                || !tool_token.as_ref().is_some_and(|t| t.requester.is_none())
++            {
++                return Err(ThreadError::BadRequest("invalid account turn".into()));
++            }
++            metadata["account_approver"] = binding.clone();
++            if let Some(fields) = metadata["account_approver"].as_object_mut() {
++                fields.insert("input".into(), json!(client_user_message_id));
++            } else {
++                return Err(ThreadError::BadRequest("invalid account binding".into()));
++            }
++        }
+         if let Some(caller) = caller {
+             metadata["caller"] = json!(caller);
+         }
+@@ -4498,6 +4572,83 @@ mod tests {
+         });
+     }
+ 
++    #[test]
++    fn verified_account_binding_cannot_cross_rooms_or_be_steered() {
++        with_steer_brain(async |brain, mut root| {
++            root.key = "api:acl_test:s:room".into();
++            let input =
++                json!({"type":"user","message":{"content":[{"type":"text","text":"draft"}]}});
++            let token = codemode::TurnToken {
++                requester: None,
++                token: "test".into(),
++                expires_at: i64::MAX,
++                as_of: None,
++            };
++            let mut metadata = json!({"api_client_id":"acl_other","account_approver":{
++                "principal":"prn_ada","email":"test@example.com","expires_at":i64::MAX
++            }});
++            let submit = async |id: &str, fields: &Value| {
++                brain
++                    .submit(
++                        &root,
++                        id,
++                        &input,
++                        false,
++                        None,
++                        Some(token.clone()),
++                        None,
++                        None,
++                        None,
++                        Some(fields),
++                        None,
++                    )
++                    .await
++            };
++            assert!(matches!(
++                submit("wrong", &metadata).await,
++                Err(ThreadError::BadRequest(_))
++            ));
++            metadata["api_client_id"] = json!("acl_test");
++            let thread = brain.open_thread(&root.session_id).unwrap();
++            // Start the persisted turn without racing a model response.
++            thread
++                .submit(
++                    "bound",
++                    Prompt::new("draft"),
++                    blocks::ImageBudget::default(),
++                    &root.key,
++                    false,
++                    None,
++                    Some(token),
++                    None,
++                    None,
++                    None,
++                    Some(&metadata),
++                    None,
++                    None,
++                    None,
++                    brain.thinking,
++                    &brain.codex_fast_models,
++                    None,
++                    "draft",
++                    None,
++                )
++                .await
++                .unwrap();
++            thread.log.start("bound").await.unwrap().unwrap();
++            let result = brain
++                .submit(
++                    &root, "follow", &input, true, None, None, None, None, None, None, None,
++                )
++                .await;
++            assert!(
++                matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
++                "{result:?}"
++            );
++            assert!(thread.log.turn("follow").await.unwrap().is_none());
++        });
++    }
++
+     #[test]
+     fn a_steer_without_a_root_control_leaves_no_queued_turn() {
+         with_steer_brain(async |brain, root| {
+@@ -4508,7 +4659,7 @@ mod tests {
+                         model: None,
+                         thinking: None,
+                         as_of: None,
+-                        questions_enabled: false,
++                        interactive: InteractiveTools::default(),
+                     },
+                 )
+                 .await
+@@ -4592,7 +4743,7 @@ mod tests {
+             let thread = brain.open_thread(&root.session_id).unwrap();
+             let active = thread.active_session();
+             assert_eq!(active.session_id, root.session_id);
+-            assert!(active.questions_enabled);
++            assert!(active.interactive.questions);
+ 
+             // The model parks on request_user_input until the steer cancels it.
+             nanocode_executor::timeout(Duration::from_secs(20), async {
+@@ -4653,7 +4804,7 @@ mod tests {
+                     thread.log.turn("queued").await.unwrap().unwrap().state,
+                     TurnState::Completed
+                 );
+-                assert!(!thread.active_session().questions_enabled);
++                assert!(!thread.active_session().interactive.questions);
+                 return;
+             }
+             assert!(Arc::ptr_eq(&active, &thread.active_session()));
+diff --git a/crates/centaur-brain/src/worker/dispatch.rs b/crates/centaur-brain/src/worker/dispatch.rs
+index d3ba809094c71ab2ba34fb5b4501024324ff34a2..9baf3c7f0ec6bcf3ec8499c18b8b6c982932245f 100644
+--- a/crates/centaur-brain/src/worker/dispatch.rs
++++ b/crates/centaur-brain/src/worker/dispatch.rs
+@@ -138,7 +138,7 @@ impl Brain {
+                     model: None,
+                     thinking: None,
+                     as_of: None,
+-                    questions_enabled: false,
++                    interactive: InteractiveTools::default(),
+                 },
+             )
+             .await?
+diff --git a/crates/centaur-codemode-protocol/Cargo.toml b/crates/centaur-codemode-protocol/Cargo.toml
+index a58b9c0e354481e802171bf0355c071a0b0fcd98..8f9ab7f55d7bf5a60b64c65f44fb83cf22648bad 100644
+--- a/crates/centaur-codemode-protocol/Cargo.toml
++++ b/crates/centaur-codemode-protocol/Cargo.toml
+@@ -13,6 +13,7 @@ testing = []
+ 
+ [dependencies]
+ aws-lc-rs = "1"
++base64.workspace = true
+ jsonwebtoken = { workspace = true, features = ["use_pem"] }
+ serde.workspace = true
+ serde_json.workspace = true
+diff --git a/crates/centaur-codemode-protocol/src/account.rs b/crates/centaur-codemode-protocol/src/account.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f07b061499c5ee34a3f469991e8eef6b62525af
+--- /dev/null
++++ b/crates/centaur-codemode-protocol/src/account.rs
+@@ -0,0 +1,345 @@
++//! Server-owned operations. Neither the endpoint nor the confirmation text
++//! comes from the model. The authenticated account is supplied separately.
++use base64::{
++    Engine,
++    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
++};
++use serde::Deserialize;
++use serde_json::{Value, json};
++
++#[derive(Clone, Deserialize, serde::Serialize)]
++#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
++pub enum Action {
++    ReadDraft {
++        draft_id: String,
++    },
++    CreateDraft {
++        to: String,
++        subject: String,
++        body: String,
++    },
++    ReplaceDraft {
++        draft_id: String,
++        to: String,
++        subject: String,
++        body: String,
++    },
++    SlackChannels {},
++    SlackHistory {
++        channel: String,
++    },
++}
++
++impl Action {
++    pub fn app(&self) -> &'static str {
++        match self {
++            Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
++                "google-gmail-drafts"
++            }
++            Self::SlackChannels {} | Self::SlackHistory { .. } => "slack",
++        }
++    }
++}
++
++// Bind both the stable provider identity and the label shown to the approver.
++#[derive(Clone)]
++pub struct Operation(Value);
++
++impl Operation {
++    pub fn value(&self) -> &Value {
++        &self.0
++    }
++
++    /// Store the typed parameters alongside their display. No executable
++    /// URL, method, raw MIME or bearer crosses the approval boundary.
++    pub fn propose(grant: &Value, action: Action) -> Option<Self> {
++        let target = Self::target(grant, action.clone())?;
++        Some(Self(
++            json!({"grant":grant,"action":action,"display":target.value()["display"]}),
++        ))
++    }
++
++    fn target(grant: &Value, action: Action) -> Option<Self> {
++        if grant["app"] != action.app() || !grant["binding"].is_string() {
++            return None;
++        }
++        if matches!(action, Action::SlackHistory { .. }) && grant["history"] != true {
++            return None;
++        }
++        match action {
++            Action::SlackChannels {} | Action::SlackHistory { .. } => {
++                Self::slack(grant["team"].as_str()?, grant["member"].as_str()?, action)
++            }
++            _ => Self::gmail(grant["email"].as_str()?, action),
++        }
++    }
++
++    /// Rebuild the approved operation, including the entire confirmation.
++    pub fn resolve(raw: &str, binding: &str) -> Option<Self> {
++        let proposal: Value = serde_json::from_str(raw).ok()?;
++        let grant = &proposal["grant"];
++        let action: Action = serde_json::from_value(proposal["action"].clone()).ok()?;
++        if grant["binding"] != binding || Self::propose(grant, action.clone())?.value() != &proposal
++        {
++            return None;
++        }
++        Self::target(grant, action)
++    }
++
++    pub fn gmail(account: &str, action: Action) -> Option<Self> {
++        if !mailbox(account) {
++            return None;
++        }
++        let root = "https://gmail.mtls.googleapis.com/gmail/v1/users/me/drafts";
++        let mut details = vec![detail("Account", account)];
++        let (label, method, url, payload) = match action {
++            Action::ReadDraft { draft_id } if valid_id(&draft_id) => {
++                details.push(detail("Draft ID", &draft_id));
++                (
++                    "Read draft",
++                    "GET",
++                    format!("{root}/{draft_id}"),
++                    Value::Null,
++                )
++            }
++            Action::CreateDraft {
++                ref to,
++                ref subject,
++                ref body,
++            }
++            | Action::ReplaceDraft {
++                ref to,
++                ref subject,
++                ref body,
++                ..
++            } => {
++                if !mailbox(to) || subject.chars().any(char::is_control) {
++                    return None;
++                }
++                let (label, method, url) = if let Action::ReplaceDraft { ref draft_id, .. } = action
++                {
++                    if !valid_id(draft_id) {
++                        return None;
++                    }
++                    details.push(detail("Draft ID", draft_id));
++                    details.push(detail(
++                        "Replacement",
++                        "Replaces the entire draft, including previous recipients and attachments.",
++                    ));
++                    ("Replace unsent draft", "PUT", format!("{root}/{draft_id}"))
++                } else {
++                    ("Create unsent draft", "POST", root.to_owned())
++                };
++                details.extend([
++                    detail("To", to),
++                    detail("Subject", subject),
++                    detail("Body", body),
++                ]);
++                let subject = subject_header(subject);
++                let encoded = STANDARD.encode(body.as_bytes());
++                let body = encoded
++                    .as_bytes()
++                    .chunks(76)
++                    .map(|line| std::str::from_utf8(line).unwrap())
++                    .collect::<Vec<_>>()
++                    .join("\r\n");
++                let mime = format!(
++                    "To: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}"
++                );
++                (
++                    label,
++                    method,
++                    url,
++                    json!({"message":{"raw":URL_SAFE_NO_PAD.encode(mime)}}),
++                )
++            }
++            _ => return None,
++        };
++        Some(Self(
++            json!({"account":account,"method":method,"url":url,"payload":payload,
++            "display":{"service":"Gmail","action":label,"effect":if method=="GET" {"read"}else{"write"},"details":details}}),
++        ))
++    }
++
++    pub fn slack(team: &str, user: &str, action: Action) -> Option<Self> {
++        if !slack_id(team, 'T') || !slack_id(user, 'U') {
++            return None;
++        }
++        let mut details = vec![detail("Workspace ID", team), detail("Member ID", user)];
++        let (label, path, params) = match action {
++            Action::SlackChannels {} => (
++                "List public channels",
++                "conversations.list",
++                json!({"types":"public_channel"}),
++            ),
++            Action::SlackHistory { channel } if slack_id(&channel, 'C') => {
++                // The dispatcher must also check current public membership and
++                // channel type. A channel ID alone does not prove visibility.
++                details.push(detail("Channel ID", &channel));
++                (
++                    "Read channel history",
++                    "conversations.history",
++                    json!({"channel":channel}),
++                )
++            }
++            _ => return None,
++        };
++        Some(Self(
++            json!({"account":{"team":team,"user":user},"method":"GET",
++            "url":format!("https://slack.com/api/{path}"),"query":params,
++            "display":{"service":"Slack","action":label,"effect":"read","details":details}}),
++        ))
++    }
++}
++
++// Fold between RFC 2047 encoded words, never inside a UTF-8 code point.
++// 42 bytes fit the first line including the Subject field name.
++fn subject_header(mut text: &str) -> String {
++    let mut words = Vec::new();
++    while !text.is_empty() {
++        let (part, rest) = text.split_at(text.floor_char_boundary(42.min(text.len())));
++        words.push(format!("=?UTF-8?B?{}?=", STANDARD.encode(part)));
++        text = rest;
++    }
++    words.join("\r\n ")
++}
++
++fn detail(label: &str, value: &str) -> Value {
++    json!({"label":label,"value":value})
++}
++fn valid_id(id: &str) -> bool {
++    !id.is_empty()
++        && id
++            .bytes()
++            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
++}
++fn slack_id(id: &str, prefix: char) -> bool {
++    id.strip_prefix(prefix).is_some_and(|rest| {
++        !rest.is_empty()
++            && rest
++                .bytes()
++                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
++    })
++}
++fn mailbox(input: &str) -> bool {
++    input.split_once('@').is_some_and(|(local, domain)| {
++        !local.is_empty()
++            && !domain.is_empty()
++            && local
++                .bytes()
++                .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
++            && domain
++                .bytes()
++                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn folded_subject_preserves_unicode() {
++        let subject = "hello 🌍".repeat(35);
++        let decoded = subject_header(&subject)
++            .split("\r\n ")
++            .map(|word| {
++                assert!(word.len() <= 75);
++                let bytes = STANDARD
++                    .decode(
++                        word.strip_prefix("=?UTF-8?B?")
++                            .unwrap()
++                            .strip_suffix("?=")
++                            .unwrap(),
++                    )
++                    .unwrap();
++                String::from_utf8(bytes).unwrap()
++            })
++            .collect::<String>();
++        assert_eq!(decoded, subject);
++    }
++    #[test]
++    fn display_matches_unsigned_draft() {
++        for id in [None, Some("draft-1")] {
++            let mut input = json!({"action":"create_draft","to":"to@example.org","subject":"Hello","body":"Hello 🌍\nsecond line"});
++            if let Some(id) = id {
++                input["action"] = json!("replace_draft");
++                input["draft_id"] = json!(id)
++            }
++            let op = Operation::gmail(
++                "from@example.org",
++                serde_json::from_value(input.clone()).unwrap(),
++            )
++            .unwrap();
++            let v = op.value();
++            assert_eq!(v["method"], if id.is_some() { "PUT" } else { "POST" });
++            assert_eq!(v["display"]["effect"], "write");
++            let mime = String::from_utf8(
++                URL_SAFE_NO_PAD
++                    .decode(v["payload"]["message"]["raw"].as_str().unwrap())
++                    .unwrap(),
++            )
++            .unwrap();
++            let (head, body) = mime.split_once("\r\n\r\n").unwrap();
++            assert!(head.starts_with("To: to@example.org\r\nSubject: =?UTF-8?B?SGVsbG8=?="));
++            assert_eq!(
++                STANDARD.decode(body).unwrap(),
++                input["body"].as_str().unwrap().as_bytes()
++            );
++            assert_eq!(
++                v["display"]["details"].as_array().unwrap().last().unwrap()["value"],
++                input["body"]
++            );
++        }
++    }
++    #[test]
++    fn rejects_extra_authority() {
++        for input in [
++            json!({"action":"send"}),
++            json!({"action":"slack_channels","url":"elsewhere"}),
++            json!({"action":"read_draft","draft_id":"a","account":"other"}),
++        ] {
++            assert!(serde_json::from_value::<Action>(input).is_err());
++        }
++        assert!(
++            Operation::gmail(
++                "x@example.org",
++                Action::ReadDraft {
++                    draft_id: "../send".into()
++                }
++            )
++            .is_none()
++        );
++        assert!(
++            Operation::gmail(
++                "x@example.org",
++                Action::CreateDraft {
++                    to: "x@example.org\r\nBcc: y@example.org".into(),
++                    subject: String::new(),
++                    body: String::new()
++                }
++            )
++            .is_none()
++        );
++        assert!(
++            Operation::slack(
++                "T1",
++                "U1",
++                Action::SlackHistory {
++                    channel: "D1".into()
++                }
++            )
++            .is_none()
++        );
++        assert!(Operation::slack("T1", "U1", Action::SlackChannels {}).is_some());
++        assert!(
++            Operation::slack(
++                "T1",
++                "U1",
++                Action::ReadDraft {
++                    draft_id: "d1".into()
++                }
++            )
++            .is_none()
++        );
++    }
++}
+diff --git a/crates/centaur-codemode-protocol/src/lib.rs b/crates/centaur-codemode-protocol/src/lib.rs
+index c6ff4a6b43eaf2bcc395748aa9c077cf6eeaacd8..afc29cbb3574d7f22d469411385854764b533381 100644
+--- a/crates/centaur-codemode-protocol/src/lib.rs
++++ b/crates/centaur-codemode-protocol/src/lib.rs
+@@ -14,6 +14,9 @@
+ //! `Proxy-Authorization` of every connector tunnel; iron-proxy verifies it
+ //! too and applies that principal's credentials. Only api-rs can mint one.
+ 
++pub const ACCOUNT_CALL_PATH: &str = "/v1/approved-account-call";
++
++pub mod account;
+ pub mod token;
+ pub mod tools;
+ pub mod wire;
+diff --git a/crates/centaur-codemode-protocol/src/token.rs b/crates/centaur-codemode-protocol/src/token.rs
+index 115212f1690b5eff0c2bae4df3f1078b593b3c30..f493a471bc5fe6cb2ef07d757faf50f66e8c32ab 100644
+--- a/crates/centaur-codemode-protocol/src/token.rs
++++ b/crates/centaur-codemode-protocol/src/token.rs
+@@ -156,6 +156,29 @@ pub struct BrainRequestClaims {
+     pub exp: i64,
+ }
+ 
++/// The tenancy proxy verifies this audience. A call has a unique tenant
++/// subject and no execution_id, so even a previous executor or proxy-sync
++/// cannot interpret it as the owner's unrestricted turn grant.
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ApprovedCall {
++    pub iss: String,
++    pub aud: String,
++    pub sub: String,
++    pub thread_key: String,
++    pub owner: String,
++    pub binding: String,
++    pub payload_hash: String,
++    pub iat: i64,
++    pub exp: i64,
++}
++
++impl ApprovedCall {
++    pub fn id(&self) -> &str {
++        self.sub.strip_prefix("approval:").unwrap_or_default()
++    }
++}
++
+ #[derive(Debug, Error)]
+ pub enum TokenError {
+     #[error("invalid token key: {0}")]
+@@ -239,6 +262,32 @@ impl TurnTokenSigner {
+         Ok((token, claims))
+     }
+ 
++    /// Only the internal authorization response carries the token. Keep
++    /// the payload, account identifiers and credential values out of it.
++    pub fn sign_approval(
++        &self,
++        thread: &str,
++        owner: &str,
++        id: &str,
++        binding: &str,
++        payload_hash: &str,
++        now: i64,
++    ) -> Result<String, TokenError> {
++        let grant = ApprovedCall {
++            iss: ISSUER.into(),
++            aud: AUDIENCE.into(),
++            sub: format!("approval:{id}"),
++            thread_key: thread.into(),
++            owner: owner.into(),
++            binding: binding.into(),
++            payload_hash: payload_hash.into(),
++            iat: now,
++            exp: now + BRAIN_TTL_SECS,
++        };
++        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &grant, &self.key)
++            .map_err(|error| TokenError::Sign(error.to_string()))
++    }
++
+     /// Mint a short-lived bearer token authenticating one api-rs request to
+     /// `centaur-brain` for `thread_key`, valid from `now` (unix seconds) for
+     /// [`BRAIN_TTL_SECS`].
+@@ -307,6 +356,34 @@ impl TurnTokenVerifier {
+         Ok(data.claims)
+     }
+ 
++    pub fn verify_approval(&self, token: &str) -> Result<ApprovedCall, TokenError> {
++        let mut validation = Validation::new(Algorithm::EdDSA);
++        validation.set_issuer(&[ISSUER]);
++        validation.set_audience(&[AUDIENCE]);
++        validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
++        validation.leeway = 0;
++        let grant = jsonwebtoken::decode::<ApprovedCall>(token, &self.key, &validation)
++            .map_err(|_| TokenError::Invalid("invalid account approval".into()))?
++            .claims;
++        let now = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_secs() as i64;
++        if self.audience != AUDIENCE
++            || grant.id().is_empty()
++            || !grant.owner.starts_with("prn_")
++            || grant.iat > now + LEEWAY_SECS as i64
++            || grant.exp <= now
++            || grant.exp != grant.iat.saturating_add(BRAIN_TTL_SECS)
++            || [&grant.payload_hash, &grant.binding]
++                .iter()
++                .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
++        {
++            return Err(TokenError::Invalid("invalid account approval".into()));
++        }
++        Ok(grant)
++    }
++
+     /// Verify a brain request token's signature, issuer, audience, issued-at
+     /// bound, and expiry, and check that it was minted for `thread_key`.
+     pub fn verify_brain_request(
+@@ -573,6 +650,55 @@ mod tests {
+         let (turn_token, _) = signer.sign(&grant(), now()).expect("sign");
+         assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
+     }
++    #[test]
++    fn approved_operations_are_not_turns_or_hand_leases() {
++        let (pem, _) = testing::pair();
++        let signer = TurnTokenSigner::from_pem(pem.as_bytes()).unwrap();
++        let sign = |at| {
++            signer
++                .sign_approval(
++                    "thread",
++                    "prn_1",
++                    "call",
++                    &"a".repeat(64),
++                    &"b".repeat(64),
++                    at,
++                )
++                .unwrap()
++        };
++        let verifier = signer.verifier_for(AUDIENCE);
++        let token = sign(now());
++        let verified = verifier.verify_approval(&token).unwrap();
++        assert_eq!(verified.id(), "call");
++        assert!(verifier.verify(&token).is_err());
++        assert!(
++            verifier
++                .verify_approval(&sign(now() - BRAIN_TTL_SECS - 1))
++                .is_err()
++        );
++        assert!(
++            verifier
++                .verify_approval(&sign(now() + LEEWAY_SECS as i64 + 1_000))
++                .is_err()
++        );
++        assert!(
++            verifier
++                .verify_approval(&signer.sign(&grant(), now()).unwrap().0)
++                .is_err()
++        );
++        assert!(
++            signer
++                .verifier_for(HANDS_AUDIENCE)
++                .verify_approval(&token)
++                .is_err()
++        );
++        assert!(
++            signer
++                .verifier_for(BRAIN_AUDIENCE)
++                .verify_brain_request(&token, "thread")
++                .is_err()
++        );
++    }
+ }
+ #[cfg(test)]
+ mod policy_tests {
+diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
+index 4e92ca342ddbfd80e2616a16836c9b9fe74a0c2c..89d5574d23062ffe7fbc65eb9f9c23d2f4821b8a 100644
+--- a/crates/centaur-codemode/src/engine.rs
++++ b/crates/centaur-codemode/src/engine.rs
+@@ -310,6 +310,26 @@ impl Engine {
+         })
+     }
+ 
++    /// One approved operation has a fresh, single-tenant connection. A
++    /// redirect or protocol retry must never replay a draft write.
++    pub(crate) fn approved_client(
++        &self,
++        proxy: &str,
++        authorization: reqwest::header::HeaderValue,
++    ) -> Result<reqwest::Client> {
++        let proxy = reqwest::Proxy::all(proxy)?.custom_http_auth(authorization);
++        let mut builder = reqwest::Client::builder()
++            .no_proxy()
++            .proxy(proxy)
++            .timeout(TOOL_TIMEOUT)
++            .redirect(reqwest::redirect::Policy::none())
++            .retry(reqwest::retry::never());
++        for root in self.roots.iter() {
++            builder = builder.add_root_certificate(root.clone());
++        }
++        Ok(builder.build()?)
++    }
++
+     /// Clients that send every request through `proxy`, authenticating each
+     /// tunnel with `proxy_authorization`, with the engine's timeouts and
+     /// trust roots. Connections are never shared with other clients, so a
+@@ -2485,7 +2505,7 @@ fn response_headers(response: &reqwest::Response) -> String {
+ }
+ 
+ /// The whole body, or `None` once it grows past `max` bytes.
+-async fn body_within(
++pub(crate) async fn body_within(
+     response: &mut reqwest::Response,
+     max: usize,
+ ) -> std::result::Result<Option<Vec<u8>>, String> {
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index 65740a6e0109b99e377905256461930109f3c418..be48d157c8d280cabd3e26d4922842e22644cb47 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -115,6 +115,8 @@ struct AppState {
+     ambient_max_bytes: usize,
+ }
+ 
++mod account;
++
+ pub fn router(engine: Engine, config: Config) -> Router {
+     let state = AppState {
+         engine,
+@@ -140,6 +142,10 @@ pub fn router(engine: Engine, config: Config) -> Router {
+         .route(AMBIENT_PATH, get(ambient))
+         // Before any body is read: nothing runs without a valid turn token.
+         .route_layer(middleware::from_fn_with_state(state.clone(), require_turn))
++        .route(
++            centaur_codemode_protocol::ACCOUNT_CALL_PATH,
++            post(account::execute),
++        )
+         .route("/healthz", get(healthz))
+         .with_state(state)
+ }
+diff --git a/crates/centaur-codemode/src/executor/account.rs b/crates/centaur-codemode/src/executor/account.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..29e8c55043a8354df5dad10a8e4915a5735432ab
+--- /dev/null
++++ b/crates/centaur-codemode/src/executor/account.rs
+@@ -0,0 +1,244 @@
++//! Execute a previously claimed instruction. This endpoint has no tools,
++//! cell, redirects, credential selector, client-provided URLs or retries.
++use super::{AppState, busy, refused};
++use crate::engine::{MAX_RESULT_BYTES, body_within};
++use axum::{
++    Json,
++    extract::{Request, State},
++    http::{StatusCode, header::AUTHORIZATION},
++    response::{IntoResponse, Response},
++};
++use base64::{
++    Engine as _,
++    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
++};
++use centaur_codemode_protocol::{
++    account::Operation,
++    token::{ApprovedCall, bearer},
++};
++use reqwest::{Client, RequestBuilder};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++
++fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
++    let mut digest = Sha256::new();
++    digest.update(claims.id().as_bytes());
++    digest.update(raw.as_bytes());
++    if hex::encode(digest.finalize()) != claims.payload_hash {
++        return None;
++    }
++    Operation::resolve(raw, &claims.binding)
++}
++
++pub(super) async fn execute(State(state): State<AppState>, request: Request) -> Response {
++    let Some(raw) = request
++        .headers()
++        .get(AUTHORIZATION)
++        .and_then(|v| v.to_str().ok())
++        .and_then(bearer)
++    else {
++        return refused("missing approval");
++    };
++    let Ok(grant) = state.verifier.verify_approval(raw) else {
++        return refused("invalid approval");
++    };
++    let Ok(mut auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {raw}")) else {
++        return refused("invalid approval");
++    };
++    auth.set_sensitive(true);
++    let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
++        return busy();
++    };
++    let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_RESULT_BYTES).await else {
++        return StatusCode::BAD_REQUEST.into_response();
++    };
++    // Reject malformed bodies without reflecting any private text in errors.
++    let Some(operation) = serde_json::from_slice::<String>(&bytes)
++        .ok()
++        .and_then(|raw| authorized(&grant, &raw))
++    else {
++        return StatusCode::FORBIDDEN.into_response();
++    };
++    let Ok(client) = state.engine.approved_client(&state.proxy_url, auth) else {
++        return StatusCode::SERVICE_UNAVAILABLE.into_response();
++    };
++    match invoke(&client, operation.value()).await {
++        Some(result) => Json(result).into_response(),
++        None => StatusCode::BAD_GATEWAY.into_response(),
++    }
++}
++
++async fn read(request: RequestBuilder) -> Option<Value> {
++    let mut response = request.send().await.ok()?;
++    if !response.status().is_success() {
++        return None;
++    }
++    let body = body_within(&mut response, MAX_RESULT_BYTES).await.ok()??;
++    serde_json::from_slice(&body).ok()
++}
++
++fn public_channel(c: &Value) -> bool {
++    c["is_channel"] == true
++        && c["is_private"] == false
++        && c["is_shared"] == false
++        && c["is_ext_shared"] != true
++        && c["is_org_shared"] != true
++        && c["is_im"] != true
++        && c["is_mpim"] != true
++        && c["is_group"] != true
++        && c["id"].as_str().is_some_and(|id| id.starts_with('C'))
++}
++
++fn draft_summary(v: &Value, include_text: bool) -> Option<Value> {
++    let mut result = json!({"draft_id":v["id"].as_str()?});
++    if !include_text {
++        return Some(result);
++    }
++    let mail = &v["message"]["payload"];
++    let mut body = Vec::new();
++    let mut parts = vec![mail];
++    while let Some(part) = parts.pop() {
++        if part["filename"].as_str().is_some_and(|f| !f.is_empty())
++            || part["body"]["attachmentId"].is_string()
++        {
++            continue;
++        }
++        if part["mimeType"] == "text/plain" {
++            let data = part["body"]["data"].as_str()?;
++            let bytes = URL_SAFE_NO_PAD
++                .decode(data)
++                .or_else(|_| URL_SAFE.decode(data))
++                .ok()?;
++            body.push(String::from_utf8(bytes).ok()?);
++        } else if part["mimeType"]
++            .as_str()
++            .is_some_and(|m| m.starts_with("multipart/"))
++            && let Some(nested) = part["parts"].as_array()
++        {
++            parts.extend(nested.iter().rev());
++        }
++    }
++    let headers = mail["headers"]
++        .as_array()?
++        .iter()
++        .filter_map(|h| {
++            let name = h["name"].as_str()?.to_ascii_lowercase();
++            matches!(name.as_str(), "subject" | "to" | "cc" | "bcc" | "from")
++                .then(|| json!({"name":name,"value":h["value"]}))
++        })
++        .collect::<Vec<_>>();
++    result["headers"] = json!(headers);
++    result["plain_text"] = if body.is_empty() {
++        Value::Null
++    } else {
++        Value::String(body.join("\n"))
++    };
++    Some(result)
++}
++
++async fn invoke(client: &Client, op: &Value) -> Option<Value> {
++    let url = op["url"].as_str()?;
++    if op["display"]["service"] == "Gmail" {
++        let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
++        let reading = method == reqwest::Method::GET;
++        let request = client.request(method, url);
++        let result = read(if reading {
++            request
++        } else {
++            request.json(&op["payload"])
++        })
++        .await?;
++        return draft_summary(&result, reading);
++    }
++    // The typed adapter accepts only channel identifiers made of ASCII
++    // letters and digits. A C prefix alone does not establish public access.
++    if let Some(channel) = op["query"]["channel"].as_str() {
++        let info = read(client.get(format!(
++            "https://slack.com/api/conversations.info?channel={channel}"
++        )))
++        .await?;
++        let meta = &info["channel"];
++        if info["ok"] != true
++            || !public_channel(meta)
++            || meta["id"] != channel
++            || meta["is_member"] != true
++        {
++            return None;
++        }
++        let history = read(client.get(format!("{url}?channel={channel}"))).await?;
++        if history["ok"] != true {
++            return None;
++        }
++        let rows = history["messages"]
++            .as_array()?
++            .iter()
++            .map(|m| json!({"user":m["user"],"text":m["text"],"ts":m["ts"]}))
++            .collect::<Vec<_>>();
++        Some(json!({"messages":rows,"has_more":history["has_more"]}))
++    } else {
++        let result = read(client.get(format!("{url}?types=public_channel"))).await?;
++        if result["ok"] != true {
++            return None;
++        }
++        let rows = result["channels"]
++            .as_array()?
++            .iter()
++            .filter(|c| public_channel(c))
++            .map(|c| json!({"id":c["id"],"name":c["name"],"member":c["is_member"]}))
++            .collect::<Vec<_>>();
++        Some(
++            json!({"channels":rows,"has_more":result["response_metadata"]["next_cursor"].as_str().is_some_and(|s|!s.is_empty())}),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn private_or_shared_channels_never_qualify_by_prefix() {
++        let mut channel =
++            json!({"id":"C123","is_channel":true,"is_private":false,"is_shared":false});
++        assert!(public_channel(&channel));
++        for flag in [
++            "is_shared",
++            "is_private",
++            "is_ext_shared",
++            "is_org_shared",
++            "is_im",
++            "is_mpim",
++            "is_group",
++        ] {
++            channel[flag] = json!(true);
++            assert!(!public_channel(&channel), "{flag}");
++            channel[flag] = json!(false);
++        }
++        for flag in ["is_channel", "is_private", "is_shared", "id"] {
++            let mut partial = channel.clone();
++            partial.as_object_mut().unwrap().remove(flag);
++            assert!(!public_channel(&partial), "{flag}");
++        }
++    }
++    #[test]
++    fn draft_reads_exclude_attachments_and_transport_headers() {
++        let plain =
++            |s: &str| json!({"mimeType":"text/plain","body":{"data":URL_SAFE_NO_PAD.encode(s)}});
++        let mut attachment = plain("attachment content");
++        attachment["filename"] = json!("hidden.txt");
++        let draft = json!({"id":"draft-one","message":{"payload":{
++            "headers":[{"name":"Subject","value":"Proposal"},{"name":"Received","value":"secret"}],
++            "mimeType":"multipart/mixed","parts":[plain("First"), attachment, {"mimeType":"multipart/alternative",
++            "parts":[plain("Second"),{"mimeType":"text/html","body":{"data":"hidden"}}]}]
++        }}});
++        assert_eq!(
++            draft_summary(&draft, true).unwrap(),
++            json!({"draft_id":"draft-one","plain_text":"First\nSecond",
++            "headers":[{"name":"subject","value":"Proposal"}]})
++        );
++        assert_eq!(
++            draft_summary(&draft, false).unwrap(),
++            json!({"draft_id":"draft-one"})
++        );
++    }
++}
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index 0512da5956aa00b5c4cd2dfd6182ac4d453f3ca8..0403650a9c1aca31e0f6fd4ecd8a9c122af18ace 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -832,3 +832,73 @@ async fn ambient_respects_configured_max_bytes_override() {
+         resp.ambient
+     );
+ }
++
++#[tokio::test]
++async fn approved_call_uses_only_its_own_operation_and_proxy_ticket() {
++    use centaur_codemode_protocol::{
++        ACCOUNT_CALL_PATH,
++        account::{Action, Operation},
++    };
++    use sha2::{Digest, Sha256};
++    let fx = executor().await;
++    let binding = "a".repeat(64);
++    let id = "id_1";
++    let op = Operation::propose(
++        &json!({"app":"google-gmail-drafts","binding":binding,"email":"user@example.test"}),
++        Action::CreateDraft {
++            to: "test@example.test".into(),
++            subject: "Proposal".into(),
++            body: "Private".into(),
++        },
++    )
++    .unwrap();
++    let raw = op.value().to_string();
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_secs() as i64;
++    let sign = |payload: &str, key: &str| {
++        let hash = hex::encode(Sha256::digest(format!("{id}{payload}").as_bytes()));
++        fx.signer
++            .sign_approval("thread", "prn_1", id, key, &hash, now)
++            .unwrap()
++    };
++    let ticket = sign(&raw, &binding);
++    let ordinary = fx.token("prn_1", ToolPolicy::default());
++    for token in [None, Some(ordinary.as_str())] {
++        assert_eq!(fx.post(ACCOUNT_CALL_PATH, token, json!(raw)).await.0, 401);
++    }
++    assert_eq!(
++        fx.post("/v1/exec", Some(&ticket), json!({"code":"return 1;"}))
++            .await
++            .0,
++        401
++    );
++    let changed = raw.replace("Private", "Changed");
++    assert_ne!(raw, changed);
++    let mut misrepresented = op.value().clone();
++    misrepresented["display"]["effect"] = json!("read");
++    let forged = misrepresented.to_string();
++    for (text, bearer) in [
++        (changed, ticket.clone()),
++        (raw.clone(), sign(&raw, &"b".repeat(64))),
++        (forged.clone(), sign(&forged, &binding)),
++    ] {
++        let (status, error) = fx.post(ACCOUNT_CALL_PATH, Some(&bearer), json!(text)).await;
++        assert_eq!(status, 403);
++        assert_eq!(error, Value::Null);
++    }
++    assert!(fx.seen().is_empty());
++    // The fixture rejects CONNECT. No live Google traffic is possible.
++    assert_eq!(
++        fx.post(ACCOUNT_CALL_PATH, Some(&ticket), json!(raw))
++            .await
++            .0,
++        502
++    );
++    let seen = fx.seen();
++    assert_eq!(seen.len(), 1);
++    assert_eq!(seen[0].0, "CONNECT");
++    assert_eq!(seen[0].1, "gmail.mtls.googleapis.com:443");
++    assert!(seen[0].2 == format!("Bearer {ticket}"));
++}
+diff --git a/crates/centaur-console-db/sql/account_grants.sql b/crates/centaur-console-db/sql/account_grants.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..11cbdb7c70ffc49c020f3f474950c7ea17f3144f
+--- /dev/null
++++ b/crates/centaur-console-db/sql/account_grants.sql
+@@ -0,0 +1,46 @@
++-- Only a direct wrapper for this user's own broker credential. No role,
++-- fallback, shared app, foreign account or unverified display-name matching.
++-- Disabling new OAuth consent need not revoke an existing non-owner-only grant.
++WITH eligible AS (
++  SELECT oa.slug AS app, ss.id AS wrapper, bc.id AS broker, src.id AS source_id,
++         CASE WHEN oa.provider='google' THEN lower(trim(u.email)) END AS email,
++         CASE WHEN oa.provider='slack' THEN bc.provider_subject END AS member,
++         CASE WHEN oa.provider='slack' THEN bc.scopes ? 'channels:history' END AS history,
++         CASE WHEN oa.provider='slack' THEN bc.labels->>'slack_team_id' END AS team,
++         encode(sha256(convert_to(jsonb_build_array(
++           p.id,u.id,lower(trim(u.email)),g.id,ss.id,src.id,oa.id,oa.slug,bc.id,
++           bc.provider_subject,bc.provider_email,bc.scopes,bc.labels->>'slack_team_id'
++         )::text,'UTF8')),'hex') AS binding,
++         count(*) OVER (PARTITION BY oa.slug) AS matches
++  FROM principals p
++  JOIN users u ON u.id=p.console_user_id AND u.status='active'
++  JOIN grants g ON g.principal_id=p.id AND g.role_id IS NULL
++  JOIN static_secrets ss ON ss.id=g.static_secret_id
++  JOIN broker_credentials bc ON bc.id=ss.broker_credential_id AND bc.created_by_id=u.id
++  JOIN oauth_apps oa ON oa.id=bc.oauth_app_id AND NOT oa.shared
++  JOIN secret_sources src ON src.static_secret_id=ss.id AND src.source_type='token_broker'
++                          AND src.broker_credential_id=bc.id
++  WHERE p.id=$1 AND p.kind='user' AND NOT bc.dead AND bc.access_token IS NOT NULL
++    AND (bc.expires_at IS NULL OR bc.expires_at > (statement_timestamp() AT TIME ZONE 'UTC'))
++    AND (oa.enabled OR NOT oa.owner_only)
++    AND nullif(trim(bc.provider_subject),'') IS NOT NULL
++    AND NOT EXISTS (SELECT FROM secret_sources s WHERE s.static_secret_id=ss.id AND s.id<>src.id)
++    AND EXISTS (SELECT FROM request_rules r WHERE r.static_secret_id=ss.id)
++    AND (
++      (oa.slug='google-gmail-drafts' AND oa.provider='google'
++       AND bc.scopes ? 'https://www.googleapis.com/auth/gmail.compose'
++       AND lower(trim(bc.provider_email))=lower(trim(u.email))
++       AND (nullif(trim(p.labels->>'google_subject'),'') IS NULL
++            OR p.labels->>'google_subject'=bc.provider_subject)
++       AND NOT EXISTS (SELECT FROM user_identities ui WHERE ui.user_id=u.id AND ui.provider='google'
++                       AND ui.subject IS DISTINCT FROM bc.provider_subject))
++      OR (oa.slug='slack' AND oa.provider='slack' AND bc.scopes ? 'channels:read'
++          AND EXISTS (SELECT FROM user_identities ui
++                      WHERE ui.user_id=u.id AND ui.provider='slack'
++                        AND ui.subject=bc.provider_subject AND ui.team_id=bc.labels->>'slack_team_id')
++          AND NOT EXISTS (SELECT FROM user_identities ui
++                      WHERE ui.user_id=u.id AND ui.provider='slack'
++                        AND (ui.subject,ui.team_id) IS DISTINCT FROM
++                            (bc.provider_subject,bc.labels->>'slack_team_id')))
++    )
++)
+diff --git a/crates/centaur-console-db/src/config.rs b/crates/centaur-console-db/src/config.rs
+index 2cb4a33b083aa27260725122d518d06ebba09164..9566296396bdec2a3309d9a525c7fe7901f0dd17 100644
+--- a/crates/centaur-console-db/src/config.rs
++++ b/crates/centaur-console-db/src/config.rs
+@@ -142,6 +142,63 @@ pub async fn build_config(
+     Ok(config)
+ }
+ 
++/// Metadata for a private approval. The binding pins the direct grant and
++/// linked account, but a refresh of the same credential leaves it intact.
++pub async fn account_grants(pool: &PgPool, principal: i64) -> Result<Vec<Value>> {
++    Ok(sqlx::query_scalar(concat!(
++        include_str!("../sql/account_grants.sql"),
++        "SELECT jsonb_strip_nulls(jsonb_build_object('app',app,'binding',binding,'email',email,
++         'member',member,'team',team,'history',history)) FROM eligible WHERE matches=1 ORDER BY app"
++    ))
++    .bind(principal)
++    .fetch_all(pool)
++    .await?)
++}
++
++/// Recheck in the same snapshot as the credentials. Never load another
++/// secret, issue a sandbox token or add the principal's role credentials.
++pub async fn approved_account_config(
++    pool: &PgPool,
++    values: SecretValues<'_>,
++    principal: i64,
++    binding: &str,
++) -> Result<Option<Value>> {
++    let row = sqlx::query_as::<
++        _,
++        (
++            sqlx::types::Json<SecretSource>,
++            sqlx::types::Json<Vec<RequestRule>>,
++            Option<Value>,
++            Option<Value>,
++        ),
++    >(concat!(
++        include_str!("../sql/account_grants.sql"),
++        "SELECT jsonb_build_object('source_type','token_broker','config','{}'::jsonb,
++                  'broker_access_token',bc.access_token),
++                (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.position,r.id)
++                 FROM request_rules r WHERE r.static_secret_id=e.wrapper),
++                ss.inject_config,ss.replace_config
++         FROM eligible e JOIN broker_credentials bc ON bc.id=e.broker
++         JOIN static_secrets ss ON ss.id=e.wrapper WHERE e.matches=1 AND e.binding=$2"
++    ))
++    .bind(principal)
++    .bind(binding)
++    .fetch_optional(pool)
++    .await?;
++    let Some((source, rules, inject, replace)) = row else {
++        return Ok(None);
++    };
++    let Some(value) = source_value(&source, values)? else {
++        return Ok(None);
++    };
++    let mut entry = Map::new();
++    entry.insert("source".to_owned(), value);
++    entry.insert("rules".to_owned(), proxy_rules(&rules));
++    insert_present(&mut entry, "inject", inject.as_ref());
++    insert_present(&mut entry, "replace", replace.as_ref());
++    Ok(Some(Value::Object(entry)))
++}
++
+ pub(crate) fn source_value(
+     source: &SecretSource,
+     values: SecretValues<'_>,
+diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
+index 00ef52cade2aec5685ed47afc12ca6efb6c9c8c0..a2b0e8c73d80991a202a88aceed4256f413b171b 100644
+--- a/crates/centaur-console-db/src/lib.rs
++++ b/crates/centaur-console-db/src/lib.rs
+@@ -38,7 +38,9 @@ pub use api_clients::{
+ };
+ pub use areas::principals::find_principal_by_natural_identity;
+ pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
+-pub use config::{REDACTED, SecretValues, Subject, build_config};
++pub use config::{
++    REDACTED, SecretValues, Subject, account_grants, approved_account_config, build_config,
++};
+ pub use credentials::{SlackChannels, slack_channels};
+ pub use error::{Error, Result};
+ pub use errors::FieldErrors;
+diff --git a/crates/centaur-proxy-sync/src/codemode.rs b/crates/centaur-proxy-sync/src/codemode.rs
+index e92cc6f4bf3eeea14cc2bba2a94efcd6552b0984..6b938a1c27f585a46b9c053c836b4102df903886 100644
+--- a/crates/centaur-proxy-sync/src/codemode.rs
++++ b/crates/centaur-proxy-sync/src/codemode.rs
+@@ -7,7 +7,7 @@
+ //! api-rs token bound to `codemode`.
+ 
+ use axum::{Json, extract::State, http::HeaderMap};
+-use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier};
++use centaur_codemode_protocol::token::TurnTokenVerifier;
+ use centaur_console_db::decode_oid;
+ use chrono::Utc;
+ use serde_json::{Value, json};
+@@ -26,7 +26,29 @@ pub(crate) async fn tenant_config(
+     Json(request): Json<SyncRequest>,
+ ) -> Result<Json<Value>, ApiError> {
+     authenticate_proxy(&state, &headers)?;
+-    let claims = verify_tenant_token(&state, &headers)?;
++    let (verifier, token) = tenant_token(&state, &headers)?;
++    // Approved calls have no turn grant. The subject belongs only to this
++    // approval, so no tenant can reuse a cached machine or user config.
++    let Ok(claims) = verifier.verify(token) else {
++        let claims = verifier
++            .verify_approval(token)
++            .map_err(|_| ApiError::codemode_forbidden("invalid or missing tenant token"))?;
++        use sha2::{Digest, Sha256};
++        let denied = || ApiError::codemode_forbidden("account approval no longer valid");
++        let principal = decode_oid("prn", &claims.owner).ok_or_else(denied)?;
++        let credential = centaur_console_db::approved_account_config(
++            &state.pool,
++            centaur_console_db::SecretValues::Live(&state.encryption),
++            principal,
++            &claims.binding,
++        )
++        .await?
++        .ok_or_else(denied)?;
++        let hash = hex::encode(Sha256::digest(credential.to_string().as_bytes()));
++        return Ok(Json(
++            json!({"config_hash":format!("sha256:{hash}"),"secrets":[credential],"transforms":[]}),
++        ));
++    };
+     let Some(principal_id) = decode_oid("prn", claims.principal()) else {
+         return Err(ApiError::not_found("unknown principal"));
+     };
+@@ -124,7 +146,10 @@ fn authenticate_proxy(state: &AppState, headers: &HeaderMap) -> Result<(), ApiEr
+ /// The tenant token only selects whose config comes back; the proxy credential
+ /// above proves the caller. A missing, tampered, or expired token is a refused
+ /// tenant.
+-fn verify_tenant_token(state: &AppState, headers: &HeaderMap) -> Result<TurnClaims, ApiError> {
++fn tenant_token<'a>(
++    state: &'a AppState,
++    headers: &'a HeaderMap,
++) -> Result<(&'a TurnTokenVerifier, &'a str), ApiError> {
+     let Some(verifier) = state.codemode_token_verifier.as_ref() else {
+         return Err(ApiError::codemode_forbidden(
+             "turn token verification is not configured",
+@@ -140,9 +165,7 @@ fn verify_tenant_token(state: &AppState, headers: &HeaderMap) -> Result<TurnClai
+             "invalid or missing tenant token",
+         ));
+     };
+-    verifier
+-        .verify(token)
+-        .map_err(|_| ApiError::codemode_forbidden("invalid or missing tenant token"))
++    Ok((verifier, token))
+ }
+ 
+ /// The turn token's public key, when configured. A deployment that enables the
+diff --git a/crates/centaur-proxy-sync/src/integration_tests.rs b/crates/centaur-proxy-sync/src/integration_tests.rs
+index 9e6a2f08ee5a3efab420a2d243c7a5359ac40296..457f17375149b57aabd053963d585de9c3c3bf7e 100644
+--- a/crates/centaur-proxy-sync/src/integration_tests.rs
++++ b/crates/centaur-proxy-sync/src/integration_tests.rs
+@@ -1160,6 +1160,85 @@ fn codemode_sandbox_secret(body: &Value) -> &Value {
+         .expect("a codemode sandbox token")
+ }
+ 
++#[tokio::test]
++async fn approved_account_rechecks_only_the_chosen_credential() {
++    let Some(f) = Fixture::with_jwt(true).await else {
++        return;
++    };
++    let actor = f.principal("personal").await;
++    sqlx::query("UPDATE users SET status = 'active', admin = false WHERE id = $1")
++        .bind(f.admin)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    sqlx::query("UPDATE principals SET kind = 'user', foreign_id = NULL, console_user_id = $1 WHERE id = $2")
++        .bind(f.admin).bind(actor).execute(&f.pool).await.unwrap();
++    // The provider slug is fixed. Every run uses a different owner, grant and broker.
++    sqlx::query("INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,created_at,updated_at)
++                 VALUES ('google-gmail-drafts','google','synthetic',$1,true,now(),now())
++                 ON CONFLICT (slug) DO NOTHING")
++        .bind(f.admin).execute(&f.pool).await.unwrap();
++    let app: i64 = sqlx::query_scalar("SELECT id FROM oauth_apps WHERE slug='google-gmail-drafts'")
++        .fetch_one(&f.pool)
++        .await
++        .unwrap();
++    let selected = f.broker_credential("selected", Some(app), true).await;
++    sqlx::query("UPDATE broker_credentials SET provider_email=u.email,provider_subject=$1,
++                 scopes=jsonb_build_array('https://www.googleapis.com/auth/gmail.compose')
++                 FROM users u WHERE broker_credentials.id=$2 AND u.id=broker_credentials.created_by_id")
++        .bind(f.name("subject")).bind(selected).execute(&f.pool).await.unwrap();
++    let wrapper = f
++        .wrapper_secret("approved", selected, selected, "drafts.example.test")
++        .await;
++    let other = f
++        .static_secret("not-approved", "X-Other", "other.example.test")
++        .await;
++    for secret in [wrapper, other] {
++        f.grant(
++            Grantee::Principal(actor),
++            "static_secret_id",
++            secret,
++            DIRECT,
++        )
++        .await;
++    }
++    let grants = centaur_console_db::account_grants(&f.pool, actor)
++        .await
++        .unwrap();
++    assert_eq!(grants.len(), 1);
++    let permit = f
++        .turn_signer
++        .sign_approval(
++            "api:acl_test:s:room",
++            &centaur_console_db::oid("prn", actor),
++            "ap_1",
++            grants[0]["binding"].as_str().unwrap(),
++            &"b".repeat(64),
++            now(),
++        )
++        .unwrap();
++    let fetch = async || {
++        f.codemode(Some(CODEMODE_SYNC_TOKEN), Some(&permit), json!({}))
++            .await
++    };
++    let (status, body) = fetch().await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(secret_hosts(&body), vec!["drafts.example.test"]);
++    assert_eq!(body["secrets"][0]["source"]["value"], "known secret");
++    assert_eq!(body["transforms"], json!([]));
++    assert!(body.get("postgres").is_none());
++
++    // The decision is still within its validity period. A revoked connection wins.
++    sqlx::query("UPDATE broker_credentials SET dead=true WHERE id=$1")
++        .bind(selected)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    let (status, response) = fetch().await;
++    assert_eq!(status, StatusCode::FORBIDDEN);
++    assert!(response.get("secrets").is_none());
++}
++
+ #[tokio::test]
+ async fn tenant_config_serves_a_principal_without_a_proxy() {
+     let Some(f) = Fixture::with_jwt(true).await else {
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index 60536c8b8632a0f58ca9b862daba0d19d421159a..338c9db88d2b8b49736f0c91cc7f686709df2d17 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -279,6 +279,61 @@ impl BrainClient {
+         Ok(ensure_success(response, "user input").await?.json().await?)
+     }
+ 
++    pub(super) async fn account_approvals(
++        &self,
++        key: &ThreadKey,
++        viewer: &str,
++        decision: Option<Value>,
++        accounts: &[Value],
++    ) -> Result<Value, BrainError> {
++        let request = |body: Value| {
++            self.control
++                .post(self.thread_url(key, "account-approvals"))
++                .json(&body)
++        };
++        let mut body = serde_json::json!({"viewer":viewer,"decision":decision});
++        // Never accept a permit or account selection from a decision body. Join
++        // the observed private request to the caller's live grant by binding.
++        if let Some(d) = decision.as_ref().filter(|v| v["choice"] == "allow")
++            && let (Some(id), Some(hash)) = (d["id"].as_str(), d["payload_hash"].as_str())
++        {
++            let rows: Vec<Value> = self
++                .user_input_request(key, request(serde_json::json!({"viewer":viewer})))
++                .await?;
++            if let Some(binding) = rows
++                .iter()
++                .find(|row| {
++                    row["approval_id"] == id
++                        && row["status"] == "pending"
++                        && row["owner_principal"] == viewer
++                        && row["payload_hash"] == hash
++                })
++                .and_then(|r| r["binding"].as_str())
++                && accounts.iter().any(|account| account["binding"] == binding)
++            {
++                let permit = self
++                    .signer
++                    .sign_approval(
++                        key.as_str(),
++                        viewer,
++                        id,
++                        binding,
++                        hash,
++                        OffsetDateTime::now_utc().unix_timestamp(),
++                    )
++                    .map_err(|_| BrainError::Auth("cannot attest approval".into()))?;
++                body["permit"] = Value::String(permit);
++            }
++        }
++        let mut rows: Vec<Value> = self.user_input_request(key, request(body)).await?;
++        for row in &mut rows {
++            if let Some(obj) = row.as_object_mut() {
++                obj.remove("binding");
++            }
++        }
++        Ok(Value::Array(rows))
++    }
++
+     pub(super) async fn list_user_input_requests(
+         &self,
+         key: &ThreadKey,
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index feb3d0f1c4b6a8d836e57e78eef900b4e3a4f351..92c3b8fad32d53f80daf50a9eccf15e85cfb3735 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -1069,6 +1069,22 @@ impl SessionRuntime {
+         Ok(self.store.merge_session_metadata(thread_key, patch).await?)
+     }
+ 
++    pub async fn account_approvals(
++        &self,
++        key: &ThreadKey,
++        viewer: &str,
++        decision: Option<Value>,
++        accounts: &[Value],
++    ) -> Result<Value, SessionRuntimeError> {
++        let brain = self
++            .brain
++            .as_ref()
++            .ok_or_else(|| SessionRuntimeError::BadRequest("brain is not configured".into()))?;
++        Ok(brain
++            .account_approvals(key, viewer, decision, accounts)
++            .await?)
++    }
++
+     /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
+     pub async fn brain_thread_status(
+         &self,

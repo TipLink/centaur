@@ -310,6 +310,26 @@ impl Engine {
         })
     }
 
+    /// One approved operation has a fresh, single-tenant connection. A
+    /// redirect or protocol retry must never replay a draft write.
+    pub(crate) fn approved_client(
+        &self,
+        proxy: &str,
+        authorization: reqwest::header::HeaderValue,
+    ) -> Result<reqwest::Client> {
+        let proxy = reqwest::Proxy::all(proxy)?.custom_http_auth(authorization);
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .timeout(TOOL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        for root in self.roots.iter() {
+            builder = builder.add_root_certificate(root.clone());
+        }
+        Ok(builder.build()?)
+    }
+
     /// Clients that send every request through `proxy`, authenticating each
     /// tunnel with `proxy_authorization`, with the engine's timeouts and
     /// trust roots. Connections are never shared with other clients, so a
@@ -2485,7 +2505,7 @@ fn response_headers(response: &reqwest::Response) -> String {
 }
 
 /// The whole body, or `None` once it grows past `max` bytes.
-async fn body_within(
+pub(crate) async fn body_within(
     response: &mut reqwest::Response,
     max: usize,
 ) -> std::result::Result<Option<Vec<u8>>, String> {

@@ -142,6 +142,63 @@ pub async fn build_config(
     Ok(config)
 }
 
+/// Metadata for a private approval. The binding pins the direct grant and
+/// linked account, but a refresh of the same credential leaves it intact.
+pub async fn account_grants(pool: &PgPool, principal: i64) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(concat!(
+        include_str!("../sql/account_grants.sql"),
+        "SELECT jsonb_strip_nulls(jsonb_build_object('app',app,'binding',binding,'email',email,
+         'member',member,'team',team,'history',history)) FROM eligible WHERE matches=1 ORDER BY app"
+    ))
+    .bind(principal)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Recheck in the same snapshot as the credentials. Never load another
+/// secret, issue a sandbox token or add the principal's role credentials.
+pub async fn approved_account_config(
+    pool: &PgPool,
+    values: SecretValues<'_>,
+    principal: i64,
+    binding: &str,
+) -> Result<Option<Value>> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            sqlx::types::Json<SecretSource>,
+            sqlx::types::Json<Vec<RequestRule>>,
+            Option<Value>,
+            Option<Value>,
+        ),
+    >(concat!(
+        include_str!("../sql/account_grants.sql"),
+        "SELECT jsonb_build_object('source_type','token_broker','config','{}'::jsonb,
+                  'broker_access_token',bc.access_token),
+                (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.position,r.id)
+                 FROM request_rules r WHERE r.static_secret_id=e.wrapper),
+                ss.inject_config,ss.replace_config
+         FROM eligible e JOIN broker_credentials bc ON bc.id=e.broker
+         JOIN static_secrets ss ON ss.id=e.wrapper WHERE e.matches=1 AND e.binding=$2"
+    ))
+    .bind(principal)
+    .bind(binding)
+    .fetch_optional(pool)
+    .await?;
+    let Some((source, rules, inject, replace)) = row else {
+        return Ok(None);
+    };
+    let Some(value) = source_value(&source, values)? else {
+        return Ok(None);
+    };
+    let mut entry = Map::new();
+    entry.insert("source".to_owned(), value);
+    entry.insert("rules".to_owned(), proxy_rules(&rules));
+    insert_present(&mut entry, "inject", inject.as_ref());
+    insert_present(&mut entry, "replace", replace.as_ref());
+    Ok(Some(Value::Object(entry)))
+}
+
 pub(crate) fn source_value(
     source: &SecretSource,
     values: SecretValues<'_>,
