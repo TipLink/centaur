@@ -1008,9 +1008,17 @@ async fn only_new_delegated_slack_turns_notify_the_mirror_without_waiting_for_it
 
 #[tokio::test]
 async fn settings_require_a_client_and_person_pair() {
-    let Some(f) = Fixture::new().await else {
+    let Some(mut f) = Fixture::new().await else {
         return;
     };
+    // Exercise the host filter that is installed when the Console shares the listener.
+    let console = crate::ConsoleSessionConfig::from_settings(
+        Some("test-only-session-key"),
+        Some("https://console.example.test"),
+    )
+    .unwrap()
+    .unwrap();
+    f.app = build_router_with_app_state(f.state.clone().with_console_session(console));
     let path = "/api/me/settings";
     f.send(path, &f.machine.1, &[], None, FORBIDDEN).await;
     f.as_person(&f.grace, path, None, FORBIDDEN).await;
@@ -1043,6 +1051,15 @@ async fn settings_require_a_client_and_person_pair() {
         tasks.push(oid("tsk", task));
     }
     let own = f.as_person(&f.ada, path, None, OK).await;
+    let assertion = f.issuer.token(&f.ada.email);
+    let public = [
+        ("host", "console.example.test"),
+        ("x-centaur-user-assertion", assertion.as_str()),
+    ];
+    for body in [None, Some(&json!({}))] {
+        let response = f.response(path, &f.client.1, &public, body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     assert_eq!(own["skills"].as_array().unwrap().len(), 1);
     assert_eq!(own["skills"][0]["id"], ids[0]);
     assert!(!own.to_string().contains("Private instructions"));
