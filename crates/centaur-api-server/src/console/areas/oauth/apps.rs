@@ -1025,6 +1025,7 @@ pub(super) async fn sandbox_index(State(state): State<AppState>) -> Result<Respo
     let apps = enabled_oauth_apps(&pool, false).await?;
     let data: Vec<SandboxAppPayload> = apps
         .iter()
+        .filter(|app| app.slug != providers::SLACK_KEY)
         .map(|app| SandboxAppPayload {
             id: OauthAppModel::oid(app.id),
             slug: app.slug.clone(),
@@ -1052,7 +1053,18 @@ pub(super) async fn console_integrations(
     user: ConsoleUser,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let apps = enabled_oauth_apps(&pool, user.admin).await?;
+    let mut apps = enabled_oauth_apps(&pool, user.admin).await?;
+    let mut slack_connected = false;
+    if let Some(app) = apps.iter().find(|app| app.slug == providers::SLACK_KEY) {
+        if let Some(account) = super::personal_slack::eligible(&state, &pool, app, user.id).await? {
+            slack_connected = centaur_console_db::account_grants(&pool, account.principal)
+                .await?
+                .iter()
+                .any(|grant| grant["app"] == providers::SLACK_KEY);
+        } else {
+            apps.retain(|app| app.slug != providers::SLACK_KEY);
+        }
+    }
     let app_ids: Vec<i64> = apps.iter().map(|app| app.id).collect();
     let shared_ids: Vec<i64> = apps
         .iter()
@@ -1074,7 +1086,10 @@ pub(super) async fn console_integrations(
         .map(|app| {
             integration_app_payload(
                 app,
-                by_app.get(&app.id).copied(),
+                by_app.get(&app.id).copied().filter(|c| {
+                    app.slug != providers::SLACK_KEY || c.created_by_id == Some(user.id)
+                }),
+                slack_connected,
                 &user,
                 console_config(&state),
             )
@@ -1097,7 +1112,9 @@ pub(super) async fn console_integrations(
 }
 
 fn usage_of(app: &OauthApp) -> &'static str {
-    if app.shared {
+    if app.slug == providers::SLACK_KEY {
+        "approved_calls"
+    } else if app.shared {
         "shared"
     } else if app.always_available {
         "always_available"
@@ -1106,7 +1123,16 @@ fn usage_of(app: &OauthApp) -> &'static str {
     }
 }
 
-fn credential_needs_reconnect(app: &OauthApp, credential: &BrokerCredential) -> bool {
+fn credential_needs_reconnect(
+    app: &OauthApp,
+    credential: &BrokerCredential,
+    slack_connected: bool,
+) -> bool {
+    if app.slug == providers::SLACK_KEY {
+        return credential.dead
+            || !slack_connected
+            || !super::personal_slack::exact_scopes(&credential.scopes);
+    }
     if credential.dead {
         return true;
     }
@@ -1121,6 +1147,7 @@ fn credential_needs_reconnect(app: &OauthApp, credential: &BrokerCredential) -> 
 fn integration_app_payload(
     app: &OauthApp,
     credential: Option<&BrokerCredential>,
+    slack_connected: bool,
     user: &ConsoleUser,
     config: &ConsoleSessionConfig,
 ) -> IntegrationAppPayload {
@@ -1128,7 +1155,11 @@ fn integration_app_payload(
         id: OauthAppModel::oid(app.id),
         slug: app.slug.clone(),
         provider: app.provider.clone(),
-        description: app.description.clone(),
+        description: if app.slug == providers::SLACK_KEY {
+            Some("Read and send as you in joined public channels and Slack Connect, including private Slack Connect. Other private channels and DMs are excluded.".into())
+        } else {
+            app.description.clone()
+        },
         shared: app.shared,
         always_available: app.always_available,
         owner_only: app.owner_only,
@@ -1136,7 +1167,7 @@ fn integration_app_payload(
         start_url: oauth_start_url(config, &app.slug),
         connection: credential.map(|credential| ConnectionPayload {
             id: BrokerCredentialModel::oid(credential.id),
-            status: if credential_needs_reconnect(app, credential) {
+            status: if credential_needs_reconnect(app, credential, slack_connected) {
                 "needs_reconnect"
             } else {
                 "connected"

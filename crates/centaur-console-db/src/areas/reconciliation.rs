@@ -155,7 +155,8 @@ impl Credential {
 }
 
 const CREDENTIAL_QUERY: &str = "SELECT c.id, c.created_by_id, c.provider_subject, c.provider_email, \
-        c.labels, s.id AS static_secret_id, a.provider, a.shared, a.owner_only, a.labels AS oauth_labels \
+        c.labels, s.id AS static_secret_id, a.provider, a.shared, \
+        (a.owner_only OR (a.slug='slack' AND a.provider='slack')) AS owner_only, a.labels AS oauth_labels \
      FROM broker_credentials c \
      JOIN oauth_apps a ON a.id = c.oauth_app_id \
      LEFT JOIN static_secrets s ON s.broker_credential_id = c.id";

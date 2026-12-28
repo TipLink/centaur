@@ -238,4 +238,212 @@ async fn shared_account_call_parks_and_resumes_only_once() {
             );
         }
     }
+    owner_only_slack_result(url.as_str(), false).await;
+    owner_only_slack_result(url.as_str(), true).await;
+}
+
+async fn owner_only_slack_result(storage: &str, sending: bool) {
+    let seen = Seen::default();
+    let executor = serve(
+        vec![(
+            ACCOUNT_CALL_PATH,
+            200,
+            if sending {
+                json!({"sent":true,"ts":"private-result-marker"})
+            } else {
+                json!({
+                    "channel":{"id":"C123","name":"partners","external":true,"private":true},
+                    "messages":[{"user":"U1","ts":"123.456","text":"private-result-marker"}],
+                    "has_more":false
+                })
+            },
+        )],
+        &seen,
+    )
+    .await;
+    let (model, bodies) = model_server(None).await;
+    let brain = brain_with_storage(
+        &model,
+        &executor,
+        None,
+        None,
+        worker::AllowedBackends::ALL,
+        Some(storage.into()),
+    )
+    .await;
+    let binding = "b".repeat(64);
+    let owner = "prn_ada";
+    for choice in ["decline", "expire", "share"] {
+        if sending && choice == "expire" {
+            continue;
+        }
+        let share = choice == "share";
+        let calls_before = seen.lock().unwrap().len();
+        let thread = format!("api:acl_test:s:{}", uuid::Uuid::new_v4());
+        let thread = thread.as_str();
+        let root = format!("{}/v1/threads/{thread}", brain.url);
+        let request = async |body: Value| {
+            let reply = brain
+                .client
+                .post(format!("{root}/account-approvals"))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (
+                reply.status().as_u16(),
+                reply.json::<Value>().await.unwrap(),
+            )
+        };
+        let (token, valid) = brain.token(thread, now());
+        let valid = if choice == "expire" { now() + 4 } else { valid };
+        let (status,response)=brain.submit_body(thread,json!({
+            "request_id":"exe_read","tool_token":token,
+            "input_line":{"type":"user","client_user_message_id":"input-1","message":{"content":[{"type":"text","text":if sending {"approve test post"} else {"preview test channel"}}]}},
+            "metadata":{"api_client_id":"acl_test","account_approver":{"principal":owner,"expires_at":valid,
+                "accounts":[{"app":"slack","team":"T1","member":"U1","history":true,"send":true,"binding":binding}]}}
+        })).await;
+        assert_eq!(status, 200, "{response}");
+        let mut stream = brain
+            .client
+            .get(format!("{root}/events?execution_id=exe_read"))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut log = Vec::new();
+        let mut previous = String::new();
+        for (expected, allow) in [(1, true), (3, share)] {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while String::from_utf8_lossy(&log)
+                    .matches(crate::account_calls::EVENT)
+                    .count()
+                    < expected
+                {
+                    log.extend_from_slice(
+                        &stream
+                            .chunk()
+                            .await
+                            .unwrap()
+                            .expect("approval before end of stream"),
+                    );
+                }
+            })
+            .await
+            .unwrap();
+            let list = request(json!({"viewer":owner})).await.1;
+            let row = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["status"] == "pending")
+                .unwrap();
+            assert_eq!(request(json!({"viewer":owner})).await.1, list);
+            let id = row["approval_id"].as_str().unwrap();
+            let hash = row["payload_hash"].as_str().unwrap();
+            assert_ne!(id, previous);
+            previous = id.to_owned();
+            let intent = if expected == 3 {
+                "share"
+            } else if sending {
+                "send"
+            } else {
+                "preview"
+            };
+            assert_eq!(row["slack_intent"], intent);
+            let card = row["request"].to_string();
+            assert_eq!(card.contains("private-result-marker"), expected == 3);
+            if expected == 3 {
+                if sending {
+                    assert!(card.contains("Sent as you"));
+                } else {
+                    assert!(card.contains("Private Slack Connect") && card.contains("partners"));
+                }
+                let store = brain.sessions.account_calls().unwrap();
+                let rows = store.account_calls_for_viewer(thread, owner).await.unwrap();
+                assert!(
+                    !serde_json::to_string(&rows)
+                        .unwrap()
+                        .contains("private-result-marker")
+                );
+                assert!(
+                    !bodies
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .to_string()
+                        .contains("private-result-marker")
+                );
+            }
+            let other = request(json!({"viewer":"prn_other"})).await.1;
+            assert_eq!(other, json!([]), "even the approval state must be private");
+            if expected == 3 && choice == "expire" {
+                break;
+            }
+            let signed = brain
+                .signer
+                .sign_approval(thread, owner, id, &binding, hash, now())
+                .unwrap();
+            let required = if intent == "preview" { "allow" } else { intent };
+            let vote = |viewer: &str, hash: &str| {
+                json!({"viewer":viewer,
+                "decision":{"id":id,"choice":if allow {required}else{"decline"},"payload_hash":hash},"permit":signed})
+            };
+            for wrong in ["allow", "send", "share"]
+                .into_iter()
+                .filter(|c| *c != required)
+            {
+                // Even a valid one-shot ticket cannot turn an ordinary Allow into a send or disclosure.
+                let mut crossed = vote(owner, hash);
+                crossed["decision"]["choice"] = json!(wrong);
+                assert_eq!(request(crossed).await.0, 409);
+            }
+            let mut unsigned = vote(owner, hash);
+            if allow {
+                unsigned.as_object_mut().unwrap().remove("permit");
+                assert_eq!(request(unsigned).await.0, 403);
+            }
+            assert_eq!(request(vote("prn_other", hash)).await.0, 403);
+            assert_eq!(request(vote(owner, "changed")).await.0, 409);
+            assert_eq!(request(vote(owner, hash)).await.0, 200);
+            assert_eq!(request(vote(owner, hash)).await.0, 200);
+        }
+        let public = events(&brain, thread, "exe_read").await;
+        assert!(public.contains("The answer is 42."));
+        if choice == "expire" {
+            let rows = request(json!({"viewer":owner})).await.1;
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["status"] == "expired")
+            );
+        }
+        assert_eq!(public.matches(crate::account_calls::EVENT).count(), 4);
+        assert!(!public.contains("private-result-marker"));
+        assert!(!public.contains("private outbound text"));
+        assert!(
+            !request(json!({"viewer":owner}))
+                .await
+                .1
+                .to_string()
+                .contains("private-result-marker")
+        );
+        assert_eq!(
+            bodies
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("private-result-marker"),
+            share
+        );
+        assert_eq!(request(json!({"viewer":"prn_other"})).await.1, json!([]));
+        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
+    }
 }

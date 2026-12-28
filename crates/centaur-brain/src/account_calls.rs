@@ -27,6 +27,8 @@ pub struct Proposal<'a> {
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
     Allow,
+    Send,
+    Share,
     Decline,
 }
 
@@ -66,6 +68,7 @@ pub trait Connector {
 
 #[derive(PartialEq, Debug)]
 pub enum Dispatch {
+    Private,
     Denied,
     NotClaimed,
     Complete(Value),
@@ -204,17 +207,21 @@ impl AccountCalls {
              where a.thread_key=$1 and a.approval_id=$2 and a.owner_principal=$3
              and l.status='running' and l.cancel_requested=0 for update of l")
             .bind(thread).bind(id).bind(viewer).fetch_optional(&mut *tx).await?;
-        let row = sqlx::query_as::<_, (String, String, bool, bool, bool, Option<String>)>(
+        let row = sqlx::query_as::<_, (String, String, bool, bool, bool, Option<String>, String)>(
             "select owner_principal,status,expires_at<=clock_timestamp(),claimed_at is null,
              encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3,
-             operation #>> '{grant,binding}' from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
+             operation #>> '{grant,binding}',
+             case when operation ? 'disclosure' then 'share'
+                  when operation #>> '{action,action}'='slack_send' then 'send'
+                  else 'allow' end
+             from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
         )
         .bind(thread)
         .bind(id)
         .bind(payload_hash)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((owner, status, expired, unclaimed, matches, binding)) = row else {
+        let Some((owner, status, expired, unclaimed, matches, binding, required)) = row else {
             return Ok(Outcome::Missing);
         };
         if owner != viewer {
@@ -223,14 +230,19 @@ impl AccountCalls {
         if !matches {
             return Ok(Outcome::Conflict);
         }
+        // Check the stored operation even on repeats. An older client's
+        // generic approval must never post a message or release a preview.
         let target = match decision {
-            Decision::Allow => "allowed",
+            Decision::Allow if required == "allow" => "allowed",
+            Decision::Send if required == "send" => "allowed",
+            Decision::Share if required == "share" => "allowed",
             Decision::Decline => "declined",
+            _ => return Ok(Outcome::Conflict),
         };
         if status == target {
             // A committed Allow can still be waiting for its one-shot wake.
             // Never wake it on a stale grant, even for a repeated decision.
-            if decision == Decision::Allow
+            if decision != Decision::Decline
                 && unclaimed
                 && !expired
                 && live.is_some()
@@ -245,7 +257,7 @@ impl AccountCalls {
         }
         // A repeat of the same terminal decision is harmless. A pending
         // Allow needs a fresh matching grant even on a previously loaded card.
-        if decision == Decision::Allow && !expired && !authorize(binding.as_deref()) {
+        if decision != Decision::Decline && !expired && !authorize(binding.as_deref()) {
             return Ok(Outcome::Forbidden);
         }
         let updated = sqlx::query_scalar::<_, String>(
@@ -335,6 +347,8 @@ pub struct AccountCallView {
     pub expires_at: OffsetDateTime,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_intent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_hash: Option<String>,
@@ -357,8 +371,13 @@ impl AccountCalls {
             where t.thread_key=$1 and l.request_id=execution_id and l.status='running' and l.cancel_requested=0)
             then 'cancelled' when status in ('pending','allowed') and claimed_at is null and expires_at<=statement_timestamp()
             then 'expired' else status end as effective_status
-            from nanocode.account_call_approvals where thread_key=$1)
+            from nanocode.account_call_approvals where thread_key=$1
+              and (owner_principal=$2 or operation #>> '{grant,app}' is distinct from 'slack'))
             select approval_id,execution_id,owner_principal,expires_at,effective_status as status,
+            case when operation #>> '{grant,app}'='slack' then
+              case when operation ? 'disclosure' then 'share'
+                   when operation #>> '{action,action}'='slack_send' then 'send'
+                   else 'preview' end end as slack_intent,
             case when owner_principal=$2 and effective_status='pending' then operation->'display' end as request,
             case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then
             encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex') end as payload_hash,

@@ -53,7 +53,7 @@ export interface OauthProvider {
   optional_config_keys: string[];
 }
 
-export type IntegrationUsage = "shared" | "always_available" | "direct_messages";
+export type IntegrationUsage = "shared" | "always_available" | "direct_messages" | "approved_calls";
 
 export interface IntegrationApp {
   id: string;

@@ -28,6 +28,15 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
+    SlackSend {
+        channel: String,
+        channel_name: String,
+        external: bool,
+        private: bool,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+    },
     SlackHistory {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,7 +52,9 @@ impl Action {
             Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
                 "google-gmail-drafts"
             }
-            Self::SlackChannels { .. } | Self::SlackHistory { .. } => "slack",
+            Self::SlackChannels { .. } | Self::SlackHistory { .. } | Self::SlackSend { .. } => {
+                "slack"
+            }
         }
     }
 }
@@ -73,8 +84,13 @@ impl Operation {
         if matches!(action, Action::SlackHistory { .. }) && grant["history"] != true {
             return None;
         }
+        if matches!(action, Action::SlackSend { .. }) && grant["send"] != true {
+            return None;
+        }
         match action {
-            Action::SlackChannels { .. } | Action::SlackHistory { .. } => {
+            Action::SlackChannels { .. }
+            | Action::SlackHistory { .. }
+            | Action::SlackSend { .. } => {
                 Self::slack(grant["team"].as_str()?, grant["member"].as_str()?, action)
             }
             _ => Self::gmail(grant["email"].as_str()?, action),
@@ -91,6 +107,18 @@ impl Operation {
             return None;
         }
         Self::target(grant, action)
+    }
+
+    /// The second decision releases exactly the owner's preview to the chat.
+    /// Store only its digest. No Slack operation can be rebuilt from this record.
+    pub fn slack_disclosure(&self, preview: &Value) -> Option<Self> {
+        use aws_lc_rs::digest::{SHA256, digest};
+        let grant = &self.0["grant"];
+        if grant["app"] != "slack" || self.0["display"]["service"] != "Slack" {
+            return None;
+        }
+        let hash = URL_SAFE_NO_PAD.encode(digest(&SHA256, preview.to_string().as_bytes()).as_ref());
+        Some(Self(json!({"grant":grant,"disclosure":hash})))
     }
 
     pub fn gmail(account: &str, action: Action) -> Option<Self> {
@@ -173,35 +201,94 @@ impl Operation {
             return None;
         }
         let mut details = vec![detail("Workspace ID", team), detail("Member ID", user)];
+        if let Action::SlackSend {
+            channel,
+            channel_name,
+            external,
+            private,
+            text,
+            thread_ts,
+        } = action
+        {
+            if !(slack_id(&channel, 'C') || (private && slack_id(&channel, 'G')))
+                || (private && !external)
+                || channel_name.trim().is_empty()
+                || channel_name.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '#' | '<' | '>' | '|' | '@')
+                        || directional(c)
+                })
+                || text.trim().is_empty()
+                || text
+                    .chars()
+                    .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || directional(c))
+            {
+                return None;
+            }
+            let literal = text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            // Slack truncates the text field beyond 40,000 characters.
+            if literal.chars().count() > 40_000 {
+                return None;
+            }
+            let mut payload = json!({"channel":channel,"text":literal,"parse":"none","mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
+            details.push(detail("Channel", &format!("#{channel_name} ({channel})")));
+            details.push(detail(
+                "Audience",
+                if private {
+                    "Private Slack Connect · includes external members"
+                } else if external {
+                    "Public Slack Connect · includes external members"
+                } else {
+                    "Public channel · internal"
+                },
+            ));
+            if let Some(ts) = thread_ts {
+                if !slack_timestamp(&ts) {
+                    return None;
+                }
+                details.push(detail("Reply to Slack timestamp", &ts));
+                payload["thread_ts"] = json!(ts);
+            }
+            details.push(detail("Message", &text));
+            return Some(Self(
+                json!({"account":{"team":team,"user":user},"method":"POST",
+                "url":"https://slack.com/api/chat.postMessage","payload":payload,
+                "channel_name":channel_name,"external":external,"private":private,
+                "display":{"service":"Slack","action":"Send as you in Slack","effect":"write","details":details}}),
+            ));
+        }
+        details.push(detail(
+            "Scope",
+            "Joined public channels and Slack Connect, including private Slack Connect only",
+        ));
         let (label, path, mut params, cursor) = match action {
             Action::SlackChannels { cursor } => (
-                "List public channels",
+                "Preview joined Slack channels privately",
                 "conversations.list",
-                json!({"types":"public_channel"}),
+                json!({"types":"public_channel,private_channel"}),
                 cursor,
             ),
             Action::SlackHistory {
                 channel,
                 cursor,
                 latest,
-            } if slack_id(&channel, 'C') => {
+            } if slack_id(&channel, 'C') || slack_id(&channel, 'G') => {
                 // Check membership again for every page, even with a cursor.
                 details.push(detail("Channel ID", &channel));
                 let mut params = json!({"channel":channel});
                 if let Some(ts) = latest {
-                    let (seconds, fraction) = ts.split_once('.')?;
-                    if cursor.is_some()
-                        || [seconds, fraction]
-                            .iter()
-                            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
-                    {
+                    if cursor.is_some() || !slack_timestamp(&ts) {
                         return None;
                     }
                     details.push(detail("Before (Slack timestamp)", &ts));
                     params["latest"] = Value::String(ts);
                 }
                 (
-                    "Read channel history",
+                    "Preview Slack history privately",
                     "conversations.history",
                     params,
                     cursor,
@@ -248,6 +335,16 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+fn directional(c: char) -> bool {
+    matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+}
+fn slack_timestamp(ts: &str) -> bool {
+    ts.split_once('.').is_some_and(|(seconds, fraction)| {
+        [seconds, fraction]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 fn slack_id(id: &str, prefix: char) -> bool {
     id.strip_prefix(prefix).is_some_and(|rest| {
@@ -325,6 +422,94 @@ mod tests {
                 v["display"]["details"].as_array().unwrap().last().unwrap()["value"],
                 input["body"]
             );
+        }
+    }
+    #[test]
+    fn slack_send_is_a_single_confirmed_message_and_audience() {
+        let grant = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true,"send":true});
+        let post = json!({"action":"slack_send","channel":"C123","channel_name":"release-partners","external":true,"private":false,
+            "text":"Schedule <tomorrow> & confirm\n<!here>","thread_ts":"1234567890.111222"});
+        let propose = |grant: &Value, v: Value| {
+            serde_json::from_value(v)
+                .ok()
+                .and_then(|action| Operation::propose(grant, action))
+        };
+        let mut direct = post.clone();
+        direct["private"] = json!(true);
+        direct["external"] = json!(false);
+        assert!(propose(&grant, direct.clone()).is_none());
+        direct["external"] = json!(true);
+        direct["channel"] = json!("G123");
+        assert!(
+            propose(&grant, direct).unwrap().value()["display"]
+                .to_string()
+                .contains("Private Slack Connect")
+        );
+        let mut no_send = grant.clone();
+        no_send["send"] = json!(false);
+        assert!(propose(&no_send, post.clone()).is_none());
+        let request = propose(&grant, post.clone()).expect("send with a personal grant");
+        let raw = request.value().to_string();
+        let approved = Operation::resolve(&raw, "bound").unwrap();
+        let op = approved.value();
+        assert_eq!(op["method"], "POST");
+        assert_eq!(op["url"], "https://slack.com/api/chat.postMessage");
+        assert_eq!(
+            op["payload"],
+            json!({"channel":"C123","text":"Schedule &lt;tomorrow&gt; &amp; confirm\n&lt;!here&gt;",
+                 "thread_ts":"1234567890.111222","parse":"none","mrkdwn":false,"unfurl_links":false,"unfurl_media":false})
+        );
+        let display = &op["display"];
+        assert_eq!(display["effect"], "write");
+        for part in [
+            "Slack Connect",
+            "#release-partners",
+            "C123",
+            "1234567890.111222",
+            "U1",
+            "T1",
+        ] {
+            assert!(display.to_string().contains(part));
+        }
+        assert!(
+            display["details"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["value"] == post["text"])
+        );
+        for (key, value) in [
+            ("channel", json!("C9")),
+            ("channel_name", json!("other")),
+            ("external", json!(false)),
+            ("private", json!(true)),
+            ("thread_ts", json!("123.1")),
+            ("text", json!("different")),
+        ] {
+            let mut edited = request.value().clone();
+            edited["action"][key] = value;
+            assert!(Operation::resolve(&edited.to_string(), "bound").is_none());
+        }
+        for (key, value) in [
+            ("channel", json!("D1")),
+            ("channel", json!("G1")),
+            ("channel", json!("U1")),
+            ("channel", json!("C1&other")),
+            ("channel_name", json!("")),
+            ("external", Value::Null),
+            ("private", Value::Null),
+            ("text", json!("  ")),
+            ("text", json!("unsafe\u{202e}")),
+            ("thread_ts", json!("12.3&broadcast=true")),
+            ("blocks", json!([])),
+            ("as_user", json!(true)),
+            ("reply_broadcast", json!(true)),
+            ("url", json!("https://example.test")),
+            ("text", json!("x".repeat(40_001))),
+        ] {
+            let mut invalid = post.clone();
+            invalid[key] = value;
+            assert!(propose(&grant, invalid).is_none(), "{key}");
         }
     }
     #[test]
@@ -429,5 +614,24 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn disclosure_is_bound_to_the_exact_preview_and_is_not_a_provider_action() {
+        let grant =
+            json!({"binding":"bound","app":"slack","team":"T1","member":"U1","history":true});
+        let read = Operation::propose(&grant, Action::SlackChannels { cursor: None }).unwrap();
+        let decision = read
+            .slack_disclosure(&json!({"result":"private example"}))
+            .unwrap();
+        let serialized = decision.value().to_string();
+        assert!(!serialized.contains("private example"));
+        assert_ne!(
+            decision.value(),
+            read.slack_disclosure(&json!({"result":"other"}))
+                .unwrap()
+                .value()
+        );
+        assert!(Operation::resolve(&serialized, "bound").is_none());
     }
 }

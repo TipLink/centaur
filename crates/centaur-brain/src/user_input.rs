@@ -157,6 +157,11 @@ pub enum Operation {
         include_turn_tokens: bool,
     },
     Answer(Box<AnswerSubmission>),
+    // The owner check happens before the journal is queried. This operation
+    // never passes through the model-facing user-input routes.
+    AccountPreview {
+        id: String,
+    },
     // Delivered only by the authenticated Brain decision endpoint.
     AccountDecision {
         id: String,
@@ -166,9 +171,16 @@ pub enum Operation {
 
 type Waiter = oneshot::Sender<Result<UserInputAnswers, String>>;
 
+struct PendingApproval {
+    id: String,
+    reply: oneshot::Sender<Option<String>>,
+    // Only the live tool owns the data. Dropping it invalidates the preview.
+    preview: Option<std::sync::Weak<Value>>,
+}
+
 enum Message {
     Open(String, Vec<UserInputQuestion>, Waiter),
-    AwaitApproval(String, oneshot::Sender<Option<String>>),
+    AwaitApproval(PendingApproval),
     Api(Operation, oneshot::Sender<Result<Value, ThreadError>>),
     Cancel(String),
     CancelTurn(String, String, oneshot::Sender<Result<(), String>>),
@@ -261,7 +273,7 @@ struct Journal {
     as_of: Option<String>,
     history: History,
     waiters: HashMap<String, Waiter>,
-    approval: Option<(String, oneshot::Sender<Option<String>>)>,
+    approval: Option<PendingApproval>,
 }
 
 impl Journal {
@@ -401,12 +413,19 @@ impl Journal {
                 .ok_or(ThreadError::NotFound)
         };
         match op {
+            Operation::AccountPreview { id } => Ok(self
+                .approval
+                .as_ref()
+                .filter(|p| p.id == id && !p.reply.is_closed())
+                .and_then(|p| p.preview.as_ref()?.upgrade())
+                .map(|v| v.as_ref().clone())
+                .unwrap_or(Value::Null)),
             Operation::AccountDecision { id, permit } => {
                 if self
                     .approval
                     .as_ref()
-                    .is_some_and(|(waiting, _)| waiting == &id)
-                    && let Some((_, tx)) = self.approval.take()
+                    .is_some_and(|pending| pending.id == id)
+                    && let Some(PendingApproval { reply: tx, .. }) = self.approval.take()
                 {
                     let _ = tx.send(permit);
                 }
@@ -765,11 +784,25 @@ impl Questions {
         (),
     > {
         let gate = self.gate.clone().lock_owned().await;
-        let (tx, review) = crate::account_calls::Review::channel();
-        self.tx
-            .send(Message::AwaitApproval(review.id.clone(), tx))
-            .map_err(|_| ())?;
+        let review = self.register_approval(&gate, None)?;
         Ok((gate, review))
+    }
+
+    // A read and its disclosure are separate approvals under the same gate.
+    pub fn register_approval(
+        &self,
+        _gate: &tokio::sync::OwnedMutexGuard<()>,
+        preview: Option<&Arc<Value>>,
+    ) -> Result<crate::account_calls::Review, ()> {
+        let (reply, review) = crate::account_calls::Review::channel();
+        self.tx
+            .send(Message::AwaitApproval(PendingApproval {
+                id: review.id.clone(),
+                reply,
+                preview: preview.map(Arc::downgrade),
+            }))
+            .map_err(|_| ())?;
+        Ok(review)
     }
 
     pub fn tool(&self, session_id: &str) -> impl Tool {
@@ -801,8 +834,8 @@ impl Questions {
         nanocode_executor::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    Message::AwaitApproval(id, reply) => {
-                        journal.approval = Some((id, reply));
+                    Message::AwaitApproval(pending) => {
+                        journal.approval = Some(pending);
                     }
                     Message::Open(id, questions, reply) => {
                         if reply.is_closed() {

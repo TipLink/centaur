@@ -80,6 +80,17 @@ impl UserAssertions {
         })
     }
 
+    // Browser consent has a signed Console session, not an API client. Fail
+    // closed if the personal settings pilot is absent or is expanded.
+    pub(crate) fn sole_settings_owner(&self, principal: &str) -> bool {
+        self.0.as_ref().is_some_and(|v| {
+            v.settings_access.len() == 1
+                && v.client_ids
+                    .iter()
+                    .any(|id| self.settings_allowed(id, principal))
+        })
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_settings(|name| std::env::var(name).ok())
     }

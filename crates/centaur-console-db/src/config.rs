@@ -148,7 +148,7 @@ pub async fn account_grants(pool: &PgPool, principal: i64) -> Result<Vec<Value>>
     Ok(sqlx::query_scalar(concat!(
         include_str!("../sql/account_grants.sql"),
         "SELECT jsonb_strip_nulls(jsonb_build_object('app',app,'binding',binding,'email',email,
-         'member',member,'team',team,'history',history)) FROM eligible WHERE matches=1 ORDER BY app"
+         'member',member,'team',team,'history',history,'send',send)) FROM eligible WHERE matches=1 ORDER BY app"
     ))
     .bind(principal)
     .fetch_all(pool)

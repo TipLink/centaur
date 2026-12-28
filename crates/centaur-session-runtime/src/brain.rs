@@ -294,7 +294,9 @@ impl BrainClient {
         let mut body = serde_json::json!({"viewer":viewer,"decision":decision});
         // Never accept a permit or account selection from a decision body. Join
         // the observed private request to the caller's live grant by binding.
-        if let Some(d) = decision.as_ref().filter(|v| v["choice"] == "allow")
+        if let Some(d) = decision
+            .as_ref()
+            .filter(|v| matches!(v["choice"].as_str(), Some("allow" | "send" | "share")))
             && let (Some(id), Some(hash)) = (d["id"].as_str(), d["payload_hash"].as_str())
         {
             let rows: Vec<Value> = self
@@ -914,19 +916,21 @@ mod tests {
         )
         .unwrap();
         tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-        for (owner, hash, binding, expected) in [
-            ("prn_a", "original", "matching", true),
-            ("prn_a", "edited", "matching", false),
-            ("prn_b", "original", "matching", false),
-            ("prn_a", "original", "replaced", false),
-        ] {
-            let decision = json!({"id":"id","choice":"allow","payload_hash":hash});
-            let rows = client
-                .account_approvals(&key, owner, Some(decision), &[json!({"binding":binding})])
-                .await
-                .unwrap();
-            assert_eq!(observed.try_recv().unwrap(), expected);
-            assert!(rows[0].get("payload_hash").is_none() && rows[0].get("binding").is_none());
+        for choice in ["allow", "send", "share"] {
+            for (owner, hash, binding, expected) in [
+                ("prn_a", "original", "matching", true),
+                ("prn_a", "edited", "matching", false),
+                ("prn_b", "original", "matching", false),
+                ("prn_a", "original", "replaced", false),
+            ] {
+                let decision = json!({"id":"id","choice":choice,"payload_hash":hash});
+                let rows = client
+                    .account_approvals(&key, owner, Some(decision), &[json!({"binding":binding})])
+                    .await
+                    .unwrap();
+                assert_eq!(observed.try_recv().unwrap(), expected);
+                assert!(rows[0].get("payload_hash").is_none() && rows[0].get("binding").is_none());
+            }
         }
     }
 

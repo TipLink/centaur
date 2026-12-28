@@ -583,7 +583,7 @@ async fn account_approvals(
             .as_deref()
             .and_then(|token| state.verifier.verify_approval(token).ok())
             .filter(|grant| {
-                d.choice == crate::account_calls::Decision::Allow
+                d.choice != crate::account_calls::Decision::Decline
                     && grant.id() == d.id
                     && grant.thread_key == key
                     && grant.owner == query.viewer
@@ -625,14 +625,35 @@ async fn account_approvals(
             Err(_) => return unavailable(),
         }
     }
-    match store.account_calls_for_viewer(&key, &query.viewer).await {
-        Ok(rows) => (
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(rows),
-        )
-            .into_response(),
-        Err(_) => unavailable(),
+    let Ok(mut rows) = store.account_calls_for_viewer(&key, &query.viewer).await else {
+        return unavailable();
+    };
+    for row in &mut rows {
+        if row.owner_principal != query.viewer || row.status != "pending" || row.request.is_some() {
+            continue;
+        }
+        // Only a disclosure has a digest instead of a stored display. Look up
+        // its exact preview in the live worker, never in a shared event or log.
+        let Ok(thread) = state.thread(key.clone(), None).await else {
+            return unavailable();
+        };
+        let op = crate::user_input::Operation::AccountPreview {
+            id: row.approval_id.clone(),
+        };
+        match ask(&state, |reply| Command::Questions { thread, op, reply }).await {
+            Some(Ok(preview)) if preview.is_object() => row.request = Some(preview),
+            _ => {
+                // The tool may already have completed, expired, or stopped.
+                row.payload_hash = None;
+                row.binding = None;
+            }
+        }
     }
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(rows),
+    )
+        .into_response()
 }
 
 async fn list_questions(State(state): State<AppState>, Path(key): Path<String>) -> Response {
@@ -1414,9 +1435,17 @@ pub(crate) mod tests {
                 .filter(|item| item["type"] == "function_call_output")
                 .count();
             let native_questions = offers_question_tool(&body);
-            let account = input
+            let preview = input
                 .get(last_user)
-                .is_some_and(|v| v.to_string().contains("approve a test draft"));
+                .is_some_and(|v| v.to_string().contains("preview test channel"));
+            let send_slack = input
+                .get(last_user)
+                .is_some_and(|v| v.to_string().contains("approve test post"));
+            let account = send_slack
+                || preview
+                || input
+                    .get(last_user)
+                    .is_some_and(|v| v.to_string().contains("approve a test draft"));
             let request = {
                 let mut bodies = bodies.lock().unwrap();
                 bodies.push(body);
@@ -1445,7 +1474,11 @@ pub(crate) mod tests {
                 let call = json!({
                     "type": "function_call", "id": format!("fc_{turn}"), "call_id": format!("call_cell_{turn}"), "status": "completed",
                     "name": if account { crate::account_calls::NAME } else if native_questions { crate::user_input::NAME } else { "centaur_execute" },
-                    "arguments": if account {
+                    "arguments": if send_slack {
+                        json!({"action":"slack_send","channel":"C123","channel_name":"partners","private":true,"external":true,"text":"private outbound text"}).to_string()
+                    } else if preview {
+                        json!({"action":"slack_history","channel":"C123"}).to_string()
+                    } else if account {
                         json!({"action":"create_draft","to":"friend@example.test","subject":"Proposal","body":"private body"}).to_string()
                     } else if native_questions {
                         json!({"questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[{"label":"UI"},{"label":"API"}]}]}).to_string()

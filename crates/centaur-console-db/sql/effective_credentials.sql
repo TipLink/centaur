@@ -57,6 +57,8 @@ effective_grants AS (
     LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
     LEFT JOIN users actor_u ON actor_u.id = actor.console_user_id
     WHERE (primary_p.console_user_id IS NULL OR primary_u.status = 'active')
+      -- Personal Slack is only available through a single approved account call.
+      AND (oa.slug='slack' AND oa.provider='slack' AND NOT oa.shared) IS NOT TRUE
       AND (
           $3::bigint IS NULL
           OR g.tier <> 0

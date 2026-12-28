@@ -1589,7 +1589,11 @@ async fn account_approvals(
     } else {
         None
     };
-    let accounts = if enrolled && decision.as_ref().is_none_or(|d| d["choice"] == "allow") {
+    let accounts = if enrolled
+        && decision
+            .as_ref()
+            .is_none_or(|d| matches!(d["choice"].as_str(), Some("allow" | "send" | "share")))
+    {
         current_account_grants(&state, &viewer).await?
     } else {
         Vec::new()
@@ -1602,6 +1606,13 @@ async fn account_approvals(
         Ok(mut rows) => {
             // Fail closed if the enrollment changed while a card was open.
             // Room metadata carries neither the operation nor its proof.
+            if let Some(entries) = rows.as_array_mut() {
+                // Even the existence and outcome of a personal Slack call are private.
+                entries.retain(|row| {
+                    row.get("slack_intent").is_none()
+                        || (enrolled && row["owner_principal"] == viewer.principal)
+                });
+            }
             for row in rows.as_array_mut().into_iter().flatten() {
                 if (!enrolled
                     || row["owner_principal"] != viewer.principal
@@ -1616,6 +1627,7 @@ async fn account_approvals(
                                 | "owner_principal"
                                 | "expires_at"
                                 | "status"
+                                | "slack_intent"
                         )
                     });
                 }

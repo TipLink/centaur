@@ -2080,7 +2080,7 @@ Console-only actions:
 ```
 
 - `apps` lists enabled apps ordered by slug. Shared apps appear only for admins. The client id, client secret, scopes, and labels are never included.
-- `usage` is `shared`, `always_available`, or `direct_messages` (the app is used only in the user's DMs with the bot).
+- `usage` is `shared`, `always_available`, `direct_messages` (the app is used only in the user's DMs with the bot), or `approved_calls`. The personal Slack integration requires approval for each call. Only the owner can see a read result until they share it. Sending as the owner requires separate confirmation. Only joined public channels and verified Slack Connect channels qualify. Other private channels and DMs are excluded.
 - `connection` is `null` when the caller has no credential for the app, otherwise `status` is `connected` or `needs_reconnect` (dead, or missing a scope the app requires). The caller's credentials are those they minted while signed in plus any whose provider email matches their console email; for a shared app, any credential counts. A credential the caller disconnected does not count. The most recently updated match wins. `can_disconnect` is `true` only for a live connection to a personal app that the caller made while signed in.
 - `owner_only` apps give each user their own connection, which serves only that user (see the `owner_only` field of [OAuth apps](#oauth-apps)).
 - `presets` lists presets whose app does not exist yet (a provider preset is also hidden once any app uses its provider); empty for non-admins. `inputs` lists the values the admin enters to set one up.
