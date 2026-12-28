@@ -63,7 +63,6 @@ struct Fixture {
     /// Requests the Brain received, as (path suffix, body).
     brain: Arc<Mutex<Vec<(String, Value)>>>,
     questions: Arc<Mutex<Vec<Value>>>,
-    approvals: Arc<Mutex<Vec<Value>>>,
     grants: TurnTokenVerifier,
     suffix: String,
 }
@@ -194,7 +193,6 @@ impl Fixture {
         let slack_key = format!("slack:{TEAM}:{channel}:1700000000.000100");
         let brain = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let questions = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let approvals = Arc::new(Mutex::new(Vec::<Value>::new()));
         let record = |suffix: &'static str, reply: Value| {
             let brain = brain.clone();
             post(move |Json(body): Json<Value>| async move {
@@ -210,16 +208,6 @@ impl Fixture {
             })
         };
         let fake = Router::new()
-            .route(
-                "/v1/threads/{key}/account-approvals",
-                post({
-                    let (approvals, brain)=(approvals.clone(),brain.clone());
-                    async move |Json(body):Json<Value>|{
-                        brain.lock().unwrap().push(("account-approvals".into(),body));
-                        Json(json!(approvals.lock().unwrap().clone()))
-                    }
-                }),
-            )
             .route("/v1/threads/{key}", get(async || Json(json!({}))))
             .route("/v1/threads/{key}/dispatch",get(async || Json(json!(["compare","swarm"])))
                 .post({
@@ -337,7 +325,6 @@ impl Fixture {
             slack_key,
             brain,
             questions,
-            approvals,
             grants: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
             suffix,
         };
@@ -1049,53 +1036,7 @@ async fn settings_require_a_client_and_person_pair() {
     assert_eq!(own["schedules"].as_array().unwrap().len(), 1);
     assert_eq!(own["schedules"][0]["id"], tasks[0]);
     assert!(own["schedules"][0]["nextRunAt"].is_string());
-    // Grace has the opposite states and newer rows for both providers.
-    sqlx::query(
-        "insert into oauth_apps(slug,provider,client_id,created_by_id,created_at,updated_at)
-         select slug,provider,'example',u.id,now(),now() from users u
-         cross join (values ('google-gmail-drafts','google'),('slack','slack')) a(slug,provider)
-         where u.email=$1",
-    )
-    .bind(&f.ada.email)
-    .execute(&f.console)
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into broker_credentials(oauth_app_id,created_by_id,token_endpoint,dead,created_at,updated_at)
-         select a.id,u.id,'https://example.invalid/token',(a.slug='slack')=(u.email=$1),
-                now(),now()+case when u.email=$2 then interval '1 second' else interval '0 seconds' end
-         from oauth_apps a cross join users u where u.email in ($1,$2)
-         and a.slug in ('slack','google-gmail-drafts')",
-    )
-    .bind(&f.ada.email)
-    .bind(&f.grace.email)
-    .execute(&f.console)
-    .await
-    .unwrap();
-    let states = f.as_person(&f.ada, path, None, OK).await;
-    assert_eq!(
-        states["integrations"],
-        json!([
-            {"slug":"google-gmail-drafts","enabled":true,"status":"connected"},
-            {"slug":"slack","enabled":true,"status":"needs_reconnect"}
-        ])
-    );
-    sqlx::query(
-        "update broker_credentials set dead=true,dead_reason='disconnected'
-         where created_by_id=(select id from users where email=$1)",
-    )
-    .bind(&f.ada.email)
-    .execute(&f.console)
-    .await
-    .unwrap();
-    let disconnected = f.as_person(&f.ada, path, None, OK).await;
-    assert_eq!(
-        disconnected["integrations"],
-        json!([
-            {"slug":"google-gmail-drafts","enabled":true,"status":"available"},
-            {"slug":"slack","enabled":true,"status":"available"}
-        ])
-    );
+    assert!(own["integrations"].is_array());
     let other = f
         .as_person(
             &f.ada,
@@ -1115,7 +1056,7 @@ async fn settings_require_a_client_and_person_pair() {
     assert_eq!(result["skills"][0]["listed"], true);
     f.as_person(&f.ada, path, Some(&change), StatusCode::BAD_REQUEST)
         .await;
-    assert_eq!(disconnected, other);
+    assert_eq!(own, other);
     let change = |index: usize, enabled: bool| json!({"kind":"schedule","id":tasks[index],"enabled":enabled});
     f.as_person(
         &f.ada,
@@ -1205,276 +1146,5 @@ async fn dispatch_uses_only_the_attached_machine_session_and_a_dedicated_command
             .unwrap()
             .iter()
             .any(|(name, _)| name == "turns")
-    );
-}
-
-#[tokio::test]
-async fn account_decisions_need_both_room_authority_and_verified_person() {
-    let Some(f) = Fixture::new().await else {
-        return;
-    };
-    let room = format!(
-        "/api/session/api:{}:s:{}",
-        f.machine.0,
-        uuid::Uuid::new_v4()
-    );
-    f.send(
-        &room,
-        &f.machine.1,
-        &[],
-        Some(&json!({"harness_type":"nanocode","principal":f.shared_principal})),
-        OK,
-    )
-    .await;
-    let path = format!("{room}/account-approvals");
-    let jwt = f.issuer.token(&f.ada.email);
-    let delegated = format!("Bearer {}", f.client.1);
-    let headers = [
-        ("x-centaur-account-authorization", delegated.as_str()),
-        ("x-centaur-account-assertion", jwt.as_str()),
-    ];
-    for incomplete in [&headers[..1], &headers[1..], &headers[..0]] {
-        f.send(&path, &f.machine.1, incomplete, None, FORBIDDEN)
-            .await;
-    }
-    let mut duplicate = headers.to_vec();
-    duplicate.push(headers[1]);
-    f.send(&path, &f.machine.1, &duplicate, None, FORBIDDEN)
-        .await;
-    let other_jwt = f.issuer.token(&f.grace.email);
-    let other = [
-        headers[0],
-        ("x-centaur-account-assertion", other_jwt.as_str()),
-    ];
-    // Even a stale private response for a former pilot must become a status-only row.
-    let public = json!({"approval_id":"a","execution_id":"e","owner_principal":f.grace.principal,
-        "status":"pending","expires_at":"2030-01-01T00:00:00Z"});
-    let mut pending = public.clone();
-    pending["request"] = json!({"details":"synthetic-private"});
-    pending["payload_hash"] = json!("bound-hash");
-    pending["binding"] = json!("private-binding");
-    f.approvals.lock().unwrap().push(pending);
-    for auth in [&other, &headers] {
-        let view = f.send(&path, &f.machine.1, auth, None, OK).await;
-        assert_eq!(view["approvals"], json!([public]));
-        assert_eq!(view["can_request"], false);
-    }
-    f.approvals.lock().unwrap().clear();
-    f.send(
-        &path,
-        &f.machine.1,
-        &other,
-        Some(&json!({"id":"a","choice":"allow","payload_hash":"bound-hash"})),
-        FORBIDDEN,
-    )
-    .await;
-    f.send(
-        &format!("{room}/execute"),
-        &f.machine.1,
-        &other,
-        Some(&execute()),
-        FORBIDDEN,
-    )
-    .await;
-    let response = f.send(&path, &f.machine.1, &headers, None, OK).await;
-    assert_eq!(response["viewer"], f.ada.principal);
-    let mut input = execute();
-    input["metadata"] = json!({"account_approver":{"principal":f.grace.principal}});
-    f.send(
-        &format!("{room}/execute"),
-        &f.machine.1,
-        &headers,
-        Some(&input),
-        OK,
-    )
-    .await;
-    let turn = f.last_brain_call("turns");
-    // An opted-in room without an active personal grant is an ordinary turn.
-    assert!(turn["metadata"].get("account_approver").is_none());
-    assert!(turn["metadata"]["api_client_id"].is_string());
-    let grant = f
-        .grants
-        .verify(turn["tool_token"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(grant.sub, f.shared_principal);
-    assert_eq!(grant.requester, None);
-    assert!(!turn.to_string().contains(&jwt));
-    let decision = json!({"id":"a","choice":"allow","payload_hash":"h"});
-    f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
-        .await;
-    assert_eq!(
-        f.last_brain_call("account-approvals"),
-        json!({"decision":decision,"viewer":f.ada.principal})
-    );
-}
-
-#[tokio::test]
-async fn approved_binding_follows_the_live_user_and_direct_grant() {
-    use centaur_console_db::{SecretValues, account_grants, approved_account_config, decode_oid};
-    let Some(f) = Fixture::new().await else {
-        return;
-    };
-    let pool = &f.console;
-    let id = decode_oid("prn", &f.ada.principal).unwrap();
-    let grace = decode_oid("prn", &f.grace.principal).unwrap();
-    sqlx::query("WITH person AS (SELECT id,email FROM users WHERE email=$1),
-        apps AS (INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,created_at,updated_at)
-        SELECT slug,provider,'synthetic',person.id,provider='slack',now(),now() FROM person
-        CROSS JOIN (VALUES ('google-gmail-drafts','google'),('slack','slack')) a(slug,provider)
-        RETURNING id,provider),
-        creds AS (INSERT INTO broker_credentials(oauth_app_id,created_by_id,token_endpoint,provider_subject,
-                        provider_email,labels,scopes,access_token,created_at,updated_at)
-        SELECT a.id,u.id,'https://example.invalid',case when a.provider='slack' then $2::text else 'account-1' end,
-            u.email,jsonb_build_object('slack_team_id',$3::text),
-            case when a.provider='slack' then jsonb_build_array('channels:read','channels:history')
-                 else jsonb_build_array('https://www.googleapis.com/auth/gmail.compose') end,
-            'not-a-live-credential',now(),now() FROM apps a,person u RETURNING id,created_by_id),
-        wrappers AS (INSERT INTO static_secrets(broker_credential_id,created_by_id,inject_config,created_at,updated_at)
-        SELECT id,created_by_id,jsonb_build_object('header','Authorization'),now(),now() FROM creds RETURNING *),
-        sources AS (INSERT INTO secret_sources(static_secret_id,source_type,broker_credential_id,created_at,updated_at)
-        SELECT id,'token_broker',broker_credential_id,now(),now() FROM wrappers),
-        rules AS (INSERT INTO request_rules(static_secret_id,host,created_at,updated_at)
-        SELECT id,'example.invalid',now(),now() FROM wrappers)
-        INSERT INTO grants(principal_id,static_secret_id,created_by_id,priority,created_at,updated_at)
-        SELECT $4,id,created_by_id,0,now(),now() FROM wrappers")
-        .bind(&f.ada.email).bind(&f.ada.slack).bind(TEAM).bind(id).execute(pool).await.unwrap();
-    let accounts = account_grants(pool, id).await.unwrap();
-    assert_eq!(accounts.len(), 2);
-    assert_eq!(accounts[0]["app"], "google-gmail-drafts");
-    assert_eq!(accounts[1]["team"], TEAM);
-    assert_eq!(accounts[1]["member"], f.ada.slack);
-    assert!(account_grants(pool, grace).await.unwrap().is_empty());
-    assert!(
-        !json!(accounts)
-            .to_string()
-            .contains("not-a-live-credential")
-    );
-    let binding = accounts[0]["binding"].as_str().unwrap();
-    let lookup =
-        |principal| approved_account_config(pool, SecretValues::Redacted, principal, binding);
-    assert!(lookup(id).await.unwrap().is_some());
-    assert!(lookup(grace).await.unwrap().is_none());
-
-    let room = format!(
-        "/api/session/api:{}:s:{}",
-        f.machine.0,
-        uuid::Uuid::new_v4()
-    );
-    f.send(
-        &room,
-        &f.machine.1,
-        &[],
-        Some(&json!({"harness_type":"nanocode","principal":f.shared_principal})),
-        OK,
-    )
-    .await;
-    let path = format!("{room}/account-approvals");
-    let jwt = f.issuer.token(&f.ada.email);
-    let delegated = format!("Bearer {}", f.client.1);
-    let headers = [
-        ("x-centaur-account-authorization", delegated.as_str()),
-        ("x-centaur-account-assertion", jwt.as_str()),
-    ];
-    f.send(
-        &format!("{room}/execute"),
-        &f.machine.1,
-        &headers,
-        Some(&execute()),
-        OK,
-    )
-    .await;
-    let turn = f.last_brain_call("turns");
-    assert_eq!(
-        turn["metadata"]["account_approver"]["principal"],
-        f.ada.principal
-    );
-    assert!(
-        turn["metadata"]["account_approver"]["expires_at"]
-            .as_i64()
-            .unwrap()
-            > time::OffsetDateTime::now_utc().unix_timestamp()
-    );
-    assert_eq!(
-        turn["metadata"]["account_approver"]["accounts"],
-        json!(accounts)
-    );
-    let hash = "b".repeat(64);
-    *f.approvals.lock().unwrap() = vec![
-        json!({"approval_id":"a","owner_principal":f.ada.principal,"binding":binding,
-        "status":"pending","payload_hash":hash}),
-    ];
-
-    let decision = json!({"id":"a","choice":"allow","payload_hash":hash});
-    let result = f
-        .send(&path, &f.machine.1, &headers, Some(&decision), OK)
-        .await;
-    assert!(!result.to_string().contains(binding));
-    assert!(!result.to_string().contains("permit"));
-    let request = f.last_brain_call("account-approvals");
-    let permit = request["permit"].as_str().unwrap();
-    let claim = f.grants.verify_approval(permit).unwrap();
-    assert_eq!(claim.binding, binding);
-    assert_eq!(claim.owner, f.ada.principal);
-    assert_eq!(claim.id(), "a");
-    assert_eq!(claim.payload_hash, hash);
-    assert!(f.grants.verify(permit).is_err());
-    f.send(
-        &path,
-        &f.machine.1,
-        &headers,
-        Some(&json!({"id":"a","choice":"decline","payload_hash":hash})),
-        OK,
-    )
-    .await;
-    assert!(
-        f.last_brain_call("account-approvals")
-            .get("permit")
-            .is_none()
-    );
-    f.send(
-        &path,
-        &f.machine.1,
-        &headers,
-        Some(&json!({"id":"a","choice":"allow","payload_hash":"other"})),
-        OK,
-    )
-    .await;
-    assert!(
-        f.last_brain_call("account-approvals")
-            .get("permit")
-            .is_none()
-    );
-
-    sqlx::query("UPDATE broker_credentials SET provider_subject='a-different-account' WHERE provider_subject='account-1'")
-        .execute(pool).await.unwrap();
-    assert!(lookup(id).await.unwrap().is_none());
-    f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
-        .await;
-    assert!(
-        f.last_brain_call("account-approvals")
-            .get("permit")
-            .is_none()
-    );
-    sqlx::query("UPDATE broker_credentials SET provider_subject='account-1' WHERE provider_subject='a-different-account'")
-        .execute(pool).await.unwrap();
-    assert!(lookup(id).await.unwrap().is_some());
-    sqlx::query("UPDATE broker_credentials SET labels='{}'::jsonb WHERE provider_subject=$1")
-        .bind(&f.ada.slack)
-        .execute(pool)
-        .await
-        .unwrap();
-    assert_eq!(account_grants(pool, id).await.unwrap().len(), 1);
-    sqlx::query("DELETE FROM grants WHERE principal_id=$1 AND static_secret_id IS NOT NULL")
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(lookup(id).await.unwrap().is_none());
-    f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
-        .await;
-    assert!(
-        f.last_brain_call("account-approvals")
-            .get("permit")
-            .is_none()
     );
 }

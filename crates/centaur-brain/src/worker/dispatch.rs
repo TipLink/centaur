@@ -138,7 +138,7 @@ impl Brain {
                     model: None,
                     thinking: None,
                     as_of: None,
-                    interactive: InteractiveTools::default(),
+                    questions_enabled: false,
                 },
             )
             .await?

@@ -52,7 +52,6 @@ fn definitions(
     credential_selector: bool,
     with_subagents: bool,
     with_user_input: bool,
-    with_account: bool,
 ) -> Vec<nanocode::oai::ToolDefinition> {
     // Match the SDK's direct-tool order and canonicalization in both the Lite
     // inventory and ordinary requests.
@@ -68,9 +67,6 @@ fn definitions(
     }
     if with_user_input {
         specs.push(crate::user_input::spec());
-    }
-    if with_account {
-        specs.push(crate::account_calls::spec());
     }
     let mut defs: Vec<nanocode::oai::ToolDefinition> = specs
         .into_iter()
@@ -115,7 +111,6 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     let saved_images = has(crate::images::GENERATE);
     let with_subagents = has("spawn_agent");
     let with_user_input = has(crate::user_input::NAME);
-    let with_account = has(crate::account_calls::NAME);
     let credential_selector = declared.is_some_and(|items| {
         items.iter().any(|t| {
             t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
@@ -127,7 +122,6 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
         credential_selector,
         with_subagents,
         with_user_input,
-        with_account,
     );
     let inventory = json!({
         "id": received["id"], "type": "additional_tools", "role": "developer",
@@ -167,7 +161,6 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
             credential_selector,
             with_subagents,
             with_user_input,
-            with_account,
         )
     };
     let parallel = RawValue::from_string("true".into())?;
@@ -229,7 +222,6 @@ mod tests {
             credential_selector,
             with_subagents,
             with_user_input,
-            false,
         ));
         inventory.set_id(Some(serde_json::from_str(r#""at_fixture""#).unwrap()));
         let profile = RequestProfile::new("fixture", "fixture", Arc::from([inventory]));
@@ -292,7 +284,6 @@ mod tests {
             credential_selector,
             with_subagents,
             with_user_input,
-            false,
         ));
         let body = crate::worker::astra_body(raw.as_bytes(), false, (!images).then_some(&mut view))
             .unwrap()

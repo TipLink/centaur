@@ -38,9 +38,7 @@ pub use api_clients::{
 };
 pub use areas::principals::find_principal_by_natural_identity;
 pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
-pub use config::{
-    REDACTED, SecretValues, Subject, account_grants, approved_account_config, build_config,
-};
+pub use config::{REDACTED, SecretValues, Subject, build_config};
 pub use credentials::{SlackChannels, slack_channels};
 pub use error::{Error, Result};
 pub use errors::FieldErrors;

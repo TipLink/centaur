@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Re-read the log at least this often, in case a wake-up was missed.
-pub(crate) const TAIL_POLL: Duration = Duration::from_secs(5);
+const TAIL_POLL: Duration = Duration::from_secs(5);
 /// Maximum turn submission body size (allows inline base64 image attachments).
 const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -97,10 +97,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
-        .route(
-            "/v1/threads/{thread_key}/account-approvals",
-            post(account_approvals),
-        )
         .route("/v1/threads/{thread_key}/user-input", get(list_questions))
         .route(
             "/v1/threads/{thread_key}/user-input/{request_id}",
@@ -538,103 +534,6 @@ async fn questions(state: AppState, key: String, op: crate::user_input::Operatio
     }
 }
 
-// Only api-rs can mint the scoped Brain bearer required by this router.
-// The viewer is the verified Console principal resolved by api-rs.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ApprovalQuery {
-    viewer: String,
-    decision: Option<ApprovalDecision>,
-    permit: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ApprovalDecision {
-    id: String,
-    payload_hash: String,
-    choice: crate::account_calls::Decision,
-}
-
-async fn account_approvals(
-    State(state): State<AppState>,
-    Path(key): Path<String>,
-    Json(query): Json<ApprovalQuery>,
-) -> Response {
-    use crate::account_calls::Outcome;
-    let mut parts = key.split(':');
-    if parts.next() != Some("api")
-        || !parts.next().is_some_and(|client| !client.is_empty())
-        || parts.next() != Some("s")
-        || !parts
-            .next()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-        || parts.next().is_some()
-        || !query.viewer.starts_with("prn_")
-    {
-        return error(StatusCode::FORBIDDEN, "invalid account approval scope");
-    }
-    let Some(store) = state.sessions.account_calls() else {
-        return unavailable();
-    };
-    if let Some(d) = query.decision {
-        let ticket = query
-            .permit
-            .as_deref()
-            .and_then(|token| state.verifier.verify_approval(token).ok())
-            .filter(|grant| {
-                d.choice == crate::account_calls::Decision::Allow
-                    && grant.id() == d.id
-                    && grant.thread_key == key
-                    && grant.owner == query.viewer
-                    && grant.payload_hash == d.payload_hash
-            });
-        let permit = query.permit.filter(|_| ticket.is_some());
-        match store
-            .resolve(
-                &key,
-                &d.id,
-                &query.viewer,
-                &d.payload_hash,
-                d.choice,
-                |binding| {
-                    ticket
-                        .as_ref()
-                        .is_some_and(|grant| Some(grant.binding.as_str()) == binding)
-                },
-            )
-            .await
-        {
-            Ok(Outcome::Accepted) => {
-                if d.choice == crate::account_calls::Decision::Decline || permit.is_some() {
-                    let Ok(thread) = state.thread(key.clone(), None).await else {
-                        return unavailable();
-                    };
-                    let op = crate::user_input::Operation::AccountDecision { id: d.id, permit };
-                    if !matches!(
-                        ask(&state, |reply| Command::Questions { thread, op, reply }).await,
-                        Some(Ok(_))
-                    ) {
-                        return unavailable();
-                    }
-                }
-            }
-            Ok(Outcome::Conflict) => return error(StatusCode::CONFLICT, "approval changed"),
-            Ok(Outcome::Forbidden) => return error(StatusCode::FORBIDDEN, "not the account owner"),
-            Ok(Outcome::Missing) => return error(StatusCode::NOT_FOUND, "unknown approval"),
-            Err(_) => return unavailable(),
-        }
-    }
-    match store.account_calls_for_viewer(&key, &query.viewer).await {
-        Ok(rows) => (
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(rows),
-        )
-            .into_response(),
-        Err(_) => unavailable(),
-    }
-}
-
 async fn list_questions(State(state): State<AppState>, Path(key): Path<String>) -> Response {
     questions(state, key, crate::user_input::Operation::List).await
 }
@@ -916,7 +815,6 @@ fn unavailable() -> Response {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    mod account;
     mod dispatch;
     use super::*;
     use crate::{codemode::tests::keys, worker};
@@ -955,34 +853,14 @@ pub(crate) mod tests {
         tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
         allowed: worker::AllowedBackends,
     ) -> Brain {
-        brain_with_storage(model_url, code_mode_url, hands, tracer, allowed, None).await
-    }
-
-    async fn brain_with_storage(
-        model_url: &str,
-        code_mode_url: &str,
-        hands: Option<std::sync::Arc<crate::hands::Hands>>,
-        tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
-        allowed: worker::AllowedBackends,
-        database_url: Option<String>,
-    ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
-        let sessions = SessionIds::new(database_url.as_deref()).unwrap();
-        let mut code_mode = crate::codemode::tests::code_mode(code_mode_url);
-        std::sync::Arc::get_mut(&mut code_mode)
-            .unwrap()
-            .account_host = sessions
-            .account_calls()
-            .map(|store| crate::account_calls::Host {
-                store,
-                commands: commands.downgrade(),
-            });
+        let code_mode = crate::codemode::tests::code_mode(code_mode_url);
         worker::spawn(
             worker::Config {
                 allowed,
                 hands,
-                database_url,
+                database_url: None,
                 default_model: "luna".into(),
                 thinking: "low".into(),
                 codex_fast_models: Vec::new(),
@@ -1000,6 +878,7 @@ pub(crate) mod tests {
             receiver,
         )
         .unwrap();
+        let sessions = SessionIds::new(None).unwrap();
         let state = AppState {
             allowed,
             allowed_slack_channels: None,
@@ -1357,10 +1236,6 @@ pub(crate) mod tests {
     }
 
     fn offers_question_tool(body: &Value) -> bool {
-        offers_tool(body, crate::user_input::NAME)
-    }
-
-    fn offers_tool(body: &Value, name: &str) -> bool {
         // Ordinary Responses declares tools at the top level. Lite puts a
         // functions namespace in a developer additional_tools input item.
         let tools = body.get("tools").or_else(|| {
@@ -1370,7 +1245,11 @@ pub(crate) mod tests {
                 .find(|item| item["type"] == "additional_tools")?
                 .get("tools")
         });
-        tools.is_some_and(|tools| tools.to_string().contains(&format!("\"name\":\"{name}\"")))
+        tools.is_some_and(|tools| {
+            tools
+                .to_string()
+                .contains("\"name\":\"request_user_input\"")
+        })
     }
 
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
@@ -1414,9 +1293,6 @@ pub(crate) mod tests {
                 .filter(|item| item["type"] == "function_call_output")
                 .count();
             let native_questions = offers_question_tool(&body);
-            let account = input
-                .get(last_user)
-                .is_some_and(|v| v.to_string().contains("approve a test draft"));
             let request = {
                 let mut bodies = bodies.lock().unwrap();
                 bodies.push(body);
@@ -1444,10 +1320,8 @@ pub(crate) mod tests {
             } else {
                 let call = json!({
                     "type": "function_call", "id": format!("fc_{turn}"), "call_id": format!("call_cell_{turn}"), "status": "completed",
-                    "name": if account { crate::account_calls::NAME } else if native_questions { crate::user_input::NAME } else { "centaur_execute" },
-                    "arguments": if account {
-                        json!({"action":"create_draft","to":"friend@example.test","subject":"Proposal","body":"private body"}).to_string()
-                    } else if native_questions {
+                    "name": if native_questions { crate::user_input::NAME } else { "centaur_execute" },
+                    "arguments": if native_questions {
                         json!({"questions":[{"id":"scope","header":"Scope","question":"Which scope?","options":[{"label":"UI"},{"label":"API"}]}]}).to_string()
                     } else {
                         json!({"code":"return 42"}).to_string()

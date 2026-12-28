@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "d3fba3fab0718f20bc671238f7693d90e284077f",
+  "result_tree": "41947e154c48e69656f819d897e4c912fe84cca5",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -459,6 +459,10 @@
     {
       "file": "0115-single-use-account-calls.patch",
       "sha256": "5bffadbb7564fd16ed6ca18263790d901b753ca628acd6f20bf370b3f2cff518"
+    },
+    {
+      "file": "0116-retain-approval-schema.patch",
+      "sha256": "07217bf96808acf79e48a5a356207c93ce0b4b7fa904fbc3a0e5ecfaab46adbf"
     }
   ]
 }

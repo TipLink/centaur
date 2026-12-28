@@ -40,8 +40,7 @@ pub(crate) fn is_coordination(tool: &Value) -> bool {
     matches!(
         tool.as_str(),
         Some(
-            crate::account_calls::NAME
-                | "spawn_agent"
+            "spawn_agent"
                 | "send_agent_message"
                 | "list_agents"
                 | "wait_agent"

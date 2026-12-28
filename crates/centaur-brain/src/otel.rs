@@ -345,10 +345,6 @@ impl ThreadTracer {
         } else {
             return;
         };
-        // Private tool arguments and results never belong in a shared span.
-        if event["payload"]["tool"] == crate::account_calls::NAME {
-            return;
-        }
         match event["type"].as_str() {
             Some("tool.call") if self.capture_tool_traces => {
                 self.record_tool_call(request_id, subagent_id, &event["payload"]);

@@ -1069,22 +1069,6 @@ impl SessionRuntime {
         Ok(self.store.merge_session_metadata(thread_key, patch).await?)
     }
 
-    pub async fn account_approvals(
-        &self,
-        key: &ThreadKey,
-        viewer: &str,
-        decision: Option<Value>,
-        accounts: &[Value],
-    ) -> Result<Value, SessionRuntimeError> {
-        let brain = self
-            .brain
-            .as_ref()
-            .ok_or_else(|| SessionRuntimeError::BadRequest("brain is not configured".into()))?;
-        Ok(brain
-            .account_approvals(key, viewer, decision, accounts)
-            .await?)
-    }
-
     /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
     pub async fn brain_thread_status(
         &self,

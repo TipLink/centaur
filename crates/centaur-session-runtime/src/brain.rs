@@ -279,61 +279,6 @@ impl BrainClient {
         Ok(ensure_success(response, "user input").await?.json().await?)
     }
 
-    pub(super) async fn account_approvals(
-        &self,
-        key: &ThreadKey,
-        viewer: &str,
-        decision: Option<Value>,
-        accounts: &[Value],
-    ) -> Result<Value, BrainError> {
-        let request = |body: Value| {
-            self.control
-                .post(self.thread_url(key, "account-approvals"))
-                .json(&body)
-        };
-        let mut body = serde_json::json!({"viewer":viewer,"decision":decision});
-        // Never accept a permit or account selection from a decision body. Join
-        // the observed private request to the caller's live grant by binding.
-        if let Some(d) = decision.as_ref().filter(|v| v["choice"] == "allow")
-            && let (Some(id), Some(hash)) = (d["id"].as_str(), d["payload_hash"].as_str())
-        {
-            let rows: Vec<Value> = self
-                .user_input_request(key, request(serde_json::json!({"viewer":viewer})))
-                .await?;
-            if let Some(binding) = rows
-                .iter()
-                .find(|row| {
-                    row["approval_id"] == id
-                        && row["status"] == "pending"
-                        && row["owner_principal"] == viewer
-                        && row["payload_hash"] == hash
-                })
-                .and_then(|r| r["binding"].as_str())
-                && accounts.iter().any(|account| account["binding"] == binding)
-            {
-                let permit = self
-                    .signer
-                    .sign_approval(
-                        key.as_str(),
-                        viewer,
-                        id,
-                        binding,
-                        hash,
-                        OffsetDateTime::now_utc().unix_timestamp(),
-                    )
-                    .map_err(|_| BrainError::Auth("cannot attest approval".into()))?;
-                body["permit"] = Value::String(permit);
-            }
-        }
-        let mut rows: Vec<Value> = self.user_input_request(key, request(body)).await?;
-        for row in &mut rows {
-            if let Some(obj) = row.as_object_mut() {
-                obj.remove("binding");
-            }
-        }
-        Ok(Value::Array(rows))
-    }
-
     pub(super) async fn list_user_input_requests(
         &self,
         key: &ThreadKey,

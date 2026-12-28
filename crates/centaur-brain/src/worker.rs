@@ -530,23 +530,6 @@ enum NextTurn {
     Run(String),
 }
 
-/// The interactive tools are part of the Nanocode session. A new turn in a
-/// shared room may have a different speaker, client version or grant set.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-struct InteractiveTools {
-    questions: bool,
-    accounts: bool,
-}
-
-impl InteractiveTools {
-    fn has_accounts(metadata: Option<&Value>) -> bool {
-        metadata
-            .and_then(|m| m.get("account_approver"))
-            .and_then(|a| a["accounts"].as_array())
-            .is_some_and(|accounts| !accounts.is_empty())
-    }
-}
-
 /// How [`Brain::thread`] may open a thread that is not open yet.
 enum Open {
     /// Only a thread whose nanocode session exists: reads never create one.
@@ -558,7 +541,7 @@ enum Open {
         model: Option<ModelSelection>,
         thinking: Option<Thinking>,
         as_of: Option<String>,
-        interactive: InteractiveTools,
+        questions_enabled: bool,
     },
 }
 
@@ -569,7 +552,7 @@ enum Open {
 /// nanocode session carrying the inherited transcript (when switching models or
 /// native question tool exposure).
 struct ActiveSession {
-    interactive: InteractiveTools,
+    questions_enabled: bool,
     session_id: String,
     model: ModelSelection,
     initial: Mutex<InitialSettings>,
@@ -833,10 +816,7 @@ impl Brain {
                 model: model.clone(),
                 thinking,
                 as_of,
-                interactive: InteractiveTools {
-                    questions: requester_user_id.is_some(),
-                    accounts: InteractiveTools::has_accounts(caller_metadata),
-                },
+                questions_enabled: requester_user_id.is_some(),
             }
         };
         let Some(thread) = self
@@ -941,10 +921,13 @@ impl Brain {
         open: Open,
         pinned_prompt: Option<String>,
     ) -> Result<Option<Thread>, Error> {
-        let interactive = match &open {
-            Open::Create { interactive, .. } => *interactive,
-            Open::Existing => InteractiveTools::default(),
-        };
+        let new_questions_enabled = matches!(
+            &open,
+            Open::Create {
+                questions_enabled: true,
+                ..
+            }
+        );
         let initial_as_of = match &open {
             Open::Create { as_of, .. } => as_of.clone(),
             Open::Existing => None,
@@ -1047,7 +1030,7 @@ impl Brain {
                 wake.clone(),
                 Arc::clone(&last_forwarded_seq),
                 &questions,
-                interactive,
+                new_questions_enabled,
                 None,
             )
             .await?;
@@ -1099,7 +1082,7 @@ impl Brain {
         wake: watch::Sender<u64>,
         last_forwarded_seq: Arc<AtomicU64>,
         questions: &user_input::Questions,
-        interactive: InteractiveTools,
+        questions_enabled: bool,
         override_record: Option<SessionRecord>,
     ) -> Result<ActiveSession, Error> {
         self.allowed.check(&session_model)?;
@@ -1109,21 +1092,13 @@ impl Brain {
             return Err("resuming a Fast thread requires Codex subscription auth".into());
         }
         let existing = load_record(self.storage.sql.as_ref(), nanocode_session_id).await?;
-        let interactive = existing
-            .as_ref()
-            .map_or(interactive, |record| InteractiveTools {
-                questions: record
-                    .metadata
-                    .get("centaur.supports_user_input")
-                    .and_then(Value::as_bool)
-                    == Some(true),
-                accounts: record
-                    .metadata
-                    .get("centaur.supports_account_calls")
-                    .and_then(Value::as_bool)
-                    == Some(true),
-            });
-        let questions_enabled = interactive.questions;
+        let questions_enabled = existing.as_ref().map_or(questions_enabled, |record| {
+            record
+                .metadata
+                .get("centaur.supports_user_input")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
         let (facts, store) = self.storage.open_session_store(&session_model)?;
         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
         let hands_on = self.hands.is_some() && as_of.is_none();
@@ -1176,22 +1151,6 @@ impl Brain {
                 tool.enable_images();
             }
             tools = tools.tool(tool);
-        }
-        if interactive.accounts
-            && as_of.is_none()
-            && thread_key.starts_with("api:")
-            && thread_key.contains(":s:")
-            && let Some(host) = self.code_mode.account_host.clone()
-        {
-            tools = tools.tool(crate::account_calls::AccountTool {
-                mode: self.code_mode.clone(),
-                host,
-                log: turns.clone(),
-                questions: questions.clone(),
-                thread: thread_key.to_owned(),
-                scope: thread_session_id.to_owned(),
-                session: nanocode_session_id.to_owned(),
-            });
         }
         let mut model_client = self.openai.default.clone();
         if let Some(client) = images {
@@ -1289,11 +1248,6 @@ impl Brain {
                 .metadata
                 .insert("centaur.supports_user_input".into(), json!(true));
         }
-        if interactive.accounts {
-            record
-                .metadata
-                .insert("centaur.supports_account_calls".into(), json!(true));
-        }
         if let Some(as_of) = as_of {
             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
         }
@@ -1308,7 +1262,7 @@ impl Brain {
             TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
         nanocode_executor::spawn(pump);
         Ok(ActiveSession {
-            interactive,
+            questions_enabled,
             session_id: nanocode_session_id.to_owned(),
             model: session_model,
             initial: Mutex::new(initial),
@@ -1377,12 +1331,7 @@ impl Brain {
             }
         }
         let active_initial = active.initial_settings();
-        let interactive = InteractiveTools {
-            questions: user_input::requester(next.metadata.get()).is_some(),
-            accounts: InteractiveTools::has_accounts(
-                serde_json::from_str(next.metadata.get()).ok().as_ref(),
-            ),
-        };
+        let questions_enabled = user_input::requester(next.metadata.get()).is_some();
         let bridge = match dispatch::bridge(thread).await {
             Ok(messages) => messages,
             Err(error) => {
@@ -1395,7 +1344,10 @@ impl Brain {
                 .await;
             }
         };
-        if bridge.is_empty() && target_model == active.model && active.interactive == interactive {
+        if bridge.is_empty()
+            && target_model == active.model
+            && active.questions_enabled == questions_enabled
+        {
             if target_initial.thinking != active_initial.thinking {
                 match active
                     .inbox
@@ -1451,13 +1403,13 @@ impl Brain {
                 &active,
                 &next_id,
                 (&target_model, target_initial),
-                interactive,
+                questions_enabled,
                 &bridge,
             )
             .await
         {
             if !bridge.is_empty()
-                || interactive != active.interactive
+                || questions_enabled != active.questions_enabled
                 || self.allowed.check(&target_model).is_err()
             {
                 // Never run a denied queued model on the previous session.
@@ -1495,7 +1447,7 @@ impl Brain {
         active: &ActiveSession,
         request_id: &str,
         (target_model, target_initial): (&ModelSelection, InitialSettings),
-        interactive: InteractiveTools,
+        questions_enabled: bool,
         bridge: &[nanocode_types_core::PromptMessage],
     ) -> Result<(), Error> {
         let sql = self.storage.sql.as_ref();
@@ -1536,7 +1488,7 @@ impl Brain {
                 thread.wake.clone(),
                 Arc::clone(&thread.last_forwarded_seq),
                 &thread.questions,
-                interactive,
+                questions_enabled,
                 override_record,
             )
             .await?;
@@ -1631,11 +1583,6 @@ impl Thread {
                 .await
                 .map_err(|error| internal(&error))?
                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
-            if running.account_approver.is_some() {
-                return Err(ThreadError::Conflict(
-                    "account turns require a separate input".into(),
-                ));
-            }
             if !centaur_session_core::TurnCaller::same_speaker(
                 running
                     .token
@@ -1677,27 +1624,6 @@ impl Thread {
                 "service_tier": turn_initial.service_tier,
             },
         });
-        if let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
-            let client = caller_metadata
-                .and_then(|m| m.get("api_client_id"))
-                .and_then(Value::as_str);
-            if steer
-                || requester.is_some()
-                || self.as_of.is_some()
-                || !client.is_some_and(|id| {
-                    !id.is_empty() && thread_key.starts_with(&format!("api:{id}:s:"))
-                })
-                || !tool_token.as_ref().is_some_and(|t| t.requester.is_none())
-            {
-                return Err(ThreadError::BadRequest("invalid account turn".into()));
-            }
-            metadata["account_approver"] = binding.clone();
-            if let Some(fields) = metadata["account_approver"].as_object_mut() {
-                fields.insert("input".into(), json!(client_user_message_id));
-            } else {
-                return Err(ThreadError::BadRequest("invalid account binding".into()));
-            }
-        }
         if let Some(caller) = caller {
             metadata["caller"] = json!(caller);
         }
@@ -4573,83 +4499,6 @@ mod tests {
     }
 
     #[test]
-    fn verified_account_binding_cannot_cross_rooms_or_be_steered() {
-        with_steer_brain(async |brain, mut root| {
-            root.key = "api:acl_test:s:room".into();
-            let input =
-                json!({"type":"user","message":{"content":[{"type":"text","text":"draft"}]}});
-            let token = codemode::TurnToken {
-                requester: None,
-                token: "test".into(),
-                expires_at: i64::MAX,
-                as_of: None,
-            };
-            let mut metadata = json!({"api_client_id":"acl_other","account_approver":{
-                "principal":"prn_ada","email":"test@example.com","expires_at":i64::MAX
-            }});
-            let submit = async |id: &str, fields: &Value| {
-                brain
-                    .submit(
-                        &root,
-                        id,
-                        &input,
-                        false,
-                        None,
-                        Some(token.clone()),
-                        None,
-                        None,
-                        None,
-                        Some(fields),
-                        None,
-                    )
-                    .await
-            };
-            assert!(matches!(
-                submit("wrong", &metadata).await,
-                Err(ThreadError::BadRequest(_))
-            ));
-            metadata["api_client_id"] = json!("acl_test");
-            let thread = brain.open_thread(&root.session_id).unwrap();
-            // Start the persisted turn without racing a model response.
-            thread
-                .submit(
-                    "bound",
-                    Prompt::new("draft"),
-                    blocks::ImageBudget::default(),
-                    &root.key,
-                    false,
-                    None,
-                    Some(token),
-                    None,
-                    None,
-                    None,
-                    Some(&metadata),
-                    None,
-                    None,
-                    None,
-                    brain.thinking,
-                    &brain.codex_fast_models,
-                    None,
-                    "draft",
-                    None,
-                )
-                .await
-                .unwrap();
-            thread.log.start("bound").await.unwrap().unwrap();
-            let result = brain
-                .submit(
-                    &root, "follow", &input, true, None, None, None, None, None, None, None,
-                )
-                .await;
-            assert!(
-                matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
-                "{result:?}"
-            );
-            assert!(thread.log.turn("follow").await.unwrap().is_none());
-        });
-    }
-
-    #[test]
     fn a_steer_without_a_root_control_leaves_no_queued_turn() {
         with_steer_brain(async |brain, root| {
             let thread = brain
@@ -4659,7 +4508,7 @@ mod tests {
                         model: None,
                         thinking: None,
                         as_of: None,
-                        interactive: InteractiveTools::default(),
+                        questions_enabled: false,
                     },
                 )
                 .await
@@ -4743,7 +4592,7 @@ mod tests {
             let thread = brain.open_thread(&root.session_id).unwrap();
             let active = thread.active_session();
             assert_eq!(active.session_id, root.session_id);
-            assert!(active.interactive.questions);
+            assert!(active.questions_enabled);
 
             // The model parks on request_user_input until the steer cancels it.
             nanocode_executor::timeout(Duration::from_secs(20), async {
@@ -4804,7 +4653,7 @@ mod tests {
                     thread.log.turn("queued").await.unwrap().unwrap().state,
                     TurnState::Completed
                 );
-                assert!(!thread.active_session().interactive.questions);
+                assert!(!thread.active_session().questions_enabled);
                 return;
             }
             assert!(Arc::ptr_eq(&active, &thread.active_session()));

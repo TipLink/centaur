@@ -115,8 +115,6 @@ struct AppState {
     ambient_max_bytes: usize,
 }
 
-mod account;
-
 pub fn router(engine: Engine, config: Config) -> Router {
     let state = AppState {
         engine,
@@ -142,10 +140,6 @@ pub fn router(engine: Engine, config: Config) -> Router {
         .route(AMBIENT_PATH, get(ambient))
         // Before any body is read: nothing runs without a valid turn token.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_turn))
-        .route(
-            centaur_codemode_protocol::ACCOUNT_CALL_PATH,
-            post(account::execute),
-        )
         .route("/healthz", get(healthz))
         .with_state(state)
 }

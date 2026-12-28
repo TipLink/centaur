@@ -31,12 +31,6 @@ pub struct SessionIds {
 }
 
 impl SessionIds {
-    pub(crate) fn account_calls(&self) -> Option<crate::account_calls::AccountCalls> {
-        Some(crate::account_calls::AccountCalls {
-            pool: self.store.clone()?,
-        })
-    }
-
     /// Lazily connected: the brain serves health checks while its database is
     /// still coming up.
     pub fn new(database_url: Option<&str>) -> Result<Self, sqlx::Error> {

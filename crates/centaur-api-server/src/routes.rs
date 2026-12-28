@@ -388,14 +388,6 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             ],
         )
         .methods(
-            "/api/session/{thread_key}/account-approvals",
-            get(account_approvals).post(account_approvals),
-            [
-                (Method::GET, Capability::SessionsRead),
-                (Method::POST, Capability::SessionsWrite),
-            ],
-        )
-        .methods(
             "/api/session/{thread_key}/user-input",
             get(list_user_input_requests),
             [(Method::GET, Capability::SessionsRead)],
@@ -1181,7 +1173,6 @@ async fn execute_session(
     api_client: Option<Extension<ApiClientContext>>,
     channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
-    headers: HeaderMap,
     Json(request): Json<ExecuteSessionRequest>,
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
@@ -1195,26 +1186,6 @@ async fn execute_session(
     }
     if let Some(client) = api_client.as_deref() {
         metadata = Some(client.metadata(channel.as_deref(), metadata));
-    }
-    if headers.contains_key("x-centaur-account-authorization")
-        || headers.contains_key("x-centaur-account-assertion")
-    {
-        let (viewer, _) = account_viewer(
-            &state,
-            api_client.as_deref(),
-            &thread_key,
-            &headers,
-            Method::POST,
-        )
-        .await?;
-        let accounts = current_account_grants(&state, &viewer).await?;
-        // Keep the approver separate from requester_principal_foreign_id. The latter
-        // would grant an entire shared turn access to personal credentials.
-        if !accounts.is_empty() {
-            metadata
-                .as_mut()
-                .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
-        }
     }
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
@@ -1436,7 +1407,6 @@ fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
 fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) {
     if let Value::Object(fields) = metadata {
         fields.remove("api_client_id");
-        fields.remove("account_approver");
         if caller_class != CallerClass::Console {
             fields.remove("requester_principal_foreign_id");
         }
@@ -1483,148 +1453,6 @@ async fn interrupt_session_execution(
         execution_id: outcome.execution_id,
         thread_key,
     }))
-}
-
-async fn current_account_grants(
-    state: &AppState,
-    viewer: &crate::api_clients::DelegatedUser,
-) -> Result<Vec<Value>, ApiError> {
-    let id = centaur_console_db::decode_oid("prn", &viewer.principal)
-        .ok_or_else(|| ApiError::Forbidden("unknown approver".into()))?;
-    centaur_console_db::account_grants(&state.console_db()?, id)
-        .await
-        .map_err(|_| ApiError::Forbidden("account approval unavailable".into()))
-}
-
-async fn account_viewer(
-    state: &AppState,
-    shared: Option<&ApiClientContext>,
-    key: &ThreadKey,
-    headers: &HeaderMap,
-    method: Method,
-) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
-    let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
-    let denied = || ApiError::Forbidden("account approval unavailable".into());
-    if shared.user().is_some()
-        || !key
-            .as_str()
-            .starts_with(&format!("{}s:", shared.thread_key_prefix()))
-    {
-        return Err(denied());
-    }
-    let mut secondary = HeaderMap::new();
-    for (source, target) in [
-        ("x-centaur-account-authorization", "authorization"),
-        (
-            "x-centaur-account-assertion",
-            crate::user_assertion::USER_ASSERTION_HEADER,
-        ),
-    ] {
-        let mut entries = headers.get_all(source).iter();
-        let value = entries.next().ok_or_else(denied)?;
-        if entries.next().is_some() {
-            return Err(denied());
-        }
-        secondary.insert(target, value.clone());
-    }
-    let mut caller = state.auth().authenticate(&secondary)?;
-    if caller.api_client_token().is_none() {
-        return Err(denied());
-    }
-    let pool = state.console_db()?;
-    let mut client = crate::api_clients::refresh_api_client(&pool, &mut caller).await?;
-    if !caller.has_capability(Capability::SessionsRead)
-        || (method == Method::POST && !caller.has_capability(Capability::SessionsWrite))
-    {
-        return Err(denied());
-    }
-    client.verify_user(state, &pool, &secondary).await?;
-    // A verified room member can see that a turn is waiting. Sending with
-    // an account and deciding still require the configured client/user pair.
-    let enrolled = client.settings_user(state).is_some();
-    if !enrolled && method != Method::GET {
-        return Err(denied());
-    }
-    Ok((client.user().ok_or_else(denied)?.clone(), enrolled))
-}
-
-// The primary bearer proves access to the shared room. The second, separately
-// scoped client and Access assertion prove the viewer without changing the
-// session principal or making private credentials available to shared tools.
-async fn account_approvals(
-    State(state): State<AppState>,
-    shared: Option<Extension<ApiClientContext>>,
-    Path(raw): Path<String>,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, ApiError> {
-    let key = ThreadKey::try_from(raw)?;
-    let (viewer, enrolled) =
-        account_viewer(&state, shared.as_deref(), &key, &headers, method.clone()).await?;
-    let decision = if method == Method::POST {
-        let value: Value = serde_json::from_slice(&body)
-            .map_err(|_| ApiError::BadRequest("invalid decision".into()))?;
-        if !value.is_object() {
-            return Err(ApiError::BadRequest("invalid decision".into()));
-        }
-        Some(value)
-    } else {
-        None
-    };
-    let accounts = if enrolled && decision.as_ref().is_none_or(|d| d["choice"] == "allow") {
-        current_account_grants(&state, &viewer).await?
-    } else {
-        Vec::new()
-    };
-    match state
-        .runtime()?
-        .account_approvals(&key, &viewer.principal, decision, &accounts)
-        .await
-    {
-        Ok(mut rows) => {
-            // Fail closed if the enrollment changed while a card was open.
-            // Room metadata carries neither the operation nor its proof.
-            for row in rows.as_array_mut().into_iter().flatten() {
-                if (!enrolled
-                    || row["owner_principal"] != viewer.principal
-                    || row["status"] != "pending")
-                    && let Some(fields) = row.as_object_mut()
-                {
-                    fields.retain(|key, _| {
-                        matches!(
-                            key.as_str(),
-                            "approval_id"
-                                | "execution_id"
-                                | "owner_principal"
-                                | "expires_at"
-                                | "status"
-                        )
-                    });
-                }
-            }
-            Ok((
-                [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-                Json(json!({"viewer":viewer.principal,"can_request":!accounts.is_empty(),"approvals":rows})),
-            ).into_response())
-        }
-        Err(SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Status {
-            status,
-            ..
-        })) if matches!(
-            status,
-            StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-                | StatusCode::CONFLICT
-                | StatusCode::UNPROCESSABLE_ENTITY
-        ) =>
-        {
-            Ok(status.into_response())
-        }
-        Err(_) => Err(ApiError::ServiceUnavailable(
-            "account approval unavailable".into(),
-        )),
-    }
 }
 
 async fn list_user_input_requests(
