@@ -136,6 +136,31 @@ fn draft_summary(v: &Value, include_text: bool) -> Option<Value> {
     Some(result)
 }
 
+// Only the server-reconstructed, approved query reaches the provider.
+fn slack_url(op: &Value) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(op["url"].as_str()?).ok()?;
+    for (name, value) in op["query"].as_object()? {
+        url.query_pairs_mut().append_pair(name, value.as_str()?);
+    }
+    Some(url)
+}
+
+fn slack_page(response: &Value, mut output: Value) -> Option<Value> {
+    if let Some(cursor) = response["response_metadata"]["next_cursor"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        output["next_cursor"] = json!(cursor);
+    } else if response["has_more"] == true {
+        // For time-paged history the last timestamp is an exclusive upper bound.
+        let last = output["messages"].as_array()?.last()?["ts"].as_str()?;
+        output["next_latest"] = json!(last);
+    }
+    output["has_more"] =
+        json!(output.get("next_cursor").is_some() || output.get("next_latest").is_some());
+    Some(output)
+}
+
 async fn invoke(client: &Client, op: &Value) -> Option<Value> {
     let url = op["url"].as_str()?;
     if op["display"]["service"] == "Gmail" {
@@ -165,7 +190,7 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
         {
             return None;
         }
-        let history = read(client.get(format!("{url}?channel={channel}"))).await?;
+        let history = read(client.get(slack_url(op)?)).await?;
         if history["ok"] != true {
             return None;
         }
@@ -174,9 +199,9 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
             .iter()
             .map(|m| json!({"user":m["user"],"text":m["text"],"ts":m["ts"]}))
             .collect::<Vec<_>>();
-        Some(json!({"messages":rows,"has_more":history["has_more"]}))
+        slack_page(&history, json!({"messages":rows}))
     } else {
-        let result = read(client.get(format!("{url}?types=public_channel"))).await?;
+        let result = read(client.get(slack_url(op)?)).await?;
         if result["ok"] != true {
             return None;
         }
@@ -186,15 +211,34 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
             .filter(|c| public_channel(c))
             .map(|c| json!({"id":c["id"],"name":c["name"],"member":c["is_member"]}))
             .collect::<Vec<_>>();
-        Some(
-            json!({"channels":rows,"has_more":result["response_metadata"]["next_cursor"].as_str().is_some_and(|s|!s.is_empty())}),
-        )
+        slack_page(&result, json!({"channels":rows}))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slack_next_page_is_explicit_and_encoded_once() {
+        let response = json!({"response_metadata":{"next_cursor":"a+/="}});
+        let out = slack_page(&response, json!({"channels":[]})).unwrap();
+        assert_eq!(out["next_cursor"], "a+/=");
+        assert_eq!(out["has_more"], true);
+        let op = json!({"url":"https://slack.com/api/conversations.list",
+            "query":{"cursor":out["next_cursor"],"types":"public_channel"}});
+        let url = slack_url(&op).unwrap();
+        assert!(url.as_str().contains("cursor=a%2B%2F%3D"));
+        assert_eq!(url.query_pairs().count(), 2);
+        let messages = json!({"messages":[{"ts":"200.2"},{"ts":"100.1"}]});
+        let older = slack_page(&json!({"has_more":true}), messages.clone()).unwrap();
+        assert_eq!(older["next_latest"], "100.1");
+        assert_eq!(older["has_more"], true);
+        assert_eq!(
+            slack_page(&json!({"response_metadata":{"next_cursor":""}}), messages).unwrap()["has_more"],
+            false
+        );
+    }
 
     #[test]
     fn private_or_shared_channels_never_qualify_by_prefix() {

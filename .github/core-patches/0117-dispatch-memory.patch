@@ -1,0 +1,46 @@
+diff --git a/crates/centaur-brain/src/server/tests/dispatch.rs b/crates/centaur-brain/src/server/tests/dispatch.rs
+index 465b652e8ae07cb81d1326a2aa43100d93b6ba3d..ffe3be9ebbeafea73319c7e103e1d2a6d266dda2 100644
+--- a/crates/centaur-brain/src/server/tests/dispatch.rs
++++ b/crates/centaur-brain/src/server/tests/dispatch.rs
+@@ -114,6 +114,26 @@ fn start(mode: &str) -> Value {
+     json!({"op":"start","mode":mode,"speaker_id":"person","client_message_id":"msg","text":"Give a recommendation"})
+ }
+ 
++#[test]
++fn dispatch_without_a_writable_home() {
++    // Isolate the environment from parallel tests. A regular file rejects
++    // directory creation even when CI runs as root.
++    let binary = std::env::current_exe().unwrap();
++    let result = std::process::Command::new(&binary)
++        .env("NANOCODE_HOME", &binary)
++        .args([
++            "--exact",
++            "server::tests::dispatch::compare_and_swarm_use_a_fresh_persistent_judge",
++        ])
++        .output()
++        .unwrap();
++    let report = String::from_utf8_lossy(&result.stdout);
++    assert!(
++        result.status.success() && report.contains("1 passed"),
++        "{report}"
++    );
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+ async fn compare_and_swarm_use_a_fresh_persistent_judge() {
+     for (mode, count) in [("compare", 4), ("swarm", 9)] {
+diff --git a/crates/centaur-brain/src/worker/dispatch.rs b/crates/centaur-brain/src/worker/dispatch.rs
+index 9baf3c7f0ec6bcf3ec8499c18b8b6c982932245f..90b1386e5439fb976167468bb1a19ad716fa6f03 100644
+--- a/crates/centaur-brain/src/worker/dispatch.rs
++++ b/crates/centaur-brain/src/worker/dispatch.rs
+@@ -203,7 +203,10 @@ impl Brain {
+         });
+         // Host spawning stays available. Disable model-initiated spawning,
+         // default shell, browsing, shared credentials and continuation notices.
++        // The turn log owns recovery. Keep each team's private sessions in
++        // memory instead of opening the SDK's shared database under HOME.
+         Ok(Nanocode::builder()
++            .durability(nanocode::durability::MemoryStore::new()?)
+             .openai(
+                 CodexHarness::new(self.openai.default.clone())
+                     .configure(|b| Ok(b.additional_instructions(Arc::<str>::from(INSTRUCTIONS)))),

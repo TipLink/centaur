@@ -32,7 +32,8 @@ async fn shared_account_call_parks_and_resumes_only_once() {
     )
     .await;
     let binding = "a".repeat(64);
-    for allow in [true, false] {
+    for (allow, lost_delivery) in [(true, false), (false, false), (true, true)] {
+        let prior = seen.lock().unwrap().len();
         let thread = format!("api:acl_test:s:{}", uuid::Uuid::new_v4());
         let thread = thread.as_str();
         let root = format!("{}/v1/threads/{thread}", brain.url);
@@ -104,7 +105,7 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         })
         .await
         .expect("pending approval during live turn");
-        assert_eq!(seen.lock().unwrap().len(), usize::from(!allow));
+        assert_eq!(seen.lock().unwrap().len(), prior);
         let (status, list) = request(json!({"viewer":owner})).await;
         assert_eq!(status, 200);
         let row = &list[0];
@@ -160,6 +161,35 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         } else {
             ("decline", "allow")
         };
+        if lost_delivery {
+            // The decision committed but the request ended before the worker
+            // was notified. A fresh attestation may wake only this exact call.
+            let store = brain.sessions.account_calls().unwrap();
+            assert_eq!(
+                store
+                    .decide_account_call(
+                        thread,
+                        id,
+                        owner,
+                        hash,
+                        crate::account_calls::Decision::Allow
+                    )
+                    .await
+                    .unwrap(),
+                crate::account_calls::Outcome::Accepted
+            );
+            let waiting = request(json!({"viewer": owner})).await.1;
+            assert_eq!(waiting[0]["status"], "allowed");
+            assert!(waiting[0].get("request").is_none());
+            assert_eq!(waiting[0]["binding"], binding);
+            assert_eq!(waiting[0]["payload_hash"], hash);
+            let other = request(json!({"viewer": "prn_other"})).await.1;
+            assert!(other[0].get("payload_hash").is_none() && other[0].get("binding").is_none());
+            for ticket in [None, Some(different_account.as_str())] {
+                assert_eq!(request(answer(owner, choice, hash, ticket)).await.0, 403);
+            }
+            assert_eq!(seen.lock().unwrap().len(), prior);
+        }
         let vote = answer(owner, choice, hash, allow.then_some(signed.as_str()));
         let ((first, replied), (second, _)) = tokio::join!(request(vote.clone()), request(vote));
         assert_eq!((first, second), (200, 200));
@@ -183,7 +213,9 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         ] {
             assert!(!log.contains(private), "account data in public replay");
         }
-        assert_eq!(request(answer(owner, choice, hash, None)).await.0, 200);
+        let (status, done) = request(answer(owner, choice, hash, None)).await;
+        assert_eq!(status, 200);
+        assert!(done[0].get("binding").is_none() && done[0].get("payload_hash").is_none());
         assert_eq!(request(answer(owner, opposite, hash, None)).await.0, 409);
         let sent = bodies.lock().unwrap().clone();
         let last = sent.last().unwrap().to_string();
@@ -196,11 +228,11 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         ));
         plain("after").await;
         let observed = seen.lock().unwrap();
-        assert_eq!(observed.len(), 1);
+        assert_eq!(observed.len(), prior + usize::from(allow));
         if allow {
-            assert_eq!(observed[0].0, ACCOUNT_CALL_PATH);
-            assert!(observed[0].1 == format!("Bearer {signed}"));
-            let raw = observed[0].2.as_str().unwrap();
+            assert_eq!(observed[prior].0, ACCOUNT_CALL_PATH);
+            assert!(observed[prior].1 == format!("Bearer {signed}"));
+            let raw = observed[prior].2.as_str().unwrap();
             assert!(
                 centaur_codemode_protocol::account::Operation::resolve(raw, &binding).is_some()
             );

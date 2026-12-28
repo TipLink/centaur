@@ -203,7 +203,10 @@ impl Brain {
         });
         // Host spawning stays available. Disable model-initiated spawning,
         // default shell, browsing, shared credentials and continuation notices.
+        // The turn log owns recovery. Keep each team's private sessions in
+        // memory instead of opening the SDK's shared database under HOME.
         Ok(Nanocode::builder()
+            .durability(nanocode::durability::MemoryStore::new()?)
             .openai(
                 CodexHarness::new(self.openai.default.clone())
                     .configure(|b| Ok(b.additional_instructions(Arc::<str>::from(INSTRUCTIONS)))),
