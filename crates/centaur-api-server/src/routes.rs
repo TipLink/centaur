@@ -19,7 +19,10 @@ use axum::{
     routing::{any, delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose};
-use centaur_session_core::{ChatDestination, MessageRole, ThreadKey};
+use centaur_session_core::{
+    ChatDestination, MessageRole, ThreadKey,
+    dispatch::{Dispatch, Mode},
+};
 use centaur_session_runtime::{
     CreateOrGetSessionOutcome, ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection,
     SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError, UserInputError,
@@ -357,6 +360,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::POST, Capability::SessionsWrite)],
         )
         .methods(
+            "/api/sessions/dispatch",
+            get(dispatch_modes),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
+            "/api/session/{thread_key}/dispatch",
+            post(dispatch),
+            [(Method::POST, Capability::SessionsWrite)],
+        )
+        .methods(
             "/api/session/{thread_key}/execute",
             post(execute_session).layer(DefaultBodyLimit::disable()),
             [(Method::POST, Capability::SessionsWrite)],
@@ -613,6 +626,13 @@ pub(crate) async fn authorize_api_client_session(
 ) -> Result<Option<ChannelPrincipal>, ApiError> {
     let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
     if route == "/api/sessions" && method == Method::GET {
+        return Ok(None);
+    }
+    if route == "/api/sessions/dispatch"
+        && method == Method::GET
+        && client.user().is_none()
+        && state.session_admission().native_sessions_allowed()
+    {
         return Ok(None);
     }
     if route == "/api/me/settings"
@@ -1102,6 +1122,49 @@ async fn append_messages(
         message_ids: outcome.message_ids,
         steering: outcome.steering,
     }))
+}
+
+async fn dispatch_modes(
+    State(state): State<AppState>,
+    client: Option<Extension<ApiClientContext>>,
+) -> Result<Json<Vec<Mode>>, ApiError> {
+    let client = client
+        .filter(|c| c.user().is_none())
+        .ok_or_else(|| ApiError::Forbidden("native API client required".into()))?;
+    // Check backend policy against this caller's signed namespace. The probe
+    // neither opens a thread nor makes any model requests.
+    let namespace = ThreadKey::try_from(format!("{}s:dispatch", client.thread_key_prefix()))?;
+    Ok(Json(state.runtime()?.dispatch_modes(&namespace).await))
+}
+
+async fn dispatch(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    client: Option<Extension<ApiClientContext>>,
+    Path(raw): Path<String>,
+    Json(command): Json<Dispatch>,
+) -> Result<Response, ApiError> {
+    let key = ThreadKey::try_from(raw)?;
+    let client = client
+        .filter(|c| c.user().is_none() && c.owns_thread_key(&key))
+        .ok_or_else(|| ApiError::Forbidden("owned native session required".into()))?;
+    if !command.valid() {
+        return Err(ApiError::BadRequest("incomplete dispatch".into()));
+    }
+    let metadata = client.metadata(None, None);
+    SessionTarget::from_thread_key(&key)
+        .admit(&state, &caller, &key, Some(&metadata))
+        .await?;
+    match state.runtime()?.dispatch(&key, command, metadata).await {
+        Ok(receipt) => Ok(Json(receipt).into_response()),
+        Err(SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Status {
+            status,
+            ..
+        })) if status.is_client_error() => {
+            Ok((status, Json(json!({"error":"dispatch rejected"}))).into_response())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn execute_session(

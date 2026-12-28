@@ -1,6 +1,7 @@
 pub mod brain;
 mod cleanup;
 mod codemode;
+mod dispatch;
 #[cfg(test)]
 mod fake_brain;
 mod model_router;

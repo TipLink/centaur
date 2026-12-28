@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::translate::Turn;
 
+mod subagent;
+use subagent::Subagent;
+
 /// Events derived from one log entry share its seq; the low bits order them.
 pub const EVENTS_PER_ENTRY: u64 = 64;
 
@@ -47,21 +50,186 @@ pub struct Projector {
     resolved_user_inputs: HashSet<String>,
 }
 
-struct Subagent {
-    owner: String,
-    /// 1-based position within the owning turn; the agent id is session-wide.
-    number: usize,
-    running: bool,
-}
-
 struct Running {
     turn: Turn,
     first_token: bool,
+    open_agents: std::collections::BTreeMap<String, Value>,
     model: Option<String>,
     reasoning_effort: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RelayAction {
+    Finish,
+    Continue,
+    Reset,
+}
+
+/// Public, displayable facts only. Never forward a model event, prompt,
+/// provider error, private draft, thinking, or raw tool output here.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum DispatchStep {
+    Started {
+        sources: Vec<String>,
+    },
+    Call {
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Thinking,
+    #[serde(rename_all = "camelCase")]
+    CallEnd {
+        ok: bool,
+        duration_ms: Option<u64>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+    },
+    Drafting,
+    Retrying,
+    Resumed,
+    Received {
+        #[serde(rename = "messageId")]
+        message_id: Option<String>,
+    },
+    Update {
+        text: String,
+    },
+    Selected {
+        action: RelayAction,
+        source: String,
+        text: String,
+    },
+    Completed {
+        text: Option<String>,
+    },
+    Failed,
+    Cancelled,
+}
+
+impl DispatchStep {
+    pub(crate) fn call(payload: &Value) -> Self {
+        let model = match payload["model"].as_str() {
+            Some("gpt-6.3-astra" | "gpt-6.2-astra") => Some("Astra"),
+            Some("gpt-6-luna") => Some("Luna"),
+            Some("gemini-4-carbon" | "gemini-4-carbon-high") => Some("Carbon"),
+            Some("gemini-4-neon") => Some("Neon"),
+            Some("gemini-4-hydrogen") => Some("Hydrogen"),
+            Some("claude-opus-5-6") => Some("Opus"),
+            Some("claude-fable-5-2") => Some("Fable"),
+            Some("claude-sonnet-4-6") => Some("Sonnet"),
+            _ => None,
+        };
+        let effort = payload["effort"].as_str().filter(|e| {
+            matches!(
+                *e,
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "ultra" | "persistent" | "max"
+            )
+        });
+        Self::Call {
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn call_end(payload: &Value, ok: bool) -> Self {
+        let usage = &payload["usage"];
+        Self::CallEnd {
+            ok,
+            duration_ms: payload["duration_ns"].as_u64().map(|ns| ns / 1_000_000),
+            input_tokens: usage["input_tokens"].as_u64(),
+            output_tokens: usage["output_tokens"].as_u64(),
+            reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
+        }
+    }
+}
+
 impl Running {
+    fn dispatch(&mut self, out: &mut Out, input: &Value, at_ms: u64) {
+        let Some(id) = input["nodeId"].as_str() else {
+            return;
+        };
+        let status = match input["state"].as_str() {
+            Some("running") => "inProgress",
+            Some("completed") => "completed",
+            Some("cancelled" | "failed") => "failed",
+            _ => return,
+        };
+        let mut previous = self.open_agents.remove(id).unwrap_or(Value::Null);
+        let mut trace = match previous.get_mut("trace").map(Value::take) {
+            Some(Value::Array(trace)) => trace,
+            _ => Vec::new(),
+        };
+        let step = serde_json::from_value::<DispatchStep>(input["step"].clone())
+            .ok()
+            .or_else(|| match input["state"].as_str() {
+                Some("cancelled") => Some(DispatchStep::Cancelled),
+                Some("failed") => Some(DispatchStep::Failed),
+                _ => None,
+            });
+        let delta = step.map(|step| {
+            let mut item = json!(step);
+            item["atMs"] = json!(at_ms);
+            item["sequence"] = json!(out.next_id());
+            item
+        });
+        // Finalizing a cancelled turn also goes through here, with its last public snapshot.
+        let progress = if input["activity"].is_object() {
+            &input["activity"]
+        } else {
+            input
+        };
+        let started = previous["activity"]["startedAtMs"]
+            .as_u64()
+            .or_else(|| progress["startedAtMs"].as_u64())
+            .unwrap_or(at_ms);
+        let mut agent = json!({
+            "nodeId":id,"parentId":input["parentId"],"mode":input["mode"],
+            "label":input["label"],"role":input["role"],"state":input["state"],
+            "canSteer":input["state"]=="running" && input["canSteer"]==true,
+            "activity": {
+                "startedAtMs": started, "updatedAtMs": at_ms,
+                "inputs": progress["inputs"].as_u64().unwrap_or(0),
+                "calls": progress["calls"].as_u64().unwrap_or(0),
+                "received": progress["received"].as_u64().unwrap_or(0),
+                "drafting": progress["drafting"]==true, "retrying": progress["retrying"]==true,
+            },
+        });
+        // In flight, serialize only this entry's additions. Move the accumulated
+        // trace back into the projector until we send the terminal snapshot.
+        if status == "inProgress" {
+            let mut saved = agent.clone();
+            trace.extend(delta.iter().cloned());
+            saved["trace"] = Value::Array(trace);
+            self.open_agents.insert(id.to_owned(), saved);
+            agent["trace"] = Value::Array(delta.into_iter().collect());
+        } else {
+            trace.extend(delta);
+            agent["trace"] = Value::Array(trace);
+        }
+        self.agent_item(out, id, status, agent, at_ms);
+    }
+
+    fn agent_item(&self, out: &mut Out, id: &str, status: &str, agent: Value, at_ms: u64) {
+        let open = status == "inProgress";
+        let item = json!({
+            "type":"dynamicToolCall","namespace":"brain","tool":"Subagent",
+            "id":format!("subagent-{id}"), "status":status,"agent":agent,"traceDelta":open,
+            "arguments":{},"contentItems":null,"success":(!open).then_some(status=="completed"),
+        });
+        out.lines(vec![self.turn.item_notification(
+            if open {
+                "item/started"
+            } else {
+                "item/completed"
+            },
+            item,
+            at_ms,
+        )]);
+    }
+
     fn add_settings(&self, payload: &mut Value) {
         if let Some(model) = &self.model {
             payload["model"] = json!(model);
@@ -140,6 +308,11 @@ impl Projector {
                 }
             }
             Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
+            Some("dispatch.node") => {
+                if let Some(running) = self.turns.get_mut(request_id) {
+                    running.dispatch(&mut out, &entry.body["payload"], entry.created_at_ms);
+                }
+            }
             Some("result") => self.finish(&mut out, request_id, entry.body, entry.created_at_ms),
             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
                 if self.turns.contains_key(request_id)
@@ -223,72 +396,11 @@ impl Projector {
             Running {
                 turn,
                 first_token: false,
+                open_agents: Default::default(),
                 model: None,
                 reasoning_effort: None,
             },
         );
-    }
-
-    fn subagent(&mut self, entry: &Entry<'_>) -> Vec<StreamEvent> {
-        let update = &entry.body["update"];
-        // Only project lifecycle metadata. Child events can contain private text,
-        // tool arguments, results and questions intended for the parent.
-        if !matches!(update["type"].as_str(), Some("status" | "completion")) {
-            return Vec::new();
-        }
-        let Some(id) = update["id"].as_u64() else {
-            return Vec::new();
-        };
-        let status = match update["status"]["state"].as_str() {
-            Some("running") => "inProgress",
-            Some("completed") => "completed",
-            Some("failed" | "interrupted" | "closed") => "failed",
-            _ => return Vec::new(),
-        };
-        let running = status == "inProgress";
-        if running
-            && !self.subagent_turns.contains_key(&id)
-            && let Some(owner) = self.active_turn.clone()
-        {
-            // Spawned now, or an earlier turn's child that a message resumed.
-            let number = self.subagent_turns.len() + 1;
-            self.subagent_turns.insert(
-                id,
-                Subagent {
-                    owner,
-                    number,
-                    running: false,
-                },
-            );
-        }
-        let Some(child) = self.subagent_turns.get_mut(&id) else {
-            return Vec::new();
-        };
-        if child.running == running {
-            return Vec::new();
-        }
-        child.running = running;
-        let Some(parent) = self.turns.get(&child.owner) else {
-            return Vec::new();
-        };
-        let item = json!({
-            "type": "dynamicToolCall", "namespace": "brain", "tool": "Subagent",
-            "id": format!("subagent-{}", child.number), "status": status,
-            "arguments": {}, "contentItems": null,
-            "success": (!running).then_some(status == "completed"),
-        });
-        let method = if running {
-            "item/started"
-        } else {
-            "item/completed"
-        };
-        let mut out = Out::new(entry.seq, &child.owner);
-        out.lines(vec![parent.turn.item_notification(
-            method,
-            item,
-            entry.created_at_ms,
-        )]);
-        out.events
     }
 
     fn agent(&mut self, out: &mut Out, request_id: &str, entry: &Entry<'_>) {
@@ -366,6 +478,25 @@ impl Projector {
                 }
             }
         }
+        if let Some(running) = &mut running {
+            for id in running.open_agents.keys().cloned().collect::<Vec<_>>() {
+                let mut node = running.open_agents[&id].clone();
+                node["state"] = json!(if status == "cancelled" {
+                    "cancelled"
+                } else {
+                    "failed"
+                });
+                running.dispatch(out, &node, at_ms);
+            }
+            if status == "completed"
+                && body["ok"]["dispatch"] == true
+                && let Some(answer) = body["ok"]["message"].as_str()
+            {
+                out.lines(running.turn.event("assistant.message", &json!({
+                    "phase":"final_answer","item_id":format!("answer-{request_id}"),"text":answer,
+                }),at_ms));
+            }
+        }
         let mut base = json!({"execution_id": request_id, "thread_key": self.thread_key});
         if let Some(running) = &running {
             running.add_settings(&mut base);
@@ -420,6 +551,10 @@ impl Out {
         }
     }
 
+    fn next_id(&self) -> u64 {
+        self.seq * EVENTS_PER_ENTRY + self.events.len() as u64
+    }
+
     fn push(&mut self, event_type: &'static str, data: String, terminal: bool) {
         let index = self.events.len() as u64;
         assert!(
@@ -427,7 +562,7 @@ impl Out {
             "one log entry derived more than {EVENTS_PER_ENTRY} events"
         );
         self.events.push(StreamEvent {
-            id: self.seq * EVENTS_PER_ENTRY + index,
+            id: self.next_id(),
             event_type,
             data,
             execution_id: self.request_id.clone(),
@@ -744,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_only_subagent_lifecycle_numbered_per_turn() {
+    fn projects_safe_subagent_lifecycle_numbered_per_turn() {
         let mut projector = Projector::new("session-1", "slack:T:C:1");
         let mut seq = 0;
         let mut step = |request_id: Option<&str>, body: Value| {

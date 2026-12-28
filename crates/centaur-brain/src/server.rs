@@ -14,6 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier, bearer};
+use centaur_session_core::dispatch::{Dispatch, DispatchRequest, Mode};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,18 +53,18 @@ impl AppState {
     async fn thread(
         &self,
         thread_key: String,
-        submit: Option<(&SubmitRequest, Option<&TurnToken>, Option<&str>)>,
+        submit: Option<(Option<&str>, Option<&TurnToken>, Option<&str>)>,
     ) -> Result<ThreadRef, Box<Response>> {
         let mut resolved = self.sessions.resolve(&thread_key).await;
         if let Ok(thread) = &resolved
             && thread.system_prompt.is_none()
-            && let Some((request, token, traceparent)) = submit
+            && let Some((system_prompt, token, traceparent)) = submit
         {
             let ambient = match token {
                 Some(token) => self.code_mode.ambient(token, traceparent).await,
                 None => None,
             };
-            let prompt = crate::prompt::snapshot(request.system_prompt.as_deref(), ambient);
+            let prompt = crate::prompt::snapshot(system_prompt, ambient);
             resolved = self.sessions.pin(&thread_key, prompt.as_deref()).await;
         }
         match resolved {
@@ -89,6 +90,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/threads/{thread_key}/turns",
             post(submit).layer(DefaultBodyLimit::max(MAX_TURN_BODY_BYTES)),
+        )
+        .route(
+            "/v1/threads/{thread_key}/dispatch",
+            get(dispatch_modes).post(dispatch),
         )
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
@@ -223,6 +228,55 @@ struct SubmitRequest {
     metadata: Option<Value>,
 }
 
+async fn dispatch_modes(State(state): State<AppState>) -> Json<Vec<Mode>> {
+    Json(state.allowed.dispatch_modes())
+}
+
+async fn dispatch(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(request): Json<DispatchRequest>,
+) -> Response {
+    if !in_api_client_namespace(&key, &format!("api:{}:", request.client_id))
+        || !matches!(key.split(':').nth(2), Some("p" | "s"))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !request.command.valid() || request.request_id.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "incomplete dispatch");
+    }
+    let token = verified_token(&state, &key, request.tool_token.as_deref());
+    let pin = if let Dispatch::Start { mode, .. } = &request.command {
+        if !state.allowed.dispatch_modes().contains(mode)
+            || token
+                .as_ref()
+                .is_some_and(|t| t.as_of.is_some() || t.requester.is_some())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Some((request.system_prompt.as_deref(), token.as_ref(), None))
+    } else {
+        None
+    };
+    let thread = match state.thread(key, pin).await {
+        Ok(thread) => thread,
+        Err(response) => return *response,
+    };
+    match ask(&state, |reply| Command::Dispatch {
+        thread,
+        client_id: request.client_id,
+        request_id: request.request_id,
+        command: request.command,
+        reply,
+    })
+    .await
+    {
+        Some(Ok(receipt)) => Json(receipt).into_response(),
+        Some(Err(error)) => error.into_response(),
+        None => unavailable(),
+    }
+}
+
 async fn submit(
     State(state): State<AppState>,
     Path(thread_key): Path<String>,
@@ -269,7 +323,11 @@ async fn submit(
     };
     // The thread's first non-steer turn pins its ambient catalog and custom
     // system prompt for life.
-    let pin = (!request.steer).then_some((&request, tool_token.as_ref(), traceparent.as_deref()));
+    let pin = (!request.steer).then_some((
+        request.system_prompt.as_deref(),
+        tool_token.as_ref(),
+        traceparent.as_deref(),
+    ));
     let thread = match state.thread(thread_key, pin).await {
         Ok(thread) => thread,
         Err(response) => return *response,
@@ -757,6 +815,7 @@ fn unavailable() -> Response {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod dispatch;
     use super::*;
     use crate::{codemode::tests::keys, worker};
     use centaur_codemode_protocol::token::{
@@ -3204,7 +3263,10 @@ pub(crate) mod tests {
             vec![(
                 "/v1/exec",
                 200,
-                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
+                json!({"ok": true, "result": {"answer": 42}, "logs": [], "calls":[
+                    {"tool":"slack.search","ok":true,"ms":11,"arguments":"private-query"},
+                    {"tool":"linear.search","ok":false,"ms":40,"error":"private-error"}
+                ]}),
             )],
             &seen,
         )
@@ -3342,7 +3404,43 @@ pub(crate) mod tests {
             .filter(|item| item["tool"] == "Subagent" && item["id"] == "subagent-1")
             .filter_map(|item| item["status"].as_str())
             .collect();
-        assert_eq!(child_statuses, ["inProgress", "completed"]);
+        assert_eq!(child_statuses.last(), Some(&"completed"));
+        assert!(
+            child_statuses[..child_statuses.len() - 1]
+                .iter()
+                .all(|s| *s == "inProgress")
+        );
+        let child = lines
+            .iter()
+            .map(|line| &line["params"]["item"]["agent"])
+            .rfind(|agent| agent["mode"] == "auto")
+            .unwrap();
+        assert_eq!(child["label"], "Research");
+        assert_eq!(child["ordinal"], 1);
+        assert_eq!(child["activity"]["calls"], 2);
+        assert_eq!(child["trace"][1]["model"], "Luna");
+        let tools: Vec<_> = child["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "execute");
+        assert_eq!(tools[1]["ok"], true);
+        assert_eq!(tools[1]["resultType"], "object");
+        assert_eq!(tools[1]["resultCount"], 1);
+        assert!(tools[1]["durationMs"].is_number());
+        assert_eq!(
+            tools[1]["calls"],
+            json!([
+                {"tool":"slack.search","ok":true,"ms":11},
+                {"tool":"linear.search","ok":false,"ms":40}
+            ])
+        );
+        assert!(!stream.contains("private-query") && !stream.contains("private-error"));
+        assert!(!stream.contains("call_sub_cell"));
+        assert!(!stream.contains("call_sub_submit"));
         assert!(!stream.contains("Compute 42 using centaur_execute"));
         assert!(!stream.contains("return 42"));
 
@@ -4793,6 +4891,7 @@ pub(crate) mod tests {
         );
 
         // Simulate pod restart #2 -> Brain #3 resumes switched SqlGates Astra session.
+        let compare = dispatch::before_restart(&pg_brain2.brain).await;
         pg_brain2.shutdown().await;
         let pg_brain3 = boot_brain(
             brain_url.clone(),
@@ -4836,6 +4935,10 @@ pub(crate) mod tests {
             );
         }
 
+        dispatch::after_restart(&pg_brain3.brain, &compare).await;
+        let prior = claude_bodies.lock().unwrap().last().unwrap().to_string();
+        assert!(prior.contains("Give a recommendation") && prior.contains("Deep Astra reply."));
+        assert!(!prior.contains("Quick Gemini reply.") && !prior.contains("Quick Claude reply."));
         pg_brain3.shutdown().await;
     }
 
