@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "ca243411fd29cb119a2a5c47a4495c918d1e8e88",
+  "result_tree": "14e53fc2a5fdc52b8ff5bc4b414c0caaa141d442",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -471,6 +471,18 @@
     {
       "file": "0118-personal-settings-host.patch",
       "sha256": "ab446f27049f5d98d9861d0fc5e710f18b44ad87b87baf3791bf1aa52cf1dc9f"
+    },
+    {
+      "file": "0119-scheduled-workflow-boundaries.patch",
+      "sha256": "abc2e1a5aa9c22aeab6a0c91f4e2082826cee0107fb9009a79e36407cc2b60d3"
+    },
+    {
+      "file": "0120-workflow-shutdown.patch",
+      "sha256": "5d493fc239f4c07304c876578852973d6f882278c7c47cbd2ca9f4ec1d2f207f"
+    },
+    {
+      "file": "0121-workflow-proxy-readiness.patch",
+      "sha256": "5c3c0eaedc44b1759dca3dfacee50ee7c85fd09e3d68749564c28054527f9a7d"
     }
   ]
 }

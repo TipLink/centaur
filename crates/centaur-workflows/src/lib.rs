@@ -119,8 +119,8 @@ pub struct WorkflowRuntime {
 struct WorkflowRuntimeInner {
     workflow_host_sandbox: WorkflowHostSandboxRuntime,
     client: Client,
-    _worker: Worker,
-    _schedule_worker: Worker,
+    worker: Worker,
+    schedule_worker: Worker,
     webhook_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowWebhook>>>,
     schedule_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowSchedule>>>,
     starter_registry: Arc<RwLock<WorkflowStarters>>,
@@ -743,6 +743,15 @@ async fn validate_workflow_queue(
 }
 
 impl WorkflowRuntime {
+    /// Stop both consumers together so schedules cannot keep claiming work
+    /// while the workflow queue finishes its in-flight batch.
+    pub async fn drain(&self) {
+        tokio::join!(
+            self.inner.worker.drain(),
+            self.inner.schedule_worker.drain()
+        );
+    }
+
     pub async fn new(
         store: PgSessionStore,
         session_runtime: SessionRuntime,
@@ -906,14 +915,19 @@ impl WorkflowRuntime {
             inner: Arc::new(WorkflowRuntimeInner {
                 workflow_host_sandbox,
                 client,
-                _worker: worker,
-                _schedule_worker: schedule_worker,
+                worker,
+                schedule_worker,
                 webhook_registry,
                 schedule_registry,
                 starter_registry,
                 default_harness,
             }),
         })
+    }
+
+    /// The harness used when a workflow start does not supply one.
+    pub fn default_harness(&self) -> &HarnessType {
+        &self.inner.default_harness
     }
 
     pub async fn create_run(

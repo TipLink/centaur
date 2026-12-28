@@ -1,0 +1,296 @@
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index aa93d96c300cd4e926e75d1f7bd71855f9ee3743..119ad7840711ae07dd8ea142b8410b9b6618cc69 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -800,6 +800,10 @@ async fn sandbox_owner(
+         .thread_key
+         .as_ref()
+         .is_some_and(|key| key.as_str().starts_with("wf:"))
++        || context
++            .proxy
++            .as_ref()
++            .is_some_and(|proxy| proxy.is_workflow())
+     {
+         return Ok(Err(sandbox_forbidden()));
+     }
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index f99a4458c896d1eb7d904f4aefb02e1300ad012a..a4a2b54dca5732d39a98727693e65a6607e84d56 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -2094,6 +2094,68 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
+     }
+ }
+ 
++#[tokio::test]
++async fn workflow_sandboxes_cannot_manage_their_authors_schedules() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let app = app(&f);
++    let (user, _) = f.user("author", "active", false).await;
++    let principal = f.principal("user", Some("T12345678"), user).await;
++    let (proxy, name) = f.proxy(principal).await;
++    let claims = sandbox_claims(
++        &oid("prx", proxy),
++        &name,
++        &oid("prn", principal),
++        time::OffsetDateTime::now_utc().unix_timestamp(),
++    );
++    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &claims));
++    let id: i64 = sqlx::query_scalar(
++        "INSERT INTO scheduled_tasks (name, prompt, author_id, delivery_channel, cron_expression, timezone, enabled, created_at, updated_at)
++         VALUES ($1, 'original', $2, 'C12345678', '0 9 * * *', 'UTC', false, now(), now()) RETURNING id",
++    )
++    .bind(unique()).bind(user).fetch_one(&f.pool).await.unwrap();
++    let tasks = "/api/v1/sandbox/scheduled_tasks";
++    let path = format!("{tasks}/{}", oid("tsk", id));
++    assert_eq!(
++        call(&app, Method::GET, &path, &auth, None).await.0,
++        StatusCode::OK
++    );
++    // A proxy token has no signed thread key. Console checks the live binding.
++    sqlx::query("UPDATE proxies SET labels = $1 WHERE id = $2")
++        .bind(json!({"centaur.workflow":"true"}))
++        .bind(proxy)
++        .execute(&f.pool)
++        .await
++        .unwrap();
++    let run = format!("{path}/run");
++    for (method, url, data) in [
++        (Method::GET, tasks, None),
++        (Method::GET, path.as_str(), None),
++        (
++            Method::POST,
++            tasks,
++            Some(
++                json!({"data":{"name":"from a workflow","prompt":"test","enabled":false,"cron_expression":"0 9 * * *","delivery_channel":"C12345678"}}),
++            ),
++        ),
++        (
++            Method::PATCH,
++            &path,
++            Some(json!({"data":{"prompt":"changed"}})),
++        ),
++        (Method::POST, &run, None),
++        (Method::DELETE, &path, None),
++    ] {
++        let (status, reply) = call(&app, method.clone(), url, &auth, data).await;
++        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {url}");
++        assert_eq!(
++            reply["error"]["message"],
++            "sandbox request is not allowed to manage scheduled tasks"
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation() {
+     let Some(fixture) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/scheduled_tasks.rs b/crates/centaur-api-server/src/scheduled_tasks.rs
+index 69d4a327d658b35abf9c6e3249cfe34ffd36086f..9d5e382d7ea19f1217ef7ba88660ff56d4ee7fcf 100644
+--- a/crates/centaur-api-server/src/scheduled_tasks.rs
++++ b/crates/centaur-api-server/src/scheduled_tasks.rs
+@@ -75,7 +75,11 @@ pub(crate) async fn start_run(
+     request: RunRequest,
+ ) -> Result<String, StartError> {
+     let served = std::env::var("BRAIN_ALLOWED_SLACK_CHANNELS").ok();
+-    let harness_type = run_harness(&request.input, served.as_deref())?;
++    let harness_type = run_harness(
++        &request.input,
++        served.as_deref(),
++        workflows.default_harness(),
++    )?;
+     workflows
+         .create_run(CreateWorkflowRunRequest {
+             workflow_name: request.workflow_name.to_owned(),
+@@ -103,14 +107,25 @@ pub(crate) async fn start_run(
+ /// too. Brain checks a Slack thread's channel against that list, but a scheduled
+ /// run's thread names no channel. So the delivery channel is checked here: a
+ /// task runs on Brain only where Brain also serves Slack.
+-fn run_harness(input: &Value, served: Option<&str>) -> Result<Option<HarnessType>, StartError> {
++fn run_harness(
++    input: &Value,
++    served: Option<&str>,
++    default: &HarnessType,
++) -> Result<Option<HarnessType>, StartError> {
+     let Some(served) = served else {
+         return Ok(None);
+     };
+     let lists = |wanted: &str| served.split(',').any(|entry| entry.trim() == wanted);
+-    let on_brain = lists("wf:console_workflow") && input["channel"].as_str().is_some_and(lists);
++    let on_brain = lists("wf:console_workflow")
++        && input["channel"]
++            .as_str()
++            .is_some_and(|id| id.starts_with(['C', 'D', 'G']) && lists(id));
+     match input["harness"].as_str() {
+-        None => Ok(on_brain.then_some(HarnessType::Nanocode)),
++        None if on_brain => Ok(Some(HarnessType::Nanocode)),
++        // The workflow host fills in a missing harness. Keep unlisted channels
++        // on the sandbox path even if the deployment switches to Brain.
++        None if *default == HarnessType::Nanocode => Ok(Some(HarnessType::ClaudeCode)),
++        None => Ok(None),
+         Some("nanocode") if !on_brain => Err(StartError {
+             retryable: false,
+             message: "Nanocode is not available for this delivery channel".to_owned(),
+@@ -263,7 +278,7 @@ mod tests {
+         if let Some(harness) = harness {
+             input["harness"] = json!(harness);
+         }
+-        run_harness(&input, served).map_err(|error| {
++        run_harness(&input, served, &HarnessType::ClaudeCode).map_err(|error| {
+             assert!(!error.retryable);
+             error.message
+         })
+@@ -284,6 +299,34 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn unlisted_channels_cannot_inherit_a_brain_default() {
++        for channel in ["C0OTHER", "", "wf:console_workflow", "api:acl_a:"] {
++            let input = json!({"channel":channel});
++            let selected = run_harness(&input, SERVED, &HarnessType::Nanocode)
++                .unwrap()
++                .unwrap_or(HarnessType::Nanocode);
++            assert_eq!(selected, HarnessType::ClaudeCode, "{channel}");
++            assert_eq!(
++                run_harness(&input, SERVED, &HarnessType::Codex).unwrap(),
++                None
++            );
++        }
++        let listed = json!({"channel":"C0BRAIN"});
++        assert_eq!(
++            run_harness(&listed, SERVED, &HarnessType::Nanocode).unwrap(),
++            Some(HarnessType::Nanocode)
++        );
++        assert_eq!(
++            run_harness(&listed, Some(""), &HarnessType::Nanocode).unwrap(),
++            Some(HarnessType::ClaudeCode)
++        );
++        assert_eq!(
++            run_harness(&listed, None, &HarnessType::Nanocode).unwrap(),
++            None
++        );
++    }
++
+     #[test]
+     fn a_task_may_name_brain_only_where_brain_serves_its_channel() {
+         let refused = Err("Nanocode is not available for this delivery channel".to_owned());
+diff --git a/crates/centaur-console-db/src/sandbox.rs b/crates/centaur-console-db/src/sandbox.rs
+index ada842ced350abe0d3618ea002b240eea04d7b52..07db8fbd7961d5840c8e3b9cb5b001cdb3ea6d5b 100644
+--- a/crates/centaur-console-db/src/sandbox.rs
++++ b/crates/centaur-console-db/src/sandbox.rs
+@@ -31,6 +31,11 @@ impl ConsoleProxy {
+             == Some(Self::MCP_CODEMODE_WORKLOAD_VALUE)
+     }
+ 
++    /// Whether this proxy belongs to a workflow session.
++    pub fn is_workflow(&self) -> bool {
++        self.labels.get("centaur.workflow").and_then(Value::as_str) == Some("true")
++    }
++
+     /// Whether this proxy was registered for a default-bot Slack DM turn.
+     pub fn is_slack_dm(&self) -> bool {
+         self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 92c3b8fad32d53f80daf50a9eccf15e85cfb3735..1ea05802eff93f45126b2a87101e9503ec9be3ed 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -8461,6 +8461,11 @@ fn proxy_labels_from_session_metadata(
+     {
+         labels.insert("centaur.slack_channel_id".to_owned(), channel_id.to_owned());
+     }
++    // Proxy tokens do not carry a thread key. Preserve workflow origin on the
++    // server-assigned proxy without forwarding the key or accepting a client label.
++    if thread_key.as_str().starts_with("wf:") {
++        labels.insert("centaur.workflow".to_owned(), "true".to_owned());
++    }
+     if thread_key.is_slack_dm()
+         && !thread_key.as_str().starts_with("slack:bot:")
+         && metadata.get("api_client_id").is_none()
+@@ -11758,6 +11763,21 @@ mod tests {
+         assert_eq!(content[0]["text"], "hi");
+     }
+ 
++    #[test]
++    fn workflow_proxy_labels_come_from_the_thread_only() {
++        let workflow = ThreadKey::parse("wf:demo:agent:console_workflow").unwrap();
++        let ordinary = ThreadKey::parse("cli:demo").unwrap();
++        let labels =
++            proxy_labels_from_session_metadata(&workflow, &json!({"centaur.workflow":"false"}));
++        assert_eq!(
++            labels.get("centaur.workflow").map(String::as_str),
++            Some("true")
++        );
++        let labels =
++            proxy_labels_from_session_metadata(&ordinary, &json!({"centaur.workflow":"true"}));
++        assert!(!labels.contains_key("centaur.workflow"));
++    }
++
+     #[test]
+     fn proxy_labels_from_session_metadata_use_centaur_slack_keys() {
+         let thread_key = ThreadKey::parse("slack:T123:C123:1700000000.000000").unwrap();
+diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
+index 803c589792819f33133ac10fa68da830e1c5fa53..e83b928f3916d8fdc44128d15ed4e11c9aee349b 100644
+--- a/crates/centaur-workflows/src/lib.rs
++++ b/crates/centaur-workflows/src/lib.rs
+@@ -916,6 +916,11 @@ impl WorkflowRuntime {
+         })
+     }
+ 
++    /// The harness used when a workflow start does not supply one.
++    pub fn default_harness(&self) -> &HarnessType {
++        &self.inner.default_harness
++    }
++
+     pub async fn create_run(
+         &self,
+         request: CreateWorkflowRunRequest,
+diff --git a/services/console/docs/API.md b/services/console/docs/API.md
+index f0f150aea2323363d26069b05ade2d723e49395f..8ae2c55f6d099c532e6b8e777e6fd9d5bb42261e 100644
+--- a/services/console/docs/API.md
++++ b/services/console/docs/API.md
+@@ -1229,7 +1229,7 @@ All four keys are required when `turn` is present. The signed thread key and exe
+ 
+ Invalid or expired tokens, partial or malformed turn claims, turn claims on a proxy-bound token, and unresolvable requester OIDs return HTTP 401. A valid credential lacking the `sandbox.permissions` capability receives HTTP 403.
+ 
+-Sandbox scheduled tasks and skill authoring use the proxy's current requester or the live principal named by the signed Code Mode `requester` claim. Code Mode writes, including task runs and skill sharing or access changes, require `turn.active` to be true. A missing or inactive turn returns HTTP 403. Reads and proxy-bound tokens do not require a running brain turn.
++Sandbox scheduled tasks and skill authoring use the proxy's current requester or the live principal named by the signed Code Mode `requester` claim. Workflow sandboxes cannot list, read, create, edit, run or delete scheduled tasks, even for their own author. Code Mode writes, including task runs and skill sharing or access changes, require `turn.active` to be true. A missing or inactive turn returns HTTP 403. Reads and proxy-bound tokens do not require a running brain turn.
+ 
+ ### Sandbox-delegated console access
+ 
+@@ -1584,7 +1584,7 @@ Returns `201`. The plaintext `token` is included **only** in this create respons
+ 
+ Tasks run one agent prompt and deliver the result to Slack. api-rs runs them, on schedule and on demand. A task may have a five-field cron schedule in Pacific Time: each field takes numbers, `*`, ranges (`1-5`), steps on `*` or a range (`*/15`, `9-17/2`), and comma-separated lists, and the month and weekday fields also take three-letter names (`jan`, `mon-fri`). Sunday is `0` or `7`. When both day fields are restricted, a day matching either runs. Seconds, `@daily`-style shortcuts, `L`, `#`, `?`, and wrapping ranges such as `fri-mon` are rejected with `422` on `cron_expression`. Omitting `cron_expression` or sending `null` or an empty string makes it manual-only. Task IDs use the `tsk_` prefix. The `delivery_channel` can be a Slack channel ID available to the task author, or the special value `dm`, which resolves to the linked user's Slack direct message when the task is created or updated.
+ 
+-A task may also set `harness`, `model`, and `reasoning` for its agent turn. `harness` is one of the lowercase `HarnessType` values (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, or `omp`), stored lowercased; when omitted, the task runs on Nanocode if api-rs has Brain's `BRAIN_ALLOWED_SLACK_CHANNELS` and it lists both `wf:console_workflow` and the delivery channel, else on the deployment's default harness. With that setting, a task that names `nanocode` for any other destination does not start. `model` must be a model ID that the selected harness serves, in the shape Slack's `--model` flag accepts: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit (for example `provider/modelId` on OMP and Pi). `reasoning` is one of Slack's canonical `-rsn` levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`, and is stored lowercased. Claude Code, Pi, and OMP run a level they do not support at their default; Codex and Hermes pass the level to the model, which may reject it and fail the run; Amp and Nanocode ignore it. A new task without them runs the deployment defaults. On update, an omitted field keeps its stored value, and `null` or an empty string clears it back to the default. Console checks only the known harness names and the shape of `model`: an unconfigured harness or a model the harness rejects fails the run. The failure is not posted to Slack or recorded in `last_error`; admins can see it on the Workflows page. A persona that pins a harness or model overrides the task's; when the task asked for a different model, its `reasoning` is dropped too, while a task that sets only `reasoning` keeps it.
++A task may also set `harness`, `model`, and `reasoning` for its agent turn. `harness` is one of the lowercase `HarnessType` values (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, or `omp`), stored in lowercase. When api-rs has no `BRAIN_ALLOWED_SLACK_CHANNELS` setting, an omitted harness uses the deployment default. With the setting in place, an omitted harness selects Nanocode if both `wf:console_workflow` and the Slack delivery channel are listed. Other destinations use the deployment default unless that default is Nanocode, in which case they use Claude Code. An explicit `nanocode` request for an unlisted destination does not start. `model` must be a model ID that the selected harness serves, in the shape Slack's `--model` flag accepts: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit (for example `provider/modelId` on OMP and Pi). `reasoning` is one of Slack's canonical `-rsn` levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`, and is stored lowercased. Claude Code, Pi, and OMP run a level they do not support at their default; Codex and Hermes pass the level to the model, which may reject it and fail the run; Amp and Nanocode ignore it. A new task without them runs the deployment defaults. On update, an omitted field keeps its stored value, and `null` or an empty string clears it back to the default. Console checks only the known harness names and the shape of `model`: an unconfigured harness or a model the harness rejects fails the run. The failure is not posted to Slack or recorded in `last_error`; admins can see it on the Workflows page. A persona that pins a harness or model overrides the task's; when the task asked for a different model, its `reasoning` is dropped too, while a task that sets only `reasoning` keeps it.
+ 
+ These endpoints use the sandbox entitlement JWT injected by `iron-proxy`. For most sandboxes, every operation requires an active Console user linked to the sandbox principal and is scoped to tasks owned by that user. A task owned by another user returns `404`.
+ 
+diff --git a/services/console/web/src/features/automation/api.ts b/services/console/web/src/features/automation/api.ts
+index 683269e4c077cc700fe9f668a2c57c4f3a395e64..b61eea2c0f86e938a633fef6bd40f585a0ab0c66 100644
+--- a/services/console/web/src/features/automation/api.ts
++++ b/services/console/web/src/features/automation/api.ts
+@@ -49,7 +49,7 @@ export interface ScheduledTaskInput {
+   custom_days: string[];
+   custom_time: string;
+   enabled: boolean;
+-  /** Blank runs Nanocode where it serves the delivery channel, else the deployment's default. */
++  /** Blank selects Nanocode for eligible channels. Unlisted channels use the deployment default unless it is Nanocode, then Claude Code. */
+   harness: HarnessType | "";
+   /** Blank runs the harness's default model. */
+   model: string;
+diff --git a/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx b/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx
+index 78a5cceae002dd193d922516dfa86e5660527973..acf23ee789b74dd6b50f7435d2c5d4ee7c3662a9 100644
+--- a/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx
++++ b/services/console/web/src/features/automation/sections/ScheduledTaskForm.tsx
+@@ -394,7 +394,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
+           name="harness"
+           label="Harness"
+           options={HARNESS_OPTIONS}
+-          hint="Leave on Default to use Nanocode where it serves the delivery channel, else the deployment's default."
++          hint="Default uses Nanocode for eligible channels. Other channels use the deployment default, or Claude Code if that default is Nanocode."
+         />
+         <TextField
+           control={form.control}

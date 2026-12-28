@@ -394,7 +394,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           name="harness"
           label="Harness"
           options={HARNESS_OPTIONS}
-          hint="Leave on Default to use Nanocode where it serves the delivery channel, else the deployment's default."
+          hint="Default uses Nanocode for eligible channels. Other channels use the deployment default, or Claude Code if that default is Nanocode."
         />
         <TextField
           control={form.control}

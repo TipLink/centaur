@@ -800,6 +800,10 @@ async fn sandbox_owner(
         .thread_key
         .as_ref()
         .is_some_and(|key| key.as_str().starts_with("wf:"))
+        || context
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.is_workflow())
     {
         return Ok(Err(sandbox_forbidden()));
     }
