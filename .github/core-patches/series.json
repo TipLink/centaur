@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "41947e154c48e69656f819d897e4c912fe84cca5",
+  "result_tree": "7c20c09468697060e5fa59bbed3bbd36049c436d",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -463,6 +463,10 @@
     {
       "file": "0116-retain-approval-schema.patch",
       "sha256": "07217bf96808acf79e48a5a356207c93ce0b4b7fa904fbc3a0e5ecfaab46adbf"
+    },
+    {
+      "file": "0117-dispatch-memory.patch",
+      "sha256": "d9120509c0dc7106c9253466dabd96c9696a9c15ad2dad6ec65c77819612c1b7"
     }
   ]
 }

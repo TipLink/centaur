@@ -114,6 +114,26 @@ fn start(mode: &str) -> Value {
     json!({"op":"start","mode":mode,"speaker_id":"person","client_message_id":"msg","text":"Give a recommendation"})
 }
 
+#[test]
+fn dispatch_without_a_writable_home() {
+    // Isolate the environment from parallel tests. A regular file rejects
+    // directory creation even when CI runs as root.
+    let binary = std::env::current_exe().unwrap();
+    let result = std::process::Command::new(&binary)
+        .env("NANOCODE_HOME", &binary)
+        .args([
+            "--exact",
+            "server::tests::dispatch::compare_and_swarm_use_a_fresh_persistent_judge",
+        ])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && report.contains("1 passed"),
+        "{report}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn compare_and_swarm_use_a_fresh_persistent_judge() {
     for (mode, count) in [("compare", 4), ("swarm", 9)] {
