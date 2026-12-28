@@ -304,7 +304,9 @@ impl BrainClient {
                 .iter()
                 .find(|row| {
                     row["approval_id"] == id
-                        && row["status"] == "pending"
+                        // An Allow may have committed before the worker received
+                        // its permit. Only an unclaimed live call still has proof.
+                        && matches!(row["status"].as_str(), Some("pending" | "allowed"))
                         && row["owner_principal"] == viewer
                         && row["payload_hash"] == hash
                 })
@@ -329,6 +331,9 @@ impl BrainClient {
         for row in &mut rows {
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("binding");
+                if obj.get("status").and_then(Value::as_str) != Some("pending") {
+                    obj.remove("payload_hash");
+                }
             }
         }
         Ok(Value::Array(rows))
@@ -882,6 +887,47 @@ mod tests {
             client.thread_root_url(&thread_key()),
             "http://brain.example:8790/v1/threads/slack%3AC123%3A1712345678.000100"
         );
+    }
+
+    #[tokio::test]
+    async fn repeat_allow_rechecks_the_live_binding_before_attesting() {
+        use axum::{Json, Router, routing::post};
+        let (issued, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let key = ThreadKey::try_from("api:client:s:room".to_owned()).unwrap();
+        let proof = json!({"approval_id":"id", "status":"allowed","owner_principal":"prn_a",
+            "binding":"matching","payload_hash":"original"});
+        let route = post(move |Json(body): Json<Value>| {
+            let row = proof.clone();
+            let issued = issued.clone();
+            async move {
+                if body["decision"].is_object() {
+                    issued.send(body["permit"].is_string()).unwrap();
+                }
+                Json(vec![row])
+            }
+        });
+        let app = Router::new().route("/v1/threads/{key}/account-approvals", route);
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = BrainClient::new(
+            format!("http://{}", socket.local_addr().unwrap()),
+            test_signer(),
+        )
+        .unwrap();
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        for (owner, hash, binding, expected) in [
+            ("prn_a", "original", "matching", true),
+            ("prn_a", "edited", "matching", false),
+            ("prn_b", "original", "matching", false),
+            ("prn_a", "original", "replaced", false),
+        ] {
+            let decision = json!({"id":"id","choice":"allow","payload_hash":hash});
+            let rows = client
+                .account_approvals(&key, owner, Some(decision), &[json!({"binding":binding})])
+                .await
+                .unwrap();
+            assert_eq!(observed.try_recv().unwrap(), expected);
+            assert!(rows[0].get("payload_hash").is_none() && rows[0].get("binding").is_none());
+        }
     }
 
     #[tokio::test]

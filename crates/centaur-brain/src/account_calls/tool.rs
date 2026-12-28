@@ -22,13 +22,14 @@ pub const NAME: &str = "request_account_call";
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME,
-        description: "Ask the initiating person to approve one exact call to their connected account. Gmail supports reading by draft_id and creating or replacing an unsent draft with to, subject and body. Replacing overwrites the full draft. Slack can list public channels or read public history by channel ID. Use only when the person requests their own account. Wait for the result. Never repeat an uncertain call. The final answer is shared with everyone in this chat.",
+        description: "Ask the initiating person to approve one exact call to their connected account. Gmail supports reading by draft_id and creating or replacing an unsent draft with to, subject and body. Replacing overwrites the full draft. Slack can list public channels or read public history by channel ID. For another page use next_cursor as cursor, or next_latest as latest for older messages. Each page requires approval. Use only when the person requests their own account. Wait for the result. Never repeat an uncertain call. The final answer is shared with everyone in this chat.",
         input_schema: json!({
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
                  "action":{"type":"string","enum":["read_draft","create_draft","replace_draft","slack_channels","slack_history"]},
                  "draft_id":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},
-                 "body":{"type":"string"},"channel":{"type":"string"}
+                 "body":{"type":"string"},"channel":{"type":"string"},
+                 "cursor":{"type":"string"},"latest":{"type":"string"}
             }
         }),
     }

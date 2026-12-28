@@ -204,8 +204,8 @@ impl AccountCalls {
              where a.thread_key=$1 and a.approval_id=$2 and a.owner_principal=$3
              and l.status='running' and l.cancel_requested=0 for update of l")
             .bind(thread).bind(id).bind(viewer).fetch_optional(&mut *tx).await?;
-        let row = sqlx::query_as::<_, (String, String, bool, bool, Option<String>)>(
-            "select owner_principal,status,expires_at<=clock_timestamp(),
+        let row = sqlx::query_as::<_, (String, String, bool, bool, bool, Option<String>)>(
+            "select owner_principal,status,expires_at<=clock_timestamp(),claimed_at is null,
              encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3,
              operation #>> '{grant,binding}' from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
         )
@@ -214,7 +214,7 @@ impl AccountCalls {
         .bind(payload_hash)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((owner, status, expired, matches, binding)) = row else {
+        let Some((owner, status, expired, unclaimed, matches, binding)) = row else {
             return Ok(Outcome::Missing);
         };
         if owner != viewer {
@@ -228,6 +228,16 @@ impl AccountCalls {
             Decision::Decline => "declined",
         };
         if status == target {
+            // A committed Allow can still be waiting for its one-shot wake.
+            // Never wake it on a stale grant, even for a repeated decision.
+            if decision == Decision::Allow
+                && unclaimed
+                && !expired
+                && live.is_some()
+                && !authorize(binding.as_deref())
+            {
+                return Ok(Outcome::Forbidden);
+            }
             return Ok(Outcome::Accepted);
         }
         if status != "pending" || live.is_none() {
@@ -350,9 +360,9 @@ impl AccountCalls {
             from nanocode.account_call_approvals where thread_key=$1)
             select approval_id,execution_id,owner_principal,expires_at,effective_status as status,
             case when owner_principal=$2 and effective_status='pending' then operation->'display' end as request,
-            case when owner_principal=$2 and effective_status='pending' then
+            case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then
             encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex') end as payload_hash,
-            case when owner_principal=$2 and effective_status='pending' then operation->'grant'->>'binding' end as binding
+            case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then operation->'grant'->>'binding' end as binding
             from visible order by expires_at,approval_id")
             .bind(thread).bind(viewer).fetch_all(&self.pool).await
     }
@@ -560,6 +570,8 @@ mod tests {
                     "U1",
                     operation::Action::SlackHistory {
                         channel: "C1".into(),
+                        cursor: None,
+                        latest: None,
                     },
                 )
                 .unwrap(),
@@ -568,6 +580,8 @@ mod tests {
                     "U2",
                     operation::Action::SlackHistory {
                         channel: "C1".into(),
+                        cursor: None,
+                        latest: None,
                     },
                 )
                 .unwrap(),

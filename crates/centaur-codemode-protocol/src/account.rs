@@ -24,9 +24,16 @@ pub enum Action {
         subject: String,
         body: String,
     },
-    SlackChannels {},
+    SlackChannels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
     SlackHistory {
         channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest: Option<String>,
     },
 }
 
@@ -36,7 +43,7 @@ impl Action {
             Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
                 "google-gmail-drafts"
             }
-            Self::SlackChannels {} | Self::SlackHistory { .. } => "slack",
+            Self::SlackChannels { .. } | Self::SlackHistory { .. } => "slack",
         }
     }
 }
@@ -67,7 +74,7 @@ impl Operation {
             return None;
         }
         match action {
-            Action::SlackChannels {} | Action::SlackHistory { .. } => {
+            Action::SlackChannels { .. } | Action::SlackHistory { .. } => {
                 Self::slack(grant["team"].as_str()?, grant["member"].as_str()?, action)
             }
             _ => Self::gmail(grant["email"].as_str()?, action),
@@ -166,24 +173,53 @@ impl Operation {
             return None;
         }
         let mut details = vec![detail("Workspace ID", team), detail("Member ID", user)];
-        let (label, path, params) = match action {
-            Action::SlackChannels {} => (
+        let (label, path, mut params, cursor) = match action {
+            Action::SlackChannels { cursor } => (
                 "List public channels",
                 "conversations.list",
                 json!({"types":"public_channel"}),
+                cursor,
             ),
-            Action::SlackHistory { channel } if slack_id(&channel, 'C') => {
-                // The dispatcher must also check current public membership and
-                // channel type. A channel ID alone does not prove visibility.
+            Action::SlackHistory {
+                channel,
+                cursor,
+                latest,
+            } if slack_id(&channel, 'C') => {
+                // Check membership again for every page, even with a cursor.
                 details.push(detail("Channel ID", &channel));
+                let mut params = json!({"channel":channel});
+                if let Some(ts) = latest {
+                    let (seconds, fraction) = ts.split_once('.')?;
+                    if cursor.is_some()
+                        || [seconds, fraction]
+                            .iter()
+                            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        return None;
+                    }
+                    details.push(detail("Before (Slack timestamp)", &ts));
+                    params["latest"] = Value::String(ts);
+                }
                 (
                     "Read channel history",
                     "conversations.history",
-                    json!({"channel":channel}),
+                    params,
+                    cursor,
                 )
             }
             _ => return None,
         };
+        if let Some(page) = cursor {
+            if page.is_empty()
+                || !page.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                })
+            {
+                return None;
+            }
+            details.push(detail("Page cursor", &page));
+            params["cursor"] = Value::String(page);
+        }
         Some(Self(
             json!({"account":{"team":team,"user":user},"method":"GET",
             "url":format!("https://slack.com/api/{path}"),"query":params,
@@ -292,6 +328,56 @@ mod tests {
         }
     }
     #[test]
+    fn slack_pages_are_part_of_the_exact_approval() {
+        let grant =
+            json!({"app":"slack","binding":"bound","history":true,"team":"T1","member":"U1"});
+        for (input, key) in [
+            (
+                json!({"action":"slack_channels","cursor":"c2VlZA=="}),
+                "cursor",
+            ),
+            (
+                json!({"action":"slack_history","channel":"C1","cursor":"a+b/c="}),
+                "cursor",
+            ),
+            (
+                json!({"action":"slack_history","channel":"C1","latest":"1456729090.143201"}),
+                "latest",
+            ),
+        ] {
+            let action = serde_json::from_value(input.clone()).unwrap();
+            let proposal = Operation::propose(&grant, action).unwrap();
+            let approved = Operation::resolve(&proposal.value().to_string(), "bound").unwrap();
+            assert_eq!(approved.value()["query"][key], input[key]);
+            assert_eq!(
+                approved.value()["display"]["details"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["value"],
+                input[key]
+            );
+            let mut edited = proposal.value().clone();
+            edited["action"][key] = json!("other");
+            assert!(Operation::resolve(&edited.to_string(), "bound").is_none());
+        }
+        for invalid in [
+            json!({"action":"slack_channels","cursor":""}),
+            json!({"action":"slack_channels","cursor":"next&types=private_channel"}),
+            json!({"action":"slack_history","channel":"C1","cursor":"x","latest":"12.345"}),
+            json!({"action":"slack_history","channel":"C1","latest":"1&inclusive=true"}),
+            json!({"action":"slack_history","channel":"D1","cursor":"c2VlZA=="}),
+        ] {
+            assert!(
+                serde_json::from_value(invalid)
+                    .ok()
+                    .and_then(|action| Operation::propose(&grant, action))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn rejects_extra_authority() {
         for input in [
             json!({"action":"send"}),
@@ -325,12 +411,14 @@ mod tests {
                 "T1",
                 "U1",
                 Action::SlackHistory {
-                    channel: "D1".into()
+                    channel: "D1".into(),
+                    cursor: None,
+                    latest: None,
                 }
             )
             .is_none()
         );
-        assert!(Operation::slack("T1", "U1", Action::SlackChannels {}).is_some());
+        assert!(Operation::slack("T1", "U1", Action::SlackChannels { cursor: None }).is_some());
         assert!(
             Operation::slack(
                 "T1",
