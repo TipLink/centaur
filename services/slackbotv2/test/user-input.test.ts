@@ -349,7 +349,7 @@ describe('native questions in Slack', () => {
     const consumed = await renderSessionUserInput({ id: THREAD } as Thread,
       { eventKind: 'session.user_input.resolved', data: { request_id: REQUEST } }, h.options,
       task => pending.push(task))
-    expect(consumed).toBe(true)
+    expect(consumed).toBe('handled')
     await Promise.all(pending)
     expect(h.updates.at(-1)!.text).toContain('Continuing the task')
   })

@@ -1,0 +1,1164 @@
+diff --git a/patches/@chat-adapter__slack@4.44.0.patch b/patches/@chat-adapter__slack@4.44.0.patch
+index b4eb3093..3b2f3367 100644
+--- a/patches/@chat-adapter__slack@4.44.0.patch
++++ b/patches/@chat-adapter__slack@4.44.0.patch
+@@ -1,8 +1,8 @@
+ diff --git a/dist/index.js b/dist/index.js
+-index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e05c330b6 100644
++index 15079461bef1214fb56d6db919d59f4fa547327e..dadd60852f4f2f45335cde4403cd3899927a8669 100644
+ --- a/dist/index.js
+ +++ b/dist/index.js
+-@@ -1,3 +1,368 @@
++@@ -1,3 +1,371 @@
+ +var STREAM_BUFFER_SIZE = 256;
+ +var STREAM_SEGMENT_LIMIT = 11500;
+ +var STREAM_CHUNK_LIMIT = 256;
+@@ -171,7 +171,10 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+ +      return response;
+ +    } catch (error) {
+ +      segment.failed = true;
+-+      if (segment.pendingMarkdown > 0 || isSlackStreamDeliveryError(error)) {
+++      // Slack expires a stream without telling the app. With no text pending
+++      // nothing is lost, and the adapter continues in a new message.
+++      const expired = slackStreamErrorCode(error) === "message_not_in_streaming_state";
+++      if (segment.pendingMarkdown > 0 || isSlackStreamDeliveryError(error) && !expired) {
+ +        annotate(error, segment, true);
+ +      }
+ +      throw error;
+@@ -371,7 +374,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+  import {
+    isSlackAuthUrl
+  } from "./chunk-7WDLOIRP.js";
+-@@ -4310,7 +4675,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -4310,7 +4678,7 @@ var SlackAdapter = class _SlackAdapter {
+          userName,
+          fullName,
+          email,
+@@ -380,7 +383,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+          isSystem: event.user === SLACK_SYSTEM_USER_ID,
+          isMe
+        },
+-@@ -5324,7 +5689,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5324,7 +5692,7 @@ var SlackAdapter = class _SlackAdapter {
+      }
+      this.logger.debug("Slack: starting stream", { channel, threadTs });
+      const token = await this.getToken();
+@@ -389,7 +392,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+        channel,
+        thread_ts: threadTs,
+        ...options?.recipientUserId && {
+-@@ -5336,7 +5701,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5336,15 +5704,17 @@ var SlackAdapter = class _SlackAdapter {
+        ...options?.taskDisplayMode && {
+          task_display_mode: options.taskDisplayMode
+        }
+@@ -398,7 +401,9 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+      const segment = {
+        streamer: createStreamer(),
+        startedAt: void 0,
+-@@ -5345,6 +5710,7 @@ var SlackAdapter = class _SlackAdapter {
+++      hasText: false,
++       flushNextAppend: false,
++       reopenFence: "",
+        tableHeader: ""
+      };
+      let rotations = 0;
+@@ -406,7 +411,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+      const finalizedMessageIds = [];
+      const toStreamResult = (message) => message && {
+        ...message,
+-@@ -5453,6 +5819,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5453,6 +5823,7 @@ var SlackAdapter = class _SlackAdapter {
+        }
+      };
+      const disableStructuredChunks = (chunkType, error) => {
+@@ -414,7 +419,26 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+        structuredChunksSupported = false;
+        this.logger.warn(
+          "Structured streaming chunk failed, falling back to text-only streaming. Ensure your Slack app manifest includes the agent/assistant feature and the assistant:write scope",
+-@@ -5538,6 +5905,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5465,6 +5836,7 @@ var SlackAdapter = class _SlackAdapter {
++       }
++       segment.streamer = createStreamer();
++       segment.startedAt = void 0;
+++      segment.hasText = false;
++       segment.flushNextAppend = true;
++       const fence = openFenceIn(sent);
++       segment.reopenFence = fence ? `${fence.opening}
++@@ -5499,7 +5871,9 @@ var SlackAdapter = class _SlackAdapter {
++       return prefixed;
++     };
++     const rotateSegment = async (delta) => {
++-      const cutAt = segmentCutIndex(delta);
+++      // An answer that starts after an aged progress-only segment belongs whole
+++      // in the next message, not split across the old one.
+++      const cutAt = segment.hasText ? segmentCutIndex(delta) : 0;
++       let head = delta.slice(0, cutAt);
++       let tail = delta.slice(cutAt);
++       let sent = lastAppended + head;
++@@ -5538,6 +5912,7 @@ var SlackAdapter = class _SlackAdapter {
+            });
+            disableStructuredChunks("task_update", error);
+          }
+@@ -422,7 +446,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+          lastFlushed = sent;
+          this.logger.debug("Slack: rotated stream segment", {
+            channel,
+-@@ -5545,7 +5913,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5545,7 +5920,7 @@ var SlackAdapter = class _SlackAdapter {
+            ageMs
+          });
+        } catch (error) {
+@@ -431,7 +455,23 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+            throw error;
+          }
+          this.logger.warn(
+-@@ -5586,7 +5954,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5559,13 +5934,14 @@ var SlackAdapter = class _SlackAdapter {
++       return tail;
++     };
++     const sendDelta = async (delta, atBlockBoundary) => {
++-      const text = rotationDue(atBlockBoundary || delta.includes("\n\n")) ? await rotateSegment(delta) : delta;
+++      const text = rotationDue(atBlockBoundary || !segment.hasText || delta.includes("\n\n")) ? await rotateSegment(delta) : delta;
++       if (text.length > 0) {
++         const response = await segment.streamer.append({
++           markdown_text: withSegmentPrefix(text),
++           token,
++           ...segment.flushNextAppend ? { chunks: [] } : {}
++         });
+++        segment.hasText = true;
++         if (response) {
++           markSegmentStarted();
++           lastFlushed = resolvedCommitted;
++@@ -5586,7 +5962,7 @@ var SlackAdapter = class _SlackAdapter {
+        try {
+          await sendDelta(delta, false);
+        } catch (error) {
+@@ -440,7 +480,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+            throw error;
+          }
+          switchToFallback(error);
+-@@ -5615,6 +5983,8 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5615,6 +5991,8 @@ var SlackAdapter = class _SlackAdapter {
+          disableStructuredChunks(chunk.type, error);
+        }
+      };
+@@ -449,7 +489,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+      for await (const chunk of textStream) {
+        if (options?.signal?.aborted) {
+          break;
+-@@ -5631,6 +6001,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5631,6 +6009,7 @@ var SlackAdapter = class _SlackAdapter {
+      }
+      renderer.finish();
+      await flushCommitted(true);
+@@ -457,7 +497,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+      if (fallback.mode === "fallback") {
+        if (options?.stopBlocks || this.feedbackButtons) {
+          this.logger.warn(
+-@@ -5655,9 +6026,14 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5655,9 +6034,14 @@ var SlackAdapter = class _SlackAdapter {
+      };
+      let result;
+      try {
+@@ -474,7 +514,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+          switchToFallback(error);
+          await flushFallback(true);
+          this.logger.debug("Slack: fallback stream complete", {
+-@@ -5666,7 +6042,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5666,7 +6050,7 @@ var SlackAdapter = class _SlackAdapter {
+          await this.endTyping(threadId, options?.sessionStatus ?? "active");
+          return toStreamResult(fallback.message);
+        }
+@@ -483,7 +523,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+          throw error;
+        }
+        const unconfirmed = lastAppended.slice(lastFlushed.length);
+-@@ -5712,7 +6088,18 @@ var SlackAdapter = class _SlackAdapter {
++@@ -5712,7 +6096,18 @@ var SlackAdapter = class _SlackAdapter {
+        threadId,
+        raw: result
+      });
+@@ -502,7 +542,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
+    /**
+     * Open a direct message conversation with a user.
+     * Returns a thread ID that can be used to post messages.
+-@@ -6029,7 +6416,7 @@ var SlackAdapter = class _SlackAdapter {
++@@ -6029,7 +6424,7 @@ var SlackAdapter = class _SlackAdapter {
+          userId: event.user || event.bot_profile?.user_id || event.bot_id || "unknown",
+          userName,
+          fullName,
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index e5638cbb..cbd01f78 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -12,7 +12,7 @@ patchedDependencies:
+     hash: fce7a692b030cfe3d325b020a4472b9424b8976aa2f7faded6ad4c83421e9132
+     path: patches/@chat-adapter__linear@4.31.0.patch
+   '@chat-adapter/slack@4.44.0':
+-    hash: f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3
++    hash: e92f7c71e69bce4ae4d219d07d4c96e92a97c010dad41e34f54705f8ec90b0e1
+     path: patches/@chat-adapter__slack@4.44.0.patch
+   '@chat-adapter/state-pg@4.31.0':
+     hash: 69262b03c278ca9d4af0bed7b4e05f9d7a5a36d3d79fad31df2a85da4d349274
+@@ -334,7 +334,7 @@ importers:
+         version: link:../../packages/rendering
+       '@chat-adapter/slack':
+         specifier: 4.44.0
+-        version: 4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)
++        version: 4.44.0(patch_hash=e92f7c71e69bce4ae4d219d07d4c96e92a97c010dad41e34f54705f8ec90b0e1)(zod@4.6.7)
+       '@chat-adapter/state-pg':
+         specifier: 4.44.0
+         version: 4.44.0(zod@4.6.7)
+@@ -4489,7 +4489,7 @@ snapshots:
+       - workflow
+       - zod
+ 
+-  '@chat-adapter/slack@4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)':
++  '@chat-adapter/slack@4.44.0(patch_hash=e92f7c71e69bce4ae4d219d07d4c96e92a97c010dad41e34f54705f8ec90b0e1)(zod@4.6.7)':
+     dependencies:
+       '@chat-adapter/shared': 4.44.0(zod@4.6.7)
+       '@slack/socket-mode': 2.0.7
+diff --git a/services/slackbotv2/src/conflate.ts b/services/slackbotv2/src/conflate.ts
+index 32a11cf9..de2690c3 100644
+--- a/services/slackbotv2/src/conflate.ts
++++ b/services/slackbotv2/src/conflate.ts
+@@ -3,6 +3,29 @@ import type { ChatSDKStreamChunk } from '@centaur/rendering'
+ type TaskChunk = Extract<ChatSDKStreamChunk, { type: 'task_update' }>
+ type PlanChunk = Extract<ChatSDKStreamChunk, { type: 'plan_update' }>
+ 
++/** The questions one render is waiting on a person to answer, by request id. */
++export class OpenQuestions {
++  private readonly ids = new Set<string>()
++  onChange?: () => void
++
++  get waiting(): boolean {
++    return this.ids.size > 0
++  }
++
++  open(id: string): void {
++    this.ids.add(id)
++    this.onChange?.()
++  }
++
++  close(id: string): void {
++    this.ids.delete(id)
++    this.onChange?.()
++  }
++}
++
++/** Yielded when everything before an open question has been delivered. */
++export const QUESTION_PAUSE = Symbol('question-pause')
++
+ /**
+  * Conflates a Chat SDK chunk stream for a slow consumer.
+  *
+@@ -25,10 +48,22 @@ type PlanChunk = Extract<ChatSDKStreamChunk, { type: 'plan_update' }>
+  * distinct cards plus markdown volume instead of by source event count.
+  * When the consumer keeps up, pending holds at most one item and the stream
+  * behaves exactly like the unwrapped source.
++ *
++ * With `questions`, an open question yields one `QUESTION_PAUSE` after the
++ * pending items. Later items stay pending until every question is closed or
++ * the source ends.
+  */
+-export async function* conflateChatSdkStream(
++export function conflateChatSdkStream(
+   source: AsyncIterable<ChatSDKStreamChunk>
+-): AsyncIterable<ChatSDKStreamChunk> {
++): AsyncIterable<ChatSDKStreamChunk>
++export function conflateChatSdkStream(
++  source: AsyncIterable<ChatSDKStreamChunk>,
++  questions: OpenQuestions
++): AsyncIterable<ChatSDKStreamChunk | typeof QUESTION_PAUSE>
++export async function* conflateChatSdkStream(
++  source: AsyncIterable<ChatSDKStreamChunk>,
++  questions?: OpenQuestions
++): AsyncIterable<ChatSDKStreamChunk | typeof QUESTION_PAUSE> {
+   const iterator = source[Symbol.asyncIterator]()
+   // Map.set on an existing key keeps its insertion position, so cards stay
+   // in first-seen order even when they update while pending.
+@@ -40,6 +75,16 @@ export async function* conflateChatSdkStream(
+   let sourceError: unknown
+   let aborted = false
+   let wake: (() => void) | undefined
++  let paused = false
++  if (questions) questions.onChange = () => wake?.()
++  // Run-to-completion guarantees nothing can fold between a caller's checks
++  // and this await, so no wakeup can be lost.
++  const changed = async () => {
++    await new Promise<void>(resolve => {
++      wake = resolve
++    })
++    wake = undefined
++  }
+ 
+   const pump = (async () => {
+     try {
+@@ -68,6 +113,11 @@ export async function* conflateChatSdkStream(
+ 
+   try {
+     while (true) {
++      if (paused && questions?.waiting && !sourceDone) {
++        await changed()
++        continue
++      }
++      paused = false
+       if (pendingPlan) {
+         const plan = pendingPlan
+         pendingPlan = undefined
+@@ -87,14 +137,14 @@ export async function* conflateChatSdkStream(
+         yield { type: 'markdown_text', text }
+         continue
+       }
+-      // Run-to-completion guarantees the pump cannot fold between the checks
+-      // above and the await below, so no wakeup can be lost.
+       if (sourceFailed) throw sourceError
+       if (sourceDone) return
+-      await new Promise<void>(resolve => {
+-        wake = resolve
+-      })
+-      wake = undefined
++      if (questions?.waiting) {
++        paused = true
++        yield QUESTION_PAUSE
++        continue
++      }
++      await changed()
+     }
+   } finally {
+     // Consumer finished or abandoned the stream: stop pumping and cancel the
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index face0994..b6531161 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -35,7 +35,7 @@ import {
+   type ChatSDKStreamChunk,
+   type RendererEvent
+ } from '@centaur/rendering'
+-import { conflateChatSdkStream } from './conflate'
++import { conflateChatSdkStream, OpenQuestions, QUESTION_PAUSE } from './conflate'
+ import {
+   buildGenerativeUiCard,
+   extractGenerativeUiBlocks,
+@@ -207,7 +207,7 @@ type SlackAssistantAdapter = {
+   setSessionStatus?(
+     channelId: string,
+     threadTs: string,
+-    status: 'processing' | 'active'
++    status: 'processing' | 'active' | 'suspended'
+   ): Promise<void>
+   setAssistantStatus?(
+     channelId: string,
+@@ -4555,10 +4555,10 @@ async function renderExecutionStream(
+     phase_ms: elapsedMs(titleStartedAtMs)
+   })
+   const capture = { diverged: false }
+-  let visibleStream: FirstChunkStream | null = null
+   try {
+     const taskDisplayMode = slackStreamTaskDisplayMode(options)
+-    visibleStream = await streamAfterFirstChunk(
++    const messageId = await streamSlackReplies(
++      thread,
+       conflateChatSdkStream(
+         withGenerativeUiCapture(
+           slackSafeChatSdkStream(
+@@ -4577,30 +4577,17 @@ async function renderExecutionStream(
+             )
+           ),
+           generativeUi
+-        )
+-      )
++        ),
++        statusTracker.questions
++      ),
++      statusTracker.questions,
++      message,
++      options,
++      trace,
++      stopBlocks
+     )
+-    // An answer that was only a json-render block leaves nothing to stream;
+-    // the caller still delivers the captured card.
+-    if (!visibleStream) return { diverged: false }
+-    // Stream via the adapter (as renderRecoveredExecutionStream does) so the
+-    // posted message id is available for divergence reconciliation. For Slack
+-    // this matches thread.post(StreamingPlan): updateIntervalMs is a no-op
+-    // (Slack streams server-side) and the recipient context is the message
+-    // author.
+-    const sent = await thread.adapter.stream!(thread.id, visibleStream, {
+-      recipientTeamId: message.teamId,
+-      recipientUserId: await slackStreamRecipientUserId(message.author, options, options.logger ?? noopLogger),
+-      ...(taskDisplayMode === 'none' ? {} : { taskDisplayMode }),
+-      // stopBlocks append optional response metadata and the proactive mute
+-      // button to the finalized Slack message via chat.stopStream.
+-      ...(stopBlocks.length > 0 ? { stopBlocks } : {})
+-    }) ?? await thread.post(visibleStream)
+-    return { diverged: capture.diverged, messageId: sent?.id }
++    return { diverged: capture.diverged, messageId }
+   } finally {
+-    // Stop the conflation pump and SSE even if the adapter abandoned the
+-    // stream without draining it, then clear the status this render owns.
+-    visibleStream?.close()
+     await closeAssistantStatus(thread, statusTracker, options, trace)
+   }
+ }
+@@ -4630,10 +4617,10 @@ async function renderRecoveredExecutionStream(
+     phase_ms: elapsedMs(titleStartedAtMs)
+   })
+   const capture = { diverged: false }
+-  let visibleStream: FirstChunkStream | null = null
+   try {
+     const taskDisplayMode = slackStreamTaskDisplayMode(options)
+-    visibleStream = await streamAfterFirstChunk(
++    const messageId = await streamSlackReplies(
++      thread,
+       conflateChatSdkStream(
+         withGenerativeUiCapture(
+           slackSafeChatSdkStream(
+@@ -4652,24 +4639,16 @@ async function renderRecoveredExecutionStream(
+             )
+           ),
+           generativeUi
+-        )
+-      )
++        ),
++        statusTracker.questions
++      ),
++      statusTracker.questions,
++      message,
++      options,
++      trace
+     )
+-    if (!visibleStream) return { diverged: false }
+-    const sent = await thread.adapter.stream!(
+-      thread.id,
+-      visibleStream,
+-      {
+-        recipientTeamId: message.teamId,
+-        recipientUserId: await slackStreamRecipientUserId(message.author, options, options.logger ?? noopLogger),
+-        ...(taskDisplayMode === 'none' ? {} : { taskDisplayMode })
+-      }
+-    ) ?? await thread.post(visibleStream)
+-    return { diverged: capture.diverged, messageId: sent?.id }
++    return { diverged: capture.diverged, messageId }
+   } finally {
+-    // Stop the conflation pump and SSE even if the adapter abandoned the
+-    // stream without draining it, then clear the status this render owns.
+-    visibleStream?.close()
+     await closeAssistantStatus(thread, statusTracker, options, trace)
+   }
+ }
+@@ -5037,42 +5016,92 @@ function truncateSlackText(value: string, maxChars: number, label: string): stri
+   }
+ }
+ 
+-/** A render stream whose source can be released even if no consumer drains it. */
+-type FirstChunkStream = AsyncIterable<ChatSDKStreamChunk> & { close(): void }
+-
+-async function streamAfterFirstChunk(
+-  stream: AsyncIterable<ChatSDKStreamChunk>
+-): Promise<FirstChunkStream | null> {
++/**
++ * Streams a turn to Slack and returns the id of its last message. The turn is
++ * one reply unless it asks a question: a stream must not stay open while a
++ * person decides, so the reply ends there and the rest follows in a new one.
++ * A turn with nothing to show posts nothing.
++ */
++async function streamSlackReplies(
++  thread: Thread,
++  stream: AsyncIterable<ChatSDKStreamChunk | typeof QUESTION_PAUSE>,
++  questions: OpenQuestions,
++  message: SlackbotV2ApiMessage,
++  options: SlackbotV2Options,
++  trace?: SlackbotV2Trace,
++  stopBlocks: SlackStopBlock[] = []
++): Promise<string | undefined> {
++  const taskDisplayMode = slackStreamTaskDisplayMode(options)
+   const iterator = stream[Symbol.asyncIterator]()
+-  const first = await iterator.next()
+-  if (first.done) return null
+-
+-  let finished = false
+-  const close = (): void => {
+-    if (finished) return
+-    finished = true
+-    // Do not await: a source blocked on a silent SSE can keep return() pending.
+-    void Promise.resolve(iterator.return?.()).catch(() => undefined)
++  const openTasks = new Map<string, string>()
++  // Slack shows these as done, because closing a reply completes its open tasks.
++  const closedTasks = new Map<string, string>()
++  let paused = false
++  let hasText = false
++  const next = async (): Promise<ChatSDKStreamChunk | undefined> => {
++    for (;;) {
++      const result = await iterator.next()
++      paused = !result.done && result.value === QUESTION_PAUSE
++      if (result.done) return undefined
++      const chunk = result.value
++      if (chunk === QUESTION_PAUSE) {
++        for (const [id, title] of openTasks) closedTasks.set(id, title)
++        openTasks.clear()
++        return undefined
++      }
++      if (chunk.type === 'task_update') {
++        if (chunk.status === 'complete' && closedTasks.get(chunk.id) === chunk.title) continue
++        if (chunk.status === 'complete' || chunk.status === 'error') openTasks.delete(chunk.id)
++        else openTasks.set(chunk.id, chunk.title)
++      } else if (chunk.type === 'markdown_text') {
++        hasText = true
++      }
++      return chunk
++    }
+   }
+-  return {
+-    close,
+-    async *[Symbol.asyncIterator](): AsyncIterator<ChatSDKStreamChunk> {
++  let messageId: string | undefined
++  try {
++    do {
++      hasText = false
++      const first = await next()
++      if (!first) continue
++      const reply = (async function* () {
++        for (let chunk: ChatSDKStreamChunk | undefined = first; chunk; chunk = await next()) yield chunk
++      })()
++      // Stream via the adapter so the posted message id is available for
++      // divergence reconciliation. For Slack this matches
++      // thread.post(StreamingPlan): updateIntervalMs is a no-op (Slack streams
++      // server-side) and the recipient context is the message author.
+       try {
+-        yield first.value
+-        for (;;) {
+-          const next = await iterator.next()
+-          if (next.done) {
+-            finished = true
+-            return
++        const sent = await thread.adapter.stream!(thread.id, reply, {
++          recipientTeamId: message.teamId,
++          recipientUserId: await slackStreamRecipientUserId(message.author, options, options.logger ?? noopLogger),
++          ...(taskDisplayMode === 'none' ? {} : { taskDisplayMode }),
++          // Getters, because why the reply ended is only known once its chunks
++          // are consumed. The adapter reads both when it stops the stream.
++          get sessionStatus() {
++            if (!paused) return 'active'
++            return questions.waiting ? 'suspended' : 'processing'
++          },
++          // Optional response metadata and the proactive mute button.
++          get stopBlocks() {
++            return paused || stopBlocks.length === 0 ? undefined : stopBlocks
+           }
+-          yield next.value
+-        }
+-      } finally {
+-        // A consumer that stops early (e.g. a Slack streaming error) must
+-        // release the source so its pump stops consuming session events.
+-        close()
++        }) ?? await thread.post(reply)
++        messageId = sent?.id
++      } catch (error) {
++        // The turn goes on after a question, so a reply that failed to close
++        // there must not end the render, unless it lost answer text.
++        if (!paused || (hasText && slackAnswerLost(error) !== false)) throw error
++        traceWarn(options, 'slackbotv2_reply_before_question_failed', trace, { error: errorMessage(error) })
+       }
+-    }
++    } while (paused)
++    return messageId
++  } finally {
++    // Stop the conflation pump and SSE even if the adapter abandoned the
++    // stream without draining it. Do not await: a source blocked on a silent
++    // SSE can keep return() pending.
++    void Promise.resolve(iterator.return?.()).catch(() => undefined)
+   }
+ }
+ 
+@@ -5845,7 +5874,7 @@ function rendererLogInfo(
+ }
+ 
+ /** The status a live render currently owns, so it can be restored after Slack hides it. */
+-type AssistantStatusTracker = { closed: boolean; current: string }
++type AssistantStatusTracker = { closed: boolean; current: string; questions: OpenQuestions }
+ 
+ /**
+  * Open render status trackers in this process, by thread id. A late status
+@@ -5858,7 +5887,11 @@ function newAssistantStatusTracker(
+   thread: Thread,
+   options: SlackbotV2Options
+ ): AssistantStatusTracker {
+-  const tracker = { closed: false, current: options.assistantStatus ?? 'Thinking...' }
++  const tracker = {
++    closed: false,
++    current: options.assistantStatus ?? 'Thinking...',
++    questions: new OpenQuestions()
++  }
+   openAssistantStatusTrackers.set(thread.id, tracker)
+   return tracker
+ }
+@@ -5868,7 +5901,8 @@ function newAssistantStatusTracker(
+  * status, late writers (an abandoned stream pump, or a Slack request that
+  * outlived its timeout and lands after the clear) must not leave a stale
+  * indicator behind. The timeout does not cancel the Slack request, so the
+- * compensating write is ordered after the request itself settles.
++ * compensating write is ordered after the request itself settles. While a
++ * question waits for its answer the session stays suspended instead.
+  */
+ async function setTrackedAssistantStatus(
+   thread: Thread,
+@@ -5879,9 +5913,10 @@ async function setTrackedAssistantStatus(
+ ): Promise<void> {
+   if (tracker.closed) return
+   let applied: Promise<boolean> | undefined
+-  await setAssistantStatus(thread, status, options, trace, request => {
++  const waiting = tracker.questions.waiting
++  await setAssistantStatus(thread, waiting ? '' : status, options, trace, request => {
+     applied = request
+-  })
++  }, waiting ? 'suspended' : 'active')
+   if (!applied) return
+   backgroundWaitUntil(
+     applied
+@@ -5931,7 +5966,16 @@ async function* restoreAssistantStatusAfterSteering(
+ ): AsyncIterable<SlackbotV2RendererSource> {
+   for await (const event of stream) {
+     try {
+-      if (await renderSessionUserInput(thread, event, options, backgroundWaitUntil)) continue
++      if (sessionEventKind(event) === SESSION_USER_INPUT_RESOLVED_EVENT) {
++        tracker.questions.close(userInputRequestId(event))
++        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
++      }
++      const rendered = await renderSessionUserInput(thread, event, options, backgroundWaitUntil)
++      if (rendered === 'waiting') {
++        tracker.questions.open(userInputRequestId(event))
++        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
++      }
++      if (rendered) continue
+     } catch (error) {
+       const kind = sessionEventKind(event)
+       if (kind === SESSION_USER_INPUT_REQUESTED_EVENT) throw new UserInputRenderError(error)
+@@ -5964,6 +6008,11 @@ function steeringEventKind(event: SlackbotV2RendererSource): string | null {
+     : null
+ }
+ 
++function userInputRequestId(event: SlackbotV2RendererSource): string {
++  const data = 'data' in event ? event.data : undefined
++  return isJsonObject(data) ? stringField(data.request_id) : ''
++}
++
+ function sessionEventKind(event: SlackbotV2RendererSource): unknown {
+   if (!event || typeof event !== 'object') return null
+   return 'eventKind' in event ? event.eventKind : 'event' in event ? event.event : ''
+@@ -6050,7 +6099,9 @@ async function setAssistantStatus(
+   options?: SlackbotV2Options,
+   trace?: SlackbotV2Trace,
+   /** Receives the Slack request itself, which may settle after the timeout. */
+-  onRequest?: (applied: Promise<boolean>) => void
++  onRequest?: (applied: Promise<boolean>) => void,
++  /** The native session status that an empty status stands for. */
++  idleStatus: 'active' | 'suspended' = 'active'
+ ): Promise<boolean> {
+   const startedAtMs = nowMs()
+   const normalizedStatus = normalizeAssistantStatus(status)
+@@ -6093,7 +6144,7 @@ async function setAssistantStatus(
+           ? adapter.setSessionStatus!(
+               target.channel,
+               target.threadTs,
+-              normalizedStatus ? 'processing' : 'active'
++              normalizedStatus ? 'processing' : idleStatus
+             )
+           : adapter.setAssistantStatus!(
+               target.channel,
+diff --git a/services/slackbotv2/src/user-input.ts b/services/slackbotv2/src/user-input.ts
+index 4a8fbb66..ae89e757 100644
+--- a/services/slackbotv2/src/user-input.ts
++++ b/services/slackbotv2/src/user-input.ts
+@@ -51,13 +51,16 @@ type QuestionCard = {
+ function cardKey(id: string): string { return `slackbotv2:user-input:${id}` }
+ function threadKey(id: string): string { return `slackbotv2:user-input-thread:${id}` }
+ 
+-/** Native requests are durable API events; Slack state only tracks their presentation. */
++/**
++ * Native requests are durable API events; Slack state only tracks their presentation.
++ * Returns false for other events, and 'waiting' when the card now waits for an answer.
++ */
+ export async function renderSessionUserInput(
+   thread: Thread,
+   event: SlackbotV2RendererSource,
+   options: SlackbotV2Options,
+   keepAlive?: (promise: Promise<unknown>) => void
+-): Promise<boolean> {
++): Promise<false | 'handled' | 'waiting'> {
+   const close = async (id: string) => {
+     const pending = retryCardUpdate(id, () => closeCard(id, options), options)
+     if (!keepAlive) return pending
+@@ -78,16 +81,16 @@ export async function renderSessionUserInput(
+     }
+     return false
+   }
+-  if (!isJsonObject(data) || typeof data.request_id !== 'string' || !options.state) return true
++  if (!isJsonObject(data) || typeof data.request_id !== 'string' || !options.state) return 'handled'
+   if (kind === SESSION_USER_INPUT_RESOLVED_EVENT) {
+     cancelNudges(options, thread.id, data.request_id)
+     await close(data.request_id)
+-    return true
++    return 'handled'
+   }
+   const requestId = data.request_id
+-  await withCardLock(options.state, requestId, async () => {
++  return withCardLock(options.state, requestId, async () => {
+     const request = await getSessionUserInput(options, thread.id, requestId)
+-    if (request.status !== 'pending') return
++    if (request.status !== 'pending') return 'handled'
+     validateRequest(request)
+     const coordinates = /^slack:([^:]+):([^:]+)$/.exec(thread.id)
+     if (!coordinates) throw new Error('User input requires a Slack thread')
+@@ -101,10 +104,10 @@ export async function renderSessionUserInput(
+       const ids = await options.state!.get<string[]>(threadKey(thread.id)) ?? []
+       await options.state!.set(threadKey(thread.id), [...new Set([...ids, requestId])].slice(-20), STATE_TTL_MS)
+     }
+-    if (card.closed) return
++    if (card.closed) return 'handled'
+     if (card.messageTs) {
+       await updateCard(card, options)
+-      return
++      return 'waiting'
+     }
+     if (card.postingAt) {
+       // A prior post may have succeeded before the process saved its timestamp.
+@@ -114,7 +117,7 @@ export async function renderSessionUserInput(
+       if (card.messageTs) {
+         await saveCard(card, options)
+         scheduleNudge(card, options)
+-        return
++        return 'waiting'
+       }
+       if (Date.now() - card.postingAt < POST_RETRY_INTERVAL_MS) {
+         throw new Error('Question card delivery is still unconfirmed')
+@@ -136,8 +139,8 @@ export async function renderSessionUserInput(
+     card.messageTs = result.ts
+     await saveCard(card, options)
+     scheduleNudge(card, options)
++    return 'waiting'
+   })
+-  return true
+ }
+ 
+ /** Called only after Slack signature and external-team policy verification. */
+diff --git a/services/slackbotv2/test/adapter-stream.test.ts b/services/slackbotv2/test/adapter-stream.test.ts
+index 56920693..bd42cce6 100644
+--- a/services/slackbotv2/test/adapter-stream.test.ts
++++ b/services/slackbotv2/test/adapter-stream.test.ts
+@@ -318,3 +318,38 @@ it('continues native text after Slack rejects structured progress', async () =>
+     await server.stop(true)
+   }
+ })
++
++it.each(['answer', 'progress'] as const)('continues in a new message when Slack expired a quiet progress stream (next: %s)', async next => {
++  const fixture = streamFixture(undefined, 1)
++  try {
++    const result = await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
++      yield { type: 'task_update' as const, id: 'thinking', title: 'Reading', status: 'in_progress' as const }
++      // Slack finalizes a stream ten minutes after it starts without telling the app.
++      fixture.messages.get('100.1')!.stopped = true
++      await Bun.sleep(10)
++      if (next === 'progress') {
++        yield { type: 'task_update' as const, id: 'thinking', title: 'Writing', status: 'in_progress' as const }
++      }
++      yield 'The answer.'
++    })(), streamOptions)
++    expect([...fixture.messages.values()].map(message => message.text).join('')).toBe('The answer.')
++    expect(fixture.messages.get('100.1')!.text).toBe('')
++    expect([...fixture.messages.values()].every(message => message.stopped)).toBe(true)
++    expect(result?.id).toBe([...fixture.messages.keys()].at(-1)!)
++  } finally {
++    await fixture.close()
++  }
++})
++
++it('finishes a reply whose progress stream Slack already expired', async () => {
++  const fixture = streamFixture()
++  try {
++    const result = await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
++      yield { type: 'task_update' as const, id: 'thinking', title: 'Reading', status: 'in_progress' as const }
++      fixture.messages.get('100.1')!.stopped = true
++    })(), streamOptions)
++    expect(result?.id).toBe('100.1')
++  } finally {
++    await fixture.close()
++  }
++})
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 63ca9948..aa498bdc 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -7,7 +7,7 @@ import {
+   type ServerResponse
+ } from 'node:http'
+ import { connect } from 'node:net'
+-import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+ import { WebClient } from '@slack/web-api'
+ import { createEmulator, type Emulator } from 'emulate'
+ import { createMemoryState } from '@chat-adapter/state-memory'
+@@ -3637,6 +3637,226 @@ describe('slackbotv2', () => {
+     }
+   })
+ 
++  describe('stream lifecycle around questions and long progress', () => {
++    const REQUEST_ID = '3f0c1c52-8f2b-4b0e-9d5c-0c6a1b7d2e11'
++    const mirrorExecution = 'exe_0123456789abcdef0123456789abcdef'
++    const sessionStatuses = () => slackApi.calls
++      .filter(call => call.method === 'agents.sessions.setStatus')
++      .map(call => stringField(call.body.status))
++    const openStreams = () => slackApi.calls.filter(call => call.method === 'chat.startStream').length
++      - slackApi.calls.filter(call => call.method === 'chat.stopStream').length
++    const cards = (transcript: SlackStreamTranscript) => transcript.chunks
++      .filter(chunk => chunk.type === 'task_update')
++      .map(chunk => [chunk.id, chunk.title, chunk.status])
++    const markdown = (transcript: SlackStreamTranscript) => transcript.chunks
++      .filter(chunk => chunk.type === 'markdown_text')
++      .map(chunk => stringField(chunk.text)).join('')
++    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
++
++    afterEach(() => {
++      delete process.env.SLACK_STREAM_SEGMENT_MAX_AGE_MS
++    })
++
++    /** Production's Slack settings, a short segment age, and a session API that serves one question. */
++    async function startTurn(source: 'mention' | 'mirror' = 'mention', questionStatus = 'pending') {
++      process.env.SLACK_STREAM_SEGMENT_MAX_AGE_MS = '120'
++      const question = {
++        request_id: REQUEST_ID, execution_id: mirrorExecution, requester_user_id: USER_ID,
++        status: questionStatus,
++        questions: [{ id: 'team', header: 'Team', question: 'Which team?', options: [{ label: 'Core' }, { label: 'Web' }] }]
++      }
++      bot = createProductionDefaultTestBot({
++        activitySummaryStatusEnabled: true, agentViewEnabled: true,
++        mirrorDelegatedTurns: true, slackHomeTeamId: TEAM_ID,
++        fetch: (input, init) => new URL(input instanceof Request ? input.url : String(input))
++          .pathname.endsWith(`/user-input/${REQUEST_ID}`)
++          ? Promise.resolve(Response.json(question)) : fetch(input, init)
++      })
++      codexApi.autoRespond = false
++      const parent = await postUserMessage('Context')
++      const key = threadKey(parent.ts)
++      let finished: () => Promise<unknown>
++      if (source === 'mirror') {
++        const response = await bot.app.request('/api/internal/slack/mirror', {
++          method: 'POST', headers: { authorization: 'Bearer slackbotv2-api-key' },
++          body: JSON.stringify({
++            execution_id: mirrorExecution, thread_key: key, requester_principal_foreign_id: 'prn_aBcDeF12',
++            requester_slack_user_id: USER_ID, requester_display_name: 'Test User', prompt_preview: 'File it'
++          })
++        })
++        expect(response.ok).toBe(true)
++        finished = () => bot.drain(3000)
++      } else {
++        finished = (await sendMessage(`<@${BOT_USER_ID}> file it`, { threadTs: parent.ts })).finished
++      }
++      await waitFor(() => codexApi.streamCount === 1)
++      return {
++        finished, key, parent,
++        ask: () => codexApi.emitSessionEvent(key, 'session.user_input.requested', { request_id: REQUEST_ID }),
++        resolve: (status = 'resolved') => {
++          question.status = status
++          codexApi.emitSessionEvent(key, 'session.user_input.resolved', { request_id: REQUEST_ID })
++        },
++        summarize: (summary: string) => codexApi.emitSessionEvent(key, 'session.activity_summary', { summary }),
++        subagent: (status: 'inProgress' | 'completed') => codexApi.emitOutputLine(key, JSON.stringify({
++          method: status === 'inProgress' ? 'item/started' : 'item/completed',
++          params: { item: {
++            id: 'subagent-1', type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent',
++            arguments: {}, contentItems: null, status
++          } }
++        })),
++        answer: (text: string) => codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: text }))
++      }
++    }
++
++    it.each(['mention', 'mirror'] as const)(
++      'closes the reply as suspended while a question waits, then answers in a new one (%s)',
++      async source => {
++        const turn = await startTurn(source)
++        turn.summarize("I'm confirming proposed fields")
++        await waitFor(() => openStreams() === 1)
++        turn.ask()
++        await waitFor(() => openStreams() === 0 && sessionStatuses().at(-1) === 'suspended')
++        const [asked] = slackStreamTranscripts(slackApi.calls)
++        expect(asked!.stop.body.session_status).toBe('suspended')
++        expect(cards(asked!).at(-1)).toEqual(['thinking', "I'm confirming proposed fields", 'complete'])
++
++        // The person takes longer than the segment age. Nothing may stay open or claim to be working.
++        turn.summarize('Still waiting')
++        await wait(250)
++        expect(openStreams()).toBe(0)
++        expect(sessionStatuses().at(-1)).toBe('suspended')
++
++        turn.resolve()
++        await waitFor(() => sessionStatuses().at(-1) === 'processing')
++        turn.summarize('Filing the ticket')
++        turn.answer('Filed the ticket.')
++        await turn.finished()
++
++        const transcripts = slackStreamTranscripts(slackApi.calls)
++        expect(transcripts).toHaveLength(2)
++        expect(transcripts[1]!.stop.body.session_status).toBe('active')
++        expect(cards(transcripts[1]!).at(-1)).toEqual(['thinking', 'Filing the ticket', 'complete'])
++        expect(cards(transcripts[1]!).some(card => card[1] === "I'm confirming proposed fields")).toBe(false)
++        expect(markdown(transcripts[1]!)).toBe('Filed the ticket.')
++        expect(sessionStatuses().at(-1)).toBe('active')
++      }
++    )
++
++    it('does not repeat the finished progress card above an answer that follows a question', async () => {
++      const turn = await startTurn()
++      turn.summarize('Checking fields')
++      await waitFor(() => openStreams() === 1)
++      turn.ask()
++      await waitFor(() => openStreams() === 0)
++      turn.resolve()
++      turn.answer('Done.')
++      await turn.finished()
++      const transcripts = slackStreamTranscripts(slackApi.calls)
++      expect(transcripts).toHaveLength(2)
++      expect(cards(transcripts[1]!)).toEqual([])
++      expect(markdown(transcripts[1]!)).toBe('Done.')
++    })
++
++    it('suspends without an empty reply when a question comes before any progress', async () => {
++      const turn = await startTurn()
++      turn.ask()
++      await waitFor(() => sessionStatuses().at(-1) === 'suspended')
++      expect(openStreams()).toBe(0)
++      turn.resolve()
++      turn.answer('Done.')
++      await turn.finished()
++      expect(slackStreamTranscripts(slackApi.calls).map(markdown)).toEqual(['Done.'])
++    })
++
++    it('keeps one reply when a replayed question is already answered', async () => {
++      const turn = await startTurn('mention', 'resolved')
++      turn.summarize('Checking fields')
++      turn.ask()
++      turn.resolve()
++      turn.answer('Done.')
++      await turn.finished()
++      expect(slackStreamTranscripts(slackApi.calls)).toHaveLength(1)
++      expect(sessionStatuses()).not.toContain('suspended')
++    })
++
++    it('finishes a turn that ends while its question is unanswered', async () => {
++      const turn = await startTurn()
++      turn.summarize('Checking fields')
++      await waitFor(() => openStreams() === 1)
++      turn.ask()
++      await waitFor(() => openStreams() === 0)
++      turn.resolve('cancelled')
++      codexApi.emitSessionEvent(turn.key, 'session.execution_failed', { error: 'model unavailable' })
++      await turn.finished()
++      expect((await threadText(turn.parent.ts)).match(/Execution failed: model unavailable/g)).toHaveLength(1)
++      expect(openStreams()).toBe(0)
++      expect(sessionStatuses().at(-1)).toBe('active')
++    })
++
++    it.each(['stop', 'card'] as const)('still answers when Slack rejects the %s of the reply before a question', async rejected => {
++      const turn = await startTurn()
++      if (rejected === 'card') slackApi.failNextStreamStart()
++      turn.summarize('Checking fields')
++      await waitFor(() => slackApi.calls.some(call => call.method === 'chat.startStream'))
++      if (rejected === 'stop') slackApi.failNextStreamStop()
++      turn.ask()
++      await waitFor(() => sessionStatuses().at(-1) === 'suspended')
++      await wait(100)
++      expect(sessionStatuses().at(-1)).toBe('suspended')
++      turn.resolve()
++      turn.answer('Done.')
++      await turn.finished()
++      expect((await threadText(turn.parent.ts)).match(/Done\./g)).toHaveLength(1)
++      // The live render survived, so a second question would still be shown.
++      expect(codexApi.eventRequests).toHaveLength(1)
++    })
++
++    it('reports subagent progress that arrives during and after a question', async () => {
++      const turn = await startTurn()
++      turn.summarize('Checking fields')
++      turn.subagent('inProgress')
++      await waitFor(() => slackApi.calls.some(call =>
++        streamChunks(call.body.chunks).some(chunk => chunk.id === 'subagent-1')))
++      turn.ask()
++      await waitFor(() => openStreams() === 0)
++      turn.subagent('completed')
++      await wait(100)
++      expect(openStreams()).toBe(0)
++      turn.resolve()
++      turn.summarize('Filing the ticket')
++      turn.answer('Done.')
++      await turn.finished()
++      const transcripts = slackStreamTranscripts(slackApi.calls)
++      expect(transcripts).toHaveLength(2)
++      expect(cards(transcripts[0]!).filter(card => card[0] === 'subagent-1').at(-1)?.[2]).toBe('complete')
++      expect(cards(transcripts[1]!).some(card => card[0] === 'subagent-1')).toBe(false)
++      expect(markdown(transcripts[1]!)).toBe('Done.')
++    })
++
++    it.each(['mention', 'mirror'] as const)(
++      'keeps the whole answer in one message when progress outlives its stream (%s)', async source => {
++        const turn = await startTurn(source)
++        turn.summarize('Reading the logs')
++        turn.subagent('inProgress')
++        await waitFor(() => slackApi.calls.some(call =>
++          streamChunks(call.body.chunks).some(chunk => chunk.id === 'subagent-1')))
++        await wait(250)
++        const answer = 'First finding.\n\nSecond finding.\n\nLast finding.'
++        codexApi.emitOutputLine(turn.key, JSON.stringify({
++          method: 'item/completed',
++          params: { item: { type: 'agentMessage', id: 'msg-1', phase: 'final_answer', text: answer } }
++        }))
++        turn.answer(answer)
++        await turn.finished()
++        const transcripts = slackStreamTranscripts(slackApi.calls)
++        expect(transcripts.map(markdown)).toEqual(['', answer])
++        expect(transcripts[0]!.stop.body.session_status).toBe('processing')
++        expect(transcripts[1]!.stop.body.session_status).toBe('active')
++      }
++    )
++  })
++
+   it('rotates structured plan segments before they exceed the task char budget', async () => {
+     process.env.SLACK_STREAM_SEGMENT_TASK_CHAR_BUDGET = '400'
+     try {
+@@ -9356,6 +9576,7 @@ type PatchedSlackApi = {
+   repliesRequestCount(): number
+   failStreamAppendsAfter(count: number, error: string): void
+   failStreamStopsLongerThan(maxChars: number): void
++  failNextStreamStart(): void
+   failNextStreamStop(): void
+   /** Rejects the next chat.postMessage/chat.update that carries Block Kit blocks. */
+   failNextBlocksMessage(): void
+@@ -9433,6 +9654,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+   let assistantStatusGate: Promise<void> | null = null
+   let releaseAssistantStatusGate: (() => void) | null = null
+   let maxStreamStopChars: number | null = null
++  const startFailure = { remaining: 0 }
+   const stopFailure = { remaining: 0 }
+   const blocksFailure = { remaining: 0 }
+   const appendFailure: { error: string; remaining: number } = { error: '', remaining: -1 }
+@@ -9460,6 +9682,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+       fileInfo,
+       fileInfoRequests,
+       maxStreamStopChars,
++      startFailure,
+       stopFailure,
+       blocksFailure,
+       port,
+@@ -9498,6 +9721,9 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+       appendFailure.remaining = count
+       appendFailure.error = error
+     },
++    failNextStreamStart() {
++      startFailure.remaining = 1
++    },
+     failNextStreamStop() {
+       stopFailure.remaining = 1
+     },
+@@ -9529,6 +9755,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
+       botInfo.clear()
+       botInfoRequests.clear()
+       maxStreamStopChars = null
++      startFailure.remaining = 0
+       stopFailure.remaining = 0
+       blocksFailure.remaining = 0
+       appendFailure.remaining = -1
+@@ -9584,6 +9811,7 @@ async function handlePatchedSlackRequest(
+     fileInfo: Map<string, Record<string, unknown>>
+     fileInfoRequests: Map<string, number>
+     maxStreamStopChars: number | null
++    startFailure: { remaining: number }
+     stopFailure: { remaining: number }
+     blocksFailure: { remaining: number }
+     port: number
+@@ -9789,7 +10017,7 @@ async function handlePatchedSlackRequest(
+   if (path === '/api/chat.startStream') {
+     await sendWebResponse(
+       res,
+-      await startStream(input.upstreamUrl, request, input.streams, input.calls)
++      await startStream(input.upstreamUrl, request, input.streams, input.calls, input.startFailure)
+     )
+     return
+   }
+@@ -9926,9 +10154,15 @@ async function startStream(
+   emulatorUrl: string,
+   request: Request,
+   streams: Map<string, StreamRecord>,
+-  calls: StreamCall[]
++  calls: StreamCall[],
++  startFailure: { remaining: number }
+ ): Promise<Response> {
+   const body = await requestBody(request)
++  if (startFailure.remaining > 0) {
++    startFailure.remaining -= 1
++    calls.push({ method: 'chat.startStream', body })
++    return Response.json({ ok: false, error: 'internal_error' })
++  }
+   const channel = stringField(body.channel)
+   const threadTs = stringField(body.thread_ts)
+   const text = streamBodyText(body) || ' '
+diff --git a/services/slackbotv2/test/conflate.test.ts b/services/slackbotv2/test/conflate.test.ts
+index d3dbc0d2..c8626402 100644
+--- a/services/slackbotv2/test/conflate.test.ts
++++ b/services/slackbotv2/test/conflate.test.ts
+@@ -1,6 +1,6 @@
+ import { describe, expect, it } from 'bun:test'
+ import type { ChatSDKStreamChunk } from '@centaur/rendering'
+-import { conflateChatSdkStream } from '../src/conflate'
++import { conflateChatSdkStream, OpenQuestions, QUESTION_PAUSE } from '../src/conflate'
+ 
+ type ManualSource = {
+   iterable: AsyncIterable<ChatSDKStreamChunk>
+@@ -181,4 +181,33 @@ describe('conflateChatSdkStream', () => {
+ 
+     expect(source.returnCalled).toBe(true)
+   })
++
++  it('delivers pending chunks before a question pause and holds later ones until it closes', async () => {
++    const source = manualSource()
++    const questions = new OpenQuestions()
++    const iterator = conflateChatSdkStream(source.iterable, questions)[Symbol.asyncIterator]()
++    source.push({ type: 'markdown_text', text: 'before' })
++    expect((await iterator.next()).value).toEqual({ type: 'markdown_text', text: 'before' })
++
++    source.push({ type: 'markdown_text', text: ' question' })
++    await new Promise(resolve => setTimeout(resolve, 0))
++    questions.open('a')
++    questions.open('b')
++    expect((await iterator.next()).value).toEqual({ type: 'markdown_text', text: ' question' })
++    expect((await iterator.next()).value).toBe(QUESTION_PAUSE)
++
++    let resumed = false
++    const next = iterator.next().then(result => {
++      resumed = true
++      return result
++    })
++    source.push({ type: 'markdown_text', text: 'after' })
++    questions.close('a')
++    await new Promise(resolve => setTimeout(resolve, 0))
++    expect(resumed).toBe(false)
++    questions.close('b')
++    expect((await next).value).toEqual({ type: 'markdown_text', text: 'after' })
++    source.end()
++    expect((await iterator.next()).done).toBe(true)
++  })
+ })
+diff --git a/services/slackbotv2/test/user-input.test.ts b/services/slackbotv2/test/user-input.test.ts
+index 2f73c3ba..6e27a339 100644
+--- a/services/slackbotv2/test/user-input.test.ts
++++ b/services/slackbotv2/test/user-input.test.ts
+@@ -349,7 +349,7 @@ describe('native questions in Slack', () => {
+     const consumed = await renderSessionUserInput({ id: THREAD } as Thread,
+       { eventKind: 'session.user_input.resolved', data: { request_id: REQUEST } }, h.options,
+       task => pending.push(task))
+-    expect(consumed).toBe(true)
++    expect(consumed).toBe('handled')
+     await Promise.all(pending)
+     expect(h.updates.at(-1)!.text).toContain('Continuing the task')
+   })

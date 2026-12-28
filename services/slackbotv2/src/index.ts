@@ -35,7 +35,7 @@ import {
   type ChatSDKStreamChunk,
   type RendererEvent
 } from '@centaur/rendering'
-import { conflateChatSdkStream } from './conflate'
+import { conflateChatSdkStream, OpenQuestions, QUESTION_PAUSE } from './conflate'
 import {
   buildGenerativeUiCard,
   extractGenerativeUiBlocks,
@@ -207,7 +207,7 @@ type SlackAssistantAdapter = {
   setSessionStatus?(
     channelId: string,
     threadTs: string,
-    status: 'processing' | 'active'
+    status: 'processing' | 'active' | 'suspended'
   ): Promise<void>
   setAssistantStatus?(
     channelId: string,
@@ -4555,10 +4555,10 @@ async function renderExecutionStream(
     phase_ms: elapsedMs(titleStartedAtMs)
   })
   const capture = { diverged: false }
-  let visibleStream: FirstChunkStream | null = null
   try {
     const taskDisplayMode = slackStreamTaskDisplayMode(options)
-    visibleStream = await streamAfterFirstChunk(
+    const messageId = await streamSlackReplies(
+      thread,
       conflateChatSdkStream(
         withGenerativeUiCapture(
           slackSafeChatSdkStream(
@@ -4577,30 +4577,17 @@ async function renderExecutionStream(
             )
           ),
           generativeUi
-        )
-      )
+        ),
+        statusTracker.questions
+      ),
+      statusTracker.questions,
+      message,
+      options,
+      trace,
+      stopBlocks
     )
-    // An answer that was only a json-render block leaves nothing to stream;
-    // the caller still delivers the captured card.
-    if (!visibleStream) return { diverged: false }
-    // Stream via the adapter (as renderRecoveredExecutionStream does) so the
-    // posted message id is available for divergence reconciliation. For Slack
-    // this matches thread.post(StreamingPlan): updateIntervalMs is a no-op
-    // (Slack streams server-side) and the recipient context is the message
-    // author.
-    const sent = await thread.adapter.stream!(thread.id, visibleStream, {
-      recipientTeamId: message.teamId,
-      recipientUserId: await slackStreamRecipientUserId(message.author, options, options.logger ?? noopLogger),
-      ...(taskDisplayMode === 'none' ? {} : { taskDisplayMode }),
-      // stopBlocks append optional response metadata and the proactive mute
-      // button to the finalized Slack message via chat.stopStream.
-      ...(stopBlocks.length > 0 ? { stopBlocks } : {})
-    }) ?? await thread.post(visibleStream)
-    return { diverged: capture.diverged, messageId: sent?.id }
+    return { diverged: capture.diverged, messageId }
   } finally {
-    // Stop the conflation pump and SSE even if the adapter abandoned the
-    // stream without draining it, then clear the status this render owns.
-    visibleStream?.close()
     await closeAssistantStatus(thread, statusTracker, options, trace)
   }
 }
@@ -4630,10 +4617,10 @@ async function renderRecoveredExecutionStream(
     phase_ms: elapsedMs(titleStartedAtMs)
   })
   const capture = { diverged: false }
-  let visibleStream: FirstChunkStream | null = null
   try {
     const taskDisplayMode = slackStreamTaskDisplayMode(options)
-    visibleStream = await streamAfterFirstChunk(
+    const messageId = await streamSlackReplies(
+      thread,
       conflateChatSdkStream(
         withGenerativeUiCapture(
           slackSafeChatSdkStream(
@@ -4652,24 +4639,16 @@ async function renderRecoveredExecutionStream(
             )
           ),
           generativeUi
-        )
-      )
+        ),
+        statusTracker.questions
+      ),
+      statusTracker.questions,
+      message,
+      options,
+      trace
     )
-    if (!visibleStream) return { diverged: false }
-    const sent = await thread.adapter.stream!(
-      thread.id,
-      visibleStream,
-      {
-        recipientTeamId: message.teamId,
-        recipientUserId: await slackStreamRecipientUserId(message.author, options, options.logger ?? noopLogger),
-        ...(taskDisplayMode === 'none' ? {} : { taskDisplayMode })
-      }
-    ) ?? await thread.post(visibleStream)
-    return { diverged: capture.diverged, messageId: sent?.id }
+    return { diverged: capture.diverged, messageId }
   } finally {
-    // Stop the conflation pump and SSE even if the adapter abandoned the
-    // stream without draining it, then clear the status this render owns.
-    visibleStream?.close()
     await closeAssistantStatus(thread, statusTracker, options, trace)
   }
 }
@@ -5037,42 +5016,92 @@ function truncateSlackText(value: string, maxChars: number, label: string): stri
   }
 }
 
-/** A render stream whose source can be released even if no consumer drains it. */
-type FirstChunkStream = AsyncIterable<ChatSDKStreamChunk> & { close(): void }
-
-async function streamAfterFirstChunk(
-  stream: AsyncIterable<ChatSDKStreamChunk>
-): Promise<FirstChunkStream | null> {
+/**
+ * Streams a turn to Slack and returns the id of its last message. The turn is
+ * one reply unless it asks a question: a stream must not stay open while a
+ * person decides, so the reply ends there and the rest follows in a new one.
+ * A turn with nothing to show posts nothing.
+ */
+async function streamSlackReplies(
+  thread: Thread,
+  stream: AsyncIterable<ChatSDKStreamChunk | typeof QUESTION_PAUSE>,
+  questions: OpenQuestions,
+  message: SlackbotV2ApiMessage,
+  options: SlackbotV2Options,
+  trace?: SlackbotV2Trace,
+  stopBlocks: SlackStopBlock[] = []
+): Promise<string | undefined> {
+  const taskDisplayMode = slackStreamTaskDisplayMode(options)
   const iterator = stream[Symbol.asyncIterator]()
-  const first = await iterator.next()
-  if (first.done) return null
-
-  let finished = false
-  const close = (): void => {
-    if (finished) return
-    finished = true
-    // Do not await: a source blocked on a silent SSE can keep return() pending.
-    void Promise.resolve(iterator.return?.()).catch(() => undefined)
-  }
-  return {
-    close,
-    async *[Symbol.asyncIterator](): AsyncIterator<ChatSDKStreamChunk> {
-      try {
-        yield first.value
-        for (;;) {
-          const next = await iterator.next()
-          if (next.done) {
-            finished = true
-            return
-          }
-          yield next.value
-        }
-      } finally {
-        // A consumer that stops early (e.g. a Slack streaming error) must
-        // release the source so its pump stops consuming session events.
-        close()
+  const openTasks = new Map<string, string>()
+  // Slack shows these as done, because closing a reply completes its open tasks.
+  const closedTasks = new Map<string, string>()
+  let paused = false
+  let hasText = false
+  const next = async (): Promise<ChatSDKStreamChunk | undefined> => {
+    for (;;) {
+      const result = await iterator.next()
+      paused = !result.done && result.value === QUESTION_PAUSE
+      if (result.done) return undefined
+      const chunk = result.value
+      if (chunk === QUESTION_PAUSE) {
+        for (const [id, title] of openTasks) closedTasks.set(id, title)
+        openTasks.clear()
+        return undefined
       }
+      if (chunk.type === 'task_update') {
+        if (chunk.status === 'complete' && closedTasks.get(chunk.id) === chunk.title) continue
+        if (chunk.status === 'complete' || chunk.status === 'error') openTasks.delete(chunk.id)
+        else openTasks.set(chunk.id, chunk.title)
+      } else if (chunk.type === 'markdown_text') {
+        hasText = true
+      }
+      return chunk
     }
+  }
+  let messageId: string | undefined
+  try {
+    do {
+      hasText = false
+      const first = await next()
+      if (!first) continue
+      const reply = (async function* () {
+        for (let chunk: ChatSDKStreamChunk | undefined = first; chunk; chunk = await next()) yield chunk
+      })()
+      // Stream via the adapter so the posted message id is available for
+      // divergence reconciliation. For Slack this matches
+      // thread.post(StreamingPlan): updateIntervalMs is a no-op (Slack streams
+      // server-side) and the recipient context is the message author.
+      try {
+        const sent = await thread.adapter.stream!(thread.id, reply, {
+          recipientTeamId: message.teamId,
+          recipientUserId: await slackStreamRecipientUserId(message.author, options, options.logger ?? noopLogger),
+          ...(taskDisplayMode === 'none' ? {} : { taskDisplayMode }),
+          // Getters, because why the reply ended is only known once its chunks
+          // are consumed. The adapter reads both when it stops the stream.
+          get sessionStatus() {
+            if (!paused) return 'active'
+            return questions.waiting ? 'suspended' : 'processing'
+          },
+          // Optional response metadata and the proactive mute button.
+          get stopBlocks() {
+            return paused || stopBlocks.length === 0 ? undefined : stopBlocks
+          }
+        }) ?? await thread.post(reply)
+        messageId = sent?.id
+      } catch (error) {
+        // The turn goes on after a question, so a reply that failed to close
+        // there must not end the render, unless it lost answer text.
+        if (!paused || (hasText && slackAnswerLost(error) !== false)) throw error
+        traceWarn(options, 'slackbotv2_reply_before_question_failed', trace, { error: errorMessage(error) })
+      }
+    } while (paused)
+    return messageId
+  } finally {
+    // Stop the conflation pump and SSE even if the adapter abandoned the
+    // stream without draining it. Do not await: a source blocked on a silent
+    // SSE can keep return() pending.
+    void Promise.resolve(iterator.return?.()).catch(() => undefined)
   }
 }
 
@@ -5845,7 +5874,7 @@ function rendererLogInfo(
 }
 
 /** The status a live render currently owns, so it can be restored after Slack hides it. */
-type AssistantStatusTracker = { closed: boolean; current: string }
+type AssistantStatusTracker = { closed: boolean; current: string; questions: OpenQuestions }
 
 /**
  * Open render status trackers in this process, by thread id. A late status
@@ -5858,7 +5887,11 @@ function newAssistantStatusTracker(
   thread: Thread,
   options: SlackbotV2Options
 ): AssistantStatusTracker {
-  const tracker = { closed: false, current: options.assistantStatus ?? 'Thinking...' }
+  const tracker = {
+    closed: false,
+    current: options.assistantStatus ?? 'Thinking...',
+    questions: new OpenQuestions()
+  }
   openAssistantStatusTrackers.set(thread.id, tracker)
   return tracker
 }
@@ -5868,7 +5901,8 @@ function newAssistantStatusTracker(
  * status, late writers (an abandoned stream pump, or a Slack request that
  * outlived its timeout and lands after the clear) must not leave a stale
  * indicator behind. The timeout does not cancel the Slack request, so the
- * compensating write is ordered after the request itself settles.
+ * compensating write is ordered after the request itself settles. While a
+ * question waits for its answer the session stays suspended instead.
  */
 async function setTrackedAssistantStatus(
   thread: Thread,
@@ -5879,9 +5913,10 @@ async function setTrackedAssistantStatus(
 ): Promise<void> {
   if (tracker.closed) return
   let applied: Promise<boolean> | undefined
-  await setAssistantStatus(thread, status, options, trace, request => {
+  const waiting = tracker.questions.waiting
+  await setAssistantStatus(thread, waiting ? '' : status, options, trace, request => {
     applied = request
-  })
+  }, waiting ? 'suspended' : 'active')
   if (!applied) return
   backgroundWaitUntil(
     applied
@@ -5931,7 +5966,16 @@ async function* restoreAssistantStatusAfterSteering(
 ): AsyncIterable<SlackbotV2RendererSource> {
   for await (const event of stream) {
     try {
-      if (await renderSessionUserInput(thread, event, options, backgroundWaitUntil)) continue
+      if (sessionEventKind(event) === SESSION_USER_INPUT_RESOLVED_EVENT) {
+        tracker.questions.close(userInputRequestId(event))
+        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
+      }
+      const rendered = await renderSessionUserInput(thread, event, options, backgroundWaitUntil)
+      if (rendered === 'waiting') {
+        tracker.questions.open(userInputRequestId(event))
+        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
+      }
+      if (rendered) continue
     } catch (error) {
       const kind = sessionEventKind(event)
       if (kind === SESSION_USER_INPUT_REQUESTED_EVENT) throw new UserInputRenderError(error)
@@ -5962,6 +6006,11 @@ function steeringEventKind(event: SlackbotV2RendererSource): string | null {
   return eventKind === SESSION_STEERING_DELIVERED_EVENT || eventKind === SESSION_STEERING_FAILED_EVENT
     ? eventKind
     : null
+}
+
+function userInputRequestId(event: SlackbotV2RendererSource): string {
+  const data = 'data' in event ? event.data : undefined
+  return isJsonObject(data) ? stringField(data.request_id) : ''
 }
 
 function sessionEventKind(event: SlackbotV2RendererSource): unknown {
@@ -6050,7 +6099,9 @@ async function setAssistantStatus(
   options?: SlackbotV2Options,
   trace?: SlackbotV2Trace,
   /** Receives the Slack request itself, which may settle after the timeout. */
-  onRequest?: (applied: Promise<boolean>) => void
+  onRequest?: (applied: Promise<boolean>) => void,
+  /** The native session status that an empty status stands for. */
+  idleStatus: 'active' | 'suspended' = 'active'
 ): Promise<boolean> {
   const startedAtMs = nowMs()
   const normalizedStatus = normalizeAssistantStatus(status)
@@ -6093,7 +6144,7 @@ async function setAssistantStatus(
           ? adapter.setSessionStatus!(
               target.channel,
               target.threadTs,
-              normalizedStatus ? 'processing' : 'active'
+              normalizedStatus ? 'processing' : idleStatus
             )
           : adapter.setAssistantStatus!(
               target.channel,

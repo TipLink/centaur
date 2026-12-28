@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { ChatSDKStreamChunk } from '@centaur/rendering'
-import { conflateChatSdkStream } from '../src/conflate'
+import { conflateChatSdkStream, OpenQuestions, QUESTION_PAUSE } from '../src/conflate'
 
 type ManualSource = {
   iterable: AsyncIterable<ChatSDKStreamChunk>
@@ -180,5 +180,34 @@ describe('conflateChatSdkStream', () => {
     await settle()
 
     expect(source.returnCalled).toBe(true)
+  })
+
+  it('delivers pending chunks before a question pause and holds later ones until it closes', async () => {
+    const source = manualSource()
+    const questions = new OpenQuestions()
+    const iterator = conflateChatSdkStream(source.iterable, questions)[Symbol.asyncIterator]()
+    source.push({ type: 'markdown_text', text: 'before' })
+    expect((await iterator.next()).value).toEqual({ type: 'markdown_text', text: 'before' })
+
+    source.push({ type: 'markdown_text', text: ' question' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    questions.open('a')
+    questions.open('b')
+    expect((await iterator.next()).value).toEqual({ type: 'markdown_text', text: ' question' })
+    expect((await iterator.next()).value).toBe(QUESTION_PAUSE)
+
+    let resumed = false
+    const next = iterator.next().then(result => {
+      resumed = true
+      return result
+    })
+    source.push({ type: 'markdown_text', text: 'after' })
+    questions.close('a')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(resumed).toBe(false)
+    questions.close('b')
+    expect((await next).value).toEqual({ type: 'markdown_text', text: 'after' })
+    source.end()
+    expect((await iterator.next()).done).toBe(true)
   })
 })

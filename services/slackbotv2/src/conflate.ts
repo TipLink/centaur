@@ -3,6 +3,29 @@ import type { ChatSDKStreamChunk } from '@centaur/rendering'
 type TaskChunk = Extract<ChatSDKStreamChunk, { type: 'task_update' }>
 type PlanChunk = Extract<ChatSDKStreamChunk, { type: 'plan_update' }>
 
+/** The questions one render is waiting on a person to answer, by request id. */
+export class OpenQuestions {
+  private readonly ids = new Set<string>()
+  onChange?: () => void
+
+  get waiting(): boolean {
+    return this.ids.size > 0
+  }
+
+  open(id: string): void {
+    this.ids.add(id)
+    this.onChange?.()
+  }
+
+  close(id: string): void {
+    this.ids.delete(id)
+    this.onChange?.()
+  }
+}
+
+/** Yielded when everything before an open question has been delivered. */
+export const QUESTION_PAUSE = Symbol('question-pause')
+
 /**
  * Conflates a Chat SDK chunk stream for a slow consumer.
  *
@@ -25,10 +48,22 @@ type PlanChunk = Extract<ChatSDKStreamChunk, { type: 'plan_update' }>
  * distinct cards plus markdown volume instead of by source event count.
  * When the consumer keeps up, pending holds at most one item and the stream
  * behaves exactly like the unwrapped source.
+ *
+ * With `questions`, an open question yields one `QUESTION_PAUSE` after the
+ * pending items. Later items stay pending until every question is closed or
+ * the source ends.
  */
-export async function* conflateChatSdkStream(
+export function conflateChatSdkStream(
   source: AsyncIterable<ChatSDKStreamChunk>
-): AsyncIterable<ChatSDKStreamChunk> {
+): AsyncIterable<ChatSDKStreamChunk>
+export function conflateChatSdkStream(
+  source: AsyncIterable<ChatSDKStreamChunk>,
+  questions: OpenQuestions
+): AsyncIterable<ChatSDKStreamChunk | typeof QUESTION_PAUSE>
+export async function* conflateChatSdkStream(
+  source: AsyncIterable<ChatSDKStreamChunk>,
+  questions?: OpenQuestions
+): AsyncIterable<ChatSDKStreamChunk | typeof QUESTION_PAUSE> {
   const iterator = source[Symbol.asyncIterator]()
   // Map.set on an existing key keeps its insertion position, so cards stay
   // in first-seen order even when they update while pending.
@@ -40,6 +75,16 @@ export async function* conflateChatSdkStream(
   let sourceError: unknown
   let aborted = false
   let wake: (() => void) | undefined
+  let paused = false
+  if (questions) questions.onChange = () => wake?.()
+  // Run-to-completion guarantees nothing can fold between a caller's checks
+  // and this await, so no wakeup can be lost.
+  const changed = async () => {
+    await new Promise<void>(resolve => {
+      wake = resolve
+    })
+    wake = undefined
+  }
 
   const pump = (async () => {
     try {
@@ -68,6 +113,11 @@ export async function* conflateChatSdkStream(
 
   try {
     while (true) {
+      if (paused && questions?.waiting && !sourceDone) {
+        await changed()
+        continue
+      }
+      paused = false
       if (pendingPlan) {
         const plan = pendingPlan
         pendingPlan = undefined
@@ -87,14 +137,14 @@ export async function* conflateChatSdkStream(
         yield { type: 'markdown_text', text }
         continue
       }
-      // Run-to-completion guarantees the pump cannot fold between the checks
-      // above and the await below, so no wakeup can be lost.
       if (sourceFailed) throw sourceError
       if (sourceDone) return
-      await new Promise<void>(resolve => {
-        wake = resolve
-      })
-      wake = undefined
+      if (questions?.waiting) {
+        paused = true
+        yield QUESTION_PAUSE
+        continue
+      }
+      await changed()
     }
   } finally {
     // Consumer finished or abandoned the stream: stop pumping and cancel the

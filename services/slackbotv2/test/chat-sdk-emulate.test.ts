@@ -7,7 +7,7 @@ import {
   type ServerResponse
 } from 'node:http'
 import { connect } from 'node:net'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { WebClient } from '@slack/web-api'
 import { createEmulator, type Emulator } from 'emulate'
 import { createMemoryState } from '@chat-adapter/state-memory'
@@ -3635,6 +3635,226 @@ describe('slackbotv2', () => {
     } finally {
       delete process.env.SLACK_STREAM_SEGMENT_MAX_AGE_MS
     }
+  })
+
+  describe('stream lifecycle around questions and long progress', () => {
+    const REQUEST_ID = '3f0c1c52-8f2b-4b0e-9d5c-0c6a1b7d2e11'
+    const mirrorExecution = 'exe_0123456789abcdef0123456789abcdef'
+    const sessionStatuses = () => slackApi.calls
+      .filter(call => call.method === 'agents.sessions.setStatus')
+      .map(call => stringField(call.body.status))
+    const openStreams = () => slackApi.calls.filter(call => call.method === 'chat.startStream').length
+      - slackApi.calls.filter(call => call.method === 'chat.stopStream').length
+    const cards = (transcript: SlackStreamTranscript) => transcript.chunks
+      .filter(chunk => chunk.type === 'task_update')
+      .map(chunk => [chunk.id, chunk.title, chunk.status])
+    const markdown = (transcript: SlackStreamTranscript) => transcript.chunks
+      .filter(chunk => chunk.type === 'markdown_text')
+      .map(chunk => stringField(chunk.text)).join('')
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+    afterEach(() => {
+      delete process.env.SLACK_STREAM_SEGMENT_MAX_AGE_MS
+    })
+
+    /** Production's Slack settings, a short segment age, and a session API that serves one question. */
+    async function startTurn(source: 'mention' | 'mirror' = 'mention', questionStatus = 'pending') {
+      process.env.SLACK_STREAM_SEGMENT_MAX_AGE_MS = '120'
+      const question = {
+        request_id: REQUEST_ID, execution_id: mirrorExecution, requester_user_id: USER_ID,
+        status: questionStatus,
+        questions: [{ id: 'team', header: 'Team', question: 'Which team?', options: [{ label: 'Core' }, { label: 'Web' }] }]
+      }
+      bot = createProductionDefaultTestBot({
+        activitySummaryStatusEnabled: true, agentViewEnabled: true,
+        mirrorDelegatedTurns: true, slackHomeTeamId: TEAM_ID,
+        fetch: (input, init) => new URL(input instanceof Request ? input.url : String(input))
+          .pathname.endsWith(`/user-input/${REQUEST_ID}`)
+          ? Promise.resolve(Response.json(question)) : fetch(input, init)
+      })
+      codexApi.autoRespond = false
+      const parent = await postUserMessage('Context')
+      const key = threadKey(parent.ts)
+      let finished: () => Promise<unknown>
+      if (source === 'mirror') {
+        const response = await bot.app.request('/api/internal/slack/mirror', {
+          method: 'POST', headers: { authorization: 'Bearer slackbotv2-api-key' },
+          body: JSON.stringify({
+            execution_id: mirrorExecution, thread_key: key, requester_principal_foreign_id: 'prn_aBcDeF12',
+            requester_slack_user_id: USER_ID, requester_display_name: 'Test User', prompt_preview: 'File it'
+          })
+        })
+        expect(response.ok).toBe(true)
+        finished = () => bot.drain(3000)
+      } else {
+        finished = (await sendMessage(`<@${BOT_USER_ID}> file it`, { threadTs: parent.ts })).finished
+      }
+      await waitFor(() => codexApi.streamCount === 1)
+      return {
+        finished, key, parent,
+        ask: () => codexApi.emitSessionEvent(key, 'session.user_input.requested', { request_id: REQUEST_ID }),
+        resolve: (status = 'resolved') => {
+          question.status = status
+          codexApi.emitSessionEvent(key, 'session.user_input.resolved', { request_id: REQUEST_ID })
+        },
+        summarize: (summary: string) => codexApi.emitSessionEvent(key, 'session.activity_summary', { summary }),
+        subagent: (status: 'inProgress' | 'completed') => codexApi.emitOutputLine(key, JSON.stringify({
+          method: status === 'inProgress' ? 'item/started' : 'item/completed',
+          params: { item: {
+            id: 'subagent-1', type: 'dynamicToolCall', namespace: 'brain', tool: 'Subagent',
+            arguments: {}, contentItems: null, status
+          } }
+        })),
+        answer: (text: string) => codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: text }))
+      }
+    }
+
+    it.each(['mention', 'mirror'] as const)(
+      'closes the reply as suspended while a question waits, then answers in a new one (%s)',
+      async source => {
+        const turn = await startTurn(source)
+        turn.summarize("I'm confirming proposed fields")
+        await waitFor(() => openStreams() === 1)
+        turn.ask()
+        await waitFor(() => openStreams() === 0 && sessionStatuses().at(-1) === 'suspended')
+        const [asked] = slackStreamTranscripts(slackApi.calls)
+        expect(asked!.stop.body.session_status).toBe('suspended')
+        expect(cards(asked!).at(-1)).toEqual(['thinking', "I'm confirming proposed fields", 'complete'])
+
+        // The person takes longer than the segment age. Nothing may stay open or claim to be working.
+        turn.summarize('Still waiting')
+        await wait(250)
+        expect(openStreams()).toBe(0)
+        expect(sessionStatuses().at(-1)).toBe('suspended')
+
+        turn.resolve()
+        await waitFor(() => sessionStatuses().at(-1) === 'processing')
+        turn.summarize('Filing the ticket')
+        turn.answer('Filed the ticket.')
+        await turn.finished()
+
+        const transcripts = slackStreamTranscripts(slackApi.calls)
+        expect(transcripts).toHaveLength(2)
+        expect(transcripts[1]!.stop.body.session_status).toBe('active')
+        expect(cards(transcripts[1]!).at(-1)).toEqual(['thinking', 'Filing the ticket', 'complete'])
+        expect(cards(transcripts[1]!).some(card => card[1] === "I'm confirming proposed fields")).toBe(false)
+        expect(markdown(transcripts[1]!)).toBe('Filed the ticket.')
+        expect(sessionStatuses().at(-1)).toBe('active')
+      }
+    )
+
+    it('does not repeat the finished progress card above an answer that follows a question', async () => {
+      const turn = await startTurn()
+      turn.summarize('Checking fields')
+      await waitFor(() => openStreams() === 1)
+      turn.ask()
+      await waitFor(() => openStreams() === 0)
+      turn.resolve()
+      turn.answer('Done.')
+      await turn.finished()
+      const transcripts = slackStreamTranscripts(slackApi.calls)
+      expect(transcripts).toHaveLength(2)
+      expect(cards(transcripts[1]!)).toEqual([])
+      expect(markdown(transcripts[1]!)).toBe('Done.')
+    })
+
+    it('suspends without an empty reply when a question comes before any progress', async () => {
+      const turn = await startTurn()
+      turn.ask()
+      await waitFor(() => sessionStatuses().at(-1) === 'suspended')
+      expect(openStreams()).toBe(0)
+      turn.resolve()
+      turn.answer('Done.')
+      await turn.finished()
+      expect(slackStreamTranscripts(slackApi.calls).map(markdown)).toEqual(['Done.'])
+    })
+
+    it('keeps one reply when a replayed question is already answered', async () => {
+      const turn = await startTurn('mention', 'resolved')
+      turn.summarize('Checking fields')
+      turn.ask()
+      turn.resolve()
+      turn.answer('Done.')
+      await turn.finished()
+      expect(slackStreamTranscripts(slackApi.calls)).toHaveLength(1)
+      expect(sessionStatuses()).not.toContain('suspended')
+    })
+
+    it('finishes a turn that ends while its question is unanswered', async () => {
+      const turn = await startTurn()
+      turn.summarize('Checking fields')
+      await waitFor(() => openStreams() === 1)
+      turn.ask()
+      await waitFor(() => openStreams() === 0)
+      turn.resolve('cancelled')
+      codexApi.emitSessionEvent(turn.key, 'session.execution_failed', { error: 'model unavailable' })
+      await turn.finished()
+      expect((await threadText(turn.parent.ts)).match(/Execution failed: model unavailable/g)).toHaveLength(1)
+      expect(openStreams()).toBe(0)
+      expect(sessionStatuses().at(-1)).toBe('active')
+    })
+
+    it.each(['stop', 'card'] as const)('still answers when Slack rejects the %s of the reply before a question', async rejected => {
+      const turn = await startTurn()
+      if (rejected === 'card') slackApi.failNextStreamStart()
+      turn.summarize('Checking fields')
+      await waitFor(() => slackApi.calls.some(call => call.method === 'chat.startStream'))
+      if (rejected === 'stop') slackApi.failNextStreamStop()
+      turn.ask()
+      await waitFor(() => sessionStatuses().at(-1) === 'suspended')
+      await wait(100)
+      expect(sessionStatuses().at(-1)).toBe('suspended')
+      turn.resolve()
+      turn.answer('Done.')
+      await turn.finished()
+      expect((await threadText(turn.parent.ts)).match(/Done\./g)).toHaveLength(1)
+      // The live render survived, so a second question would still be shown.
+      expect(codexApi.eventRequests).toHaveLength(1)
+    })
+
+    it('reports subagent progress that arrives during and after a question', async () => {
+      const turn = await startTurn()
+      turn.summarize('Checking fields')
+      turn.subagent('inProgress')
+      await waitFor(() => slackApi.calls.some(call =>
+        streamChunks(call.body.chunks).some(chunk => chunk.id === 'subagent-1')))
+      turn.ask()
+      await waitFor(() => openStreams() === 0)
+      turn.subagent('completed')
+      await wait(100)
+      expect(openStreams()).toBe(0)
+      turn.resolve()
+      turn.summarize('Filing the ticket')
+      turn.answer('Done.')
+      await turn.finished()
+      const transcripts = slackStreamTranscripts(slackApi.calls)
+      expect(transcripts).toHaveLength(2)
+      expect(cards(transcripts[0]!).filter(card => card[0] === 'subagent-1').at(-1)?.[2]).toBe('complete')
+      expect(cards(transcripts[1]!).some(card => card[0] === 'subagent-1')).toBe(false)
+      expect(markdown(transcripts[1]!)).toBe('Done.')
+    })
+
+    it.each(['mention', 'mirror'] as const)(
+      'keeps the whole answer in one message when progress outlives its stream (%s)', async source => {
+        const turn = await startTurn(source)
+        turn.summarize('Reading the logs')
+        turn.subagent('inProgress')
+        await waitFor(() => slackApi.calls.some(call =>
+          streamChunks(call.body.chunks).some(chunk => chunk.id === 'subagent-1')))
+        await wait(250)
+        const answer = 'First finding.\n\nSecond finding.\n\nLast finding.'
+        codexApi.emitOutputLine(turn.key, JSON.stringify({
+          method: 'item/completed',
+          params: { item: { type: 'agentMessage', id: 'msg-1', phase: 'final_answer', text: answer } }
+        }))
+        turn.answer(answer)
+        await turn.finished()
+        const transcripts = slackStreamTranscripts(slackApi.calls)
+        expect(transcripts.map(markdown)).toEqual(['', answer])
+        expect(transcripts[0]!.stop.body.session_status).toBe('processing')
+        expect(transcripts[1]!.stop.body.session_status).toBe('active')
+      }
+    )
   })
 
   it('rotates structured plan segments before they exceed the task char budget', async () => {
@@ -9356,6 +9576,7 @@ type PatchedSlackApi = {
   repliesRequestCount(): number
   failStreamAppendsAfter(count: number, error: string): void
   failStreamStopsLongerThan(maxChars: number): void
+  failNextStreamStart(): void
   failNextStreamStop(): void
   /** Rejects the next chat.postMessage/chat.update that carries Block Kit blocks. */
   failNextBlocksMessage(): void
@@ -9433,6 +9654,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
   let assistantStatusGate: Promise<void> | null = null
   let releaseAssistantStatusGate: (() => void) | null = null
   let maxStreamStopChars: number | null = null
+  const startFailure = { remaining: 0 }
   const stopFailure = { remaining: 0 }
   const blocksFailure = { remaining: 0 }
   const appendFailure: { error: string; remaining: number } = { error: '', remaining: -1 }
@@ -9460,6 +9682,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       fileInfo,
       fileInfoRequests,
       maxStreamStopChars,
+      startFailure,
       stopFailure,
       blocksFailure,
       port,
@@ -9498,6 +9721,9 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       appendFailure.remaining = count
       appendFailure.error = error
     },
+    failNextStreamStart() {
+      startFailure.remaining = 1
+    },
     failNextStreamStop() {
       stopFailure.remaining = 1
     },
@@ -9529,6 +9755,7 @@ async function startPatchedSlackApi(emulatorUrl: string): Promise<PatchedSlackAp
       botInfo.clear()
       botInfoRequests.clear()
       maxStreamStopChars = null
+      startFailure.remaining = 0
       stopFailure.remaining = 0
       blocksFailure.remaining = 0
       appendFailure.remaining = -1
@@ -9584,6 +9811,7 @@ async function handlePatchedSlackRequest(
     fileInfo: Map<string, Record<string, unknown>>
     fileInfoRequests: Map<string, number>
     maxStreamStopChars: number | null
+    startFailure: { remaining: number }
     stopFailure: { remaining: number }
     blocksFailure: { remaining: number }
     port: number
@@ -9789,7 +10017,7 @@ async function handlePatchedSlackRequest(
   if (path === '/api/chat.startStream') {
     await sendWebResponse(
       res,
-      await startStream(input.upstreamUrl, request, input.streams, input.calls)
+      await startStream(input.upstreamUrl, request, input.streams, input.calls, input.startFailure)
     )
     return
   }
@@ -9926,9 +10154,15 @@ async function startStream(
   emulatorUrl: string,
   request: Request,
   streams: Map<string, StreamRecord>,
-  calls: StreamCall[]
+  calls: StreamCall[],
+  startFailure: { remaining: number }
 ): Promise<Response> {
   const body = await requestBody(request)
+  if (startFailure.remaining > 0) {
+    startFailure.remaining -= 1
+    calls.push({ method: 'chat.startStream', body })
+    return Response.json({ ok: false, error: 'internal_error' })
+  }
   const channel = stringField(body.channel)
   const threadTs = stringField(body.thread_ts)
   const text = streamBodyText(body) || ' '

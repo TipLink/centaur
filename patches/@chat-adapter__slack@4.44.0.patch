@@ -1,8 +1,8 @@
 diff --git a/dist/index.js b/dist/index.js
-index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e05c330b6 100644
+index 15079461bef1214fb56d6db919d59f4fa547327e..dadd60852f4f2f45335cde4403cd3899927a8669 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -1,3 +1,368 @@
+@@ -1,3 +1,371 @@
 +var STREAM_BUFFER_SIZE = 256;
 +var STREAM_SEGMENT_LIMIT = 11500;
 +var STREAM_CHUNK_LIMIT = 256;
@@ -171,7 +171,10 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
 +      return response;
 +    } catch (error) {
 +      segment.failed = true;
-+      if (segment.pendingMarkdown > 0 || isSlackStreamDeliveryError(error)) {
++      // Slack expires a stream without telling the app. With no text pending
++      // nothing is lost, and the adapter continues in a new message.
++      const expired = slackStreamErrorCode(error) === "message_not_in_streaming_state";
++      if (segment.pendingMarkdown > 0 || isSlackStreamDeliveryError(error) && !expired) {
 +        annotate(error, segment, true);
 +      }
 +      throw error;
@@ -371,7 +374,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
  import {
    isSlackAuthUrl
  } from "./chunk-7WDLOIRP.js";
-@@ -4310,7 +4675,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -4310,7 +4678,7 @@ var SlackAdapter = class _SlackAdapter {
          userName,
          fullName,
          email,
@@ -380,7 +383,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
          isSystem: event.user === SLACK_SYSTEM_USER_ID,
          isMe
        },
-@@ -5324,7 +5689,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5324,7 +5692,7 @@ var SlackAdapter = class _SlackAdapter {
      }
      this.logger.debug("Slack: starting stream", { channel, threadTs });
      const token = await this.getToken();
@@ -389,7 +392,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
        channel,
        thread_ts: threadTs,
        ...options?.recipientUserId && {
-@@ -5336,7 +5701,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5336,15 +5704,17 @@ var SlackAdapter = class _SlackAdapter {
        ...options?.taskDisplayMode && {
          task_display_mode: options.taskDisplayMode
        }
@@ -398,7 +401,9 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
      const segment = {
        streamer: createStreamer(),
        startedAt: void 0,
-@@ -5345,6 +5710,7 @@ var SlackAdapter = class _SlackAdapter {
++      hasText: false,
+       flushNextAppend: false,
+       reopenFence: "",
        tableHeader: ""
      };
      let rotations = 0;
@@ -406,7 +411,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
      const finalizedMessageIds = [];
      const toStreamResult = (message) => message && {
        ...message,
-@@ -5453,6 +5819,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5453,6 +5823,7 @@ var SlackAdapter = class _SlackAdapter {
        }
      };
      const disableStructuredChunks = (chunkType, error) => {
@@ -414,7 +419,26 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
        structuredChunksSupported = false;
        this.logger.warn(
          "Structured streaming chunk failed, falling back to text-only streaming. Ensure your Slack app manifest includes the agent/assistant feature and the assistant:write scope",
-@@ -5538,6 +5905,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5465,6 +5836,7 @@ var SlackAdapter = class _SlackAdapter {
+       }
+       segment.streamer = createStreamer();
+       segment.startedAt = void 0;
++      segment.hasText = false;
+       segment.flushNextAppend = true;
+       const fence = openFenceIn(sent);
+       segment.reopenFence = fence ? `${fence.opening}
+@@ -5499,7 +5871,9 @@ var SlackAdapter = class _SlackAdapter {
+       return prefixed;
+     };
+     const rotateSegment = async (delta) => {
+-      const cutAt = segmentCutIndex(delta);
++      // An answer that starts after an aged progress-only segment belongs whole
++      // in the next message, not split across the old one.
++      const cutAt = segment.hasText ? segmentCutIndex(delta) : 0;
+       let head = delta.slice(0, cutAt);
+       let tail = delta.slice(cutAt);
+       let sent = lastAppended + head;
+@@ -5538,6 +5912,7 @@ var SlackAdapter = class _SlackAdapter {
            });
            disableStructuredChunks("task_update", error);
          }
@@ -422,7 +446,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
          lastFlushed = sent;
          this.logger.debug("Slack: rotated stream segment", {
            channel,
-@@ -5545,7 +5913,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5545,7 +5920,7 @@ var SlackAdapter = class _SlackAdapter {
            ageMs
          });
        } catch (error) {
@@ -431,7 +455,23 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
            throw error;
          }
          this.logger.warn(
-@@ -5586,7 +5954,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5559,13 +5934,14 @@ var SlackAdapter = class _SlackAdapter {
+       return tail;
+     };
+     const sendDelta = async (delta, atBlockBoundary) => {
+-      const text = rotationDue(atBlockBoundary || delta.includes("\n\n")) ? await rotateSegment(delta) : delta;
++      const text = rotationDue(atBlockBoundary || !segment.hasText || delta.includes("\n\n")) ? await rotateSegment(delta) : delta;
+       if (text.length > 0) {
+         const response = await segment.streamer.append({
+           markdown_text: withSegmentPrefix(text),
+           token,
+           ...segment.flushNextAppend ? { chunks: [] } : {}
+         });
++        segment.hasText = true;
+         if (response) {
+           markSegmentStarted();
+           lastFlushed = resolvedCommitted;
+@@ -5586,7 +5962,7 @@ var SlackAdapter = class _SlackAdapter {
        try {
          await sendDelta(delta, false);
        } catch (error) {
@@ -440,7 +480,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
            throw error;
          }
          switchToFallback(error);
-@@ -5615,6 +5983,8 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5615,6 +5991,8 @@ var SlackAdapter = class _SlackAdapter {
          disableStructuredChunks(chunk.type, error);
        }
      };
@@ -449,7 +489,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
      for await (const chunk of textStream) {
        if (options?.signal?.aborted) {
          break;
-@@ -5631,6 +6001,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5631,6 +6009,7 @@ var SlackAdapter = class _SlackAdapter {
      }
      renderer.finish();
      await flushCommitted(true);
@@ -457,7 +497,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
      if (fallback.mode === "fallback") {
        if (options?.stopBlocks || this.feedbackButtons) {
          this.logger.warn(
-@@ -5655,9 +6026,14 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5655,9 +6034,14 @@ var SlackAdapter = class _SlackAdapter {
      };
      let result;
      try {
@@ -474,7 +514,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
          switchToFallback(error);
          await flushFallback(true);
          this.logger.debug("Slack: fallback stream complete", {
-@@ -5666,7 +6042,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5666,7 +6050,7 @@ var SlackAdapter = class _SlackAdapter {
          await this.endTyping(threadId, options?.sessionStatus ?? "active");
          return toStreamResult(fallback.message);
        }
@@ -483,7 +523,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
          throw error;
        }
        const unconfirmed = lastAppended.slice(lastFlushed.length);
-@@ -5712,7 +6088,18 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5712,7 +6096,18 @@ var SlackAdapter = class _SlackAdapter {
        threadId,
        raw: result
      });
@@ -502,7 +542,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
    /**
     * Open a direct message conversation with a user.
     * Returns a thread ID that can be used to post messages.
-@@ -6029,7 +6416,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -6029,7 +6424,7 @@ var SlackAdapter = class _SlackAdapter {
          userId: event.user || event.bot_profile?.user_id || event.bot_id || "unknown",
          userName,
          fullName,

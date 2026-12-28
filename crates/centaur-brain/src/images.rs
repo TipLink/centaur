@@ -38,7 +38,7 @@ const PNG: &str = "data:image/png;base64,";
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: GENERATE,
-        description: "Generate an image or edit the last images in this thread. The result is visible to you. Use its call ID in centaur_execute to deliver it.",
+        description: "Generate or edit raster imagery (photos, backgrounds, artwork, physical concepts, avatars) or edit the last images in this thread. Do not use for app/product UI screens, component mockups, or design-system layouts when Figma or a design skill is available—check those first. The result is visible to you; use its call ID in centaur_execute to deliver it.",
         input_schema: json!({
             "type":"object", "additionalProperties":false, "required":["prompt"],
             "properties": {
@@ -562,6 +562,15 @@ mod tests {
         }
         body["input"] = json!([{"type":"message","role":"user","content":[{"type":"input_text","text":SAMPLE}]}]);
         assert!(capture(&to_raw_value(&body["input"]).unwrap()).is_none());
+    }
+
+    #[test]
+    fn spec_routes_app_ui_mockups_to_figma_while_allowing_raster_imagery() {
+        let s = spec();
+        assert_eq!(s.name, GENERATE);
+        assert!(s.description.contains("raster imagery"));
+        assert!(s.description.contains("app/product UI screens"));
+        assert!(s.description.contains("Figma or a design skill"));
     }
 
     #[tokio::test]
