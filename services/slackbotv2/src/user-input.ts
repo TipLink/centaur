@@ -51,13 +51,16 @@ type QuestionCard = {
 function cardKey(id: string): string { return `slackbotv2:user-input:${id}` }
 function threadKey(id: string): string { return `slackbotv2:user-input-thread:${id}` }
 
-/** Native requests are durable API events; Slack state only tracks their presentation. */
+/**
+ * Native requests are durable API events; Slack state only tracks their presentation.
+ * Returns false for other events, and 'waiting' when the card now waits for an answer.
+ */
 export async function renderSessionUserInput(
   thread: Thread,
   event: SlackbotV2RendererSource,
   options: SlackbotV2Options,
   keepAlive?: (promise: Promise<unknown>) => void
-): Promise<boolean> {
+): Promise<false | 'handled' | 'waiting'> {
   const close = async (id: string) => {
     const pending = retryCardUpdate(id, () => closeCard(id, options), options)
     if (!keepAlive) return pending
@@ -78,16 +81,16 @@ export async function renderSessionUserInput(
     }
     return false
   }
-  if (!isJsonObject(data) || typeof data.request_id !== 'string' || !options.state) return true
+  if (!isJsonObject(data) || typeof data.request_id !== 'string' || !options.state) return 'handled'
   if (kind === SESSION_USER_INPUT_RESOLVED_EVENT) {
     cancelNudges(options, thread.id, data.request_id)
     await close(data.request_id)
-    return true
+    return 'handled'
   }
   const requestId = data.request_id
-  await withCardLock(options.state, requestId, async () => {
+  return withCardLock(options.state, requestId, async () => {
     const request = await getSessionUserInput(options, thread.id, requestId)
-    if (request.status !== 'pending') return
+    if (request.status !== 'pending') return 'handled'
     validateRequest(request)
     const coordinates = /^slack:([^:]+):([^:]+)$/.exec(thread.id)
     if (!coordinates) throw new Error('User input requires a Slack thread')
@@ -101,10 +104,10 @@ export async function renderSessionUserInput(
       const ids = await options.state!.get<string[]>(threadKey(thread.id)) ?? []
       await options.state!.set(threadKey(thread.id), [...new Set([...ids, requestId])].slice(-20), STATE_TTL_MS)
     }
-    if (card.closed) return
+    if (card.closed) return 'handled'
     if (card.messageTs) {
       await updateCard(card, options)
-      return
+      return 'waiting'
     }
     if (card.postingAt) {
       // A prior post may have succeeded before the process saved its timestamp.
@@ -114,7 +117,7 @@ export async function renderSessionUserInput(
       if (card.messageTs) {
         await saveCard(card, options)
         scheduleNudge(card, options)
-        return
+        return 'waiting'
       }
       if (Date.now() - card.postingAt < POST_RETRY_INTERVAL_MS) {
         throw new Error('Question card delivery is still unconfirmed')
@@ -136,8 +139,8 @@ export async function renderSessionUserInput(
     card.messageTs = result.ts
     await saveCard(card, options)
     scheduleNudge(card, options)
+    return 'waiting'
   })
-  return true
 }
 
 /** Called only after Slack signature and external-team policy verification. */

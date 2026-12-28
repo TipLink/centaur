@@ -318,3 +318,38 @@ it('continues native text after Slack rejects structured progress', async () => 
     await server.stop(true)
   }
 })
+
+it.each(['answer', 'progress'] as const)('continues in a new message when Slack expired a quiet progress stream (next: %s)', async next => {
+  const fixture = streamFixture(undefined, 1)
+  try {
+    const result = await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
+      yield { type: 'task_update' as const, id: 'thinking', title: 'Reading', status: 'in_progress' as const }
+      // Slack finalizes a stream ten minutes after it starts without telling the app.
+      fixture.messages.get('100.1')!.stopped = true
+      await Bun.sleep(10)
+      if (next === 'progress') {
+        yield { type: 'task_update' as const, id: 'thinking', title: 'Writing', status: 'in_progress' as const }
+      }
+      yield 'The answer.'
+    })(), streamOptions)
+    expect([...fixture.messages.values()].map(message => message.text).join('')).toBe('The answer.')
+    expect(fixture.messages.get('100.1')!.text).toBe('')
+    expect([...fixture.messages.values()].every(message => message.stopped)).toBe(true)
+    expect(result?.id).toBe([...fixture.messages.keys()].at(-1)!)
+  } finally {
+    await fixture.close()
+  }
+})
+
+it('finishes a reply whose progress stream Slack already expired', async () => {
+  const fixture = streamFixture()
+  try {
+    const result = await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
+      yield { type: 'task_update' as const, id: 'thinking', title: 'Reading', status: 'in_progress' as const }
+      fixture.messages.get('100.1')!.stopped = true
+    })(), streamOptions)
+    expect(result?.id).toBe('100.1')
+  } finally {
+    await fixture.close()
+  }
+})
