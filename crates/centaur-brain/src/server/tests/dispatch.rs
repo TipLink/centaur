@@ -125,6 +125,9 @@ async fn compare_and_swarm_use_a_fresh_persistent_judge() {
         let stream = events(&brain, KEY, "run").await;
         let calls = captured(&mut seen);
         assert_eq!(calls.len(), count, "{mode}: {stream}");
+        for agent in updates(&stream).filter(|a| a["state"] == "running") {
+            assert!(agent["trace"].as_array().unwrap().len() <= 1);
+        }
         let finished: Vec<_> = updates(&stream)
             .filter(|n| n["state"] == "completed")
             .collect();
@@ -366,6 +369,17 @@ async fn steer_one_worker_per_provider_and_never_restart_a_finished_agent() {
             .to_string()
             .contains("global-direction")
     );
+    assert_eq!(brain.submit(KEY, "next", None).await.0, 200);
+    assert!(
+        events(&brain, KEY, "next")
+            .await
+            .contains("event: session.execution_completed")
+    );
+    let followup = captured(&mut seen);
+    assert_eq!(followup.len(), 1);
+    let history = followup[0].1["input"].to_string();
+    assert_eq!(history.matches("global-direction").count(), 1);
+    assert!(!history.contains("specific-") && !history.contains("late steer"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -565,18 +579,37 @@ async fn partial_and_failed_dispatches_never_fabricate_a_judgment() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn dispatch_and_auto_share_only_visible_history_and_keep_the_ordinary_model() {
-    let (brain, mut seen) = providers(None, &[]).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (brain, mut seen) = providers(Some(gate.clone()), &[]).await;
     let first = brain
         .submit_body(
             KEY,
             json!({
-                "request_id":"before",
+                "request_id":"before","metadata":{"api_client_id":"client"},
                 "input_line":{"type":"user","model":"terra","reasoning":"high",
                     "message":{"content":[{"type":"text","text":"Earlier question"}]}}
             }),
         )
         .await;
     assert_eq!(first.0, 200);
+    tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for (id, text) in [("a", "Avoid launch week"), ("b", "Prefer October")] {
+        let (status, body) = brain
+            .submit_body(
+                KEY,
+                json!({
+                    "request_id":id,"steer":true,"metadata":{"api_client_id":"client"},
+                    "input_line":{"type":"user","message":{"content":[{"type":"text","text":text}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["steered"], true);
+    }
+    gate.add_permits(32);
     assert!(
         events(&brain, KEY, "before")
             .await
@@ -592,7 +625,12 @@ async fn dispatch_and_auto_share_only_visible_history_and_keep_the_ordinary_mode
         assert_eq!(calls.len(), 4);
         for (_, body) in calls {
             let text = body.to_string();
-            assert!(text.contains("Earlier question"));
+            assert_eq!(text.matches("Avoid launch week").count(), 1);
+            assert_eq!(text.matches("Prefer October").count(), 1);
+            assert!(
+                text.find("Earlier question").unwrap() < text.find("Avoid launch week").unwrap()
+            );
+            assert!(text.find("Avoid launch week").unwrap() < text.find("Prefer October").unwrap());
             assert_eq!(
                 text.matches("One synthesis").count(),
                 usize::from(id == "second")
@@ -612,6 +650,8 @@ async fn dispatch_and_auto_share_only_visible_history_and_keep_the_ordinary_mode
     assert_eq!(calls.len(), 1);
     let text = calls[0].1["input"].to_string();
     assert!(text.contains("Earlier question"));
+    assert_eq!(text.matches("Avoid launch week").count(), 1);
+    assert_eq!(text.matches("Prefer October").count(), 1);
     assert_eq!(text.matches("One synthesis").count(), 2);
     assert!(
         !text.contains("private-two")

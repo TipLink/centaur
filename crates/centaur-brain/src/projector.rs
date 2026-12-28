@@ -169,12 +169,12 @@ impl Running {
                 Some("failed") => Some(DispatchStep::Failed),
                 _ => None,
             });
-        if let Some(step) = step {
+        let delta = step.map(|step| {
             let mut item = json!(step);
             item["atMs"] = json!(at_ms);
             item["sequence"] = json!(out.next_id());
-            trace.push(item);
-        }
+            item
+        });
         // Finalizing a cancelled turn also goes through here, with its last public snapshot.
         let progress = if input["activity"].is_object() {
             &input["activity"]
@@ -185,8 +185,8 @@ impl Running {
             .as_u64()
             .or_else(|| progress["startedAtMs"].as_u64())
             .unwrap_or(at_ms);
-        let agent = json!({
-            "nodeId":id,"parentId":input["parentId"],"mode":input["mode"],"trace":trace,
+        let mut agent = json!({
+            "nodeId":id,"parentId":input["parentId"],"mode":input["mode"],
             "label":input["label"],"role":input["role"],"state":input["state"],
             "canSteer":input["state"]=="running" && input["canSteer"]==true,
             "activity": {
@@ -197,9 +197,17 @@ impl Running {
                 "drafting": progress["drafting"]==true, "retrying": progress["retrying"]==true,
             },
         });
-        let open = status == "inProgress";
-        if open {
-            self.open_agents.insert(id.to_owned(), agent.clone());
+        // In flight, serialize only this entry's additions. Move the accumulated
+        // trace back into the projector until we send the terminal snapshot.
+        if status == "inProgress" {
+            let mut saved = agent.clone();
+            trace.extend(delta.iter().cloned());
+            saved["trace"] = Value::Array(trace);
+            self.open_agents.insert(id.to_owned(), saved);
+            agent["trace"] = Value::Array(delta.into_iter().collect());
+        } else {
+            trace.extend(delta);
+            agent["trace"] = Value::Array(trace);
         }
         self.agent_item(out, id, status, agent, at_ms);
     }
@@ -208,7 +216,7 @@ impl Running {
         let open = status == "inProgress";
         let item = json!({
             "type":"dynamicToolCall","namespace":"brain","tool":"Subagent",
-            "id":format!("subagent-{id}"), "status":status,"agent":agent,
+            "id":format!("subagent-{id}"), "status":status,"agent":agent,"traceDelta":open,
             "arguments":{},"contentItems":null,"success":(!open).then_some(status=="completed"),
         });
         out.lines(vec![self.turn.item_notification(

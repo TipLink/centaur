@@ -117,10 +117,15 @@ impl Projector {
         step["atMs"] = json!(entry.created_at_ms);
         step["sequence"] = json!(out.next_id());
         child.trace.push(step);
+        let trace = if child.running {
+            &child.trace[child.trace.len() - 1..]
+        } else {
+            &child.trace
+        };
         let agent = json!({
             "mode":"auto","role":"subagent","nodeId":child.node,"parentId":child.parent,
             "label":child.title,"ordinal":child.number,"state":state,"canSteer":false,
-            "trace":child.trace,
+            "trace":trace,
             "activity":{
                 "startedAtMs":child.trace[0]["atMs"],"updatedAtMs":entry.created_at_ms,
                 "calls":child.calls,"inputs":0,"received":0,
@@ -462,6 +467,12 @@ mod tests {
         assert_eq!(frames, replay("first"));
         assert_ne!(frames[0]["nodeId"], replay("second")[0]["nodeId"]);
         assert_eq!(frames.len(), 10);
+        assert!(
+            frames
+                .iter()
+                .filter(|a| a["state"] == "running")
+                .all(|a| a["trace"].as_array().unwrap().len() == 1)
+        );
         let child = &frames[8];
         assert_eq!(child["parentId"], frames[0]["nodeId"]);
         assert_eq!(frames[0]["label"], "Agent");

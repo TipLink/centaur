@@ -269,7 +269,13 @@ impl Brain {
                 let mut run = Run::new(thread, id, owner.mode, question, history);
                 let answer = run.execute(&runtime, &mut receive, &mut stop_ack).await;
                 let _ = runtime.shutdown().await;
-                answer
+                // Only directions addressed to everyone belong in the shared
+                // history. Never replay a note meant for a single worker.
+                Ok(answer?.map(|message| {
+                    json!({
+                        "message": message, "dispatch": true, "directions": run.broadcasts(None)
+                    })
+                }))
             }
             .await;
             settle(thread, id, outcome).await
@@ -288,14 +294,10 @@ impl Brain {
 async fn settle(
     thread: &Thread,
     id: &str,
-    outcome: Result<Option<String>, Error>,
+    outcome: Result<Option<Value>, Error>,
 ) -> Result<(), Error> {
     let (state, key, value) = match outcome {
-        Ok(Some(answer)) => (
-            TurnState::Completed,
-            "ok",
-            json!({"message": answer, "dispatch": true}),
-        ),
+        Ok(Some(answer)) => (TurnState::Completed, "ok", answer),
         Ok(None) => (TurnState::Cancelled, "cancelled", json!(true)),
         Err(_) => (
             TurnState::Failed,
@@ -314,25 +316,34 @@ async fn settle(
 }
 
 #[derive(Serialize)]
-pub(super) struct Exchange {
-    user: String,
-    answer: String,
+#[serde(rename_all = "lowercase")]
+pub(super) enum HistoryMessage {
+    User(String),
+    Assistant(String),
 }
 
 // One public conversation across both kinds of turn. A fresh team needs the
 // complete text history. Auto's session already contains everything up to its
 // last answer, so only bridge the dispatches since then, as user/assistant
 // pairs. Never turn an untrusted model answer into developer instructions.
-async fn conversation(log: &ThreadLog, trailing: bool) -> Result<Vec<Exchange>, Error> {
+async fn conversation(log: &ThreadLog, trailing: bool) -> Result<Vec<HistoryMessage>, Error> {
     let query = SqlStatement {
         sql: log.host().dialect().pick(&[
-            "SELECT json_extract(metadata, '$.public_input.payload.text'), json_extract(result, '$.ok.message')
-             FROM log_turns WHERE scope = ?1 AND status = 'completed' AND first_seq > COALESCE(
+            "SELECT status, CAST(first_seq AS TEXT), CAST(last_seq AS TEXT),
+                    json_extract(metadata, '$.public_input.payload.text'), json_extract(result, '$.ok.message'),
+                    json_extract(result, '$.ok.directions')
+             FROM log_turns WHERE scope = ?1 AND (status = 'completed' OR
+                (?2 = 'all' AND status = 'cancelled' AND json_extract(result, '$.steered') = 1))
+             AND first_seq > COALESCE(
                 (SELECT first_seq FROM log_turns WHERE scope = ?1 AND status = 'completed'
                  AND ?2 = 'tail' AND json_extract(metadata, '$.dispatch') IS NULL
                  ORDER BY first_seq DESC LIMIT 1), -1) ORDER BY first_seq",
-            "SELECT metadata::json #>> '{public_input,payload,text}', result::json #>> '{ok,message}'
-             FROM log_turns WHERE scope = $1::text AND status = 'completed' AND first_seq > COALESCE(
+            "SELECT status, first_seq::text, last_seq::text,
+                    metadata::json #>> '{public_input,payload,text}', result::json #>> '{ok,message}',
+                    result::json #>> '{ok,directions}'
+             FROM log_turns WHERE scope = $1::text AND (status = 'completed' OR
+                ($2::text = 'all' AND status = 'cancelled' AND result::json ->> 'steered' = 'true'))
+             AND first_seq > COALESCE(
                 (SELECT first_seq FROM log_turns WHERE scope = $1::text AND status = 'completed'
                  AND $2::text = 'tail' AND metadata::json -> 'dispatch' IS NULL
                  ORDER BY first_seq DESC LIMIT 1), -1) ORDER BY first_seq",
@@ -344,15 +355,38 @@ async fn conversation(log: &ThreadLog, trailing: bool) -> Result<Vec<Exchange>, 
         .run(SqlAccess::Read, "read visible conversation", &[query])
         .await?;
     let mut context = Vec::new();
+    let mut through = 0;
     for row in &rows[0] {
-        let [Some(user), Some(answer)] = row.as_slice() else {
+        let [Some(status), Some(first), last, user, answer, directions] = row.as_slice() else {
             continue;
         };
-        if !user.trim().is_empty() && !answer.trim().is_empty() {
-            context.push(Exchange {
-                user: user.clone(),
-                answer: answer.clone(),
-            });
+        // A folded Auto message is recorded as cancelled + steered. Keep its
+        // public text in order, only inside the turn that actually answered it.
+        if status == "cancelled" {
+            if first.parse::<u64>().is_ok_and(|seq| seq < through)
+                && let Some(text) = user.as_ref().filter(|s| !s.trim().is_empty())
+            {
+                // The answer is always last. Preserve the order of multiple
+                // corrections without creating an answer for each of them.
+                context.insert(context.len() - 1, HistoryMessage::User(text.clone()));
+            }
+            continue;
+        }
+        through = 0;
+        if let (Some(user), Some(answer)) = (user, answer)
+            && !user.trim().is_empty()
+            && !answer.trim().is_empty()
+        {
+            through = last.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+            context.push(HistoryMessage::User(user.clone()));
+            if let Some(raw) = directions {
+                context.extend(
+                    serde_json::from_str::<Vec<String>>(raw)?
+                        .into_iter()
+                        .map(HistoryMessage::User),
+                );
+            }
+            context.push(HistoryMessage::Assistant(answer.clone()));
         }
     }
     Ok(context)
@@ -368,11 +402,9 @@ pub(super) async fn bridge(
     Ok(conversation(&thread.log, true)
         .await?
         .into_iter()
-        .flat_map(|exchange| {
-            [
-                PromptMessage::user(exchange.user),
-                PromptMessage::assistant(exchange.answer),
-            ]
+        .map(|message| match message {
+            HistoryMessage::User(text) => PromptMessage::user(text),
+            HistoryMessage::Assistant(text) => PromptMessage::assistant(text),
         })
         .collect())
 }
@@ -575,7 +607,7 @@ impl<'a> Run<'a> {
         execution: &'a str,
         mode: Mode,
         question: &str,
-        history: Vec<Exchange>,
+        history: Vec<HistoryMessage>,
     ) -> Self {
         Self {
             thread,
