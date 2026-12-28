@@ -157,12 +157,18 @@ pub enum Operation {
         include_turn_tokens: bool,
     },
     Answer(Box<AnswerSubmission>),
+    // Delivered only by the authenticated Brain decision endpoint.
+    AccountDecision {
+        id: String,
+        permit: Option<String>,
+    },
 }
 
 type Waiter = oneshot::Sender<Result<UserInputAnswers, String>>;
 
 enum Message {
     Open(String, Vec<UserInputQuestion>, Waiter),
+    AwaitApproval(String, oneshot::Sender<Option<String>>),
     Api(Operation, oneshot::Sender<Result<Value, ThreadError>>),
     Cancel(String),
     CancelTurn(String, String, oneshot::Sender<Result<(), String>>),
@@ -255,6 +261,7 @@ struct Journal {
     as_of: Option<String>,
     history: History,
     waiters: HashMap<String, Waiter>,
+    approval: Option<(String, oneshot::Sender<Option<String>>)>,
 }
 
 impl Journal {
@@ -394,6 +401,17 @@ impl Journal {
                 .ok_or(ThreadError::NotFound)
         };
         match op {
+            Operation::AccountDecision { id, permit } => {
+                if self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|(waiting, _)| waiting == &id)
+                    && let Some((_, tx)) = self.approval.take()
+                {
+                    let _ = tx.send(permit);
+                }
+                Ok(Value::Null)
+            }
             Operation::List => {
                 let pending: Vec<&Request> = self
                     .history
@@ -735,6 +753,25 @@ fn wake_at(wake: &watch::Sender<u64>, seq: u64) {
 }
 
 impl Questions {
+    /// Reuse the question gate so only one card can ask for a decision.
+    /// Register before publishing, including for an immediate Allow.
+    pub async fn approval(
+        &self,
+    ) -> Result<
+        (
+            tokio::sync::OwnedMutexGuard<()>,
+            crate::account_calls::Review,
+        ),
+        (),
+    > {
+        let gate = self.gate.clone().lock_owned().await;
+        let (tx, review) = crate::account_calls::Review::channel();
+        self.tx
+            .send(Message::AwaitApproval(review.id.clone(), tx))
+            .map_err(|_| ())?;
+        Ok((gate, review))
+    }
+
     pub fn tool(&self, session_id: &str) -> impl Tool {
         QuestionTool {
             session_id: session_id.into(),
@@ -754,6 +791,7 @@ impl Questions {
             as_of,
             history,
             waiters: HashMap::new(),
+            approval: None,
         };
         // A previous process's tool futures cannot consume answers.
         journal
@@ -763,6 +801,9 @@ impl Questions {
         nanocode_executor::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
+                    Message::AwaitApproval(id, reply) => {
+                        journal.approval = Some((id, reply));
+                    }
                     Message::Open(id, questions, reply) => {
                         if reply.is_closed() {
                             continue;

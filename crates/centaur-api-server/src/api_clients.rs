@@ -68,7 +68,7 @@ pub(crate) struct DelegatedUser {
     pub email: String,
     name: Option<String>,
     slack: Option<(String, String)>,
-    expires_at: i64,
+    pub(crate) expires_at: i64,
 }
 
 impl DelegatedUser {

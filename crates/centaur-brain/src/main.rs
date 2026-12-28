@@ -1,5 +1,6 @@
 //! centaur-brain: runs agent loops for harness `nanocode` outside sandboxes.
 
+mod account_calls;
 mod activity_summary;
 mod astra;
 mod blocks;
@@ -135,16 +136,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let sessions = sessions::SessionIds::new(args.database_url.as_deref())?;
     let setup = codemode::Setup::from_env()?;
     tracing::info!(executor = %setup.endpoints.executor_url, "Code Mode executor");
-    let code_mode = std::sync::Arc::new(codemode::CodeMode::new(
-        setup.endpoints,
-        tokio::runtime::Handle::current(),
-    )?);
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let mut code_mode =
+        codemode::CodeMode::new(setup.endpoints, tokio::runtime::Handle::current())?;
+    code_mode.account_host = sessions.account_calls().map(|store| account_calls::Host {
+        store,
+        commands: commands.downgrade(),
+    });
+    let code_mode = std::sync::Arc::new(code_mode);
     let hands = hands::from_env()?;
     match &hands {
         Some(_) => tracing::info!("hand tools are on"),
         None => tracing::info!("hand tools are off"),
     }
-    let (commands, receiver) = mpsc::unbounded_channel();
+
     let activity_events = if allowed.codex
         && let Some(config) = activity_summary::from_env(args.openai_base_url.as_deref())
     {

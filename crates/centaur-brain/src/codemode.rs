@@ -152,6 +152,7 @@ pub fn effects() -> Effects {
         .declare(tools::LOAD, EffectClass::None)
         .declare(tools::EXECUTE, EffectClass::External)
         .declare(crate::user_input::NAME, EffectClass::External)
+        .declare(crate::account_calls::NAME, EffectClass::External)
         .declare("list_agents", EffectClass::None)
         .declare("list_agent_models", EffectClass::None)
         .declare("wait_agent", EffectClass::None)
@@ -200,10 +201,30 @@ pub(super) async fn acquire(
 pub struct CodeMode {
     endpoints: Endpoints,
     client: reqwest::Client,
-    runtime: tokio::runtime::Handle,
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) account_host: Option<crate::account_calls::Host>,
 }
 
 impl CodeMode {
+    pub(crate) async fn approved(&self, raw: &str, permit: &str) -> Result<Value, ()> {
+        let url = format!(
+            "{}{}",
+            self.endpoints.executor_url,
+            centaur_codemode_protocol::ACCOUNT_CALL_PATH
+        );
+        // Build this client separately to disable both redirects and protocol retries.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| ())?;
+        match http::post_json(&client, &SERVICE, &url, permit, &raw, EXEC_TIMEOUT, None).await {
+            Ok(Reply::Ok(value)) => Ok(value),
+            _ => Err(()),
+        }
+    }
+
     pub fn new(
         endpoints: Endpoints,
         runtime: tokio::runtime::Handle,
@@ -217,6 +238,7 @@ impl CodeMode {
             endpoints,
             client,
             runtime,
+            account_host: None,
         })
     }
 
@@ -635,6 +657,7 @@ pub struct Turn {
 /// The thread's running turn, as a tool call sees it.
 #[derive(Clone, Debug)]
 pub struct Running {
+    pub account_approver: Option<Value>,
     pub cancel_requested: bool,
     pub caller: Option<centaur_session_core::TurnCaller>,
     pub request_id: String,
@@ -663,6 +686,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
         Box::pin(async move {
             #[derive(Default, Deserialize)]
             struct Metadata {
+                account_approver: Option<serde_json::Value>,
                 caller: Option<centaur_session_core::TurnCaller>,
                 #[serde(default)]
                 tool_token: Option<TurnToken>,
@@ -682,6 +706,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
             let metadata =
                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
             Ok(Some(Running {
+                account_approver: metadata.account_approver,
                 cancel_requested: record.cancel_requested,
                 request_id: record.request_id,
                 caller: metadata.caller,
@@ -1289,6 +1314,7 @@ pub(crate) mod tests {
         .await;
         let code_mode = code_mode(&server);
         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            account_approver: None,
             cancel_requested: false,
             caller: None,
             request_id: "exe_1".into(),
@@ -1355,6 +1381,7 @@ pub(crate) mod tests {
         for turns in [
             Fixed(None),
             Fixed(Some(Running {
+                account_approver: None,
                 cancel_requested: false,
                 caller: None,
                 request_id: "exe_2".into(),
@@ -1450,6 +1477,7 @@ pub(crate) mod tests {
             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
         );
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            account_approver: None,
             cancel_requested: false,
             caller: None,
             request_id: "exe_1".into(),
