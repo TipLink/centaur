@@ -66,12 +66,17 @@ impl FromStr for TextSearchBackend {
     }
 }
 
-pub async fn connect_and_migrate(database_url: &str, backend: TextSearchBackend) -> Result<PgPool> {
+pub async fn migrate_only(database_url: &str, backend: TextSearchBackend) -> Result<()> {
     let mut migration_connection = PgConnection::connect(database_url)
         .await
         .context("connect migration database")?;
     migrate(&mut migration_connection, backend).await?;
     migration_connection.close().await?;
+    Ok(())
+}
+
+pub async fn connect_and_migrate(database_url: &str, backend: TextSearchBackend) -> Result<PgPool> {
+    migrate_only(database_url, backend).await?;
 
     let options = PgConnectOptions::from_str(database_url).context("parse DATABASE_URL")?;
     PgPoolOptions::new()

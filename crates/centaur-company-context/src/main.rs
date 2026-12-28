@@ -67,6 +67,10 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
+    if let Some(args) = config::MigrateArgs::from_command_line() {
+        return database::migrate_only(&args.database_url, args.text_search).await;
+    }
+
     let config = Arc::new(Config::from_args());
     let metrics = telemetry::init_metrics()?;
     let pool = database::connect_and_migrate(&config.database_url, config.text_search).await?;

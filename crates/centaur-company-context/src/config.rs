@@ -55,6 +55,28 @@ pub const CUSTOM_DOCUMENT_ID_PREFIX: &str = "custom:";
 /// Slack conversation types that can be synchronized.
 pub const SLACK_CONVERSATION_TYPES: [&str; 3] = ["public_channel", "private_channel", "im"];
 
+#[derive(Parser)]
+#[command(
+    bin_name = "centaur-company-context migrate",
+    about = "Apply company context migrations and exit"
+)]
+pub struct MigrateArgs {
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true, value_parser = nonempty)]
+    pub database_url: String,
+    /// Select postgres or paradedb. Must match the database's original backend.
+    #[arg(long, env = "DATABASE_TEXT_SEARCH", value_parser = crate::database::TextSearchBackend::from_str)]
+    pub text_search: crate::database::TextSearchBackend,
+}
+
+impl MigrateArgs {
+    pub fn from_command_line() -> Option<Self> {
+        if std::env::args_os().nth(1)? != "migrate" {
+            return None;
+        }
+        Some(Self::parse_from(std::env::args_os().skip(1)))
+    }
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "centaur-company-context",
@@ -602,6 +624,22 @@ fn embeddings_dimensions(value: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate_needs_only_the_database_and_backend() {
+        let args = MigrateArgs::try_parse_from([
+            "migrate",
+            "--database-url",
+            "postgresql://context",
+            "--text-search",
+            "postgres",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.text_search,
+            crate::database::TextSearchBackend::Postgres
+        );
+    }
 
     fn required_args() -> Vec<&'static str> {
         vec![
