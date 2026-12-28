@@ -121,7 +121,7 @@ fn canonical_public_host(host: &Host<&str>) -> String {
 fn is_api_rs_only(path: &str) -> bool {
     matches!(
         path,
-        "/healthz" | "/readyz" | "/metrics" | "/mcp" | "/oauth/token"
+        "/healthz" | "/readyz" | "/metrics" | "/mcp" | "/oauth/token" | "/api/me/settings"
     ) || path == "/.well-known/oauth-protected-resource"
         || path.starts_with("/.well-known/oauth-protected-resource/")
         || API_RS_PREFIXES
@@ -232,6 +232,7 @@ mod tests {
             "/oauth/token",
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-protected-resource/mcp",
+            "/api/me/settings",
             "/api/session/slack:1",
             "/api/sessions",
             "/api/sandboxes/drain",
@@ -254,6 +255,7 @@ mod tests {
             "/metrics",
             "/mcp",
             "/oauth/token",
+            "/api/me/settings",
             "/api/session/slack:1",
             "/api/sessions",
             "/api/hands/leases/hls_test/touch",
@@ -277,6 +279,9 @@ mod tests {
             "/.well-known/oauth-authorization-server",
             "/assets/oauth-page/oauth.css",
             "/not-a-console-path",
+            "/api/me",
+            "/api/me/settings/other",
+            "/api/me/settings-extra",
         ] {
             assert!(!is_internal_path(path), "{path}");
         }

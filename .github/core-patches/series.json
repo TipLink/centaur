@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "6f3e57498d863144a7f48a68590fb28ebe211745",
+  "result_tree": "ca243411fd29cb119a2a5c47a4495c918d1e8e88",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -467,6 +467,10 @@
     {
       "file": "0117-dispatch-memory.patch",
       "sha256": "d9120509c0dc7106c9253466dabd96c9696a9c15ad2dad6ec65c77819612c1b7"
+    },
+    {
+      "file": "0118-personal-settings-host.patch",
+      "sha256": "ab446f27049f5d98d9861d0fc5e710f18b44ad87b87baf3791bf1aa52cf1dc9f"
     }
   ]
 }
