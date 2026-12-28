@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "2510a6a36b801f97c268b2b5b03c65fe0e853005",
+  "result_tree": "11ec69c9ed2ce164887a0373e3568f2ffe0d0b76",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -447,6 +447,10 @@
     {
       "file": "0112-image-gen-ui-boundary.patch",
       "sha256": "f55ab1550c7b15afa62102ecf38d3f773ae56a860e4a1fb14659fe844fad8802"
+    },
+    {
+      "file": "0113-nanocode-dispatch.patch",
+      "sha256": "7ba9ff840f76ccb99205183d46a16df0a2c5b36ac50a70dd8b2a9f1fe4e9105e"
     }
   ]
 }
