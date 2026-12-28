@@ -4,6 +4,9 @@
 //! of this runs on one dedicated thread and the HTTP server talks to it through
 //! executor-agnostic channels.
 
+mod dispatch;
+
+use centaur_session_core::dispatch::{Dispatch, Receipt};
 use std::{
     collections::HashMap,
     future::Future,
@@ -193,6 +196,13 @@ pub struct ThreadRef {
 
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
+    Dispatch {
+        thread: ThreadRef,
+        request_id: String,
+        client_id: String,
+        command: Dispatch,
+        reply: oneshot::Sender<Result<Receipt, ThreadError>>,
+    },
     Submit {
         thread: ThreadRef,
         request_id: String,
@@ -514,6 +524,7 @@ impl Drop for OpeningEntry<'_> {
 
 /// Next action for [`Thread::drive`] after inspecting pending turns.
 enum NextTurn {
+    Dispatch(String),
     Idle,
     Resume,
     Run(String),
@@ -579,6 +590,11 @@ impl ActiveSession {
     }
 }
 
+struct Active {
+    session: Arc<ActiveSession>,
+    dispatch: Option<dispatch::Handle>,
+}
+
 /// One Centaur thread: a durable [`ThreadLog`] and its active nanocode session.
 struct Thread {
     questions: user_input::Questions,
@@ -591,7 +607,7 @@ struct Thread {
     last_forwarded_seq: Arc<AtomicU64>,
     driving: AtomicBool,
     capture_transcripts: bool,
-    active: Mutex<Arc<ActiveSession>>,
+    active: Mutex<Active>,
     /// Settings of the most recently accepted non-steer turn (used as fail-open
     /// defaults when a subsequent turn omits `model` / `reasoning`).
     latest_settings: Mutex<(ModelSelection, InitialSettings)>,
@@ -599,19 +615,17 @@ struct Thread {
 
 impl Thread {
     fn active_session(&self) -> Arc<ActiveSession> {
-        Arc::clone(
-            &self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        Arc::clone(&self.live().session)
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, Active> {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set_active_session(&self, session: Arc<ActiveSession>) {
-        *self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+        self.live().session = session;
     }
 
     fn latest_settings(&self) -> (ModelSelection, InitialSettings) {
@@ -632,6 +646,18 @@ impl Thread {
 impl Brain {
     async fn handle(self: Arc<Self>, command: Command) {
         match command {
+            Command::Dispatch {
+                thread,
+                request_id,
+                client_id,
+                command,
+                reply,
+            } => {
+                let result = self
+                    .dispatch_command(&thread, request_id, client_id, command)
+                    .await;
+                let _ = reply.send(result);
+            }
             Command::Submit {
                 thread,
                 request_id,
@@ -1034,7 +1060,10 @@ impl Brain {
             last_forwarded_seq,
             driving: AtomicBool::new(false),
             capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
-            active: Mutex::new(Arc::new(active)),
+            active: Mutex::new(Active {
+                session: Arc::new(active),
+                dispatch: None,
+            }),
             latest_settings: Mutex::new((latest_model, latest_initial)),
         }))
     }
@@ -1251,7 +1280,8 @@ impl Brain {
     /// Fails open to the active session if applying the change fails.
     async fn prepare_next_turn(&self, thread: &Thread) -> NextTurn {
         let Ok(pending) = thread.log.pending().await else {
-            return NextTurn::Resume;
+            // Never hand an unidentified dispatch to the ordinary tool-enabled inbox.
+            return NextTurn::Idle;
         };
         if pending.is_empty() {
             let active = thread.active_session();
@@ -1265,13 +1295,16 @@ impl Brain {
             }
             return NextTurn::Idle;
         }
-        if pending
+        let next = pending
             .iter()
-            .any(|record| record.state == TurnState::Running)
-        {
+            .find(|record| record.state == TurnState::Running)
+            .unwrap_or(&pending[0]);
+        if dispatch::is_dispatch(next.metadata.get()) {
+            return NextTurn::Dispatch(next.request_id.clone());
+        }
+        if next.state == TurnState::Running {
             return NextTurn::Resume;
         }
-        let next = &pending[0];
         let next_id = next.request_id.clone();
         let Some((target_model, target_initial)) = turn_session_settings(next.metadata.get())
         else {
@@ -1299,7 +1332,22 @@ impl Brain {
         }
         let active_initial = active.initial_settings();
         let questions_enabled = user_input::requester(next.metadata.get()).is_some();
-        if target_model == active.model && active.questions_enabled == questions_enabled {
+        let bridge = match dispatch::bridge(thread).await {
+            Ok(messages) => messages,
+            Err(error) => {
+                warn!(%error, "could not load recent dispatch answers");
+                return Self::fail_unconfigured(
+                    thread,
+                    &next_id,
+                    "could not load conversation history",
+                )
+                .await;
+            }
+        };
+        if bridge.is_empty()
+            && target_model == active.model
+            && active.questions_enabled == questions_enabled
+        {
             if target_initial.thinking != active_initial.thinking {
                 match active
                     .inbox
@@ -1354,30 +1402,23 @@ impl Brain {
                 thread,
                 &active,
                 &next_id,
-                &target_model,
-                target_initial,
+                (&target_model, target_initial),
                 questions_enabled,
+                &bridge,
             )
             .await
         {
-            if questions_enabled != active.questions_enabled
+            if !bridge.is_empty()
+                || questions_enabled != active.questions_enabled
                 || self.allowed.check(&target_model).is_err()
             {
                 // Never run a denied queued model on the previous session.
-                let fields = Map::from_iter([(
-                    "error".into(),
-                    json!("could not configure this turn's model or question tool"),
-                )]);
-                match thread
-                    .log
-                    .finish(&next_id, TurnState::Failed, &fields)
-                    .await
-                {
-                    Ok(Some((_, event))) => thread.wake(event.seq),
-                    Ok(None) => {}
-                    Err(failure) => warn!(%failure, "could not finish unconfigured turn"),
-                }
-                return NextTurn::Idle;
+                return Self::fail_unconfigured(
+                    thread,
+                    &next_id,
+                    "could not configure this turn's model or question tool",
+                )
+                .await;
             }
             warn!(
                 session_id = %thread.session_id,
@@ -1390,14 +1431,24 @@ impl Brain {
         NextTurn::Run(next_id)
     }
 
+    async fn fail_unconfigured(thread: &Thread, id: &str, message: &str) -> NextTurn {
+        let fields = Map::from_iter([("error".into(), json!(message))]);
+        match thread.log.finish(id, TurnState::Failed, &fields).await {
+            Ok(Some((_, event))) => thread.wake(event.seq),
+            Ok(None) => {}
+            Err(failure) => warn!(%failure, "could not finish unconfigured turn"),
+        }
+        NextTurn::Idle
+    }
+
     async fn switch_session(
         &self,
         thread: &Thread,
         active: &ActiveSession,
         request_id: &str,
-        target_model: &ModelSelection,
-        target_initial: InitialSettings,
+        (target_model, target_initial): (&ModelSelection, InitialSettings),
         questions_enabled: bool,
+        bridge: &[nanocode_types_core::PromptMessage],
     ) -> Result<(), Error> {
         let sql = self.storage.sql.as_ref();
         // Nanocode checkpoints retain tool definitions. A capability change
@@ -1407,7 +1458,8 @@ impl Brain {
             None
         } else {
             let _ = active.inbox.agent().flush().await;
-            let transcript = active.inbox.agent().transcript().await?;
+            let mut transcript = active.inbox.agent().transcript().await?;
+            transcript.extend_from_slice(bridge);
             let parent_lineage = match load_record(sql, &active.session_id).await? {
                 Some(parent) => parent.lineage,
                 None => Lineage::root(&active.session_id),
@@ -1778,6 +1830,11 @@ impl Thread {
             info!(api_client_id = %id, request_id = %turn.request_id, "API client requested interrupt");
         }
         let running = turn.request_id;
+        let dispatch = self.live().dispatch.clone();
+        if let Some(handle) = dispatch.filter(|h| h.request_id == running) {
+            handle.stop().await?;
+            return Ok(Some(running));
+        }
         self.questions
             .cancel_turn(&running, "turn interrupted")
             .await
@@ -1888,6 +1945,13 @@ impl Thread {
             loop {
                 let target = match brain.prepare_next_turn(&thread).await {
                     NextTurn::Idle => break,
+                    NextTurn::Dispatch(id) => {
+                        if let Err(error) = brain.drive_dispatch(&thread, &id).await {
+                            warn!(%error, "could not finish dispatch");
+                            break;
+                        }
+                        continue;
+                    }
                     NextTurn::Resume => None,
                     NextTurn::Run(id) => Some(id),
                 };

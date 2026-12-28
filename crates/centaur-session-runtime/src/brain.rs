@@ -21,6 +21,7 @@ use bytes::Bytes;
 use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_session_core::{
     SessionEvent, ThreadKey,
+    dispatch::{DispatchRequest, Mode, Receipt},
     user_input::{SessionUserInputRequest, UserInputAnswers},
 };
 use eventsource_stream::{Event as SseFrame, Eventsource};
@@ -233,6 +234,34 @@ impl BrainClient {
         let response = request.send().await?;
         let response = ensure_success(response, "submit turn").await?;
         Ok(response.json().await?)
+    }
+
+    pub(super) async fn dispatch_modes(&self, key: &ThreadKey) -> Result<Vec<Mode>, BrainError> {
+        let response = self
+            .control
+            .get(self.thread_url(key, "dispatch"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header(key)?)
+            .send()
+            .await?;
+        Ok(ensure_success(response, "dispatch modes")
+            .await?
+            .json()
+            .await?)
+    }
+
+    pub(super) async fn dispatch(
+        &self,
+        key: &ThreadKey,
+        request: &DispatchRequest,
+    ) -> Result<Receipt, BrainError> {
+        let response = self
+            .control
+            .post(self.thread_url(key, "dispatch"))
+            .header(reqwest::header::AUTHORIZATION, self.auth_header(key)?)
+            .json(request)
+            .send()
+            .await?;
+        Ok(ensure_success(response, "dispatch").await?.json().await?)
     }
 
     async fn user_input_request<T: serde::de::DeserializeOwned>(

@@ -209,6 +209,19 @@ impl Fixture {
         };
         let fake = Router::new()
             .route("/v1/threads/{key}", get(async || Json(json!({}))))
+            .route("/v1/threads/{key}/dispatch",get(async || Json(json!(["compare","swarm"])))
+                .post({
+                    let brain = brain.clone();
+                    async move |Json(body): Json<Value>| {
+                        let receipt=match body["command"]["op"].as_str() {
+                            Some("start") => json!({"op":"start","mode":body["command"]["mode"],"execution_id":body["request_id"]}),
+                            _=>json!({"op":"steer","execution_id":body["request_id"],"recipients":[
+                                {"node_id":body["command"]["node_id"],"status":"admitted"}]}),
+                        };
+                        brain.lock().unwrap().push(("dispatch".to_owned(),body));
+                        Json(receipt)
+                    }
+                }))
             .route(
                 "/v1/threads/{key}/turns",
                 record(
@@ -1062,5 +1075,76 @@ async fn settings_require_a_client_and_person_pair() {
         !f.issuer
             .assertions(&f.client.0)
             .settings_allowed(&f.client.0, &f.ada.principal)
+    );
+}
+
+#[tokio::test]
+async fn dispatch_uses_only_the_attached_machine_session_and_a_dedicated_command() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (client, token) = &f.machine;
+    let catalog = "/api/sessions/dispatch";
+    assert_eq!(
+        f.send(catalog, token, &[], None, OK).await,
+        json!(["compare", "swarm"])
+    );
+    f.as_person(&f.ada, catalog, None, FORBIDDEN).await;
+    let start = json!({"op":"start","speaker_id":"member","client_message_id":"first",
+        "text":"Decide from the supplied facts","mode":"swarm"});
+    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
+    let native = format!("/api/session/api:{client}:s:room");
+    let path = format!("{native}/dispatch");
+    f.send(&native, token, &[], Some(&create), OK).await;
+    for other in [f.slack("/dispatch"), f.native("s:other", "/dispatch")] {
+        f.send(&other, token, &[], Some(&start), FORBIDDEN).await;
+    }
+    let personal = f.native("s:private", "");
+    f.as_person(
+        &f.ada,
+        &personal,
+        Some(&json!({"harness_type":"nanocode"})),
+        OK,
+    )
+    .await;
+    f.as_person(
+        &f.ada,
+        &format!("{personal}/dispatch"),
+        Some(&start),
+        FORBIDDEN,
+    )
+    .await;
+    let mut invalid = start.clone();
+    invalid["speaker_id"] = json!("");
+    f.send(&path, token, &[], Some(&invalid), StatusCode::BAD_REQUEST)
+        .await;
+    assert!(
+        !f.brain
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "dispatch")
+    );
+    let receipt = f.send(&path, token, &[], Some(&start), OK).await;
+    assert_eq!(receipt["mode"], "swarm");
+    let forwarded = f.last_brain_call("dispatch");
+    assert_eq!(forwarded["client_id"], json!(client));
+    assert_eq!(forwarded["command"], start);
+    assert_eq!(forwarded["request_id"], receipt["execution_id"]);
+    assert_eq!(f.send(&path, token, &[], Some(&start), OK).await, receipt);
+    let steer = json!({"op":"steer","speaker_id":"member","text":"Consider cost","node_id":"one",
+        "execution_id":receipt["execution_id"],"client_message_id":"second"});
+    let ack = f.send(&path, token, &[], Some(&steer), OK).await;
+    assert_eq!(ack["recipients"][0]["node_id"], "one");
+    assert_eq!(ack["execution_id"], receipt["execution_id"]);
+    let forwarded = f.last_brain_call("dispatch");
+    assert_eq!(forwarded["command"], steer);
+    assert!(forwarded["tool_token"].is_null());
+    assert!(
+        !f.brain
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == "turns")
     );
 }

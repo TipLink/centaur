@@ -356,7 +356,7 @@ fn arguments(raw: &Value) -> Value {
 }
 
 /// The text of a nanocode tool result: plain text, or content items.
-fn result_text(result: &Value) -> String {
+pub(crate) fn result_text(result: &Value) -> String {
     match result {
         Value::String(text) => text.clone(),
         Value::Array(items) => items
