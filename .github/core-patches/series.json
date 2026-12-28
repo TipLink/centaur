@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "b507e5fcf703de93ef0381f872af53e5d6ea60f3",
+  "result_tree": "7e6a500a5a1db69252d6155f956f2c2280c45f66",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -451,6 +451,10 @@
     {
       "file": "0113-nanocode-dispatch.patch",
       "sha256": "12f577c0147f986406dbba6cdfbc9d4023d5c6c96b5634cacd4f3b8623c76a6d"
+    },
+    {
+      "file": "0114-speaker-steering-tests.patch",
+      "sha256": "16ba842f4827f3b775c73ae44a6fc0188af78536a993ba4a907f4c25c0733424"
     }
   ]
 }
