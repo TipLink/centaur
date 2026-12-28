@@ -49,7 +49,7 @@ export interface ScheduledTaskInput {
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
-  /** Blank runs Nanocode where it serves the delivery channel, else the deployment's default. */
+  /** Blank selects Nanocode for eligible channels. Unlisted channels use the deployment default unless it is Nanocode, then Claude Code. */
   harness: HarnessType | "";
   /** Blank runs the harness's default model. */
   model: string;

@@ -248,6 +248,23 @@ impl AppState {
         self.initialized().is_some()
     }
 
+    /// Share the existing shutdown window between execution handoff and
+    /// workflow draining. Handlers keep their claims while they finish.
+    pub async fn handoff_running_work(&self, timeout: Duration) {
+        let Some(state) = self.initialized() else {
+            return;
+        };
+        tokio::join!(state.runtime.handoff_owned_executions(timeout), async {
+            if let Some(workflows) = state.workflows
+                && tokio::time::timeout(timeout, workflows.drain())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("workflow handlers still running at shutdown deadline");
+            }
+        });
+    }
+
     /// The session runtime, if initialization completed. Unlike the private
     /// request-path accessor this does not error while starting; the
     /// shutdown path uses it to skip the execution handoff when the runtime

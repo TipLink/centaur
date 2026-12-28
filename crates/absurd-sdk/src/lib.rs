@@ -411,8 +411,16 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub async fn close(self) -> Result<()> {
+    /// Stop taking new batches and wait for claimed tasks. Cancelling the
+    /// wait leaves shutdown requested and running handlers intact.
+    pub async fn drain(&self) {
         let _ = self.shutdown.send(true);
+        // worker_loop owns the only receiver until its JoinSet is drained.
+        self.shutdown.closed().await;
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.drain().await;
         self.join.await?
     }
 }
@@ -2503,6 +2511,85 @@ mod tests {
         assert_eq!(retry_snapshot.result::<Value>()?, Some(json!({"ok": true})));
         assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integration_drain_finishes_a_claim_and_leaves_the_next_for_a_peer() -> Result<()> {
+        let Some(pool) = optional_test_pool().await? else {
+            return Ok(());
+        };
+        let client = Client::from_pool_with_options(
+            pool,
+            ClientOptions {
+                queue_name: unique_queue("rust_drain"),
+                ..ClientOptions::default()
+            },
+        )?;
+        client.create_queue(None, Default::default()).await?;
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        client.register_task("in_flight", {
+            let started = started.clone();
+            let finish = finish.clone();
+            move |_params: Value, _ctx| {
+                let started = started.clone();
+                let finish = finish.clone();
+                async move {
+                    started.notify_one();
+                    finish.notified().await;
+                    Ok(json!(true))
+                }
+            }
+        })?;
+        client.register_task(
+            "next",
+            |_params: Value, _ctx| async move { Ok(json!(true)) },
+        )?;
+        let first = client
+            .spawn("in_flight", json!({}), Default::default())
+            .await?;
+        let options = || WorkerOptions {
+            concurrency: 1,
+            poll_interval: Duration::from_millis(25),
+            ..WorkerOptions::default()
+        };
+        let worker = client.start_worker(options());
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let next = client.spawn("next", json!({}), Default::default()).await?;
+        {
+            let draining = worker.drain();
+            tokio::pin!(draining);
+            // Start draining before allowing the running handler to settle.
+            tokio::select! {
+                biased;
+                _ = &mut draining => panic!("drain returned while the handler was running"),
+                _ = std::future::ready(()) => {}
+            }
+            finish.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), draining)
+                .await
+                .unwrap();
+        }
+        worker.close().await?;
+        for (task, expected) in [
+            (first, TaskResultState::Completed),
+            (next.clone(), TaskResultState::Pending),
+        ] {
+            let result = client
+                .fetch_task_result(&task.task_id, None)
+                .await?
+                .unwrap();
+            assert_eq!(result.state(), expected);
+        }
+        let peer = client.start_worker(options());
+        let outcome = client
+            .await_task_result(&next.task_id, None, Some(Duration::from_secs(2)))
+            .await?;
+        assert_eq!(outcome.state(), TaskResultState::Completed);
+        peer.close().await?;
         Ok(())
     }
 

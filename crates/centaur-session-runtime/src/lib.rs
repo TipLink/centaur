@@ -8461,6 +8461,11 @@ fn proxy_labels_from_session_metadata(
     {
         labels.insert("centaur.slack_channel_id".to_owned(), channel_id.to_owned());
     }
+    // Proxy tokens do not carry a thread key. Preserve workflow origin on the
+    // server-assigned proxy without forwarding the key or accepting a client label.
+    if thread_key.as_str().starts_with("wf:") {
+        labels.insert("centaur.workflow".to_owned(), "true".to_owned());
+    }
     if thread_key.is_slack_dm()
         && !thread_key.as_str().starts_with("slack:bot:")
         && metadata.get("api_client_id").is_none()
@@ -11756,6 +11761,21 @@ mod tests {
 
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["text"], "hi");
+    }
+
+    #[test]
+    fn workflow_proxy_labels_come_from_the_thread_only() {
+        let workflow = ThreadKey::parse("wf:demo:agent:console_workflow").unwrap();
+        let ordinary = ThreadKey::parse("cli:demo").unwrap();
+        let labels =
+            proxy_labels_from_session_metadata(&workflow, &json!({"centaur.workflow":"false"}));
+        assert_eq!(
+            labels.get("centaur.workflow").map(String::as_str),
+            Some("true")
+        );
+        let labels =
+            proxy_labels_from_session_metadata(&ordinary, &json!({"centaur.workflow":"true"}));
+        assert!(!labels.contains_key("centaur.workflow"));
     }
 
     #[test]

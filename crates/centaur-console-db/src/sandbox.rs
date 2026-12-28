@@ -31,6 +31,11 @@ impl ConsoleProxy {
             == Some(Self::MCP_CODEMODE_WORKLOAD_VALUE)
     }
 
+    /// Whether this proxy belongs to a workflow session.
+    pub fn is_workflow(&self) -> bool {
+        self.labels.get("centaur.workflow").and_then(Value::as_str) == Some("true")
+    }
+
     /// Whether this proxy was registered for a default-bot Slack DM turn.
     pub fn is_slack_dm(&self) -> bool {
         self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")

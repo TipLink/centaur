@@ -75,7 +75,11 @@ pub(crate) async fn start_run(
     request: RunRequest,
 ) -> Result<String, StartError> {
     let served = std::env::var("BRAIN_ALLOWED_SLACK_CHANNELS").ok();
-    let harness_type = run_harness(&request.input, served.as_deref())?;
+    let harness_type = run_harness(
+        &request.input,
+        served.as_deref(),
+        workflows.default_harness(),
+    )?;
     workflows
         .create_run(CreateWorkflowRunRequest {
             workflow_name: request.workflow_name.to_owned(),
@@ -103,14 +107,25 @@ pub(crate) async fn start_run(
 /// too. Brain checks a Slack thread's channel against that list, but a scheduled
 /// run's thread names no channel. So the delivery channel is checked here: a
 /// task runs on Brain only where Brain also serves Slack.
-fn run_harness(input: &Value, served: Option<&str>) -> Result<Option<HarnessType>, StartError> {
+fn run_harness(
+    input: &Value,
+    served: Option<&str>,
+    default: &HarnessType,
+) -> Result<Option<HarnessType>, StartError> {
     let Some(served) = served else {
         return Ok(None);
     };
     let lists = |wanted: &str| served.split(',').any(|entry| entry.trim() == wanted);
-    let on_brain = lists("wf:console_workflow") && input["channel"].as_str().is_some_and(lists);
+    let on_brain = lists("wf:console_workflow")
+        && input["channel"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(['C', 'D', 'G']) && lists(id));
     match input["harness"].as_str() {
-        None => Ok(on_brain.then_some(HarnessType::Nanocode)),
+        None if on_brain => Ok(Some(HarnessType::Nanocode)),
+        // The workflow host fills in a missing harness. Keep unlisted channels
+        // on the sandbox path even if the deployment switches to Brain.
+        None if *default == HarnessType::Nanocode => Ok(Some(HarnessType::ClaudeCode)),
+        None => Ok(None),
         Some("nanocode") if !on_brain => Err(StartError {
             retryable: false,
             message: "Nanocode is not available for this delivery channel".to_owned(),
@@ -263,7 +278,7 @@ mod tests {
         if let Some(harness) = harness {
             input["harness"] = json!(harness);
         }
-        run_harness(&input, served).map_err(|error| {
+        run_harness(&input, served, &HarnessType::ClaudeCode).map_err(|error| {
             assert!(!error.retryable);
             error.message
         })
@@ -282,6 +297,34 @@ mod tests {
         for served in [Some("C0BRAIN"), Some(""), None] {
             assert_eq!(harness("C0BRAIN", None, served), Ok(None), "{served:?}");
         }
+    }
+
+    #[test]
+    fn unlisted_channels_cannot_inherit_a_brain_default() {
+        for channel in ["C0OTHER", "", "wf:console_workflow", "api:acl_a:"] {
+            let input = json!({"channel":channel});
+            let selected = run_harness(&input, SERVED, &HarnessType::Nanocode)
+                .unwrap()
+                .unwrap_or(HarnessType::Nanocode);
+            assert_eq!(selected, HarnessType::ClaudeCode, "{channel}");
+            assert_eq!(
+                run_harness(&input, SERVED, &HarnessType::Codex).unwrap(),
+                None
+            );
+        }
+        let listed = json!({"channel":"C0BRAIN"});
+        assert_eq!(
+            run_harness(&listed, SERVED, &HarnessType::Nanocode).unwrap(),
+            Some(HarnessType::Nanocode)
+        );
+        assert_eq!(
+            run_harness(&listed, Some(""), &HarnessType::Nanocode).unwrap(),
+            Some(HarnessType::ClaudeCode)
+        );
+        assert_eq!(
+            run_harness(&listed, None, &HarnessType::Nanocode).unwrap(),
+            None
+        );
     }
 
     #[test]

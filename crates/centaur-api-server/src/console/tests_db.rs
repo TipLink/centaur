@@ -2095,6 +2095,68 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
 }
 
 #[tokio::test]
+async fn workflow_sandboxes_cannot_manage_their_authors_schedules() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&f);
+    let (user, _) = f.user("author", "active", false).await;
+    let principal = f.principal("user", Some("T12345678"), user).await;
+    let (proxy, name) = f.proxy(principal).await;
+    let claims = sandbox_claims(
+        &oid("prx", proxy),
+        &name,
+        &oid("prn", principal),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
+    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &claims));
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO scheduled_tasks (name, prompt, author_id, delivery_channel, cron_expression, timezone, enabled, created_at, updated_at)
+         VALUES ($1, 'original', $2, 'C12345678', '0 9 * * *', 'UTC', false, now(), now()) RETURNING id",
+    )
+    .bind(unique()).bind(user).fetch_one(&f.pool).await.unwrap();
+    let tasks = "/api/v1/sandbox/scheduled_tasks";
+    let path = format!("{tasks}/{}", oid("tsk", id));
+    assert_eq!(
+        call(&app, Method::GET, &path, &auth, None).await.0,
+        StatusCode::OK
+    );
+    // A proxy token has no signed thread key. Console checks the live binding.
+    sqlx::query("UPDATE proxies SET labels = $1 WHERE id = $2")
+        .bind(json!({"centaur.workflow":"true"}))
+        .bind(proxy)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let run = format!("{path}/run");
+    for (method, url, data) in [
+        (Method::GET, tasks, None),
+        (Method::GET, path.as_str(), None),
+        (
+            Method::POST,
+            tasks,
+            Some(
+                json!({"data":{"name":"from a workflow","prompt":"test","enabled":false,"cron_expression":"0 9 * * *","delivery_channel":"C12345678"}}),
+            ),
+        ),
+        (
+            Method::PATCH,
+            &path,
+            Some(json!({"data":{"prompt":"changed"}})),
+        ),
+        (Method::POST, &run, None),
+        (Method::DELETE, &path, None),
+    ] {
+        let (status, reply) = call(&app, method.clone(), url, &auth, data).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {url}");
+        assert_eq!(
+            reply["error"]["message"],
+            "sandbox request is not allowed to manage scheduled tasks"
+        );
+    }
+}
+
+#[tokio::test]
 async fn sandbox_write_guards_preserve_operator_access_and_scope_task_creation() {
     let Some(fixture) = Fixture::new().await else {
         return;

@@ -1,0 +1,85 @@
+diff --git a/crates/centaur-sandbox-agent-k8s/src/lib.rs b/crates/centaur-sandbox-agent-k8s/src/lib.rs
+index 26a767d450dc6cb979e38b0728393678236b2cea..c3e8c500bbf116f8ab29e0228bfcb3f134c02e78 100644
+--- a/crates/centaur-sandbox-agent-k8s/src/lib.rs
++++ b/crates/centaur-sandbox-agent-k8s/src/lib.rs
+@@ -1208,6 +1208,21 @@ fn build_agent_sandbox(
+         // Ready condition -- and therefore `SandboxStatus::Running` -- means the
+         // process is accepting requests.
+         container["readinessProbe"] = codemode_readiness_probe();
++    } else if config.iron_proxy.is_some()
++        && spec.labels.get(COMPONENT_LABEL).map(String::as_str) == Some(WORKFLOW_RUN_COMPONENT)
++    {
++        // Proxy acknowledgement uses the management port on the proxy pod.
++        // Before attaching the workflow, also require its own DNS and TCP
++        // path to the proxy Service. Readiness failures never restart a job.
++        container["readinessProbe"] = json!({
++            "exec": {
++                "command": [
++                    "python3", "-I", "-S", "-c",
++                    "import os, socket; socket.create_connection((os.environ['FIREWALL_HOST'], int(os.environ['FIREWALL_PROXY_PORT']))).close()"
++                ]
++            },
++            "periodSeconds": 2,
++        });
+     }
+     // The template, configured passthrough, and per-run fallback can all supply a
+     // literal DATABASE_URL. Apply the trusted backend selector at the final CR boundary.
+@@ -1736,6 +1751,58 @@ mod tests {
+         assert_eq!(params.max_stdout_buf_size, Some(ATTACH_STREAM_BUF_SIZE));
+     }
+ 
++    #[test]
++    fn proxied_workflow_waits_for_its_own_service_connection() {
++        use std::io::Read;
++        use std::net::TcpListener;
++        use std::process::Command;
++
++        let base = AgentSandboxConfig::new("test", test_iron_control_settings());
++        let proxy =
++            base.clone()
++                .iron_proxy(IronProxyConfig::new("proxy:test", "ca-cert", "ca-key"));
++        let spec = SandboxSpec::new("workflow-host");
++        let probe = |spec: &SandboxSpec, config: &AgentSandboxConfig| {
++            let cr = build_agent_sandbox(&SandboxId::new("test-workflow"), spec, config).unwrap();
++            cr.spec.pod_template.spec.containers[0]
++                .readiness_probe
++                .clone()
++        };
++        assert!(probe(&spec, &proxy).is_none());
++        let workflow = spec.label(COMPONENT_LABEL, WORKFLOW_RUN_COMPONENT);
++        assert!(probe(&workflow, &base).is_none());
++        let command = probe(&workflow, &proxy)
++            .expect("workflow must wait for proxy connectivity")
++            .exec
++            .unwrap()
++            .command
++            .unwrap();
++
++        // Run the exact in-container command. An open socket is enough. No
++        // external request or authentication material should cross the wire.
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let port = listener.local_addr().unwrap().port().to_string();
++        let check = |port: &str| {
++            Command::new(&command[0])
++                .args(&command[1..])
++                .env_clear()
++                .env("PATH", std::env::var_os("PATH").unwrap())
++                .env("FIREWALL_HOST", "127.0.0.1")
++                .env("FIREWALL_PROXY_PORT", port)
++                .output()
++                .unwrap()
++                .status
++                .success()
++        };
++        assert!(!check("invalid"));
++        assert!(check(&port));
++        listener.set_nonblocking(true).unwrap();
++        let (mut connection, _) = listener.accept().unwrap();
++        assert_eq!(connection.read(&mut [0]).unwrap(), 0);
++        drop(listener);
++        assert!(!check(&port));
++    }
++
+     #[test]
+     fn workflow_cr_serializes_only_the_database_secret_selector() {
+         let spec = SandboxSpec::new("workflow-host")

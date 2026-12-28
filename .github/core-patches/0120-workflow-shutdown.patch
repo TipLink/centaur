@@ -1,0 +1,193 @@
+diff --git a/crates/absurd-sdk/src/lib.rs b/crates/absurd-sdk/src/lib.rs
+index 33fe613d5877f2201cddc67ad0059d377af57762..77186f2cc54f97fd226dcaae720889efbb6a8e7e 100644
+--- a/crates/absurd-sdk/src/lib.rs
++++ b/crates/absurd-sdk/src/lib.rs
+@@ -411,8 +411,16 @@ pub struct Worker {
+ }
+ 
+ impl Worker {
+-    pub async fn close(self) -> Result<()> {
++    /// Stop taking new batches and wait for claimed tasks. Cancelling the
++    /// wait leaves shutdown requested and running handlers intact.
++    pub async fn drain(&self) {
+         let _ = self.shutdown.send(true);
++        // worker_loop owns the only receiver until its JoinSet is drained.
++        self.shutdown.closed().await;
++    }
++
++    pub async fn close(self) -> Result<()> {
++        self.drain().await;
+         self.join.await?
+     }
+ }
+@@ -2506,6 +2514,85 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn integration_drain_finishes_a_claim_and_leaves_the_next_for_a_peer() -> Result<()> {
++        let Some(pool) = optional_test_pool().await? else {
++            return Ok(());
++        };
++        let client = Client::from_pool_with_options(
++            pool,
++            ClientOptions {
++                queue_name: unique_queue("rust_drain"),
++                ..ClientOptions::default()
++            },
++        )?;
++        client.create_queue(None, Default::default()).await?;
++        let started = Arc::new(Notify::new());
++        let finish = Arc::new(Notify::new());
++        client.register_task("in_flight", {
++            let started = started.clone();
++            let finish = finish.clone();
++            move |_params: Value, _ctx| {
++                let started = started.clone();
++                let finish = finish.clone();
++                async move {
++                    started.notify_one();
++                    finish.notified().await;
++                    Ok(json!(true))
++                }
++            }
++        })?;
++        client.register_task(
++            "next",
++            |_params: Value, _ctx| async move { Ok(json!(true)) },
++        )?;
++        let first = client
++            .spawn("in_flight", json!({}), Default::default())
++            .await?;
++        let options = || WorkerOptions {
++            concurrency: 1,
++            poll_interval: Duration::from_millis(25),
++            ..WorkerOptions::default()
++        };
++        let worker = client.start_worker(options());
++        tokio::time::timeout(Duration::from_secs(2), started.notified())
++            .await
++            .unwrap();
++        let next = client.spawn("next", json!({}), Default::default()).await?;
++        {
++            let draining = worker.drain();
++            tokio::pin!(draining);
++            // Start draining before allowing the running handler to settle.
++            tokio::select! {
++                biased;
++                _ = &mut draining => panic!("drain returned while the handler was running"),
++                _ = std::future::ready(()) => {}
++            }
++            finish.notify_one();
++            tokio::time::timeout(Duration::from_secs(2), draining)
++                .await
++                .unwrap();
++        }
++        worker.close().await?;
++        for (task, expected) in [
++            (first, TaskResultState::Completed),
++            (next.clone(), TaskResultState::Pending),
++        ] {
++            let result = client
++                .fetch_task_result(&task.task_id, None)
++                .await?
++                .unwrap();
++            assert_eq!(result.state(), expected);
++        }
++        let peer = client.start_worker(options());
++        let outcome = client
++            .await_task_result(&next.task_id, None, Some(Duration::from_secs(2)))
++            .await?;
++        assert_eq!(outcome.state(), TaskResultState::Completed);
++        peer.close().await?;
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn integration_cancelled_running_task_releases_worker_permit_when_database_url_is_set(
+     ) -> Result<()> {
+diff --git a/crates/centaur-api-server/src/main.rs b/crates/centaur-api-server/src/main.rs
+index cfbced4393b906fc093bb92a521bd5bebc4e0aab..0e6d20bfc05c48974961a05c41cee12518d8d3b0 100644
+--- a/crates/centaur-api-server/src/main.rs
++++ b/crates/centaur-api-server/src/main.rs
+@@ -70,9 +70,7 @@ async fn main() -> Result<(), ServerError> {
+                 // Hand off before axum starts draining connections: open SSE
+                 // streams can keep the server future alive until SIGKILL, and
+                 // the lease release must not be lost to that.
+-                if let Some(runtime) = shutdown_state.session_runtime() {
+-                    runtime.handoff_owned_executions(drain_timeout).await;
+-                }
++                shutdown_state.handoff_running_work(drain_timeout).await;
+             })
+             .await
+     });
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index fe06c3a58b6734adf132c3bda34f93a5bad89597..1edcd505586a21fae0ff724b816364adf54df632 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -248,6 +248,23 @@ impl AppState {
+         self.initialized().is_some()
+     }
+ 
++    /// Share the existing shutdown window between execution handoff and
++    /// workflow draining. Handlers keep their claims while they finish.
++    pub async fn handoff_running_work(&self, timeout: Duration) {
++        let Some(state) = self.initialized() else {
++            return;
++        };
++        tokio::join!(state.runtime.handoff_owned_executions(timeout), async {
++            if let Some(workflows) = state.workflows
++                && tokio::time::timeout(timeout, workflows.drain())
++                    .await
++                    .is_err()
++            {
++                tracing::warn!("workflow handlers still running at shutdown deadline");
++            }
++        });
++    }
++
+     /// The session runtime, if initialization completed. Unlike the private
+     /// request-path accessor this does not error while starting; the
+     /// shutdown path uses it to skip the execution handoff when the runtime
+diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
+index e83b928f3916d8fdc44128d15ed4e11c9aee349b..3612a9e86278f9eb3edcfe0791e5a4ecd374cf65 100644
+--- a/crates/centaur-workflows/src/lib.rs
++++ b/crates/centaur-workflows/src/lib.rs
+@@ -119,8 +119,8 @@ pub struct WorkflowRuntime {
+ struct WorkflowRuntimeInner {
+     workflow_host_sandbox: WorkflowHostSandboxRuntime,
+     client: Client,
+-    _worker: Worker,
+-    _schedule_worker: Worker,
++    worker: Worker,
++    schedule_worker: Worker,
+     webhook_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowWebhook>>>,
+     schedule_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowSchedule>>>,
+     starter_registry: Arc<RwLock<WorkflowStarters>>,
+@@ -743,6 +743,15 @@ async fn validate_workflow_queue(
+ }
+ 
+ impl WorkflowRuntime {
++    /// Stop both consumers together so schedules cannot keep claiming work
++    /// while the workflow queue finishes its in-flight batch.
++    pub async fn drain(&self) {
++        tokio::join!(
++            self.inner.worker.drain(),
++            self.inner.schedule_worker.drain()
++        );
++    }
++
+     pub async fn new(
+         store: PgSessionStore,
+         session_runtime: SessionRuntime,
+@@ -906,8 +915,8 @@ impl WorkflowRuntime {
+             inner: Arc::new(WorkflowRuntimeInner {
+                 workflow_host_sandbox,
+                 client,
+-                _worker: worker,
+-                _schedule_worker: schedule_worker,
++                worker,
++                schedule_worker,
+                 webhook_registry,
+                 schedule_registry,
+                 starter_registry,
