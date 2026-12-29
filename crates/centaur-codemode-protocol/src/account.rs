@@ -24,6 +24,18 @@ pub enum Action {
         subject: String,
         body: String,
     },
+    SendEmail {
+        /// An earlier unsent draft that this email replaces and uses up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_id: Option<String>,
+        to: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cc: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bcc: Vec<String>,
+        subject: String,
+        body: String,
+    },
     SlackChannels {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
@@ -49,9 +61,10 @@ pub enum Action {
 impl Action {
     pub fn app(&self) -> &'static str {
         match self {
-            Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
-                "google-gmail-drafts"
-            }
+            Self::ReadDraft { .. }
+            | Self::CreateDraft { .. }
+            | Self::ReplaceDraft { .. }
+            | Self::SendEmail { .. } => "google-gmail-drafts",
             Self::SlackChannels { .. } | Self::SlackHistory { .. } | Self::SlackSend { .. } => {
                 "slack"
             }
@@ -170,23 +183,59 @@ impl Operation {
                     detail("Subject", subject),
                     detail("Body", body),
                 ]);
-                let subject = subject_header(subject);
-                let encoded = STANDARD.encode(body.as_bytes());
-                let body = encoded
-                    .as_bytes()
-                    .chunks(76)
-                    .map(|line| std::str::from_utf8(line).unwrap())
-                    .collect::<Vec<_>>()
-                    .join("\r\n");
-                let mime = format!(
-                    "To: {to}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}"
-                );
-                (
-                    label,
-                    method,
-                    url,
-                    json!({"message":{"raw":URL_SAFE_NO_PAD.encode(mime)}}),
-                )
+                let raw = raw_message(&format!("To: {to}"), subject, body);
+                (label, method, url, json!({"message":{"raw":raw}}))
+            }
+            Action::SendEmail {
+                draft_id,
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+            } => {
+                if ![&to].into_iter().chain(&cc).chain(&bcc).all(|a| mailbox(a))
+                    || subject.chars().any(|c| c.is_control() || directional(c))
+                    || body.trim().is_empty()
+                    || body.chars().any(|c| {
+                        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || directional(c)
+                    })
+                {
+                    return None;
+                }
+                let mut recipients = format!("To: {to}");
+                details.push(detail("To", &to));
+                for (label, list) in [("Cc", &cc), ("Bcc", &bcc)] {
+                    if !list.is_empty() {
+                        details.push(detail(label, &list.join(", ")));
+                        recipients.push_str(&format!("\r\n{label}: {}", list.join(",\r\n ")));
+                    }
+                }
+                let raw = raw_message(&recipients, &subject, &body);
+                // The full message travels with the send. An edit to the saved
+                // draft in Gmail can never change what the owner approved.
+                let (url, payload) = if let Some(draft_id) = draft_id {
+                    if !valid_id(&draft_id) {
+                        return None;
+                    }
+                    details.push(detail("Draft ID", &draft_id));
+                    details.push(detail(
+                        "Replacement",
+                        "Sends only the email shown here. Other content in this draft, including attachments, is discarded.",
+                    ));
+                    (
+                        format!("{root}/send"),
+                        json!({"id":draft_id,"message":{"raw":raw}}),
+                    )
+                } else {
+                    (
+                        "https://gmail.mtls.googleapis.com/gmail/v1/users/me/messages/send"
+                            .to_owned(),
+                        json!({"raw":raw}),
+                    )
+                };
+                details.extend([detail("Subject", &subject), detail("Body", &body)]);
+                ("Send email", "POST", url, payload)
             }
             _ => return None,
         };
@@ -315,6 +364,20 @@ impl Operation {
     }
 }
 
+fn raw_message(recipients: &str, subject: &str, body: &str) -> String {
+    let subject = subject_header(subject);
+    let encoded = STANDARD.encode(body.as_bytes());
+    let body = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    URL_SAFE_NO_PAD.encode(format!(
+        "{recipients}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}"
+    ))
+}
+
 // Fold between RFC 2047 encoded words, never inside a UTF-8 code point.
 // 42 bytes fit the first line including the Subject field name.
 fn subject_header(mut text: &str) -> String {
@@ -422,6 +485,95 @@ mod tests {
                 v["display"]["details"].as_array().unwrap().last().unwrap()["value"],
                 input["body"]
             );
+        }
+    }
+    #[test]
+    fn sent_email_is_exactly_what_the_owner_sees() {
+        let grant =
+            json!({"app":"google-gmail-drafts","binding":"bound","email":"from@example.org"});
+        let propose = |v: Value| {
+            serde_json::from_value(v)
+                .ok()
+                .and_then(|action| Operation::propose(&grant, action))
+        };
+        let email = json!({"action":"send_email","to":"to@example.org","cc":["a@example.org","b@example.org"],
+            "bcc":["hidden@example.org"],"subject":"Hello","body":"Hello 🌍\nsecond line"});
+        for draft in [None, Some("draft-1")] {
+            let mut input = email.clone();
+            if let Some(id) = draft {
+                input["draft_id"] = json!(id);
+            }
+            let request = propose(input.clone()).unwrap();
+            let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
+            let op = approved.value();
+            assert_eq!(op["method"], "POST");
+            let raw = if draft.is_some() {
+                assert!(
+                    op["url"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("/users/me/drafts/send")
+                );
+                assert_eq!(op["payload"]["id"], "draft-1");
+                &op["payload"]["message"]["raw"]
+            } else {
+                assert!(
+                    op["url"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("/users/me/messages/send")
+                );
+                &op["payload"]["raw"]
+            };
+            let mime = URL_SAFE_NO_PAD.decode(raw.as_str().unwrap()).unwrap();
+            let mime = String::from_utf8(mime).unwrap();
+            let (head, body) = mime.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with(
+                "To: to@example.org\r\nCc: a@example.org,\r\n b@example.org\r\nBcc: hidden@example.org\r\nSubject: "
+            ));
+            assert_eq!(
+                STANDARD.decode(body.replace("\r\n", "")).unwrap(),
+                input["body"].as_str().unwrap().as_bytes()
+            );
+            let shown = op["display"]["details"].as_array().unwrap();
+            let value = |label: &str| {
+                let row = shown.iter().find(|row| row["label"] == label);
+                row.map(|row| row["value"].clone())
+            };
+            assert_eq!(op["display"]["action"], "Send email");
+            assert_eq!(op["display"]["effect"], "write");
+            assert_eq!(value("Account"), Some(json!("from@example.org")));
+            assert_eq!(value("Cc"), Some(json!("a@example.org, b@example.org")));
+            assert_eq!(value("Bcc"), Some(json!("hidden@example.org")));
+            assert_eq!(value("Body"), Some(input["body"].clone()));
+            assert_eq!(value("Draft ID"), draft.map(|id| json!(id)));
+            for (key, changed) in [
+                ("to", json!("other@example.org")),
+                ("cc", json!([])),
+                ("bcc", json!(["other@example.org"])),
+                ("draft_id", json!("draft-2")),
+                ("subject", json!("Other")),
+                ("body", json!("Other")),
+            ] {
+                let mut edited = request.value().clone();
+                edited["action"][key] = changed;
+                assert!(Operation::resolve(&edited.to_string(), "bound").is_none());
+            }
+        }
+        for (key, value) in [
+            ("to", json!("to@example.org, other@example.org")),
+            ("cc", json!(["a@example.org\r\nBcc: x@example.org"])),
+            ("bcc", json!([""])),
+            ("subject", json!("a\r\nBcc: x@example.org")),
+            ("subject", json!("a\u{202e}b")),
+            ("body", json!(" \n")),
+            ("body", json!("a\u{202e}b")),
+            ("draft_id", json!("../messages/send")),
+            ("from", json!("other@example.org")),
+        ] {
+            let mut invalid = email.clone();
+            invalid[key] = value;
+            assert!(propose(invalid).is_none(), "{key}");
         }
     }
     #[test]

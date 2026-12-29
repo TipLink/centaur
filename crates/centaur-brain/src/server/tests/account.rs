@@ -32,9 +32,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
     )
     .await;
     let binding = "a".repeat(64);
-    for (allow, lost_delivery) in [(true, false), (false, false), (true, true)] {
+    for (allow, lost_delivery, sending) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, false, true),
+        (true, true, true),
+    ] {
         let prior = seen.lock().unwrap().len();
-        let thread = format!("api:acl_test:s:{}", uuid::Uuid::new_v4());
+        // A case chat is the other room kind that binds the person who sent the turn.
+        let thread = if sending {
+            format!("api:acl_test:case:{}:inq_1", uuid::Uuid::new_v4().simple())
+        } else {
+            format!("api:acl_test:s:{}", uuid::Uuid::new_v4())
+        };
         let thread = thread.as_str();
         let root = format!("{}/v1/threads/{thread}", brain.url);
         let request = async |body: Value| {
@@ -76,7 +88,7 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         let (token, valid) = brain.token(thread, now());
         let (status,response)=brain.submit_body(thread,json!({
             "request_id":"exe_1","tool_token":token,
-            "input_line":{"type":"user","client_user_message_id":"input-1","message":{"content":[{"type":"text","text":"approve a test draft"}]}},
+            "input_line":{"type":"user","client_user_message_id":"input-1","message":{"content":[{"type":"text","text":if sending {"approve a test email"} else {"approve a test draft"}}]}},
             "metadata":{"api_client_id":"acl_test","account_approver":{"principal":owner,"expires_at":valid,
              "accounts":[{"app":"google-gmail-drafts","email":"ada@example.test","binding":binding}]}}
         })).await;
@@ -141,30 +153,35 @@ async fn shared_account_call_parks_and_resumes_only_once() {
             .signer
             .sign_approval(thread, owner, id, &binding, hash, now())
             .unwrap();
+        let (required, crossed) = if sending {
+            ("send", "allow")
+        } else {
+            ("allow", "send")
+        };
         let answer = |viewer: &str, choice: &str, hash: &str, permit: Option<&str>| {
             json!({
                 "viewer":viewer,"decision":{"id":id,"choice":choice,"payload_hash":hash},"permit":permit
             })
         };
         assert_eq!(
-            request(answer("prn_other", "allow", hash, Some(&signed)))
+            request(answer("prn_other", required, hash, Some(&signed)))
                 .await
                 .0,
             403
         );
         assert_eq!(
-            request(answer(owner, "allow", "stale", Some(&signed)))
+            request(answer(owner, required, "stale", Some(&signed)))
                 .await
                 .0,
             409
         );
-        assert_eq!(request(answer(owner, "allow", hash, None)).await.0, 403);
+        assert_eq!(request(answer(owner, required, hash, None)).await.0, 403);
         let different_account = brain
             .signer
             .sign_approval(thread, owner, id, &"b".repeat(64), hash, now())
             .unwrap();
         assert_eq!(
-            request(answer(owner, "allow", hash, Some(&different_account)))
+            request(answer(owner, required, hash, Some(&different_account)))
                 .await
                 .0,
             403
@@ -173,10 +190,15 @@ async fn shared_account_call_parks_and_resumes_only_once() {
             request(json!({"viewer":owner})).await.1[0]["status"],
             "pending"
         );
+        // A generic Allow never sends email, even with a valid one-shot ticket.
+        assert_eq!(
+            request(answer(owner, crossed, hash, Some(&signed))).await.0,
+            409
+        );
         let (choice, opposite) = if allow {
-            ("allow", "decline")
+            (required, "decline")
         } else {
-            ("decline", "allow")
+            ("decline", required)
         };
         if lost_delivery {
             // The decision committed but the request ended before the worker
@@ -189,7 +211,11 @@ async fn shared_account_call_parks_and_resumes_only_once() {
                         id,
                         owner,
                         hash,
-                        crate::account_calls::Decision::Allow
+                        if sending {
+                            crate::account_calls::Decision::Send
+                        } else {
+                            crate::account_calls::Decision::Allow
+                        }
                     )
                     .await
                     .unwrap(),

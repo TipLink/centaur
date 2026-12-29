@@ -1180,7 +1180,7 @@ impl Brain {
         if interactive.accounts
             && as_of.is_none()
             && thread_key.starts_with("api:")
-            && thread_key.contains(":s:")
+            && (thread_key.contains(":s:") || thread_key.contains(":case:"))
             && let Some(host) = self.code_mode.account_host.clone()
         {
             tools = tools.tool(crate::account_calls::AccountTool {
@@ -1691,7 +1691,10 @@ impl Thread {
             if requester.is_some()
                 || self.as_of.is_some()
                 || !client.is_some_and(|id| {
-                    !id.is_empty() && thread_key.starts_with(&format!("api:{id}:s:"))
+                    !id.is_empty()
+                        && ["s", "case"]
+                            .iter()
+                            .any(|kind| thread_key.starts_with(&format!("api:{id}:{kind}:")))
                 })
                 || !tool_token.as_ref().is_some_and(|t| t.requester.is_none())
             {

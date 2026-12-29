@@ -1575,9 +1575,10 @@ async fn account_viewer(
     method: Method,
 ) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
     let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
-    if !key
-        .as_str()
-        .starts_with(&format!("{}s:", shared.thread_key_prefix()))
+    let prefix = shared.thread_key_prefix();
+    if !["s:", "case:"]
+        .iter()
+        .any(|kind| key.as_str().starts_with(&format!("{prefix}{kind}")))
     {
         return Err(ApiError::Forbidden("account approval unavailable".into()));
     }

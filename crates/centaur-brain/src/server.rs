@@ -563,12 +563,18 @@ async fn account_approvals(
 ) -> Response {
     use crate::account_calls::Outcome;
     let mut parts = key.split(':');
-    if parts.next() != Some("api")
-        || !parts.next().is_some_and(|client| !client.is_empty())
-        || parts.next() != Some("s")
+    let api = parts.next() == Some("api") && parts.next().is_some_and(|client| !client.is_empty());
+    let kind = parts.next();
+    if !api
         || !parts
             .next()
             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        // A case chat also names its case.
+        || !match (kind, parts.next()) {
+            (Some("s"), None) => true,
+            (Some("case"), Some(case)) => !case.is_empty(),
+            _ => false,
+        }
         || parts.next().is_some()
         || !query.viewer.starts_with("prn_")
     {
@@ -1441,7 +1447,11 @@ pub(crate) mod tests {
             let send_slack = input
                 .get(last_user)
                 .is_some_and(|v| v.to_string().contains("approve test post"));
+            let send_email = input
+                .get(last_user)
+                .is_some_and(|v| v.to_string().contains("approve a test email"));
             let account = send_slack
+                || send_email
                 || preview
                 || input
                     .get(last_user)
@@ -1478,6 +1488,8 @@ pub(crate) mod tests {
                         json!({"action":"slack_send","channel":"C123","channel_name":"partners","private":true,"external":true,"text":"private outbound text"}).to_string()
                     } else if preview {
                         json!({"action":"slack_history","channel":"C123"}).to_string()
+                    } else if send_email {
+                        json!({"action":"send_email","to":"friend@example.test","cc":["cc@example.test"],"subject":"Proposal","body":"private body"}).to_string()
                     } else if account {
                         json!({"action":"create_draft","to":"friend@example.test","subject":"Proposal","body":"private body"}).to_string()
                     } else if native_questions {

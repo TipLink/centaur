@@ -1974,7 +1974,31 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
     let binding = accounts[0]["binding"].as_str().unwrap();
     let lookup =
         |principal| approved_account_config(pool, SecretValues::Redacted, principal, binding);
-    assert!(lookup(id).await.unwrap().is_some());
+    let approved = lookup(id).await.unwrap().unwrap();
+    assert_eq!(
+        approved["rules"].as_array().unwrap().last().unwrap(),
+        &json!({"host":"gmail.mtls.googleapis.com","methods":["POST"],
+            "paths":["/gmail/v1/users/me/messages/send","/gmail/v1/users/me/drafts/send"]})
+    );
+    // The same connection in an ordinary turn keeps only its stored rules.
+    let subject = centaur_console_db::Subject {
+        principal_id: id,
+        principal: None,
+        console_user_id: None,
+        console_user_email: None,
+        slack_history_channel_ids: &json!([]),
+        proxy_labels: &json!({}),
+    };
+    let ordinary =
+        centaur_console_db::build_config(pool, SecretValues::Redacted, &subject, None, None).await;
+    let slack = accounts[1]["binding"].as_str().unwrap();
+    let slack = approved_account_config(pool, SecretValues::Redacted, id, slack).await;
+    for config in [
+        format!("{:?}", ordinary.unwrap()),
+        format!("{:?}", slack.unwrap().unwrap()),
+    ] {
+        assert!(config.contains("rules") && !config.contains("/send"));
+    }
     assert!(lookup(grace).await.unwrap().is_none());
 
     let room = format!(
