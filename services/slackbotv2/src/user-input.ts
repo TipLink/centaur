@@ -531,7 +531,7 @@ async function findPostedCard(card: QuestionCard, options: SlackbotV2Options): P
   throw new Error('Question card recovery exceeded the thread page limit')
 }
 
-async function slackCall(options: SlackbotV2Options, method: string, body: JsonObject) {
+export async function slackCall(options: SlackbotV2Options, method: string, body: JsonObject) {
   return withSlackApiTimeout(options, method, () => callSlackApi(method, body, {
     apiUrl: options.slackApiUrl, token: options.botToken,
     fetch: options.fetch as typeof globalThis.fetch | undefined

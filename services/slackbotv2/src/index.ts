@@ -80,6 +80,7 @@ import {
   serializeMessage,
   SESSION_STEERING_DELIVERED_EVENT,
   SESSION_STEERING_FAILED_EVENT,
+  SESSION_ACCOUNT_APPROVAL_EVENT,
   SESSION_USER_INPUT_REQUESTED_EVENT,
   SESSION_USER_INPUT_RESOLVED_EVENT,
   sessionStreamError,
@@ -134,6 +135,7 @@ import { isSlackStopCommand } from './stop-command'
 import {
   cancelNudges, handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError
 } from './user-input'
+import { handleAccountApprovalInteraction, renderAccountApprovals } from './account-approval'
 import {
   beginPromptSuggestionMessage,
   bindPromptSuggestionExecution,
@@ -805,6 +807,8 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       }
       const userInputResponse = await handleSessionUserInputInteraction(interaction, options, stateConnected, keepAlive)
       if (userInputResponse) return userInputResponse
+      const accountResponse = await handleAccountApprovalInteraction(interaction, options, keepAlive)
+      if (accountResponse) return accountResponse
       const awaitAction = interaction?.type === 'block_actions'
         && Array.isArray(interaction.actions)
         && interaction.actions.some(action => isJsonObject(action)
@@ -3757,7 +3761,7 @@ async function renderFallbackFinalAnswer(
     const chatStream = fallback.collectChatSdk(
       slackSafeChatSdkStream(
         harnessToChatSdkStream(
-          fallback.collectSource(stream),
+          fallback.collectSource(withAccountApprovals(thread, stream, options, trace)),
           fallback.withRendererOptions(fallbackRendererOptions(options))
         )
       )
@@ -5954,6 +5958,24 @@ async function closeAssistantStatus(
   await setAssistantStatus(thread, '', options, trace)
 }
 
+/** A final-answer replay shows no progress, but a person must still be able to decide. */
+async function* withAccountApprovals(
+  thread: Thread,
+  stream: AsyncIterable<SlackbotV2RendererSource>,
+  options: SlackbotV2Options,
+  trace?: SlackbotV2Trace
+): AsyncIterable<SlackbotV2RendererSource> {
+  for await (const event of stream) {
+    try {
+      if (await renderAccountApprovals(thread, event, options)) continue
+    } catch (error) {
+      traceWarn(options, 'slackbotv2_account_approval_render_failed', trace, { error: errorMessage(error) })
+      continue
+    }
+    yield event
+  }
+}
+
 /**
  * Slack hides the thread-wide assistant status when a new message is posted
  * in the thread, and the steering handoff deliberately leaves the status to
@@ -5981,13 +6003,26 @@ async function* restoreAssistantStatusAfterSteering(
         await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
       }
       if (rendered) continue
+      const approval = await renderAccountApprovals(thread, event, options)
+      if (approval) {
+        // The event names no call, and a turn asks for one at a time.
+        if (approval === 'waiting') tracker.questions.open(SESSION_ACCOUNT_APPROVAL_EVENT)
+        else tracker.questions.close(SESSION_ACCOUNT_APPROVAL_EVENT)
+        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
+        continue
+      }
     } catch (error) {
       const kind = sessionEventKind(event)
-      if (kind === SESSION_USER_INPUT_REQUESTED_EVENT) throw new UserInputRenderError(error)
+      const asked = tracker.questions.has(SESSION_ACCOUNT_APPROVAL_EVENT)
+      if (kind === SESSION_USER_INPUT_REQUESTED_EVENT || (kind === SESSION_ACCOUNT_APPROVAL_EVENT && !asked)) throw new UserInputRenderError(error)
       // Closing stale buttons must not hide the task's final answer. The API
       // already rejects answers to a resolved or cancelled request.
       traceWarn(options, 'slackbotv2_user_input_close_failed', trace, { error: errorMessage(error) })
-      if (kind === SESSION_USER_INPUT_RESOLVED_EVENT) continue
+      if (kind === SESSION_ACCOUNT_APPROVAL_EVENT) {
+        tracker.questions.close(SESSION_ACCOUNT_APPROVAL_EVENT)
+        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
+      }
+      if (kind === SESSION_USER_INPUT_RESOLVED_EVENT || kind === SESSION_ACCOUNT_APPROVAL_EVENT) continue
     }
     const steeringEvent = steeringEventKind(event)
     if (steeringEvent) {

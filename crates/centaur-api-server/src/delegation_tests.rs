@@ -1974,7 +1974,31 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
     let binding = accounts[0]["binding"].as_str().unwrap();
     let lookup =
         |principal| approved_account_config(pool, SecretValues::Redacted, principal, binding);
-    assert!(lookup(id).await.unwrap().is_some());
+    let approved = lookup(id).await.unwrap().unwrap();
+    assert_eq!(
+        approved["rules"].as_array().unwrap().last().unwrap(),
+        &json!({"host":"gmail.mtls.googleapis.com","methods":["POST"],
+            "paths":["/gmail/v1/users/me/messages/send","/gmail/v1/users/me/drafts/send"]})
+    );
+    // The same connection in an ordinary turn keeps only its stored rules.
+    let subject = centaur_console_db::Subject {
+        principal_id: id,
+        principal: None,
+        console_user_id: None,
+        console_user_email: None,
+        slack_history_channel_ids: &json!([]),
+        proxy_labels: &json!({}),
+    };
+    let ordinary =
+        centaur_console_db::build_config(pool, SecretValues::Redacted, &subject, None, None).await;
+    let slack = accounts[1]["binding"].as_str().unwrap();
+    let slack = approved_account_config(pool, SecretValues::Redacted, id, slack).await;
+    for config in [
+        format!("{:?}", ordinary.unwrap()),
+        format!("{:?}", slack.unwrap().unwrap()),
+    ] {
+        assert!(config.contains("rules") && !config.contains("/send"));
+    }
     assert!(lookup(grace).await.unwrap().is_none());
 
     let room = format!(
@@ -2069,6 +2093,8 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
             .is_none()
     );
 
+    slack_people_decide_only_their_own_calls(&f, &accounts[0]).await;
+
     let decision = json!({"id":"a","choice":"allow","payload_hash":hash});
     sqlx::query("UPDATE broker_credentials SET provider_subject='a-different-account' WHERE provider_subject='account-1'")
         .execute(pool).await.unwrap();
@@ -2102,4 +2128,99 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
             .get("permit")
             .is_none()
     );
+}
+
+/// The same grants and the same decision path, for people Slack names.
+async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
+    let ingress = "test-slackbot-key";
+    let who = |person: &Person| {
+        json!({"slack_user_id":person.slack,"slack_team_id":TEAM,"slack_home_team_id":TEAM,
+            "supports_account_approval":true})
+    };
+    let turn = async |metadata: Value| {
+        let mut body = execute();
+        body["metadata"] = metadata;
+        f.send(&f.slack("/execute"), ingress, &[], Some(&body), OK)
+            .await;
+        f.last_brain_call("turns")["metadata"]["account_approver"].clone()
+    };
+    let bound = turn(who(&f.ada)).await;
+    assert_eq!(bound["principal"], f.ada.principal);
+    // Her connected Slack account is not offered here.
+    assert_eq!(bound["accounts"], json!([gmail]));
+    assert!(turn(who(&f.grace)).await.is_null());
+    // An older Slack service cannot show the card, and nobody may claim a binding.
+    let mut old = who(&f.ada);
+    old["supports_account_approval"] = json!(false);
+    old["account_approver"] = json!({"principal":f.ada.principal});
+    assert!(turn(old).await.is_null());
+    let mut guest = who(&f.ada);
+    guest["slack_team_id"] = json!("T_OTHER");
+    assert!(turn(guest).await.is_null());
+
+    let hash = "c".repeat(64);
+    *f.approvals.lock().unwrap() = vec![
+        json!({"approval_id":"b","owner_principal":f.ada.principal,
+        "binding":gmail["binding"],"status":"pending","payload_hash":hash,"request":{"private":"body"}}),
+    ];
+    let path = f.slack("/account-approvals");
+    let listed = f.send(&path, ingress, &[], None, OK).await;
+    assert_eq!(
+        listed["approvals"],
+        json!([{"approval_id":"b","owner_principal":f.ada.principal,"status":"pending"}])
+    );
+    let act = async |person: &Person, decision: Option<&str>, expected| {
+        let mut body = who(person);
+        if let Some(choice) = decision {
+            body["decision"] = json!({"id":"b","choice":choice,"payload_hash":hash});
+        }
+        f.send(&path, ingress, &[], Some(&body), expected).await
+    };
+    let own = act(&f.ada, None, OK).await;
+    assert_eq!(own["approvals"][0]["request"]["private"], "body");
+    assert_eq!(own["approvals"][0]["payload_hash"], hash);
+    let other = act(&f.grace, None, OK).await;
+    assert!(!other.to_string().contains("private") && !other.to_string().contains(&hash));
+
+    act(&f.ada, Some("send"), OK).await;
+    let sent = f.last_brain_call("account-approvals");
+    assert_eq!(sent["viewer"], f.ada.principal);
+    let claim = f.grants.verify_approval(sent["permit"].as_str().unwrap());
+    assert_eq!(claim.unwrap().owner, f.ada.principal);
+    act(&f.grace, Some("send"), OK).await;
+    let refused = f.last_brain_call("account-approvals");
+    assert_eq!(refused["viewer"], f.grace.principal);
+    assert!(refused.get("permit").is_none());
+
+    // Only Slack ingress may name a person, and only one it can resolve.
+    for (token, refusal) in [(&f.machine.1, FORBIDDEN), (&f.client.1, UNAUTHORIZED)] {
+        f.send(&path, token, &[], Some(&who(&f.ada)), refusal).await;
+    }
+    let stranger = json!({"slack_user_id":"USTRANGER","slack_team_id":TEAM,"slack_home_team_id":TEAM,
+        "requester_principal_foreign_id":f.ada.principal});
+    f.send(&path, ingress, &[], Some(&stranger), FORBIDDEN)
+        .await;
+
+    // In a direct message the session itself belongs to the person.
+    let dm = format!("/api/session/slack:{TEAM}:D{}:1.2", &f.suffix[..10]);
+    let mut create = json!({"harness_type":"nanocode"});
+    create["metadata"] = who(&f.ada);
+    f.send(&dm, ingress, &[], Some(&create), OK).await;
+    let mut body = execute();
+    body["metadata"] = who(&f.ada);
+    f.send(&format!("{dm}/execute"), ingress, &[], Some(&body), OK)
+        .await;
+    let turn = f.last_brain_call("turns");
+    assert_eq!(
+        turn["metadata"]["account_approver"]["principal"],
+        f.ada.principal
+    );
+    f.send(
+        &format!("{dm}/account-approvals"),
+        ingress,
+        &[],
+        Some(&who(&f.grace)),
+        FORBIDDEN,
+    )
+    .await;
 }

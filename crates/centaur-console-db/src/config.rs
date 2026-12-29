@@ -170,6 +170,7 @@ pub async fn approved_account_config(
             sqlx::types::Json<Vec<RequestRule>>,
             Option<Value>,
             Option<Value>,
+            String,
         ),
     >(concat!(
         include_str!("../sql/account_grants.sql"),
@@ -177,7 +178,7 @@ pub async fn approved_account_config(
                   'broker_access_token',bc.access_token),
                 (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.position,r.id)
                  FROM request_rules r WHERE r.static_secret_id=e.wrapper),
-                ss.inject_config,ss.replace_config
+                ss.inject_config,ss.replace_config,e.app
          FROM eligible e JOIN broker_credentials bc ON bc.id=e.broker
          JOIN static_secrets ss ON ss.id=e.wrapper WHERE e.matches=1 AND e.binding=$2"
     ))
@@ -185,9 +186,21 @@ pub async fn approved_account_config(
     .bind(binding)
     .fetch_optional(pool)
     .await?;
-    let Some((source, rules, inject, replace)) = row else {
+    let Some((source, mut rules, inject, replace, app)) = row else {
         return Ok(None);
     };
+    // Sending exists only here, behind one signed approval. The wrapper's own
+    // rules also reach the owner's ordinary turns, so they must never carry it.
+    if app == "google-gmail-drafts" {
+        rules.0.push(RequestRule {
+            host: Some("gmail.mtls.googleapis.com".to_owned()),
+            cidr: None,
+            http_methods: vec!["POST".to_owned()],
+            paths: ["messages", "drafts"]
+                .map(|kind| format!("/gmail/v1/users/me/{kind}/send"))
+                .into(),
+        });
+    }
     let Some(value) = source_value(&source, values)? else {
         return Ok(None);
     };

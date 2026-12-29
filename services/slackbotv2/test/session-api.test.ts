@@ -200,6 +200,7 @@ describe('native question deployment admission', () => {
       }, forwardInput(apiMessage('Choose a project', { threadId })))
       const execute = requests.find(request => request.url.endsWith('/execute'))!.body as JsonObject
       expect((execute.metadata as JsonObject).supports_user_input).toBe(enabled)
+      expect((execute.metadata as JsonObject).supports_account_approval).toBe(enabled)
       expect((executeLine(requests).trace_metadata as JsonObject).supports_user_input).toBe(enabled)
     }
   })

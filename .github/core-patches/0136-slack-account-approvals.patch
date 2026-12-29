@@ -1,0 +1,1501 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 8a1a1dda200e207007b898699ab4719f0e31f20f..81b917d605956571f8034ddfc71e409dcaff6740 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -2093,6 +2093,8 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+             .is_none()
+     );
+ 
++    slack_people_decide_only_their_own_calls(&f, &accounts[0]).await;
++
+     let decision = json!({"id":"a","choice":"allow","payload_hash":hash});
+     sqlx::query("UPDATE broker_credentials SET provider_subject='a-different-account' WHERE provider_subject='account-1'")
+         .execute(pool).await.unwrap();
+@@ -2127,3 +2129,98 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+             .is_none()
+     );
+ }
++
++/// The same grants and the same decision path, for people Slack names.
++async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
++    let ingress = "test-slackbot-key";
++    let who = |person: &Person| {
++        json!({"slack_user_id":person.slack,"slack_team_id":TEAM,"slack_home_team_id":TEAM,
++            "supports_account_approval":true})
++    };
++    let turn = async |metadata: Value| {
++        let mut body = execute();
++        body["metadata"] = metadata;
++        f.send(&f.slack("/execute"), ingress, &[], Some(&body), OK)
++            .await;
++        f.last_brain_call("turns")["metadata"]["account_approver"].clone()
++    };
++    let bound = turn(who(&f.ada)).await;
++    assert_eq!(bound["principal"], f.ada.principal);
++    // Her connected Slack account is not offered here.
++    assert_eq!(bound["accounts"], json!([gmail]));
++    assert!(turn(who(&f.grace)).await.is_null());
++    // An older Slack service cannot show the card, and nobody may claim a binding.
++    let mut old = who(&f.ada);
++    old["supports_account_approval"] = json!(false);
++    old["account_approver"] = json!({"principal":f.ada.principal});
++    assert!(turn(old).await.is_null());
++    let mut guest = who(&f.ada);
++    guest["slack_team_id"] = json!("T_OTHER");
++    assert!(turn(guest).await.is_null());
++
++    let hash = "c".repeat(64);
++    *f.approvals.lock().unwrap() = vec![
++        json!({"approval_id":"b","owner_principal":f.ada.principal,
++        "binding":gmail["binding"],"status":"pending","payload_hash":hash,"request":{"private":"body"}}),
++    ];
++    let path = f.slack("/account-approvals");
++    let listed = f.send(&path, ingress, &[], None, OK).await;
++    assert_eq!(
++        listed["approvals"],
++        json!([{"approval_id":"b","owner_principal":f.ada.principal,"status":"pending"}])
++    );
++    let act = async |person: &Person, decision: Option<&str>, expected| {
++        let mut body = who(person);
++        if let Some(choice) = decision {
++            body["decision"] = json!({"id":"b","choice":choice,"payload_hash":hash});
++        }
++        f.send(&path, ingress, &[], Some(&body), expected).await
++    };
++    let own = act(&f.ada, None, OK).await;
++    assert_eq!(own["approvals"][0]["request"]["private"], "body");
++    assert_eq!(own["approvals"][0]["payload_hash"], hash);
++    let other = act(&f.grace, None, OK).await;
++    assert!(!other.to_string().contains("private") && !other.to_string().contains(&hash));
++
++    act(&f.ada, Some("send"), OK).await;
++    let sent = f.last_brain_call("account-approvals");
++    assert_eq!(sent["viewer"], f.ada.principal);
++    let claim = f.grants.verify_approval(sent["permit"].as_str().unwrap());
++    assert_eq!(claim.unwrap().owner, f.ada.principal);
++    act(&f.grace, Some("send"), OK).await;
++    let refused = f.last_brain_call("account-approvals");
++    assert_eq!(refused["viewer"], f.grace.principal);
++    assert!(refused.get("permit").is_none());
++
++    // Only Slack ingress may name a person, and only one it can resolve.
++    for (token, refusal) in [(&f.machine.1, FORBIDDEN), (&f.client.1, UNAUTHORIZED)] {
++        f.send(&path, token, &[], Some(&who(&f.ada)), refusal).await;
++    }
++    let stranger = json!({"slack_user_id":"USTRANGER","slack_team_id":TEAM,"slack_home_team_id":TEAM,
++        "requester_principal_foreign_id":f.ada.principal});
++    f.send(&path, ingress, &[], Some(&stranger), FORBIDDEN)
++        .await;
++
++    // In a direct message the session itself belongs to the person.
++    let dm = format!("/api/session/slack:{TEAM}:D{}:1.2", &f.suffix[..10]);
++    let mut create = json!({"harness_type":"nanocode"});
++    create["metadata"] = who(&f.ada);
++    f.send(&dm, ingress, &[], Some(&create), OK).await;
++    let mut body = execute();
++    body["metadata"] = who(&f.ada);
++    f.send(&format!("{dm}/execute"), ingress, &[], Some(&body), OK)
++        .await;
++    let turn = f.last_brain_call("turns");
++    assert_eq!(
++        turn["metadata"]["account_approver"]["principal"],
++        f.ada.principal
++    );
++    f.send(
++        &format!("{dm}/account-approvals"),
++        ingress,
++        &[],
++        Some(&who(&f.grace)),
++        FORBIDDEN,
++    )
++    .await;
++}
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 91f292d96fec3c61546582e927df651de4e4e4f4..40dfea1946cbba962c3cfb0d584b2e163e8233ec 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1278,7 +1278,7 @@ async fn execute_session(
+             Method::POST,
+         )
+         .await?;
+-        let accounts = current_account_grants(&state, &viewer).await?;
++        let accounts = current_account_grants(&state, &viewer.principal).await?;
+         // Keep the approver separate from requester_principal_foreign_id. The latter
+         // would grant an entire shared turn access to personal credentials.
+         if !accounts.is_empty() {
+@@ -1290,6 +1290,23 @@ async fn execute_session(
+     SessionTarget::from_thread_key(&thread_key)
+         .admit(&state, &caller, &thread_key, metadata.as_ref())
+         .await?;
++    if is_slackbot(&caller, &thread_key)
++        && let Some(fields) = &mut metadata
++        && fields["supports_account_approval"] == true
++    {
++        match slack_account_owner(&state, &thread_key, fields).await {
++            Ok(Some((owner, accounts))) if !accounts.is_empty() => {
++                fields["account_approver"] = json!({"principal":owner,"accounts":accounts,
++                    "expires_at":time::OffsetDateTime::now_utc().unix_timestamp()
++                        + centaur_codemode_protocol::token::TTL_SECS});
++            }
++            Ok(_) => {}
++            // The turn still runs. It only cannot ask for this account.
++            Err(error) => {
++                tracing::warn!(%thread_key, %error, "Slack account approval lookup failed");
++            }
++        }
++    }
+     // Both extensions come from authentication. Never infer delegation or
+     // a channel grant from caller-supplied metadata.
+     let mirror = match (
+@@ -1556,17 +1573,36 @@ async fn interrupt_session_execution(
+     }))
+ }
+ 
+-async fn current_account_grants(
+-    state: &AppState,
+-    viewer: &crate::api_clients::DelegatedUser,
+-) -> Result<Vec<Value>, ApiError> {
+-    let id = centaur_console_db::decode_oid("prn", &viewer.principal)
++async fn current_account_grants(state: &AppState, principal: &str) -> Result<Vec<Value>, ApiError> {
++    let id = centaur_console_db::decode_oid("prn", principal)
+         .ok_or_else(|| ApiError::Forbidden("unknown approver".into()))?;
+     centaur_console_db::account_grants(&state.console_db()?, id)
+         .await
+         .map_err(|_| ApiError::Forbidden("account approval unavailable".into()))
+ }
+ 
++fn is_slackbot(caller: &AuthenticatedCaller, key: &ThreadKey) -> bool {
++    caller.class() == CallerClass::Ingress
++        && caller.identity() == "slackbot"
++        && key.as_str().starts_with("slack:")
++}
++
++/// The person Slack ingress names and the connected accounts a Slack thread can
++/// ask them about. Personal Slack results stay out: they need a private place
++/// to be reviewed before anything is shared.
++async fn slack_account_owner(
++    state: &AppState,
++    key: &ThreadKey,
++    metadata: &Value,
++) -> Result<Option<(String, Vec<Value>)>, ApiError> {
++    let Some(owner) = state.runtime()?.slack_account_owner(key, metadata).await? else {
++        return Ok(None);
++    };
++    let mut accounts = current_account_grants(state, &owner).await?;
++    accounts.retain(|account| account["app"] != "slack");
++    Ok(Some((owner, accounts)))
++}
++
+ async fn account_viewer(
+     state: &AppState,
+     shared: Option<&ApiClientContext>,
+@@ -1639,6 +1675,7 @@ async fn paired_viewer(
+ // session principal or making private credentials available to shared tools.
+ async fn account_approvals(
+     State(state): State<AppState>,
++    Extension(caller): Extension<AuthenticatedCaller>,
+     shared: Option<Extension<ApiClientContext>>,
+     Path(raw): Path<String>,
+     method: Method,
+@@ -1646,9 +1683,7 @@ async fn account_approvals(
+     body: Bytes,
+ ) -> Result<Response, ApiError> {
+     let key = ThreadKey::try_from(raw)?;
+-    let (viewer, enrolled) =
+-        account_viewer(&state, shared.as_deref(), &key, &headers, method.clone()).await?;
+-    let decision = if method == Method::POST {
++    let posted = if method == Method::POST {
+         let value: Value = serde_json::from_slice(&body)
+             .map_err(|_| ApiError::BadRequest("invalid decision".into()))?;
+         if !value.is_object() {
+@@ -1658,18 +1693,47 @@ async fn account_approvals(
+     } else {
+         None
+     };
++    if is_slackbot(&caller, &key) {
++        // Without a person, ingress learns only that a decision is waiting.
++        let Some(mut posted) = posted else {
++            return decide_account_calls(&state, &key, "prn_", false, None, &[]).await;
++        };
++        // Slack signed the click, and ingress names who made it. Their own
++        // principal and accounts are looked up here, never taken from the body.
++        let decision = posted.as_object_mut().and_then(|f| f.remove("decision"));
++        sanitize_requester_metadata(caller.class(), &mut posted);
++        let (owner, accounts) = slack_account_owner(&state, &key, &posted)
++            .await?
++            .ok_or_else(|| ApiError::Forbidden("account approval unavailable".into()))?;
++        return decide_account_calls(&state, &key, &owner, true, decision, &accounts).await;
++    }
++    let (viewer, enrolled) =
++        account_viewer(&state, shared.as_deref(), &key, &headers, method).await?;
+     let accounts = if enrolled
+-        && decision
++        && posted
+             .as_ref()
+             .is_none_or(|d| matches!(d["choice"].as_str(), Some("allow" | "send" | "share")))
+     {
+-        current_account_grants(&state, &viewer).await?
++        current_account_grants(&state, &viewer.principal).await?
+     } else {
+         Vec::new()
+     };
++    decide_account_calls(&state, &key, &viewer.principal, enrolled, posted, &accounts).await
++}
++
++/// Record `viewer`'s decision, if any, and list what they may see. Every client
++/// decides here, so ownership, the exact payload and single use have one rule.
++async fn decide_account_calls(
++    state: &AppState,
++    key: &ThreadKey,
++    viewer: &str,
++    enrolled: bool,
++    decision: Option<Value>,
++    accounts: &[Value],
++) -> Result<Response, ApiError> {
+     match state
+         .runtime()?
+-        .account_approvals(&key, &viewer.principal, decision, &accounts)
++        .account_approvals(key, viewer, decision, accounts)
+         .await
+     {
+         Ok(mut rows) => {
+@@ -1679,13 +1743,11 @@ async fn account_approvals(
+                 // Even the existence and outcome of a personal Slack call are private.
+                 entries.retain(|row| {
+                     row.get("slack_intent").is_none()
+-                        || (enrolled && row["owner_principal"] == viewer.principal)
++                        || (enrolled && row["owner_principal"] == viewer)
+                 });
+             }
+             for row in rows.as_array_mut().into_iter().flatten() {
+-                if (!enrolled
+-                    || row["owner_principal"] != viewer.principal
+-                    || row["status"] != "pending")
++                if (!enrolled || row["owner_principal"] != viewer || row["status"] != "pending")
+                     && let Some(fields) = row.as_object_mut()
+                 {
+                     fields.retain(|key, _| {
+@@ -1703,8 +1765,9 @@ async fn account_approvals(
+             }
+             Ok((
+                 [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+-                Json(json!({"viewer":viewer.principal,"can_request":!accounts.is_empty(),"approvals":rows})),
+-            ).into_response())
++                Json(json!({"viewer":viewer,"can_request":!accounts.is_empty(),"approvals":rows})),
++            )
++                .into_response())
+         }
+         Err(SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Status {
+             status,
+diff --git a/crates/centaur-brain/src/account_calls.rs b/crates/centaur-brain/src/account_calls.rs
+index a2d35c35b46c4ffb3150463bf01551f8d7f8ff43..cf6b69cbe5b6aa48b78e9747c6620670fb6aa9ec 100644
+--- a/crates/centaur-brain/src/account_calls.rs
++++ b/crates/centaur-brain/src/account_calls.rs
+@@ -12,6 +12,12 @@ pub struct AccountCalls {
+ use serde_json::Value;
+ use time::OffsetDateTime;
+ 
++/// Whether a turn may ask `owner`. A shared room's token never names a person.
++/// A Slack channel's token names its speaker, who must be the owner.
++pub fn may_ask(thread: &str, requester: Option<&str>, owner: &str) -> bool {
++    requester.is_none_or(|id| thread.starts_with("slack:") && id == owner)
++}
++
+ #[derive(Clone, Copy)]
+ pub struct Proposal<'a> {
+     pub thread: &'a str,
+diff --git a/crates/centaur-brain/src/account_calls/tool.rs b/crates/centaur-brain/src/account_calls/tool.rs
+index 2d9014cf48d7b6f25003240d7297cd1a81be4981..2f47e71cb2446b6a31043812722c649c853b2ea9 100644
+--- a/crates/centaur-brain/src/account_calls/tool.rs
++++ b/crates/centaur-brain/src/account_calls/tool.rs
+@@ -164,13 +164,18 @@ impl AccountTool {
+     async fn run(&self, action: Action, call: String) -> Option<Dispatch> {
+         let running = self.log.running().await.ok()??;
+         if running.cancel_requested
+-            || !running.token.as_ref().is_some_and(|t| {
+-                t.requester.is_none() && t.as_of.is_none() && t.expires_at > codemode::now_secs()
+-            })
++            || !running
++                .token
++                .as_ref()
++                .is_some_and(|t| t.as_of.is_none() && t.expires_at > codemode::now_secs())
+         {
+             return None;
+         }
+         let binding = running.account_approver?;
++        let requester = running.token.as_ref()?.requester.as_deref();
++        if !super::may_ask(&self.thread, requester, binding["principal"].as_str()?) {
++            return None;
++        }
+         let grant = binding["accounts"]
+             .as_array()?
+             .iter()
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index d85340a736bb0b20a28d81746d94adcef0cb01b6..bfa34fb44273c81db779b3d35673d76cb55fcda1 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -563,21 +563,26 @@ async fn account_approvals(
+ ) -> Response {
+     use crate::account_calls::Outcome;
+     let mut parts = key.split(':');
+-    let api = parts.next() == Some("api") && parts.next().is_some_and(|client| !client.is_empty());
+-    let kind = parts.next();
+-    if !api
+-        || !parts
+-            .next()
+-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+-        // A case chat also names its case.
+-        || !match (kind, parts.next()) {
+-            (Some("s"), None) => true,
+-            (Some("case"), Some(case)) => !case.is_empty(),
+-            _ => false,
++    let scoped = match parts.next() {
++        Some("api") => {
++            let client = parts.next().is_some_and(|client| !client.is_empty());
++            let kind = parts.next();
++            let id = parts
++                .next()
++                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
++            // A case chat also names its case.
++            let named = match (kind, parts.next()) {
++                (Some("s"), None) => true,
++                (Some("case"), Some(case)) => !case.is_empty(),
++                _ => false,
++            };
++            client && id && named && parts.next().is_none()
+         }
+-        || parts.next().is_some()
+-        || !query.viewer.starts_with("prn_")
+-    {
++        // api-rs has already resolved which person clicked.
++        Some("slack") => parts.clone().count() >= 2 && parts.all(|part| !part.is_empty()),
++        _ => false,
++    };
++    if !scoped || !query.viewer.starts_with("prn_") {
+         return error(StatusCode::FORBIDDEN, "invalid account approval scope");
+     }
+     let Some(store) = state.sessions.account_calls() else {
+diff --git a/crates/centaur-brain/src/server/tests/account.rs b/crates/centaur-brain/src/server/tests/account.rs
+index 1dce08ddd909a887ea27ad0480684e3c70470e84..f3aad959ef26dd66b76ae8b5b43de481d6c60e02 100644
+--- a/crates/centaur-brain/src/server/tests/account.rs
++++ b/crates/centaur-brain/src/server/tests/account.rs
+@@ -32,17 +32,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+     )
+     .await;
+     let binding = "a".repeat(64);
+-    for (allow, lost_delivery, sending) in [
+-        (true, false, false),
+-        (false, false, false),
+-        (true, true, false),
+-        (true, false, true),
+-        (false, false, true),
+-        (true, true, true),
++    for (allow, lost_delivery, sending, slack) in [
++        (true, false, false, false),
++        (false, false, false, false),
++        (true, true, false, false),
++        (true, false, true, false),
++        (false, false, true, false),
++        (true, true, true, false),
++        (true, false, true, true),
++        (false, false, true, true),
+     ] {
+         let prior = seen.lock().unwrap().len();
+         // A case chat is the other room kind that binds the person who sent the turn.
+-        let thread = if sending {
++        let thread = if slack {
++            format!("slack:C1:{}", uuid::Uuid::new_v4().simple())
++        } else if sending {
+             format!("api:acl_test:case:{}:inq_1", uuid::Uuid::new_v4().simple())
+         } else {
+             format!("api:acl_test:s:{}", uuid::Uuid::new_v4())
+@@ -85,12 +89,53 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+         };
+         plain("before").await;
+         let owner = "prn_ada";
+-        let (token, valid) = brain.token(thread, now());
++        // A Slack channel's token names its speaker. A shared room's never does.
++        let sign = |requester: Option<&str>| {
++            let grant = TurnGrant {
++                principal: "prn_channel".into(),
++                fallback_principal: None,
++                requester: requester.map(str::to_owned),
++                thread_key: thread.into(),
++                execution_id: "exe_1".into(),
++                tools: ToolPolicy::default(),
++                as_of: None,
++            };
++            brain.signer.sign(&grant, now()).unwrap()
++        };
++        let (token, claims) = sign(slack.then_some(owner));
++        let valid = claims.exp;
++        let mut metadata = json!({"account_approver":{"principal":owner,"expires_at":valid,
++             "accounts":[{"app":"google-gmail-drafts","email":"ada@example.test","binding":binding}]}});
++        if slack {
++            metadata["slack_team_id"] = json!("T1");
++            metadata["slack_user_id"] = json!("U1");
++        } else {
++            metadata["api_client_id"] = json!("acl_test");
++        }
++        if slack {
++            let (status, response) = brain.submit_body(thread, json!({
++                "request_id":"exe_toolless",
++                "input_line":{"type":"user","client_user_message_id":"toolless","message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
++                "metadata":metadata
++            })).await;
++            assert_eq!(status, 200, "{response}");
++            assert!(
++                events(&brain, thread, "exe_toolless")
++                    .await
++                    .contains("The answer is 42.")
++            );
++        }
++        // Someone else's turn can never ask this owner.
++        let (status, _) = brain.submit_body(thread, json!({
++            "request_id":"exe_other","tool_token":sign(Some("prn_other")).0,
++            "input_line":{"type":"user","client_user_message_id":"other","message":{"content":[{"type":"text","text":"approve a test email"}]}},
++            "metadata":metadata
++        })).await;
++        assert_eq!(status, 400);
+         let (status,response)=brain.submit_body(thread,json!({
+             "request_id":"exe_1","tool_token":token,
+             "input_line":{"type":"user","client_user_message_id":"input-1","message":{"content":[{"type":"text","text":if sending {"approve a test email"} else {"approve a test draft"}}]}},
+-            "metadata":{"api_client_id":"acl_test","account_approver":{"principal":owner,"expires_at":valid,
+-             "accounts":[{"app":"google-gmail-drafts","email":"ada@example.test","binding":binding}]}}
++            "metadata":metadata
+         })).await;
+         assert_eq!(status, 200, "{response}");
+         tokio::time::timeout(Duration::from_secs(15), async {
+@@ -132,7 +177,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+         for approver in [Value::Null, json!({"principal":"prn_other"})] {
+             assert_eq!(steer("steer-other", approver).await.0, 409);
+         }
+-        let (status, outcome) = steer("steer-own", json!({"principal":owner})).await;
++        let slack_steer = async |id: &str, requester: &str| {
++            brain
++                .submit_body(thread, json!({
++                    "request_id":id,"steer":true,"requester":requester,
++                    "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
++                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1"}
++                }))
++                .await
++        };
++        let (status, outcome) = if slack {
++            assert_eq!(slack_steer("steer-other", "prn_other").await.0, 409);
++            slack_steer("steer-own", owner).await
++        } else {
++            steer("steer-own", json!({"principal":owner})).await
++        };
+         assert_eq!(status, 200, "{outcome}");
+         assert_eq!(outcome["steered"], true);
+         let (status, list) = request(json!({"viewer":owner})).await;
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 6285f883b9aa047b7669919ede7a17d671389b5c..1c638ea5e0e20fc6c7f6359c828463492a9d03a2 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -1179,8 +1179,9 @@ impl Brain {
+         }
+         if interactive.accounts
+             && as_of.is_none()
+-            && thread_key.starts_with("api:")
+-            && (thread_key.contains(":s:") || thread_key.contains(":case:"))
++            && (thread_key.starts_with("slack:")
++                || (thread_key.starts_with("api:")
++                    && (thread_key.contains(":s:") || thread_key.contains(":case:"))))
+             && let Some(host) = self.code_mode.account_host.clone()
+         {
+             tools = tools.tool(crate::account_calls::AccountTool {
+@@ -1637,7 +1638,10 @@ impl Thread {
+             let sender = caller_metadata
+                 .and_then(|m| m.get("account_approver"))
+                 .map(|a| &a["principal"]);
+-            if owner != sender || owner.is_some_and(|id| !id.is_string()) {
++            // Slack names its speaker on every message, so `same_speaker` below
++            // already proves it.
++            let named = thread_key.starts_with("slack:") && sender.is_none();
++            if !named && (owner != sender || owner.is_some_and(|id| !id.is_string())) {
+                 return Err(ThreadError::Conflict(
+                     "account turns require a separate input".into(),
+                 ));
+@@ -1683,20 +1687,33 @@ impl Thread {
+                 "service_tier": turn_initial.service_tier,
+             },
+         });
+-        // A steer joins the running turn's binding and never brings its own.
+-        if !steer && let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
++        // A steer joins the running turn's binding and never brings its own. A
++        // Slack turn that lost its tools still answers, without the account.
++        let toolless = thread_key.starts_with("slack:") && tool_token.is_none();
++        if !steer
++            && !toolless
++            && let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver"))
++        {
+             let client = caller_metadata
+                 .and_then(|m| m.get("api_client_id"))
+                 .and_then(Value::as_str);
+-            if requester.is_some()
+-                || self.as_of.is_some()
+-                || !client.is_some_and(|id| {
++            let owner = binding["principal"].as_str().unwrap_or_default();
++            let room = match client {
++                Some(id) => {
+                     !id.is_empty()
+                         && ["s", "case"]
+                             .iter()
+                             .any(|kind| thread_key.starts_with(&format!("api:{id}:{kind}:")))
+-                })
+-                || !tool_token.as_ref().is_some_and(|t| t.requester.is_none())
++                }
++                None => thread_key.starts_with("slack:"),
++            };
++            let may_ask = |id| crate::account_calls::may_ask(thread_key, id, owner);
++            if !room
++                || self.as_of.is_some()
++                || !may_ask(requester.as_deref())
++                || !tool_token
++                    .as_ref()
++                    .is_some_and(|t| may_ask(t.requester.as_deref()))
+             {
+                 return Err(ThreadError::BadRequest("invalid account turn".into()));
+             }
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index e340cfdd8462b9b6285bfbb161863993be866cda..de4228b40ecc41183a98d9358508e850a3046829 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -1069,6 +1069,36 @@ impl SessionRuntime {
+         Ok(self.store.merge_session_metadata(thread_key, patch).await?)
+     }
+ 
++    /// The `user` principal of the Slack person that ingress names, when a turn
++    /// in this thread can ask them to approve a call to their own account.
++    pub async fn slack_account_owner(
++        &self,
++        key: &ThreadKey,
++        metadata: &Value,
++    ) -> Result<Option<String>, SessionRuntimeError> {
++        let session = self.store.get_session(key).await?;
++        if !matches!(session.harness_type, HarnessType::Nanocode)
++            || session.as_of.is_some()
++            || speaker_field(metadata, "slack_user_id").is_none()
++        {
++            return Ok(None);
++        }
++        self.check_personal_owner(&session, std::iter::once(metadata))
++            .await?;
++        let speaker = self
++            .iron_control
++            .register_requester(key.as_str(), Some(metadata), false)
++            .await?;
++        // A DM names no requester. Its session principal is the person, whom
++        // the check above matched to this Slack user.
++        let person = match (speaker, session.iron_control_principal.as_deref()) {
++            (Some(person), _) => person,
++            (None, Some(id)) => self.iron_control.get_principal(id).await?,
++            (None, None) => return Ok(None),
++        };
++        Ok((person.kind == "user").then_some(person.id))
++    }
++
+     pub async fn account_approvals(
+         &self,
+         key: &ThreadKey,
+diff --git a/services/slackbotv2/src/account-approval.ts b/services/slackbotv2/src/account-approval.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d7979eed891c5b4d1e81b60b5732fade63e76d7
+--- /dev/null
++++ b/services/slackbotv2/src/account-approval.ts
+@@ -0,0 +1,293 @@
++import { assertSlackOk } from '@chat-adapter/slack/api'
++import type { Thread } from 'chat'
++import {
++  SESSION_ACCOUNT_APPROVAL_EVENT, SessionApiError, sessionAccountApprovals, slackActorMetadata
++} from './session-api'
++import type { JsonObject, SessionAccountApproval, SlackbotV2Options, SlackbotV2RendererSource } from './types'
++import { slackCall } from './user-input'
++import { errorMessage, isJsonObject, stringValue } from './utils'
++
++const PREFIX = 'centaur.account_approval:'
++const REVIEW_ACTION = `${PREFIX}review`
++const DECLINE_ACTION = `${PREFIX}decline`
++const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
++const LOCK_TTL_MS = 120_000
++const SUBMIT_ACK_TIMEOUT_MS = 2000
++// Slack's limits for one text section and one modal.
++const SECTION_TEXT_LIMIT = 3000
++const MODAL_BLOCK_LIMIT = 100
++const MODAL_BYTE_LIMIT = 250_000
++const NOT_YOURS = 'Only the person who asked can review this.'
++const GONE = 'This request is no longer waiting. Nothing was approved here.'
++
++type Card = { messageTs: string; closed?: boolean }
++type Place = { channel: string; threadTs: string }
++
++function cardKey(id: string): string { return `slackbotv2:account-approval:${id}` }
++
++/**
++ * The thread may have readers other than the account's owner, so its card says
++ * only that a decision is waiting. The owner reads the details in a modal.
++ * Returns false for other events, and 'waiting' while a decision is pending.
++ */
++export async function renderAccountApprovals(
++  thread: Thread, event: SlackbotV2RendererSource, options: SlackbotV2Options
++): Promise<false | 'handled' | 'waiting'> {
++  const kind = 'eventKind' in event ? event.eventKind : event.event
++  if (kind !== SESSION_ACCOUNT_APPROVAL_EVENT) return false
++  const place = /^slack:([^:]+):([^:]+)$/.exec(thread.id)
++  const state = options.state
++  if (!state || !place) return 'handled'
++  let waiting = false
++  // A replayed stream may render the same event in two places at once.
++  let lock = await state.acquireLock(cardKey(thread.id), LOCK_TTL_MS)
++  for (let attempt = 0; !lock && attempt < 100; attempt++) {
++    await new Promise(resolve => setTimeout(resolve, 50))
++    lock = await state.acquireLock(cardKey(thread.id), LOCK_TTL_MS)
++  }
++  if (!lock) throw new Error('Account approval cards are being updated')
++  try {
++    for (const row of (await sessionAccountApprovals(options, thread.id)).approvals) {
++      const card = await state.get<Card>(cardKey(row.approval_id))
++      if (row.status !== 'pending') {
++        // Stale buttons must not hide the task's answer. The API refuses them.
++        if (card && !card.closed) await closeCard({ channel: place[1]!, ts: card.messageTs }, row, options)
++          .catch(error => warn('slackbotv2_account_approval_close_failed', row.approval_id, error, options))
++        continue
++      }
++      waiting = true
++      if (card) continue
++      const posted = await slackCall(options, 'chat.postMessage', {
++        channel: place[1]!, thread_ts: place[2]!, client_msg_id: row.approval_id, ...openCard(row.approval_id)
++      })
++      assertSlackOk('chat.postMessage', posted)
++      if (typeof posted.ts !== 'string') throw new Error('Slack approval card has no timestamp')
++      await state.set(cardKey(row.approval_id), { messageTs: posted.ts } satisfies Card, STATE_TTL_MS)
++    }
++  } finally {
++    await state.releaseLock(lock)
++  }
++  return waiting ? 'waiting' : 'handled'
++}
++
++/** Called only after Slack signature and external-team policy verification. */
++export async function handleAccountApprovalInteraction(
++  payload: Record<string, unknown> | null,
++  options: SlackbotV2Options,
++  keepAlive: (promise: Promise<unknown>) => void
++): Promise<Response | null> {
++  if (!payload) return null
++  const user = isJsonObject(payload.user) ? stringValue(payload.user.id) : undefined
++  if (payload.type === 'view_submission' && isJsonObject(payload.view)
++    && payload.view.callback_id === REVIEW_ACTION) {
++    return user ? submitReview(payload.view, user, options, keepAlive) : new Response('ok')
++  }
++  const action = (Array.isArray(payload.actions) ? payload.actions : []).find(item => isJsonObject(item)
++    && (item.action_id === REVIEW_ACTION || item.action_id === DECLINE_ACTION))
++  if (!isJsonObject(action)) return null
++  const channel = isJsonObject(payload.channel) ? stringValue(payload.channel.id) : undefined
++  const message = isJsonObject(payload.message) ? payload.message : undefined
++  const ts = stringValue(message?.ts)
++  const id = stringValue(action.value)
++  if (!user || !channel || !ts || !id) return new Response('ok')
++  const place: Place = { channel, threadTs: stringValue(message?.thread_ts) ?? ts }
++  const card = { channel, ts }
++  // Slack allows three seconds for this response and for the modal trigger.
++  keepAlive(action.action_id === REVIEW_ACTION
++    ? openReview({ id, place, card, user, trigger: payload.trigger_id }, options)
++    : decline({ id, place, card, user }, options))
++  return new Response('ok')
++}
++
++type Click = { id: string; place: Place; card: { channel: string; ts: string }; user: string }
++
++async function openReview(click: Click & { trigger: unknown }, options: SlackbotV2Options): Promise<void> {
++  let viewId: string | undefined
++  try {
++    // Open before any lookup, because the trigger expires after three seconds.
++    const opened = await slackCall(options, 'views.open', {
++      trigger_id: String(click.trigger), view: notice('Loading…')
++    })
++    assertSlackOk('views.open', opened)
++    viewId = isJsonObject(opened.view) ? stringValue(opened.view.id) : undefined
++    if (!viewId) throw new Error('Slack modal has no id')
++    const row = await ownersView(click, options)
++    if (!row) return await updateView(viewId, notice(NOT_YOURS), options)
++    if (row.status !== 'pending' || !row.request || !row.payload_hash) {
++      await updateView(viewId, notice(GONE), options)
++      return await closeCard(click.card, row, options)
++    }
++    await updateView(viewId, reviewModal(row, click), options)
++  } catch (error) {
++    warn('slackbotv2_account_approval_review_failed', click.id, error, options)
++    if (viewId) await updateView(viewId, notice('Could not load this request. Close this window and try again.'), options)
++      .catch(() => undefined)
++  }
++}
++
++async function decline(click: Click, options: SlackbotV2Options): Promise<void> {
++  const tell = (text: string) => slackCall(options, 'chat.postEphemeral', {
++    channel: click.card.channel, thread_ts: click.place.threadTs, user: click.user, text
++  })
++  try {
++    const row = await ownersView(click, options)
++    if (!row) { await tell(NOT_YOURS); return }
++    if (row.status === 'pending' && row.payload_hash) {
++      row.status = await decide(threadId(click.place), click.user,
++        { id: click.id, choice: 'decline', payload_hash: row.payload_hash }, options)
++    }
++    await closeCard(click.card, row, options)
++      .catch(error => warn('slackbotv2_account_approval_close_failed', click.id, error, options))
++  } catch (error) {
++    warn('slackbotv2_account_approval_decline_failed', click.id, error, options)
++    const gone = error instanceof SessionApiError && error.status === 409
++    await tell(gone ? 'This request is no longer waiting.' : 'Could not save that. Please try again.').catch(() => undefined)
++  }
++}
++
++async function submitReview(
++  view: JsonObject, user: string, options: SlackbotV2Options, keepAlive: (promise: Promise<unknown>) => void
++): Promise<Response> {
++  let review: JsonObject
++  try {
++    review = JSON.parse(String(view.private_metadata)) as JsonObject
++  } catch {
++    return new Response('Invalid approval', { status: 400 })
++  }
++  const id = String(review.id)
++  const place: Place = { channel: String(review.channel_id), threadTs: String(review.thread_ts) }
++  const decided = (async () => {
++    try {
++      const status = await decide(threadId(place), user,
++        { id, choice: String(review.choice), payload_hash: String(review.payload_hash) }, options)
++      await closeCard({ channel: place.channel, ts: String(review.message_ts) }, { approval_id: id, status }, options)
++        .catch(error => warn('slackbotv2_account_approval_close_failed', id, error, options))
++      return notice(status === 'allowed' ? 'Approved. The result will appear in the thread.' : GONE)
++    } catch (error) {
++      if (error instanceof SessionApiError && error.status === 409) return notice(GONE)
++      if (error instanceof SessionApiError && error.status === 403) {
++        // Only the owner is given this modal, so their account has changed since.
++        return notice('Nothing was approved. Your Gmail connection may have changed. Reconnect it and ask again.')
++      }
++      warn('slackbotv2_account_approval_submit_failed', id, error, options)
++      // The decision may have been recorded before its reply was lost. A
++      // repeat of the same decision never runs the call twice.
++      return notice('Could not confirm your decision. Check the thread, then open the request again.')
++    }
++  })()
++  let timer: ReturnType<typeof setTimeout> | undefined
++  const first = await Promise.race([decided, new Promise<undefined>(resolve => {
++    timer = setTimeout(() => resolve(undefined), SUBMIT_ACK_TIMEOUT_MS)
++  })])
++  clearTimeout(timer)
++  if (!first) {
++    keepAlive(decided.then(async result => {
++      // Let Slack apply this response's view before it is replaced.
++      await new Promise(resolve => setTimeout(resolve, 500))
++      await updateView(String(view.id), result, options)
++    }).catch(error => warn('slackbotv2_account_approval_result_failed', id, error, options)))
++  }
++  return Response.json({ response_action: 'update', view: first ?? notice('Saving your decision…') })
++}
++
++function threadId(place: Place): string { return `slack:${place.channel}:${place.threadTs}` }
++
++/** Without a verified home team nobody can be identified, so the click fails and can be repeated. */
++async function identify(user: string, options: SlackbotV2Options): Promise<JsonObject> {
++  const person = await slackActorMetadata(options, user)
++  if (!person?.slack_team_id) throw new Error('Could not verify the Slack user')
++  return person
++}
++
++/** The request as the clicker may see it, or undefined when it is not theirs. */
++async function ownersView(click: Click, options: SlackbotV2Options): Promise<SessionAccountApproval | undefined> {
++  const person = await identify(click.user, options)
++  try {
++    const { viewer, approvals } = await sessionAccountApprovals(options, threadId(click.place), person)
++    return approvals.find(row => row.approval_id === click.id && row.owner_principal === viewer)
++  } catch (error) {
++    if (error instanceof SessionApiError && error.status === 403) return undefined
++    throw error
++  }
++}
++
++async function decide(
++  thread: string, user: string, decision: JsonObject, options: SlackbotV2Options
++): Promise<string> {
++  const person = await identify(user, options)
++  const { approvals } = await sessionAccountApprovals(options, thread, { ...person, decision })
++  return approvals.find(row => row.approval_id === decision.id)?.status ?? 'cancelled'
++}
++
++function openCard(id: string): JsonObject {
++  const text = 'I need approval to use a connected Gmail account. Only the person who asked can review the details.'
++  return { mrkdwn: false, text, blocks: [
++    { type: 'section', text: { type: 'plain_text', text } },
++    { type: 'actions', elements: [
++      { type: 'button', style: 'primary', action_id: REVIEW_ACTION, value: id, text: { type: 'plain_text', text: 'Review' } },
++      { type: 'button', action_id: DECLINE_ACTION, value: id, text: { type: 'plain_text', text: 'Decline' } }
++    ] }
++  ] }
++}
++
++async function closeCard(
++  card: { channel: string; ts: string }, row: SessionAccountApproval, options: SlackbotV2Options
++): Promise<void> {
++  if (row.status === 'pending') return
++  const text = row.status === 'allowed' ? 'Approved. Continuing the task.'
++    : row.status === 'declined' ? 'Declined.'
++      : row.status === 'expired' ? 'This request expired. Ask again to get a new one.'
++        : 'This request is no longer waiting.'
++  assertSlackOk('chat.update', await slackCall(options, 'chat.update', {
++    channel: card.channel, ts: card.ts, text, blocks: [{ type: 'section', text: { type: 'plain_text', text } }]
++  }))
++  await options.state?.set(cardKey(row.approval_id),
++    { messageTs: card.ts, closed: true } satisfies Card, STATE_TTL_MS)
++}
++
++function modal(title: string, blocks: JsonObject[], extra: JsonObject = {}): JsonObject {
++  return { type: 'modal', title: { type: 'plain_text', text: title },
++    close: { type: 'plain_text', text: 'Close' }, blocks, ...extra }
++}
++
++function notice(text: string): JsonObject {
++  return modal('Gmail request', [{ type: 'section', text: { type: 'plain_text', text } }])
++}
++
++function reviewModal(row: SessionAccountApproval, click: Click): JsonObject {
++  const request = row.request!
++  // The server refuses a plain `allow` for email.
++  const sends = request.service === 'Gmail' && request.action === 'Send email'
++  const blocks: JsonObject[] = sends ? [] : [{ type: 'section', text: { type: 'plain_text', text: request.action } }]
++  for (const { label, value } of request.details) {
++    blocks.push({ type: 'header', text: { type: 'plain_text', text: label, emoji: false } })
++    // Match code points so a split cannot bisect an emoji, which counts twice.
++    for (const text of value.match(new RegExp(`.{1,${SECTION_TEXT_LIMIT / 2}}`, 'gsu')) ?? ['(empty)']) {
++      blocks.push({ type: 'section', text: { type: 'plain_text', text, emoji: false } })
++    }
++  }
++  blocks.push({ type: 'context', elements: [{
++    type: 'plain_text', text: sends ? 'This sends the email from your Gmail account. It can’t be unsent.'
++      : 'Everyone in this thread can see the answer.'
++  }] })
++  const view = modal(sends ? 'Send this email?' : 'Use your Gmail?', blocks, {
++    callback_id: REVIEW_ACTION,
++    submit: { type: 'plain_text', text: sends ? 'Send email' : 'Allow' },
++    private_metadata: JSON.stringify({
++      channel_id: click.place.channel, thread_ts: click.place.threadTs, message_ts: click.card.ts,
++      id: row.approval_id, payload_hash: row.payload_hash, choice: sends ? 'send' : 'allow'
++    })
++  })
++  // Never offer to approve text the person cannot read in full.
++  return blocks.length > MODAL_BLOCK_LIMIT || Buffer.byteLength(JSON.stringify(view)) > MODAL_BYTE_LIMIT
++    ? notice('This request is too long to show in Slack, so it can’t be approved here. Decline it and ask for a shorter one.')
++    : view
++}
++
++async function updateView(id: string, view: JsonObject, options: SlackbotV2Options): Promise<void> {
++  assertSlackOk('views.update', await slackCall(options, 'views.update', { view_id: id, view }))
++}
++
++function warn(event: string, id: string, error: unknown, options: SlackbotV2Options): void {
++  options.logger?.warn(event, { approval_id: id, error: errorMessage(error) })
++}
+diff --git a/services/slackbotv2/src/channel-user-policy.ts b/services/slackbotv2/src/channel-user-policy.ts
+index bf240338bc67a3152fb294d734a65058c0ad9226..dcf15b66c9aa31b2d97ed89b98d4c82f6ba8685f 100644
+--- a/services/slackbotv2/src/channel-user-policy.ts
++++ b/services/slackbotv2/src/channel-user-policy.ts
+@@ -34,9 +34,9 @@ function object(value: unknown): Record<string, unknown> {
+   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+ }
+ 
+-function isNativeQuestionModal(payload: Record<string, unknown>): boolean {
++function isNativeModal(payload: Record<string, unknown>): boolean {
+   return payload.type === 'view_submission'
+-    && object(payload.view).callback_id === 'centaur.user_input:answer'
++    && ['centaur.user_input:answer', 'centaur.account_approval:review'].includes(String(object(payload.view).callback_id))
+ }
+ 
+ /** Modal submissions carry the original channel in signed private metadata. */
+@@ -45,7 +45,7 @@ export function slackWebhookChannels(payload: Record<string, unknown>): unknown[
+   const channel = object(payload.channel)
+   const container = object(payload.container)
+   const channels = [event.channel, event.channel_id, payload.channel_id, channel.id, container.channel_id]
+-  if (isNativeQuestionModal(payload)) {
++  if (isNativeModal(payload)) {
+     const metadata = object(payload.view).private_metadata
+     try { channels.push(object(JSON.parse(String(metadata))).channel_id) } catch { /* fail closed below */ }
+   }
+@@ -89,7 +89,7 @@ export function channelWebhookAllowed(payload: Record<string, unknown>, policy:
+   }
+   // Native workflow buttons always have a channel. A missing destination must
+   // not bypass the channel gate and then resolve to a protected workflow.
+-  if ((payload.type === 'block_actions' || isNativeQuestionModal(payload))
++  if ((payload.type === 'block_actions' || isNativeModal(payload))
+     && !channels.some(id => typeof id === 'string' && /^[CGD]/.test(id))) return false
+   return true
+ }
+diff --git a/services/slackbotv2/src/conflate.ts b/services/slackbotv2/src/conflate.ts
+index de2690c39da47d77c1a51eea6ea067de9e6f5c0e..36fb20d5e6fd593ad938629dc98f43ba46fc8af6 100644
+--- a/services/slackbotv2/src/conflate.ts
++++ b/services/slackbotv2/src/conflate.ts
+@@ -12,6 +12,10 @@ export class OpenQuestions {
+     return this.ids.size > 0
+   }
+ 
++  has(id: string): boolean {
++    return this.ids.has(id)
++  }
++
+   open(id: string): void {
+     this.ids.add(id)
+     this.onChange?.()
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 54ce4e0899c5378cdccadcc0dd64a381dfee048b..e33633666933300315369951604c154060f06ece 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -80,6 +80,7 @@ import {
+   serializeMessage,
+   SESSION_STEERING_DELIVERED_EVENT,
+   SESSION_STEERING_FAILED_EVENT,
++  SESSION_ACCOUNT_APPROVAL_EVENT,
+   SESSION_USER_INPUT_REQUESTED_EVENT,
+   SESSION_USER_INPUT_RESOLVED_EVENT,
+   sessionStreamError,
+@@ -134,6 +135,7 @@ import { isSlackStopCommand } from './stop-command'
+ import {
+   cancelNudges, handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError
+ } from './user-input'
++import { handleAccountApprovalInteraction, renderAccountApprovals } from './account-approval'
+ import {
+   beginPromptSuggestionMessage,
+   bindPromptSuggestionExecution,
+@@ -805,6 +807,8 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+       }
+       const userInputResponse = await handleSessionUserInputInteraction(interaction, options, stateConnected, keepAlive)
+       if (userInputResponse) return userInputResponse
++      const accountResponse = await handleAccountApprovalInteraction(interaction, options, keepAlive)
++      if (accountResponse) return accountResponse
+       const awaitAction = interaction?.type === 'block_actions'
+         && Array.isArray(interaction.actions)
+         && interaction.actions.some(action => isJsonObject(action)
+@@ -3757,7 +3761,7 @@ async function renderFallbackFinalAnswer(
+     const chatStream = fallback.collectChatSdk(
+       slackSafeChatSdkStream(
+         harnessToChatSdkStream(
+-          fallback.collectSource(stream),
++          fallback.collectSource(withAccountApprovals(thread, stream, options, trace)),
+           fallback.withRendererOptions(fallbackRendererOptions(options))
+         )
+       )
+@@ -5954,6 +5958,24 @@ async function closeAssistantStatus(
+   await setAssistantStatus(thread, '', options, trace)
+ }
+ 
++/** A final-answer replay shows no progress, but a person must still be able to decide. */
++async function* withAccountApprovals(
++  thread: Thread,
++  stream: AsyncIterable<SlackbotV2RendererSource>,
++  options: SlackbotV2Options,
++  trace?: SlackbotV2Trace
++): AsyncIterable<SlackbotV2RendererSource> {
++  for await (const event of stream) {
++    try {
++      if (await renderAccountApprovals(thread, event, options)) continue
++    } catch (error) {
++      traceWarn(options, 'slackbotv2_account_approval_render_failed', trace, { error: errorMessage(error) })
++      continue
++    }
++    yield event
++  }
++}
++
+ /**
+  * Slack hides the thread-wide assistant status when a new message is posted
+  * in the thread, and the steering handoff deliberately leaves the status to
+@@ -5981,13 +6003,26 @@ async function* restoreAssistantStatusAfterSteering(
+         await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
+       }
+       if (rendered) continue
++      const approval = await renderAccountApprovals(thread, event, options)
++      if (approval) {
++        // The event names no call, and a turn asks for one at a time.
++        if (approval === 'waiting') tracker.questions.open(SESSION_ACCOUNT_APPROVAL_EVENT)
++        else tracker.questions.close(SESSION_ACCOUNT_APPROVAL_EVENT)
++        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
++        continue
++      }
+     } catch (error) {
+       const kind = sessionEventKind(event)
+-      if (kind === SESSION_USER_INPUT_REQUESTED_EVENT) throw new UserInputRenderError(error)
++      const asked = tracker.questions.has(SESSION_ACCOUNT_APPROVAL_EVENT)
++      if (kind === SESSION_USER_INPUT_REQUESTED_EVENT || (kind === SESSION_ACCOUNT_APPROVAL_EVENT && !asked)) throw new UserInputRenderError(error)
+       // Closing stale buttons must not hide the task's final answer. The API
+       // already rejects answers to a resolved or cancelled request.
+       traceWarn(options, 'slackbotv2_user_input_close_failed', trace, { error: errorMessage(error) })
+-      if (kind === SESSION_USER_INPUT_RESOLVED_EVENT) continue
++      if (kind === SESSION_ACCOUNT_APPROVAL_EVENT) {
++        tracker.questions.close(SESSION_ACCOUNT_APPROVAL_EVENT)
++        await setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)
++      }
++      if (kind === SESSION_USER_INPUT_RESOLVED_EVENT || kind === SESSION_ACCOUNT_APPROVAL_EVENT) continue
+     }
+     const steeringEvent = steeringEventKind(event)
+     if (steeringEvent) {
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index 00a7e6bd62cd26fd9f352572b298c4879e846465..94983f06f5907377a45fdf7b891a92beea08e7df 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -941,6 +941,31 @@ export const SESSION_SANDBOX_READY_EVENT = 'session.sandbox_ready'
+ export const SESSION_USER_INPUT_REQUESTED_EVENT = 'session.user_input.requested'
+ export const SESSION_USER_INPUT_RESOLVED_EVENT = 'session.user_input.resolved'
+ 
++export const SESSION_ACCOUNT_APPROVAL_EVENT = 'session.account_approval'
++
++/**
++ * Account calls waiting in a thread. Without a person this lists only that they
++ * exist. With one, api-rs records their decision, if any, and returns their view.
++ */
++export async function sessionAccountApprovals(
++  options: SlackbotV2Options,
++  threadId: string,
++  person?: JsonObject
++): Promise<{ viewer: string; approvals: import('./types').SessionAccountApproval[] }> {
++  const action = person ? 'decide account approval' : 'list account approvals'
++  const response = await fetchWithTimeout(
++    options.fetch ?? globalThis.fetch,
++    `${apiSessionUrl(options, threadId)}/account-approvals`,
++    person
++      ? { method: 'POST', headers: apiHeaders(options), body: JSON.stringify(person) }
++      : { headers: apiHeaders(options, false) },
++    sessionApiTimeoutMs(options),
++    action
++  )
++  await ensureApiOk(response, action)
++  return response.json()
++}
++
+ export async function getSessionUserInput(
+   options: SlackbotV2Options,
+   threadId: string,
+@@ -1186,9 +1211,22 @@ export async function openSessionEventStream(
+   }
+ }
+ 
++/** Who acted, for api-rs to resolve. Their home team comes from users.info, never from the event. */
++export async function slackActorMetadata(
++  options: SlackbotV2Options, slackUserId: string
++): Promise<JsonObject | undefined> {
++  if (!options.slackHomeTeamId) return undefined
++  const team = stringValue((await fetchSlackUserProfile(options, slackUserId))?.team_id)
++  return {
++    ...slackHomeTeamMetadata(options),
++    slack_user_id: slackUserId,
++    ...(team ? { slack_team_id: team } : {})
++  }
++}
++
+ /**
+  * `slackUserId` names who asked to stop. An API client's verified turn accepts
+- * a stop only from its own person, so their team comes from users.info.
++ * a stop only from its own person.
+  */
+ export async function interruptSessionExecution(
+   options: SlackbotV2Options,
+@@ -1196,15 +1234,7 @@ export async function interruptSessionExecution(
+   reason: string,
+   slackUserId?: string
+ ): Promise<SlackbotV2InterruptSessionResponse> {
+-  let metadata: JsonObject | undefined
+-  if (slackUserId && options.slackHomeTeamId) {
+-    const team = stringValue((await fetchSlackUserProfile(options, slackUserId))?.team_id)
+-    metadata = {
+-      ...slackHomeTeamMetadata(options),
+-      slack_user_id: slackUserId,
+-      ...(team ? { slack_team_id: team } : {})
+-    }
+-  }
++  const metadata = slackUserId ? await slackActorMetadata(options, slackUserId) : undefined
+   return recordSessionApiOperation(
+     'interrupt_session',
+     () => postInterruptSessionExecution(options, threadId, reason, metadata),
+@@ -2129,6 +2159,8 @@ async function executeSession(
+   const requesterIdentity = await resolveRequesterIdentity(options, message)
+   const idleTimeoutMs = sessionIdleTimeoutMs(options)
+   const recordedModel = metadataModel ?? model
++  const interactive = !!requesterIdentity.slackUserId
++    && supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl)
+   const body: SlackbotV2ExecuteSessionRequest = {
+     idempotency_key: message.id,
+     // Record the model this execution runs on (persona pin, else explicit
+@@ -2141,7 +2173,8 @@ async function executeSession(
+       message,
+       {
+         action: 'execute',
+-        supports_user_input: !!requesterIdentity.slackUserId && supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl),
++        supports_user_input: interactive,
++        supports_account_approval: interactive,
+         ...(options.promptSuggestionsEnabled === true
+           && options.agentViewEnabled === true
+           && metadataHarnessType === 'claudecode'
+@@ -2884,6 +2917,7 @@ async function* parseSessionEventStream(
+       event.event === 'session.activity_summary' ||
+       event.event === SESSION_USER_INPUT_REQUESTED_EVENT ||
+       event.event === SESSION_USER_INPUT_RESOLVED_EVENT ||
++      event.event === SESSION_ACCOUNT_APPROVAL_EVENT ||
+       event.event === SESSION_STEERING_DELIVERED_EVENT ||
+       event.event === SESSION_STEERING_FAILED_EVENT
+     ) {
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index 512b1568c0a8cd7d35caf252fa90879d468d9843..c20b0081000b2f8b40f35d22aa5426d5ca537ad4 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -464,6 +464,15 @@ export type SlackbotV2RenderObligation = {
+ 
+ export type SlackbotV2MessageMode = 'append' | 'execute'
+ 
++/** One call to a person's own connected account. Only its owner's view has the details. */
++export type SessionAccountApproval = {
++  approval_id: string
++  owner_principal?: string
++  status: string
++  request?: { service: string; action: string; details: { label: string; value: string }[] }
++  payload_hash?: string
++}
++
+ export type SlackbotV2RendererSource = RustSessionStreamEvent | JsonObject
+ 
+ export type SlackbotV2Trace = {
+diff --git a/services/slackbotv2/src/user-input.ts b/services/slackbotv2/src/user-input.ts
+index ae89e757747004ed1f43d074e8f7786c8705fa46..77788cd8d1b521c032814a97ee0df3dc8256bac0 100644
+--- a/services/slackbotv2/src/user-input.ts
++++ b/services/slackbotv2/src/user-input.ts
+@@ -531,7 +531,7 @@ async function findPostedCard(card: QuestionCard, options: SlackbotV2Options): P
+   throw new Error('Question card recovery exceeded the thread page limit')
+ }
+ 
+-async function slackCall(options: SlackbotV2Options, method: string, body: JsonObject) {
++export async function slackCall(options: SlackbotV2Options, method: string, body: JsonObject) {
+   return withSlackApiTimeout(options, method, () => callSlackApi(method, body, {
+     apiUrl: options.slackApiUrl, token: options.botToken,
+     fetch: options.fetch as typeof globalThis.fetch | undefined
+diff --git a/services/slackbotv2/test/account-approval.test.ts b/services/slackbotv2/test/account-approval.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..41d9787a9da63f706d1c6b1f2949579659c55d7b
+--- /dev/null
++++ b/services/slackbotv2/test/account-approval.test.ts
+@@ -0,0 +1,217 @@
++import { createHmac } from 'node:crypto'
++import { afterEach, describe, expect, spyOn, test } from 'bun:test'
++import { createMemoryState } from '@chat-adapter/state-memory'
++import type { Thread } from 'chat'
++import { createSlackbotV2 } from '../src/index'
++import { renderAccountApprovals } from '../src/account-approval'
++import type { JsonObject, SlackbotV2Options } from '../src/types'
++
++const ID = '11111111-1111-4111-8111-111111111111'
++const THREAD = 'slack:C1:1700000000.000001'
++const SECRET = 'test-approval-signing-secret'
++const CARD_TS = '1700000001.000001'
++const event = { eventKind: 'session.account_approval', data: {} }
++const BODY = 'Please send a new ID.'
++const email = (body = BODY) => ({ service: 'Gmail', action: 'Send email', details: [
++  { label: 'To', value: 'customer@example.test' }, { label: 'Body', value: body }
++] })
++
++function harness(request: JsonObject = email()) {
++  const state = createMemoryState()
++  const row = { approval_id: ID, owner_principal: 'prn_ada', status: 'pending' }
++  const slack: { method: string; body: JsonObject }[] = []
++  const posted: JsonObject[] = []
++  let failure: number | undefined
++  let team: string | undefined = 'T1'
++  let gate: Promise<void> | undefined
++  const people: Record<string, string> = { U1: 'prn_ada', U2: 'prn_grace' }
++  const options: SlackbotV2Options = {
++    apiUrl: 'http://session.test', slackApiUrl: 'http://slack.test/api/', state, slackHomeTeamId: 'T1',
++    botToken: 'xoxb-test-only', botUserId: 'UBOT', signingSecret: SECRET, recoverRenderObligationsOnStart: false,
++    fetch: async (input, init) => {
++      const url = new URL(String(input))
++      if (url.hostname === 'session.test') {
++        if (!decodeURIComponent(url.pathname).endsWith(`/${THREAD}/account-approvals`)) throw new Error(`Unexpected ${url}`)
++        if (init?.method !== 'POST') return Response.json({ viewer: 'prn_', approvals: [row] })
++        const body: JsonObject = JSON.parse(String(init.body))
++        posted.push(body)
++        expect(body.slack_team_id).toBe('T1')
++        const viewer = people[String(body.slack_user_id)]
++        if (!viewer) return Response.json({ error: 'forbidden' }, { status: 403 })
++        const decision = body.decision as JsonObject | undefined
++        if (decision) {
++          await gate
++          if (failure) return Response.json({ error: 'refused' }, { status: failure })
++          if (viewer !== row.owner_principal) return Response.json({ error: 'forbidden' }, { status: 403 })
++          row.status = decision.choice === 'decline' ? 'declined' : 'allowed'
++        }
++        const own = viewer === row.owner_principal && row.status === 'pending'
++        return Response.json({ viewer, approvals: [{ ...row, ...(own && { request, payload_hash: 'hash' }) }] })
++      }
++      const method = url.pathname.split('/').at(-1)!
++      const form = Object.fromEntries([...(init?.body ? new URLSearchParams(String(init.body)) : url.searchParams)]
++        .map(([key, value]) => { try { return [key, JSON.parse(value)] } catch { return [key, value] } })) as JsonObject
++      if (method === 'users.info') return Response.json({ ok: true, user: { id: form.user!, ...(team && { team_id: team }) } })
++      if (method === 'users.profile.get') return Response.json({ ok: true, profile: {} })
++      slack.push({ method, body: form })
++      if (method === 'views.open') return Response.json({ ok: true, view: { id: 'V1' } })
++      return Response.json({ ok: true, ts: CARD_TS })
++    }
++  }
++  // Profile lookups use the global fetch.
++  spyOn(globalThis, 'fetch').mockImplementation(options.fetch as typeof fetch)
++  const bot = createSlackbotV2(options)
++  const deliver = async (payload: JsonObject) => {
++    const timestamp = Math.floor(Date.now() / 1000)
++    const body = new URLSearchParams({ payload: JSON.stringify({ team: { id: 'T1' }, ...payload }) }).toString()
++    const signature = createHmac('sha256', SECRET).update(`v0:${timestamp}:${body}`).digest('hex')
++    const response = await bot.app.request('/api/slack/actions', { method: 'POST', body, headers: {
++      'content-type': 'application/x-www-form-urlencoded',
++      'x-slack-request-timestamp': String(timestamp), 'x-slack-signature': `v0=${signature}`
++    } })
++    await bot.drain(5000)
++    return response
++  }
++  const of = (method: string) => slack.filter(call => call.method === method).map(call => call.body)
++  return {
++    row, slack, posted, options, of,
++    fail: (status: number | undefined) => { failure = status },
++    loseTeam: () => { team = undefined },
++    hold: (wait: Promise<void>) => { gate = wait },
++    render: async () => {
++      await state.connect()
++      return renderAccountApprovals({ id: THREAD } as Thread, event, options)
++    },
++    click: (name: string, user = 'U1') => deliver({
++      type: 'block_actions', user: { id: user }, channel: { id: 'C1' }, trigger_id: 'trigger',
++      message: { ts: CARD_TS, thread_ts: '1700000000.000001' },
++      actions: [{ action_id: `centaur.account_approval:${name}`, value: ID }]
++    }),
++    shown: () => of('views.update').at(-1)!.view as JsonObject,
++    submit: (view: JsonObject, user = 'U1') => deliver({
++      type: 'view_submission', user: { id: user },
++      view: { id: 'V1', callback_id: view.callback_id!, private_metadata: view.private_metadata! }
++    })
++  }
++}
++
++const fetched = globalThis.fetch
++afterEach(() => { globalThis.fetch = fetched })
++
++describe('account approvals in Slack', () => {
++  test('the thread learns only that a decision is waiting, once', async () => {
++    const h = harness()
++    expect(await h.render()).toBe('waiting')
++    expect(await h.render()).toBe('waiting')
++    expect(h.of('chat.postMessage')).toHaveLength(1)
++    const card = JSON.stringify(h.of('chat.postMessage'))
++    expect(card).toContain('Only the person who asked')
++    expect(card).not.toContain('customer@example.test')
++    expect(card).not.toContain(BODY)
++    expect(h.posted).toEqual([])
++  })
++
++  test('the owner reads the whole email and sends exactly that request', async () => {
++    const long = '😀'.repeat(4000)
++    const h = harness(email(long))
++    await h.render()
++    await h.click('review')
++    const view = h.shown()
++    expect(view.submit).toMatchObject({ text: 'Send email' })
++    const texts = (view.blocks as { text?: { text: string } }[]).map(block => block.text?.text ?? '')
++    expect(texts).toContain('customer@example.test')
++    expect(texts.join('')).toContain(long)
++    expect(texts.every(text => text.length <= 3000)).toBe(true)
++
++    const response = await (await h.submit(view)).json() as { view: JsonObject }
++    expect(JSON.stringify(response.view)).toContain('Approved.')
++    expect(h.posted.at(-1)).toMatchObject({ slack_user_id: 'U1', decision: { id: ID, choice: 'send', payload_hash: 'hash' } })
++    expect(h.of('chat.update')).toHaveLength(1)
++    expect(h.of('chat.update')[0]!.text).toContain('Approved')
++    expect(await h.render()).toBe('handled')
++    expect(h.of('chat.update')).toHaveLength(1)
++  })
++
++  test('nobody else can read, send or decline it', async () => {
++    const h = harness()
++    await h.render()
++    for (const user of ['U2', 'U3']) {
++      await h.click('review', user)
++      expect(JSON.stringify(h.shown())).toContain('Only the person who asked')
++      expect(h.shown().submit).toBeUndefined()
++      await h.click('decline', user)
++      expect(h.of('chat.postEphemeral').at(-1)).toMatchObject({ user, text: 'Only the person who asked can review this.' })
++    }
++    expect(h.posted.every(body => !body.decision)).toBe(true)
++    expect(JSON.stringify(h.slack)).not.toContain('customer@example.test')
++    await h.click('review')
++    const stolen = await (await h.submit(h.shown(), 'U2')).json() as JsonObject
++    expect(JSON.stringify(stolen)).toContain('Nothing was approved')
++    expect(h.row.status).toBe('pending')
++  })
++
++  test('the owner can decline from the thread', async () => {
++    const h = harness()
++    await h.render()
++    await h.click('decline')
++    expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'decline' } })
++    expect(h.of('chat.update')[0]!.text).toBe('Declined.')
++  })
++
++  test('other Gmail calls use Allow, and an email never does', async () => {
++    const h = harness({ service: 'Gmail', action: 'Create unsent draft', details: [{ label: 'To', value: 'a@example.test' }] })
++    await h.click('review')
++    expect(h.shown().submit).toMatchObject({ text: 'Allow' })
++    await h.submit(h.shown())
++    expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'allow' } })
++  })
++
++  test('reading a draft says the thread can see the answer', async () => {
++    const h = harness({ service: 'Gmail', action: 'Read draft', details: [{ label: 'Draft ID', value: 'draft-1' }] })
++    await h.click('review')
++    expect((h.shown().blocks as JsonObject[]).at(-1)).toMatchObject({
++      type: 'context', elements: [{ text: 'Everyone in this thread can see the answer.' }]
++    })
++  })
++
++  test('text too long to show in full cannot be approved', async () => {
++    const h = harness(email('a'.repeat(200_000)))
++    await h.click('review')
++    expect(h.shown().submit).toBeUndefined()
++    expect(JSON.stringify(h.shown())).toContain('too long')
++  })
++
++  test('a stale or unconfirmed decision never reads as sent', async () => {
++    const h = harness()
++    await h.click('review')
++    const view = h.shown()
++    for (const [status, words] of [[409, 'no longer waiting'], [503, 'Could not confirm']] as const) {
++      h.fail(status)
++      expect(await (await h.submit(view)).text()).toContain(words)
++    }
++    expect(h.of('chat.update')).toEqual([])
++    h.fail(undefined)
++    h.row.status = 'expired'
++    await h.click('review')
++    expect(JSON.stringify(h.shown())).toContain('no longer waiting')
++    expect(h.of('chat.update')[0]!.text).toContain('expired')
++  })
++
++  test('a click by someone Slack cannot identify reaches nobody\'s account', async () => {
++    const h = harness()
++    h.loseTeam()
++    await h.click('review')
++    expect(JSON.stringify(h.shown())).toContain('Could not load')
++    await h.click('decline')
++    expect(h.of('chat.postEphemeral')[0]!.text).toContain('try again')
++    expect(h.posted).toEqual([])
++  })
++
++  test('a slow decision answers Slack in time and then shows the result', async () => {
++    const h = harness()
++    await h.click('review')
++    h.hold(new Promise(resolve => setTimeout(resolve, 2300)))
++    expect(await (await h.submit(h.shown())).text()).toContain('Saving your decision')
++    expect(JSON.stringify(h.shown())).toContain('Approved.')
++  })
++})
+diff --git a/services/slackbotv2/test/channel-user-policy.test.ts b/services/slackbotv2/test/channel-user-policy.test.ts
+index 1c0cf647eec3b7a850ed686fdec54ceb7aaf8991..a61efd80a243cef535fb962c357c9a27a3813844 100644
+--- a/services/slackbotv2/test/channel-user-policy.test.ts
++++ b/services/slackbotv2/test/channel-user-policy.test.ts
+@@ -60,13 +60,15 @@ describe('channel user admission', () => {
+     message.author.userId = 'UAPPROVED'
+     expect(await isAllowedSlackMessage(message, options, logger)).toBe(true)
+   })
+-  it('checks the original channel on native question modal submissions', () => {
+-    const modal = { type: 'view_submission', team: { id: 'THOME' }, user: { id: 'UOTHER' },
+-      view: { callback_id: 'centaur.user_input:answer', private_metadata: JSON.stringify({ channel_id: 'CPROTECTED' }) } }
+-    expect(channelWebhookAllowed(modal, policy)).toBe(false)
+-    expect(channelWebhookAllowed({ ...modal, user: { id: 'UAPPROVED' } }, policy)).toBe(true)
+-    expect(channelWebhookAllowed({ ...modal, channel: { id: 'COTHER' } }, policy)).toBe(false)
+-    expect(channelWebhookAllowed({ ...modal, view: { ...modal.view, private_metadata: '{}' } }, policy)).toBe(false)
++  it('checks the original channel on native modal submissions', () => {
++    for (const callback_id of ['centaur.user_input:answer', 'centaur.account_approval:review']) {
++      const modal = { type: 'view_submission', team: { id: 'THOME' }, user: { id: 'UOTHER' },
++        view: { callback_id, private_metadata: JSON.stringify({ channel_id: 'CPROTECTED' }) } }
++      expect(channelWebhookAllowed(modal, policy)).toBe(false)
++      expect(channelWebhookAllowed({ ...modal, user: { id: 'UAPPROVED' } }, policy)).toBe(true)
++      expect(channelWebhookAllowed({ ...modal, channel: { id: 'COTHER' } }, policy)).toBe(false)
++      expect(channelWebhookAllowed({ ...modal, view: { ...modal.view, private_metadata: '{}' } }, policy)).toBe(false)
++    }
+   })
+ })
+ 
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 8d9bafc2b2d7245531586345369c6cbdb1ceef2a..4c143a22dc8323af89d88b7e6bf0a29ff422c218 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -3669,10 +3669,15 @@ describe('slackbotv2', () => {
+       bot = createProductionDefaultTestBot({
+         activitySummaryStatusEnabled: true, agentViewEnabled: true,
+         mirrorDelegatedTurns: true, slackHomeTeamId: TEAM_ID,
+-        fetch: (input, init) => new URL(input instanceof Request ? input.url : String(input))
+-          .pathname.endsWith(`/user-input/${REQUEST_ID}`)
+-          ? Promise.resolve(Response.json(question)) : fetch(input, init)
++        fetch: (input, init) => {
++          const { pathname } = new URL(input instanceof Request ? input.url : String(input))
++          if (pathname.endsWith(`/user-input/${REQUEST_ID}`)) return Promise.resolve(Response.json(question))
++          if (!pathname.endsWith('/account-approvals')) return fetch(input, init)
++          return Promise.resolve(approval.down ? Response.json({ error: 'restarting' }, { status: 503 })
++            : Response.json({ viewer: 'prn_', approvals: [{ approval_id: REQUEST_ID, status: approval.status }] }))
++        }
+       })
++      const approval = { status: 'pending', down: false }
+       codexApi.autoRespond = false
+       const parent = await postUserMessage('Context')
+       const key = threadKey(parent.ts)
+@@ -3692,7 +3697,8 @@ describe('slackbotv2', () => {
+       }
+       await waitFor(() => codexApi.streamCount === 1)
+       return {
+-        finished, key, parent,
++        finished, key, parent, approval,
++        refreshApprovals: () => codexApi.emitSessionEvent(key, 'session.account_approval', {}),
+         ask: () => codexApi.emitSessionEvent(key, 'session.user_input.requested', { request_id: REQUEST_ID }),
+         resolve: (status = 'resolved') => {
+           question.status = status
+@@ -3744,6 +3750,27 @@ describe('slackbotv2', () => {
+       }
+     )
+ 
++    it.each([false, true])('closes the reply while a Gmail approval waits, then answers once (lost refresh: %s)', async lost => {
++      const turn = await startTurn()
++      turn.summarize('Writing the email')
++      await waitFor(() => openStreams() === 1)
++      turn.refreshApprovals()
++      await waitFor(() => openStreams() === 0 && sessionStatuses().at(-1) === 'suspended')
++      expect(await threadText(turn.parent.ts)).toContain('Only the person who asked can review the details.')
++      if (lost) turn.approval.down = true
++      else turn.approval.status = 'allowed'
++      turn.refreshApprovals()
++      await waitFor(() => sessionStatuses().at(-1) === 'processing')
++      turn.answer('Sent.')
++      await turn.finished()
++      const transcripts = slackStreamTranscripts(slackApi.calls)
++      expect(transcripts).toHaveLength(2)
++      expect(markdown(transcripts[1]!)).toBe('Sent.')
++      const text = await threadText(turn.parent.ts)
++      expect(text.includes('Approved. Continuing the task.')).toBe(!lost)
++      expect(sessionStatuses().at(-1)).toBe('active')
++    })
++
+     it('does not repeat the finished progress card above an answer that follows a question', async () => {
+       const turn = await startTurn()
+       turn.summarize('Checking fields')
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 41d3d762c1eb6598831db2cb00f1648b97bfc229..02de1a7bb69c3e2fdb09eae1c9999a43831e86c8 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -200,6 +200,7 @@ describe('native question deployment admission', () => {
+       }, forwardInput(apiMessage('Choose a project', { threadId })))
+       const execute = requests.find(request => request.url.endsWith('/execute'))!.body as JsonObject
+       expect((execute.metadata as JsonObject).supports_user_input).toBe(enabled)
++      expect((execute.metadata as JsonObject).supports_account_approval).toBe(enabled)
+       expect((executeLine(requests).trace_metadata as JsonObject).supports_user_input).toBe(enabled)
+     }
+   })

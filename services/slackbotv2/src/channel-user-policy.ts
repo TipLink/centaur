@@ -34,9 +34,9 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-function isNativeQuestionModal(payload: Record<string, unknown>): boolean {
+function isNativeModal(payload: Record<string, unknown>): boolean {
   return payload.type === 'view_submission'
-    && object(payload.view).callback_id === 'centaur.user_input:answer'
+    && ['centaur.user_input:answer', 'centaur.account_approval:review'].includes(String(object(payload.view).callback_id))
 }
 
 /** Modal submissions carry the original channel in signed private metadata. */
@@ -45,7 +45,7 @@ export function slackWebhookChannels(payload: Record<string, unknown>): unknown[
   const channel = object(payload.channel)
   const container = object(payload.container)
   const channels = [event.channel, event.channel_id, payload.channel_id, channel.id, container.channel_id]
-  if (isNativeQuestionModal(payload)) {
+  if (isNativeModal(payload)) {
     const metadata = object(payload.view).private_metadata
     try { channels.push(object(JSON.parse(String(metadata))).channel_id) } catch { /* fail closed below */ }
   }
@@ -89,7 +89,7 @@ export function channelWebhookAllowed(payload: Record<string, unknown>, policy: 
   }
   // Native workflow buttons always have a channel. A missing destination must
   // not bypass the channel gate and then resolve to a protected workflow.
-  if ((payload.type === 'block_actions' || isNativeQuestionModal(payload))
+  if ((payload.type === 'block_actions' || isNativeModal(payload))
     && !channels.some(id => typeof id === 'string' && /^[CGD]/.test(id))) return false
   return true
 }

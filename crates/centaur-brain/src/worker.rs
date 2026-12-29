@@ -1179,8 +1179,9 @@ impl Brain {
         }
         if interactive.accounts
             && as_of.is_none()
-            && thread_key.starts_with("api:")
-            && thread_key.contains(":s:")
+            && (thread_key.starts_with("slack:")
+                || (thread_key.starts_with("api:")
+                    && (thread_key.contains(":s:") || thread_key.contains(":case:"))))
             && let Some(host) = self.code_mode.account_host.clone()
         {
             tools = tools.tool(crate::account_calls::AccountTool {
@@ -1637,7 +1638,10 @@ impl Thread {
             let sender = caller_metadata
                 .and_then(|m| m.get("account_approver"))
                 .map(|a| &a["principal"]);
-            if owner != sender || owner.is_some_and(|id| !id.is_string()) {
+            // Slack names its speaker on every message, so `same_speaker` below
+            // already proves it.
+            let named = thread_key.starts_with("slack:") && sender.is_none();
+            if !named && (owner != sender || owner.is_some_and(|id| !id.is_string())) {
                 return Err(ThreadError::Conflict(
                     "account turns require a separate input".into(),
                 ));
@@ -1683,17 +1687,33 @@ impl Thread {
                 "service_tier": turn_initial.service_tier,
             },
         });
-        // A steer joins the running turn's binding and never brings its own.
-        if !steer && let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
+        // A steer joins the running turn's binding and never brings its own. A
+        // Slack turn that lost its tools still answers, without the account.
+        let toolless = thread_key.starts_with("slack:") && tool_token.is_none();
+        if !steer
+            && !toolless
+            && let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver"))
+        {
             let client = caller_metadata
                 .and_then(|m| m.get("api_client_id"))
                 .and_then(Value::as_str);
-            if requester.is_some()
+            let owner = binding["principal"].as_str().unwrap_or_default();
+            let room = match client {
+                Some(id) => {
+                    !id.is_empty()
+                        && ["s", "case"]
+                            .iter()
+                            .any(|kind| thread_key.starts_with(&format!("api:{id}:{kind}:")))
+                }
+                None => thread_key.starts_with("slack:"),
+            };
+            let may_ask = |id| crate::account_calls::may_ask(thread_key, id, owner);
+            if !room
                 || self.as_of.is_some()
-                || !client.is_some_and(|id| {
-                    !id.is_empty() && thread_key.starts_with(&format!("api:{id}:s:"))
-                })
-                || !tool_token.as_ref().is_some_and(|t| t.requester.is_none())
+                || !may_ask(requester.as_deref())
+                || !tool_token
+                    .as_ref()
+                    .is_some_and(|t| may_ask(t.requester.as_deref()))
             {
                 return Err(ThreadError::BadRequest("invalid account turn".into()));
             }
