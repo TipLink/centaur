@@ -1,0 +1,426 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 086857a9344a4991934b3ee75461a4d1881ec0ef..17931cd70e81304f67b518b49d06655757a1edd2 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -68,6 +68,7 @@ pub(crate) struct DelegatedUser {
+     pub email: String,
+     name: Option<String>,
+     slack: Option<(String, String)>,
++    has_slack_identity: bool,
+     pub(crate) expires_at: i64,
+ }
+ 
+@@ -86,6 +87,7 @@ impl DelegatedUser {
+             email,
+             name: reader.name,
+             slack: reader.team_id.zip(reader.subject),
++            has_slack_identity: reader.has_slack_identity,
+             expires_at: assertion.expires_at,
+         })
+     }
+@@ -106,6 +108,17 @@ impl DelegatedUser {
+         self.slack().filter(|(home, _)| *home == team)
+     }
+ 
++    /// Without a linked Slack identity, the same workspace lookup by email that
++    /// session reads use.
++    pub(crate) async fn find_slack_in(&mut self, channel: &ChannelPrincipal) {
++        if !self.has_slack_identity
++            && let Some(team) = channel.channel["team_id"].as_str()
++            && let Some(id) = crate::slack_proxy::slack_reader_id(team, &self.email).await
++        {
++            self.slack = Some((team.to_owned(), id));
++        }
++    }
++
+     /// The requester ID to answer a question as, when they were asked it.
+     pub(crate) fn responder<'a>(
+         &self,
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 389e808443f83fd8cca9192a1f84147e09a9c81c..0b94e842040acd71f0d6465ec0881e2d7c30a592 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -37,6 +37,8 @@ const TEAM: &str = "T12345678";
+ const OK: StatusCode = StatusCode::OK;
+ const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
+ const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
++const ACCOUNT_AUTHORIZATION: &str = "x-centaur-account-authorization";
++const ACCOUNT_ASSERTION: &str = "x-centaur-account-assertion";
+ 
+ #[derive(Clone)]
+ struct Person {
+@@ -431,6 +433,13 @@ impl Fixture {
+     }
+ }
+ 
++async fn spawn(app: Router) -> String {
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let url = format!("http://{}", listener.local_addr().unwrap());
++    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++    url
++}
++
+ async fn json_body(response: axum::response::Response) -> Value {
+     // An event stream never ends, and only its status matters here.
+     if response.headers().get(header::CONTENT_TYPE) == Some(&"text/event-stream".parse().unwrap()) {
+@@ -789,8 +798,16 @@ async fn questions_are_answered_only_by_the_person_who_was_asked() {
+         f.as_person(&f.ada, &path, None, FORBIDDEN).await;
+         f.as_person(&f.ada, &path, Some(&forged), FORBIDDEN).await;
+     }
+-    // Machine clients still have no question routes on Slack threads.
+-    f.send(&f.slack("/user-input"), &f.machine.1, &[], None, FORBIDDEN)
++    // The pair cannot stand in for a person the primary already acts for.
++    let own = f.issuer.token(&f.grace.email);
++    let other = f.issuer.token(&f.ada.email);
++    let bearer = format!("Bearer {}", f.client.1);
++    let both = [
++        ("x-centaur-user-assertion", own.as_str()),
++        (ACCOUNT_AUTHORIZATION, bearer.as_str()),
++        (ACCOUNT_ASSERTION, other.as_str()),
++    ];
++    f.send(&f.slack("/user-input"), &f.client.1, &both, None, FORBIDDEN)
+         .await;
+     // Trusted ingress must still name the responder.
+     let unnamed = json!({"execution_id":"exe_1","answers":{}});
+@@ -805,6 +822,153 @@ async fn questions_are_answered_only_by_the_person_who_was_asked() {
+     .await;
+ }
+ 
++#[tokio::test]
++async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let no_slack = format!("lookup-{}@example.test", f.suffix).to_lowercase();
++    sqlx::query(
++        "WITH person AS (INSERT INTO users(email,status,created_at,updated_at)
++             VALUES ($1,'active',now(),now()) RETURNING id)
++         INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
++         SELECT 'user',id,id,now(),now() FROM person",
++    )
++    .bind(&no_slack)
++    .execute(&f.console)
++    .await
++    .unwrap();
++    let ask = |id: &str, requester: Option<&str>| {
++        json!({"request_id":id,"execution_id":"exe_1","requester_user_id":requester,
++            "questions":[],"status":"pending"})
++    };
++    *f.questions.lock().unwrap() = vec![
++        ask("ada", Some(&f.ada.slack)),
++        ask("principal", Some(&f.ada.principal)),
++        ask("grace", Some(&f.grace.slack)),
++        ask("lookup", Some("ULOOKUP123")),
++        ask("nobody", None),
++    ];
++    let list = f.slack("/user-input");
++    let own = format!("/api/session/api:{}:own", f.machine.0);
++    let path = |id: &str| f.slack(&format!("/user-input/{id}"));
++    let forged = json!({"execution_id":"exe_1","answers":{},"responder_user_id":f.ada.slack});
++    let answers = || {
++        let calls = f.brain.lock().unwrap();
++        calls.iter().filter(|(name, _)| name == "answers").count()
++    };
++    let room = f.machine.1.as_str();
++    let bearer = format!("Bearer {}", f.client.1);
++    let room_bearer = format!("Bearer {room}");
++    let [ada, grace, lookup] =
++        [&f.ada.email, &f.grace.email, &no_slack].map(|email| f.issuer.token(email));
++    let authorization = (ACCOUNT_AUTHORIZATION, bearer.as_str());
++    let assertion = (ACCOUNT_ASSERTION, ada.as_str());
++    for (headers, expected) in [
++        (vec![], FORBIDDEN),
++        (vec![authorization], FORBIDDEN),
++        (vec![assertion], FORBIDDEN),
++        (vec![authorization, authorization, assertion], FORBIDDEN),
++        (vec![authorization, assertion, assertion], FORBIDDEN),
++        // A room client cannot vouch for the person itself.
++        (
++            vec![(ACCOUNT_AUTHORIZATION, &*room_bearer), assertion],
++            FORBIDDEN,
++        ),
++        (
++            vec![authorization, (ACCOUNT_ASSERTION, "a.b.c")],
++            UNAUTHORIZED,
++        ),
++    ] {
++        f.send(&list, room, &headers, None, expected).await;
++        f.send(&path("ada"), room, &headers, None, expected).await;
++        f.send(&path("ada"), room, &headers, Some(&forged), expected)
++            .await;
++    }
++    assert_eq!(answers(), 0);
++
++    let listed = async |headers: &[(&str, &str)]| {
++        let listed = f.send(&list, room, headers, None, OK).await;
++        let ids = listed["requests"].as_array().unwrap().iter();
++        ids.map(|q| q["request_id"].as_str().unwrap().to_owned())
++            .collect::<Vec<_>>()
++    };
++    let as_ada = [authorization, assertion];
++    let as_grace = [authorization, (ACCOUNT_ASSERTION, grace.as_str())];
++    let as_lookup = [authorization, (ACCOUNT_ASSERTION, lookup.as_str())];
++    assert_eq!(listed(&as_ada).await, ["ada", "principal"]);
++    assert_eq!(listed(&as_grace).await, ["grace"]);
++    // Someone without a linked Slack identity is found by their email.
++    assert!(listed(&as_lookup).await.is_empty());
++    let slack = spawn(Router::new().route(
++        "/users.lookupByEmail",
++        post(async || {
++            Json(
++                json!({"ok":true,"user":{"id":"ULOOKUP123","team_id":TEAM,"deleted":false,
++                "is_bot":false,"is_restricted":false,"is_ultra_restricted":false}}),
++            )
++        }),
++    ))
++    .await;
++    let found = crate::slack_proxy::READER_TEST_URL.scope(slack, listed(&as_lookup));
++    assert_eq!(found.await, ["lookup"]);
++
++    f.send(&path("ada"), room, &as_ada, None, OK).await;
++    for (id, responder) in [("ada", &f.ada.slack), ("principal", &f.ada.principal)] {
++        let mut body = forged.clone();
++        body["responder_user_id"] = json!(f.grace.slack);
++        f.send(&path(id), room, &as_ada, Some(&body), OK).await;
++        assert_eq!(
++            f.last_brain_call("answers")["responder_user_id"],
++            json!(responder)
++        );
++    }
++    for id in ["grace", "nobody"] {
++        f.send(&path(id), room, &as_ada, None, FORBIDDEN).await;
++        f.send(&path(id), room, &as_ada, Some(&forged), FORBIDDEN)
++            .await;
++    }
++    f.send(&path("ada"), room, &as_grace, None, FORBIDDEN).await;
++    f.send(&path("ada"), room, &as_grace, Some(&forged), FORBIDDEN)
++        .await;
++    // Whoever was asked can answer, without the pair that account decisions need.
++    f.send(&path("grace"), room, &as_grace, None, OK).await;
++    f.send(&path("grace"), room, &as_grace, Some(&forged), OK)
++        .await;
++    assert_eq!(
++        f.last_brain_call("answers")["responder_user_id"],
++        json!(f.grace.slack)
++    );
++    assert_eq!(answers(), 3);
++
++    // The pair adds a person, never channel access.
++    let elsewhere = format!("/api/session/slack:{TEAM}:C99999999:1.2/user-input");
++    f.send(&elsewhere, room, &as_ada, None, FORBIDDEN).await;
++    sqlx::query("UPDATE api_clients SET allowed_thread_prefixes='{}' WHERE id=$1")
++        .bind(decode_oid("acl", &f.machine.0).unwrap())
++        .execute(&f.console)
++        .await
++        .unwrap();
++    f.send(&list, room, &as_ada, None, FORBIDDEN).await;
++
++    // The client's own sessions and trusted ingress keep their rules.
++    let create = json!({"harness_type":"nanocode"});
++    f.send(&own, room, &[], Some(&create), OK).await;
++    for (path, token) in [
++        (format!("{own}/user-input"), room),
++        (list, "test-slackbot-key"),
++    ] {
++        let all = f.send(&path, token, &[], None, OK).await;
++        assert_eq!(all["requests"].as_array().unwrap().len(), 5);
++        f.send(&format!("{path}/ada"), token, &[], Some(&forged), OK)
++            .await;
++        assert_eq!(
++            f.last_brain_call("answers")["responder_user_id"],
++            json!(f.ada.slack)
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn channel_policy_and_zdr_apply_to_api_clients() {
+     let Some(f) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index a3f5b6df5aba593384e5cda6350489b24bc14d44..e6415b7e238be6e2fcc536e98a706f2a9c16993a 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -640,8 +640,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
+         .into_response()
+ }
+ 
+-/// Channel grants do not delegate sandbox management. They delegate user-input
+-/// routes only to a verified person, who reaches just their own questions.
++/// Channel grants do not delegate sandbox management. The user-input handlers
++/// also require a verified person, who reaches just their own questions.
+ pub(crate) async fn authorize_api_client_session(
+     state: &AppState,
+     client: &ApiClientContext,
+@@ -718,13 +718,9 @@ pub(crate) async fn authorize_api_client_session(
+         | "/api/session/{thread_key}/execute"
+         | "/api/session/{thread_key}/interrupt"
+         | "/api/session/{thread_key}/transcript"
+-        | "/api/session/{thread_key}/events" => {
+-            client.channel_principal(state, key).await.map(Some)
+-        }
+-        "/api/session/{thread_key}/user-input"
+-        | "/api/session/{thread_key}/user-input/{request_id}"
+-            if client.user().is_some() =>
+-        {
++        | "/api/session/{thread_key}/events"
++        | "/api/session/{thread_key}/user-input"
++        | "/api/session/{thread_key}/user-input/{request_id}" => {
+             client.channel_principal(state, key).await.map(Some)
+         }
+         _ => Err(denied()),
+@@ -1550,12 +1546,31 @@ async fn account_viewer(
+     method: Method,
+ ) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
+     let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
+-    let denied = || ApiError::Forbidden("account approval unavailable".into());
+-    if shared.user().is_some()
+-        || !key
+-            .as_str()
+-            .starts_with(&format!("{}s:", shared.thread_key_prefix()))
++    if !key
++        .as_str()
++        .starts_with(&format!("{}s:", shared.thread_key_prefix()))
+     {
++        return Err(ApiError::Forbidden("account approval unavailable".into()));
++    }
++    let (viewer, enrolled) = paired_viewer(state, shared, headers, method.clone()).await?;
++    // A verified room member can see that a turn is waiting. Sending with
++    // an account and deciding still require the configured client/user pair.
++    if !enrolled && method != Method::GET {
++        return Err(ApiError::Forbidden("account approval unavailable".into()));
++    }
++    Ok((viewer, enrolled))
++}
++
++/// The person proved by the second client and assertion sent beside a shared
++/// client's own bearer, and whether that client/user pair is enrolled.
++async fn paired_viewer(
++    state: &AppState,
++    shared: &ApiClientContext,
++    headers: &HeaderMap,
++    method: Method,
++) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
++    let denied = || ApiError::Forbidden("account approval unavailable".into());
++    if shared.user().is_some() {
+         return Err(denied());
+     }
+     let mut secondary = HeaderMap::new();
+@@ -1585,12 +1600,7 @@ async fn account_viewer(
+         return Err(denied());
+     }
+     client.verify_user(state, &pool, &secondary).await?;
+-    // A verified room member can see that a turn is waiting. Sending with
+-    // an account and deciding still require the configured client/user pair.
+     let enrolled = client.settings_user(state).is_some();
+-    if !enrolled && method != Method::GET {
+-        return Err(denied());
+-    }
+     Ok((client.user().ok_or_else(denied)?.clone(), enrolled))
+ }
+ 
+@@ -1685,16 +1695,53 @@ async fn account_approvals(
+     }
+ }
+ 
++/// Whose questions an API client may reach. `None` leaves other callers, and a
++/// machine client's own sessions, to their existing rules. On a channel thread
++/// a client that acts for nobody must prove a person or is refused.
++async fn question_viewer(
++    state: &AppState,
++    client: Option<&ApiClientContext>,
++    channel: Option<&ChannelPrincipal>,
++    headers: &HeaderMap,
++    method: Method,
++) -> Result<Option<crate::api_clients::DelegatedUser>, ApiError> {
++    let Some(client) = client else {
++        return Ok(None);
++    };
++    let Some(channel) = channel else {
++        return Ok(client.user().cloned());
++    };
++    let paired = headers.contains_key("x-centaur-account-authorization")
++        || headers.contains_key("x-centaur-account-assertion");
++    if let Some(user) = client.user()
++        && !paired
++    {
++        return Ok(Some(user.clone()));
++    }
++    let (mut viewer, _) = paired_viewer(state, client, headers, method).await?;
++    viewer.find_slack_in(channel).await;
++    Ok(Some(viewer))
++}
++
+ async fn list_user_input_requests(
+     State(state): State<AppState>,
+     api_client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path(raw_thread_key): Path<String>,
++    headers: HeaderMap,
+ ) -> Result<Json<Value>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
++    let viewer = question_viewer(
++        &state,
++        api_client.as_deref(),
++        channel.as_deref(),
++        &headers,
++        Method::GET,
++    )
++    .await?;
+     let runtime = state.runtime()?;
+     let mut requests = runtime.list_user_input_requests(&thread_key).await?;
+-    if let Some(user) = api_client.as_deref().and_then(ApiClientContext::user) {
++    if let Some(user) = viewer {
+         requests.retain(|request| {
+             user.responder(channel.as_deref(), request.requester_user_id.as_deref())
+                 .is_some()
+@@ -1708,13 +1755,22 @@ async fn get_user_input_request(
+     api_client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path((raw_thread_key, request_id)): Path<(String, String)>,
++    headers: HeaderMap,
+ ) -> Result<Json<centaur_session_core::user_input::SessionUserInputRequest>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
++    let viewer = question_viewer(
++        &state,
++        api_client.as_deref(),
++        channel.as_deref(),
++        &headers,
++        Method::GET,
++    )
++    .await?;
+     let request = state
+         .runtime()?
+         .get_user_input_request(&thread_key, &request_id)
+         .await?;
+-    if let Some(user) = api_client.as_deref().and_then(ApiClientContext::user)
++    if let Some(user) = viewer
+         && user
+             .responder(channel.as_deref(), request.requester_user_id.as_deref())
+             .is_none()
+@@ -1730,6 +1786,7 @@ async fn answer_user_input(
+     api_client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path((raw_thread_key, request_id)): Path<(String, String)>,
++    headers: HeaderMap,
+     Json(request): Json<AnswerUserInputRequest>,
+ ) -> Result<Json<Value>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+@@ -1741,9 +1798,17 @@ async fn answer_user_input(
+             "a trusted ingress must submit user answers".to_owned(),
+         ));
+     }
++    let viewer = question_viewer(
++        &state,
++        api_client.as_deref(),
++        channel.as_deref(),
++        &headers,
++        Method::POST,
++    )
++    .await?;
+     let runtime = state.runtime()?;
+     // A verified person answers as themselves, whatever the body says.
+-    let responder = match api_client.as_deref().and_then(ApiClientContext::user) {
++    let responder = match viewer {
+         Some(user) => {
+             let asked = runtime
+                 .get_user_input_request(&thread_key, &request_id)

@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Query},
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod catalog;
+pub(crate) mod thread_images;
 
 pub use catalog::spawn_slack_channel_catalog_refresh;
 
@@ -452,7 +453,15 @@ async fn download_slack_file(
         ));
     }
 
-    download_slack_file_from_url(client, &config.bot_token, &file, &file_id, download_url).await
+    download_slack_file_from_url(
+        client,
+        &config.bot_token,
+        &file,
+        &file_id,
+        download_url,
+        None,
+    )
+    .await
 }
 
 async fn download_slack_file_from_url(
@@ -461,13 +470,28 @@ async fn download_slack_file_from_url(
     file: &Value,
     file_id: &str,
     download_url: &str,
+    range: Option<&HeaderValue>,
 ) -> Result<Response, ApiError> {
-    let upstream = client
-        .get(download_url)
-        .bearer_auth(bot_token)
+    let mut request = client.get(download_url).bearer_auth(bot_token);
+    if let Some(range) = range {
+        request = request.header(header::RANGE, range);
+    }
+    let upstream = request
         .send()
         .await
         .map_err(|error| ApiError::Internal(format!("Slack file download failed: {error}")))?;
+    let status = range.map_or(StatusCode::OK, |_| upstream.status());
+    let mut range_headers = HeaderMap::new();
+    if range.is_some() {
+        for name in [header::ACCEPT_RANGES, header::CONTENT_RANGE] {
+            if let Some(value) = upstream.headers().get(&name) {
+                range_headers.insert(name, value.clone());
+            }
+        }
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return Ok((status, range_headers).into_response());
+    }
     if !upstream.status().is_success() {
         return Err(ApiError::BadRequest(format!(
             "Slack file download failed with status {}",
@@ -537,7 +561,7 @@ async fn download_slack_file_from_url(
         Body::from_stream(upstream.bytes_stream())
     };
 
-    let mut response = body.into_response();
+    let mut response = (status, range_headers, body).into_response();
     let headers = response.headers_mut();
     if file_is_canvas && upstream_is_html {
         headers.insert(
@@ -1546,15 +1570,22 @@ tokio::task_local! {
 }
 
 pub(crate) async fn slack_reader_id(team: &str, email: &str) -> Option<String> {
-    #[cfg(test)]
-    let config = &SlackFileProxyConfig {
-        api_url: READER_TEST_URL.try_with(Clone::clone).ok()?,
+    lookup_reader(api_client_config().ok()?, team, email).await
+}
+
+#[cfg(not(test))]
+use slack_proxy_config as api_client_config;
+
+#[cfg(test)]
+fn api_client_config() -> Result<&'static SlackFileProxyConfig, ApiError> {
+    let api_url = READER_TEST_URL
+        .try_with(Clone::clone)
+        .map_err(|_| ApiError::Internal("no test Slack API".into()))?;
+    Ok(Box::leak(Box::new(SlackFileProxyConfig {
+        api_url,
         bot_token: "test-token".into(),
         max_upload_bytes: 1,
-    };
-    #[cfg(not(test))]
-    let config = slack_proxy_config().ok()?;
-    lookup_reader(config, team, email).await
+    })))
 }
 
 async fn lookup_reader(config: &SlackFileProxyConfig, team: &str, email: &str) -> Option<String> {
@@ -4695,6 +4726,7 @@ mod tests {
             &canvas_file,
             "F710000001",
             &format!("http://{address}/canvas-ok"),
+            None,
         )
         .await
         .unwrap();
@@ -4729,6 +4761,7 @@ mod tests {
                 &canvas_file,
                 "F710000001",
                 &format!("http://{address}{path}"),
+                None,
             )
             .await
             .unwrap_err();
@@ -4742,6 +4775,7 @@ mod tests {
                 &html_file,
                 "F710000002",
                 &format!("http://{address}/canvas-login-redirect"),
+                None,
             )
             .await
             .unwrap_err(),
@@ -4756,6 +4790,7 @@ mod tests {
                 &canvas_file,
                 "F710000001",
                 &format!("http://{address}/canvas-login-body"),
+                None,
             )
             .await
             .unwrap_err(),
@@ -4771,6 +4806,7 @@ mod tests {
                 &image_file,
                 "F710000003",
                 &format!("http://{address}/canvas-ok"),
+                None,
             )
             .await
             .unwrap_err(),

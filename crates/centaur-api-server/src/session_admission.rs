@@ -101,7 +101,7 @@ impl SessionAdmission {
         self.reject_files(self.files_disabled && lines.iter().any(|line| line_has_file(line)))
     }
 
-    fn reject_files(&self, found: bool) -> Result<(), ApiError> {
+    pub(crate) fn reject_files(&self, found: bool) -> Result<(), ApiError> {
         if self.files_disabled && found {
             return Err(ApiError::Forbidden(
                 "files are disabled on this deployment".to_owned(),

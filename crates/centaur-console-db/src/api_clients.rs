@@ -43,6 +43,7 @@ pub struct ApiClientChannel {
     pub team_id: String,
     pub channel_id: String,
     pub name: String,
+    pub bot_user_id: String,
     pub principal_id: i64,
     pub teamless: bool,
     pub foreign_id: String,
@@ -66,7 +67,7 @@ pub async fn api_client_channels(
          WHERE a.id=$1 AND a.disabled_at IS NULL
            AND c.active AND ($3::text IS NULL OR c.channel_id=$3)
          )
-         SELECT c.team_id,c.channel_id,c.name,p.id principal_id,p.foreign_id,c.teamless
+         SELECT c.team_id,c.channel_id,c.name,c.bot_user_id,p.id principal_id,p.foreign_id,c.teamless
          FROM granted c
          JOIN principals p ON c.team_id=p.slack_team_id AND c.channel_id=p.slack_channel_id
          WHERE ($2::text IS NULL OR c.team_id=$2)

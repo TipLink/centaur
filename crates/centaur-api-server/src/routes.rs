@@ -57,7 +57,7 @@ use crate::{
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     session_admission::SessionAdmission,
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
-    slack_proxy::slack_proxy_router,
+    slack_proxy::{slack_proxy_router, thread_images},
     types::{
         AnswerUserInputRequest, AppendMessagesRequest, AppendMessagesResponse,
         CreateSessionRequest, CreateSessionResponse, DiscordThreadContext,
@@ -426,6 +426,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             ],
         )
         .methods(
+            "/api/session/{thread_key}/files",
+            get(thread_images::list),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
+            "/api/session/{thread_key}/files/{file_id}",
+            get(thread_images::download),
+            [(Method::GET, Capability::SessionsRead)],
+        )
+        .methods(
             "/api/session/{thread_key}/pause",
             post(pause_session_sandbox),
             [(Method::POST, Capability::SandboxesDrain)],
@@ -640,8 +650,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// Channel grants do not delegate sandbox management. They delegate user-input
-/// routes only to a verified person, who reaches just their own questions.
+/// Channel grants do not delegate sandbox management. The user-input handlers
+/// also require a verified person, who reaches just their own questions.
 pub(crate) async fn authorize_api_client_session(
     state: &AppState,
     client: &ApiClientContext,
@@ -718,13 +728,11 @@ pub(crate) async fn authorize_api_client_session(
         | "/api/session/{thread_key}/execute"
         | "/api/session/{thread_key}/interrupt"
         | "/api/session/{thread_key}/transcript"
-        | "/api/session/{thread_key}/events" => {
-            client.channel_principal(state, key).await.map(Some)
-        }
-        "/api/session/{thread_key}/user-input"
-        | "/api/session/{thread_key}/user-input/{request_id}"
-            if client.user().is_some() =>
-        {
+        | "/api/session/{thread_key}/events"
+        | "/api/session/{thread_key}/files"
+        | "/api/session/{thread_key}/files/{file_id}"
+        | "/api/session/{thread_key}/user-input"
+        | "/api/session/{thread_key}/user-input/{request_id}" => {
             client.channel_principal(state, key).await.map(Some)
         }
         _ => Err(denied()),
@@ -1550,12 +1558,31 @@ async fn account_viewer(
     method: Method,
 ) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
     let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
-    let denied = || ApiError::Forbidden("account approval unavailable".into());
-    if shared.user().is_some()
-        || !key
-            .as_str()
-            .starts_with(&format!("{}s:", shared.thread_key_prefix()))
+    if !key
+        .as_str()
+        .starts_with(&format!("{}s:", shared.thread_key_prefix()))
     {
+        return Err(ApiError::Forbidden("account approval unavailable".into()));
+    }
+    let (viewer, enrolled) = paired_viewer(state, shared, headers, method.clone()).await?;
+    // A verified room member can see that a turn is waiting. Sending with
+    // an account and deciding still require the configured client/user pair.
+    if !enrolled && method != Method::GET {
+        return Err(ApiError::Forbidden("account approval unavailable".into()));
+    }
+    Ok((viewer, enrolled))
+}
+
+/// The person proved by the second client and assertion sent beside a shared
+/// client's own bearer, and whether that client/user pair is enrolled.
+async fn paired_viewer(
+    state: &AppState,
+    shared: &ApiClientContext,
+    headers: &HeaderMap,
+    method: Method,
+) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
+    let denied = || ApiError::Forbidden("account approval unavailable".into());
+    if shared.user().is_some() {
         return Err(denied());
     }
     let mut secondary = HeaderMap::new();
@@ -1585,12 +1612,7 @@ async fn account_viewer(
         return Err(denied());
     }
     client.verify_user(state, &pool, &secondary).await?;
-    // A verified room member can see that a turn is waiting. Sending with
-    // an account and deciding still require the configured client/user pair.
     let enrolled = client.settings_user(state).is_some();
-    if !enrolled && method != Method::GET {
-        return Err(denied());
-    }
     Ok((client.user().ok_or_else(denied)?.clone(), enrolled))
 }
 
@@ -1685,16 +1707,53 @@ async fn account_approvals(
     }
 }
 
+/// Whose questions an API client may reach. `None` leaves other callers, and a
+/// machine client's own sessions, to their existing rules. On a channel thread
+/// a client that acts for nobody must prove a person or is refused.
+async fn question_viewer(
+    state: &AppState,
+    client: Option<&ApiClientContext>,
+    channel: Option<&ChannelPrincipal>,
+    headers: &HeaderMap,
+    method: Method,
+) -> Result<Option<crate::api_clients::DelegatedUser>, ApiError> {
+    let Some(client) = client else {
+        return Ok(None);
+    };
+    let Some(channel) = channel else {
+        return Ok(client.user().cloned());
+    };
+    let paired = headers.contains_key("x-centaur-account-authorization")
+        || headers.contains_key("x-centaur-account-assertion");
+    if let Some(user) = client.user()
+        && !paired
+    {
+        return Ok(Some(user.clone()));
+    }
+    let (mut viewer, _) = paired_viewer(state, client, headers, method).await?;
+    viewer.find_slack_in(channel).await;
+    Ok(Some(viewer))
+}
+
 async fn list_user_input_requests(
     State(state): State<AppState>,
     api_client: Option<Extension<ApiClientContext>>,
     channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let viewer = question_viewer(
+        &state,
+        api_client.as_deref(),
+        channel.as_deref(),
+        &headers,
+        Method::GET,
+    )
+    .await?;
     let runtime = state.runtime()?;
     let mut requests = runtime.list_user_input_requests(&thread_key).await?;
-    if let Some(user) = api_client.as_deref().and_then(ApiClientContext::user) {
+    if let Some(user) = viewer {
         requests.retain(|request| {
             user.responder(channel.as_deref(), request.requester_user_id.as_deref())
                 .is_some()
@@ -1708,13 +1767,22 @@ async fn get_user_input_request(
     api_client: Option<Extension<ApiClientContext>>,
     channel: Option<Extension<ChannelPrincipal>>,
     Path((raw_thread_key, request_id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Json<centaur_session_core::user_input::SessionUserInputRequest>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let viewer = question_viewer(
+        &state,
+        api_client.as_deref(),
+        channel.as_deref(),
+        &headers,
+        Method::GET,
+    )
+    .await?;
     let request = state
         .runtime()?
         .get_user_input_request(&thread_key, &request_id)
         .await?;
-    if let Some(user) = api_client.as_deref().and_then(ApiClientContext::user)
+    if let Some(user) = viewer
         && user
             .responder(channel.as_deref(), request.requester_user_id.as_deref())
             .is_none()
@@ -1730,6 +1798,7 @@ async fn answer_user_input(
     api_client: Option<Extension<ApiClientContext>>,
     channel: Option<Extension<ChannelPrincipal>>,
     Path((raw_thread_key, request_id)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(request): Json<AnswerUserInputRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
@@ -1741,9 +1810,17 @@ async fn answer_user_input(
             "a trusted ingress must submit user answers".to_owned(),
         ));
     }
+    let viewer = question_viewer(
+        &state,
+        api_client.as_deref(),
+        channel.as_deref(),
+        &headers,
+        Method::POST,
+    )
+    .await?;
     let runtime = state.runtime()?;
     // A verified person answers as themselves, whatever the body says.
-    let responder = match api_client.as_deref().and_then(ApiClientContext::user) {
+    let responder = match viewer {
         Some(user) => {
             let asked = runtime
                 .get_user_input_request(&thread_key, &request_id)
