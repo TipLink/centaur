@@ -67,6 +67,7 @@ struct Fixture {
     brain: Arc<Mutex<Vec<(String, Value)>>>,
     questions: Arc<Mutex<Vec<Value>>>,
     approvals: Arc<Mutex<Vec<Value>>>,
+    status: Arc<Mutex<Value>>,
     grants: TurnTokenVerifier,
     suffix: String,
 }
@@ -198,6 +199,7 @@ impl Fixture {
         let brain = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let questions = Arc::new(Mutex::new(Vec::<Value>::new()));
         let approvals = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let status = Arc::new(Mutex::new(json!({})));
         let record = |suffix: &'static str, reply: Value| {
             let brain = brain.clone();
             post(move |Json(body): Json<Value>| async move {
@@ -223,7 +225,13 @@ impl Fixture {
                     }
                 }),
             )
-            .route("/v1/threads/{key}", get(async || Json(json!({}))))
+            .route(
+                "/v1/threads/{key}",
+                get({
+                    let status = status.clone();
+                    async move || Json(status.lock().unwrap().clone())
+                }),
+            )
             .route("/v1/threads/{key}/dispatch",get(async || Json(json!(["compare","swarm"])))
                 .post({
                     let brain = brain.clone();
@@ -341,6 +349,7 @@ impl Fixture {
             brain,
             questions,
             approvals,
+            status,
             grants: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
             suffix,
         };
@@ -1867,6 +1876,44 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
     assert_eq!(grant.sub, f.shared_principal);
     assert_eq!(grant.requester, None);
     assert!(!turn.to_string().contains(&jwt));
+    // A steer carries the same verified person, never a client's claim.
+    *f.status.lock().unwrap() = json!({"running":"exe_1"});
+    let messages = format!("{room}/messages");
+    let follow = |id: &str| {
+        json!({"messages":[{"client_message_id":id,"role":"user",
+            "parts":[{"type":"text","text":"and keep it short"}],
+            "metadata":{"account_approver":{"principal":f.grace.principal}}}]})
+    };
+    f.send(&messages, &f.machine.1, &headers, Some(&follow("own")), OK)
+        .await;
+    let steer = f.last_brain_call("turns");
+    assert_eq!(steer["steer"], true);
+    assert_eq!(
+        steer["metadata"]["account_approver"],
+        json!({"principal":f.ada.principal})
+    );
+    assert!(!steer.to_string().contains(&jwt));
+    f.send(&messages, &f.machine.1, &[], Some(&follow("claimed")), OK)
+        .await;
+    let steer = f.last_brain_call("turns");
+    assert_eq!(steer["steer"], true);
+    assert!(steer["metadata"].get("account_approver").is_none());
+    f.send(
+        &messages,
+        &f.machine.1,
+        &other,
+        Some(&follow("other")),
+        FORBIDDEN,
+    )
+    .await;
+    f.send(
+        &messages,
+        &f.machine.1,
+        &headers[..1],
+        Some(&follow("half")),
+        FORBIDDEN,
+    )
+    .await;
     let decision = json!({"id":"a","choice":"allow","payload_hash":"h"});
     f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
         .await;

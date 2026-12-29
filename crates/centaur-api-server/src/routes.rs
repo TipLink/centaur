@@ -1150,6 +1150,7 @@ async fn append_messages(
     api_client: Option<Extension<ApiClientContext>>,
     channel: Option<Extension<ChannelPrincipal>>,
     Path(raw_thread_key): Path<String>,
+    headers: HeaderMap,
     Json(mut request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
@@ -1175,9 +1176,25 @@ async fn append_messages(
             }
         }
     }
+    // Prove the person exactly as /execute does, so they can steer their own turn.
+    let person = if headers.contains_key("x-centaur-account-authorization")
+        || headers.contains_key("x-centaur-account-assertion")
+    {
+        let (viewer, _) = account_viewer(
+            &state,
+            api_client.as_deref(),
+            &thread_key,
+            &headers,
+            Method::POST,
+        )
+        .await?;
+        Some(viewer.principal)
+    } else {
+        None
+    };
     let outcome = state
         .runtime()?
-        .append_messages_with_steering(&thread_key, &request.messages)
+        .append_messages_with_steering(&thread_key, &request.messages, person.as_deref())
         .await?;
     Ok(Json(AppendMessagesResponse {
         ok: true,

@@ -106,6 +106,23 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         .await
         .expect("pending approval during live turn");
         assert_eq!(seen.lock().unwrap().len(), prior);
+        // While a decision is pending, only the turn's verified person can add
+        // to it. Their steer leaves the exact approval waiting.
+        let steer = async |id: &str, approver: Value| {
+            brain
+                .submit_body(thread, json!({
+                    "request_id":id,"steer":true,
+                    "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
+                    "metadata":{"api_client_id":"acl_test","account_approver":approver}
+                }))
+                .await
+        };
+        for approver in [Value::Null, json!({"principal":"prn_other"})] {
+            assert_eq!(steer("steer-other", approver).await.0, 409);
+        }
+        let (status, outcome) = steer("steer-own", json!({"principal":owner})).await;
+        assert_eq!(status, 200, "{outcome}");
+        assert_eq!(outcome["steered"], true);
         let (status, list) = request(json!({"viewer":owner})).await;
         assert_eq!(status, 200);
         let row = &list[0];

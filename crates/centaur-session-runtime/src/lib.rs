@@ -1801,17 +1801,19 @@ impl SessionRuntime {
         messages: &[SessionMessageInput],
     ) -> Result<Vec<String>, SessionRuntimeError> {
         Ok(self
-            .append_messages_with_steering(thread_key, messages)
+            .append_messages_with_steering(thread_key, messages, None)
             .await?
             .message_ids)
     }
 
     /// Appends messages and forwards user messages to the thread's active
-    /// execution, reporting whether that steer was delivered.
+    /// execution, reporting whether that steer was delivered. `account_principal`
+    /// is the person verified beside a shared client. It is not stored.
     pub async fn append_messages_with_steering(
         &self,
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
+        account_principal: Option<&str>,
     ) -> Result<AppendMessagesOutcome, SessionRuntimeError> {
         let span = info_span!(
             "centaur.api_rs.session.messages.append",
@@ -1881,8 +1883,13 @@ impl SessionRuntime {
         };
         let steering = match session {
             Some(session) => {
-                self.forward_messages_to_active_execution(&session, messages, &appended)
-                    .await
+                self.forward_messages_to_active_execution(
+                    &session,
+                    messages,
+                    &appended,
+                    account_principal,
+                )
+                .await
             }
             None => None,
         };
@@ -3394,6 +3401,7 @@ impl SessionRuntime {
         session: &Session,
         input_lines: Vec<String>,
         metadata: impl Iterator<Item = &'a Value>,
+        account_principal: Option<&str>,
     ) -> SteeringOutcome {
         let status = match brain.thread_status(thread_key).await {
             Ok(status) => status,
@@ -3474,6 +3482,11 @@ impl SessionRuntime {
             }
             if let Some(id) = &requester {
                 public.insert("principal_id".into(), json!(id));
+            }
+            // The Brain compares this with the running turn. It stays out of
+            // the replay event, which copies only public fields.
+            if let Some(id) = account_principal {
+                public.insert("account_approver".into(), json!({"principal": id}));
             }
             // A steer folds into the running turn and uses its tokens. It
             // mints none: a steer that becomes a turn of its own runs without
@@ -3689,6 +3702,7 @@ impl SessionRuntime {
         session: &Session,
         messages: &[SessionMessageInput],
         appended: &[AppendedMessage],
+        account_principal: Option<&str>,
     ) -> Option<SteeringOutcome> {
         let thread_key = &session.thread_key;
         let (input_lines, metadata, message_ids) =
@@ -3700,8 +3714,15 @@ impl SessionRuntime {
         let metadata = metadata.into_iter();
         if let Some(brain) = self.nanocode_brain(session) {
             return Some(
-                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata)
-                    .await,
+                self.submit_brain_steer(
+                    &brain,
+                    thread_key,
+                    session,
+                    input_lines,
+                    metadata,
+                    account_principal,
+                )
+                .await,
             );
         }
 
@@ -9980,6 +10001,7 @@ mod tests {
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
+                None,
             )
             .await;
         assert_eq!(steered.status, SteeringStatus::Delivered);
@@ -10034,6 +10056,7 @@ mod tests {
                     &nanocode_test_session(&key),
                     vec![nanocode_steer_line(&key)],
                     std::iter::once(&json!({"api_client_id":"acl_a"})),
+                    None,
                 )
                 .await;
             assert_eq!(result.status, status);
@@ -10066,6 +10089,7 @@ mod tests {
                     &session,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&json!({})),
+                    None,
                 )
                 .await;
             assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
@@ -10101,6 +10125,7 @@ mod tests {
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
+                None,
             )
             .await;
         assert_eq!(outcome.status, SteeringStatus::Delivered);
@@ -10129,6 +10154,7 @@ mod tests {
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
+                None,
             )
             .await;
         assert_eq!(outcome.status, SteeringStatus::NotDelivered);
@@ -13518,7 +13544,7 @@ mod adoption_tests {
             metadata: json!({}),
         };
         let messages = [message("first")];
-        let send = || runtime.append_messages_with_steering(&key, &messages);
+        let send = || runtime.append_messages_with_steering(&key, &messages, None);
         let (a, b) = tokio::try_join!(send(), send()).unwrap();
         assert_eq!(a.message_ids, b.message_ids);
         assert_eq!(fake.recorded_turns().len(), 1);
@@ -13532,6 +13558,7 @@ mod adoption_tests {
             .append_messages_with_steering(
                 &key,
                 &[message("first"), message("second"), message("second")],
+                None,
             )
             .await
             .unwrap();
@@ -13575,7 +13602,7 @@ mod adoption_tests {
         };
 
         let outcome = runtime
-            .append_messages_with_steering(&thread_key, &[message(MessageRole::User)])
+            .append_messages_with_steering(&thread_key, &[message(MessageRole::User)], None)
             .await
             .expect("append user message");
         assert_eq!(
@@ -13588,7 +13615,7 @@ mod adoption_tests {
         );
 
         let outcome = runtime
-            .append_messages_with_steering(&thread_key, &[message(MessageRole::Assistant)])
+            .append_messages_with_steering(&thread_key, &[message(MessageRole::Assistant)], None)
             .await
             .expect("append assistant message");
         assert_eq!(outcome.steering, None);
@@ -14566,7 +14593,7 @@ mod adoption_tests {
         let execution = execute_with_metadata(&runtime, &key, message("acl_a").metadata).await;
         let steer = async |messages: &[SessionMessageInput]| {
             runtime
-                .append_messages_with_steering(&key, messages)
+                .append_messages_with_steering(&key, messages, None)
                 .await
                 .unwrap()
                 .steering
@@ -14585,7 +14612,7 @@ mod adoption_tests {
         let mut slack = message("acl_a");
         slack.metadata = json!({"slack_user_id":"U12345678","slack_team_id":"T123"});
         let refused = runtime
-            .append_messages_with_steering(&key, &[slack])
+            .append_messages_with_steering(&key, &[slack], None)
             .await
             .unwrap()
             .steering
@@ -14658,7 +14685,7 @@ mod adoption_tests {
             .unwrap();
         let steer = async |messages: &[SessionMessageInput]| {
             runtime
-                .append_messages_with_steering(&key, messages)
+                .append_messages_with_steering(&key, messages, None)
                 .await
                 .unwrap()
                 .steering
@@ -14808,7 +14835,7 @@ mod adoption_tests {
                 metadata: metadata.clone(),
             };
             runtime
-                .append_messages_with_steering(&key, &[message])
+                .append_messages_with_steering(&key, &[message], None)
                 .await
                 .unwrap()
                 .steering
@@ -14966,7 +14993,7 @@ mod adoption_tests {
             };
             assert!(matches!(
                 runtime
-                    .append_messages_with_steering(&key, &[message])
+                    .append_messages_with_steering(&key, &[message], None)
                     .await,
                 Err(SessionRuntimeError::ForeignRequester)
             ));
