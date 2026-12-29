@@ -1,0 +1,10 @@
+diff --git a/harness/codex/config.toml b/harness/codex/config.toml
+index 99be7cc111d77f4fe88798ffbe37df04e64c89db..d3afcbaa3066242e01842f2dbd9de1faf3ff497b 100644
+--- a/harness/codex/config.toml
++++ b/harness/codex/config.toml
+@@ -1,4 +1,4 @@
+-model = "gpt-5.6-sol"
++model = "gpt-6.3-astra"
+ model_reasoning_effort = "medium"
+ personality = "pragmatic"
+ model_verbosity = "low"
