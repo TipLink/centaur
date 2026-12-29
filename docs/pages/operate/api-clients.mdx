@@ -134,6 +134,12 @@ the reader. For active Console users with no Slack identity, api-rs can use
 Only active, non-guest human accounts qualify. Successful lookups are cached
 for five minutes.
 
+`resolved_user` and each named person on a Slack thread also carry `avatar_url`
+when api-rs already knows their Slack picture. It looks people up with
+`users.info` in the background and reuses each result for an hour, so a first
+read can omit the field and a later one include it. The field is also omitted
+for anyone whose picture is not hosted by Slack.
+
 ## Get an access token
 
 Expose `/oauth/token`, `/api/sessions` and `/api/session/*` on api-rs to the client, for example

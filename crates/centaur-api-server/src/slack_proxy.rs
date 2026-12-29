@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,6 +38,10 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const SLACK_CHANNEL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const SLACK_CHANNEL_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(60);
+const SLACK_AVATAR_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const SLACK_AVATAR_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+const SLACK_AVATAR_TIMEOUT: Duration = Duration::from_secs(5);
+const SLACK_AVATAR_CACHE_LIMIT: usize = 1024;
 const SLACK_RATE_LIMIT_MAX_RETRIES: u32 = 2;
 const SLACK_RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(60);
 const SLACK_FILE_SHARE_PROPAGATION_WINDOW: Duration = Duration::from_secs(10);
@@ -1632,6 +1636,84 @@ async fn lookup_reader(config: &SlackFileProxyConfig, team: &str, email: &str) -
     }
     entries.insert(key, CachedSlackValue::new(now, id.to_owned()));
     Some(id.to_owned())
+}
+
+/// A person's Slack picture, when it is already known. This never waits for
+/// Slack: an unknown or old entry starts one background lookup, and a later
+/// read returns what it found.
+pub(crate) fn slack_avatar_url(user_id: &str) -> Option<String> {
+    cached_avatar_url(api_client_config().ok()?, user_id, Instant::now())
+}
+
+struct CachedAvatar {
+    url: Option<String>,
+    refresh_at: Instant,
+}
+
+fn cached_avatar_url(
+    config: &'static SlackFileProxyConfig,
+    user_id: &str,
+    now: Instant,
+) -> Option<String> {
+    static CACHE: Mutex<BTreeMap<String, CachedAvatar>> = Mutex::new(BTreeMap::new());
+    // One lookup at a time leaves the shared Slack rate limit to the bot.
+    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    validate_slack_user_id(user_id).ok()?;
+    let mut entries = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Claim the lookup before starting it. A failed one keeps the claim, so
+    // the person is not looked up again until the retry delay has passed.
+    let refresh_at = now + SLACK_AVATAR_RETRY_DELAY;
+    let url = if let Some(entry) = entries.get_mut(user_id) {
+        if entry.refresh_at > now {
+            return entry.url.clone();
+        }
+        entry.refresh_at = refresh_at;
+        entry.url.clone()
+    } else {
+        if entries.len() >= SLACK_AVATAR_CACHE_LIMIT {
+            entries.retain(|_, entry| entry.refresh_at > now);
+            if entries.len() >= SLACK_AVATAR_CACHE_LIMIT {
+                return None;
+            }
+        }
+        let claim = CachedAvatar {
+            url: None,
+            refresh_at,
+        };
+        entries.insert(user_id.to_owned(), claim);
+        None
+    };
+    drop(entries);
+
+    let user_id = user_id.to_owned();
+    tokio::spawn(async move {
+        let _permit = LOOKUPS.acquire().await;
+        let lookup = slack_user_info(http_client(), config, &user_id);
+        let Ok(Ok(user)) = tokio::time::timeout(SLACK_AVATAR_TIMEOUT, lookup).await else {
+            return;
+        };
+        let mut entries = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&user_id) {
+            entry.url = slack_hosted_avatar(&user);
+            entry.refresh_at = now + SLACK_AVATAR_CACHE_TTL;
+        }
+    });
+    url
+}
+
+/// The 192 px picture, only from Slack's own image hosts.
+fn slack_hosted_avatar(user: &Value) -> Option<String> {
+    let url = reqwest::Url::parse(user["profile"]["image_192"].as_str()?).ok()?;
+    let allowed = url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("avatars.slack-edge.com" | "ca.slack-edge.com" | "a.slack-edge.com")
+        );
+    allowed.then(|| url.into())
 }
 
 fn slack_proxy_config() -> Result<&'static SlackFileProxyConfig, ApiError> {
@@ -3574,6 +3656,120 @@ mod tests {
             ApiError::BadRequest(message) if message == "Slack users.info failed: user_not_found"
         ));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn avatars_are_looked_up_in_the_background_and_reused() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        const PICTURE: &str = "https://avatars.slack-edge.com/2026-01-01/1_abc_192.png";
+        const NEWER: &str = "https://ca.slack-edge.com/T1-U1-abc-192";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let changed = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = (calls.clone(), changed.clone(), release.clone());
+        let app = axum::Router::new().route(
+            "/users.info",
+            axum::routing::post(
+                move |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                    let (calls, changed, release) = state;
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Slack answers nobody until the test lets it.
+                    release.acquire().await.unwrap().forget();
+                    axum::Json(match form["user"].as_str() {
+                        "UAVATAR01" if changed.load(Ordering::SeqCst) => {
+                            json!({"ok": true, "user": {"profile": {"image_192": NEWER}}})
+                        }
+                        "UAVATAR01" => {
+                            json!({"ok": true, "user": {"profile": {"image_192": PICTURE}}})
+                        }
+                        "UAVATAR02" => json!({"ok": true, "user": {"profile": {}}}),
+                        _ => json!({"ok": false, "error": "user_not_found"}),
+                    })
+                },
+            ),
+        );
+        let (config, server) = spawn_slack_api(app).await;
+        let config: &'static SlackFileProxyConfig = Box::leak(Box::new(config));
+        let start = Instant::now();
+        let settle = async |expected: usize| {
+            while calls.load(Ordering::SeqCst) < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            release.add_permits(1);
+            // The answer still has to travel back to the lookup.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        // A read never waits, and repeated reads share the one pending lookup.
+        for _ in 0..3 {
+            assert_eq!(cached_avatar_url(config, "UAVATAR01", start), None);
+        }
+        settle(1).await;
+        for _ in 0..3 {
+            let url = cached_avatar_url(config, "UAVATAR01", start);
+            assert_eq!(url.as_deref(), Some(PICTURE));
+        }
+
+        // An hour later the old picture stays until the new one arrives.
+        changed.store(true, Ordering::SeqCst);
+        let later = start + SLACK_AVATAR_CACHE_TTL;
+        for _ in 0..3 {
+            let url = cached_avatar_url(config, "UAVATAR01", later);
+            assert_eq!(url.as_deref(), Some(PICTURE));
+        }
+        settle(2).await;
+        let url = cached_avatar_url(config, "UAVATAR01", later);
+        assert_eq!(url.as_deref(), Some(NEWER));
+
+        // No picture and a failed lookup are both remembered. The failure is
+        // tried again after the shorter delay.
+        for (user, expected) in [("UAVATAR02", 3), ("UAVATAR03", 4)] {
+            assert_eq!(cached_avatar_url(config, user, start), None);
+            settle(expected).await;
+            assert_eq!(cached_avatar_url(config, user, start), None);
+        }
+        let retry = start + SLACK_AVATAR_RETRY_DELAY;
+        assert_eq!(cached_avatar_url(config, "UAVATAR02", retry), None);
+        assert_eq!(cached_avatar_url(config, "UAVATAR03", retry), None);
+        settle(5).await;
+
+        // Anything but a Slack user ID never reaches Slack.
+        assert_eq!(cached_avatar_url(config, "person@example.com", start), None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        server.abort();
+    }
+
+    #[test]
+    fn avatars_come_only_from_slack_image_hosts() {
+        let avatar = |url: &str| slack_hosted_avatar(&json!({"profile": {"image_192": url}}));
+        for url in [
+            "https://avatars.slack-edge.com/2026-01-01/1_abc_192.png",
+            "https://ca.slack-edge.com/T1-U1-abc-192",
+            "https://a.slack-edge.com/80588/img/avatars/ava_0001-192.png",
+        ] {
+            assert_eq!(avatar(url).as_deref(), Some(url));
+        }
+        for url in [
+            "",
+            "avatars.slack-edge.com/1.png",
+            "http://avatars.slack-edge.com/1.png",
+            "https://avatars.slack-edge.com:8443/1.png",
+            "https://user:secret@avatars.slack-edge.com/1.png",
+            "https://b.slack-edge.com/1.png",
+            "https://slack-edge.com/1.png",
+            "https://avatars.slack-edge.com.example.com/1.png",
+            "https://secure.gravatar.com/avatar/1.jpg?d=https%3A%2F%2Fa.slack-edge.com%2F1.png",
+        ] {
+            assert_eq!(avatar(url), None, "{url}");
+        }
+        for user in [json!({}), json!({"profile": {"image_192": null}})] {
+            assert_eq!(slack_hosted_avatar(&user), None);
+        }
     }
 
     #[tokio::test]
