@@ -60,7 +60,7 @@ type Scenario = {
 
 const scenarios: Record<string, Scenario> = {
   'no flag runs the deployment default': {
-    steps: [{ say: 'hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, footer: 'Sol 5.6 · Codex · Medium' }]
+    steps: [{ say: 'hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, footer: 'Astra 6.3 · Codex · Medium' }]
   },
   'a harness flag sticks to the thread': {
     steps: [

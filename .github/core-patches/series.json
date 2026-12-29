@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "b0daa36103b0900f1ad55b195e48ab4ac98b6440",
+  "result_tree": "2ad1393741eab040a3af36f9a0d33bd62efb70f7",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -531,6 +531,10 @@
     {
       "file": "0133-steer-own-account-turn.patch",
       "sha256": "6fbfb76517ed1e0278da832a39c912dd31a7102d745608583974dcc829ee692b"
+    },
+    {
+      "file": "0134-codex-default-astra.patch",
+      "sha256": "524e49bf7bc0bb6eeb9f139ce2221c36377e9bff841d77d2250a1d33b42d2f14"
     }
   ]
 }
