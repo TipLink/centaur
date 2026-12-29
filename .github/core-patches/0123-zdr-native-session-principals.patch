@@ -1,0 +1,483 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 30e4df15e6b1f5f9db8abd2db4a6ce685ca860ba..086857a9344a4991934b3ee75461a4d1881ec0ef 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -469,7 +469,10 @@ pub(crate) async fn api_client_read_access_ended(
+             Ok(_) | Err(ApiError::Unauthorized(_)) => return,
+             Err(error) => {
+                 tracing::warn!(error = %error, "failed to re-check API client on an event stream");
+-                if user.is_some() || key.as_str().starts_with("slack:") {
++                if user.is_some()
++                    || key.as_str().starts_with("slack:")
++                    || !state.session_admission().native_sessions_allowed()
++                {
+                     return;
+                 }
+             }
+@@ -513,16 +516,16 @@ async fn find_client(pool: &PgPool, client_id: &str) -> Result<Option<ApiClient>
+         .map_err(|error| ApiError::Internal(format!("failed to read API client: {error}")))
+ }
+ 
+-/// The principal OID a session should run as.
++/// The attached principal a session should run as.
+ ///
+ /// `requested` (an OID or foreign ID) must be attached to the client. Without
+ /// one, an existing session keeps its `bound` principal, which must still be
+ /// attached; a new session uses the client's default principal, or its only one.
+-pub(crate) fn select_principal(
+-    attached: &[ApiClientPrincipal],
++pub(crate) fn select_principal<'a>(
++    attached: &'a [ApiClientPrincipal],
+     requested: Option<&str>,
+     bound: Option<&str>,
+-) -> Result<String, ApiError> {
++) -> Result<&'a ApiClientPrincipal, ApiError> {
+     let matching = |ident: &str| {
+         attached.iter().find(|principal| {
+             principal_oid(principal) == ident || principal.foreign_id.as_deref() == Some(ident)
+@@ -547,10 +550,10 @@ pub(crate) fn select_principal(
+             }
+         },
+     };
+-    Ok(principal_oid(selected))
++    Ok(selected)
+ }
+ 
+-fn principal_oid(principal: &ApiClientPrincipal) -> String {
++pub(crate) fn principal_oid(principal: &ApiClientPrincipal) -> String {
+     oid(PRINCIPAL_OID_PREFIX, principal.principal_id)
+ }
+ 
+@@ -803,19 +806,22 @@ mod tests {
+         let default = oid(PRINCIPAL_OID_PREFIX, 1);
+         let other = oid(PRINCIPAL_OID_PREFIX, 2);
+ 
+-        assert_eq!(select_principal(&attached, None, None).unwrap(), default);
++        assert_eq!(
++            select_principal(&attached, None, None).unwrap(),
++            &attached[0]
++        );
+         assert_eq!(
+             select_principal(&attached, Some("eval-other"), None).unwrap(),
+-            other
++            &attached[1]
+         );
+         assert_eq!(
+             select_principal(&attached, Some(&other), Some(&default)).unwrap(),
+-            other,
++            &attached[1],
+             "an explicit request wins so the runtime can report the principal conflict"
+         );
+         assert_eq!(
+             select_principal(&attached, None, Some(&other)).unwrap(),
+-            other
++            &attached[1]
+         );
+     }
+ 
+@@ -839,10 +845,7 @@ mod tests {
+     #[test]
+     fn select_principal_requires_a_choice_without_a_default() {
+         let single = [principal(1, None, false)];
+-        assert_eq!(
+-            select_principal(&single, None, None).unwrap(),
+-            oid(PRINCIPAL_OID_PREFIX, 1)
+-        );
++        assert_eq!(select_principal(&single, None, None).unwrap(), &single[0]);
+ 
+         let several = [principal(1, None, false), principal(2, None, false)];
+         assert!(matches!(
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index f3d6ba851494c62acd8716388c2d4c8a41224948..389e808443f83fd8cca9192a1f84147e09a9c81c 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -14,8 +14,8 @@ use axum::{
+ };
+ use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, testing::pair};
+ use centaur_console_db::{
+-    areas::admin::{ChannelPolicy, create_api_client},
+-    oid,
++    areas::admin::{ChannelPolicy, attach_api_client_principal, create_api_client},
++    decode_oid, oid,
+ };
+ use centaur_iron_control::{IronControlClient, SessionRegistrar};
+ use centaur_sandbox_core::SandboxSpec;
+@@ -866,6 +866,120 @@ async fn channel_policy_and_zdr_apply_to_api_clients() {
+         .await;
+ }
+ 
++#[tokio::test]
++async fn zdr_native_sessions_require_the_selected_machine_principal() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let key = format!("api:{}:case:abc:123", f.machine.0);
++    let path = format!("/api/session/{key}");
++    let old = format!("/api/session/api:{}:old", f.machine.0);
++    let catalog = "/api/sessions/dispatch";
++    let create = json!({"harness_type":"nanocode", "metadata":{"user_email":f.ada.email}});
++    // This existing session and the new one have the same owner and client.
++    f.send(&old, &f.machine.1, &[], Some(&create), OK).await;
++
++    let service = "service-magnify-compliance";
++    let zdr = ("COMPLIANCE_ZDR_ENCLAVE", "true");
++    let f = f.with_admission(&[
++        zdr,
++        ("API_RS_NATIVE_SESSION_PRINCIPALS", service),
++        ("API_RS_DISABLE_FILES", "true"),
++    ]);
++    let token = &f.machine.1;
++    let machine = async |path: &str, body: Option<&Value>, status| {
++        f.send(path, token, &[], body, status).await
++    };
++    machine(catalog, None, FORBIDDEN).await;
++    machine(&path, Some(&create), FORBIDDEN).await;
++
++    // Leave the unlisted principal as the default for both clients.
++    let admin = centaur_console_db::system_user_id(&f.console)
++        .await
++        .unwrap();
++    let id: i64 = sqlx::query_scalar(
++        "INSERT INTO principals(kind,foreign_id,created_by_id,created_at,updated_at)
++         VALUES ('workflow',$1,$2,now(),now()) RETURNING id",
++    )
++    .bind(service)
++    .bind(admin)
++    .fetch_one(&f.console)
++    .await
++    .unwrap();
++    for client in [&f.machine.0, &f.client.0] {
++        attach_api_client_principal(&f.console, decode_oid("acl", client).unwrap(), id)
++            .await
++            .unwrap();
++    }
++    machine(catalog, None, OK).await;
++    f.as_person(&f.ada, catalog, None, FORBIDDEN).await;
++    f.as_person(&f.ada, &f.native("p:mine", ""), Some(&create), FORBIDDEN)
++        .await;
++    machine(&f.native("case:abc:123", ""), Some(&create), FORBIDDEN).await;
++    machine(&f.slack(""), None, FORBIDDEN).await;
++    machine("/api/session/slack:T1:C999:1.2", None, FORBIDDEN).await;
++
++    let mut denied = create.clone();
++    denied["principal"] = json!(f.shared_principal);
++    for request in [&create, &denied] {
++        machine(&path, Some(request), FORBIDDEN).await;
++    }
++    assert!(matches!(
++        f.store.get_session(&ThreadKey::parse(&key).unwrap()).await,
++        Err(centaur_session_sqlx::SessionStoreError::NotFound { .. })
++    ));
++    let mut allowed = create.clone();
++    allowed["principal"] = json!(service);
++    let session = machine(&path, Some(&allowed), OK).await;
++    assert_eq!(session["iron_control_principal"], oid("prn", id));
++    machine(&path, Some(&denied), FORBIDDEN).await;
++    machine(&old, Some(&allowed), FORBIDDEN).await;
++    for (suffix, body) in [
++        ("", None),
++        ("", Some(create)),
++        ("/messages", Some(message(json!({})))),
++        ("/execute", Some(execute())),
++        ("/transcript", None),
++    ] {
++        machine(&format!("{path}{suffix}"), body.as_ref(), OK).await;
++        machine(&format!("{old}{suffix}"), body.as_ref(), FORBIDDEN).await;
++    }
++    let upload = json!({"messages":[{"role":"user","metadata":{},"parts":[{"type":"image"}]}]});
++    machine(&format!("{path}/messages"), Some(&upload), FORBIDDEN).await;
++    let list = format!("/api/sessions?view=my&user_email={}", f.ada.email);
++    let rows = machine(&list, None, OK).await;
++    assert_eq!(rows["eligible_channel_count"], 0);
++    assert_eq!(rows["sessions"].as_array().unwrap().len(), 1);
++    assert_eq!(rows["sessions"][0]["thread_key"], key);
++
++    // The runtime only accepts dispatch commands in native p: and s: rooms.
++    let start = json!({"op":"start","speaker_id":"member","client_message_id":"first",
++        "text":"Compare","mode":"swarm"});
++    machine(&format!("{path}/dispatch"), Some(&start), FORBIDDEN).await;
++    let room = format!("/api/session/api:{}:s:room", f.machine.0);
++    machine(&room, Some(&allowed), OK).await;
++    machine(&format!("{room}/dispatch"), Some(&start), OK).await;
++
++    let stream = f
++        .response(&format!("{path}/events"), token, &[], None)
++        .await;
++    assert_eq!(stream.status(), OK);
++    let f = f.with_admission(&[zdr]);
++    f.send(&path, &f.machine.1, &[], None, FORBIDDEN).await;
++    f.send(catalog, &f.machine.1, &[], None, FORBIDDEN).await;
++
++    // The open stream still has the original policy but cannot verify the client.
++    f.console.close().await;
++    let body = tokio::time::timeout(
++        Duration::from_secs(5),
++        to_bytes(stream.into_body(), usize::MAX),
++    )
++    .await
++    .unwrap()
++    .unwrap();
++    assert!(String::from_utf8_lossy(&body).contains("access ended"));
++}
++
+ #[tokio::test]
+ async fn open_event_streams_end_with_the_persons_access() {
+     let Some(f) = Fixture::new().await else {
+@@ -1343,7 +1457,7 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+ 
+ #[tokio::test]
+ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+-    use centaur_console_db::{SecretValues, account_grants, approved_account_config, decode_oid};
++    use centaur_console_db::{SecretValues, account_grants, approved_account_config};
+     let Some(f) = Fixture::new().await else {
+         return;
+     };
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 3493b94fdea34fc97afe8beefb7ce5c5659669dd..a3f5b6df5aba593384e5cda6350489b24bc14d44 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -48,7 +48,7 @@ use crate::{
+     ApiError,
+     api_clients::{
+         ApiClientContext, ChannelPrincipal, api_client_read_access_ended, end_events_when,
+-        issue_api_client_token, prompt_preview, select_principal,
++        issue_api_client_token, principal_oid, prompt_preview, select_principal,
+     },
+     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
+     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
+@@ -650,15 +650,27 @@ pub(crate) async fn authorize_api_client_session(
+     thread_key: Option<&ThreadKey>,
+ ) -> Result<Option<ChannelPrincipal>, ApiError> {
+     let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
++    let admission = state.session_admission();
++    // The catalog and a new session have no binding to check yet.
++    let authorize_unbound = async || {
++        if admission.native_sessions_allowed() {
++            return Ok(None);
++        }
++        if client.user().is_some() || !admission.has_native_principals() {
++            return Err(denied());
++        }
++        let attached = client.principals(&state.console_db()?).await?;
++        attached
++            .iter()
++            .any(|p| admission.native_principal_allowed(p.foreign_id.as_deref()))
++            .then_some(None)
++            .ok_or_else(denied)
++    };
+     if route == "/api/sessions" && method == Method::GET {
+         return Ok(None);
+     }
+-    if route == "/api/sessions/dispatch"
+-        && method == Method::GET
+-        && client.user().is_none()
+-        && state.session_admission().native_sessions_allowed()
+-    {
+-        return Ok(None);
++    if route == "/api/sessions/dispatch" && method == Method::GET && client.user().is_none() {
++        return authorize_unbound().await;
+     }
+     if route == "/api/me/settings"
+         && (method == Method::GET || method == Method::POST)
+@@ -668,7 +680,9 @@ pub(crate) async fn authorize_api_client_session(
+     }
+     let key = thread_key.ok_or_else(denied)?;
+     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
+-        if !state.session_admission().native_sessions_allowed() {
++        if !admission.native_sessions_allowed()
++            && (client.user().is_some() || !admission.has_native_principals())
++        {
+             return Err(denied());
+         }
+         let create = route == "/api/session/{thread_key}" && method == Method::POST;
+@@ -684,11 +698,16 @@ pub(crate) async fn authorize_api_client_session(
+                     return user.owns(bound).then_some(None).ok_or_else(denied);
+                 }
+                 let attached = client.principals(&state.console_db()?).await?;
+-                select_principal(&attached, None, Some(bound))?;
++                let selected = select_principal(&attached, None, Some(bound))?;
++                if !admission.native_principal_allowed(selected.foreign_id.as_deref())
++                    || (!admission.native_sessions_allowed() && principal_oid(selected) != bound)
++                {
++                    return Err(denied());
++                }
+                 Ok(None)
+             }
+             Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {
+-                Ok(None)
++                authorize_unbound().await
+             }
+             Err(error) => Err(error.into()),
+         };
+@@ -869,7 +888,17 @@ async fn create_or_get_session(
+                     Err(error) => return Err(error.into()),
+                 };
+                 let attached = client.principals(&state.console_db()?).await?;
+-                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?
++                let selected =
++                    select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
++                if !state
++                    .session_admission()
++                    .native_principal_allowed(selected.foreign_id.as_deref())
++                {
++                    return Err(ApiError::Forbidden(
++                        "caller is not authorized for this session".into(),
++                    ));
++                }
++                principal_oid(selected)
+             };
+             runtime
+                 .create_or_get_session_with_principal_and_as_of(
+diff --git a/crates/centaur-api-server/src/session_admission.rs b/crates/centaur-api-server/src/session_admission.rs
+index db0b93aa79a0d4e1e2ae60c469b11628eddec84d..b5856ff28644a9bc6060907df7c7b8c014147c7c 100644
+--- a/crates/centaur-api-server/src/session_admission.rs
++++ b/crates/centaur-api-server/src/session_admission.rs
+@@ -15,6 +15,7 @@ use crate::{ApiError, api_clients::SlackMirror};
+ #[derive(Clone, Default)]
+ pub struct SessionAdmission {
+     channels: BTreeMap<String, ChannelRule>,
++    native_principals: BTreeSet<String>,
+     zdr_enclave: bool,
+     files_disabled: bool,
+     pub(crate) slack_mirror: Option<SlackMirror>,
+@@ -36,7 +37,19 @@ impl SessionAdmission {
+         let policy = setting("API_RS_CHANNEL_USER_POLICY")
+             .or_else(|| setting("SLACKBOTV2_CHANNEL_USER_POLICY"));
+         let zdr_enclave = flag(&setting, "COMPLIANCE_ZDR_ENCLAVE")?;
++        let mut native_principals = BTreeSet::new();
++        let raw = setting("API_RS_NATIVE_SESSION_PRINCIPALS").unwrap_or_default();
++        for id in raw
++            .split(|c: char| c == ',' || c.is_whitespace())
++            .filter(|id| !id.is_empty())
++        {
++            if !matches(r"\A[a-z0-9][a-z0-9._-]{0,127}\z", id) {
++                return Err("API_RS_NATIVE_SESSION_PRINCIPALS entries must match ^[a-z0-9][a-z0-9._-]{0,127}$".to_owned());
++            }
++            native_principals.insert(id.to_owned());
++        }
+         Ok(Self {
++            native_principals,
+             channels: policy
+                 .as_deref()
+                 .map(parse_policy)
+@@ -64,11 +77,22 @@ impl SessionAdmission {
+         }
+     }
+ 
+-    /// An API client's own sessions name no channel to approve.
++    /// Whether native sessions are allowed without a deployment allowlist.
+     pub(crate) fn native_sessions_allowed(&self) -> bool {
+         !self.zdr_enclave
+     }
+ 
++    /// Only explicitly listed machine principals may use their client's
++    /// native session namespace in a ZDR enclave.
++    pub(crate) fn native_principal_allowed(&self, principal_foreign_id: Option<&str>) -> bool {
++        !self.zdr_enclave
++            || principal_foreign_id.is_some_and(|id| self.native_principals.contains(id))
++    }
++
++    pub(crate) fn has_native_principals(&self) -> bool {
++        !self.native_principals.is_empty()
++    }
++
+     pub(crate) fn check_parts(&self, parts: &[Value]) -> Result<(), ApiError> {
+         self.reject_files(parts.iter().any(has_file))
+     }
+@@ -219,6 +243,47 @@ mod tests {
+         assert!(admission(&[(zdr.0, "maybe")]).is_err());
+     }
+ 
++    #[test]
++    fn zdr_native_policy_only_admits_listed_machine_principals() {
++        let key = "API_RS_NATIVE_SESSION_PRINCIPALS";
++        let zdr = ("COMPLIANCE_ZDR_ENCLAVE", "true");
++        let service = "service-magnify-compliance";
++        for rules in [
++            admission(&[zdr]).unwrap(),
++            admission(&[zdr, (key, " , \t")]).unwrap(),
++        ] {
++            assert!(!rules.native_principal_allowed(Some(service)));
++            assert!(!rules.native_principal_allowed(None));
++        }
++        let rules = admission(&[zdr, (key, service)]).unwrap();
++        assert!(!rules.native_sessions_allowed());
++        assert!(rules.native_principal_allowed(Some(service)));
++        assert!(!rules.native_principal_allowed(Some("other-service")));
++        assert!(!rules.native_principal_allowed(None));
++
++        let longest = "a".repeat(128);
++        let list = format!("a.b, , 1_two\n{longest}");
++        let rules = admission(&[zdr, (key, &list)]).unwrap();
++        for id in ["a.b", "1_two", &longest] {
++            assert!(rules.native_principal_allowed(Some(id)));
++        }
++        let open = admission(&[(key, service)]).unwrap();
++        assert!(open.native_principal_allowed(Some("other-service")));
++        assert!(open.native_principal_allowed(None));
++    }
++
++    #[test]
++    fn zdr_native_policy_rejects_invalid_entries_at_startup() {
++        let key = "API_RS_NATIVE_SESSION_PRINCIPALS";
++        for invalid in ["*", "UPPER", "foo:bar", "-prefix", "é", &"a".repeat(129)] {
++            let policy = format!("good, {invalid}");
++            assert!(
++                admission(&[(key, &policy)]).is_err_and(|e| e.contains(key)),
++                "{invalid}"
++            );
++        }
++    }
++
+     #[test]
+     fn disabled_files_reject_every_inline_file_block() {
+         let line = |block: Value| {
+diff --git a/crates/centaur-api-server/src/session_reads/mod.rs b/crates/centaur-api-server/src/session_reads/mod.rs
+index bdf256dab127704c38e3c3ca2223db891af6376a..772052cfe568011632040be035f0aa24f1a3a4da 100644
+--- a/crates/centaur-api-server/src/session_reads/mod.rs
++++ b/crates/centaur-api-server/src/session_reads/mod.rs
+@@ -250,7 +250,10 @@ async fn native_principals(
+     state: &AppState,
+     client: &ApiClientContext,
+ ) -> Result<Vec<String>, ApiError> {
+-    if !state.session_admission().native_sessions_allowed() {
++    let admission = state.session_admission();
++    if !admission.native_sessions_allowed()
++        && (client.user().is_some() || !admission.has_native_principals())
++    {
+         return Ok(Vec::new());
+     }
+     if let Some(user) = client.user() {
+@@ -262,6 +265,7 @@ async fn native_principals(
+         .principals(&state.console_db()?)
+         .await?
+         .into_iter()
++        .filter(|p| admission.native_principal_allowed(p.foreign_id.as_deref()))
+         .map(|p| oid("prn", p.principal_id))
+         .collect())
+ }
+diff --git a/docs/pages/operate/api-clients.mdx b/docs/pages/operate/api-clients.mdx
+index 2ce2c494493d5afb9634b3d886d80a7333242e2d..29dad025f4a0127d29d76f38e617998795123449 100644
+--- a/docs/pages/operate/api-clients.mdx
++++ b/docs/pages/operate/api-clients.mdx
+@@ -95,8 +95,18 @@ must match. For any other client, `X-Centaur-User-Assertion` is refused and
+ 
+ `API_RS_CHANNEL_USER_POLICY` limits listed Slack channels to named users for
+ API clients. It takes the same JSON as `SLACKBOTV2_CHANNEL_USER_POLICY`, which
+-api-rs reads when it is unset. `COMPLIANCE_ZDR_ENCLAVE=true` denies API clients
+-every other session. `API_RS_DISABLE_FILES=true` or
++api-rs reads when it is unset. `COMPLIANCE_ZDR_ENCLAVE=true` denies access to
++unlisted Slack channels and all native sessions by default.
++
++In a ZDR enclave, set `API_RS_NATIVE_SESSION_PRINCIPALS` on api-rs to permit
++reviewed machine principals in each client's own `api:<client id>:` namespace.
++Separate principal foreign IDs with commas or whitespace. Each must match
++`^[a-z0-9][a-z0-9._-]{0,127}$` or api-rs fails to start. An unset or empty
++list admits no native sessions. The selected principal must be both attached
++to the client and listed, including when the client uses its default. Clients
++acting for a person cannot use native sessions in a ZDR enclave.
++
++`API_RS_DISABLE_FILES=true` or
+ `SLACKBOTV2_DISABLE_FILES=true` rejects files in messages and turns.
+ 
+ ## Discover sessions and read history

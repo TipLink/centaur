@@ -48,7 +48,7 @@ use crate::{
     ApiError,
     api_clients::{
         ApiClientContext, ChannelPrincipal, api_client_read_access_ended, end_events_when,
-        issue_api_client_token, prompt_preview, select_principal,
+        issue_api_client_token, principal_oid, prompt_preview, select_principal,
     },
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
@@ -650,15 +650,27 @@ pub(crate) async fn authorize_api_client_session(
     thread_key: Option<&ThreadKey>,
 ) -> Result<Option<ChannelPrincipal>, ApiError> {
     let denied = || ApiError::Forbidden("caller is not authorized for this session".into());
+    let admission = state.session_admission();
+    // The catalog and a new session have no binding to check yet.
+    let authorize_unbound = async || {
+        if admission.native_sessions_allowed() {
+            return Ok(None);
+        }
+        if client.user().is_some() || !admission.has_native_principals() {
+            return Err(denied());
+        }
+        let attached = client.principals(&state.console_db()?).await?;
+        attached
+            .iter()
+            .any(|p| admission.native_principal_allowed(p.foreign_id.as_deref()))
+            .then_some(None)
+            .ok_or_else(denied)
+    };
     if route == "/api/sessions" && method == Method::GET {
         return Ok(None);
     }
-    if route == "/api/sessions/dispatch"
-        && method == Method::GET
-        && client.user().is_none()
-        && state.session_admission().native_sessions_allowed()
-    {
-        return Ok(None);
+    if route == "/api/sessions/dispatch" && method == Method::GET && client.user().is_none() {
+        return authorize_unbound().await;
     }
     if route == "/api/me/settings"
         && (method == Method::GET || method == Method::POST)
@@ -668,7 +680,9 @@ pub(crate) async fn authorize_api_client_session(
     }
     let key = thread_key.ok_or_else(denied)?;
     if route.starts_with("/api/session/") && client.owns_thread_key(key) {
-        if !state.session_admission().native_sessions_allowed() {
+        if !admission.native_sessions_allowed()
+            && (client.user().is_some() || !admission.has_native_principals())
+        {
             return Err(denied());
         }
         let create = route == "/api/session/{thread_key}" && method == Method::POST;
@@ -684,11 +698,16 @@ pub(crate) async fn authorize_api_client_session(
                     return user.owns(bound).then_some(None).ok_or_else(denied);
                 }
                 let attached = client.principals(&state.console_db()?).await?;
-                select_principal(&attached, None, Some(bound))?;
+                let selected = select_principal(&attached, None, Some(bound))?;
+                if !admission.native_principal_allowed(selected.foreign_id.as_deref())
+                    || (!admission.native_sessions_allowed() && principal_oid(selected) != bound)
+                {
+                    return Err(denied());
+                }
                 Ok(None)
             }
             Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) if create => {
-                Ok(None)
+                authorize_unbound().await
             }
             Err(error) => Err(error.into()),
         };
@@ -869,7 +888,17 @@ async fn create_or_get_session(
                     Err(error) => return Err(error.into()),
                 };
                 let attached = client.principals(&state.console_db()?).await?;
-                select_principal(&attached, request.principal.as_deref(), bound.as_deref())?
+                let selected =
+                    select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
+                if !state
+                    .session_admission()
+                    .native_principal_allowed(selected.foreign_id.as_deref())
+                {
+                    return Err(ApiError::Forbidden(
+                        "caller is not authorized for this session".into(),
+                    ));
+                }
+                principal_oid(selected)
             };
             runtime
                 .create_or_get_session_with_principal_and_as_of(

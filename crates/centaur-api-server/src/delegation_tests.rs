@@ -14,8 +14,8 @@ use axum::{
 };
 use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, testing::pair};
 use centaur_console_db::{
-    areas::admin::{ChannelPolicy, create_api_client},
-    oid,
+    areas::admin::{ChannelPolicy, attach_api_client_principal, create_api_client},
+    decode_oid, oid,
 };
 use centaur_iron_control::{IronControlClient, SessionRegistrar};
 use centaur_sandbox_core::SandboxSpec;
@@ -867,6 +867,120 @@ async fn channel_policy_and_zdr_apply_to_api_clients() {
 }
 
 #[tokio::test]
+async fn zdr_native_sessions_require_the_selected_machine_principal() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let key = format!("api:{}:case:abc:123", f.machine.0);
+    let path = format!("/api/session/{key}");
+    let old = format!("/api/session/api:{}:old", f.machine.0);
+    let catalog = "/api/sessions/dispatch";
+    let create = json!({"harness_type":"nanocode", "metadata":{"user_email":f.ada.email}});
+    // This existing session and the new one have the same owner and client.
+    f.send(&old, &f.machine.1, &[], Some(&create), OK).await;
+
+    let service = "service-magnify-compliance";
+    let zdr = ("COMPLIANCE_ZDR_ENCLAVE", "true");
+    let f = f.with_admission(&[
+        zdr,
+        ("API_RS_NATIVE_SESSION_PRINCIPALS", service),
+        ("API_RS_DISABLE_FILES", "true"),
+    ]);
+    let token = &f.machine.1;
+    let machine = async |path: &str, body: Option<&Value>, status| {
+        f.send(path, token, &[], body, status).await
+    };
+    machine(catalog, None, FORBIDDEN).await;
+    machine(&path, Some(&create), FORBIDDEN).await;
+
+    // Leave the unlisted principal as the default for both clients.
+    let admin = centaur_console_db::system_user_id(&f.console)
+        .await
+        .unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO principals(kind,foreign_id,created_by_id,created_at,updated_at)
+         VALUES ('workflow',$1,$2,now(),now()) RETURNING id",
+    )
+    .bind(service)
+    .bind(admin)
+    .fetch_one(&f.console)
+    .await
+    .unwrap();
+    for client in [&f.machine.0, &f.client.0] {
+        attach_api_client_principal(&f.console, decode_oid("acl", client).unwrap(), id)
+            .await
+            .unwrap();
+    }
+    machine(catalog, None, OK).await;
+    f.as_person(&f.ada, catalog, None, FORBIDDEN).await;
+    f.as_person(&f.ada, &f.native("p:mine", ""), Some(&create), FORBIDDEN)
+        .await;
+    machine(&f.native("case:abc:123", ""), Some(&create), FORBIDDEN).await;
+    machine(&f.slack(""), None, FORBIDDEN).await;
+    machine("/api/session/slack:T1:C999:1.2", None, FORBIDDEN).await;
+
+    let mut denied = create.clone();
+    denied["principal"] = json!(f.shared_principal);
+    for request in [&create, &denied] {
+        machine(&path, Some(request), FORBIDDEN).await;
+    }
+    assert!(matches!(
+        f.store.get_session(&ThreadKey::parse(&key).unwrap()).await,
+        Err(centaur_session_sqlx::SessionStoreError::NotFound { .. })
+    ));
+    let mut allowed = create.clone();
+    allowed["principal"] = json!(service);
+    let session = machine(&path, Some(&allowed), OK).await;
+    assert_eq!(session["iron_control_principal"], oid("prn", id));
+    machine(&path, Some(&denied), FORBIDDEN).await;
+    machine(&old, Some(&allowed), FORBIDDEN).await;
+    for (suffix, body) in [
+        ("", None),
+        ("", Some(create)),
+        ("/messages", Some(message(json!({})))),
+        ("/execute", Some(execute())),
+        ("/transcript", None),
+    ] {
+        machine(&format!("{path}{suffix}"), body.as_ref(), OK).await;
+        machine(&format!("{old}{suffix}"), body.as_ref(), FORBIDDEN).await;
+    }
+    let upload = json!({"messages":[{"role":"user","metadata":{},"parts":[{"type":"image"}]}]});
+    machine(&format!("{path}/messages"), Some(&upload), FORBIDDEN).await;
+    let list = format!("/api/sessions?view=my&user_email={}", f.ada.email);
+    let rows = machine(&list, None, OK).await;
+    assert_eq!(rows["eligible_channel_count"], 0);
+    assert_eq!(rows["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["sessions"][0]["thread_key"], key);
+
+    // The runtime only accepts dispatch commands in native p: and s: rooms.
+    let start = json!({"op":"start","speaker_id":"member","client_message_id":"first",
+        "text":"Compare","mode":"swarm"});
+    machine(&format!("{path}/dispatch"), Some(&start), FORBIDDEN).await;
+    let room = format!("/api/session/api:{}:s:room", f.machine.0);
+    machine(&room, Some(&allowed), OK).await;
+    machine(&format!("{room}/dispatch"), Some(&start), OK).await;
+
+    let stream = f
+        .response(&format!("{path}/events"), token, &[], None)
+        .await;
+    assert_eq!(stream.status(), OK);
+    let f = f.with_admission(&[zdr]);
+    f.send(&path, &f.machine.1, &[], None, FORBIDDEN).await;
+    f.send(catalog, &f.machine.1, &[], None, FORBIDDEN).await;
+
+    // The open stream still has the original policy but cannot verify the client.
+    f.console.close().await;
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(stream.into_body(), usize::MAX),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("access ended"));
+}
+
+#[tokio::test]
 async fn open_event_streams_end_with_the_persons_access() {
     let Some(f) = Fixture::new().await else {
         return;
@@ -1343,7 +1457,7 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
 
 #[tokio::test]
 async fn approved_binding_follows_the_live_user_and_direct_grant() {
-    use centaur_console_db::{SecretValues, account_grants, approved_account_config, decode_oid};
+    use centaur_console_db::{SecretValues, account_grants, approved_account_config};
     let Some(f) = Fixture::new().await else {
         return;
     };

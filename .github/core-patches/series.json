@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "4f8c576ee01a8a2172068f40f2bbc287d77dba84",
+  "result_tree": "3775ba702776c0b62efbcd17c9ab8e29e09a3fbd",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -487,6 +487,10 @@
     {
       "file": "0122-personal-slack-consent.patch",
       "sha256": "90dc6873a8eedf0910079f3c76a166558f3dc9d423a606ca3814f82791aa39a3"
+    },
+    {
+      "file": "0123-zdr-native-session-principals.patch",
+      "sha256": "9e09a50e41490ebb78099ec66cfcdf08527a974d36883aa8633c0da015b3a245"
     }
   ]
 }

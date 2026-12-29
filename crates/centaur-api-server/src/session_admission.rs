@@ -15,6 +15,7 @@ use crate::{ApiError, api_clients::SlackMirror};
 #[derive(Clone, Default)]
 pub struct SessionAdmission {
     channels: BTreeMap<String, ChannelRule>,
+    native_principals: BTreeSet<String>,
     zdr_enclave: bool,
     files_disabled: bool,
     pub(crate) slack_mirror: Option<SlackMirror>,
@@ -36,7 +37,19 @@ impl SessionAdmission {
         let policy = setting("API_RS_CHANNEL_USER_POLICY")
             .or_else(|| setting("SLACKBOTV2_CHANNEL_USER_POLICY"));
         let zdr_enclave = flag(&setting, "COMPLIANCE_ZDR_ENCLAVE")?;
+        let mut native_principals = BTreeSet::new();
+        let raw = setting("API_RS_NATIVE_SESSION_PRINCIPALS").unwrap_or_default();
+        for id in raw
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|id| !id.is_empty())
+        {
+            if !matches(r"\A[a-z0-9][a-z0-9._-]{0,127}\z", id) {
+                return Err("API_RS_NATIVE_SESSION_PRINCIPALS entries must match ^[a-z0-9][a-z0-9._-]{0,127}$".to_owned());
+            }
+            native_principals.insert(id.to_owned());
+        }
         Ok(Self {
+            native_principals,
             channels: policy
                 .as_deref()
                 .map(parse_policy)
@@ -64,9 +77,20 @@ impl SessionAdmission {
         }
     }
 
-    /// An API client's own sessions name no channel to approve.
+    /// Whether native sessions are allowed without a deployment allowlist.
     pub(crate) fn native_sessions_allowed(&self) -> bool {
         !self.zdr_enclave
+    }
+
+    /// Only explicitly listed machine principals may use their client's
+    /// native session namespace in a ZDR enclave.
+    pub(crate) fn native_principal_allowed(&self, principal_foreign_id: Option<&str>) -> bool {
+        !self.zdr_enclave
+            || principal_foreign_id.is_some_and(|id| self.native_principals.contains(id))
+    }
+
+    pub(crate) fn has_native_principals(&self) -> bool {
+        !self.native_principals.is_empty()
     }
 
     pub(crate) fn check_parts(&self, parts: &[Value]) -> Result<(), ApiError> {
@@ -217,6 +241,47 @@ mod tests {
         let on = admission(&[(zdr.0, "yes")]).unwrap();
         assert!(!on.native_sessions_allowed());
         assert!(admission(&[(zdr.0, "maybe")]).is_err());
+    }
+
+    #[test]
+    fn zdr_native_policy_only_admits_listed_machine_principals() {
+        let key = "API_RS_NATIVE_SESSION_PRINCIPALS";
+        let zdr = ("COMPLIANCE_ZDR_ENCLAVE", "true");
+        let service = "service-magnify-compliance";
+        for rules in [
+            admission(&[zdr]).unwrap(),
+            admission(&[zdr, (key, " , \t")]).unwrap(),
+        ] {
+            assert!(!rules.native_principal_allowed(Some(service)));
+            assert!(!rules.native_principal_allowed(None));
+        }
+        let rules = admission(&[zdr, (key, service)]).unwrap();
+        assert!(!rules.native_sessions_allowed());
+        assert!(rules.native_principal_allowed(Some(service)));
+        assert!(!rules.native_principal_allowed(Some("other-service")));
+        assert!(!rules.native_principal_allowed(None));
+
+        let longest = "a".repeat(128);
+        let list = format!("a.b, , 1_two\n{longest}");
+        let rules = admission(&[zdr, (key, &list)]).unwrap();
+        for id in ["a.b", "1_two", &longest] {
+            assert!(rules.native_principal_allowed(Some(id)));
+        }
+        let open = admission(&[(key, service)]).unwrap();
+        assert!(open.native_principal_allowed(Some("other-service")));
+        assert!(open.native_principal_allowed(None));
+    }
+
+    #[test]
+    fn zdr_native_policy_rejects_invalid_entries_at_startup() {
+        let key = "API_RS_NATIVE_SESSION_PRINCIPALS";
+        for invalid in ["*", "UPPER", "foo:bar", "-prefix", "é", &"a".repeat(129)] {
+            let policy = format!("good, {invalid}");
+            assert!(
+                admission(&[(key, &policy)]).is_err_and(|e| e.contains(key)),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

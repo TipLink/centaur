@@ -250,7 +250,10 @@ async fn native_principals(
     state: &AppState,
     client: &ApiClientContext,
 ) -> Result<Vec<String>, ApiError> {
-    if !state.session_admission().native_sessions_allowed() {
+    let admission = state.session_admission();
+    if !admission.native_sessions_allowed()
+        && (client.user().is_some() || !admission.has_native_principals())
+    {
         return Ok(Vec::new());
     }
     if let Some(user) = client.user() {
@@ -262,6 +265,7 @@ async fn native_principals(
         .principals(&state.console_db()?)
         .await?
         .into_iter()
+        .filter(|p| admission.native_principal_allowed(p.foreign_id.as_deref()))
         .map(|p| oid("prn", p.principal_id))
         .collect())
 }
