@@ -48,6 +48,7 @@ import {
   type GenerativeUiFailureReason
 } from './generative-ui'
 import { CitationTextFilter, stripUnresolvedCitations } from './citation-text'
+import { ingestLiveSlackMessage } from './live-company-context'
 import { observeSeconds, slackbotMetrics } from './metrics'
 import {
   isPlainTextOnlyRequest,
@@ -833,6 +834,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         ? joinSlackChannelCreatedEvent(rawBody, options)
         : null
       if (channelCreatedJoinTask) keepAlive(channelCreatedJoinTask)
+      const liveCompanyContextTask = response.ok
+        ? ingestLiveSlackMessage(rawBody, c.req.raw.headers, options)
+        : null
+      if (liveCompanyContextTask) keepAlive(liveCompanyContextTask)
       if (awaitHandoff && response.ok) {
         const waitStartedAtMs = nowMs()
         const waitFields = {
