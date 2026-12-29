@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "721995407222e24d5339ab0dd52017972b7fcc2c",
+  "result_tree": "325359c214db521aebce080bb7266921f72aee63",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -523,6 +523,10 @@
     {
       "file": "0131-slack-profile-pictures.patch",
       "sha256": "f849b0d0ddff1a986c50b1078075e765a1d5d814068bdbd4eab864049857c82d"
+    },
+    {
+      "file": "0132-slack-live-company-context.patch",
+      "sha256": "2ccdc200c869323ada25052fbe787a62e3125fb035067c2f337ffe5cfdaf2419"
     }
   ]
 }

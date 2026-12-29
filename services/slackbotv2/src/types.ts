@@ -267,6 +267,8 @@ export type SlackbotV2Options = {
   logger?: Logger
   maxDurationMs?: number
   postgresPool?: pg.Pool
+  /** Stores live Slack messages in Company Context; unset turns that off. */
+  companyContextPool?: pg.Pool
   postgresUrl?: string
   recoverRenderObligationsOnStart?: boolean
   /** Maximum Slack message age eligible for startup render recovery. */

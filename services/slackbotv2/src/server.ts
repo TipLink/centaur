@@ -8,6 +8,7 @@ import {
 import { createBotRegistry } from './bot-registry'
 import { drainForShutdown } from './shutdown'
 import { parseChannelDefaults } from './channel-defaults'
+import { createCompanyContextPool } from './live-company-context'
 import { parseChannelUserPolicy, parseComplianceIngress } from './channel-user-policy'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -156,6 +157,7 @@ if (options.postgresUrl && !options.postgresPool) {
     consoleLogger.warn('postgres pool error', { error: String(error) })
   })
   options.postgresPool = sharedPool
+  options.companyContextPool = createCompanyContextPool(options.postgresUrl, consoleLogger)
 }
 
 const { app, drain } = createSlackbotV2(options)
@@ -221,6 +223,7 @@ const shutdown = async (signal: string): Promise<void> => {
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
   const unfinished = await drainForShutdown(server, drain, botRegistry, shutdownDrainMs)
+  await options.companyContextPool?.end()
   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })
   process.exit(0)
 }

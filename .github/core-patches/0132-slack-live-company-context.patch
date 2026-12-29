@@ -1,0 +1,486 @@
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index b6531161ec93965dc0738a3c1943d57957166ede..54ce4e0899c5378cdccadcc0dd64a381dfee048b 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -48,6 +48,7 @@ import {
+   type GenerativeUiFailureReason
+ } from './generative-ui'
+ import { CitationTextFilter, stripUnresolvedCitations } from './citation-text'
++import { ingestLiveSlackMessage } from './live-company-context'
+ import { observeSeconds, slackbotMetrics } from './metrics'
+ import {
+   isPlainTextOnlyRequest,
+@@ -833,6 +834,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+         ? joinSlackChannelCreatedEvent(rawBody, options)
+         : null
+       if (channelCreatedJoinTask) keepAlive(channelCreatedJoinTask)
++      const liveCompanyContextTask = response.ok
++        ? ingestLiveSlackMessage(rawBody, c.req.raw.headers, options)
++        : null
++      if (liveCompanyContextTask) keepAlive(liveCompanyContextTask)
+       if (awaitHandoff && response.ok) {
+         const waitStartedAtMs = nowMs()
+         const waitFields = {
+diff --git a/services/slackbotv2/src/live-company-context.ts b/services/slackbotv2/src/live-company-context.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..05d7157dedffbbd322d0064d9a992e20d9a45203
+--- /dev/null
++++ b/services/slackbotv2/src/live-company-context.ts
+@@ -0,0 +1,147 @@
++import pg from 'pg'
++import { externalSlackTeamIdForHome, parseSlackWebhookPayload } from './slack-events'
++import type { JsonObject, SlackbotV2Options } from './types'
++import { errorMessage, isJsonObject, stringValue, traceWarn } from './utils'
++
++/** The subtypes Company Context renders (RENDERED_SUBTYPES in slack_documents.rs). */
++const CONTENT_SUBTYPES = new Set(['bot_message', 'file_share', 'me_message', 'thread_broadcast'])
++
++/** Only channels the Company Context sync already covers; it alone owns the history_* columns. */
++const SYNCED_PUBLIC_CHANNEL = `EXISTS (
++  SELECT 1
++  FROM company_context_system.slack_conversations
++  WHERE conversation_id = $1
++    AND kind = 'public_channel'
++    AND history_synced_until IS NOT NULL
++)`
++
++/**
++ * Same columns as `store_messages` in slack_tasks.rs. Slack does not order
++ * deliveries, so an older version never replaces an edit or a tombstone.
++ */
++const UPSERT_MESSAGE = `
++INSERT INTO company_context_system.slack_messages AS stored
++  (conversation_id, message_ts, thread_ts, user_id, bot_id, subtype, text,
++   reply_count, latest_reply_ts, edited_ts, occurred_at, raw_payload)
++SELECT
++  $1,
++  message->>'ts',
++  message->>'thread_ts',
++  COALESCE(message->>'user', ''),
++  COALESCE(message->>'bot_id', ''),
++  message->>'subtype',
++  COALESCE(message->>'text', ''),
++  COALESCE((message->>'reply_count')::integer, 0),
++  message->>'latest_reply',
++  message->'edited'->>'ts',
++  to_timestamp((message->>'ts')::double precision),
++  message
++FROM (SELECT $2::jsonb AS message) AS event
++WHERE ${SYNCED_PUBLIC_CHANNEL}
++ON CONFLICT (conversation_id, message_ts) DO UPDATE
++SET thread_ts = EXCLUDED.thread_ts,
++    user_id = EXCLUDED.user_id,
++    bot_id = EXCLUDED.bot_id,
++    subtype = EXCLUDED.subtype,
++    text = EXCLUDED.text,
++    reply_count = EXCLUDED.reply_count,
++    latest_reply_ts = EXCLUDED.latest_reply_ts,
++    edited_ts = EXCLUDED.edited_ts,
++    raw_payload = EXCLUDED.raw_payload,
++    last_seen_at = NOW(),
++    updated_at = NOW()
++WHERE EXCLUDED.subtype IS NOT DISTINCT FROM 'tombstone'
++   OR (stored.subtype IS DISTINCT FROM 'tombstone'
++       AND COALESCE(EXCLUDED.edited_ts, '') >= COALESCE(stored.edited_ts, ''))`
++
++const DELETE_MESSAGE = `
++DELETE FROM company_context_system.slack_messages
++WHERE conversation_id = $1
++  AND message_ts = $2
++  AND ${SYNCED_PUBLIC_CHANNEL}`
++
++const NOTIFY_INBOX = `SELECT pg_notify('fineas_inbox_refresh', 'slack_mention')`
++
++/**
++ * Live writes never use the main pool, which also holds thread locks and
++ * dedupe. A write stuck behind a table lock fails here instead of stopping
++ * the bot.
++ */
++export function createCompanyContextPool(
++  connectionString: string,
++  logger: SlackbotV2Options['logger']
++): pg.Pool {
++  const pool = new pg.Pool({
++    connectionString,
++    max: 2,
++    connectionTimeoutMillis: 1_500,
++    lock_timeout: 1_000,
++    statement_timeout: 2_000,
++    query_timeout: 2_000
++  })
++  pool.on('error', error => {
++    logger?.warn('company context pool error', { error: errorMessage(error) })
++  })
++  return pool
++}
++
++type LiveSlackMessage = {
++  channel: string
++  /** The message as it now stands; absent once deleted. */
++  message?: JsonObject
++  ts: string
++}
++
++/**
++ * Stores a public channel message, edit or deletion in Company Context as
++ * Slack delivers it. The periodic history sync restores a missed message or
++ * edit, so a failure is only logged.
++ */
++export function ingestLiveSlackMessage(
++  rawBody: string,
++  headers: Headers,
++  options: SlackbotV2Options
++): Promise<void> | null {
++  const pool = options.companyContextPool
++  const change = pool ? liveSlackMessage(rawBody, options.slackHomeTeamId) : null
++  if (!pool || !change) return null
++  // The first delivery reached this service. Replaying it minutes later could
++  // restore a message deleted since, which the history sync never removes.
++  if (change.message && headers.get('x-slack-retry-reason') === 'http_timeout') return null
++  return storeLiveSlackMessage(pool, change).catch(error => {
++    traceWarn(options, 'slackbotv2_live_company_context_failed', undefined, {
++      error: errorMessage(error),
++      slack_channel: change.channel,
++      slack_message_ts: change.ts
++    })
++  })
++}
++
++async function storeLiveSlackMessage(pool: pg.Pool, change: LiveSlackMessage): Promise<void> {
++  const { rowCount } = change.message
++    ? await pool.query(UPSERT_MESSAGE, [change.channel, JSON.stringify(change.message)])
++    : await pool.query(DELETE_MESSAGE, [change.channel, change.ts])
++  if (rowCount) await pool.query(NOTIFY_INBOX)
++}
++
++function liveSlackMessage(rawBody: string, homeTeamId: string | undefined): LiveSlackMessage | null {
++  const payload = parseSlackWebhookPayload(rawBody)
++  if (!homeTeamId || payload?.type !== 'event_callback' || payload.team_id !== homeTeamId) return null
++  const event = payload.event
++  if (!isJsonObject(event) || event.type !== 'message' || event.channel_type !== 'channel') return null
++  const channel = stringValue(event.channel)
++  if (!channel || externalSlackTeamIdForHome(homeTeamId, event)) return null
++
++  if (event.subtype === 'message_deleted') {
++    const ts = stringValue(event.deleted_ts)
++    return ts ? { channel, ts } : null
++  }
++  const changed = event.subtype === 'message_changed'
++  const message = changed ? event.message : event
++  if (!isJsonObject(message) || externalSlackTeamIdForHome(homeTeamId, message)) return null
++  const subtype = stringValue(message.subtype)
++  // Deleting a message that has replies changes it into a tombstone.
++  if (subtype && !CONTENT_SUBTYPES.has(subtype) && !(changed && subtype === 'tombstone')) return null
++  const ts = stringValue(message.ts)
++  return ts ? { channel, message, ts } : null
++}
+diff --git a/services/slackbotv2/src/server.ts b/services/slackbotv2/src/server.ts
+index 903e6dbe685e07ec537faecb976cf46f6590e01d..69ad2d810cd0eedd6e5b7ea987e1f8784a91788c 100644
+--- a/services/slackbotv2/src/server.ts
++++ b/services/slackbotv2/src/server.ts
+@@ -8,6 +8,7 @@ import {
+ import { createBotRegistry } from './bot-registry'
+ import { drainForShutdown } from './shutdown'
+ import { parseChannelDefaults } from './channel-defaults'
++import { createCompanyContextPool } from './live-company-context'
+ import { parseChannelUserPolicy, parseComplianceIngress } from './channel-user-policy'
+ import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
+ import { resolveSlackHomeTeamId } from './session-api'
+@@ -156,6 +157,7 @@ if (options.postgresUrl && !options.postgresPool) {
+     consoleLogger.warn('postgres pool error', { error: String(error) })
+   })
+   options.postgresPool = sharedPool
++  options.companyContextPool = createCompanyContextPool(options.postgresUrl, consoleLogger)
+ }
+ 
+ const { app, drain } = createSlackbotV2(options)
+@@ -221,6 +223,7 @@ const shutdown = async (signal: string): Promise<void> => {
+   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
+   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
+   const unfinished = await drainForShutdown(server, drain, botRegistry, shutdownDrainMs)
++  await options.companyContextPool?.end()
+   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })
+   process.exit(0)
+ }
+diff --git a/services/slackbotv2/src/slack-events.ts b/services/slackbotv2/src/slack-events.ts
+index 3232388421551024a74b615c70af67db0a83c427..2d4a75108d2603d127a5445ed65b5069d5a2f6e9 100644
+--- a/services/slackbotv2/src/slack-events.ts
++++ b/services/slackbotv2/src/slack-events.ts
+@@ -296,7 +296,7 @@ function externalSlackTeamId(event: RawSlackEvent): string | undefined {
+   return externalSlackTeamIdForHome(stringValue(event.team_id), event)
+ }
+ 
+-function externalSlackTeamIdForHome(
++export function externalSlackTeamIdForHome(
+   homeTeamId: string | undefined,
+   event: RawSlackEvent
+ ): string | undefined {
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index aee238a307c5ede3ca241d026b1e71fd7785ff47..512b1568c0a8cd7d35caf252fa90879d468d9843 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -267,6 +267,8 @@ export type SlackbotV2Options = {
+   logger?: Logger
+   maxDurationMs?: number
+   postgresPool?: pg.Pool
++  /** Stores live Slack messages in Company Context; unset turns that off. */
++  companyContextPool?: pg.Pool
+   postgresUrl?: string
+   recoverRenderObligationsOnStart?: boolean
+   /** Maximum Slack message age eligible for startup render recovery. */
+diff --git a/services/slackbotv2/test/live-company-context.test.ts b/services/slackbotv2/test/live-company-context.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..01b1f6047addd1624247629a0075fabe68e25370
+--- /dev/null
++++ b/services/slackbotv2/test/live-company-context.test.ts
+@@ -0,0 +1,250 @@
++import { afterAll, expect, test } from 'bun:test'
++import { createHmac } from 'node:crypto'
++import { createMemoryState } from '@chat-adapter/state-memory'
++import { createPostgresState } from '@chat-adapter/state-pg'
++import type { Logger } from 'chat'
++import pg from 'pg'
++import { createSlackbotV2, type SlackbotV2Options } from '../src/index'
++import { createCompanyContextPool } from '../src/live-company-context'
++
++const SECRET = 'secret'
++const TS = '1792186000.000001'
++const NOTIFY = "SELECT pg_notify('fineas_inbox_refresh', 'slack_mention')"
++const slackApi = Bun.serve({ port: 0, fetch: () => Response.json({ ok: true }) })
++afterAll(() => slackApi.stop(true))
++
++type Query = { text: string; values?: unknown[] }
++
++function startBot(options: Pick<SlackbotV2Options, 'companyContextPool' | 'postgresPool' | 'state'>) {
++  const warnings: Array<{ data?: unknown; message: string }> = []
++  const logger: Logger = {
++    debug: () => undefined,
++    info: () => undefined,
++    warn: (message, data) => { warnings.push({ data, message }) },
++    error: () => undefined,
++    child: () => logger
++  }
++  const bot = createSlackbotV2({
++    allowedExternalTeamIds: ['TPARTNER'],
++    apiUrl: 'http://api.test',
++    botToken: 'xoxb-test',
++    botUserId: 'UBOT',
++    logger,
++    recoverRenderObligationsOnStart: false,
++    signingSecret: SECRET,
++    slackApiUrl: `${slackApi.url}api/`,
++    slackHomeTeamId: 'THOME',
++    ...options
++  })
++  return { bot, warnings }
++}
++
++/** Sends one signed Slack event. */
++async function send(
++  bot: ReturnType<typeof createSlackbotV2>,
++  event: Record<string, unknown>,
++  { headers = {}, teamId = 'THOME' }: { headers?: Record<string, string>; teamId?: string } = {}
++) {
++  const body = JSON.stringify({
++    event: { channel: 'CPUBLIC', channel_type: 'channel', event_ts: TS, type: 'message', ...event },
++    event_id: `Ev${event.ts ?? 1}`,
++    team_id: teamId,
++    type: 'event_callback'
++  })
++  const timestamp = String(Math.floor(Date.now() / 1000))
++  const signature = createHmac('sha256', SECRET).update(`v0:${timestamp}:${body}`).digest('hex')
++  return bot.app.request('/api/webhooks/slack', {
++    body,
++    headers: {
++      'content-type': 'application/json',
++      'x-slack-request-timestamp': timestamp,
++      'x-slack-signature': `v0=${signature}`,
++      ...headers
++    },
++    method: 'POST'
++  })
++}
++
++/** Sends one event to a new bot and returns the queries, warnings and response it caused. */
++async function deliver(
++  event: Record<string, unknown>,
++  { query = async () => ({ rowCount: 1 }), ...input }: {
++    headers?: Record<string, string>
++    query?: (text: string) => Promise<{ rowCount: number }>
++    teamId?: string
++  } = {}
++) {
++  const queries: Query[] = []
++  const { bot, warnings } = startBot({
++    companyContextPool: {
++      query: (text: string, values?: unknown[]) => {
++        queries.push({ text, values })
++        return query(text)
++      }
++    } as unknown as pg.Pool,
++    state: createMemoryState()
++  })
++  const response = await send(bot, event, input)
++  return { drain: () => bot.drain(1_000), queries, response, warnings }
++}
++
++const posted = { team: 'THOME', text: '<@UADA> can you look?', ts: TS, user: 'UBOB' }
++const edited = { ...posted, edited: { ts: '1792186060.000000', user: 'UBOB' }, text: '<@UADA> never mind' }
++
++function expectSyncedPublicChannelGuard(text: string | undefined) {
++  expect(text).toContain('FROM company_context_system.slack_conversations')
++  expect(text).toContain("kind = 'public_channel'")
++  expect(text).toContain('history_synced_until IS NOT NULL')
++}
++
++test('stores a public channel message, then refreshes the inbox', async () => {
++  for (const subtype of [undefined, 'file_share', 'thread_broadcast']) {
++    const { drain, queries, response } = await deliver({ ...posted, subtype })
++    await drain()
++    expect(response.status).toBe(200)
++    expect(queries).toHaveLength(2)
++    expect(queries[0]?.text).toContain('INSERT INTO company_context_system.slack_messages')
++    expect(queries[0]?.text).toContain('ON CONFLICT (conversation_id, message_ts) DO UPDATE')
++    expectSyncedPublicChannelGuard(queries[0]?.text)
++    expect(queries[0]?.values?.[0]).toBe('CPUBLIC')
++    expect(JSON.parse(String(queries[0]?.values?.[1]))).toMatchObject(posted)
++    expect(queries[1]?.text).toBe(NOTIFY)
++  }
++})
++
++test('stores the edited message or the tombstone of a thread parent', async () => {
++  for (const message of [edited, { subtype: 'tombstone', text: 'This message was deleted.', ts: TS, user: 'USLACKBOT' }]) {
++    const { drain, queries } = await deliver({ message, previous_message: posted, subtype: 'message_changed' })
++    await drain()
++    expect(queries.map(({ text }) => text.trim().split(' ', 1)[0])).toEqual(['INSERT', 'SELECT'])
++    expect(queries[0]?.values).toEqual(['CPUBLIC', JSON.stringify(message)])
++    expect(queries[1]?.text).toBe(NOTIFY)
++  }
++})
++
++test('deletes a deleted message, then refreshes the inbox', async () => {
++  const { drain, queries } = await deliver({ deleted_ts: TS, previous_message: posted, subtype: 'message_deleted' })
++  await drain()
++  expect(queries).toHaveLength(2)
++  expect(queries[0]?.text).toContain('DELETE FROM company_context_system.slack_messages')
++  expectSyncedPublicChannelGuard(queries[0]?.text)
++  expect(queries[0]?.values).toEqual(['CPUBLIC', TS])
++  expect(queries[1]?.text).toBe(NOTIFY)
++})
++
++test('does not refresh the inbox when no row changed, as in an unsynced channel', async () => {
++  for (const event of [posted, { deleted_ts: TS, subtype: 'message_deleted' }]) {
++    const { drain, queries } = await deliver(event, { query: async () => ({ rowCount: 0 }) })
++    await drain()
++    expect(queries).toHaveLength(1)
++    expect(queries[0]?.text).not.toBe(NOTIFY)
++  }
++})
++
++test('never queries for private, DM, other-workspace or non-content events', async () => {
++  const ignored: Array<[Record<string, unknown>, Parameters<typeof deliver>[1]?]> = [
++    [{ ...posted, channel_type: 'group' }],
++    [{ ...posted, channel_type: 'mpim' }],
++    [{ ...posted, channel: 'DDIRECT', channel_type: 'im' }],
++    [{ ...posted, channel_type: undefined }],
++    [{ ...posted, team: 'TOTHER' }, { teamId: 'TOTHER' }],
++    // An allowlisted Slack Connect partner may talk to the bot; the sync stores its messages.
++    [{ ...posted, team: 'TPARTNER' }],
++    [{ message: { ...edited, team: 'TPARTNER' }, subtype: 'message_changed' }],
++    [{ ...posted, subtype: 'channel_join' }],
++    [{ ...posted, type: 'app_mention' }]
++  ]
++  for (const [event, input] of ignored) {
++    const { drain, queries } = await deliver(event, input)
++    await drain()
++    expect(queries).toEqual([])
++  }
++})
++
++test('a redelivery after a timeout replays only deletions', async () => {
++  const input = { headers: { 'x-slack-retry-num': '1', 'x-slack-retry-reason': 'http_timeout' } }
++  const message = await deliver(posted, input)
++  const deletion = await deliver({ deleted_ts: TS, subtype: 'message_deleted' }, input)
++  await Promise.all([message.drain(), deletion.drain()])
++  expect(message.queries).toEqual([])
++  expect(deletion.queries).toHaveLength(2)
++})
++
++test('a slow or failing database never delays or fails the webhook', async () => {
++  let fail!: (error: Error) => void
++  const pending = new Promise<{ rowCount: number }>((_, reject) => { fail = reject })
++  const { drain, queries, response, warnings } = await deliver(posted, { query: () => pending })
++  expect(response.status).toBe(200)
++  expect(queries).toHaveLength(1)
++  fail(new Error('connection lost'))
++  await drain()
++  expect(queries).toHaveLength(1)
++  expect(warnings).toEqual([{
++    data: { error: 'connection lost', slack_channel: 'CPUBLIC', slack_message_ts: TS },
++    message: 'slackbotv2_live_company_context_failed'
++  }])
++})
++
++const databaseUrl = process.env.SLACKBOTV2_TEST_DATABASE_URL
++
++// Needs a Postgres URL whose user may create databases.
++test.skipIf(!databaseUrl)('writes stuck on a table lock fail fast and leave the main pool free', async () => {
++  const admin = new pg.Pool({ connectionString: databaseUrl })
++  const name = `slackbotv2_live_${process.pid}_${Date.now()}`
++  await admin.query(`CREATE DATABASE ${name}`)
++  const url = new URL(databaseUrl!)
++  url.pathname = `/${name}`
++  const connectionString = url.toString()
++  const main = new pg.Pool({ connectionString, max: 2 })
++  const live = createCompanyContextPool(connectionString, undefined)
++  const locker = new pg.Client({ connectionString })
++  try {
++    await locker.connect()
++    await locker.query('CREATE SCHEMA company_context_system; CREATE SCHEMA company_context_data')
++    for (const migration of ['0005_slack_discovery', '0006_slack_messages']) {
++      await locker.query(await Bun.file(new URL(
++        `../../../crates/centaur-company-context/migrations/postgres/${migration}.sql`, import.meta.url
++      )).text())
++    }
++    await locker.query(`INSERT INTO company_context_system.slack_conversations
++      (conversation_id, team_id, kind, history_synced_until) VALUES ('CPUBLIC', 'THOME', 'public_channel', now())`)
++
++    const state = createPostgresState({ client: main, keyPrefix: 'test' })
++    const { bot, warnings } = startBot({ companyContextPool: live, postgresPool: main, state })
++    const post = (index: number) => send(bot, { ...posted, ts: `1792186000.00001${index}` })
++    await state.connect()
++
++    await locker.query('BEGIN; LOCK TABLE company_context_system.slack_messages IN ACCESS EXCLUSIVE MODE')
++    const startedAt = performance.now()
++    const responses = await Promise.all(Array.from({ length: 8 }, (_, index) => post(index)))
++    expect(responses.map(({ status }) => status)).toEqual(Array(8).fill(200))
++    const lock = await state.acquireLock('thread', 60_000)
++    expect(lock).not.toBeNull()
++    expect(await state.setIfNotExists('dedupe', true, 60_000)).toBe(true)
++    await state.releaseLock(lock!)
++    // The main pool answered before any write gave up, with both live connections stuck.
++    expect(warnings).toEqual([])
++    expect(live.totalCount).toBe(2)
++    expect(live.waitingCount).toBe(6)
++
++    expect(await bot.drain(5_000)).toBe(0)
++    expect(performance.now() - startedAt).toBeLessThan(4_000)
++    expect(warnings.map(({ message }) => message)).toEqual(Array(8).fill('slackbotv2_live_company_context_failed'))
++    const errors = new Set(warnings.map(({ data }) => (data as { error: string }).error))
++    expect(errors).toEqual(new Set([
++      'canceling statement due to lock timeout',
++      'timeout exceeded when trying to connect'
++    ]))
++
++    await locker.query('ROLLBACK')
++    expect((await post(8)).status).toBe(200)
++    expect(await bot.drain(5_000)).toBe(0)
++    expect(warnings).toHaveLength(8)
++    const { rows } = await main.query('SELECT message_ts, text FROM company_context_system.slack_messages')
++    expect(rows).toEqual([{ message_ts: '1792186000.000018', text: posted.text }])
++  } finally {
++    await Promise.all([locker.end(), live.end(), main.end()])
++    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`)
++    await admin.end()
++  }
++}, 20_000)

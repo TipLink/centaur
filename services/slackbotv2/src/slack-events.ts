@@ -296,7 +296,7 @@ function externalSlackTeamId(event: RawSlackEvent): string | undefined {
   return externalSlackTeamIdForHome(stringValue(event.team_id), event)
 }
 
-function externalSlackTeamIdForHome(
+export function externalSlackTeamIdForHome(
   homeTeamId: string | undefined,
   event: RawSlackEvent
 ): string | undefined {
