@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "3775ba702776c0b62efbcd17c9ab8e29e09a3fbd",
+  "result_tree": "ff81151c97d3bad19f19b005b1fc30773676cee9",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -491,6 +491,10 @@
     {
       "file": "0123-zdr-native-session-principals.patch",
       "sha256": "9e09a50e41490ebb78099ec66cfcdf08527a974d36883aa8633c0da015b3a245"
+    },
+    {
+      "file": "0124-personal-slack-events.patch",
+      "sha256": "9b959b3ff29f88926da2f1ef378a5b68751e1af414966654b559580a35a43d8e"
     }
   ]
 }

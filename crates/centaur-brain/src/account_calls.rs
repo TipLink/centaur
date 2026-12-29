@@ -97,6 +97,11 @@ impl AccountCalls {
             return Ok(Dispatch::NotClaimed);
         };
         let invalidate = async |pending: bool| {
+            // Slack calls and disclosure decisions are discovered through the
+            // owner's private list. Even empty room events reveal their outcome.
+            if p.operation.value()["grant"]["app"] == "slack" {
+                return true;
+            }
             let (reply, answer) = oneshot::channel();
             commands
                 .send(Command::AppendEvent {
