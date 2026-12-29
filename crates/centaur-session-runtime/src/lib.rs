@@ -1069,6 +1069,36 @@ impl SessionRuntime {
         Ok(self.store.merge_session_metadata(thread_key, patch).await?)
     }
 
+    /// The `user` principal of the Slack person that ingress names, when a turn
+    /// in this thread can ask them to approve a call to their own account.
+    pub async fn slack_account_owner(
+        &self,
+        key: &ThreadKey,
+        metadata: &Value,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        let session = self.store.get_session(key).await?;
+        if !matches!(session.harness_type, HarnessType::Nanocode)
+            || session.as_of.is_some()
+            || speaker_field(metadata, "slack_user_id").is_none()
+        {
+            return Ok(None);
+        }
+        self.check_personal_owner(&session, std::iter::once(metadata))
+            .await?;
+        let speaker = self
+            .iron_control
+            .register_requester(key.as_str(), Some(metadata), false)
+            .await?;
+        // A DM names no requester. Its session principal is the person, whom
+        // the check above matched to this Slack user.
+        let person = match (speaker, session.iron_control_principal.as_deref()) {
+            (Some(person), _) => person,
+            (None, Some(id)) => self.iron_control.get_principal(id).await?,
+            (None, None) => return Ok(None),
+        };
+        Ok((person.kind == "user").then_some(person.id))
+    }
+
     pub async fn account_approvals(
         &self,
         key: &ThreadKey,

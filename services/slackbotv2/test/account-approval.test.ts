@@ -1,0 +1,217 @@
+import { createHmac } from 'node:crypto'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { createMemoryState } from '@chat-adapter/state-memory'
+import type { Thread } from 'chat'
+import { createSlackbotV2 } from '../src/index'
+import { renderAccountApprovals } from '../src/account-approval'
+import type { JsonObject, SlackbotV2Options } from '../src/types'
+
+const ID = '11111111-1111-4111-8111-111111111111'
+const THREAD = 'slack:C1:1700000000.000001'
+const SECRET = 'test-approval-signing-secret'
+const CARD_TS = '1700000001.000001'
+const event = { eventKind: 'session.account_approval', data: {} }
+const BODY = 'Please send a new ID.'
+const email = (body = BODY) => ({ service: 'Gmail', action: 'Send email', details: [
+  { label: 'To', value: 'customer@example.test' }, { label: 'Body', value: body }
+] })
+
+function harness(request: JsonObject = email()) {
+  const state = createMemoryState()
+  const row = { approval_id: ID, owner_principal: 'prn_ada', status: 'pending' }
+  const slack: { method: string; body: JsonObject }[] = []
+  const posted: JsonObject[] = []
+  let failure: number | undefined
+  let team: string | undefined = 'T1'
+  let gate: Promise<void> | undefined
+  const people: Record<string, string> = { U1: 'prn_ada', U2: 'prn_grace' }
+  const options: SlackbotV2Options = {
+    apiUrl: 'http://session.test', slackApiUrl: 'http://slack.test/api/', state, slackHomeTeamId: 'T1',
+    botToken: 'xoxb-test-only', botUserId: 'UBOT', signingSecret: SECRET, recoverRenderObligationsOnStart: false,
+    fetch: async (input, init) => {
+      const url = new URL(String(input))
+      if (url.hostname === 'session.test') {
+        if (!decodeURIComponent(url.pathname).endsWith(`/${THREAD}/account-approvals`)) throw new Error(`Unexpected ${url}`)
+        if (init?.method !== 'POST') return Response.json({ viewer: 'prn_', approvals: [row] })
+        const body: JsonObject = JSON.parse(String(init.body))
+        posted.push(body)
+        expect(body.slack_team_id).toBe('T1')
+        const viewer = people[String(body.slack_user_id)]
+        if (!viewer) return Response.json({ error: 'forbidden' }, { status: 403 })
+        const decision = body.decision as JsonObject | undefined
+        if (decision) {
+          await gate
+          if (failure) return Response.json({ error: 'refused' }, { status: failure })
+          if (viewer !== row.owner_principal) return Response.json({ error: 'forbidden' }, { status: 403 })
+          row.status = decision.choice === 'decline' ? 'declined' : 'allowed'
+        }
+        const own = viewer === row.owner_principal && row.status === 'pending'
+        return Response.json({ viewer, approvals: [{ ...row, ...(own && { request, payload_hash: 'hash' }) }] })
+      }
+      const method = url.pathname.split('/').at(-1)!
+      const form = Object.fromEntries([...(init?.body ? new URLSearchParams(String(init.body)) : url.searchParams)]
+        .map(([key, value]) => { try { return [key, JSON.parse(value)] } catch { return [key, value] } })) as JsonObject
+      if (method === 'users.info') return Response.json({ ok: true, user: { id: form.user!, ...(team && { team_id: team }) } })
+      if (method === 'users.profile.get') return Response.json({ ok: true, profile: {} })
+      slack.push({ method, body: form })
+      if (method === 'views.open') return Response.json({ ok: true, view: { id: 'V1' } })
+      return Response.json({ ok: true, ts: CARD_TS })
+    }
+  }
+  // Profile lookups use the global fetch.
+  spyOn(globalThis, 'fetch').mockImplementation(options.fetch as typeof fetch)
+  const bot = createSlackbotV2(options)
+  const deliver = async (payload: JsonObject) => {
+    const timestamp = Math.floor(Date.now() / 1000)
+    const body = new URLSearchParams({ payload: JSON.stringify({ team: { id: 'T1' }, ...payload }) }).toString()
+    const signature = createHmac('sha256', SECRET).update(`v0:${timestamp}:${body}`).digest('hex')
+    const response = await bot.app.request('/api/slack/actions', { method: 'POST', body, headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-slack-request-timestamp': String(timestamp), 'x-slack-signature': `v0=${signature}`
+    } })
+    await bot.drain(5000)
+    return response
+  }
+  const of = (method: string) => slack.filter(call => call.method === method).map(call => call.body)
+  return {
+    row, slack, posted, options, of,
+    fail: (status: number | undefined) => { failure = status },
+    loseTeam: () => { team = undefined },
+    hold: (wait: Promise<void>) => { gate = wait },
+    render: async () => {
+      await state.connect()
+      return renderAccountApprovals({ id: THREAD } as Thread, event, options)
+    },
+    click: (name: string, user = 'U1') => deliver({
+      type: 'block_actions', user: { id: user }, channel: { id: 'C1' }, trigger_id: 'trigger',
+      message: { ts: CARD_TS, thread_ts: '1700000000.000001' },
+      actions: [{ action_id: `centaur.account_approval:${name}`, value: ID }]
+    }),
+    shown: () => of('views.update').at(-1)!.view as JsonObject,
+    submit: (view: JsonObject, user = 'U1') => deliver({
+      type: 'view_submission', user: { id: user },
+      view: { id: 'V1', callback_id: view.callback_id!, private_metadata: view.private_metadata! }
+    })
+  }
+}
+
+const fetched = globalThis.fetch
+afterEach(() => { globalThis.fetch = fetched })
+
+describe('account approvals in Slack', () => {
+  test('the thread learns only that a decision is waiting, once', async () => {
+    const h = harness()
+    expect(await h.render()).toBe('waiting')
+    expect(await h.render()).toBe('waiting')
+    expect(h.of('chat.postMessage')).toHaveLength(1)
+    const card = JSON.stringify(h.of('chat.postMessage'))
+    expect(card).toContain('Only the person who asked')
+    expect(card).not.toContain('customer@example.test')
+    expect(card).not.toContain(BODY)
+    expect(h.posted).toEqual([])
+  })
+
+  test('the owner reads the whole email and sends exactly that request', async () => {
+    const long = '😀'.repeat(4000)
+    const h = harness(email(long))
+    await h.render()
+    await h.click('review')
+    const view = h.shown()
+    expect(view.submit).toMatchObject({ text: 'Send email' })
+    const texts = (view.blocks as { text?: { text: string } }[]).map(block => block.text?.text ?? '')
+    expect(texts).toContain('customer@example.test')
+    expect(texts.join('')).toContain(long)
+    expect(texts.every(text => text.length <= 3000)).toBe(true)
+
+    const response = await (await h.submit(view)).json() as { view: JsonObject }
+    expect(JSON.stringify(response.view)).toContain('Approved.')
+    expect(h.posted.at(-1)).toMatchObject({ slack_user_id: 'U1', decision: { id: ID, choice: 'send', payload_hash: 'hash' } })
+    expect(h.of('chat.update')).toHaveLength(1)
+    expect(h.of('chat.update')[0]!.text).toContain('Approved')
+    expect(await h.render()).toBe('handled')
+    expect(h.of('chat.update')).toHaveLength(1)
+  })
+
+  test('nobody else can read, send or decline it', async () => {
+    const h = harness()
+    await h.render()
+    for (const user of ['U2', 'U3']) {
+      await h.click('review', user)
+      expect(JSON.stringify(h.shown())).toContain('Only the person who asked')
+      expect(h.shown().submit).toBeUndefined()
+      await h.click('decline', user)
+      expect(h.of('chat.postEphemeral').at(-1)).toMatchObject({ user, text: 'Only the person who asked can review this.' })
+    }
+    expect(h.posted.every(body => !body.decision)).toBe(true)
+    expect(JSON.stringify(h.slack)).not.toContain('customer@example.test')
+    await h.click('review')
+    const stolen = await (await h.submit(h.shown(), 'U2')).json() as JsonObject
+    expect(JSON.stringify(stolen)).toContain('Nothing was approved')
+    expect(h.row.status).toBe('pending')
+  })
+
+  test('the owner can decline from the thread', async () => {
+    const h = harness()
+    await h.render()
+    await h.click('decline')
+    expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'decline' } })
+    expect(h.of('chat.update')[0]!.text).toBe('Declined.')
+  })
+
+  test('other Gmail calls use Allow, and an email never does', async () => {
+    const h = harness({ service: 'Gmail', action: 'Create unsent draft', details: [{ label: 'To', value: 'a@example.test' }] })
+    await h.click('review')
+    expect(h.shown().submit).toMatchObject({ text: 'Allow' })
+    await h.submit(h.shown())
+    expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'allow' } })
+  })
+
+  test('reading a draft says the thread can see the answer', async () => {
+    const h = harness({ service: 'Gmail', action: 'Read draft', details: [{ label: 'Draft ID', value: 'draft-1' }] })
+    await h.click('review')
+    expect((h.shown().blocks as JsonObject[]).at(-1)).toMatchObject({
+      type: 'context', elements: [{ text: 'Everyone in this thread can see the answer.' }]
+    })
+  })
+
+  test('text too long to show in full cannot be approved', async () => {
+    const h = harness(email('a'.repeat(200_000)))
+    await h.click('review')
+    expect(h.shown().submit).toBeUndefined()
+    expect(JSON.stringify(h.shown())).toContain('too long')
+  })
+
+  test('a stale or unconfirmed decision never reads as sent', async () => {
+    const h = harness()
+    await h.click('review')
+    const view = h.shown()
+    for (const [status, words] of [[409, 'no longer waiting'], [503, 'Could not confirm']] as const) {
+      h.fail(status)
+      expect(await (await h.submit(view)).text()).toContain(words)
+    }
+    expect(h.of('chat.update')).toEqual([])
+    h.fail(undefined)
+    h.row.status = 'expired'
+    await h.click('review')
+    expect(JSON.stringify(h.shown())).toContain('no longer waiting')
+    expect(h.of('chat.update')[0]!.text).toContain('expired')
+  })
+
+  test('a click by someone Slack cannot identify reaches nobody\'s account', async () => {
+    const h = harness()
+    h.loseTeam()
+    await h.click('review')
+    expect(JSON.stringify(h.shown())).toContain('Could not load')
+    await h.click('decline')
+    expect(h.of('chat.postEphemeral')[0]!.text).toContain('try again')
+    expect(h.posted).toEqual([])
+  })
+
+  test('a slow decision answers Slack in time and then shows the result', async () => {
+    const h = harness()
+    await h.click('review')
+    h.hold(new Promise(resolve => setTimeout(resolve, 2300)))
+    expect(await (await h.submit(h.shown())).text()).toContain('Saving your decision')
+    expect(JSON.stringify(h.shown())).toContain('Approved.')
+  })
+})

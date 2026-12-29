@@ -941,6 +941,31 @@ export const SESSION_SANDBOX_READY_EVENT = 'session.sandbox_ready'
 export const SESSION_USER_INPUT_REQUESTED_EVENT = 'session.user_input.requested'
 export const SESSION_USER_INPUT_RESOLVED_EVENT = 'session.user_input.resolved'
 
+export const SESSION_ACCOUNT_APPROVAL_EVENT = 'session.account_approval'
+
+/**
+ * Account calls waiting in a thread. Without a person this lists only that they
+ * exist. With one, api-rs records their decision, if any, and returns their view.
+ */
+export async function sessionAccountApprovals(
+  options: SlackbotV2Options,
+  threadId: string,
+  person?: JsonObject
+): Promise<{ viewer: string; approvals: import('./types').SessionAccountApproval[] }> {
+  const action = person ? 'decide account approval' : 'list account approvals'
+  const response = await fetchWithTimeout(
+    options.fetch ?? globalThis.fetch,
+    `${apiSessionUrl(options, threadId)}/account-approvals`,
+    person
+      ? { method: 'POST', headers: apiHeaders(options), body: JSON.stringify(person) }
+      : { headers: apiHeaders(options, false) },
+    sessionApiTimeoutMs(options),
+    action
+  )
+  await ensureApiOk(response, action)
+  return response.json()
+}
+
 export async function getSessionUserInput(
   options: SlackbotV2Options,
   threadId: string,
@@ -1186,9 +1211,22 @@ export async function openSessionEventStream(
   }
 }
 
+/** Who acted, for api-rs to resolve. Their home team comes from users.info, never from the event. */
+export async function slackActorMetadata(
+  options: SlackbotV2Options, slackUserId: string
+): Promise<JsonObject | undefined> {
+  if (!options.slackHomeTeamId) return undefined
+  const team = stringValue((await fetchSlackUserProfile(options, slackUserId))?.team_id)
+  return {
+    ...slackHomeTeamMetadata(options),
+    slack_user_id: slackUserId,
+    ...(team ? { slack_team_id: team } : {})
+  }
+}
+
 /**
  * `slackUserId` names who asked to stop. An API client's verified turn accepts
- * a stop only from its own person, so their team comes from users.info.
+ * a stop only from its own person.
  */
 export async function interruptSessionExecution(
   options: SlackbotV2Options,
@@ -1196,15 +1234,7 @@ export async function interruptSessionExecution(
   reason: string,
   slackUserId?: string
 ): Promise<SlackbotV2InterruptSessionResponse> {
-  let metadata: JsonObject | undefined
-  if (slackUserId && options.slackHomeTeamId) {
-    const team = stringValue((await fetchSlackUserProfile(options, slackUserId))?.team_id)
-    metadata = {
-      ...slackHomeTeamMetadata(options),
-      slack_user_id: slackUserId,
-      ...(team ? { slack_team_id: team } : {})
-    }
-  }
+  const metadata = slackUserId ? await slackActorMetadata(options, slackUserId) : undefined
   return recordSessionApiOperation(
     'interrupt_session',
     () => postInterruptSessionExecution(options, threadId, reason, metadata),
@@ -2129,6 +2159,8 @@ async function executeSession(
   const requesterIdentity = await resolveRequesterIdentity(options, message)
   const idleTimeoutMs = sessionIdleTimeoutMs(options)
   const recordedModel = metadataModel ?? model
+  const interactive = !!requesterIdentity.slackUserId
+    && supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl)
   const body: SlackbotV2ExecuteSessionRequest = {
     idempotency_key: message.id,
     // Record the model this execution runs on (persona pin, else explicit
@@ -2141,7 +2173,8 @@ async function executeSession(
       message,
       {
         action: 'execute',
-        supports_user_input: !!requesterIdentity.slackUserId && supportsNativeUserInput(threadId, options.channelUserPolicy, options.threadAdmissionUrl),
+        supports_user_input: interactive,
+        supports_account_approval: interactive,
         ...(options.promptSuggestionsEnabled === true
           && options.agentViewEnabled === true
           && metadataHarnessType === 'claudecode'
@@ -2884,6 +2917,7 @@ async function* parseSessionEventStream(
       event.event === 'session.activity_summary' ||
       event.event === SESSION_USER_INPUT_REQUESTED_EVENT ||
       event.event === SESSION_USER_INPUT_RESOLVED_EVENT ||
+      event.event === SESSION_ACCOUNT_APPROVAL_EVENT ||
       event.event === SESSION_STEERING_DELIVERED_EVENT ||
       event.event === SESSION_STEERING_FAILED_EVENT
     ) {

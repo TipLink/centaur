@@ -1278,7 +1278,7 @@ async fn execute_session(
             Method::POST,
         )
         .await?;
-        let accounts = current_account_grants(&state, &viewer).await?;
+        let accounts = current_account_grants(&state, &viewer.principal).await?;
         // Keep the approver separate from requester_principal_foreign_id. The latter
         // would grant an entire shared turn access to personal credentials.
         if !accounts.is_empty() {
@@ -1290,6 +1290,23 @@ async fn execute_session(
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
+    if is_slackbot(&caller, &thread_key)
+        && let Some(fields) = &mut metadata
+        && fields["supports_account_approval"] == true
+    {
+        match slack_account_owner(&state, &thread_key, fields).await {
+            Ok(Some((owner, accounts))) if !accounts.is_empty() => {
+                fields["account_approver"] = json!({"principal":owner,"accounts":accounts,
+                    "expires_at":time::OffsetDateTime::now_utc().unix_timestamp()
+                        + centaur_codemode_protocol::token::TTL_SECS});
+            }
+            Ok(_) => {}
+            // The turn still runs. It only cannot ask for this account.
+            Err(error) => {
+                tracing::warn!(%thread_key, %error, "Slack account approval lookup failed");
+            }
+        }
+    }
     // Both extensions come from authentication. Never infer delegation or
     // a channel grant from caller-supplied metadata.
     let mirror = match (
@@ -1556,15 +1573,34 @@ async fn interrupt_session_execution(
     }))
 }
 
-async fn current_account_grants(
-    state: &AppState,
-    viewer: &crate::api_clients::DelegatedUser,
-) -> Result<Vec<Value>, ApiError> {
-    let id = centaur_console_db::decode_oid("prn", &viewer.principal)
+async fn current_account_grants(state: &AppState, principal: &str) -> Result<Vec<Value>, ApiError> {
+    let id = centaur_console_db::decode_oid("prn", principal)
         .ok_or_else(|| ApiError::Forbidden("unknown approver".into()))?;
     centaur_console_db::account_grants(&state.console_db()?, id)
         .await
         .map_err(|_| ApiError::Forbidden("account approval unavailable".into()))
+}
+
+fn is_slackbot(caller: &AuthenticatedCaller, key: &ThreadKey) -> bool {
+    caller.class() == CallerClass::Ingress
+        && caller.identity() == "slackbot"
+        && key.as_str().starts_with("slack:")
+}
+
+/// The person Slack ingress names and the connected accounts a Slack thread can
+/// ask them about. Personal Slack results stay out: they need a private place
+/// to be reviewed before anything is shared.
+async fn slack_account_owner(
+    state: &AppState,
+    key: &ThreadKey,
+    metadata: &Value,
+) -> Result<Option<(String, Vec<Value>)>, ApiError> {
+    let Some(owner) = state.runtime()?.slack_account_owner(key, metadata).await? else {
+        return Ok(None);
+    };
+    let mut accounts = current_account_grants(state, &owner).await?;
+    accounts.retain(|account| account["app"] != "slack");
+    Ok(Some((owner, accounts)))
 }
 
 async fn account_viewer(
@@ -1575,9 +1611,10 @@ async fn account_viewer(
     method: Method,
 ) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
     let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
-    if !key
-        .as_str()
-        .starts_with(&format!("{}s:", shared.thread_key_prefix()))
+    let prefix = shared.thread_key_prefix();
+    if !["s:", "case:"]
+        .iter()
+        .any(|kind| key.as_str().starts_with(&format!("{prefix}{kind}")))
     {
         return Err(ApiError::Forbidden("account approval unavailable".into()));
     }
@@ -1638,6 +1675,7 @@ async fn paired_viewer(
 // session principal or making private credentials available to shared tools.
 async fn account_approvals(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     shared: Option<Extension<ApiClientContext>>,
     Path(raw): Path<String>,
     method: Method,
@@ -1645,9 +1683,7 @@ async fn account_approvals(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let key = ThreadKey::try_from(raw)?;
-    let (viewer, enrolled) =
-        account_viewer(&state, shared.as_deref(), &key, &headers, method.clone()).await?;
-    let decision = if method == Method::POST {
+    let posted = if method == Method::POST {
         let value: Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError::BadRequest("invalid decision".into()))?;
         if !value.is_object() {
@@ -1657,18 +1693,47 @@ async fn account_approvals(
     } else {
         None
     };
+    if is_slackbot(&caller, &key) {
+        // Without a person, ingress learns only that a decision is waiting.
+        let Some(mut posted) = posted else {
+            return decide_account_calls(&state, &key, "prn_", false, None, &[]).await;
+        };
+        // Slack signed the click, and ingress names who made it. Their own
+        // principal and accounts are looked up here, never taken from the body.
+        let decision = posted.as_object_mut().and_then(|f| f.remove("decision"));
+        sanitize_requester_metadata(caller.class(), &mut posted);
+        let (owner, accounts) = slack_account_owner(&state, &key, &posted)
+            .await?
+            .ok_or_else(|| ApiError::Forbidden("account approval unavailable".into()))?;
+        return decide_account_calls(&state, &key, &owner, true, decision, &accounts).await;
+    }
+    let (viewer, enrolled) =
+        account_viewer(&state, shared.as_deref(), &key, &headers, method).await?;
     let accounts = if enrolled
-        && decision
+        && posted
             .as_ref()
             .is_none_or(|d| matches!(d["choice"].as_str(), Some("allow" | "send" | "share")))
     {
-        current_account_grants(&state, &viewer).await?
+        current_account_grants(&state, &viewer.principal).await?
     } else {
         Vec::new()
     };
+    decide_account_calls(&state, &key, &viewer.principal, enrolled, posted, &accounts).await
+}
+
+/// Record `viewer`'s decision, if any, and list what they may see. Every client
+/// decides here, so ownership, the exact payload and single use have one rule.
+async fn decide_account_calls(
+    state: &AppState,
+    key: &ThreadKey,
+    viewer: &str,
+    enrolled: bool,
+    decision: Option<Value>,
+    accounts: &[Value],
+) -> Result<Response, ApiError> {
     match state
         .runtime()?
-        .account_approvals(&key, &viewer.principal, decision, &accounts)
+        .account_approvals(key, viewer, decision, accounts)
         .await
     {
         Ok(mut rows) => {
@@ -1678,13 +1743,11 @@ async fn account_approvals(
                 // Even the existence and outcome of a personal Slack call are private.
                 entries.retain(|row| {
                     row.get("slack_intent").is_none()
-                        || (enrolled && row["owner_principal"] == viewer.principal)
+                        || (enrolled && row["owner_principal"] == viewer)
                 });
             }
             for row in rows.as_array_mut().into_iter().flatten() {
-                if (!enrolled
-                    || row["owner_principal"] != viewer.principal
-                    || row["status"] != "pending")
+                if (!enrolled || row["owner_principal"] != viewer || row["status"] != "pending")
                     && let Some(fields) = row.as_object_mut()
                 {
                     fields.retain(|key, _| {
@@ -1702,8 +1765,9 @@ async fn account_approvals(
             }
             Ok((
                 [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-                Json(json!({"viewer":viewer.principal,"can_request":!accounts.is_empty(),"approvals":rows})),
-            ).into_response())
+                Json(json!({"viewer":viewer,"can_request":!accounts.is_empty(),"approvals":rows})),
+            )
+                .into_response())
         }
         Err(SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Status {
             status,

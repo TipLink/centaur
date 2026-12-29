@@ -190,6 +190,9 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
             request.json(&op["payload"])
         })
         .await?;
+        if url.ends_with("/send") {
+            return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
+        }
         return draft_summary(&result, reading);
     }
     slack_call(client, op, "https://slack.com/api/").await

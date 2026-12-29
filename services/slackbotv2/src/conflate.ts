@@ -12,6 +12,10 @@ export class OpenQuestions {
     return this.ids.size > 0
   }
 
+  has(id: string): boolean {
+    return this.ids.has(id)
+  }
+
   open(id: string): void {
     this.ids.add(id)
     this.onChange?.()

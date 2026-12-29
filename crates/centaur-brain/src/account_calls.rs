@@ -12,6 +12,12 @@ pub struct AccountCalls {
 use serde_json::Value;
 use time::OffsetDateTime;
 
+/// Whether a turn may ask `owner`. A shared room's token never names a person.
+/// A Slack channel's token names its speaker, who must be the owner.
+pub fn may_ask(thread: &str, requester: Option<&str>, owner: &str) -> bool {
+    requester.is_none_or(|id| thread.starts_with("slack:") && id == owner)
+}
+
 #[derive(Clone, Copy)]
 pub struct Proposal<'a> {
     pub thread: &'a str,
@@ -217,7 +223,7 @@ impl AccountCalls {
              encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3,
              operation #>> '{grant,binding}',
              case when operation ? 'disclosure' then 'share'
-                  when operation #>> '{action,action}'='slack_send' then 'send'
+                  when operation #>> '{action,action}' in ('slack_send','send_email') then 'send'
                   else 'allow' end
              from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
         )
@@ -236,7 +242,7 @@ impl AccountCalls {
             return Ok(Outcome::Conflict);
         }
         // Check the stored operation even on repeats. An older client's
-        // generic approval must never post a message or release a preview.
+        // generic approval must never send a message or release a preview.
         let target = match decision {
             Decision::Allow if required == "allow" => "allowed",
             Decision::Send if required == "send" => "allowed",
