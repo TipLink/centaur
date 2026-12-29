@@ -563,21 +563,26 @@ async fn account_approvals(
 ) -> Response {
     use crate::account_calls::Outcome;
     let mut parts = key.split(':');
-    let api = parts.next() == Some("api") && parts.next().is_some_and(|client| !client.is_empty());
-    let kind = parts.next();
-    if !api
-        || !parts
-            .next()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-        // A case chat also names its case.
-        || !match (kind, parts.next()) {
-            (Some("s"), None) => true,
-            (Some("case"), Some(case)) => !case.is_empty(),
-            _ => false,
+    let scoped = match parts.next() {
+        Some("api") => {
+            let client = parts.next().is_some_and(|client| !client.is_empty());
+            let kind = parts.next();
+            let id = parts
+                .next()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            // A case chat also names its case.
+            let named = match (kind, parts.next()) {
+                (Some("s"), None) => true,
+                (Some("case"), Some(case)) => !case.is_empty(),
+                _ => false,
+            };
+            client && id && named && parts.next().is_none()
         }
-        || parts.next().is_some()
-        || !query.viewer.starts_with("prn_")
-    {
+        // api-rs has already resolved which person clicked.
+        Some("slack") => parts.clone().count() >= 2 && parts.all(|part| !part.is_empty()),
+        _ => false,
+    };
+    if !scoped || !query.viewer.starts_with("prn_") {
         return error(StatusCode::FORBIDDEN, "invalid account approval scope");
     }
     let Some(store) = state.sessions.account_calls() else {

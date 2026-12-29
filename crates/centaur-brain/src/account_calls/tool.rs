@@ -164,13 +164,18 @@ impl AccountTool {
     async fn run(&self, action: Action, call: String) -> Option<Dispatch> {
         let running = self.log.running().await.ok()??;
         if running.cancel_requested
-            || !running.token.as_ref().is_some_and(|t| {
-                t.requester.is_none() && t.as_of.is_none() && t.expires_at > codemode::now_secs()
-            })
+            || !running
+                .token
+                .as_ref()
+                .is_some_and(|t| t.as_of.is_none() && t.expires_at > codemode::now_secs())
         {
             return None;
         }
         let binding = running.account_approver?;
+        let requester = running.token.as_ref()?.requester.as_deref();
+        if !super::may_ask(&self.thread, requester, binding["principal"].as_str()?) {
+            return None;
+        }
         let grant = binding["accounts"]
             .as_array()?
             .iter()

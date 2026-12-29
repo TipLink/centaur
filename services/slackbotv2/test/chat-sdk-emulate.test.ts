@@ -3668,10 +3668,15 @@ describe('slackbotv2', () => {
       bot = createProductionDefaultTestBot({
         activitySummaryStatusEnabled: true, agentViewEnabled: true,
         mirrorDelegatedTurns: true, slackHomeTeamId: TEAM_ID,
-        fetch: (input, init) => new URL(input instanceof Request ? input.url : String(input))
-          .pathname.endsWith(`/user-input/${REQUEST_ID}`)
-          ? Promise.resolve(Response.json(question)) : fetch(input, init)
+        fetch: (input, init) => {
+          const { pathname } = new URL(input instanceof Request ? input.url : String(input))
+          if (pathname.endsWith(`/user-input/${REQUEST_ID}`)) return Promise.resolve(Response.json(question))
+          if (!pathname.endsWith('/account-approvals')) return fetch(input, init)
+          return Promise.resolve(approval.down ? Response.json({ error: 'restarting' }, { status: 503 })
+            : Response.json({ viewer: 'prn_', approvals: [{ approval_id: REQUEST_ID, status: approval.status }] }))
+        }
       })
+      const approval = { status: 'pending', down: false }
       codexApi.autoRespond = false
       const parent = await postUserMessage('Context')
       const key = threadKey(parent.ts)
@@ -3691,7 +3696,8 @@ describe('slackbotv2', () => {
       }
       await waitFor(() => codexApi.streamCount === 1)
       return {
-        finished, key, parent,
+        finished, key, parent, approval,
+        refreshApprovals: () => codexApi.emitSessionEvent(key, 'session.account_approval', {}),
         ask: () => codexApi.emitSessionEvent(key, 'session.user_input.requested', { request_id: REQUEST_ID }),
         resolve: (status = 'resolved') => {
           question.status = status
@@ -3742,6 +3748,27 @@ describe('slackbotv2', () => {
         expect(sessionStatuses().at(-1)).toBe('active')
       }
     )
+
+    it.each([false, true])('closes the reply while a Gmail approval waits, then answers once (lost refresh: %s)', async lost => {
+      const turn = await startTurn()
+      turn.summarize('Writing the email')
+      await waitFor(() => openStreams() === 1)
+      turn.refreshApprovals()
+      await waitFor(() => openStreams() === 0 && sessionStatuses().at(-1) === 'suspended')
+      expect(await threadText(turn.parent.ts)).toContain('Only the person who asked can review the details.')
+      if (lost) turn.approval.down = true
+      else turn.approval.status = 'allowed'
+      turn.refreshApprovals()
+      await waitFor(() => sessionStatuses().at(-1) === 'processing')
+      turn.answer('Sent.')
+      await turn.finished()
+      const transcripts = slackStreamTranscripts(slackApi.calls)
+      expect(transcripts).toHaveLength(2)
+      expect(markdown(transcripts[1]!)).toBe('Sent.')
+      const text = await threadText(turn.parent.ts)
+      expect(text.includes('Approved. Continuing the task.')).toBe(!lost)
+      expect(sessionStatuses().at(-1)).toBe('active')
+    })
 
     it('does not repeat the finished progress card above an answer that follows a question', async () => {
       const turn = await startTurn()

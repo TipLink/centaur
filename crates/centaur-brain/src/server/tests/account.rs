@@ -32,17 +32,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
     )
     .await;
     let binding = "a".repeat(64);
-    for (allow, lost_delivery, sending) in [
-        (true, false, false),
-        (false, false, false),
-        (true, true, false),
-        (true, false, true),
-        (false, false, true),
-        (true, true, true),
+    for (allow, lost_delivery, sending, slack) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, false, true, false),
+        (true, true, true, false),
+        (true, false, true, true),
+        (false, false, true, true),
     ] {
         let prior = seen.lock().unwrap().len();
         // A case chat is the other room kind that binds the person who sent the turn.
-        let thread = if sending {
+        let thread = if slack {
+            format!("slack:C1:{}", uuid::Uuid::new_v4().simple())
+        } else if sending {
             format!("api:acl_test:case:{}:inq_1", uuid::Uuid::new_v4().simple())
         } else {
             format!("api:acl_test:s:{}", uuid::Uuid::new_v4())
@@ -85,12 +89,53 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         };
         plain("before").await;
         let owner = "prn_ada";
-        let (token, valid) = brain.token(thread, now());
+        // A Slack channel's token names its speaker. A shared room's never does.
+        let sign = |requester: Option<&str>| {
+            let grant = TurnGrant {
+                principal: "prn_channel".into(),
+                fallback_principal: None,
+                requester: requester.map(str::to_owned),
+                thread_key: thread.into(),
+                execution_id: "exe_1".into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            brain.signer.sign(&grant, now()).unwrap()
+        };
+        let (token, claims) = sign(slack.then_some(owner));
+        let valid = claims.exp;
+        let mut metadata = json!({"account_approver":{"principal":owner,"expires_at":valid,
+             "accounts":[{"app":"google-gmail-drafts","email":"ada@example.test","binding":binding}]}});
+        if slack {
+            metadata["slack_team_id"] = json!("T1");
+            metadata["slack_user_id"] = json!("U1");
+        } else {
+            metadata["api_client_id"] = json!("acl_test");
+        }
+        if slack {
+            let (status, response) = brain.submit_body(thread, json!({
+                "request_id":"exe_toolless",
+                "input_line":{"type":"user","client_user_message_id":"toolless","message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
+                "metadata":metadata
+            })).await;
+            assert_eq!(status, 200, "{response}");
+            assert!(
+                events(&brain, thread, "exe_toolless")
+                    .await
+                    .contains("The answer is 42.")
+            );
+        }
+        // Someone else's turn can never ask this owner.
+        let (status, _) = brain.submit_body(thread, json!({
+            "request_id":"exe_other","tool_token":sign(Some("prn_other")).0,
+            "input_line":{"type":"user","client_user_message_id":"other","message":{"content":[{"type":"text","text":"approve a test email"}]}},
+            "metadata":metadata
+        })).await;
+        assert_eq!(status, 400);
         let (status,response)=brain.submit_body(thread,json!({
             "request_id":"exe_1","tool_token":token,
             "input_line":{"type":"user","client_user_message_id":"input-1","message":{"content":[{"type":"text","text":if sending {"approve a test email"} else {"approve a test draft"}}]}},
-            "metadata":{"api_client_id":"acl_test","account_approver":{"principal":owner,"expires_at":valid,
-             "accounts":[{"app":"google-gmail-drafts","email":"ada@example.test","binding":binding}]}}
+            "metadata":metadata
         })).await;
         assert_eq!(status, 200, "{response}");
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -132,7 +177,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         for approver in [Value::Null, json!({"principal":"prn_other"})] {
             assert_eq!(steer("steer-other", approver).await.0, 409);
         }
-        let (status, outcome) = steer("steer-own", json!({"principal":owner})).await;
+        let slack_steer = async |id: &str, requester: &str| {
+            brain
+                .submit_body(thread, json!({
+                    "request_id":id,"steer":true,"requester":requester,
+                    "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
+                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1"}
+                }))
+                .await
+        };
+        let (status, outcome) = if slack {
+            assert_eq!(slack_steer("steer-other", "prn_other").await.0, 409);
+            slack_steer("steer-own", owner).await
+        } else {
+            steer("steer-own", json!({"principal":owner})).await
+        };
         assert_eq!(status, 200, "{outcome}");
         assert_eq!(outcome["steered"], true);
         let (status, list) = request(json!({"viewer":owner})).await;

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "270a9bca92d5b8b18557a49a9552367c396d6d8f",
+  "result_tree": "343e76e6a404a0067ee216f51a0b3f492868c94c",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -535,6 +535,10 @@
     {
       "file": "0134-owner-approved-email.patch",
       "sha256": "8fc4b9654211235f0ea59b7ad899c2af7ffa835030d6e0141c8fc571a649c0a7"
+    },
+    {
+      "file": "0135-slack-account-approvals.patch",
+      "sha256": "7648d3b69577e37e7ce9ca739c77df088d5bee6757fff22e87c43d4daca33c3c"
     }
   ]
 }

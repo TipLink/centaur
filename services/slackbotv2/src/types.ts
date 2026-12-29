@@ -464,6 +464,15 @@ export type SlackbotV2RenderObligation = {
 
 export type SlackbotV2MessageMode = 'append' | 'execute'
 
+/** One call to a person's own connected account. Only its owner's view has the details. */
+export type SessionAccountApproval = {
+  approval_id: string
+  owner_principal?: string
+  status: string
+  request?: { service: string; action: string; details: { label: string; value: string }[] }
+  payload_hash?: string
+}
+
 export type SlackbotV2RendererSource = RustSessionStreamEvent | JsonObject
 
 export type SlackbotV2Trace = {

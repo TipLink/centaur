@@ -12,6 +12,12 @@ pub struct AccountCalls {
 use serde_json::Value;
 use time::OffsetDateTime;
 
+/// Whether a turn may ask `owner`. A shared room's token never names a person.
+/// A Slack channel's token names its speaker, who must be the owner.
+pub fn may_ask(thread: &str, requester: Option<&str>, owner: &str) -> bool {
+    requester.is_none_or(|id| thread.starts_with("slack:") && id == owner)
+}
+
 #[derive(Clone, Copy)]
 pub struct Proposal<'a> {
     pub thread: &'a str,
