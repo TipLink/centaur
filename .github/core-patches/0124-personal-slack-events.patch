@@ -1,0 +1,143 @@
+diff --git a/crates/centaur-brain/src/account_calls.rs b/crates/centaur-brain/src/account_calls.rs
+index 63cdba0fd8655832c9aa624d8f8147d1ba72349d..8b971cfe3f6710fa74cc52c5882f2d26a063898c 100644
+--- a/crates/centaur-brain/src/account_calls.rs
++++ b/crates/centaur-brain/src/account_calls.rs
+@@ -97,6 +97,11 @@ impl AccountCalls {
+             return Ok(Dispatch::NotClaimed);
+         };
+         let invalidate = async |pending: bool| {
++            // Slack calls and disclosure decisions are discovered through the
++            // owner's private list. Even empty room events reveal their outcome.
++            if p.operation.value()["grant"]["app"] == "slack" {
++                return true;
++            }
+             let (reply, answer) = oneshot::channel();
+             commands
+                 .send(Command::AppendEvent {
+diff --git a/crates/centaur-brain/src/server/tests/account.rs b/crates/centaur-brain/src/server/tests/account.rs
+index 69a1891da88dd64800c62b30cac44fe554564f3f..8b52a3a663ad5ce763e4fe4278211f4b3cf22c3d 100644
+--- a/crates/centaur-brain/src/server/tests/account.rs
++++ b/crates/centaur-brain/src/server/tests/account.rs
+@@ -273,10 +273,11 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+     .await;
+     let binding = "b".repeat(64);
+     let owner = "prn_ada";
+-    for choice in ["decline", "expire", "share"] {
++    for choice in ["deny_call", "decline", "expire", "share"] {
+         if sending && choice == "expire" {
+             continue;
+         }
++        let approved = choice != "deny_call";
+         let share = choice == "share";
+         let calls_before = seen.lock().unwrap().len();
+         let thread = format!("api:acl_test:s:{}", uuid::Uuid::new_v4());
+@@ -305,36 +306,30 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+                 "accounts":[{"app":"slack","team":"T1","member":"U1","history":true,"send":true,"binding":binding}]}}
+         })).await;
+         assert_eq!(status, 200, "{response}");
+-        let mut stream = brain
+-            .client
+-            .get(format!("{root}/events?execution_id=exe_read"))
+-            .header(AUTHORIZATION, brain.auth_header(thread))
+-            .send()
+-            .await
+-            .unwrap()
+-            .error_for_status()
+-            .unwrap();
+-        let mut log = Vec::new();
+         let mut previous = String::new();
+-        for (expected, allow) in [(1, true), (3, share)] {
+-            tokio::time::timeout(Duration::from_secs(15), async {
+-                while String::from_utf8_lossy(&log)
+-                    .matches(crate::account_calls::EVENT)
+-                    .count()
+-                    < expected
+-                {
+-                    log.extend_from_slice(
+-                        &stream
+-                            .chunk()
+-                            .await
+-                            .unwrap()
+-                            .expect("approval before end of stream"),
+-                    );
++        for disclosure in [false, true] {
++            if disclosure && !approved {
++                break;
++            }
++            let allow = if disclosure { share } else { approved };
++            // No room notification can be used to discover a private Slack decision.
++            let list = tokio::time::timeout(Duration::from_secs(15), async {
++                loop {
++                    let (status, rows) = request(json!({"viewer":owner})).await;
++                    assert_eq!(status, 200);
++                    if rows
++                        .as_array()
++                        .unwrap()
++                        .iter()
++                        .any(|r| r["status"] == "pending" && r["approval_id"] != previous)
++                    {
++                        break rows;
++                    }
++                    tokio::time::sleep(Duration::from_millis(10)).await;
+                 }
+             })
+             .await
+-            .unwrap();
+-            let list = request(json!({"viewer":owner})).await.1;
++            .expect("the owner receives the decision");
+             let row = list
+                 .as_array()
+                 .unwrap()
+@@ -346,7 +341,7 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+             let hash = row["payload_hash"].as_str().unwrap();
+             assert_ne!(id, previous);
+             previous = id.to_owned();
+-            let intent = if expected == 3 {
++            let intent = if disclosure {
+                 "share"
+             } else if sending {
+                 "send"
+@@ -355,8 +350,8 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+             };
+             assert_eq!(row["slack_intent"], intent);
+             let card = row["request"].to_string();
+-            assert_eq!(card.contains("private-result-marker"), expected == 3);
+-            if expected == 3 {
++            assert_eq!(card.contains("private-result-marker"), disclosure);
++            if disclosure {
+                 if sending {
+                     assert!(card.contains("Sent as you"));
+                 } else {
+@@ -381,7 +376,7 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+             }
+             let other = request(json!({"viewer":"prn_other"})).await.1;
+             assert_eq!(other, json!([]), "even the approval state must be private");
+-            if expected == 3 && choice == "expire" {
++            if disclosure && choice == "expire" {
+                 break;
+             }
+             let signed = brain
+@@ -423,7 +418,11 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+                     .any(|r| r["status"] == "expired")
+             );
+         }
+-        assert_eq!(public.matches(crate::account_calls::EVENT).count(), 4);
++        assert_eq!(
++            public.matches(crate::account_calls::EVENT).count(),
++            0,
++            "private {choice} leaked an approval refresh"
++        );
+         assert!(!public.contains("private-result-marker"));
+         assert!(!public.contains("private outbound text"));
+         assert!(
+@@ -444,6 +443,9 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
+             share
+         );
+         assert_eq!(request(json!({"viewer":"prn_other"})).await.1, json!([]));
+-        assert_eq!(seen.lock().unwrap().len(), calls_before + 1);
++        assert_eq!(
++            seen.lock().unwrap().len(),
++            calls_before + usize::from(approved)
++        );
+     }
+ }
