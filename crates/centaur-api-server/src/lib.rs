@@ -616,22 +616,54 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let lookup = axum::Router::new().route(
-            "/users.lookupByEmail",
-            axum::routing::post(|| async {
-                axum::Json(
-                    json!({"ok":true,"user":{"id":"U12345678","team_id":"T12345678",
+        let picture = "https://avatars.slack-edge.com/2026-01-01/1_abc_192.png";
+        let looked_up = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let lookups = looked_up.clone();
+        let lookup = axum::Router::new()
+            .route(
+                "/users.lookupByEmail",
+                axum::routing::post(|| async {
+                    axum::Json(
+                        json!({"ok":true,"user":{"id":"U12345678","team_id":"T12345678",
                 "deleted":false,"is_bot":false,"is_restricted":false,"is_ultra_restricted":false}}),
-                )
-            }),
-        );
+                    )
+                }),
+            )
+            .route(
+                "/users.info",
+                axum::routing::post(
+                    async move |axum::Form(mut form): axum::Form<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        lookups.lock().unwrap().push(form.remove("user").unwrap());
+                        axum::Json(json!({"ok":true,"user":{"profile":{"image_192":picture}}}))
+                    },
+                ),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mock = tokio::spawn(async move { axum::serve(listener, lookup).await.unwrap() });
         crate::slack_proxy::READER_TEST_URL
             .scope(url, async {
-                let found = list(&read, "view=my&user_email=lookup%40example.org", ok).await;
+                let lookup = "view=my&user_email=lookup%40example.org";
+                let mut found = list(&read, lookup, ok).await;
+                assert!(!found.to_string().contains("avatar_url"));
+                for _ in 0..100 {
+                    if found["resolved_user"]["avatar_url"] == picture {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    found = list(&read, lookup, ok).await;
+                }
+                assert_eq!(found["resolved_user"]["avatar_url"], picture);
                 assert_eq!(found["sessions"][0]["thread_key"], keys[1]);
+                let participant = &found["sessions"][0]["participants"][0];
+                assert_eq!(participant["display_name"], "Reader");
+                assert_eq!(participant["avatar_url"], picture);
+                // This owner has a Slack ID but no name, so no picture either.
+                let owner = &found["sessions"][0]["owner"];
+                assert_eq!(owner["slack_user_id"], "U99999999");
+                assert!(owner.get("avatar_url").is_none());
                 assert_eq!(found["resolved_user"]["slack_user_id"], "U12345678");
                 let resp = call(
                     &read,
@@ -645,6 +677,22 @@ mod tests {
                     serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
                         .unwrap();
                 assert_eq!(transcript["resolved_user"], found["resolved_user"]);
+                assert_eq!(transcript["messages"][0]["author"], *participant);
+                // A native session names whoever its client claims.
+                sqlx::query("UPDATE sessions SET metadata=$1 WHERE thread_key=$2")
+                    .bind(json!({"client_metadata":{
+                        "slack_user_id":"U12345678","slack_display_name":"Reader"}}))
+                    .bind(&native)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                let resp = call(&read, &native, "/transcript", None, ok).await;
+                let claimed: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                        .unwrap();
+                assert_eq!(claimed["session"]["owner"]["display_name"], "Reader");
+                assert!(!claimed.to_string().contains("avatar_url"));
+                assert_eq!(*looked_up.lock().unwrap(), ["U12345678"]);
                 assert!(!transcript.to_string().contains("lookup@example.org"));
             })
             .await;

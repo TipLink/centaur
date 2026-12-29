@@ -47,7 +47,9 @@ fn require_client(
         .ok_or_else(|| ApiError::Forbidden("API client required".into()))
 }
 
-fn author(fields: &Value) -> Value {
+/// The person, with their Slack picture only on a Slack thread that names them.
+/// Slack IDs elsewhere are the client's own claim.
+fn author(fields: &Value, slack_thread: bool) -> Value {
     let fields = public_user_message_metadata(fields);
     let display = fields
         .get("slack_display_name")
@@ -59,7 +61,22 @@ fn author(fields: &Value) -> Value {
     if display.is_none() && user.is_none() && principal.is_none() {
         return Value::Null;
     }
-    json!({"display_name": display, "slack_user_id": user, "principal_id": principal})
+    let mut person =
+        json!({"display_name": display, "slack_user_id": user, "principal_id": principal});
+    if slack_thread && display.is_some() {
+        add_avatar(&mut person);
+    }
+    person
+}
+
+/// Adds `avatar_url` when the person's Slack picture is already known.
+fn add_avatar(person: &mut Value) {
+    if let Some(url) = person["slack_user_id"]
+        .as_str()
+        .and_then(crate::slack_proxy::slack_avatar_url)
+    {
+        person["avatar_url"] = url.into();
+    }
 }
 
 fn timestamp(row: &PgRow, key: &str) -> Result<String, ApiError> {
@@ -74,6 +91,7 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
             .map(Option::unwrap_or_default)
     };
     let channel = fields("channel")?;
+    let author = |fields: &Value| author(fields, !channel.is_null());
     let participants = fields("participants")?;
     let participants: Vec<_> = participants
         .as_array()
@@ -138,7 +156,10 @@ fn resolved_user(user: &SessionReader) -> Value {
     if user.subject.is_none() && principal.is_none() {
         return Value::Null;
     }
-    json!({"slack_team_id":user.team_id,"slack_user_id":user.subject,"principal_id":principal})
+    let mut person =
+        json!({"slack_team_id":user.team_id,"slack_user_id":user.subject,"principal_id":principal});
+    add_avatar(&mut person);
+    person
 }
 
 // PostgreSQL resolves relation names before planning even unreachable branches.
@@ -379,6 +400,7 @@ pub(crate) async fn transcript(
     tx.commit().await?;
     let more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
+    let slack_thread = !session["channel"].is_null();
     let mut messages = Vec::new();
     for row in rows.into_iter().rev() {
         let metadata: Value = row.try_get("metadata")?;
@@ -390,7 +412,7 @@ pub(crate) async fn transcript(
         messages.push(json!({
             "id": row.try_get::<String, _>("id")?,
             "role": role,
-            "author": if role == "user" { author(&metadata) } else { Value::Null },
+            "author": if role == "user" { author(&metadata, slack_thread) } else { Value::Null },
             "text": row.try_get::<String, _>("body")?,
             "created_at": timestamp(&row,"created_at")?,
             "slack_ts": slack_ts,
