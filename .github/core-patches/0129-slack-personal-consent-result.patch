@@ -1,0 +1,98 @@
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/flow.rs b/crates/centaur-api-server/src/console/areas/oauth/flow.rs
+index 5ce632320d509aa8e9789af7cd7abe0e09c9c05c..a591f7190d6a747660a67c7082ef2a33ede6a6de 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/flow.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/flow.rs
+@@ -439,9 +439,13 @@ async fn exchange_code(
+         .get("access_token")
+         .and_then(Value::as_str)
+         .filter(|token| !token.is_empty())
+-        .ok_or(ExchangeError {
+-            stage: "parse",
+-            code: None,
++        .ok_or_else(|| {
++            // A callback can return to the browser before the workspace approves access.
++            if app.slug == SLACK_KEY && parsed["ok"] == true {
++                ExchangeError::new("slack_no_grant")
++            } else {
++                ExchangeError::new("parse")
++            }
+         })?
+         .to_owned();
+     let refresh_token = token_payload
+@@ -906,6 +910,14 @@ async fn callback_inner(
+     )
+     .await
+     .map_err(|error| {
++        if slack.is_some() && error.stage == "slack_no_grant" {
++            return result_page(
++                None,
++                "denied",
++                StatusCode::UNPROCESSABLE_ENTITY,
++                "Slack did not grant personal access. If you requested admin approval, wait for approval before reconnecting from Settings.",
++            );
++        }
+         result_page(
+             Some(&app),
+             "error",
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs b/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
+index ba3f858c7148fdbca8ad12fee28af79746c238b8..c363c218e570d459e4c93de9192e135515e8983c 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
+@@ -1131,6 +1131,9 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+         "scope":"channels:read,channels:history,groups:read,groups:history,chat:write","token_type":"bot","access_token":"synthetic-bot"})
+         .to_string(),
+     );
++    // A successful exchange response need not contain a personal grant.
++    replies
++        .push(json!({"ok":true,"team":{"id":"T12345"},"authed_user":{"id":"U12345"}}).to_string());
+     replies.push(valid.to_string());
+     let (base, handle) = spawn_mock(replies).await;
+     super::SLACK_API_BASE
+@@ -1189,9 +1192,8 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+                     request(Method::GET, &path, &[("cookie", cookies)], None),
+                 )
+                 .await
+-                .status()
+             };
+-            assert_eq!(connect(other, begin).await, StatusCode::NOT_FOUND);
++            assert_eq!(connect(other, begin).await.status(), StatusCode::NOT_FOUND);
+             // App substitution and browser-session mix-ups are rejected before exchanging a code.
+             let start_for_original = get(&router, owner, start).await;
+             sqlx::query("update oauth_apps set client_id='other-client' where id=$1")
+@@ -1200,7 +1202,7 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+                 .await
+                 .unwrap();
+             assert_eq!(
+-                connect(owner, start_for_original).await,
++                connect(owner, start_for_original).await.status(),
+                 StatusCode::BAD_REQUEST
+             );
+             sqlx::query("update oauth_apps set client_id='client-id' where id=$1")
+@@ -1239,13 +1241,25 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+             };
+             for _ in 0..9 {
+                 assert_eq!(
+-                    connect(owner, get(&router, owner, start).await).await,
++                    connect(owner, get(&router, owner, start).await)
++                        .await
++                        .status(),
+                     StatusCode::UNPROCESSABLE_ENTITY
+                 );
+                 assert_eq!(count().await, 0);
+             }
++            let incomplete = connect(owner, get(&router, owner, start).await).await;
++            assert_eq!(incomplete.status(), StatusCode::UNPROCESSABLE_ENTITY);
++            let body = to_bytes(incomplete.into_body(), usize::MAX).await.unwrap();
++            let page = std::str::from_utf8(&body).unwrap();
++            assert!(page.contains("Not connected") && page.contains("admin approval"));
++            assert!(!page.contains("Try again") && !page.contains("(parse)"));
++            assert!(!page.contains("U12345") && !page.contains("T12345"));
++            assert_eq!(count().await, 0);
+             assert_eq!(
+-                connect(owner, get(&router, owner, start).await).await,
++                connect(owner, get(&router, owner, start).await)
++                    .await
++                    .status(),
+                 StatusCode::FOUND
+             );
+             assert_eq!(count().await, 1);
