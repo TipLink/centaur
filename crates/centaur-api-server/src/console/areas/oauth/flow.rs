@@ -439,9 +439,13 @@ async fn exchange_code(
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
-        .ok_or(ExchangeError {
-            stage: "parse",
-            code: None,
+        .ok_or_else(|| {
+            // A callback can return to the browser before the workspace approves access.
+            if app.slug == SLACK_KEY && parsed["ok"] == true {
+                ExchangeError::new("slack_no_grant")
+            } else {
+                ExchangeError::new("parse")
+            }
         })?
         .to_owned();
     let refresh_token = token_payload
@@ -906,6 +910,14 @@ async fn callback_inner(
     )
     .await
     .map_err(|error| {
+        if slack.is_some() && error.stage == "slack_no_grant" {
+            return result_page(
+                None,
+                "denied",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Slack did not grant personal access. If you requested admin approval, wait for approval before reconnecting from Settings.",
+            );
+        }
         result_page(
             Some(&app),
             "error",
