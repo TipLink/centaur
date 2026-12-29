@@ -77,16 +77,32 @@ async fn read(request: RequestBuilder) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-fn public_channel(c: &Value) -> bool {
-    c["is_channel"] == true
-        && c["is_private"] == false
-        && c["is_shared"] == false
-        && c["is_ext_shared"] != true
-        && c["is_org_shared"] != true
-        && c["is_im"] != true
-        && c["is_mpim"] != true
-        && c["is_group"] != true
-        && c["id"].as_str().is_some_and(|id| id.starts_with('C'))
+// Slack Connect can use modern C identifiers or legacy private G
+// identifiers. Only the provider's flags establish the actual audience.
+fn eligible_channel(c: &Value) -> bool {
+    let Some(id) = c["id"].as_str() else {
+        return false;
+    };
+    let (Some(private), Some(external)) = (c["is_private"].as_bool(), c["is_ext_shared"].as_bool())
+    else {
+        return false;
+    };
+    let channel = id.starts_with('C') && c["is_channel"] == true && c["is_group"] == false;
+    let legacy =
+        id.starts_with('G') && private && c["is_group"] == true && c["is_channel"] == false;
+    (channel || legacy)
+        && c["is_member"] == true
+        && c["is_im"] == false
+        && c["is_mpim"] == false
+        && c["is_pending_ext_shared"] != true
+        && c["is_shared"] == external
+        && (external || !private)
+        && (external || c["is_org_shared"] != true)
+        && c["name"].as_str().is_some_and(|name| !name.is_empty())
+}
+
+fn channel_summary(c: &Value) -> Value {
+    json!({"id":c["id"],"name":c["name"],"external":c["is_ext_shared"],"private":c["is_private"]})
 }
 
 fn draft_summary(v: &Value, include_text: bool) -> Option<Value> {
@@ -137,8 +153,9 @@ fn draft_summary(v: &Value, include_text: bool) -> Option<Value> {
 }
 
 // Only the server-reconstructed, approved query reaches the provider.
-fn slack_url(op: &Value) -> Option<reqwest::Url> {
-    let mut url = reqwest::Url::parse(op["url"].as_str()?).ok()?;
+fn slack_url(op: &Value, api: &str) -> Option<reqwest::Url> {
+    let path = op["url"].as_str()?.strip_prefix("https://slack.com/api/")?;
+    let mut url = reqwest::Url::parse(&format!("{api}{path}")).ok()?;
     for (name, value) in op["query"].as_object()? {
         url.query_pairs_mut().append_pair(name, value.as_str()?);
     }
@@ -175,44 +192,71 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
         .await?;
         return draft_summary(&result, reading);
     }
+    slack_call(client, op, "https://slack.com/api/").await
+}
+
+async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
     // The typed adapter accepts only channel identifiers made of ASCII
     // letters and digits. A C prefix alone does not establish public access.
-    if let Some(channel) = op["query"]["channel"].as_str() {
-        let info = read(client.get(format!(
-            "https://slack.com/api/conversations.info?channel={channel}"
-        )))
-        .await?;
-        let meta = &info["channel"];
-        if info["ok"] != true
-            || !public_channel(meta)
-            || meta["id"] != channel
-            || meta["is_member"] != true
-        {
-            return None;
-        }
-        let history = read(client.get(slack_url(op)?)).await?;
-        if history["ok"] != true {
-            return None;
-        }
-        let rows = history["messages"]
-            .as_array()?
-            .iter()
-            .map(|m| json!({"user":m["user"],"text":m["text"],"ts":m["ts"]}))
-            .collect::<Vec<_>>();
-        slack_page(&history, json!({"messages":rows}))
+    let sending = op["method"] == "POST";
+    let channel = if sending {
+        op["payload"]["channel"].as_str()?
+    } else if let Some(id) = op["query"]["channel"].as_str() {
+        id
     } else {
-        let result = read(client.get(slack_url(op)?)).await?;
+        let result = read(client.get(slack_url(op, api)?)).await?;
         if result["ok"] != true {
             return None;
         }
         let rows = result["channels"]
             .as_array()?
             .iter()
-            .filter(|c| public_channel(c))
-            .map(|c| json!({"id":c["id"],"name":c["name"],"member":c["is_member"]}))
+            .filter(|c| eligible_channel(c))
+            .map(channel_summary)
             .collect::<Vec<_>>();
-        slack_page(&result, json!({"channels":rows}))
+        return slack_page(&result, json!({"channels":rows}));
+    };
+    let info = read(client.get(format!("{api}conversations.info?channel={channel}"))).await?;
+    let meta = &info["channel"];
+    if info["ok"] != true || !eligible_channel(meta) || meta["id"] != channel {
+        return None;
     }
+    if sending {
+        // A rename or a change in the audience invalidates the displayed confirmation.
+        if meta["name"] != op["channel_name"]
+            || meta["is_ext_shared"] != op["external"]
+            || meta["is_private"] != op["private"]
+            || meta["is_archived"] != false
+        {
+            return None;
+        }
+        let sent = read(
+            client
+                .post(format!("{api}chat.postMessage"))
+                .json(&op["payload"]),
+        )
+        .await?;
+        if sent["ok"] != true
+            || sent["channel"] != channel
+            || sent["message"]["user"] != op["account"]["user"]
+        {
+            return None;
+        }
+        return Some(json!({"sent":true,"ts":sent["ts"].as_str()?}));
+    }
+    let history = read(client.get(slack_url(op, api)?)).await?;
+    if history["ok"] != true {
+        return None;
+    }
+    let rows = history["messages"]
+        .as_array()?
+        .iter()
+        .map(|m| json!({"user":m["user"].as_str(),"text":m["text"].as_str(),"ts":m["ts"].as_str()}))
+        .collect::<Vec<_>>();
+    slack_page(
+        &history,
+        json!({"channel":channel_summary(meta),"messages":rows}),
+    )
 }
 
 #[cfg(test)]
@@ -227,7 +271,7 @@ mod tests {
         assert_eq!(out["has_more"], true);
         let op = json!({"url":"https://slack.com/api/conversations.list",
             "query":{"cursor":out["next_cursor"],"types":"public_channel"}});
-        let url = slack_url(&op).unwrap();
+        let url = slack_url(&op, "https://slack.com/api/").unwrap();
         assert!(url.as_str().contains("cursor=a%2B%2F%3D"));
         assert_eq!(url.query_pairs().count(), 2);
         let messages = json!({"messages":[{"ts":"200.2"},{"ts":"100.1"}]});
@@ -240,30 +284,133 @@ mod tests {
         );
     }
 
+    fn channel(external: bool) -> Value {
+        json!({"name":"release","id":"C123","is_member":true,"is_channel":true,"is_mpim":false,"is_im":false,"is_group":false,
+         "is_private":false,"is_shared":external,"is_ext_shared":external,
+         "is_archived":false,"is_pending_ext_shared":false,"is_org_shared":false})
+    }
+
     #[test]
-    fn private_or_shared_channels_never_qualify_by_prefix() {
-        let mut channel =
-            json!({"id":"C123","is_channel":true,"is_private":false,"is_shared":false});
-        assert!(public_channel(&channel));
-        for flag in [
-            "is_shared",
-            "is_private",
-            "is_ext_shared",
-            "is_org_shared",
-            "is_im",
-            "is_mpim",
-            "is_group",
-        ] {
-            channel[flag] = json!(true);
-            assert!(!public_channel(&channel), "{flag}");
-            channel[flag] = json!(false);
-        }
-        for flag in ["is_channel", "is_private", "is_shared", "id"] {
-            let mut partial = channel.clone();
-            partial.as_object_mut().unwrap().remove(flag);
-            assert!(!public_channel(&partial), "{flag}");
+    fn only_joined_public_or_verified_connect_channels() {
+        for external in [true, false] {
+            let c = channel(external);
+            assert!(eligible_channel(&c));
+            let mut private = c.clone();
+            private["is_private"] = json!(true);
+            assert_eq!(eligible_channel(&private), external);
+            private["is_channel"] = json!(false);
+            private["is_group"] = json!(true);
+            private["id"] = json!("G123");
+            assert_eq!(eligible_channel(&private), external);
+            private["is_mpim"] = json!(true);
+            assert!(!eligible_channel(&private));
+            for flag in ["is_im", "is_mpim", "is_group", "is_pending_ext_shared"] {
+                let mut wrong = c.clone();
+                wrong[flag] = json!(true);
+                assert!(!eligible_channel(&wrong), "{flag}");
+            }
+            for flag in [
+                "is_channel",
+                "is_group",
+                "is_im",
+                "is_mpim",
+                "is_member",
+                "is_private",
+                "is_shared",
+                "is_ext_shared",
+                "id",
+                "name",
+            ] {
+                let mut partial = c.clone();
+                partial.as_object_mut().unwrap().remove(flag);
+                assert!(!eligible_channel(&partial), "{flag}");
+            }
+            let mut member = c.clone();
+            member["is_member"] = json!(false);
+            assert!(!eligible_channel(&member));
+            let mut changed = c;
+            changed["is_shared"] = json!(!external);
+            assert!(!eligible_channel(&changed));
         }
     }
+
+    #[tokio::test]
+    async fn one_message_only_after_rechecking_channel_membership_and_audience() {
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use centaur_codemode_protocol::account::Action;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (posts, mut received) = tokio::sync::mpsc::unbounded_channel();
+        for (field, value) in [
+            ("is_private", json!(true)),
+            ("is_archived", json!(true)),
+            ("is_member", json!(false)),
+            ("id", json!("C456")),
+            ("name", json!("changed")),
+            ("is_pending_ext_shared", json!(true)),
+            ("is_ext_shared", json!(true)),
+            ("is_ext_shared", json!(false)),
+            ("private_connect", json!(true)),
+            ("ok", json!(false)),
+            ("ok", json!(true)),
+        ] {
+            let mut current = channel(true);
+            current[field] = value;
+            let external = current["is_ext_shared"] == true;
+            current["is_shared"] = json!(external);
+            let expected_external = if field == "is_ext_shared" {
+                !external
+            } else {
+                true
+            };
+            let private = field == "private_connect";
+            if private {
+                current["is_private"] = json!(true);
+            }
+            let accepted = field == "ok" || private;
+            let success = private || (accepted && current["ok"] == true);
+            let posts = posts.clone();
+            let app=Router::new()
+                .route("/conversations.info",get(move |uri: axum::http::Uri| async move {
+                    assert_eq!(uri.query(),Some("channel=C123"));
+                    Json(json!({"ok":true,"channel":current}))
+                }))
+                .route("/chat.postMessage",post(move |Json(body): Json<Value>| async move {
+                    posts.send(body).unwrap();
+                    Json(json!({"ok":success,"channel":"C123","ts":"123.456","message":{"user":"U1","text":"not returned"}}))
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = format!("http://{}/", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let op = Operation::slack(
+                "T1",
+                "U1",
+                Action::SlackSend {
+                    channel: "C123".into(),
+                    channel_name: "release".into(),
+                    external: expected_external,
+                    private,
+                    text: "Hello <everyone>".into(),
+                    thread_ts: None,
+                },
+            )
+            .unwrap();
+            let result = slack_call(&client, op.value(), &local).await;
+            task.abort();
+            if success {
+                assert_eq!(result, Some(json!({"sent":true,"ts":"123.456"})));
+            } else {
+                assert!(result.is_none(), "{field}");
+            }
+            if accepted {
+                assert_eq!(received.try_recv().unwrap(), op.value()["payload"]);
+            }
+            assert!(received.try_recv().is_err(), "{field}");
+        }
+    }
+
     #[test]
     fn draft_reads_exclude_attachments_and_transport_headers() {
         let plain =
@@ -284,5 +431,65 @@ mod tests {
             draft_summary(&draft, false).unwrap(),
             json!({"draft_id":"draft-one"})
         );
+    }
+
+    #[tokio::test]
+    async fn private_history_and_discovery_require_verified_connect() {
+        use axum::{Router, routing::get};
+        use centaur_codemode_protocol::account::Action;
+        let client = Client::builder().no_proxy().build().unwrap();
+        for external in [false, true] {
+            let mut candidate = channel(external);
+            candidate["is_private"] = json!(true);
+            let mut internal = candidate.clone();
+            internal["id"] = json!("C999");
+            internal["name"] = json!("excluded");
+            internal["is_ext_shared"] = json!(false);
+            internal["is_shared"] = json!(false);
+            let list = json!({"ok":true,"channels":[candidate, internal]});
+            let (called, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let app=Router::new()
+                .route("/conversations.info",get(move || async move {Json(json!({"ok":true,"channel":candidate}))}))
+                .route("/conversations.list",get(move |uri:axum::http::Uri|async move {
+                    assert_eq!(uri.query(),Some("types=public_channel%2Cprivate_channel"));
+                    Json(list)
+                }))
+                .route("/conversations.history",get(move |uri:axum::http::Uri|async move {
+                    called.send(uri).unwrap();
+                    Json(json!({"ok":true,"messages":[{"user":"U1","text":"sample","ts":"123.456","file":"excluded"}]}))
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = format!("http://{}/", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let list =
+                Operation::slack("T1", "U1", Action::SlackChannels { cursor: None }).unwrap();
+            let result = slack_call(&client, list.value(), &local).await.unwrap();
+            assert!(!result.to_string().contains("excluded"));
+            assert_eq!(
+                result["channels"].as_array().unwrap().len(),
+                usize::from(external)
+            );
+            let read = Operation::slack(
+                "T1",
+                "U1",
+                Action::SlackHistory {
+                    channel: "C123".into(),
+                    cursor: None,
+                    latest: None,
+                },
+            )
+            .unwrap();
+            let result = slack_call(&client, read.value(), &local).await;
+            task.abort();
+            if external {
+                let result = result.unwrap();
+                assert_eq!(result["messages"][0]["text"], "sample");
+                assert!(!result.to_string().contains("excluded"));
+                assert_eq!(received.try_recv().unwrap().query(), Some("channel=C123"));
+            } else {
+                assert!(result.is_none());
+            }
+            assert!(received.try_recv().is_err());
+        }
     }
 }

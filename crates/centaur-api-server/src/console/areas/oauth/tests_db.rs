@@ -894,9 +894,19 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     ])
     .await;
     super::SLACK_API_BASE
-        .set(base)
-        .expect("set the Slack API mock base before the first Slack request");
+        .scope(
+            base,
+            check_profile_enrichment(&fixture, &app, &admin_headers),
+        )
+        .await;
+    handle.abort();
+}
 
+async fn check_profile_enrichment(
+    fixture: &Fixture,
+    app: &Router,
+    admin_headers: &[(&str, String)],
+) {
     // A successful Slack consent sets the credential and its wrapper secret to
     // the profile Slack returns.
     let slug = fixture.slug("slack-enrich");
@@ -911,11 +921,11 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     )
     .await;
     let start = send(
-        &app,
+        app,
         request(
             Method::GET,
             &format!("/oauth/{slug}/start?scopes=users:read,users:read.email"),
-            &admin_headers,
+            admin_headers,
             None,
         ),
     )
@@ -924,7 +934,7 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     let state = location_state(&start);
     let flow_cookie = set_cookie(&start, "oauth_flow").expect("flow cookie");
     let callback = send(
-        &app,
+        app,
         request(
             Method::GET,
             &format!("/oauth/{slug}/callback?state={state}&code=authorization-code"),
@@ -978,11 +988,11 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     )
     .await;
     let start = send(
-        &app,
+        app,
         request(
             Method::GET,
             &format!("/oauth/{failing_slug}/start?scopes=users:read.email"),
-            &admin_headers,
+            admin_headers,
             None,
         ),
     )
@@ -991,7 +1001,7 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     let state = location_state(&start);
     let flow_cookie = set_cookie(&start, "oauth_flow").expect("flow cookie");
     let callback = send(
-        &app,
+        app,
         request(
             Method::GET,
             &format!("/oauth/{failing_slug}/callback?state={state}&code=authorization-code"),
@@ -1023,7 +1033,295 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     .await
     .unwrap();
     assert_eq!(secret_name, "Slack – Other User token");
+}
 
+#[tokio::test]
+async fn personal_slack_consent_requires_the_bound_account_and_only_approved_calls() {
+    use crate::user_assertion::tests::TestIssuer;
+    use centaur_console_db::{
+        SecretValues, Subject, account_grants, approved_account_config, build_config,
+    };
+    use jsonwebtoken::Algorithm;
+
+    init_env();
+    let Some(database) = test_pool().await else {
+        return;
+    };
+    drop(database);
+    let pool = crate::delegation_tests::private_console(
+        &env::var("CONSOLE_DB_TEST_DATABASE_URL").unwrap(),
+        &uuid::Uuid::new_v4(),
+    )
+    .await;
+    let other = insert_user(&pool, "admin@example.test", true).await;
+    let owner = insert_user(&pool, "person@example.test", false).await;
+    let pid: i64 = sqlx::query_scalar(
+        "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
+        VALUES ('user',$1,$1,now(),now()) RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities(user_id,provider,subject,team_id,created_at,updated_at)
+       VALUES ($1,'slack','U12345','T12345',now(),now())",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app_id = insert_app(
+        &pool,
+        "slack",
+        "slack",
+        false,
+        true,
+        &[
+            "channels:read".into(),
+            "channels:history".into(),
+            "groups:read".into(),
+            "groups:history".into(),
+            "chat:write".into(),
+        ],
+        &Default::default(),
+    )
+    .await;
+    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+        .with_console_db(pool.clone())
+        .with_console_write_db(pool.clone())
+        .with_console_session(config());
+    let unconfigured = build_router_with_app_state(state.clone());
+    let issuer = TestIssuer::new("test", Algorithm::ES256);
+    let router = build_router_with_app_state(state.with_user_assertions(
+        issuer.assertions_with_settings("test-client", &format!("test-client:{}", oid("prn", pid))),
+    ));
+    let get = async |r: &Router, uid, path: &str| {
+        send(r, request(Method::GET, path, &console_headers(uid), None)).await
+    };
+    let start = "/oauth/slack/start";
+    let settings = "/api/v1/console/integrations";
+    let valid = json!({"ok":true,"team":{"id":"T12345"},"authed_user":{
+       "id":"U12345","scope":"channels:history,channels:read,groups:read,groups:history,chat:write","access_token":"synthetic-user","token_type":"user"}});
+    let mut replies = Vec::new();
+    for (key, value) in [
+        ("id", "U99999"),
+        ("token_type", "bot"),
+        ("scope", "channels:read"),
+        ("scope", "channels:read,channels:history"),
+        ("scope", "channels:read,channels:history,chat:write"),
+        (
+            "scope",
+            "channels:read,channels:history,groups:read,groups:history,chat:write,im:history",
+        ),
+        (
+            "scope",
+            "channels:read,channels:history,groups:read,groups:history,chat:write,search:read",
+        ),
+    ] {
+        let mut bad = valid.clone();
+        bad["authed_user"][key] = json!(value);
+        replies.push(bad.to_string());
+    }
+    let mut wrong_team = valid.clone();
+    wrong_team["team"]["id"] = json!("T00000");
+    replies.push(wrong_team.to_string());
+    replies.push(
+        json!({"ok":true,"team":{"id":"T12345"},"authed_user":{"id":"U12345"},
+        "scope":"channels:read,channels:history,groups:read,groups:history,chat:write","token_type":"bot","access_token":"synthetic-bot"})
+        .to_string(),
+    );
+    replies.push(valid.to_string());
+    let (base, handle) = spawn_mock(replies).await;
+    super::SLACK_API_BASE
+        .scope(base, async {
+            let begin = get(&router, owner, start).await;
+            assert_eq!(begin.status(), StatusCode::FOUND);
+            let location = Url::parse(begin.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+            let params: std::collections::HashMap<_, _> = location.query_pairs().collect();
+            assert_eq!(
+                params["user_scope"],
+                "channels:read,channels:history,groups:read,groups:history,chat:write"
+            );
+            assert!(!params.contains_key("scope"));
+            assert_eq!(params["team"], "T12345");
+            assert_eq!(
+                params["redirect_uri"],
+                format!("{PUBLIC_URL}/oauth/slack/callback")
+            );
+            assert!(
+                !params.contains_key("code_challenge")
+                    && !params.contains_key("code_challenge_method")
+            );
+            assert_eq!(
+                get(&unconfigured, owner, start).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                get(&router, other, start).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert!(
+                !json_body(get(&router, other, settings).await).await["data"]["apps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["slug"] == "slack")
+            );
+            assert_eq!(
+                get(&router, owner, "/oauth/slack/start?scopes=search:read")
+                    .await
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let connect = async |uid, begin: Response| {
+                let path = format!(
+                    "/oauth/slack/callback?state={}&code=mock",
+                    location_state(&begin)
+                );
+                let cookies = format!(
+                    "{}; {}",
+                    session_cookie(uid),
+                    set_cookie(&begin, "oauth_flow").unwrap()
+                );
+                send(
+                    &router,
+                    request(Method::GET, &path, &[("cookie", cookies)], None),
+                )
+                .await
+                .status()
+            };
+            assert_eq!(connect(other, begin).await, StatusCode::NOT_FOUND);
+            // App substitution and browser-session mix-ups are rejected before exchanging a code.
+            let start_for_original = get(&router, owner, start).await;
+            sqlx::query("update oauth_apps set client_id='other-client' where id=$1")
+                .bind(app_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                connect(owner, start_for_original).await,
+                StatusCode::BAD_REQUEST
+            );
+            sqlx::query("update oauth_apps set client_id='client-id' where id=$1")
+                .bind(app_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let first = get(&router, owner, start).await;
+            let second = get(&router, owner, start).await;
+            let path = format!(
+                "/oauth/slack/callback?state={}&code=synthetic",
+                location_state(&first)
+            );
+            let cookies = format!(
+                "{}; {}",
+                session_cookie(owner),
+                set_cookie(&second, "oauth_flow").unwrap()
+            );
+            assert_eq!(
+                send(
+                    &router,
+                    request(Method::GET, &path, &[("cookie", cookies)], None)
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            let count = async || {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM broker_credentials WHERE oauth_app_id=$1",
+                )
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            for _ in 0..9 {
+                assert_eq!(
+                    connect(owner, get(&router, owner, start).await).await,
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+                assert_eq!(count().await, 0);
+            }
+            assert_eq!(
+                connect(owner, get(&router, owner, start).await).await,
+                StatusCode::FOUND
+            );
+            assert_eq!(count().await, 1);
+            let card = json_body(get(&router, owner, settings).await).await;
+            let slack = card["data"]["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["slug"] == "slack")
+                .unwrap();
+            assert_eq!(slack["connection"]["status"], "connected");
+            assert_eq!(slack["usage"], "approved_calls");
+            let accounts = account_grants(&pool, pid).await.unwrap();
+            assert_eq!(accounts.len(), 1);
+            assert_eq!(accounts[0]["history"], true);
+            assert_eq!(accounts[0]["send"], true);
+            let binding = accounts[0]["binding"].as_str().unwrap();
+            let config = approved_account_config(&pool, SecretValues::Redacted, pid, binding)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(config["rules"].as_array().unwrap().len(), 2);
+            let write = &config["rules"][1];
+            assert_eq!(write["host"], "slack.com");
+            assert_eq!(write["methods"], json!(["POST"]));
+            assert_eq!(write["paths"], json!(["/api/chat.postMessage"]));
+            let rule = &config["rules"][0];
+            assert_eq!(rule["host"], "slack.com");
+            assert_eq!(rule["methods"], json!(["GET"]));
+            assert_eq!(
+                rule["paths"],
+                json!([
+                    "/api/conversations.list",
+                    "/api/conversations.info",
+                    "/api/conversations.history"
+                ])
+            );
+            let subject = Subject {
+                principal_id: pid,
+                principal: None,
+                console_user_id: Some(owner),
+                console_user_email: None,
+                slack_history_channel_ids: &json!([]),
+                proxy_labels: &json!({}),
+            };
+            let ordinary = build_config(&pool, SecretValues::Redacted, &subject, None, None)
+                .await
+                .unwrap();
+            assert!(ordinary.secrets.is_empty());
+            let tamper = async |path: &str| {
+                sqlx::query(
+                    "UPDATE request_rules SET paths=jsonb_build_array($1::text)
+                    WHERE host='slack.com' AND http_methods='[\"POST\"]'::jsonb",
+                )
+                .bind(path)
+                .execute(&pool)
+                .await
+                .unwrap();
+            };
+            tamper("/api/chat.update").await;
+            assert!(account_grants(&pool, pid).await.unwrap().is_empty());
+            tamper("/api/chat.postMessage").await;
+            assert_eq!(account_grants(&pool, pid).await.unwrap(), accounts);
+            sqlx::query("UPDATE user_identities SET team_id='T00000' WHERE user_id=$1")
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(
+                approved_account_config(&pool, SecretValues::Redacted, pid, binding)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .await;
     handle.abort();
 }
 

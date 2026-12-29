@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "14e53fc2a5fdc52b8ff5bc4b414c0caaa141d442",
+  "result_tree": "4f8c576ee01a8a2172068f40f2bbc287d77dba84",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -483,6 +483,10 @@
     {
       "file": "0121-workflow-proxy-readiness.patch",
       "sha256": "5c3c0eaedc44b1759dca3dfacee50ee7c85fd09e3d68749564c28054527f9a7d"
+    },
+    {
+      "file": "0122-personal-slack-consent.patch",
+      "sha256": "90dc6873a8eedf0910079f3c76a166558f3dc9d423a606ca3814f82791aa39a3"
     }
   ]
 }

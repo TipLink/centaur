@@ -29,6 +29,7 @@ const USAGE_TEXT: Record<IntegrationUsage, string> = {
   shared: "Shared with your agents.",
   always_available: "Used automatically whenever you ask the bot.",
   direct_messages: "Used only in your DMs with the bot.",
+  approved_calls: "Preview results privately. Sharing with the chat and sending to Slack each require your approval.",
 };
 
 const OWNER_ONLY_TEXT = "Your own connection: it is never shared with anyone else.";

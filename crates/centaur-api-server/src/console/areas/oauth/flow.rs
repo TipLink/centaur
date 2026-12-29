@@ -38,7 +38,7 @@ use sha2::Digest;
 use url::Url;
 
 use super::{
-    http,
+    http, personal_slack,
     providers::{CodeExchangeResult, ExchangeError, Identity, Provider, SLACK_KEY, tool_label},
 };
 use crate::{
@@ -192,6 +192,8 @@ struct StatePayload {
     nonce: String,
     user_id: i64,
     config: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slack: Option<personal_slack::Binding>,
     #[serde(rename = "exp")]
     expires_at: i64,
 }
@@ -287,15 +289,21 @@ fn authorization_url(
     redirect_uri: &str,
 ) -> Option<String> {
     let endpoint = provider.authorization_endpoint()?;
-    let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
     let mut pairs: Vec<(String, String)> = vec![
         ("client_id".to_owned(), app.client_id.clone()),
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
         ("response_type".to_owned(), "code".to_owned()),
         ("state".to_owned(), state.to_owned()),
-        ("code_challenge".to_owned(), challenge),
-        ("code_challenge_method".to_owned(), "S256".to_owned()),
     ];
+    // The dedicated Slack flow is a confidential HTTPS server redirect.
+    // Slack requires public-client opt-in to accept PKCE parameters.
+    if !verifier.is_empty() {
+        let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+        pairs.push(("code_challenge".to_owned(), challenge));
+        pairs.push(("code_challenge_method".to_owned(), "S256".to_owned()));
+    } else if !redirect_uri.starts_with("https://") {
+        return None;
+    }
     let set = |pairs: &mut Vec<(String, String)>, key: &str, value: String| {
         if let Some(pair) = pairs.iter_mut().find(|(name, _)| name == key) {
             pair.1 = value;
@@ -515,7 +523,7 @@ async fn upsert_credential(
     app: &DbOauthApp,
     provider: &Provider,
     user: &ConsoleUser,
-    state_scopes: &[String],
+    payload: &StatePayload,
     result: &CodeExchangeResult,
     identity: &Identity,
 ) -> Result<i64, UpsertFailure> {
@@ -525,7 +533,7 @@ async fn upsert_credential(
     let refreshable = provider.refreshable_result(result);
     let scopes = match result.scope.as_ref() {
         Some(scope) if !scope_blank(scope) => provider.parse_granted_scopes(scope),
-        _ => state_scopes.to_vec(),
+        _ => payload.scopes.clone(),
     };
     let expires_at = credential_expires_at(result.expires_in, refreshable, now);
     let next_attempt_at = refreshable.then(|| {
@@ -557,6 +565,15 @@ async fn upsert_credential(
         .begin()
         .await
         .map_err(|error| UpsertFailure::Internal("begin", error.to_string()))?;
+    if let Some(expected) = &payload.slack
+        && personal_slack::binding(&mut *tx, app, user.id)
+            .await
+            .map_err(|error| UpsertFailure::Internal("identity", error.to_string()))?
+            .as_ref()
+            != Some(expected)
+    {
+        return Err(UpsertFailure::AccountMismatch);
+    }
     if app.shared {
         lock_oauth_app_row(&mut tx, &app.slug)
             .await
@@ -569,8 +586,11 @@ async fn upsert_credential(
     }
     let existing = credential_for_app_subject(&mut tx, app.id, &subject).await?;
     if let Some(existing) = &existing
-        && app.owner_only
-        && existing.created_by_id != Some(user.id)
+        && (((app.owner_only || payload.slack.is_some())
+            && existing.created_by_id != Some(user.id))
+            || (payload.slack.is_some()
+                && existing.labels.get("slack_team_id").and_then(Value::as_str)
+                    != identity.team_id.as_deref()))
     {
         return Err(UpsertFailure::AccountMismatch);
     }
@@ -613,17 +633,21 @@ async fn upsert_credential(
     };
     let credential = upsert_flow_credential(&mut tx, &encryption, app, &new, &write).await?;
     let (inject, replace) = provider.wrapping_secret_config();
-    let rules = provider.credential_request_rules().unwrap_or_else(|| {
-        provider
-            .api_hosts()
-            .into_iter()
-            .map(|host| WrappingRule {
-                host,
-                http_methods: Vec::new(),
-                paths: Vec::new(),
-            })
-            .collect()
-    });
+    let rules = if payload.slack.is_some() {
+        personal_slack::rules()
+    } else {
+        provider.credential_request_rules().unwrap_or_else(|| {
+            provider
+                .api_hosts()
+                .into_iter()
+                .map(|host| WrappingRule {
+                    host,
+                    http_methods: Vec::new(),
+                    paths: Vec::new(),
+                })
+                .collect()
+        })
+    };
     let spec = WrappingSecretSpec {
         name: format!("{} token", credential.name.clone().unwrap_or_default()),
         labels: tool_label(app),
@@ -631,7 +655,7 @@ async fn upsert_credential(
         inject_config: inject,
         replace_config: replace,
         rules,
-        rebuild: app.owner_only,
+        rebuild: app.owner_only || payload.slack.is_some(),
     };
     upsert_wrapping_secret(&mut tx, credential.id, &spec).await?;
     centaur_console_db::areas::reconciliation::apply_for_credential(&mut tx, credential.id)
@@ -669,7 +693,7 @@ async fn start_inner(
     let pool = state
         .console_session_db()
         .map_err(|error| error.into_response())?;
-    let (app, provider) = load_app(&pool, context, slug).await?;
+    let (app, provider, slack) = load_app(state, &pool, context, slug).await?;
     if !app.enabled {
         return Err(result_page(
             Some(&app),
@@ -679,9 +703,10 @@ async fn start_inner(
         ));
     }
     let requested = parse_scopes(scopes).unwrap_or_else(|| app.allowed_scopes.clone());
-    if requested
-        .iter()
-        .any(|scope| !app.allowed_scopes.iter().any(|allowed| allowed == scope))
+    if (slack.is_some() && !personal_slack::exact_scopes(&requested))
+        || requested
+            .iter()
+            .any(|scope| !app.allowed_scopes.iter().any(|allowed| allowed == scope))
     {
         return Err(result_page(
             Some(&app),
@@ -690,15 +715,24 @@ async fn start_inner(
             "One or more requested scopes are not allowed for this integration.",
         ));
     }
-    let consent_scopes = union(requested, provider.required_scopes());
+    let consent_scopes = if slack.is_some() {
+        requested
+    } else {
+        union(requested, provider.required_scopes())
+    };
     let nonce = random_token(32);
-    let verifier = random_token(64);
+    let verifier = if slack.is_some() {
+        String::new()
+    } else {
+        random_token(64)
+    };
     let payload = StatePayload {
         app: OauthAppModel::oid(app.id),
         scopes: consent_scopes.clone(),
         nonce: nonce.clone(),
         user_id: context.user.id,
         config: provider_config_digest(&app.provider_config),
+        slack,
         expires_at: unix_now() + FLOW_TTL_SECONDS,
     };
     let Some(signed) = encode_state(&context.config, &payload) else {
@@ -721,6 +755,14 @@ async fn start_inner(
             StatusCode::NOT_FOUND,
             "Unknown integration.",
         ));
+    };
+    let location = if let Some(binding) = payload.slack {
+        let mut url =
+            Url::parse(&location).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        url.query_pairs_mut().append_pair("team", binding.team());
+        url.to_string()
+    } else {
+        location
     };
     Ok(redirect(
         &location,
@@ -767,7 +809,7 @@ async fn callback_inner(
     let pool = state
         .console_session_db()
         .map_err(|error| error.into_response())?;
-    let (app, provider) = load_app(&pool, context, slug).await?;
+    let (app, provider, slack) = load_app(state, &pool, context, slug).await?;
 
     let Some(state_payload) = query
         .state
@@ -786,6 +828,8 @@ async fn callback_inner(
     if state_payload.app != OauthAppModel::oid(app.id)
         || !app.enabled
         || state_payload.user_id != context.user.id
+        || state_payload.slack != slack
+        || (slack.is_some() && !personal_slack::exact_scopes(&state_payload.scopes))
         || state_payload.config != provider_config_digest(&app.provider_config)
     {
         return Err(result_page(
@@ -840,6 +884,18 @@ async fn callback_inner(
         .and_then(|ciphertext| {
             OauthEncryption::from_env().and_then(|encryption| encryption.decrypt(ciphertext).ok())
         });
+    if slack.is_some()
+        && (client_secret.as_deref().is_none_or(str::is_empty)
+            || !redirect_uri.starts_with("https://")
+            || !verifier.is_empty())
+    {
+        return Err(result_page(
+            Some(&app),
+            "error",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This integration needs a secure server connection.",
+        ));
+    }
     let result = exchange_code(
         &provider,
         &app,
@@ -865,6 +921,17 @@ async fn callback_inner(
             &format!("Connecting the integration failed ({}).", error.reason()),
         )
     })?;
+
+    if let Some(binding) = slack
+        && !binding.accepts(&provider, &result)
+    {
+        return Err(result_page(
+            Some(&app),
+            "error",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Choose your linked Slack account and grant access to channels and sending. Only public channels and Slack Connect are supported.",
+        ));
+    }
 
     let identity = if app.owner_only {
         Identity {
@@ -893,7 +960,7 @@ async fn callback_inner(
         &app,
         &provider,
         &context.user,
-        &state_payload.scopes,
+        &state_payload,
         &result,
         &identity,
     )
@@ -903,6 +970,7 @@ async fn callback_inner(
             // Identity enrichment runs here. Its failure must never fail the
             // connect, so log and continue.
             if app.provider == SLACK_KEY
+                && app.slug != SLACK_KEY
                 && let Err(error) = super::enrich::enrich_after_connect(&pool, credential_id).await
             {
                 tracing::warn!(
@@ -970,10 +1038,11 @@ async fn find_app(pool: &sqlx::PgPool, slug: &str) -> Result<Option<DbOauthApp>,
 }
 
 async fn load_app(
+    state: &AppState,
     pool: &sqlx::PgPool,
     context: &PageContext,
     slug: &str,
-) -> Result<(DbOauthApp, Provider), Response> {
+) -> Result<(DbOauthApp, Provider, Option<personal_slack::Binding>), Response> {
     let Some(app) = find_app(pool, slug).await? else {
         return Err(result_page(
             None,
@@ -981,6 +1050,18 @@ async fn load_app(
             StatusCode::NOT_FOUND,
             "Unknown integration.",
         ));
+    };
+    let slack = if app.slug == SLACK_KEY {
+        Some(
+            personal_slack::eligible(state, pool, &app, context.user.id)
+                .await
+                .map_err(|error| crate::ApiError::Internal(error.to_string()).into_response())?
+                .ok_or_else(|| {
+                    result_page(None, "error", StatusCode::NOT_FOUND, "Unknown integration.")
+                })?,
+        )
+    } else {
+        None
     };
     let Some(provider) = Provider::from_app(&app) else {
         return Err(result_page(
@@ -998,7 +1079,7 @@ async fn load_app(
             None,
         ));
     }
-    Ok((app, provider))
+    Ok((app, provider, slack))
 }
 
 /// The consent flow's failure page, with a retry link while the app is enabled.
@@ -1063,6 +1144,7 @@ mod tests {
             nonce: "n".to_owned(),
             user_id: 7,
             config: "digest".to_owned(),
+            slack: None,
             expires_at: unix_now() + 60,
         };
         let encoded = encode_state(&config, &payload).unwrap();

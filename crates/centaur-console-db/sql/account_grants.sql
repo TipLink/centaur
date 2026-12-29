@@ -6,6 +6,7 @@ WITH eligible AS (
          CASE WHEN oa.provider='google' THEN lower(trim(u.email)) END AS email,
          CASE WHEN oa.provider='slack' THEN bc.provider_subject END AS member,
          CASE WHEN oa.provider='slack' THEN bc.scopes ? 'channels:history' END AS history,
+         CASE WHEN oa.provider='slack' THEN bc.scopes ? 'chat:write' END AS send,
          CASE WHEN oa.provider='slack' THEN bc.labels->>'slack_team_id' END AS team,
          encode(sha256(convert_to(jsonb_build_array(
            p.id,u.id,lower(trim(u.email)),g.id,ss.id,src.id,oa.id,oa.slug,bc.id,
@@ -34,7 +35,18 @@ WITH eligible AS (
             OR p.labels->>'google_subject'=bc.provider_subject)
        AND NOT EXISTS (SELECT FROM user_identities ui WHERE ui.user_id=u.id AND ui.provider='google'
                        AND ui.subject IS DISTINCT FROM bc.provider_subject))
-      OR (oa.slug='slack' AND oa.provider='slack' AND bc.scopes ? 'channels:read'
+      OR (oa.slug='slack' AND oa.provider='slack'
+          AND oa.enabled AND NOT oa.owner_only AND NOT oa.always_available
+          AND jsonb_array_length(bc.scopes)=5 AND bc.scopes @> '["channels:read","channels:history","groups:read","groups:history","chat:write"]'::jsonb
+          AND jsonb_array_length(oa.allowed_scopes)=5 AND oa.allowed_scopes @> bc.scopes
+          AND (SELECT count(*)=2
+                    AND count(*) FILTER (WHERE r.host='slack.com' AND r.cidr IS NULL
+                           AND r.http_methods='["GET"]'::jsonb
+                           AND r.paths='["/api/conversations.list","/api/conversations.info","/api/conversations.history"]'::jsonb)=1
+                    AND count(*) FILTER (WHERE r.host='slack.com' AND r.cidr IS NULL
+                           AND r.http_methods='["POST"]'::jsonb
+                           AND r.paths='["/api/chat.postMessage"]'::jsonb)=1
+               FROM request_rules r WHERE r.static_secret_id=ss.id)
           AND EXISTS (SELECT FROM user_identities ui
                       WHERE ui.user_id=u.id AND ui.provider='slack'
                         AND ui.subject=bc.provider_subject AND ui.team_id=bc.labels->>'slack_team_id')

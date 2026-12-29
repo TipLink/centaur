@@ -12,6 +12,7 @@ mod credentials;
 mod enrich;
 mod flow;
 mod http;
+mod personal_slack;
 mod providers;
 #[cfg(test)]
 mod tests_db;
@@ -27,14 +28,14 @@ pub(super) fn error_keys(errors: centaur_console_db::FieldErrors) -> Vec<String>
     keys
 }
 
-/// Tests replace Slack's API origin with a loopback mock.
+// Isolate each consent test's loopback provider, even when running concurrently.
 #[cfg(test)]
-pub(super) static SLACK_API_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+tokio::task_local! { pub(super) static SLACK_API_BASE: String; }
 
 /// Slack's API endpoint for `path`, overridable only by the crate's tests.
 pub(super) fn slack_api_endpoint(path: &str) -> String {
     #[cfg(test)]
-    if let Some(base) = SLACK_API_BASE.get() {
+    if let Ok(base) = SLACK_API_BASE.try_with(Clone::clone) {
         return format!("{}/{}", base.trim_end_matches('/'), path);
     }
     format!("https://slack.com/api/{path}")

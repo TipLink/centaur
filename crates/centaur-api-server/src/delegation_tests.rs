@@ -70,7 +70,7 @@ struct Fixture {
 
 /// A Console database of its own: other tests count every public channel in the
 /// shared one. Sessions stay shared, so its object IDs must not repeat.
-async fn private_console(url: &str, id: &uuid::Uuid) -> PgPool {
+pub(crate) async fn private_console(url: &str, id: &uuid::Uuid) -> PgPool {
     let name = format!("delegation_{}", id.simple());
     let mut server = PgConnection::connect(url).await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -1097,6 +1097,13 @@ async fn settings_require_a_client_and_person_pair() {
             {"slug":"slack","enabled":true,"status":"needs_reconnect"}
         ])
     );
+    // A token row alone cannot serve an approved call.
+    sqlx::query("UPDATE broker_credentials SET dead=false WHERE oauth_app_id=(SELECT id FROM oauth_apps WHERE slug='slack')")
+        .execute(&f.console).await.unwrap();
+    assert_eq!(
+        f.as_person(&f.ada, path, None, OK).await["integrations"],
+        states["integrations"]
+    );
     sqlx::query(
         "update broker_credentials set dead=true,dead_reason='disconnected'
          where created_by_id=(select id from users where email=$1)",
@@ -1270,7 +1277,16 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
     pending["request"] = json!({"details":"synthetic-private"});
     pending["payload_hash"] = json!("bound-hash");
     pending["binding"] = json!("private-binding");
-    f.approvals.lock().unwrap().push(pending);
+    f.approvals.lock().unwrap().push(pending.clone());
+    for (intent, status) in [
+        ("preview", "allowed"),
+        ("share", "pending"),
+        ("send", "declined"),
+    ] {
+        pending["slack_intent"] = json!(intent);
+        pending["status"] = json!(status);
+        f.approvals.lock().unwrap().push(pending.clone());
+    }
     for auth in [&other, &headers] {
         let view = f.send(&path, &f.machine.1, auth, None, OK).await;
         assert_eq!(view["approvals"], json!([public]));
@@ -1335,23 +1351,30 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
     let id = decode_oid("prn", &f.ada.principal).unwrap();
     let grace = decode_oid("prn", &f.grace.principal).unwrap();
     sqlx::query("WITH person AS (SELECT id,email FROM users WHERE email=$1),
-        apps AS (INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,created_at,updated_at)
-        SELECT slug,provider,'synthetic',person.id,provider='slack',now(),now() FROM person
+        apps AS (INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,created_at,updated_at,allowed_scopes)
+        SELECT slug,provider,'synthetic',person.id,provider='slack',now(),now(),
+               CASE WHEN provider='slack' THEN jsonb_build_array('channels:read','channels:history','groups:read','groups:history','chat:write')
+                    ELSE '[]'::jsonb END FROM person
         CROSS JOIN (VALUES ('google-gmail-drafts','google'),('slack','slack')) a(slug,provider)
         RETURNING id,provider),
         creds AS (INSERT INTO broker_credentials(oauth_app_id,created_by_id,token_endpoint,provider_subject,
                         provider_email,labels,scopes,access_token,created_at,updated_at)
         SELECT a.id,u.id,'https://example.invalid',case when a.provider='slack' then $2::text else 'account-1' end,
             u.email,jsonb_build_object('slack_team_id',$3::text),
-            case when a.provider='slack' then jsonb_build_array('channels:read','channels:history')
+            case when a.provider='slack' then jsonb_build_array('channels:read','channels:history','groups:read','groups:history','chat:write')
                  else jsonb_build_array('https://www.googleapis.com/auth/gmail.compose') end,
-            'not-a-live-credential',now(),now() FROM apps a,person u RETURNING id,created_by_id),
+            'not-a-live-credential',now(),now() FROM apps a,person u RETURNING id,created_by_id,scopes ? 'channels:read' AS is_slack),
         wrappers AS (INSERT INTO static_secrets(broker_credential_id,created_by_id,inject_config,created_at,updated_at)
         SELECT id,created_by_id,jsonb_build_object('header','Authorization'),now(),now() FROM creds RETURNING *),
         sources AS (INSERT INTO secret_sources(static_secret_id,source_type,broker_credential_id,created_at,updated_at)
         SELECT id,'token_broker',broker_credential_id,now(),now() FROM wrappers),
-        rules AS (INSERT INTO request_rules(static_secret_id,host,created_at,updated_at)
-        SELECT id,'example.invalid',now(),now() FROM wrappers)
+        rules AS (INSERT INTO request_rules(static_secret_id,host,http_methods,paths,created_at,updated_at)
+        SELECT w.id,case when c.is_slack then 'slack.com' else 'example.invalid' end,
+            jsonb_build_array('GET'),case when c.is_slack then
+                 jsonb_build_array('/api/conversations.list','/api/conversations.info','/api/conversations.history')
+                 else '[]'::jsonb end,now(),now() FROM wrappers w JOIN creds c ON c.id=w.broker_credential_id
+        UNION ALL SELECT w.id,'slack.com',jsonb_build_array('POST'),jsonb_build_array('/api/chat.postMessage'),now(),now()
+        FROM wrappers w JOIN creds c ON c.id=w.broker_credential_id WHERE c.is_slack)
         INSERT INTO grants(principal_id,static_secret_id,created_by_id,priority,created_at,updated_at)
         SELECT $4,id,created_by_id,0,now(),now() FROM wrappers")
         .bind(&f.ada.email).bind(&f.ada.slack).bind(TEAM).bind(id).execute(pool).await.unwrap();
@@ -1421,20 +1444,22 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
         "status":"pending","payload_hash":hash}),
     ];
 
-    let decision = json!({"id":"a","choice":"allow","payload_hash":hash});
-    let result = f
-        .send(&path, &f.machine.1, &headers, Some(&decision), OK)
-        .await;
-    assert!(!result.to_string().contains(binding));
-    assert!(!result.to_string().contains("permit"));
-    let request = f.last_brain_call("account-approvals");
-    let permit = request["permit"].as_str().unwrap();
-    let claim = f.grants.verify_approval(permit).unwrap();
-    assert_eq!(claim.binding, binding);
-    assert_eq!(claim.owner, f.ada.principal);
-    assert_eq!(claim.id(), "a");
-    assert_eq!(claim.payload_hash, hash);
-    assert!(f.grants.verify(permit).is_err());
+    for choice in ["allow", "send", "share"] {
+        let decision = json!({"id":"a","choice":choice,"payload_hash":hash});
+        let result = f
+            .send(&path, &f.machine.1, &headers, Some(&decision), OK)
+            .await;
+        assert!(!result.to_string().contains(binding));
+        assert!(!result.to_string().contains("permit"));
+        let request = f.last_brain_call("account-approvals");
+        let permit = request["permit"].as_str().unwrap();
+        let claim = f.grants.verify_approval(permit).unwrap();
+        assert_eq!(claim.binding, binding);
+        assert_eq!(claim.owner, f.ada.principal);
+        assert_eq!(claim.id(), "a");
+        assert_eq!(claim.payload_hash, hash);
+        assert!(f.grants.verify(permit).is_err());
+    }
     f.send(
         &path,
         &f.machine.1,
@@ -1462,6 +1487,7 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
             .is_none()
     );
 
+    let decision = json!({"id":"a","choice":"allow","payload_hash":hash});
     sqlx::query("UPDATE broker_credentials SET provider_subject='a-different-account' WHERE provider_subject='account-1'")
         .execute(pool).await.unwrap();
     assert!(lookup(id).await.unwrap().is_none());

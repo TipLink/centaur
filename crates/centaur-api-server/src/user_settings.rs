@@ -15,14 +15,14 @@ pub(crate) async fn show(
     State(state): State<AppState>,
     client: Option<Extension<ApiClientContext>>,
 ) -> Result<Response, ApiError> {
-    let (pool, uid) = owner(&state, client).await?;
-    view(&pool, uid).await
+    let (pool, uid, principal) = owner(&state, client).await?;
+    view(&pool, uid, principal).await
 }
 
 async fn owner(
     state: &AppState,
     client: Option<Extension<ApiClientContext>>,
-) -> Result<(sqlx::PgPool, i64), ApiError> {
+) -> Result<(sqlx::PgPool, i64, i64), ApiError> {
     let denied = || ApiError::Forbidden("personal settings unavailable".into());
     let viewer = client
         .as_deref()
@@ -32,7 +32,7 @@ async fn owner(
     let pool = state.console_db()?;
     let uid: i64 = sqlx::query_scalar("select u.id from users u join principals p on p.console_user_id=u.id where p.id=$1 and p.kind='user' and u.status='active' and lower(trim(u.email))=lower(trim($2))")
         .bind(principal).bind(&viewer.email).fetch_optional(&pool).await?.ok_or_else(denied)?;
-    Ok((pool, uid))
+    Ok((pool, uid, principal))
 }
 
 #[derive(serde::Deserialize)]
@@ -53,7 +53,7 @@ pub(crate) async fn change(
     client: Option<Extension<ApiClientContext>>,
     Json(change): Json<Change>,
 ) -> Result<Response, ApiError> {
-    let (pool, uid) = owner(&state, client).await?;
+    let (pool, uid, principal) = owner(&state, client).await?;
     let rejected = || ApiError::BadRequest("Unable to update. Refresh settings.".into());
     match change {
         Change::Schedule { id, enabled } => {
@@ -94,18 +94,34 @@ pub(crate) async fn change(
             .map_err(|_| rejected())?;
         }
     }
-    view(&pool, uid).await
+    view(&pool, uid, principal).await
 }
 
-async fn view(pool: &sqlx::PgPool, uid: i64) -> Result<Response, ApiError> {
-    let integrations = sqlx::query_as::<_,(String,bool,Option<bool>)>(
+async fn view(pool: &sqlx::PgPool, uid: i64, principal: i64) -> Result<Response, ApiError> {
+    let rows = sqlx::query_as::<_,(String,bool,Option<bool>)>(
         "select a.slug,a.enabled,b.dead from oauth_apps a left join lateral
         (select dead from broker_credentials where oauth_app_id=a.id and created_by_id=$1
          and dead_reason is distinct from $2 order by updated_at desc,id desc limit 1) b on true
          where not a.shared and a.slug in ('google-gmail-drafts','slack') and (a.enabled or b.dead is not null) order by a.slug")
-        .bind(uid).bind(DISCONNECTED_DEAD_REASON).fetch_all(pool).await?.into_iter().map(|(slug,enabled,dead)| json!({
-            "slug":slug,"enabled":enabled,"status": match dead {Some(false)=>"connected",Some(true)=>"needs_reconnect",None=>"available"}
-        })).collect::<Vec<_>>();
+        .bind(uid).bind(DISCONNECTED_DEAD_REASON).fetch_all(pool).await?;
+    let mut integrations = Vec::new();
+    for (slug, enabled, dead) in rows {
+        let status = match dead {
+            None => "available",
+            Some(true) => "needs_reconnect",
+            Some(false)
+                if slug == "slack"
+                    && !centaur_console_db::account_grants(pool, principal)
+                        .await?
+                        .iter()
+                        .any(|g| g["app"] == "slack") =>
+            {
+                "needs_reconnect"
+            }
+            Some(false) => "connected",
+        };
+        integrations.push(json!({"slug":slug,"enabled":enabled,"status":status}));
+    }
     let skills = db::list_skills(pool,Some(uid),db::SkillsTab::Mine,None).await?.into_iter().filter(|s|s.user_id==uid)
         .map(|s| json!({"id":s.oid(),"name":s.name,"description":s.description,"visibility":s.visibility,"updatedAt":s.updated_at,"listed":s.listed_in_prompt,"version":s.lock_version})).collect::<Vec<_>>();
     let tasks = db::list_author_tasks(pool, uid).await?;
