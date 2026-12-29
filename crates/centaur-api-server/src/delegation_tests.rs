@@ -10,6 +10,7 @@ use axum::{
     body::{Body, to_bytes},
     extract::Path,
     http::{Method, Request, StatusCode, Uri, header},
+    response::IntoResponse,
     routing::{get, post},
 };
 use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, testing::pair};
@@ -37,6 +38,8 @@ const TEAM: &str = "T12345678";
 const OK: StatusCode = StatusCode::OK;
 const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
 const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
+const ACCOUNT_AUTHORIZATION: &str = "x-centaur-account-authorization";
+const ACCOUNT_ASSERTION: &str = "x-centaur-account-assertion";
 
 #[derive(Clone)]
 struct Person {
@@ -431,6 +434,13 @@ impl Fixture {
     }
 }
 
+async fn spawn(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
 async fn json_body(response: axum::response::Response) -> Value {
     // An event stream never ends, and only its status matters here.
     if response.headers().get(header::CONTENT_TYPE) == Some(&"text/event-stream".parse().unwrap()) {
@@ -789,8 +799,16 @@ async fn questions_are_answered_only_by_the_person_who_was_asked() {
         f.as_person(&f.ada, &path, None, FORBIDDEN).await;
         f.as_person(&f.ada, &path, Some(&forged), FORBIDDEN).await;
     }
-    // Machine clients still have no question routes on Slack threads.
-    f.send(&f.slack("/user-input"), &f.machine.1, &[], None, FORBIDDEN)
+    // The pair cannot stand in for a person the primary already acts for.
+    let own = f.issuer.token(&f.grace.email);
+    let other = f.issuer.token(&f.ada.email);
+    let bearer = format!("Bearer {}", f.client.1);
+    let both = [
+        ("x-centaur-user-assertion", own.as_str()),
+        (ACCOUNT_AUTHORIZATION, bearer.as_str()),
+        (ACCOUNT_ASSERTION, other.as_str()),
+    ];
+    f.send(&f.slack("/user-input"), &f.client.1, &both, None, FORBIDDEN)
         .await;
     // Trusted ingress must still name the responder.
     let unnamed = json!({"execution_id":"exe_1","answers":{}});
@@ -803,6 +821,409 @@ async fn questions_are_answered_only_by_the_person_who_was_asked() {
         bad,
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let no_slack = format!("lookup-{}@example.test", f.suffix).to_lowercase();
+    sqlx::query(
+        "WITH person AS (INSERT INTO users(email,status,created_at,updated_at)
+             VALUES ($1,'active',now(),now()) RETURNING id)
+         INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
+         SELECT 'user',id,id,now(),now() FROM person",
+    )
+    .bind(&no_slack)
+    .execute(&f.console)
+    .await
+    .unwrap();
+    let ask = |id: &str, requester: Option<&str>| {
+        json!({"request_id":id,"execution_id":"exe_1","requester_user_id":requester,
+            "questions":[],"status":"pending"})
+    };
+    *f.questions.lock().unwrap() = vec![
+        ask("ada", Some(&f.ada.slack)),
+        ask("principal", Some(&f.ada.principal)),
+        ask("grace", Some(&f.grace.slack)),
+        ask("lookup", Some("ULOOKUP123")),
+        ask("nobody", None),
+    ];
+    let list = f.slack("/user-input");
+    let own = format!("/api/session/api:{}:own", f.machine.0);
+    let path = |id: &str| f.slack(&format!("/user-input/{id}"));
+    let forged = json!({"execution_id":"exe_1","answers":{},"responder_user_id":f.ada.slack});
+    let answers = || {
+        let calls = f.brain.lock().unwrap();
+        calls.iter().filter(|(name, _)| name == "answers").count()
+    };
+    let room = f.machine.1.as_str();
+    let bearer = format!("Bearer {}", f.client.1);
+    let room_bearer = format!("Bearer {room}");
+    let [ada, grace, lookup] =
+        [&f.ada.email, &f.grace.email, &no_slack].map(|email| f.issuer.token(email));
+    let authorization = (ACCOUNT_AUTHORIZATION, bearer.as_str());
+    let assertion = (ACCOUNT_ASSERTION, ada.as_str());
+    for (headers, expected) in [
+        (vec![], FORBIDDEN),
+        (vec![authorization], FORBIDDEN),
+        (vec![assertion], FORBIDDEN),
+        (vec![authorization, authorization, assertion], FORBIDDEN),
+        (vec![authorization, assertion, assertion], FORBIDDEN),
+        // A room client cannot vouch for the person itself.
+        (
+            vec![(ACCOUNT_AUTHORIZATION, &*room_bearer), assertion],
+            FORBIDDEN,
+        ),
+        (
+            vec![authorization, (ACCOUNT_ASSERTION, "a.b.c")],
+            UNAUTHORIZED,
+        ),
+    ] {
+        f.send(&list, room, &headers, None, expected).await;
+        f.send(&path("ada"), room, &headers, None, expected).await;
+        f.send(&path("ada"), room, &headers, Some(&forged), expected)
+            .await;
+    }
+    assert_eq!(answers(), 0);
+
+    let listed = async |headers: &[(&str, &str)]| {
+        let listed = f.send(&list, room, headers, None, OK).await;
+        let ids = listed["requests"].as_array().unwrap().iter();
+        ids.map(|q| q["request_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let as_ada = [authorization, assertion];
+    let as_grace = [authorization, (ACCOUNT_ASSERTION, grace.as_str())];
+    let as_lookup = [authorization, (ACCOUNT_ASSERTION, lookup.as_str())];
+    assert_eq!(listed(&as_ada).await, ["ada", "principal"]);
+    assert_eq!(listed(&as_grace).await, ["grace"]);
+    // Someone without a linked Slack identity is found by their email.
+    assert!(listed(&as_lookup).await.is_empty());
+    let slack = spawn(Router::new().route(
+        "/users.lookupByEmail",
+        post(async || {
+            Json(
+                json!({"ok":true,"user":{"id":"ULOOKUP123","team_id":TEAM,"deleted":false,
+                "is_bot":false,"is_restricted":false,"is_ultra_restricted":false}}),
+            )
+        }),
+    ))
+    .await;
+    let found = crate::slack_proxy::READER_TEST_URL.scope(slack, listed(&as_lookup));
+    assert_eq!(found.await, ["lookup"]);
+
+    f.send(&path("ada"), room, &as_ada, None, OK).await;
+    for (id, responder) in [("ada", &f.ada.slack), ("principal", &f.ada.principal)] {
+        let mut body = forged.clone();
+        body["responder_user_id"] = json!(f.grace.slack);
+        f.send(&path(id), room, &as_ada, Some(&body), OK).await;
+        assert_eq!(
+            f.last_brain_call("answers")["responder_user_id"],
+            json!(responder)
+        );
+    }
+    for id in ["grace", "nobody"] {
+        f.send(&path(id), room, &as_ada, None, FORBIDDEN).await;
+        f.send(&path(id), room, &as_ada, Some(&forged), FORBIDDEN)
+            .await;
+    }
+    f.send(&path("ada"), room, &as_grace, None, FORBIDDEN).await;
+    f.send(&path("ada"), room, &as_grace, Some(&forged), FORBIDDEN)
+        .await;
+    // Whoever was asked can answer, without the pair that account decisions need.
+    f.send(&path("grace"), room, &as_grace, None, OK).await;
+    f.send(&path("grace"), room, &as_grace, Some(&forged), OK)
+        .await;
+    assert_eq!(
+        f.last_brain_call("answers")["responder_user_id"],
+        json!(f.grace.slack)
+    );
+    assert_eq!(answers(), 3);
+
+    // The pair adds a person, never channel access.
+    let elsewhere = format!("/api/session/slack:{TEAM}:C99999999:1.2/user-input");
+    f.send(&elsewhere, room, &as_ada, None, FORBIDDEN).await;
+    sqlx::query("UPDATE api_clients SET allowed_thread_prefixes='{}' WHERE id=$1")
+        .bind(decode_oid("acl", &f.machine.0).unwrap())
+        .execute(&f.console)
+        .await
+        .unwrap();
+    f.send(&list, room, &as_ada, None, FORBIDDEN).await;
+
+    // The client's own sessions and trusted ingress keep their rules.
+    let create = json!({"harness_type":"nanocode"});
+    f.send(&own, room, &[], Some(&create), OK).await;
+    for (path, token) in [
+        (format!("{own}/user-input"), room),
+        (list, "test-slackbot-key"),
+    ] {
+        let all = f.send(&path, token, &[], None, OK).await;
+        assert_eq!(all["requests"].as_array().unwrap().len(), 5);
+        f.send(&format!("{path}/ada"), token, &[], Some(&forged), OK)
+            .await;
+        assert_eq!(
+            f.last_brain_call("answers")["responder_user_id"],
+            json!(f.ada.slack)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    const HOST: &str = "https://files.slack.com";
+    let channel = f.channel.clone();
+    let thread = "1700000000.000100";
+    let image = |id: &str, mimetype: &str, fields: Value| {
+        let mut file = json!({"id":id,"name":format!("{id}.img"),"mimetype":mimetype,"size":4,
+            "mode":"hosted","url_private_download":format!("{HOST}/bytes"),
+            "shares":{"public":{channel.as_str():[{"ts":"1700000001.000100","thread_ts":thread}]}}});
+        let fields = fields.as_object().unwrap().clone();
+        file.as_object_mut().unwrap().extend(fields);
+        file
+    };
+    let elsewhere = |place: &str, thread: &str| {
+        let ts = "1700000009.000100";
+        json!({"shares":{"public":{place:[{"ts":ts,"thread_ts":thread}]}}})
+    };
+    // Shared here first, in the message that opened the thread.
+    let root = json!({"shares":{"private":{channel.as_str():[{"ts":thread}]}}});
+    let good = image("F00000001", "image/png", root);
+    let agent = image("F00000002", "image/jpeg", json!({}));
+    let others = [
+        ("F00000003", json!("image/svg+xml"), "image/svg+xml"),
+        ("F00000004", json!("application/pdf"), "application/pdf"),
+        ("F00000011", json!("video/mp4"), "video/mp4"),
+        (
+            "F00000012",
+            json!("application/x-demo"),
+            "application/x-demo",
+        ),
+        ("F00000013", Value::Null, "application/octet-stream"),
+        ("F00000014", json!("unknown"), "application/octet-stream"),
+        ("F00000015", json!("a/b\nc"), "application/octet-stream"),
+    ];
+    let other_files = others
+        .clone()
+        .map(|(id, mimetype, _)| image(id, "", json!({"mimetype":mimetype})));
+    let canvas = "application/vnd.slack-docs";
+    let bad = [
+        image(
+            "F00000005",
+            "image/png",
+            json!({"url_private_download":"https://files.slack.com.evil.test/bytes"}),
+        ),
+        image("F00000006", "image/png", json!({"is_external":true})),
+        image("F00000007", "image/png", json!({"mode":"tombstone"})),
+        json!({"id":"F00000008","mode":"tombstone"}),
+        image("F00000016", "video/mp4", json!({"mode":"external"})),
+        image("F00000017", "video/mp4", json!({"mode":"hidden_by_limit"})),
+        image(
+            "F00000018",
+            "text/plain",
+            json!({"mode":"space","filetype":"space"}),
+        ),
+        image(
+            "F00000019",
+            canvas,
+            json!({"mode":"quip","filetype":"quip"}),
+        ),
+        image("F00000020", canvas, json!({"filetype":"canvas"})),
+        image(
+            "F00000021",
+            canvas,
+            json!({"mode":"quip","filetype":"quip","is_huddle_canvas":true}),
+        ),
+        image(
+            "F00000022",
+            "text/plain",
+            json!({"huddle_summary_id":"SUM123"}),
+        ),
+    ];
+    let bad_ids = bad
+        .clone()
+        .map(|file| file["id"].as_str().unwrap().to_owned());
+    let other_thread = image(
+        "F00000009",
+        "image/png",
+        elsewhere(&channel, "1600000000.000100"),
+    );
+    let other_channel = image("F00000010", "image/png", elsewhere("C00000000", thread));
+    let mut known = vec![good.clone(), agent.clone(), other_thread, other_channel];
+    known.extend(other_files.clone());
+    known.extend(bad.clone());
+
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let person = f.ada.slack.clone();
+    let replies = {
+        let calls = calls.clone();
+        post(async move |axum::Form(form): axum::Form<Value>| {
+            let first = form.get("cursor").is_none();
+            calls.lock().unwrap().push(form);
+            let mut opening = vec![good.clone()];
+            opening.extend(other_files);
+            opening.extend(bad);
+            let opening = json!({"ts":thread,"user":person,"files":opening});
+            Json(if first {
+                json!({"ok":true,"messages":[{"ts":"1700000001.000100","user":"UBOT","files":[agent]},
+                    opening],"response_metadata":{"next_cursor":"two"}})
+            } else {
+                // Slack repeats the opening message, and a file can be shared again.
+                json!({"ok":true,"messages":[opening,{"ts":"1700000002.000100","files":[good]},
+                    {"ts":"1700000003.000100","user":"UBOT"}]})
+            })
+        })
+    };
+    let slack = spawn(
+        Router::new()
+            .route("/conversations.replies", replies)
+            .route(
+                "/files.info",
+                post(async move |axum::Form(form): axum::Form<Value>| {
+                    let file = known.iter().find(|file| file["id"] == form["file"]);
+                    Json(match file {
+                        Some(file) => json!({"ok":true,"file":file}),
+                        None => json!({"ok":false,"error":"file_not_found"}),
+                    })
+                }),
+            )
+            .route(
+                "/bytes",
+                get(async |headers: axum::http::HeaderMap| {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
+                    let part = |status, range, body: &'static str| {
+                        let headers = [
+                            (header::CONTENT_RANGE, range),
+                            (header::ACCEPT_RANGES, "bytes"),
+                        ];
+                        (status, headers, body).into_response()
+                    };
+                    match headers
+                        .get(header::RANGE)
+                        .map(|range| range.to_str().unwrap())
+                    {
+                        None => ([(header::CONTENT_TYPE, "image/png")], "fish").into_response(),
+                        Some("bytes=1-2") => part(StatusCode::PARTIAL_CONTENT, "bytes 1-2/4", "is"),
+                        Some("bytes=9-") => {
+                            part(StatusCode::RANGE_NOT_SATISFIABLE, "bytes */4", "no")
+                        }
+                        Some(_) => StatusCode::BAD_REQUEST.into_response(),
+                    }
+                }),
+            ),
+    )
+    .await;
+    let missing = StatusCode::NOT_FOUND;
+    let room = f.machine.1.clone();
+    let files = f.slack("/files");
+    let file = |id: &str| f.slack(&format!("/files/{id}"));
+    crate::slack_proxy::READER_TEST_URL
+        .scope(slack, async {
+            let listed = f.send(&files, &room, &[], None, OK).await;
+            let opening = |id: &str, mimetype: &str| {
+                json!({"id":id,"name":format!("{id}.img"),"mimetype":mimetype,"size":4,
+                    "message_ts":thread,"user_id":f.ada.slack,"from_agent":false})
+            };
+            let mut expected = vec![opening("F00000001", "image/png")];
+            expected.extend(others.iter().map(|(id, _, mimetype)| opening(id, mimetype)));
+            expected.push(
+                json!({"id":"F00000002","name":"F00000002.img","mimetype":"image/jpeg","size":4,
+                    "message_ts":"1700000001.000100","user_id":"UBOT","from_agent":true}),
+            );
+            assert_eq!(listed, json!({"files":expected}));
+            {
+                let calls = calls.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                for form in calls.iter() {
+                    assert_eq!(
+                        (&form["channel"], &form["ts"]),
+                        (&json!(f.channel), &json!(thread))
+                    );
+                }
+            }
+            let images = [("F00000001", "image/png"), ("F00000002", "image/jpeg")];
+            let others = others.iter().map(|(id, _, mimetype)| (*id, *mimetype));
+            for (id, mimetype) in images.into_iter().chain(others) {
+                let response = f.response(&file(id), &room, &[], None).await;
+                assert_eq!(response.status(), OK);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], mimetype);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "private");
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                assert_eq!(&body[..], b"fish");
+            }
+            // Players seek in a video with one range; several get the whole file.
+            for (range, status, content_range, body) in [
+                (
+                    "bytes=1-2",
+                    StatusCode::PARTIAL_CONTENT,
+                    Some("bytes 1-2/4"),
+                    "is",
+                ),
+                (
+                    "bytes=9-",
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    Some("bytes */4"),
+                    "",
+                ),
+                ("bytes=0-0,2-3", OK, None, "fish"),
+            ] {
+                let range = [("range", range)];
+                let response = f.response(&file("F00000011"), &room, &range, None).await;
+                assert_eq!(response.status(), status);
+                let headers = response.headers().clone();
+                let header = |name| headers.get(name).map(|value| value.to_str().unwrap());
+                assert_eq!(header(header::CONTENT_RANGE), content_range);
+                assert_eq!(
+                    header(header::ACCEPT_RANGES),
+                    content_range.map(|_| "bytes")
+                );
+                assert_eq!(header(header::CACHE_CONTROL), Some("private"));
+                if status == StatusCode::PARTIAL_CONTENT {
+                    assert_eq!(header(header::CONTENT_LENGTH), Some("2"));
+                    assert_eq!(header(header::CONTENT_TYPE), Some("video/mp4"));
+                }
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                assert_eq!(&bytes[..], body.as_bytes());
+            }
+            // Refused files, another thread's, another channel's and an unknown one.
+            let refused = ["F00000009", "F00000010", "F00000099"].map(str::to_owned);
+            for id in bad_ids.into_iter().chain(refused) {
+                let range = [("range", "bytes=1-2")];
+                f.send(&file(&id), &room, &[], None, missing).await;
+                f.send(&file(&id), &room, &range, None, missing).await;
+            }
+            f.send(&file("..%2Fauth.test"), &room, &[], None, missing)
+                .await;
+
+            // Only an API client with this channel's grant.
+            let own = format!("/api/session/api:{}:own", f.machine.0);
+            let create = json!({"harness_type":"nanocode"});
+            f.send(&own, &room, &[], Some(&create), OK).await;
+            for path in [files.clone(), file("F00000001")] {
+                let native = path.replace(&f.slack(""), &own);
+                f.send(&native, &room, &[], None, missing).await;
+                f.send(&path, "test-slackbot-key", &[], None, missing).await;
+            }
+        })
+        .await;
+    let f = f.with_admission(&[("API_RS_DISABLE_FILES", "true")]);
+    let files = [f.slack("/files"), f.slack("/files/F00000001")];
+    for path in &files {
+        f.send(path, &room, &[], None, FORBIDDEN).await;
+    }
+    let f = f.with_admission(&[]);
+    sqlx::query("UPDATE api_clients SET allowed_thread_prefixes='{}' WHERE id=$1")
+        .bind(decode_oid("acl", &f.machine.0).unwrap())
+        .execute(&f.console)
+        .await
+        .unwrap();
+    for path in &files {
+        f.send(path, &room, &[], None, FORBIDDEN).await;
+    }
 }
 
 #[tokio::test]

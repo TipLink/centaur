@@ -791,10 +791,16 @@ mod tests {
         assert_eq!(by_key(&keys[2])["preview"], "hello <@U12345678>");
         assert!(!found.to_string().contains("PRIVATE"));
         assert!(!brain.to_string().contains("PRIVATE"));
-        // A direct execution has no session_messages row. Its public prompt
-        // precedes the answer and private turn fields never reach the client.
+        // Both turns get the Slack surface note. Only slackbotv2 appended
+        // "hello" before executing. The direct API turn still needs a row.
         sqlx::raw_sql(r#"
-            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{"text":"Direct prompt"}},"trace_input":"PRIVATE"}' WHERE request_id='done';
+            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{
+                "source":"slackbotv2","slack_user_id":"U12345678",
+                "text":"[chat surface: Slack channel · channel C001 · thread 1.2.]\n# Slack Session Context\nPRIVATE\n# Requester Context\nPRIVATE\nhello"
+            }}}' WHERE request_id='live';
+            UPDATE nanocode.log_turns SET metadata='{"public_input":{"payload":{
+                "text":"[chat surface: Slack channel · channel C001 · thread 1.2.]\nDirect prompt"
+            }},"trace_input":"PRIVATE"}' WHERE request_id='done';
             INSERT INTO nanocode.log_chunks VALUES
               ('scope',1,1,'[1,1893455999000,"done",{}]'),
               ('scope',10,10,'[10,1893456003000,"live",{"type":"session.user_input.requested","payload":{"question":"PRIVATE"}}]');
@@ -802,7 +808,14 @@ mod tests {
         let waiting = history_for(nano).await;
         assert_eq!(waiting["session"]["status"], "waiting_input");
         assert!(waiting["session"]["latest_turn"]["duration_ms"].is_null());
-        assert_eq!(waiting["messages"][1]["text"], "Direct prompt");
+        assert_eq!(waiting["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(waiting["messages"][0]["id"], nano.as_str());
+        assert_eq!(waiting["messages"][0]["text"], "hello");
+        assert_eq!(waiting["messages"][1]["id"], "brain-input:done");
+        assert_eq!(
+            waiting["messages"][1]["text"],
+            "[chat surface: Slack channel · channel C001 · thread 1.2.]\nDirect prompt"
+        );
         assert_eq!(waiting["messages"][2]["text"], "Brain answer");
         assert!(!waiting.to_string().contains("PRIVATE"));
         sqlx::raw_sql(r#"

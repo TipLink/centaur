@@ -1,0 +1,452 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 11702b886418aa0d96d9d66aa84cc8c3aa43ce4a..5b5b0248b3fac316fe8a768f2885036376e55a3b 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -10,6 +10,7 @@ use axum::{
+     body::{Body, to_bytes},
+     extract::Path,
+     http::{Method, Request, StatusCode, Uri, header},
++    response::IntoResponse,
+     routing::{get, post},
+ };
+ use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, testing::pair};
+@@ -970,7 +971,7 @@ async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked()
+ }
+ 
+ #[tokio::test]
+-async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
++async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
+     let Some(f) = Fixture::new().await else {
+         return;
+     };
+@@ -993,9 +994,24 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+     let root = json!({"shares":{"private":{channel.as_str():[{"ts":thread}]}}});
+     let good = image("F00000001", "image/png", root);
+     let agent = image("F00000002", "image/jpeg", json!({}));
++    let others = [
++        ("F00000003", json!("image/svg+xml"), "image/svg+xml"),
++        ("F00000004", json!("application/pdf"), "application/pdf"),
++        ("F00000011", json!("video/mp4"), "video/mp4"),
++        (
++            "F00000012",
++            json!("application/x-demo"),
++            "application/x-demo",
++        ),
++        ("F00000013", Value::Null, "application/octet-stream"),
++        ("F00000014", json!("unknown"), "application/octet-stream"),
++        ("F00000015", json!("a/b\nc"), "application/octet-stream"),
++    ];
++    let other_files = others
++        .clone()
++        .map(|(id, mimetype, _)| image(id, "", json!({"mimetype":mimetype})));
++    let canvas = "application/vnd.slack-docs";
+     let bad = [
+-        image("F00000003", "image/svg+xml", json!({})),
+-        image("F00000004", "application/pdf", json!({})),
+         image(
+             "F00000005",
+             "image/png",
+@@ -1004,7 +1020,33 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+         image("F00000006", "image/png", json!({"is_external":true})),
+         image("F00000007", "image/png", json!({"mode":"tombstone"})),
+         json!({"id":"F00000008","mode":"tombstone"}),
++        image("F00000016", "video/mp4", json!({"mode":"external"})),
++        image("F00000017", "video/mp4", json!({"mode":"hidden_by_limit"})),
++        image(
++            "F00000018",
++            "text/plain",
++            json!({"mode":"space","filetype":"space"}),
++        ),
++        image(
++            "F00000019",
++            canvas,
++            json!({"mode":"quip","filetype":"quip"}),
++        ),
++        image("F00000020", canvas, json!({"filetype":"canvas"})),
++        image(
++            "F00000021",
++            canvas,
++            json!({"mode":"quip","filetype":"quip","is_huddle_canvas":true}),
++        ),
++        image(
++            "F00000022",
++            "text/plain",
++            json!({"huddle_summary_id":"SUM123"}),
++        ),
+     ];
++    let bad_ids = bad
++        .clone()
++        .map(|file| file["id"].as_str().unwrap().to_owned());
+     let other_thread = image(
+         "F00000009",
+         "image/png",
+@@ -1012,6 +1054,7 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+     );
+     let other_channel = image("F00000010", "image/png", elsewhere("C00000000", thread));
+     let mut known = vec![good.clone(), agent.clone(), other_thread, other_channel];
++    known.extend(other_files.clone());
+     known.extend(bad.clone());
+ 
+     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+@@ -1022,6 +1065,7 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+             let first = form.get("cursor").is_none();
+             calls.lock().unwrap().push(form);
+             let mut opening = vec![good.clone()];
++            opening.extend(other_files);
+             opening.extend(bad);
+             let opening = json!({"ts":thread,"user":person,"files":opening});
+             Json(if first {
+@@ -1051,7 +1095,24 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+                 "/bytes",
+                 get(async |headers: axum::http::HeaderMap| {
+                     assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
+-                    ([(header::CONTENT_TYPE, "image/png")], "fish")
++                    let part = |status, range, body: &'static str| {
++                        let headers = [
++                            (header::CONTENT_RANGE, range),
++                            (header::ACCEPT_RANGES, "bytes"),
++                        ];
++                        (status, headers, body).into_response()
++                    };
++                    match headers
++                        .get(header::RANGE)
++                        .map(|range| range.to_str().unwrap())
++                    {
++                        None => ([(header::CONTENT_TYPE, "image/png")], "fish").into_response(),
++                        Some("bytes=1-2") => part(StatusCode::PARTIAL_CONTENT, "bytes 1-2/4", "is"),
++                        Some("bytes=9-") => {
++                            part(StatusCode::RANGE_NOT_SATISFIABLE, "bytes */4", "no")
++                        }
++                        Some(_) => StatusCode::BAD_REQUEST.into_response(),
++                    }
+                 }),
+             ),
+     )
+@@ -1063,15 +1124,17 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+     crate::slack_proxy::READER_TEST_URL
+         .scope(slack, async {
+             let listed = f.send(&files, &room, &[], None, OK).await;
+-            assert_eq!(
+-                listed,
+-                json!({"files":[
+-                    {"id":"F00000001","name":"F00000001.img","mimetype":"image/png","size":4,
+-                     "message_ts":thread,"user_id":f.ada.slack,"from_agent":false},
+-                    {"id":"F00000002","name":"F00000002.img","mimetype":"image/jpeg","size":4,
+-                     "message_ts":"1700000001.000100","user_id":"UBOT","from_agent":true},
+-                ]})
++            let opening = |id: &str, mimetype: &str| {
++                json!({"id":id,"name":format!("{id}.img"),"mimetype":mimetype,"size":4,
++                    "message_ts":thread,"user_id":f.ada.slack,"from_agent":false})
++            };
++            let mut expected = vec![opening("F00000001", "image/png")];
++            expected.extend(others.iter().map(|(id, _, mimetype)| opening(id, mimetype)));
++            expected.push(
++                json!({"id":"F00000002","name":"F00000002.img","mimetype":"image/jpeg","size":4,
++                    "message_ts":"1700000001.000100","user_id":"UBOT","from_agent":true}),
+             );
++            assert_eq!(listed, json!({"files":expected}));
+             {
+                 let calls = calls.lock().unwrap();
+                 assert_eq!(calls.len(), 2);
+@@ -1082,7 +1145,9 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+                     );
+                 }
+             }
+-            for (id, mimetype) in [("F00000001", "image/png"), ("F00000002", "image/jpeg")] {
++            let images = [("F00000001", "image/png"), ("F00000002", "image/jpeg")];
++            let others = others.iter().map(|(id, _, mimetype)| (*id, *mimetype));
++            for (id, mimetype) in images.into_iter().chain(others) {
+                 let response = f.response(&file(id), &room, &[], None).await;
+                 assert_eq!(response.status(), OK);
+                 assert_eq!(response.headers()[header::CONTENT_TYPE], mimetype);
+@@ -1090,8 +1155,46 @@ async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
+                 let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                 assert_eq!(&body[..], b"fish");
+             }
+-            for id in (3..=11).map(|n| format!("F{n:08}")) {
++            // Players seek in a video with one range; several get the whole file.
++            for (range, status, content_range, body) in [
++                (
++                    "bytes=1-2",
++                    StatusCode::PARTIAL_CONTENT,
++                    Some("bytes 1-2/4"),
++                    "is",
++                ),
++                (
++                    "bytes=9-",
++                    StatusCode::RANGE_NOT_SATISFIABLE,
++                    Some("bytes */4"),
++                    "",
++                ),
++                ("bytes=0-0,2-3", OK, None, "fish"),
++            ] {
++                let range = [("range", range)];
++                let response = f.response(&file("F00000011"), &room, &range, None).await;
++                assert_eq!(response.status(), status);
++                let headers = response.headers().clone();
++                let header = |name| headers.get(name).map(|value| value.to_str().unwrap());
++                assert_eq!(header(header::CONTENT_RANGE), content_range);
++                assert_eq!(
++                    header(header::ACCEPT_RANGES),
++                    content_range.map(|_| "bytes")
++                );
++                assert_eq!(header(header::CACHE_CONTROL), Some("private"));
++                if status == StatusCode::PARTIAL_CONTENT {
++                    assert_eq!(header(header::CONTENT_LENGTH), Some("2"));
++                    assert_eq!(header(header::CONTENT_TYPE), Some("video/mp4"));
++                }
++                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
++                assert_eq!(&bytes[..], body.as_bytes());
++            }
++            // Refused files, another thread's, another channel's and an unknown one.
++            let refused = ["F00000009", "F00000010", "F00000099"].map(str::to_owned);
++            for id in bad_ids.into_iter().chain(refused) {
++                let range = [("range", "bytes=1-2")];
+                 f.send(&file(&id), &room, &[], None, missing).await;
++                f.send(&file(&id), &room, &range, None, missing).await;
+             }
+             f.send(&file("..%2Fauth.test"), &room, &[], None, missing)
+                 .await;
+diff --git a/crates/centaur-api-server/src/slack_proxy.rs b/crates/centaur-api-server/src/slack_proxy.rs
+index 2d7dd16e19dc369d2c3138c6363abdf353d8d5c0..075cbd7921c6dfd49175978645880b937419ed60 100644
+--- a/crates/centaur-api-server/src/slack_proxy.rs
++++ b/crates/centaur-api-server/src/slack_proxy.rs
+@@ -8,7 +8,7 @@ use axum::{
+     Json, Router,
+     body::Body,
+     extract::{DefaultBodyLimit, Path, Query},
+-    http::{HeaderMap, HeaderValue, header},
++    http::{HeaderMap, HeaderValue, StatusCode, header},
+     response::{IntoResponse, Response},
+     routing::{get, post},
+ };
+@@ -453,7 +453,15 @@ async fn download_slack_file(
+         ));
+     }
+ 
+-    download_slack_file_from_url(client, &config.bot_token, &file, &file_id, download_url).await
++    download_slack_file_from_url(
++        client,
++        &config.bot_token,
++        &file,
++        &file_id,
++        download_url,
++        None,
++    )
++    .await
+ }
+ 
+ async fn download_slack_file_from_url(
+@@ -462,13 +470,28 @@ async fn download_slack_file_from_url(
+     file: &Value,
+     file_id: &str,
+     download_url: &str,
++    range: Option<&HeaderValue>,
+ ) -> Result<Response, ApiError> {
+-    let upstream = client
+-        .get(download_url)
+-        .bearer_auth(bot_token)
++    let mut request = client.get(download_url).bearer_auth(bot_token);
++    if let Some(range) = range {
++        request = request.header(header::RANGE, range);
++    }
++    let upstream = request
+         .send()
+         .await
+         .map_err(|error| ApiError::Internal(format!("Slack file download failed: {error}")))?;
++    let status = range.map_or(StatusCode::OK, |_| upstream.status());
++    let mut range_headers = HeaderMap::new();
++    if range.is_some() {
++        for name in [header::ACCEPT_RANGES, header::CONTENT_RANGE] {
++            if let Some(value) = upstream.headers().get(&name) {
++                range_headers.insert(name, value.clone());
++            }
++        }
++    }
++    if status == StatusCode::RANGE_NOT_SATISFIABLE {
++        return Ok((status, range_headers).into_response());
++    }
+     if !upstream.status().is_success() {
+         return Err(ApiError::BadRequest(format!(
+             "Slack file download failed with status {}",
+@@ -538,7 +561,7 @@ async fn download_slack_file_from_url(
+         Body::from_stream(upstream.bytes_stream())
+     };
+ 
+-    let mut response = body.into_response();
++    let mut response = (status, range_headers, body).into_response();
+     let headers = response.headers_mut();
+     if file_is_canvas && upstream_is_html {
+         headers.insert(
+@@ -4703,6 +4726,7 @@ mod tests {
+             &canvas_file,
+             "F710000001",
+             &format!("http://{address}/canvas-ok"),
++            None,
+         )
+         .await
+         .unwrap();
+@@ -4737,6 +4761,7 @@ mod tests {
+                 &canvas_file,
+                 "F710000001",
+                 &format!("http://{address}{path}"),
++                None,
+             )
+             .await
+             .unwrap_err();
+@@ -4750,6 +4775,7 @@ mod tests {
+                 &html_file,
+                 "F710000002",
+                 &format!("http://{address}/canvas-login-redirect"),
++                None,
+             )
+             .await
+             .unwrap_err(),
+@@ -4764,6 +4790,7 @@ mod tests {
+                 &canvas_file,
+                 "F710000001",
+                 &format!("http://{address}/canvas-login-body"),
++                None,
+             )
+             .await
+             .unwrap_err(),
+@@ -4779,6 +4806,7 @@ mod tests {
+                 &image_file,
+                 "F710000003",
+                 &format!("http://{address}/canvas-ok"),
++                None,
+             )
+             .await
+             .unwrap_err(),
+diff --git a/crates/centaur-api-server/src/slack_proxy/thread_images.rs b/crates/centaur-api-server/src/slack_proxy/thread_images.rs
+index 488682a19a4402e5889d5ac68624b37bc0ee7732..1216c2a92e5a0af68b9f8595b76b7f9d1b9f88f5 100644
+--- a/crates/centaur-api-server/src/slack_proxy/thread_images.rs
++++ b/crates/centaur-api-server/src/slack_proxy/thread_images.rs
+@@ -1,4 +1,4 @@
+-//! The images shared in a Slack thread, for API clients that may read it.
++//! The files shared in a Slack thread, for API clients that may read it.
+ //! Every route here needs the [`ChannelPrincipal`] authorization attaches, so
+ //! the channel and thread come only from the verified thread key.
+ 
+@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
+ use axum::{
+     Extension, Json,
+     extract::{Path, State},
+-    http::{HeaderValue, header},
++    http::{HeaderMap, HeaderValue, header},
+     response::Response,
+ };
+ use serde_json::{Value, json};
+@@ -15,15 +15,17 @@ use serde_json::{Value, json};
+ use super::{
+     SLACK_FILE_SHARE_RETRY_DELAYS, api_client_config,
+     catalog::{SlackFailure, pages},
+-    download_slack_file_from_url, http_client, is_slack_file_url, slack_file_id,
+-    slack_file_info_with_share_retry, validate_slack_file_id,
++    download_slack_file_from_url, http_client, is_huddle_canvas, is_slack_canvas,
++    is_slack_file_url, slack_file_id, slack_file_info_with_share_retry, validate_slack_file_id,
+ };
+ use crate::{ApiError, api_clients::ChannelPrincipal, routes::AppState};
+ 
+-const RASTER_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
++/// How Slack marks the files people post. Canvases, posts, external files and
++/// deleted or hidden files have modes of their own.
++const FILE_MODES: [&str; 3] = ["hosted", "snippet", "email"];
+ 
+ fn not_found() -> ApiError {
+-    ApiError::NotFound("image not found".to_owned())
++    ApiError::NotFound("file not found".to_owned())
+ }
+ 
+ /// The channel ID and thread timestamp of an authorized Slack thread.
+@@ -40,10 +42,11 @@ fn slack_thread<'a>(
+     Ok((channel, id, ts))
+ }
+ 
+-/// Where Slack serves `file`, when it is a live raster image Slack hosts.
+-fn image_url(file: &Value) -> Option<&str> {
+-    let raster = RASTER_TYPES.contains(&file["mimetype"].as_str()?);
+-    if !raster || file["mode"] == "tombstone" || file["is_external"] == true {
++/// Where Slack serves `file`, when it is a live file Slack hosts. Canvases stay
++/// out because private huddle notes are canvases.
++fn file_url(file: &Value) -> Option<&str> {
++    let posted = FILE_MODES.contains(&file["mode"].as_str()?);
++    if !posted || file["is_external"] == true || is_slack_canvas(file) || is_huddle_canvas(file) {
+         return None;
+     }
+     file["url_private_download"]
+@@ -52,6 +55,14 @@ fn image_url(file: &Value) -> Option<&str> {
+         .filter(|url| is_slack_file_url(url))
+ }
+ 
++/// The type Slack gives `file`, when it is one a Content-Type can carry.
++fn mimetype(file: &Value) -> &str {
++    file["mimetype"]
++        .as_str()
++        .filter(|value| value.contains('/') && HeaderValue::from_str(value).is_ok())
++        .unwrap_or("application/octet-stream")
++}
++
+ fn shared_in_thread(file: &Value, channel: &str, thread_ts: &str) -> bool {
+     file["shares"]
+         .as_object()
+@@ -86,14 +97,13 @@ pub(crate) async fn list(
+     for message in &messages {
+         for file in message["files"].as_array().into_iter().flatten() {
+             let id = slack_file_id(file);
+-            if image_url(file).is_none() || validate_slack_file_id(id).is_err() || !seen.insert(id)
+-            {
++            if file_url(file).is_none() || validate_slack_file_id(id).is_err() || !seen.insert(id) {
+                 continue;
+             }
+             files.push(json!({
+                 "id": id,
+                 "name": file["name"].as_str().unwrap_or(id),
+-                "mimetype": file["mimetype"],
++                "mimetype": mimetype(file),
+                 "size": file["size"],
+                 "message_ts": message["ts"],
+                 "user_id": message["user"],
+@@ -108,6 +118,7 @@ pub(crate) async fn download(
+     State(state): State<AppState>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path((thread_key, file_id)): Path<(String, String)>,
++    headers: HeaderMap,
+ ) -> Result<Response, ApiError> {
+     let (_, channel, thread_ts) = slack_thread(&state, channel.as_deref(), &thread_key)?;
+     validate_slack_file_id(&file_id).map_err(|_| not_found())?;
+@@ -124,21 +135,28 @@ pub(crate) async fn download(
+     .map_err(|error| match error {
+         // Slack refused the lookup, or the file is in none of our channel.
+         ApiError::BadRequest(_) | ApiError::Forbidden(_) => {
+-            tracing::info!(%error, "Slack thread image is unavailable");
++            tracing::info!(%error, "Slack thread file is unavailable");
+             not_found()
+         }
+         error => error,
+     })?;
+-    let url = image_url(&file)
++    let url = file_url(&file)
+         .filter(|_| shared_in_thread(&file, channel, thread_ts))
+         .ok_or_else(not_found)?;
+     // Tests serve Slack's file host from the fake API, after the host check.
+     #[cfg(test)]
+     let url = &url.replace("https://files.slack.com", &config.api_url);
++    // Several ranges would come back as multipart, so they get the whole file.
++    let range = headers
++        .get(header::RANGE)
++        .filter(|range| !range.as_bytes().contains(&b','));
+     let mut response =
+-        download_slack_file_from_url(client, &config.bot_token, &file, &file_id, url).await?;
+-    response
+-        .headers_mut()
+-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
++        download_slack_file_from_url(client, &config.bot_token, &file, &file_id, url, range)
++            .await?;
++    let headers = response.headers_mut();
++    if let Ok(value) = mimetype(&file).parse() {
++        headers.insert(header::CONTENT_TYPE, value);
++    }
++    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+     Ok(response)
+ }

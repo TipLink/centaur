@@ -68,6 +68,7 @@ pub(crate) struct DelegatedUser {
     pub email: String,
     name: Option<String>,
     slack: Option<(String, String)>,
+    has_slack_identity: bool,
     pub(crate) expires_at: i64,
 }
 
@@ -86,6 +87,7 @@ impl DelegatedUser {
             email,
             name: reader.name,
             slack: reader.team_id.zip(reader.subject),
+            has_slack_identity: reader.has_slack_identity,
             expires_at: assertion.expires_at,
         })
     }
@@ -104,6 +106,17 @@ impl DelegatedUser {
     fn slack_in(&self, channel: Option<&ChannelPrincipal>) -> Option<(&str, &str)> {
         let team = channel?.channel["team_id"].as_str()?;
         self.slack().filter(|(home, _)| *home == team)
+    }
+
+    /// Without a linked Slack identity, the same workspace lookup by email that
+    /// session reads use.
+    pub(crate) async fn find_slack_in(&mut self, channel: &ChannelPrincipal) {
+        if !self.has_slack_identity
+            && let Some(team) = channel.channel["team_id"].as_str()
+            && let Some(id) = crate::slack_proxy::slack_reader_id(team, &self.email).await
+        {
+            self.slack = Some((team.to_owned(), id));
+        }
     }
 
     /// The requester ID to answer a question as, when they were asked it.
@@ -125,6 +138,8 @@ pub(crate) struct ChannelPrincipal {
     pub principal: String,
     pub channel: Value,
     pub teamless: bool,
+    /// Our own Slack user in the channel's workspace.
+    pub bot_user_id: String,
 }
 
 impl ApiClientContext {
@@ -224,6 +239,7 @@ impl ApiClientContext {
                 (canonical.foreign_id == row.foreign_id || legacy.foreign_id == row.foreign_id)
                     .then(|| ChannelPrincipal {
                         teamless: row.teamless,
+                        bot_user_id: row.bot_user_id,
                         principal: oid(PRINCIPAL_OID_PREFIX, row.principal_id),
                         channel: json!({
                             "team_id": row.team_id,

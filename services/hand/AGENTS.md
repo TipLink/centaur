@@ -3,6 +3,7 @@
 - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
 - Shell tools include bash, git, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
 - Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
+- On amd64, `/opt/fineas-browser` pre-installs `playwright-core`, `axe-core`, and Chromium Headless Shell (`FINEAS_BROWSER_DIR=/opt/fineas-browser`, `PLAYWRIGHT_BROWSERS_PATH=/opt/fineas-browser/browsers`) for local browser QA.
 - Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
 - Python 3 runs as `python` or `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
 - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.

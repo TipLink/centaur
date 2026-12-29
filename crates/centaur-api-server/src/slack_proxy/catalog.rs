@@ -25,7 +25,7 @@ const TRANSIENT_SLACK_ERRORS: [&str; 2] = ["fatal_error", "internal_error"];
 
 /// Why a Slack call failed, as the refresh decides what to do about it.
 #[derive(Debug)]
-enum SlackFailure {
+pub(super) enum SlackFailure {
     /// Slack or the network is having trouble (transport failure, a non-JSON
     /// or 5xx response, exhausted rate-limit retries, or Slack's transient
     /// codes): stop the pass without blaming the channel.
@@ -226,7 +226,7 @@ async fn sync_memberships(pool: &PgPool, config: &SlackFileProxyConfig) -> Resul
 }
 
 /// Every row of a cursor-paginated method's `key` array.
-async fn pages(
+pub(super) async fn pages(
     config: &SlackFileProxyConfig,
     method: &str,
     key: &str,

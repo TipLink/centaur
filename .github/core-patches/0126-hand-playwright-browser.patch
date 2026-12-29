@@ -1,0 +1,52 @@
+diff --git a/Dockerfile.rust b/Dockerfile.rust
+index 43ef76aa..32f527ef 100644
+--- a/Dockerfile.rust
++++ b/Dockerfile.rust
+@@ -266,6 +266,16 @@ RUN --mount=type=cache,target=/root/.npm \
+     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+     && npm install --global --ignore-scripts --no-fund --no-audit pnpm@10.34.10
+ 
++RUN --mount=type=cache,target=/root/.npm \
++    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
++        mkdir -p /opt/fineas-browser/browsers \
++        && npm --prefix /opt/fineas-browser install --ignore-scripts --no-fund --no-audit \
++            playwright-core@1.66.0 axe-core@4.14.1 \
++        && PLAYWRIGHT_BROWSERS_PATH=/opt/fineas-browser/browsers \
++            /opt/fineas-browser/node_modules/.bin/playwright-core install chromium --only-shell \
++        && chmod -R a+rX /opt/fineas-browser; \
++    fi
++
+ # Git is forced to HTTPS so a clone never tries an SSH key the hand does not
+ # have, and safe.directory allows uid 1001 to read root-owned cache checkouts.
+ RUN printf '%s\n' \
+@@ -288,6 +298,8 @@ COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
+ # Plain output: color escapes only cost the model tokens.
+ ENV HOME=/home/agent \
+     CENTAUR_HAND_WORKSPACE=/home/agent/workspace \
++    FINEAS_BROWSER_DIR=/opt/fineas-browser \
++    PLAYWRIGHT_BROWSERS_PATH=/opt/fineas-browser/browsers \
+     NO_COLOR=1 \
+     PY_COLORS=0
+ WORKDIR /home/agent/workspace
+@@ -299,6 +311,9 @@ RUN node --version && npm --version && npx --version && pnpm --version \
+     && pdftoppm -v && pdftotext -v \
+     && git-branch --help >/dev/null 2>&1 \
+     && git-commit-verified --help >/dev/null
++RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
++        node -e 'import("node:module").then(async ({createRequire})=>{const r=createRequire("/opt/fineas-browser/package.json");const pw=r("playwright-core");r.resolve("axe-core/axe.min.js");const b=await pw.chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});await b.close();})'; \
++    fi
+ RUN python3 - <<'PY'
+ from io import BytesIO
+ from openpyxl import Workbook, load_workbook
+diff --git a/services/hand/AGENTS.md b/services/hand/AGENTS.md
+index 6970a253..42588131 100644
+--- a/services/hand/AGENTS.md
++++ b/services/hand/AGENTS.md
+@@ -3,6 +3,7 @@
+ - Ubuntu 24.04, running as `agent` (uid 1001). You are not root and there is no `sudo`.
+ - Shell tools include bash, git, curl, jq, ripgrep, less, procps, file, tar, zip, unzip and xz-utils.
+ - Use Node.js 24 with npm, npx or pnpm. For extra Python packages, use `uv run --no-project --with <package> python ...`.
++- On amd64, `/opt/fineas-browser` pre-installs `playwright-core`, `axe-core`, and Chromium Headless Shell (`FINEAS_BROWSER_DIR=/opt/fineas-browser`, `PLAYWRIGHT_BROWSERS_PATH=/opt/fineas-browser/browsers`) for local browser QA.
+ - Use ffmpeg and ffprobe for media, pdftotext and pdftoppm for PDFs.
+ - Python 3 runs as `python` or `python3`, with `openpyxl` for Excel workbooks and Pillow (`PIL`) for images.
+ - Work in `~/workspace`. It keeps its files and running processes for the hand's whole life, across turns.

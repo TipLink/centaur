@@ -1,0 +1,473 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 17931cd70e81304f67b518b49d06655757a1edd2..8ecd75e1ad0cbe9808404afe50aec18d2c11929c 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -138,6 +138,8 @@ pub(crate) struct ChannelPrincipal {
+     pub principal: String,
+     pub channel: Value,
+     pub teamless: bool,
++    /// Our own Slack user in the channel's workspace.
++    pub bot_user_id: String,
+ }
+ 
+ impl ApiClientContext {
+@@ -237,6 +239,7 @@ impl ApiClientContext {
+                 (canonical.foreign_id == row.foreign_id || legacy.foreign_id == row.foreign_id)
+                     .then(|| ChannelPrincipal {
+                         teamless: row.teamless,
++                        bot_user_id: row.bot_user_id,
+                         principal: oid(PRINCIPAL_OID_PREFIX, row.principal_id),
+                         channel: json!({
+                             "team_id": row.team_id,
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 0b94e842040acd71f0d6465ec0881e2d7c30a592..11702b886418aa0d96d9d66aa84cc8c3aa43ce4a 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -969,6 +969,160 @@ async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked()
+     }
+ }
+ 
++#[tokio::test]
++async fn a_room_client_reads_only_the_images_of_its_own_slack_thread() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    const HOST: &str = "https://files.slack.com";
++    let channel = f.channel.clone();
++    let thread = "1700000000.000100";
++    let image = |id: &str, mimetype: &str, fields: Value| {
++        let mut file = json!({"id":id,"name":format!("{id}.img"),"mimetype":mimetype,"size":4,
++            "mode":"hosted","url_private_download":format!("{HOST}/bytes"),
++            "shares":{"public":{channel.as_str():[{"ts":"1700000001.000100","thread_ts":thread}]}}});
++        let fields = fields.as_object().unwrap().clone();
++        file.as_object_mut().unwrap().extend(fields);
++        file
++    };
++    let elsewhere = |place: &str, thread: &str| {
++        let ts = "1700000009.000100";
++        json!({"shares":{"public":{place:[{"ts":ts,"thread_ts":thread}]}}})
++    };
++    // Shared here first, in the message that opened the thread.
++    let root = json!({"shares":{"private":{channel.as_str():[{"ts":thread}]}}});
++    let good = image("F00000001", "image/png", root);
++    let agent = image("F00000002", "image/jpeg", json!({}));
++    let bad = [
++        image("F00000003", "image/svg+xml", json!({})),
++        image("F00000004", "application/pdf", json!({})),
++        image(
++            "F00000005",
++            "image/png",
++            json!({"url_private_download":"https://files.slack.com.evil.test/bytes"}),
++        ),
++        image("F00000006", "image/png", json!({"is_external":true})),
++        image("F00000007", "image/png", json!({"mode":"tombstone"})),
++        json!({"id":"F00000008","mode":"tombstone"}),
++    ];
++    let other_thread = image(
++        "F00000009",
++        "image/png",
++        elsewhere(&channel, "1600000000.000100"),
++    );
++    let other_channel = image("F00000010", "image/png", elsewhere("C00000000", thread));
++    let mut known = vec![good.clone(), agent.clone(), other_thread, other_channel];
++    known.extend(bad.clone());
++
++    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
++    let person = f.ada.slack.clone();
++    let replies = {
++        let calls = calls.clone();
++        post(async move |axum::Form(form): axum::Form<Value>| {
++            let first = form.get("cursor").is_none();
++            calls.lock().unwrap().push(form);
++            let mut opening = vec![good.clone()];
++            opening.extend(bad);
++            let opening = json!({"ts":thread,"user":person,"files":opening});
++            Json(if first {
++                json!({"ok":true,"messages":[{"ts":"1700000001.000100","user":"UBOT","files":[agent]},
++                    opening],"response_metadata":{"next_cursor":"two"}})
++            } else {
++                // Slack repeats the opening message, and a file can be shared again.
++                json!({"ok":true,"messages":[opening,{"ts":"1700000002.000100","files":[good]},
++                    {"ts":"1700000003.000100","user":"UBOT"}]})
++            })
++        })
++    };
++    let slack = spawn(
++        Router::new()
++            .route("/conversations.replies", replies)
++            .route(
++                "/files.info",
++                post(async move |axum::Form(form): axum::Form<Value>| {
++                    let file = known.iter().find(|file| file["id"] == form["file"]);
++                    Json(match file {
++                        Some(file) => json!({"ok":true,"file":file}),
++                        None => json!({"ok":false,"error":"file_not_found"}),
++                    })
++                }),
++            )
++            .route(
++                "/bytes",
++                get(async |headers: axum::http::HeaderMap| {
++                    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
++                    ([(header::CONTENT_TYPE, "image/png")], "fish")
++                }),
++            ),
++    )
++    .await;
++    let missing = StatusCode::NOT_FOUND;
++    let room = f.machine.1.clone();
++    let files = f.slack("/files");
++    let file = |id: &str| f.slack(&format!("/files/{id}"));
++    crate::slack_proxy::READER_TEST_URL
++        .scope(slack, async {
++            let listed = f.send(&files, &room, &[], None, OK).await;
++            assert_eq!(
++                listed,
++                json!({"files":[
++                    {"id":"F00000001","name":"F00000001.img","mimetype":"image/png","size":4,
++                     "message_ts":thread,"user_id":f.ada.slack,"from_agent":false},
++                    {"id":"F00000002","name":"F00000002.img","mimetype":"image/jpeg","size":4,
++                     "message_ts":"1700000001.000100","user_id":"UBOT","from_agent":true},
++                ]})
++            );
++            {
++                let calls = calls.lock().unwrap();
++                assert_eq!(calls.len(), 2);
++                for form in calls.iter() {
++                    assert_eq!(
++                        (&form["channel"], &form["ts"]),
++                        (&json!(f.channel), &json!(thread))
++                    );
++                }
++            }
++            for (id, mimetype) in [("F00000001", "image/png"), ("F00000002", "image/jpeg")] {
++                let response = f.response(&file(id), &room, &[], None).await;
++                assert_eq!(response.status(), OK);
++                assert_eq!(response.headers()[header::CONTENT_TYPE], mimetype);
++                assert_eq!(response.headers()[header::CACHE_CONTROL], "private");
++                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
++                assert_eq!(&body[..], b"fish");
++            }
++            for id in (3..=11).map(|n| format!("F{n:08}")) {
++                f.send(&file(&id), &room, &[], None, missing).await;
++            }
++            f.send(&file("..%2Fauth.test"), &room, &[], None, missing)
++                .await;
++
++            // Only an API client with this channel's grant.
++            let own = format!("/api/session/api:{}:own", f.machine.0);
++            let create = json!({"harness_type":"nanocode"});
++            f.send(&own, &room, &[], Some(&create), OK).await;
++            for path in [files.clone(), file("F00000001")] {
++                let native = path.replace(&f.slack(""), &own);
++                f.send(&native, &room, &[], None, missing).await;
++                f.send(&path, "test-slackbot-key", &[], None, missing).await;
++            }
++        })
++        .await;
++    let f = f.with_admission(&[("API_RS_DISABLE_FILES", "true")]);
++    let files = [f.slack("/files"), f.slack("/files/F00000001")];
++    for path in &files {
++        f.send(path, &room, &[], None, FORBIDDEN).await;
++    }
++    let f = f.with_admission(&[]);
++    sqlx::query("UPDATE api_clients SET allowed_thread_prefixes='{}' WHERE id=$1")
++        .bind(decode_oid("acl", &f.machine.0).unwrap())
++        .execute(&f.console)
++        .await
++        .unwrap();
++    for path in &files {
++        f.send(path, &room, &[], None, FORBIDDEN).await;
++    }
++}
++
+ #[tokio::test]
+ async fn channel_policy_and_zdr_apply_to_api_clients() {
+     let Some(f) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index e6415b7e238be6e2fcc536e98a706f2a9c16993a..376c08b2fa118183cee847fbce0842194f499d0a 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -57,7 +57,7 @@ use crate::{
+     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
+     session_admission::SessionAdmission,
+     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
+-    slack_proxy::slack_proxy_router,
++    slack_proxy::{slack_proxy_router, thread_images},
+     types::{
+         AnswerUserInputRequest, AppendMessagesRequest, AppendMessagesResponse,
+         CreateSessionRequest, CreateSessionResponse, DiscordThreadContext,
+@@ -425,6 +425,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+                 (Method::POST, Capability::SessionsWrite),
+             ],
+         )
++        .methods(
++            "/api/session/{thread_key}/files",
++            get(thread_images::list),
++            [(Method::GET, Capability::SessionsRead)],
++        )
++        .methods(
++            "/api/session/{thread_key}/files/{file_id}",
++            get(thread_images::download),
++            [(Method::GET, Capability::SessionsRead)],
++        )
+         .methods(
+             "/api/session/{thread_key}/pause",
+             post(pause_session_sandbox),
+@@ -719,6 +729,8 @@ pub(crate) async fn authorize_api_client_session(
+         | "/api/session/{thread_key}/interrupt"
+         | "/api/session/{thread_key}/transcript"
+         | "/api/session/{thread_key}/events"
++        | "/api/session/{thread_key}/files"
++        | "/api/session/{thread_key}/files/{file_id}"
+         | "/api/session/{thread_key}/user-input"
+         | "/api/session/{thread_key}/user-input/{request_id}" => {
+             client.channel_principal(state, key).await.map(Some)
+diff --git a/crates/centaur-api-server/src/session_admission.rs b/crates/centaur-api-server/src/session_admission.rs
+index b5856ff28644a9bc6060907df7c7b8c014147c7c..98a703bc42e17e169053c38f5388eb9a0586ef2d 100644
+--- a/crates/centaur-api-server/src/session_admission.rs
++++ b/crates/centaur-api-server/src/session_admission.rs
+@@ -101,7 +101,7 @@ impl SessionAdmission {
+         self.reject_files(self.files_disabled && lines.iter().any(|line| line_has_file(line)))
+     }
+ 
+-    fn reject_files(&self, found: bool) -> Result<(), ApiError> {
++    pub(crate) fn reject_files(&self, found: bool) -> Result<(), ApiError> {
+         if self.files_disabled && found {
+             return Err(ApiError::Forbidden(
+                 "files are disabled on this deployment".to_owned(),
+diff --git a/crates/centaur-api-server/src/slack_proxy.rs b/crates/centaur-api-server/src/slack_proxy.rs
+index aca20d0acbe57e63f0971d03225bcbac3102866c..2d7dd16e19dc369d2c3138c6363abdf353d8d5c0 100644
+--- a/crates/centaur-api-server/src/slack_proxy.rs
++++ b/crates/centaur-api-server/src/slack_proxy.rs
+@@ -24,6 +24,7 @@ use crate::{
+ };
+ 
+ mod catalog;
++pub(crate) mod thread_images;
+ 
+ pub use catalog::spawn_slack_channel_catalog_refresh;
+ 
+@@ -1546,15 +1547,22 @@ tokio::task_local! {
+ }
+ 
+ pub(crate) async fn slack_reader_id(team: &str, email: &str) -> Option<String> {
+-    #[cfg(test)]
+-    let config = &SlackFileProxyConfig {
+-        api_url: READER_TEST_URL.try_with(Clone::clone).ok()?,
++    lookup_reader(api_client_config().ok()?, team, email).await
++}
++
++#[cfg(not(test))]
++use slack_proxy_config as api_client_config;
++
++#[cfg(test)]
++fn api_client_config() -> Result<&'static SlackFileProxyConfig, ApiError> {
++    let api_url = READER_TEST_URL
++        .try_with(Clone::clone)
++        .map_err(|_| ApiError::Internal("no test Slack API".into()))?;
++    Ok(Box::leak(Box::new(SlackFileProxyConfig {
++        api_url,
+         bot_token: "test-token".into(),
+         max_upload_bytes: 1,
+-    };
+-    #[cfg(not(test))]
+-    let config = slack_proxy_config().ok()?;
+-    lookup_reader(config, team, email).await
++    })))
+ }
+ 
+ async fn lookup_reader(config: &SlackFileProxyConfig, team: &str, email: &str) -> Option<String> {
+diff --git a/crates/centaur-api-server/src/slack_proxy/catalog.rs b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+index 3452a1ba2a3c6355c764d86e3410face712976f8..20b584f04174a101b16ed23ee05b893c10f2cb17 100644
+--- a/crates/centaur-api-server/src/slack_proxy/catalog.rs
++++ b/crates/centaur-api-server/src/slack_proxy/catalog.rs
+@@ -25,7 +25,7 @@ const TRANSIENT_SLACK_ERRORS: [&str; 2] = ["fatal_error", "internal_error"];
+ 
+ /// Why a Slack call failed, as the refresh decides what to do about it.
+ #[derive(Debug)]
+-enum SlackFailure {
++pub(super) enum SlackFailure {
+     /// Slack or the network is having trouble (transport failure, a non-JSON
+     /// or 5xx response, exhausted rate-limit retries, or Slack's transient
+     /// codes): stop the pass without blaming the channel.
+@@ -226,7 +226,7 @@ async fn sync_memberships(pool: &PgPool, config: &SlackFileProxyConfig) -> Resul
+ }
+ 
+ /// Every row of a cursor-paginated method's `key` array.
+-async fn pages(
++pub(super) async fn pages(
+     config: &SlackFileProxyConfig,
+     method: &str,
+     key: &str,
+diff --git a/crates/centaur-api-server/src/slack_proxy/thread_images.rs b/crates/centaur-api-server/src/slack_proxy/thread_images.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..488682a19a4402e5889d5ac68624b37bc0ee7732
+--- /dev/null
++++ b/crates/centaur-api-server/src/slack_proxy/thread_images.rs
+@@ -0,0 +1,144 @@
++//! The images shared in a Slack thread, for API clients that may read it.
++//! Every route here needs the [`ChannelPrincipal`] authorization attaches, so
++//! the channel and thread come only from the verified thread key.
++
++use std::collections::BTreeSet;
++
++use axum::{
++    Extension, Json,
++    extract::{Path, State},
++    http::{HeaderValue, header},
++    response::Response,
++};
++use serde_json::{Value, json};
++
++use super::{
++    SLACK_FILE_SHARE_RETRY_DELAYS, api_client_config,
++    catalog::{SlackFailure, pages},
++    download_slack_file_from_url, http_client, is_slack_file_url, slack_file_id,
++    slack_file_info_with_share_retry, validate_slack_file_id,
++};
++use crate::{ApiError, api_clients::ChannelPrincipal, routes::AppState};
++
++const RASTER_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
++
++fn not_found() -> ApiError {
++    ApiError::NotFound("image not found".to_owned())
++}
++
++/// The channel ID and thread timestamp of an authorized Slack thread.
++fn slack_thread<'a>(
++    state: &AppState,
++    channel: Option<&'a ChannelPrincipal>,
++    thread_key: &'a str,
++) -> Result<(&'a ChannelPrincipal, &'a str, &'a str), ApiError> {
++    let channel = channel.ok_or_else(not_found)?;
++    state.session_admission().reject_files(true)?;
++    let id = channel.channel["channel_id"].as_str();
++    let ts = thread_key.rsplit(':').next();
++    let (id, ts) = id.zip(ts).ok_or_else(not_found)?;
++    Ok((channel, id, ts))
++}
++
++/// Where Slack serves `file`, when it is a live raster image Slack hosts.
++fn image_url(file: &Value) -> Option<&str> {
++    let raster = RASTER_TYPES.contains(&file["mimetype"].as_str()?);
++    if !raster || file["mode"] == "tombstone" || file["is_external"] == true {
++        return None;
++    }
++    file["url_private_download"]
++        .as_str()
++        .or_else(|| file["url_private"].as_str())
++        .filter(|url| is_slack_file_url(url))
++}
++
++fn shared_in_thread(file: &Value, channel: &str, thread_ts: &str) -> bool {
++    file["shares"]
++        .as_object()
++        .into_iter()
++        .flat_map(|visibilities| visibilities.values())
++        .filter_map(|channels| channels[channel].as_array())
++        .flatten()
++        .any(|share| share["ts"] == thread_ts || share["thread_ts"] == thread_ts)
++}
++
++pub(crate) async fn list(
++    State(state): State<AppState>,
++    channel: Option<Extension<ChannelPrincipal>>,
++    Path(thread_key): Path<String>,
++) -> Result<Json<Value>, ApiError> {
++    let (principal, channel, thread_ts) = slack_thread(&state, channel.as_deref(), &thread_key)?;
++    let form = [("channel", channel), ("ts", thread_ts)];
++    let mut messages = pages(
++        api_client_config()?,
++        "conversations.replies",
++        "messages",
++        &form,
++    )
++    .await
++    .map_err(|failure| match failure {
++        SlackFailure::Transient(message) => ApiError::ServiceUnavailable(message),
++        SlackFailure::Failed(message) => ApiError::BadRequest(message),
++    })?;
++    messages.sort_by(|a, b| a["ts"].as_str().cmp(&b["ts"].as_str()));
++    let mut seen = BTreeSet::new();
++    let mut files = Vec::new();
++    for message in &messages {
++        for file in message["files"].as_array().into_iter().flatten() {
++            let id = slack_file_id(file);
++            if image_url(file).is_none() || validate_slack_file_id(id).is_err() || !seen.insert(id)
++            {
++                continue;
++            }
++            files.push(json!({
++                "id": id,
++                "name": file["name"].as_str().unwrap_or(id),
++                "mimetype": file["mimetype"],
++                "size": file["size"],
++                "message_ts": message["ts"],
++                "user_id": message["user"],
++                "from_agent": message["user"] == principal.bot_user_id.as_str(),
++            }));
++        }
++    }
++    Ok(Json(json!({"files": files})))
++}
++
++pub(crate) async fn download(
++    State(state): State<AppState>,
++    channel: Option<Extension<ChannelPrincipal>>,
++    Path((thread_key, file_id)): Path<(String, String)>,
++) -> Result<Response, ApiError> {
++    let (_, channel, thread_ts) = slack_thread(&state, channel.as_deref(), &thread_key)?;
++    validate_slack_file_id(&file_id).map_err(|_| not_found())?;
++    let config = api_client_config()?;
++    let client = http_client();
++    let file = slack_file_info_with_share_retry(
++        client,
++        config,
++        &file_id,
++        channel,
++        &SLACK_FILE_SHARE_RETRY_DELAYS,
++    )
++    .await
++    .map_err(|error| match error {
++        // Slack refused the lookup, or the file is in none of our channel.
++        ApiError::BadRequest(_) | ApiError::Forbidden(_) => {
++            tracing::info!(%error, "Slack thread image is unavailable");
++            not_found()
++        }
++        error => error,
++    })?;
++    let url = image_url(&file)
++        .filter(|_| shared_in_thread(&file, channel, thread_ts))
++        .ok_or_else(not_found)?;
++    // Tests serve Slack's file host from the fake API, after the host check.
++    #[cfg(test)]
++    let url = &url.replace("https://files.slack.com", &config.api_url);
++    let mut response =
++        download_slack_file_from_url(client, &config.bot_token, &file, &file_id, url).await?;
++    response
++        .headers_mut()
++        .insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
++    Ok(response)
++}
+diff --git a/crates/centaur-console-db/src/api_clients.rs b/crates/centaur-console-db/src/api_clients.rs
+index 0a386b22c0e14fa1f5d0830b43d7643b603755ac..afb9f81d4415d49252d1b39e3eae25051d51ae8b 100644
+--- a/crates/centaur-console-db/src/api_clients.rs
++++ b/crates/centaur-console-db/src/api_clients.rs
+@@ -43,6 +43,7 @@ pub struct ApiClientChannel {
+     pub team_id: String,
+     pub channel_id: String,
+     pub name: String,
++    pub bot_user_id: String,
+     pub principal_id: i64,
+     pub teamless: bool,
+     pub foreign_id: String,
+@@ -66,7 +67,7 @@ pub async fn api_client_channels(
+          WHERE a.id=$1 AND a.disabled_at IS NULL
+            AND c.active AND ($3::text IS NULL OR c.channel_id=$3)
+          )
+-         SELECT c.team_id,c.channel_id,c.name,p.id principal_id,p.foreign_id,c.teamless
++         SELECT c.team_id,c.channel_id,c.name,c.bot_user_id,p.id principal_id,p.foreign_id,c.teamless
+          FROM granted c
+          JOIN principals p ON c.team_id=p.slack_team_id AND c.channel_id=p.slack_channel_id
+          WHERE ($2::text IS NULL OR c.team_id=$2)

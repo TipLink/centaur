@@ -20,6 +20,9 @@ public_messages AS MATERIALIZED (
     CROSS JOIN LATERAL (SELECT b.metadata#>'{public_input,payload}' AS payload) input
     WHERE p.harness_type='nanocode' AND jsonb_typeof(payload->'text')='string'
       AND payload->>'text'<>''
+      -- Slackbot already appended the user message. Direct API turns can
+      -- share the same chat surface prefix without a stored message.
+      AND payload->>'source' IS DISTINCT FROM 'slackbotv2'
       AND NOT starts_with(payload->>'text','# Requester Context')
       AND NOT starts_with(payload->>'text','Slack requester identity')
 ), missing AS (
