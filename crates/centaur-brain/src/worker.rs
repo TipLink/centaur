@@ -1631,7 +1631,13 @@ impl Thread {
                 .await
                 .map_err(|error| internal(&error))?
                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
-            if running.account_approver.is_some() {
+            // A shared room has one API client for everyone. If either side has a
+            // verified person, both must have the same one.
+            let owner = running.account_approver.as_ref().map(|a| &a["principal"]);
+            let sender = caller_metadata
+                .and_then(|m| m.get("account_approver"))
+                .map(|a| &a["principal"]);
+            if owner != sender || owner.is_some_and(|id| !id.is_string()) {
                 return Err(ThreadError::Conflict(
                     "account turns require a separate input".into(),
                 ));
@@ -1677,12 +1683,12 @@ impl Thread {
                 "service_tier": turn_initial.service_tier,
             },
         });
-        if let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
+        // A steer joins the running turn's binding and never brings its own.
+        if !steer && let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
             let client = caller_metadata
                 .and_then(|m| m.get("api_client_id"))
                 .and_then(Value::as_str);
-            if steer
-                || requester.is_some()
+            if requester.is_some()
                 || self.as_of.is_some()
                 || !client.is_some_and(|id| {
                     !id.is_empty() && thread_key.starts_with(&format!("api:{id}:s:"))
@@ -4573,7 +4579,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_account_binding_cannot_cross_rooms_or_be_steered() {
+    fn only_the_verified_person_can_steer_their_account_turn() {
         with_steer_brain(async |brain, mut root| {
             root.key = "api:acl_test:s:room".into();
             let input =
@@ -4636,16 +4642,99 @@ mod tests {
                 .await
                 .unwrap();
             thread.log.start("bound").await.unwrap().unwrap();
+            let shared = json!({"api_client_id":"acl_test"});
+            let teammate =
+                json!({"api_client_id":"acl_test","account_approver":{"principal":"prn_grace"}});
+            let malformed = json!({"api_client_id":"acl_test","account_approver":{}});
+            let steer = async |fields: Option<&Value>| {
+                brain
+                    .submit(
+                        &root, "follow", &input, true, None, None, None, None, None, fields, None,
+                    )
+                    .await
+            };
+            for fields in [None, Some(&shared), Some(&teammate), Some(&malformed)] {
+                let result = steer(fields).await;
+                assert!(
+                    matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
+                    "{result:?}"
+                );
+            }
+            // The same person passes the account check. This turn was started
+            // without a live agent, so only the missing control stops them.
+            let own =
+                json!({"api_client_id":"acl_test","account_approver":{"principal":"prn_ada"}});
+            let result = steer(Some(&own)).await;
+            assert!(
+                matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("no running turn")),
+                "{result:?}"
+            );
+            assert!(thread.log.turn("follow").await.unwrap().is_none());
+            // Their turn can end just before a teammate's starts. That turn has no
+            // binding when the teammate has no accounts, and still is not theirs.
+            let room = ThreadRef {
+                key: "api:acl_test:s:other".into(),
+                session_id: uuid::Uuid::now_v7().to_string(),
+                system_prompt: Some(String::new()),
+            };
+            let other = brain
+                .thread(
+                    &room,
+                    Open::Create {
+                        model: None,
+                        thinking: None,
+                        as_of: None,
+                        interactive: InteractiveTools::default(),
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            other
+                .submit(
+                    "unbound",
+                    Prompt::new("draft"),
+                    blocks::ImageBudget::default(),
+                    &room.key,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&shared),
+                    None,
+                    None,
+                    None,
+                    brain.thinking,
+                    &brain.codex_fast_models,
+                    None,
+                    "draft",
+                    None,
+                )
+                .await
+                .unwrap();
+            other.log.start("unbound").await.unwrap().unwrap();
             let result = brain
                 .submit(
-                    &root, "follow", &input, true, None, None, None, None, None, None, None,
+                    &room,
+                    "late",
+                    &input,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&own),
+                    None,
                 )
                 .await;
             assert!(
                 matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
                 "{result:?}"
             );
-            assert!(thread.log.turn("follow").await.unwrap().is_none());
+            assert!(other.log.turn("late").await.unwrap().is_none());
         });
     }
 

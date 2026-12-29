@@ -1,0 +1,509 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 5b5b0248b3fac316fe8a768f2885036376e55a3b..061570e60db078aea2ff8fd3a4592bcc767c2cc4 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -67,6 +67,7 @@ struct Fixture {
+     brain: Arc<Mutex<Vec<(String, Value)>>>,
+     questions: Arc<Mutex<Vec<Value>>>,
+     approvals: Arc<Mutex<Vec<Value>>>,
++    status: Arc<Mutex<Value>>,
+     grants: TurnTokenVerifier,
+     suffix: String,
+ }
+@@ -198,6 +199,7 @@ impl Fixture {
+         let brain = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+         let questions = Arc::new(Mutex::new(Vec::<Value>::new()));
+         let approvals = Arc::new(Mutex::new(Vec::<Value>::new()));
++        let status = Arc::new(Mutex::new(json!({})));
+         let record = |suffix: &'static str, reply: Value| {
+             let brain = brain.clone();
+             post(move |Json(body): Json<Value>| async move {
+@@ -223,7 +225,13 @@ impl Fixture {
+                     }
+                 }),
+             )
+-            .route("/v1/threads/{key}", get(async || Json(json!({}))))
++            .route(
++                "/v1/threads/{key}",
++                get({
++                    let status = status.clone();
++                    async move || Json(status.lock().unwrap().clone())
++                }),
++            )
+             .route("/v1/threads/{key}/dispatch",get(async || Json(json!(["compare","swarm"])))
+                 .post({
+                     let brain = brain.clone();
+@@ -341,6 +349,7 @@ impl Fixture {
+             brain,
+             questions,
+             approvals,
++            status,
+             grants: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+             suffix,
+         };
+@@ -1867,6 +1876,44 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+     assert_eq!(grant.sub, f.shared_principal);
+     assert_eq!(grant.requester, None);
+     assert!(!turn.to_string().contains(&jwt));
++    // A steer carries the same verified person, never a client's claim.
++    *f.status.lock().unwrap() = json!({"running":"exe_1"});
++    let messages = format!("{room}/messages");
++    let follow = |id: &str| {
++        json!({"messages":[{"client_message_id":id,"role":"user",
++            "parts":[{"type":"text","text":"and keep it short"}],
++            "metadata":{"account_approver":{"principal":f.grace.principal}}}]})
++    };
++    f.send(&messages, &f.machine.1, &headers, Some(&follow("own")), OK)
++        .await;
++    let steer = f.last_brain_call("turns");
++    assert_eq!(steer["steer"], true);
++    assert_eq!(
++        steer["metadata"]["account_approver"],
++        json!({"principal":f.ada.principal})
++    );
++    assert!(!steer.to_string().contains(&jwt));
++    f.send(&messages, &f.machine.1, &[], Some(&follow("claimed")), OK)
++        .await;
++    let steer = f.last_brain_call("turns");
++    assert_eq!(steer["steer"], true);
++    assert!(steer["metadata"].get("account_approver").is_none());
++    f.send(
++        &messages,
++        &f.machine.1,
++        &other,
++        Some(&follow("other")),
++        FORBIDDEN,
++    )
++    .await;
++    f.send(
++        &messages,
++        &f.machine.1,
++        &headers[..1],
++        Some(&follow("half")),
++        FORBIDDEN,
++    )
++    .await;
+     let decision = json!({"id":"a","choice":"allow","payload_hash":"h"});
+     f.send(&path, &f.machine.1, &headers, Some(&decision), OK)
+         .await;
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 376c08b2fa118183cee847fbce0842194f499d0a..e26a850df9a492cb3cd946700267e0b13086ad0f 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1150,6 +1150,7 @@ async fn append_messages(
+     api_client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path(raw_thread_key): Path<String>,
++    headers: HeaderMap,
+     Json(mut request): Json<AppendMessagesRequest>,
+ ) -> Result<Json<AppendMessagesResponse>, ApiError> {
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+@@ -1175,9 +1176,25 @@ async fn append_messages(
+             }
+         }
+     }
++    // Prove the person exactly as /execute does, so they can steer their own turn.
++    let person = if headers.contains_key("x-centaur-account-authorization")
++        || headers.contains_key("x-centaur-account-assertion")
++    {
++        let (viewer, _) = account_viewer(
++            &state,
++            api_client.as_deref(),
++            &thread_key,
++            &headers,
++            Method::POST,
++        )
++        .await?;
++        Some(viewer.principal)
++    } else {
++        None
++    };
+     let outcome = state
+         .runtime()?
+-        .append_messages_with_steering(&thread_key, &request.messages)
++        .append_messages_with_steering(&thread_key, &request.messages, person.as_deref())
+         .await?;
+     Ok(Json(AppendMessagesResponse {
+         ok: true,
+diff --git a/crates/centaur-brain/src/server/tests/account.rs b/crates/centaur-brain/src/server/tests/account.rs
+index 8b52a3a663ad5ce763e4fe4278211f4b3cf22c3d..666acc060001aa31f67df69828e0156263942e86 100644
+--- a/crates/centaur-brain/src/server/tests/account.rs
++++ b/crates/centaur-brain/src/server/tests/account.rs
+@@ -106,6 +106,23 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+         .await
+         .expect("pending approval during live turn");
+         assert_eq!(seen.lock().unwrap().len(), prior);
++        // While a decision is pending, only the turn's verified person can add
++        // to it. Their steer leaves the exact approval waiting.
++        let steer = async |id: &str, approver: Value| {
++            brain
++                .submit_body(thread, json!({
++                    "request_id":id,"steer":true,
++                    "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
++                    "metadata":{"api_client_id":"acl_test","account_approver":approver}
++                }))
++                .await
++        };
++        for approver in [Value::Null, json!({"principal":"prn_other"})] {
++            assert_eq!(steer("steer-other", approver).await.0, 409);
++        }
++        let (status, outcome) = steer("steer-own", json!({"principal":owner})).await;
++        assert_eq!(status, 200, "{outcome}");
++        assert_eq!(outcome["steered"], true);
+         let (status, list) = request(json!({"viewer":owner})).await;
+         assert_eq!(status, 200);
+         let row = &list[0];
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 7ed3c7846568a3fe81165a84df59d316af4e84f6..9858cd2847bfba6d5455381c412a1bbe4362ac88 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -1631,7 +1631,13 @@ impl Thread {
+                 .await
+                 .map_err(|error| internal(&error))?
+                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
+-            if running.account_approver.is_some() {
++            // A shared room has one API client for everyone. If either side has a
++            // verified person, both must have the same one.
++            let owner = running.account_approver.as_ref().map(|a| &a["principal"]);
++            let sender = caller_metadata
++                .and_then(|m| m.get("account_approver"))
++                .map(|a| &a["principal"]);
++            if owner != sender || owner.is_some_and(|id| !id.is_string()) {
+                 return Err(ThreadError::Conflict(
+                     "account turns require a separate input".into(),
+                 ));
+@@ -1677,12 +1683,12 @@ impl Thread {
+                 "service_tier": turn_initial.service_tier,
+             },
+         });
+-        if let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
++        // A steer joins the running turn's binding and never brings its own.
++        if !steer && let Some(binding) = caller_metadata.and_then(|m| m.get("account_approver")) {
+             let client = caller_metadata
+                 .and_then(|m| m.get("api_client_id"))
+                 .and_then(Value::as_str);
+-            if steer
+-                || requester.is_some()
++            if requester.is_some()
+                 || self.as_of.is_some()
+                 || !client.is_some_and(|id| {
+                     !id.is_empty() && thread_key.starts_with(&format!("api:{id}:s:"))
+@@ -4573,7 +4579,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn verified_account_binding_cannot_cross_rooms_or_be_steered() {
++    fn only_the_verified_person_can_steer_their_account_turn() {
+         with_steer_brain(async |brain, mut root| {
+             root.key = "api:acl_test:s:room".into();
+             let input =
+@@ -4636,16 +4642,99 @@ mod tests {
+                 .await
+                 .unwrap();
+             thread.log.start("bound").await.unwrap().unwrap();
++            let shared = json!({"api_client_id":"acl_test"});
++            let teammate =
++                json!({"api_client_id":"acl_test","account_approver":{"principal":"prn_grace"}});
++            let malformed = json!({"api_client_id":"acl_test","account_approver":{}});
++            let steer = async |fields: Option<&Value>| {
++                brain
++                    .submit(
++                        &root, "follow", &input, true, None, None, None, None, None, fields, None,
++                    )
++                    .await
++            };
++            for fields in [None, Some(&shared), Some(&teammate), Some(&malformed)] {
++                let result = steer(fields).await;
++                assert!(
++                    matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
++                    "{result:?}"
++                );
++            }
++            // The same person passes the account check. This turn was started
++            // without a live agent, so only the missing control stops them.
++            let own =
++                json!({"api_client_id":"acl_test","account_approver":{"principal":"prn_ada"}});
++            let result = steer(Some(&own)).await;
++            assert!(
++                matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("no running turn")),
++                "{result:?}"
++            );
++            assert!(thread.log.turn("follow").await.unwrap().is_none());
++            // Their turn can end just before a teammate's starts. That turn has no
++            // binding when the teammate has no accounts, and still is not theirs.
++            let room = ThreadRef {
++                key: "api:acl_test:s:other".into(),
++                session_id: uuid::Uuid::now_v7().to_string(),
++                system_prompt: Some(String::new()),
++            };
++            let other = brain
++                .thread(
++                    &room,
++                    Open::Create {
++                        model: None,
++                        thinking: None,
++                        as_of: None,
++                        interactive: InteractiveTools::default(),
++                    },
++                )
++                .await
++                .unwrap()
++                .unwrap();
++            other
++                .submit(
++                    "unbound",
++                    Prompt::new("draft"),
++                    blocks::ImageBudget::default(),
++                    &room.key,
++                    false,
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                    Some(&shared),
++                    None,
++                    None,
++                    None,
++                    brain.thinking,
++                    &brain.codex_fast_models,
++                    None,
++                    "draft",
++                    None,
++                )
++                .await
++                .unwrap();
++            other.log.start("unbound").await.unwrap().unwrap();
+             let result = brain
+                 .submit(
+-                    &root, "follow", &input, true, None, None, None, None, None, None, None,
++                    &room,
++                    "late",
++                    &input,
++                    true,
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                    Some(&own),
++                    None,
+                 )
+                 .await;
+             assert!(
+                 matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
+                 "{result:?}"
+             );
+-            assert!(thread.log.turn("follow").await.unwrap().is_none());
++            assert!(other.log.turn("late").await.unwrap().is_none());
+         });
+     }
+ 
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 1ea05802eff93f45126b2a87101e9503ec9be3ed..e340cfdd8462b9b6285bfbb161863993be866cda 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -1801,17 +1801,19 @@ impl SessionRuntime {
+         messages: &[SessionMessageInput],
+     ) -> Result<Vec<String>, SessionRuntimeError> {
+         Ok(self
+-            .append_messages_with_steering(thread_key, messages)
++            .append_messages_with_steering(thread_key, messages, None)
+             .await?
+             .message_ids)
+     }
+ 
+     /// Appends messages and forwards user messages to the thread's active
+-    /// execution, reporting whether that steer was delivered.
++    /// execution, reporting whether that steer was delivered. `account_principal`
++    /// is the person verified beside a shared client. It is not stored.
+     pub async fn append_messages_with_steering(
+         &self,
+         thread_key: &ThreadKey,
+         messages: &[SessionMessageInput],
++        account_principal: Option<&str>,
+     ) -> Result<AppendMessagesOutcome, SessionRuntimeError> {
+         let span = info_span!(
+             "centaur.api_rs.session.messages.append",
+@@ -1881,8 +1883,13 @@ impl SessionRuntime {
+         };
+         let steering = match session {
+             Some(session) => {
+-                self.forward_messages_to_active_execution(&session, messages, &appended)
+-                    .await
++                self.forward_messages_to_active_execution(
++                    &session,
++                    messages,
++                    &appended,
++                    account_principal,
++                )
++                .await
+             }
+             None => None,
+         };
+@@ -3394,6 +3401,7 @@ impl SessionRuntime {
+         session: &Session,
+         input_lines: Vec<String>,
+         metadata: impl Iterator<Item = &'a Value>,
++        account_principal: Option<&str>,
+     ) -> SteeringOutcome {
+         let status = match brain.thread_status(thread_key).await {
+             Ok(status) => status,
+@@ -3475,6 +3483,11 @@ impl SessionRuntime {
+             if let Some(id) = &requester {
+                 public.insert("principal_id".into(), json!(id));
+             }
++            // The Brain compares this with the running turn. It stays out of
++            // the replay event, which copies only public fields.
++            if let Some(id) = account_principal {
++                public.insert("account_approver".into(), json!({"principal": id}));
++            }
+             // A steer folds into the running turn and uses its tokens. It
+             // mints none: a steer that becomes a turn of its own runs without
+             // Code Mode, so a hand would be no use to it.
+@@ -3689,6 +3702,7 @@ impl SessionRuntime {
+         session: &Session,
+         messages: &[SessionMessageInput],
+         appended: &[AppendedMessage],
++        account_principal: Option<&str>,
+     ) -> Option<SteeringOutcome> {
+         let thread_key = &session.thread_key;
+         let (input_lines, metadata, message_ids) =
+@@ -3700,8 +3714,15 @@ impl SessionRuntime {
+         let metadata = metadata.into_iter();
+         if let Some(brain) = self.nanocode_brain(session) {
+             return Some(
+-                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata)
+-                    .await,
++                self.submit_brain_steer(
++                    &brain,
++                    thread_key,
++                    session,
++                    input_lines,
++                    metadata,
++                    account_principal,
++                )
++                .await,
+             );
+         }
+ 
+@@ -9980,6 +10001,7 @@ mod tests {
+                 &session,
+                 vec![nanocode_steer_line(&thread_key)],
+                 std::iter::once(&json!({})),
++                None,
+             )
+             .await;
+         assert_eq!(steered.status, SteeringStatus::Delivered);
+@@ -10034,6 +10056,7 @@ mod tests {
+                     &nanocode_test_session(&key),
+                     vec![nanocode_steer_line(&key)],
+                     std::iter::once(&json!({"api_client_id":"acl_a"})),
++                    None,
+                 )
+                 .await;
+             assert_eq!(result.status, status);
+@@ -10066,6 +10089,7 @@ mod tests {
+                     &session,
+                     vec![nanocode_steer_line(&thread_key)],
+                     std::iter::once(&json!({})),
++                    None,
+                 )
+                 .await;
+             assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
+@@ -10101,6 +10125,7 @@ mod tests {
+                 &session,
+                 vec![nanocode_steer_line(&thread_key)],
+                 std::iter::once(&json!({})),
++                None,
+             )
+             .await;
+         assert_eq!(outcome.status, SteeringStatus::Delivered);
+@@ -10129,6 +10154,7 @@ mod tests {
+                 &session,
+                 vec![nanocode_steer_line(&thread_key)],
+                 std::iter::once(&json!({})),
++                None,
+             )
+             .await;
+         assert_eq!(outcome.status, SteeringStatus::NotDelivered);
+@@ -13518,7 +13544,7 @@ mod adoption_tests {
+             metadata: json!({}),
+         };
+         let messages = [message("first")];
+-        let send = || runtime.append_messages_with_steering(&key, &messages);
++        let send = || runtime.append_messages_with_steering(&key, &messages, None);
+         let (a, b) = tokio::try_join!(send(), send()).unwrap();
+         assert_eq!(a.message_ids, b.message_ids);
+         assert_eq!(fake.recorded_turns().len(), 1);
+@@ -13532,6 +13558,7 @@ mod adoption_tests {
+             .append_messages_with_steering(
+                 &key,
+                 &[message("first"), message("second"), message("second")],
++                None,
+             )
+             .await
+             .unwrap();
+@@ -13575,7 +13602,7 @@ mod adoption_tests {
+         };
+ 
+         let outcome = runtime
+-            .append_messages_with_steering(&thread_key, &[message(MessageRole::User)])
++            .append_messages_with_steering(&thread_key, &[message(MessageRole::User)], None)
+             .await
+             .expect("append user message");
+         assert_eq!(
+@@ -13588,7 +13615,7 @@ mod adoption_tests {
+         );
+ 
+         let outcome = runtime
+-            .append_messages_with_steering(&thread_key, &[message(MessageRole::Assistant)])
++            .append_messages_with_steering(&thread_key, &[message(MessageRole::Assistant)], None)
+             .await
+             .expect("append assistant message");
+         assert_eq!(outcome.steering, None);
+@@ -14566,7 +14593,7 @@ mod adoption_tests {
+         let execution = execute_with_metadata(&runtime, &key, message("acl_a").metadata).await;
+         let steer = async |messages: &[SessionMessageInput]| {
+             runtime
+-                .append_messages_with_steering(&key, messages)
++                .append_messages_with_steering(&key, messages, None)
+                 .await
+                 .unwrap()
+                 .steering
+@@ -14585,7 +14612,7 @@ mod adoption_tests {
+         let mut slack = message("acl_a");
+         slack.metadata = json!({"slack_user_id":"U12345678","slack_team_id":"T123"});
+         let refused = runtime
+-            .append_messages_with_steering(&key, &[slack])
++            .append_messages_with_steering(&key, &[slack], None)
+             .await
+             .unwrap()
+             .steering
+@@ -14658,7 +14685,7 @@ mod adoption_tests {
+             .unwrap();
+         let steer = async |messages: &[SessionMessageInput]| {
+             runtime
+-                .append_messages_with_steering(&key, messages)
++                .append_messages_with_steering(&key, messages, None)
+                 .await
+                 .unwrap()
+                 .steering
+@@ -14808,7 +14835,7 @@ mod adoption_tests {
+                 metadata: metadata.clone(),
+             };
+             runtime
+-                .append_messages_with_steering(&key, &[message])
++                .append_messages_with_steering(&key, &[message], None)
+                 .await
+                 .unwrap()
+                 .steering
+@@ -14966,7 +14993,7 @@ mod adoption_tests {
+             };
+             assert!(matches!(
+                 runtime
+-                    .append_messages_with_steering(&key, &[message])
++                    .append_messages_with_steering(&key, &[message], None)
+                     .await,
+                 Err(SessionRuntimeError::ForeignRequester)
+             ));
