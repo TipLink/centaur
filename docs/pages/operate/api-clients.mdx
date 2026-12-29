@@ -95,8 +95,18 @@ must match. For any other client, `X-Centaur-User-Assertion` is refused and
 
 `API_RS_CHANNEL_USER_POLICY` limits listed Slack channels to named users for
 API clients. It takes the same JSON as `SLACKBOTV2_CHANNEL_USER_POLICY`, which
-api-rs reads when it is unset. `COMPLIANCE_ZDR_ENCLAVE=true` denies API clients
-every other session. `API_RS_DISABLE_FILES=true` or
+api-rs reads when it is unset. `COMPLIANCE_ZDR_ENCLAVE=true` denies access to
+unlisted Slack channels and all native sessions by default.
+
+In a ZDR enclave, set `API_RS_NATIVE_SESSION_PRINCIPALS` on api-rs to permit
+reviewed machine principals in each client's own `api:<client id>:` namespace.
+Separate principal foreign IDs with commas or whitespace. Each must match
+`^[a-z0-9][a-z0-9._-]{0,127}$` or api-rs fails to start. An unset or empty
+list admits no native sessions. The selected principal must be both attached
+to the client and listed, including when the client uses its default. Clients
+acting for a person cannot use native sessions in a ZDR enclave.
+
+`API_RS_DISABLE_FILES=true` or
 `SLACKBOTV2_DISABLE_FILES=true` rejects files in messages and turns.
 
 ## Discover sessions and read history

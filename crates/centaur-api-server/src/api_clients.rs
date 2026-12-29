@@ -469,7 +469,10 @@ pub(crate) async fn api_client_read_access_ended(
             Ok(_) | Err(ApiError::Unauthorized(_)) => return,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to re-check API client on an event stream");
-                if user.is_some() || key.as_str().starts_with("slack:") {
+                if user.is_some()
+                    || key.as_str().starts_with("slack:")
+                    || !state.session_admission().native_sessions_allowed()
+                {
                     return;
                 }
             }
@@ -513,16 +516,16 @@ async fn find_client(pool: &PgPool, client_id: &str) -> Result<Option<ApiClient>
         .map_err(|error| ApiError::Internal(format!("failed to read API client: {error}")))
 }
 
-/// The principal OID a session should run as.
+/// The attached principal a session should run as.
 ///
 /// `requested` (an OID or foreign ID) must be attached to the client. Without
 /// one, an existing session keeps its `bound` principal, which must still be
 /// attached; a new session uses the client's default principal, or its only one.
-pub(crate) fn select_principal(
-    attached: &[ApiClientPrincipal],
+pub(crate) fn select_principal<'a>(
+    attached: &'a [ApiClientPrincipal],
     requested: Option<&str>,
     bound: Option<&str>,
-) -> Result<String, ApiError> {
+) -> Result<&'a ApiClientPrincipal, ApiError> {
     let matching = |ident: &str| {
         attached.iter().find(|principal| {
             principal_oid(principal) == ident || principal.foreign_id.as_deref() == Some(ident)
@@ -547,10 +550,10 @@ pub(crate) fn select_principal(
             }
         },
     };
-    Ok(principal_oid(selected))
+    Ok(selected)
 }
 
-fn principal_oid(principal: &ApiClientPrincipal) -> String {
+pub(crate) fn principal_oid(principal: &ApiClientPrincipal) -> String {
     oid(PRINCIPAL_OID_PREFIX, principal.principal_id)
 }
 
@@ -803,19 +806,22 @@ mod tests {
         let default = oid(PRINCIPAL_OID_PREFIX, 1);
         let other = oid(PRINCIPAL_OID_PREFIX, 2);
 
-        assert_eq!(select_principal(&attached, None, None).unwrap(), default);
+        assert_eq!(
+            select_principal(&attached, None, None).unwrap(),
+            &attached[0]
+        );
         assert_eq!(
             select_principal(&attached, Some("eval-other"), None).unwrap(),
-            other
+            &attached[1]
         );
         assert_eq!(
             select_principal(&attached, Some(&other), Some(&default)).unwrap(),
-            other,
+            &attached[1],
             "an explicit request wins so the runtime can report the principal conflict"
         );
         assert_eq!(
             select_principal(&attached, None, Some(&other)).unwrap(),
-            other
+            &attached[1]
         );
     }
 
@@ -839,10 +845,7 @@ mod tests {
     #[test]
     fn select_principal_requires_a_choice_without_a_default() {
         let single = [principal(1, None, false)];
-        assert_eq!(
-            select_principal(&single, None, None).unwrap(),
-            oid(PRINCIPAL_OID_PREFIX, 1)
-        );
+        assert_eq!(select_principal(&single, None, None).unwrap(), &single[0]);
 
         let several = [principal(1, None, false), principal(2, None, false)];
         assert!(matches!(
