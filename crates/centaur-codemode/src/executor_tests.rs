@@ -609,6 +609,45 @@ async fn signed_connector_grants_and_executor_policy_survive_reload() {
 }
 
 #[tokio::test]
+async fn reply_files_require_v2_and_a_successful_uncut_cell() {
+    let fx = executor().await;
+    let token = fx.token("prn_files", ToolPolicy::default());
+    let path = "/v2/exec";
+    let save = r#"await tools.demo.save_and_read({path:"out/a.txt",text:"abc"});"#;
+    let mut body = json!({"cell_id":"f","code":format!("{save}return 42;"),"preview_image":"out/a.txt",
+        "attach":[{"path":"out/a.txt","alt":"notes"}]});
+    let cutoff = fx.turn_token_with_as_of(
+        "prn_files",
+        None,
+        ToolPolicy::default(),
+        "exe_files",
+        Some("2025-01-01T00:00:00Z"),
+    );
+    assert_eq!(fx.post(path, Some(&cutoff), body.clone()).await.0, 403);
+    assert_eq!(
+        fx.post("/v1/exec/images", Some(&token), body.clone())
+            .await
+            .0,
+        400
+    );
+    let (status, reply) = fx.post(path, Some(&token), body.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["attached"][0]["data_base64"], "YWJj");
+    assert_eq!(reply["attached"][0]["alt"], "notes");
+    assert_eq!(reply["preview"], "YWJj");
+    body["attach"][0]["path"] = json!("missing");
+    let (_, reply) = fx.post(path, Some(&token), body.clone()).await;
+    assert_eq!(reply["result"], 42);
+    assert!(reply["attach_error"].as_str().unwrap().contains("missing"));
+    assert!(reply.get("attached").is_none());
+    body["attach"][0]["path"] = json!("out/a.txt");
+    body["code"] = json!(format!("{save}throw new Error('oops');"));
+    let (_, reply) = fx.post(path, Some(&token), body).await;
+    assert_eq!(reply["ok"], false);
+    assert!(reply.get("attached").is_none());
+}
+
+#[tokio::test]
 async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let fx = executor().await;

@@ -118,8 +118,9 @@ describe('account approvals in Slack', () => {
     await h.click('review')
     const view = h.shown()
     expect(view.submit).toMatchObject({ text: 'Send email' })
-    const texts = (view.blocks as { text?: { text: string } }[]).map(block => block.text?.text ?? '')
-    expect(texts).toContain('customer@example.test')
+    const blocks = view.blocks as { text?: { text: string }; fields?: { text: string }[] }[]
+    const texts = blocks.map(block => block.text?.text ?? '')
+    expect(blocks[0]!.fields!.map(field => field.text)).toEqual(['*To*', 'customer@example.test'])
     expect(texts.join('')).toContain(long)
     expect(texts.every(text => text.length <= 3000)).toBe(true)
 
@@ -158,12 +159,48 @@ describe('account approvals in Slack', () => {
     expect(h.of('chat.update')[0]!.text).toBe('Declined.')
   })
 
-  test('other Gmail calls use Allow, and an email never does', async () => {
-    const h = harness({ service: 'Gmail', action: 'Create unsent draft', details: [{ label: 'To', value: 'a@example.test' }] })
+  test('the button says what it does, and only an email sends the send decision', async () => {
+    for (const [service, action, title, button] of [
+      ['Gmail', 'Create unsent draft', 'Save this draft?', 'Save draft'],
+      ['Gmail', 'Replace unsent draft', 'Replace this draft?', 'Replace draft'],
+      ['Gmail', 'Read draft', 'Read this draft?', 'Read draft'],
+      ['Notion', 'Send email', 'Use your Notion?', 'Allow']
+    ] as const) {
+      const h = harness({ service, action, details: [{ label: 'To', value: 'a@example.test' }] })
+      await h.click('review')
+      expect(h.shown()).toMatchObject({ title: { text: title }, submit: { text: button } })
+      expect(JSON.stringify(h.shown().blocks).includes(action)).toBe(service === 'Notion')
+      await h.submit(h.shown())
+      expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'allow' } })
+    }
+  })
+
+  test('a subject too long for a heading keeps its label and is never cut', async () => {
+    const subject = 's'.repeat(151)
+    const h = harness({ service: 'Gmail', action: 'Send email', details: [{ label: 'Subject', value: subject }, { label: 'Body', value: BODY }] })
     await h.click('review')
-    expect(h.shown().submit).toMatchObject({ text: 'Allow' })
-    await h.submit(h.shown())
-    expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'allow' } })
+    expect((h.shown().blocks as JsonObject[])[0]).toMatchObject({ type: 'section', fields: [{ text: '*Subject*' }, { text: subject }] })
+  })
+
+  test('details read like the card in Magnify, all of them and as plain text', async () => {
+    const recipients = 'a@example.test, '.repeat(200)
+    const h = harness({ service: 'Gmail', action: 'Send email', details: [
+      { label: 'Account', value: 'ada@example.test' }, { label: 'To', value: '<!channel> *x*' }, { label: 'Cc', value: '' },
+      { label: 'Bcc', value: recipients }, { label: 'New <label>', value: '1' }, { label: 'Subject', value: 'Hello' },
+      { label: 'Body', value: BODY }
+    ] })
+    await h.click('review')
+    const plain = (text: string) => ({ type: 'plain_text', text, emoji: false })
+    const bold = (text: string) => ({ type: 'mrkdwn', text: `*${text}*` })
+    const blocks = h.shown().blocks as JsonObject[]
+    expect(blocks[0]).toEqual({ type: 'section', fields: [
+      bold('From'), plain('ada@example.test'), bold('To'), plain('<!channel> *x*'), bold('Cc'), { type: 'mrkdwn', text: '_Empty_' }
+    ] })
+    expect(blocks[1]).toEqual({ type: 'header', text: plain('Bcc') })
+    const rest = blocks.findIndex(block => block.type === 'section' && Array.isArray(block.fields) && block !== blocks[0])
+    expect(blocks.slice(2, rest).map(block => (block.text as { text: string }).text).join('')).toBe(recipients)
+    expect(blocks[rest]).toEqual({ type: 'section', fields: [bold('New &lt;label&gt;'), plain('1')] })
+    expect(blocks.slice(rest + 1, rest + 4)).toEqual([{ type: 'divider' }, { type: 'header', text: plain('Hello') }, { type: 'section', text: plain(BODY) }])
   })
 
   test('reading a draft says the thread can see the answer', async () => {

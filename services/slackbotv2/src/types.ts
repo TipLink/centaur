@@ -469,7 +469,7 @@ export type SessionAccountApproval = {
   approval_id: string
   owner_principal?: string
   status: string
-  request?: { service: string; action: string; details: { label: string; value: string }[] }
+  request?: { service: string; action: string; effect?: string; details: { label: string; value: string }[] }
   payload_hash?: string
 }
 

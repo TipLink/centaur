@@ -22,6 +22,7 @@ export type {
   ChatSDKSessionClosed
 } from './chat-sdk'
 export type {
+  ReplyAttachment,
   RendererEvent,
   RendererLogInfo,
   RendererSourceMapper,

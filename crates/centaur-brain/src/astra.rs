@@ -49,6 +49,7 @@ fn subagent_definitions() -> &'static [nanocode::oai::ToolDefinition] {
 fn definitions(
     with_hand: bool,
     images: bool,
+    files: bool,
     credential_selector: bool,
     with_subagents: bool,
     with_user_input: bool,
@@ -57,10 +58,10 @@ fn definitions(
     // Match the SDK's direct-tool order and canonicalization in both the Lite
     // inventory and ordinary requests.
     let mut specs = tools::specs_for(credential_selector);
+    for spec in &mut specs {
+        crate::images::extend(spec, images, files);
+    }
     if images {
-        for spec in &mut specs {
-            crate::images::extend(spec);
-        }
         specs.push(crate::images::spec());
     }
     if with_hand {
@@ -116,14 +117,19 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
     let with_subagents = has("spawn_agent");
     let with_user_input = has(crate::user_input::NAME);
     let with_account = has(crate::account_calls::NAME);
-    let credential_selector = declared.is_some_and(|items| {
-        items.iter().any(|t| {
-            t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
+    let execute_has = |property: &str| {
+        declared.is_some_and(|items| {
+            items.iter().any(|t| {
+                t["name"] == tools::EXECUTE && t["parameters"]["properties"][property].is_object()
+            })
         })
-    });
+    };
+    let credential_selector = execute_has("credentials");
+    let files = execute_has("attach");
     let functions = definitions(
         with_hand,
         saved_images,
+        files,
         credential_selector,
         with_subagents,
         with_user_input,
@@ -164,6 +170,7 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
         definitions(
             with_hand,
             images,
+            files,
             credential_selector,
             with_subagents,
             with_user_input,
@@ -226,6 +233,7 @@ mod tests {
         let mut inventory = ResponseItem::additional_tools(definitions(
             with_hand,
             images,
+            crate::reply_files::enabled(),
             credential_selector,
             with_subagents,
             with_user_input,
@@ -289,6 +297,7 @@ mod tests {
         resumed["tools"] = json!(definitions(
             with_hand,
             !images,
+            crate::reply_files::enabled(),
             credential_selector,
             with_subagents,
             with_user_input,
@@ -459,7 +468,7 @@ mod tests {
                     .without_defaults()
                     .exposure(ToolExposure::DirectOnly);
                 for mut spec in tools::specs_for(true) {
-                    crate::images::extend(&mut spec);
+                    crate::images::extend(&mut spec, true, crate::reply_files::enabled());
                     tools =
                         tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
                             spec.name,

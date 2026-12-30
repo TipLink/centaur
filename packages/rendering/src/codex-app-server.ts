@@ -7,6 +7,7 @@ import {
 } from './chat-sdk'
 import { elementsToPlainText, preformatted as pre, section, text } from './rich-text'
 import type {
+  ReplyAttachment,
   RendererEvent,
   RendererLogInfo,
   RendererTaskBlock,
@@ -128,7 +129,7 @@ export class CodexAppServerRendererEventMapper
 
     const rustMapped = rustSessionEventToServerNotification(source)
     if (rustMapped?.kind === 'failed') return this.fail(rustMapped.error)
-    if (rustMapped?.kind === 'completed') return this.complete(rustMapped.resultText)
+    if (rustMapped?.kind === 'completed') return this.complete(rustMapped.resultText, rustMapped.attachments)
     if (rustMapped?.kind === 'cancelled') {
       this.state.interrupted = true
       return this.complete(
@@ -149,17 +150,18 @@ export class CodexAppServerRendererEventMapper
     return notification ? this.processNotification(notification) : []
   }
 
-  flush(): RendererEvent[] {
+  flush(attachments?: ReplyAttachment[]): RendererEvent[] {
     if (this.state.done) return []
     promoteUnphasedMessages(this.state)
     this.state.done = true
     const out: RendererEvent[] = []
     completeOpenTasks(this.state)
     this.emitActivitySummary(out, { final: true })
-    this.ensureFinalAnswerText()
+    if (!attachments?.length) this.ensureFinalAnswerText()
     this.emitPendingAssistantText(out, { force: true })
     out.push({
       type: 'renderer.done',
+      ...(attachments?.length ? { attachments } : {}),
       answerMarkdown: this.state.answerText,
       ...(this.state.interrupted ? { interrupted: true } : {}),
       streamFinalUpdates: true,
@@ -168,7 +170,7 @@ export class CodexAppServerRendererEventMapper
     return out
   }
 
-  private complete(resultText?: string): RendererEvent[] {
+  private complete(resultText?: string, attachments?: ReplyAttachment[]): RendererEvent[] {
     if (this.state.done) return []
     promoteUnphasedMessages(this.state)
     const normalized = resultText?.trim() ?? ''
@@ -177,10 +179,10 @@ export class CodexAppServerRendererEventMapper
       this.state.harnessAnswerText += normalized
       recomposeBuffers(this.state)
       this.emitPendingAssistantText(out, { force: true })
-      out.push(...this.flush())
+      out.push(...this.flush(attachments))
       return out
     }
-    return this.flush()
+    return this.flush(attachments)
   }
 
   isDone(): boolean {
@@ -374,7 +376,9 @@ export class CodexAppServerRendererEventMapper
         this.emitPendingAssistantText(out, { force: true })
       }
       if (willClose) {
-        out.push(...this.flush())
+        const files = event.type === 'turn.completed' && !this.state.interrupted
+          ? replyAttachments(event.turn?.attachments) : undefined
+        out.push(...this.flush(files))
       }
     }
 
@@ -695,7 +699,7 @@ export const INTERRUPTED_TEXT = 'Execution interrupted.'
 export type RustSessionMappingResult =
   | { kind: 'notification'; notification: ServerNotification }
   | { kind: 'failed'; error: string }
-  | { kind: 'completed'; resultText?: string }
+  | { kind: 'completed'; resultText?: string; attachments?: ReplyAttachment[] }
   // `notice` is the interruption wording shown when no answer text exists.
   | { kind: 'cancelled'; resultText?: string; notice: string }
   | { kind: 'status'; status: string }
@@ -753,9 +757,11 @@ export function rustSessionEventToServerNotification(source: unknown): RustSessi
 
   if (eventKind === 'session.execution_completed') {
     const data = isRecord(source.data) ? source.data : source
+    const attachments = replyAttachments(data.attachments)
     const resultText = terminalResultText(data).trim()
     return {
       kind: 'completed',
+      ...(attachments.length ? { attachments } : {}),
       ...(resultText ? { resultText } : {})
     }
   }
@@ -804,6 +810,17 @@ function newState(): CodexMapperState {
 
 function isRecord(value: unknown): value is Record<string, any> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+function replyAttachments(value: unknown): ReplyAttachment[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap(file => {
+    if (!isRecord(file) || typeof file.id !== 'string' || !/^att_[a-f0-9]{32}$/.test(file.id)
+      || typeof file.name !== 'string' || typeof file.mimetype !== 'string'
+      || typeof file.size !== 'number' || !Number.isSafeInteger(file.size) || file.size < 0) return []
+    return [{ id: file.id, name: file.name, mimetype: file.mimetype, size: file.size,
+      ...(typeof file.alt === 'string' ? { alt: file.alt } : {}) }]
+  })
 }
 
 function normalizeServerNotification(source: unknown): ServerNotification | null {

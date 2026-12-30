@@ -15,8 +15,18 @@ const LOCK_TTL_MS = 120_000
 const SUBMIT_ACK_TIMEOUT_MS = 2000
 // Slack's limits for one text section and one modal.
 const SECTION_TEXT_LIMIT = 3000
+const FIELD_TEXT_LIMIT = 2000
+const SECTION_FIELD_LIMIT = 10
 const MODAL_BLOCK_LIMIT = 100
 const MODAL_BYTE_LIMIT = 250_000
+const HEADER_TEXT_LIMIT = 150
+/** The question and the button of the actions we know. Slack allows 24 characters for each. */
+const GMAIL_ACTIONS: Record<string, [title: string, button: string]> = {
+  'Send email': ['Send this email?', 'Send email'],
+  'Create unsent draft': ['Save this draft?', 'Save draft'],
+  'Replace unsent draft': ['Replace this draft?', 'Replace draft'],
+  'Read draft': ['Read this draft?', 'Read draft']
+}
 const NOT_YOURS = 'Only the person who asked can review this.'
 const GONE = 'This request is no longer waiting. Nothing was approved here.'
 
@@ -167,7 +177,7 @@ async function submitReview(
       if (error instanceof SessionApiError && error.status === 409) return notice(GONE)
       if (error instanceof SessionApiError && error.status === 403) {
         // Only the owner is given this modal, so their account has changed since.
-        return notice('Nothing was approved. Your Gmail connection may have changed. Reconnect it and ask again.')
+        return notice('Nothing was approved. Your account connection may have changed. Reconnect it and ask again.')
       }
       warn('slackbotv2_account_approval_submit_failed', id, error, options)
       // The decision may have been recorded before its reply was lost. A
@@ -220,7 +230,7 @@ async function decide(
 }
 
 function openCard(id: string): JsonObject {
-  const text = 'I need approval to use a connected Gmail account. Only the person who asked can review the details.'
+  const text = 'I need approval to use a connected account. Only the person who asked can review the details.'
   return { mrkdwn: false, text, blocks: [
     { type: 'section', text: { type: 'plain_text', text } },
     { type: 'actions', elements: [
@@ -251,28 +261,23 @@ function modal(title: string, blocks: JsonObject[], extra: JsonObject = {}): Jso
 }
 
 function notice(text: string): JsonObject {
-  return modal('Gmail request', [{ type: 'section', text: { type: 'plain_text', text } }])
+  return modal('Approval request', [{ type: 'section', text: { type: 'plain_text', text } }])
 }
 
 function reviewModal(row: SessionAccountApproval, click: Click): JsonObject {
   const request = row.request!
   // The server refuses a plain `allow` for email.
   const sends = request.service === 'Gmail' && request.action === 'Send email'
-  const blocks: JsonObject[] = sends ? [] : [{ type: 'section', text: { type: 'plain_text', text: request.action } }]
-  for (const { label, value } of request.details) {
-    blocks.push({ type: 'header', text: { type: 'plain_text', text: label, emoji: false } })
-    // Match code points so a split cannot bisect an emoji, which counts twice.
-    for (const text of value.match(new RegExp(`.{1,${SECTION_TEXT_LIMIT / 2}}`, 'gsu')) ?? ['(empty)']) {
-      blocks.push({ type: 'section', text: { type: 'plain_text', text, emoji: false } })
-    }
-  }
+  const known = request.service === 'Gmail' ? GMAIL_ACTIONS[request.action] : undefined
+  const blocks: JsonObject[] = known ? [] : [{ type: 'section', text: { type: 'plain_text', text: request.action } }]
+  blocks.push(...detailBlocks(request))
   blocks.push({ type: 'context', elements: [{
     type: 'plain_text', text: sends ? 'This sends the email from your Gmail account. It can’t be unsent.'
-      : 'Everyone in this thread can see the answer.'
+      : `${request.effect === 'write' ? 'This will make a change in your account. ' : ''}Everyone in this thread can see the answer.`
   }] })
-  const view = modal(sends ? 'Send this email?' : 'Use your Gmail?', blocks, {
+  const view = modal(known?.[0] ?? `Use your ${request.service}?`, blocks, {
     callback_id: REVIEW_ACTION,
-    submit: { type: 'plain_text', text: sends ? 'Send email' : 'Allow' },
+    submit: { type: 'plain_text', text: known?.[1] ?? 'Allow' },
     private_metadata: JSON.stringify({
       channel_id: click.place.channel, thread_ts: click.place.threadTs, message_ts: click.card.ts,
       id: row.approval_id, payload_hash: row.payload_hash, choice: sends ? 'send' : 'allow'
@@ -282,6 +287,44 @@ function reviewModal(row: SessionAccountApproval, click: Click): JsonObject {
   return blocks.length > MODAL_BLOCK_LIMIT || Buffer.byteLength(JSON.stringify(view)) > MODAL_BYTE_LIMIT
     ? notice('This request is too long to show in Slack, so it can’t be approved here. Decline it and ask for a shorter one.')
     : view
+}
+
+/**
+ * The same order as Magnify's approval card: short details as label and value
+ * side by side, then a line, then the text that will be sent or saved. An
+ * email's subject is the heading of its text when it fits in one.
+ * Values are always plain text, so nothing in them can format or link.
+ */
+function detailBlocks(request: NonNullable<SessionAccountApproval['request']>): JsonObject[] {
+  const last = request.details.at(-1)
+  const content = last && (last.label === 'Body' || last.label === 'Message') ? last : undefined
+  const before = content ? request.details.at(-2) : undefined
+  const subject = request.service === 'Gmail' && before?.label === 'Subject'
+    && before.value.trim() && before.value.length <= HEADER_TEXT_LIMIT ? before : undefined
+  const blocks: JsonObject[] = []
+  let fields: JsonObject[] = []
+  for (const detail of request.details.filter(detail => detail !== content && detail !== subject)) {
+    const label = request.service === 'Gmail' && detail.label === 'Account' ? 'From' : detail.label
+    if (detail.value.length > FIELD_TEXT_LIMIT) {
+      blocks.push({ type: 'header', text: { type: 'plain_text', text: label, emoji: false } }, ...textBlocks(detail.value))
+      fields = []
+      continue
+    }
+    if (!fields.length || fields.length === SECTION_FIELD_LIMIT) blocks.push({ type: 'section', fields: fields = [] })
+    fields.push({ type: 'mrkdwn', text: `*${label.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}*` },
+      detail.value ? { type: 'plain_text', text: detail.value, emoji: false } : { type: 'mrkdwn', text: '_Empty_' })
+  }
+  if (content) blocks.push(...(blocks.length ? [{ type: 'divider' }] : []),
+    ...(subject ? [{ type: 'header', text: { type: 'plain_text', text: subject.value, emoji: false } }] : []),
+    ...textBlocks(content.value))
+  return blocks
+}
+
+function textBlocks(value: string): JsonObject[] {
+  if (!value) return [{ type: 'section', text: { type: 'mrkdwn', text: '_Empty_' } }]
+  // Match code points so a split cannot bisect an emoji, which counts twice.
+  return value.match(new RegExp(`.{1,${SECTION_TEXT_LIMIT / 2}}`, 'gsu'))!
+    .map(text => ({ type: 'section', text: { type: 'plain_text', text, emoji: false } }))
 }
 
 async function updateView(id: string, view: JsonObject, options: SlackbotV2Options): Promise<void> {

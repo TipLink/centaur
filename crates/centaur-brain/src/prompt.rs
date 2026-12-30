@@ -8,6 +8,8 @@
 //! because it is the most specific. Each part is separated by a horizontal
 //! rule, as the sandbox composes its prompt.
 
+use crate::reply_files::Delivery;
+
 /// The brain's built-in prompt, with a `{workspace}` line [`base`] fills in.
 const BASE: &str = include_str!("prompts/base.md");
 
@@ -16,11 +18,20 @@ const NO_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You hav
 const HAND_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You have no shell, filesystem, or repository checkout of your own; for that work, check out a hand (see [Hands]), a Linux machine for this conversation, and work there. Guidance about editing files, running terminal commands, applying patches, or working in a repository applies to work on the hand.";
 
 /// The brain's built-in prompt for a thread with or without hands.
+#[cfg(test)]
 pub fn base(hands: bool) -> String {
+    capability_prompt(hands, Delivery::new("slack:C:1", None))
+}
+
+fn capability_prompt(hands: bool, files: Delivery) -> String {
     BASE.trim().replace(
         "{workspace}",
         if hands { HAND_WORKSPACE } else { NO_WORKSPACE },
-    )
+    ).replace("{reply_files}", match files {
+        Delivery::Automatic => "Attach charts, images and files with `centaur_execute` using `attach: [{path, alt}]`. Inspect images with `preview_image` in the same call when available. Each list replaces the previous draft, [] clears it, and omission preserves it. Delivery to this conversation is automatic on completion. Never upload the same reply manually to this thread.",
+        Delivery::Manual => "Files are not delivered automatically from this run. When the task needs a file sent, upload it explicitly with a connector, in the same cell that creates or downloads it.",
+        Delivery::Unavailable => "This conversation cannot receive file attachments. Answer inline with text or Markdown tables. Do not render files to send.",
+    })
 }
 
 const SEPARATOR: &str = "\n\n---\n\n";
@@ -83,7 +94,14 @@ fn compose(
     as_of: Option<&str>,
     bot_credentials: bool,
 ) -> String {
-    compose_with_user_input(custom, hands, as_of, bot_credentials, false)
+    compose_with_user_input(
+        custom,
+        hands,
+        as_of,
+        bot_credentials,
+        false,
+        Delivery::new("slack:C:1", as_of),
+    )
 }
 
 /// The instructions for a thread, optionally including native question guidance.
@@ -93,8 +111,9 @@ pub fn compose_with_user_input(
     as_of: Option<&str>,
     bot_credentials: bool,
     user_input: bool,
+    files: Delivery,
 ) -> String {
-    let base = base(hands);
+    let base = capability_prompt(hands, files);
     let cutoff = as_of.map(|as_of| {
         format!(
             "[Point-in-time cutoff]\n\
@@ -207,6 +226,35 @@ mod tests {
     }
 
     #[test]
+    fn attachment_instructions_match_the_execute_schema() {
+        for (thread, as_of, delivery) in [
+            ("slack:C:1", None, Delivery::Automatic),
+            ("wf:task:agent:console_workflow", None, Delivery::Manual),
+            ("wf:task:agent:x", Some("2025-06-15"), Delivery::Unavailable),
+            ("slack:C:1", Some("2025-06-15"), Delivery::Unavailable),
+        ] {
+            assert_eq!(Delivery::new(thread, as_of), delivery);
+            let files = delivery == Delivery::Automatic;
+            let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
+            crate::images::extend(&mut spec, true, files);
+            let props = &spec.input_schema["properties"];
+            assert_eq!(props.get("attach").is_some(), files);
+            assert!(props.get("preview_image").is_some());
+            let prompt = capability_prompt(false, delivery);
+            assert_eq!(prompt.contains("`attach:"), files);
+            assert_eq!(prompt.contains("is automatic on completion"), files);
+            assert_eq!(
+                prompt.contains("upload it explicitly"),
+                delivery == Delivery::Manual
+            );
+            assert_eq!(
+                prompt.contains("Do not render files"),
+                delivery == Delivery::Unavailable
+            );
+        }
+    }
+
+    #[test]
     fn as_of_cutoff_appears_in_composed_prompt() {
         let composed = compose(
             Some("Be terse."),
@@ -264,8 +312,22 @@ mod tests {
 
     #[test]
     fn user_input_instructions_appear_only_when_enabled() {
-        let with = compose_with_user_input(Some("Be terse."), true, None, false, true);
-        let without = compose_with_user_input(Some("Be terse."), true, None, false, false);
+        let with = compose_with_user_input(
+            Some("Be terse."),
+            true,
+            None,
+            false,
+            true,
+            Delivery::Automatic,
+        );
+        let without = compose_with_user_input(
+            Some("Be terse."),
+            true,
+            None,
+            false,
+            false,
+            Delivery::Automatic,
+        );
         assert!(with.contains(centaur_session_core::user_input::QUESTION_GUIDANCE));
         assert!(with.contains("[Questions]"));
         assert!(with.contains(crate::user_input::NAME));

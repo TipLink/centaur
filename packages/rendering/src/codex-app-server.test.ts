@@ -8,6 +8,21 @@ import {
 import type { RendererEvent } from './types'
 
 describe('CodexAppServerRendererEventMapper', () => {
+  it('carries only reply descriptors through native and replayed terminal events', () => {
+    const file = { id: 'att_' + 'a'.repeat(32), name: 'chart.png', mimetype: 'image/png', size: 3, alt: 'Sales' }
+    const attachments = [{ ...file, data_base64: 'private' }, { ...file, id: '../bad' }]
+    for (const source of [
+      { method: 'turn/completed', params: { turn: { status: 'completed', attachments } } },
+      { eventKind: 'session.execution_completed', data: { attachments } }
+    ]) {
+      const mapper = new CodexAppServerRendererEventMapper()
+      expect(mapper.process(source).at(-1)).toMatchObject({
+        type: 'renderer.done', answerMarkdown: '', attachments: [file]
+      })
+      expect(mapper.process(source)).toEqual([])
+    }
+  })
+
   it.each([
     ['', ''],
     ['\n', ''],

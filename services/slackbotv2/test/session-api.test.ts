@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { deliverReplyFiles } from '../src/reply-files'
 import {
   ATTACHMENT_ALREADY_PROVIDED,
   ATTACHMENT_NOT_FETCHED_FOR_SANDBOX,
@@ -150,6 +151,39 @@ function options(fetchFn: SlackbotV2Options['fetch']): SlackbotV2Options {
     signingSecret: 'secret'
   }
 }
+
+test('disabled, confirmed and ambiguous uploads never issue a duplicate completion', async () => {
+  const files = [{ id: 'att_' + 'b'.repeat(32), name: 'a<!here>.txt', mimetype: 'text/plain', size: 3 }]
+  const calls: string[] = []
+  const notices: unknown[] = []
+  const thread = 'slack:T1:C1:123.456'
+  let confirmed = true
+  const settings = options(async (input, init) => {
+    const path = new URL(String(input)).pathname
+    calls.push(path)
+    if (path.endsWith('chat.postMessage')) {
+      notices.push(new URLSearchParams(String(init?.body)).get('text'))
+      return Response.json({ ok: true, ts: '1.2' })
+    }
+    if (path.includes('/session/')) return new Response('abc', { headers: confirmed ? { 'x-slack-file-id': 'F12345678' } : {} })
+    if (path.endsWith('files.getUploadURLExternal')) return Response.json({
+      ok: true, file_id: 'F12345678', upload_url: 'https://files.slack.com/upload'
+    })
+    if (path.endsWith('files.completeUploadExternal')) return Response.json({ ok: true, files: [{ id: 'F87654321' }] })
+    return new Response('ok')
+  })
+  await deliverReplyFiles({ ...settings, disableFiles: true }, thread, files)
+  await deliverReplyFiles({ ...settings, complianceZdrEnclave: true }, thread, files)
+  expect(calls).toHaveLength(0)
+  await deliverReplyFiles(settings, thread, files)
+  expect(calls).toHaveLength(1)
+  confirmed = false
+  await deliverReplyFiles(settings, thread, files)
+  expect(calls).toHaveLength(6)
+  expect(calls.filter(path => path.endsWith('files.completeUploadExternal'))).toHaveLength(1)
+  expect(calls.at(-1)).toEndWith('chat.postMessage')
+  expect(notices).toEqual(['I could not confirm the upload of a&lt;!here&gt;.txt. If it is missing here, ask me to send it again.'])
+})
 
 describe('scheduled task cancellation', () => {
   const payload: SlackbotV2BlockActionPayload = {
@@ -735,7 +769,7 @@ describe('Slack display text fallback', () => {
     expect(lineContent(line).at(-1)).toEqual({ type: 'text', text: expected })
   })
 
-  test('includes API-owned Slack upload destination in visible Codex input', async () => {
+  test('includes thread IDs, and the upload tool only for agents that cannot attach', async () => {
     const { fetchFn, requests } = fakeApi()
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('make an image')))
 
@@ -745,6 +779,7 @@ describe('Slack display text fallback', () => {
     expect(context?.text).toContain('session_context.slack.channel_id: C1')
     expect(context?.text).toContain('session_context.slack.thread_ts: 1700000000.000100')
     expect(context?.text).toContain('thread_key: slack:C1:1700000000.000100')
+    expect(context?.text).toContain('Only if centaur_execute has no attach argument')
     expect(context?.text).toContain('tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"')
     expect(context?.text).toContain('Do not recover this destination with Slack search.')
   })
@@ -993,7 +1028,7 @@ describe('Slack display text fallback', () => {
         typeof part.text === 'string' && part.text.includes('# Slack Session Context')
       )
       expect(customContext?.text).toContain(
-        'Example (Code Mode): tools.fineas_slack.upload({ channel: "C1", thread_ts: "1700000000.000100"'
+        'upload files with Code Mode: tools.fineas_slack.upload({ channel: "C1", thread_ts: "1700000000.000100"'
       )
       expect(customContext?.text).not.toContain('tools.slack.upload_file(')
 
@@ -1004,7 +1039,7 @@ describe('Slack display text fallback', () => {
         typeof part.text === 'string' && part.text.includes('# Slack Session Context')
       )
       expect(invalidContext?.text).toContain(
-        'Example (Code Mode): tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"'
+        'upload files with Code Mode: tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"'
       )
     } finally {
       if (previous === undefined) {

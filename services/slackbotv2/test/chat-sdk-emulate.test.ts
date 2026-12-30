@@ -4085,6 +4085,53 @@ describe('slackbotv2', () => {
         })
       })
 
+    it.each(['mention', 'mirror'] as const)('uploads only the terminal reply to the originating thread (%s)', async source => {
+      const id = 'att_' + 'a'.repeat(32)
+      const calls: string[] = []
+      const parent = await postUserMessage('Context')
+      const key = threadKey(parent.ts)
+      codexApi.autoRespond = false
+      bot = createTestBot({ ...enabled, fetch: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input))
+        const path = decodeURIComponent(url.pathname)
+        const auth = new Headers(init?.headers).get('authorization')
+        if (path === `/api/session/${key}/files/${id}`) {
+          calls.push('fetch ' + auth)
+          return new Response('abc')
+        }
+        if (path.endsWith('/files.getUploadURLExternal')) {
+          calls.push('ticket ' + String(init?.body))
+          return Response.json({ ok: true, file_id: 'F12345678', upload_url: 'https://files.slack.com/upload/v1/test' })
+        }
+        if (url.hostname === 'files.slack.com') {
+          calls.push(`bytes ${auth} ${await new Response(init?.body).text()}`)
+          return new Response('ok')
+        }
+        if (path.endsWith('/files.completeUploadExternal')) {
+          const raw = String(init?.body)
+          const body = raw.startsWith('{') ? JSON.parse(raw) : Object.fromEntries(new URLSearchParams(raw))
+          const files = typeof body.files === 'string' ? JSON.parse(body.files) : body.files
+          calls.push(`complete ${body.channel_id} ${body.thread_ts} ${files[0].id}`)
+          return Response.json({ ok: true, files: [{ id: 'F12345678' }] })
+        }
+        if (path === `/api/internal/session/${key}/files/${id}/slack`) {
+          calls.push(`${init?.method} ${auth} ${JSON.parse(String(init?.body)).slack_file_id}`)
+          return Response.json({ ok: true })
+        }
+        return fetch(input, init)
+      } })
+      if (source === 'mirror') expect((await notify(key)).ok).toBe(true)
+      else await sendMessage(`<@${BOT_USER_ID}> file it`, { threadTs: parent.ts })
+      await waitFor(() => codexApi.streamCount === 1)
+      codexApi.emitOutputLines(key, [JSON.stringify({
+        method: 'turn/completed', params: { turn: { status: 'completed',
+          attachments: [{ id, name: 'a.txt', mimetype: 'text/plain', size: 3, alt: 'notes' }] } }
+      })], source === 'mirror' ? executionId : undefined)
+      expect(await bot.drain(3000)).toBe(0)
+      expect(calls).toEqual(['fetch Bearer slackbotv2-api-key', 'ticket filename=a.txt&length=3&alt_txt=notes',
+        'bytes null abc', `complete ${key.split(":")[1]} ${parent.ts} F12345678`, 'POST Bearer slackbotv2-api-key F12345678'])
+    })
+
     it('claims and streams one answer across redeliveries', async () => {
       const state = createMemoryState()
       bot = createTestBot({ ...enabled, state })

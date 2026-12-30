@@ -426,6 +426,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             ],
         )
         .methods(
+            "/api/internal/session/{thread_key}/files/{file_id}/slack",
+            post(thread_images::confirm),
+            [(Method::POST, Capability::SessionsWrite)],
+        )
+        .methods(
             "/api/session/{thread_key}/files",
             get(thread_images::list),
             [(Method::GET, Capability::SessionsRead)],
@@ -1581,7 +1586,7 @@ async fn current_account_grants(state: &AppState, principal: &str) -> Result<Vec
         .map_err(|_| ApiError::Forbidden("account approval unavailable".into()))
 }
 
-fn is_slackbot(caller: &AuthenticatedCaller, key: &ThreadKey) -> bool {
+pub(crate) fn is_slackbot(caller: &AuthenticatedCaller, key: &ThreadKey) -> bool {
     caller.class() == CallerClass::Ingress
         && caller.identity() == "slackbot"
         && key.as_str().starts_with("slack:")

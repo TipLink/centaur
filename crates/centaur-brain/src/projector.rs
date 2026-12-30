@@ -517,8 +517,23 @@ impl Projector {
         }
         match status {
             "completed" => {
+                let files = body["reply_files"].as_array().filter(|a| !a.is_empty());
+                if let Some(files) = files {
+                    base["attachments"] = json!(files);
+                }
                 if let Some(running) = &mut running {
-                    out.lines(running.turn.complete(at_ms));
+                    let mut lines = running.turn.complete(at_ms);
+                    if let Some(files) = files {
+                        for line in &mut lines {
+                            if let Ok(mut notification) = serde_json::from_str::<Value>(line)
+                                && notification["method"] == "turn/completed"
+                            {
+                                notification["params"]["turn"]["attachments"] = json!(files);
+                                *line = notification.to_string();
+                            }
+                        }
+                    }
+                    out.lines(lines);
                 }
                 let mut payload = base;
                 payload["completion_reason"] = json!("turn_completed");

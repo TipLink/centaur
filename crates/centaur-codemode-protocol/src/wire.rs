@@ -8,6 +8,7 @@
 //! |---|---|---|
 //! | `POST /v1/exec` | [`ExecRequest`] | the cell response: `{ok, result?, error?, logs, calls, ms}` |
 //! | `POST /v1/exec/images` | [`ImageCell`] | the cell response with an optional base64 preview |
+//! | `POST /v2/exec` | [`ImageCell`] | cell response with optional preview and reply files |
 //! | `POST /v1/search` | [`SearchRequest`] | `{results, catalog_revision}` |
 //! | `POST /v1/load` | [`LoadRequest`] | `{tool, description, brief}`, or `404` |
 //! | `GET /ambient` | — | [`AmbientResponse`]: `{catalog_revision, ambient, truncated}` |
@@ -26,6 +27,8 @@ pub const EXEC_PATH: &str = "/v1/exec";
 /// Use a separate route so an older executor refuses the entire cell before
 /// running a connector with a missing image (for example, an upload).
 pub const IMAGE_EXEC_PATH: &str = "/v1/exec/images";
+pub const EXEC_V2_PATH: &str = "/v2/exec";
+pub const MAX_ATTACHMENTS: usize = 8;
 pub const SEARCH_PATH: &str = "/v1/search";
 pub const LOAD_PATH: &str = "/v1/load";
 pub const AMBIENT_PATH: &str = "/ambient";
@@ -60,6 +63,24 @@ pub struct ImageCell {
     pub generated_png: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach: Option<Vec<AttachSpec>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AttachSpec {
+    pub path: String,
+    pub alt: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AttachedFile {
+    pub name: String,
+    pub mimetype: String,
+    pub size: u64,
+    pub alt: Option<String>,
+    pub sha256: String,
+    pub data_base64: String,
 }
 
 /// Run one cell.
@@ -97,6 +118,18 @@ pub struct AmbientResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_and_empty_attachments_are_distinct() {
+        let mut cell: ImageCell = serde_json::from_str(r#"{"code":"","cell_id":"c"}"#).unwrap();
+        assert!(cell.attach.is_none());
+        assert!(serde_json::to_value(&cell).unwrap().get("attach").is_none());
+        cell.attach = Some(vec![]);
+        assert_eq!(
+            serde_json::to_value(&cell).unwrap()["attach"],
+            serde_json::json!([])
+        );
+    }
 
     #[test]
     fn hand_target_debug_redacts_token_and_exec_request_skips_none() {

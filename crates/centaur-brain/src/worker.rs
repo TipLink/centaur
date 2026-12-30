@@ -751,7 +751,7 @@ impl Brain {
                 // still wakes the stream.
                 let opened = self.opened.subscribe();
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(open)) => open.page(cursor).await,
+                    Ok(Some(open)) => open.page(&self.code_mode, cursor).await,
                     // No turn yet, so no events. The stream looks again when
                     // a thread opens.
                     Ok(None) => Ok(Page {
@@ -1164,6 +1164,7 @@ impl Brain {
             .subscription
             .as_ref()
             .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
+        let delivery = crate::reply_files::Delivery::new(thread_key, as_of);
         for mut tool in self.code_mode.tools(
             thread_key,
             &turns,
@@ -1172,9 +1173,11 @@ impl Brain {
             bot_credentials,
             execution.as_ref(),
         ) {
-            if images.is_some() {
-                tool.enable_images();
-            }
+            tool.enable_files(
+                nanocode_session_id,
+                images.is_some(),
+                delivery == crate::reply_files::Delivery::Automatic,
+            );
             tools = tools.tool(tool);
         }
         if interactive.accounts
@@ -1217,6 +1220,7 @@ impl Brain {
             as_of,
             bot_credentials,
             questions_enabled,
+            delivery,
         )
         .into();
         // Nanocode installs native defaults for missing Codex/Claude harnesses.
@@ -1261,6 +1265,8 @@ impl Brain {
         }
         let runtime = builder.build_async().await?;
         let host = Arc::new(Host {
+            code_mode: self.code_mode.clone(),
+            thread_key: thread_key.to_owned(),
             log: Arc::clone(&log),
             questions: questions.clone(),
             wake,
@@ -1986,7 +1992,7 @@ impl Thread {
         Ok(())
     }
 
-    async fn page(&self, cursor: PageCursor) -> Result<Page, String> {
+    async fn page(&self, code_mode: &CodeMode, cursor: PageCursor) -> Result<Page, String> {
         let after = match cursor {
             PageCursor::After(seq) => seq,
             PageCursor::Resume(id) => {
@@ -2012,7 +2018,7 @@ impl Thread {
             .map(|event| event.expanded(&self.session_id))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
-        project_inputs(&self.log, &mut events)
+        project_inputs(&self.log, &mut events, Some((code_mode, &self.thread_key)))
             .await
             .map_err(|error| error.to_string())?;
         Ok(Page {
@@ -2135,6 +2141,8 @@ impl Thread {
 /// Flushes the session log and wakes event streams up to the highest committed
 /// sequence number, then forwards telemetry and activity-summary inputs.
 struct Host {
+    code_mode: Arc<codemode::CodeMode>,
+    thread_key: String,
     log: Arc<SessionLog<dyn Sql>>,
     questions: user_input::Questions,
     /// The highest committed seq.
@@ -2166,24 +2174,42 @@ impl InboxHost for Host {
                     if let Ok(expanded) = event.expanded(&self.session_id)
                         && let Ok(body) = serde_json::from_str::<Value>(expanded.event.get())
                         && body["type"] == "result"
+                        && body["source"] != "subagent"
                         && !(body["status"] == "cancelled" && body["steered"] == true)
                         && let Some(request_id) = expanded
                             .request_id
                             .as_deref()
                             .or_else(|| body["request_id"].as_str())
-                        && let Err(error) = self
+                    {
+                        if let Some(pool) = self.code_mode.reply_pool.clone() {
+                            let thread = self.thread_key.clone();
+                            let execution = request_id.to_owned();
+                            let success =
+                                body["status"] == "completed" && crate::reply_files::enabled();
+                            self.code_mode
+                                .runtime
+                                .spawn(async move {
+                                    crate::reply_files::finish(&pool, &thread, &execution, success)
+                                        .await
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if let Err(error) = self
                             .questions
                             .cancel_turn(
                                 request_id,
                                 "the turn ended before the question was answered",
                             )
                             .await
-                    {
-                        warn!(
-                            %error,
-                            execution_id = request_id,
-                            "could not close terminal turn's questions"
-                        );
+                        {
+                            warn!(
+                                %error,
+                                execution_id = request_id,
+                                "could not close terminal turn's questions"
+                            );
+                        }
                     }
                 }
                 self.wake.send_if_modified(|latest| {
@@ -2585,15 +2611,32 @@ async fn replay_boundary(log: &ThreadLog, id: u64, durable: u64) -> Result<u64, 
     Ok(0)
 }
 
-/// Read only the public input, in one scoped lookup per page containing
-/// submissions. SessionLog::turn would also fetch prompts and results, once
-/// per turn. Match both keys and the first sequence before projecting.
-async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(), Error> {
+/// Read public inputs and reply descriptors in one scoped lookup per page.
+/// SessionLog::turn would also fetch prompts and results, once per turn.
+/// Match both keys and the submission sequence before projecting.
+/// With `replies`, completed turns on the page publish leftover drafts first.
+async fn project_inputs(
+    log: &ThreadLog,
+    events: &mut [LoggedEvent],
+    replies: Option<(&CodeMode, &str)>,
+) -> Result<(), Error> {
     let mut queued = HashMap::new();
+    let mut completed = HashMap::new();
     for event in events {
         // Only decode potential lifecycle entries. Agent output can also
         // contain the word "queued", including inside tool results.
         let raw = event.event.get();
+        if raw.contains("\"result\"") {
+            let body: Value = serde_json::from_str(raw)?;
+            if body["type"] == "result"
+                && body["status"] == "completed"
+                && body["source"] != "subagent"
+                && let Some(id) = event.request_id.as_deref()
+            {
+                completed.insert(id, &mut event.event);
+                continue;
+            }
+        }
         if raw.contains("\"queued\"") && serde_json::from_str::<Value>(raw)?["type"] == "queued" {
             let id = event
                 .request_id
@@ -2602,15 +2645,27 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
             queued.insert(id, (event.seq, &mut event.event));
         }
     }
-    if queued.is_empty() {
+    if queued.is_empty() && completed.is_empty() {
         return Ok(());
     }
-    let ids = serde_json::to_string(&queued.keys().collect::<Vec<_>>())?;
+    if !completed.is_empty()
+        && crate::reply_files::enabled()
+        && let Some((code_mode, thread)) = replies
+        && let Some(pool) = code_mode.reply_pool.clone()
+    {
+        let thread = thread.to_owned();
+        let ids: Vec<String> = completed.keys().map(|id| (*id).to_owned()).collect();
+        code_mode
+            .runtime
+            .spawn(async move { crate::reply_files::finish_completed(&pool, &thread, &ids).await })
+            .await??;
+    }
+    let ids = serde_json::to_string(&queued.keys().chain(completed.keys()).collect::<Vec<_>>())?;
     let select = SqlStatement {
         sql: log.host().dialect().pick(&[
-            "SELECT request_id, CAST(first_seq AS TEXT), json_extract(metadata, '$.public_input')
+            "SELECT request_id, CAST(first_seq AS TEXT), json_extract(metadata, '$.public_input'), json_extract(metadata,'$.reply_files')
              FROM log_turns WHERE scope = ?1 AND request_id IN (SELECT value FROM json_each(?2))",
-            "SELECT request_id, first_seq::text, (metadata::json -> 'public_input')::text
+            "SELECT request_id, first_seq::text, (metadata::json -> 'public_input')::text, (metadata::json -> 'reply_files')::text
              FROM log_turns WHERE scope = $1::text AND request_id IN
              (SELECT json_array_elements_text($2::text::json))",
         ]),
@@ -2621,9 +2676,21 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
         .run(SqlAccess::Read, "read queued user messages", &[select])
         .await?;
     for row in &rows[0] {
-        let [Some(id), Some(seq), message] = row.as_slice() else {
+        let [Some(id), Some(seq), message, files] = row.as_slice() else {
             return Err("invalid queued user message row".into());
         };
+        if let Some(event) = completed.remove(id.as_str()) {
+            if let Some(files) = files
+                && crate::reply_files::enabled()
+            {
+                let mut body: Value = serde_json::from_str(event.get())?;
+                body["reply_files"] = serde_json::from_str(files)?;
+                *event = to_raw_value(&body)?;
+            }
+            if !queued.contains_key(id.as_str()) {
+                continue;
+            }
+        }
         let Some((first, body)) = queued.remove(id.as_str()) else {
             return Err("unexpected queued user message".into());
         };
@@ -4107,7 +4174,7 @@ mod tests {
                     log.page(after, PAGE_LIMIT).await.unwrap()
                 };
                 pages += 1;
-                project_inputs(log, &mut page.events).await.unwrap();
+                project_inputs(log, &mut page.events, None).await.unwrap();
                 for item in page.events {
                     let item = item.expanded(log.scope()).unwrap();
                     events.extend(projector.project(&Entry {
@@ -4332,8 +4399,8 @@ mod tests {
             let mut events = log.page(0, PAGE_LIMIT).await.unwrap().events;
             let mut wrong = events[1].clone();
             wrong.seq += 1;
-            assert!(project_inputs(&log, &mut [wrong]).await.is_err());
-            project_inputs(&log, &mut events).await.unwrap();
+            assert!(project_inputs(&log, &mut [wrong], None).await.is_err());
+            project_inputs(&log, &mut events, None).await.unwrap();
             let bodies: Vec<Value> = events
                 .iter()
                 .map(|e| serde_json::from_str(e.event.get()).unwrap())
@@ -4889,7 +4956,10 @@ mod tests {
                 thread.log.turn("first").await.unwrap().unwrap().state,
                 TurnState::Completed
             );
-            let page = thread.page(PageCursor::After(0)).await.unwrap();
+            let page = thread
+                .page(&brain.code_mode, PageCursor::After(0))
+                .await
+                .unwrap();
             let mut withdrawn = false;
             for event in page
                 .events

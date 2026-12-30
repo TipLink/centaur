@@ -630,7 +630,7 @@ impl Journal {
                 "UPDATE log_turns SET metadata = ?3 \
                  WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
                  RETURNING request_id",
-                "UPDATE log_turns SET metadata = $3::text \
+                "UPDATE log_turns SET metadata = (metadata::jsonb || ($3::text::jsonb - 'reply_files'))::text \
                  WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
                  RETURNING request_id",
             ]),

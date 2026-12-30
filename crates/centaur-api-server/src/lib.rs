@@ -839,6 +839,15 @@ mod tests {
         assert_eq!(by_key(&keys[2])["preview"], "hello <@U12345678>");
         assert!(!found.to_string().contains("PRIVATE"));
         assert!(!brain.to_string().contains("PRIVATE"));
+        sqlx::query(r#"UPDATE nanocode.log_turns SET result='{"ok":{"message":""}}',
+            metadata='{"reply_files":[{"id":"att_0123456789abcdef0123456789abcdef","name":"a.csv","size":3,"mimetype":"text/csv"}]}'
+            WHERE request_id='done'"#).execute(db).await.unwrap();
+        let file_only = history_for(nano).await;
+        assert_eq!(file_only["messages"][1]["text"], "");
+        assert_eq!(file_only["messages"][1]["attachments"][0]["name"], "a.csv");
+        assert!(file_only["messages"][0].get("attachments").is_none());
+        sqlx::query(r#"UPDATE nanocode.log_turns SET result='{"ok":{"message":"Brain answer"}}' WHERE request_id='done'"#)
+            .execute(db).await.unwrap();
         // Both turns get the Slack surface note. Only slackbotv2 appended
         // "hello" before executing. The direct API turn still needs a row.
         sqlx::raw_sql(r#"

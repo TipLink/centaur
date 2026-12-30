@@ -1,3 +1,4 @@
+import { deliverReplyFiles } from './reply-files'
 import { delegatedMirror, mirrorAllowed, mirrorReceipt, postMirrorHeader } from './delegated-mirror'
 import { admitSlackThread } from './thread-admission'
 import { complianceActorAllowed } from './channel-user-policy'
@@ -3774,6 +3775,13 @@ async function renderFallbackFinalAnswer(
       outcome = 'superseded'
       return { lastEventId }
     }
+    if (fallback.attachments?.length) {
+      if (!replacement) await deliverReplyFiles(options, thread.id, fallback.attachments)
+      if (!fallback.text()) {
+        outcome = 'complete'
+        return { lastEventId }
+      }
+    }
     const capturedText = fallback.text()
     if (!capturedText && !fallback.isInterrupted()) {
       outcome = 'empty'
@@ -4877,6 +4885,7 @@ class SlackRenderFallback {
   private markdownText = ''
   private terminalText = ''
   private interrupted = false
+  attachments?: Extract<RendererEvent, { type: 'renderer.done' }>['attachments']
 
   async *collectSource(
     stream: AsyncIterable<SlackbotV2RendererSource>
@@ -4905,7 +4914,7 @@ class SlackRenderFallback {
 
   /** The text to post; empty when a stop ended the turn before any answer. */
   textOrDefault(): string {
-    return this.text() || (this.interrupted ? '' : EMPTY_FINAL_ANSWER_TEXT)
+    return this.text() || (this.interrupted || this.attachments?.length ? '' : EMPTY_FINAL_ANSWER_TEXT)
   }
 
   isInterrupted(): boolean {
@@ -4922,7 +4931,10 @@ class SlackRenderFallback {
     return {
       ...rendererOptions,
       onRendererEvent: async (event: RendererEvent) => {
-        if (event.type === 'renderer.done' && event.interrupted) this.interrupted = true
+        if (event.type === 'renderer.done') {
+          if (event.interrupted) this.interrupted = true
+          this.attachments = event.attachments
+        }
         await rendererOptions.onRendererEvent?.(event)
       }
     }
@@ -6073,6 +6085,9 @@ function rendererOptions(
     silentInterrupt: true,
     ...(options.activitySummaryStatusEnabled ? { summarizedTasks: true } : {}),
     async onRendererEvent(event: RendererEvent) {
+      if (event.type === 'renderer.done' && event.attachments?.length) {
+        await deliverReplyFiles(options, thread.id, event.attachments)
+      }
       await mapper?.onRendererEvent?.(event)
       if (event.type === 'renderer.title.update') {
         await setAssistantTitle(thread, event.title, options)

@@ -22,6 +22,14 @@ export type RendererSessionOpenInput = {
   metadata?: Record<string, unknown>
 }
 
+export type ReplyAttachment = {
+  id: string
+  name: string
+  mimetype: string
+  size: number
+  alt?: string
+}
+
 export type RendererEvent =
   | {
       type: 'renderer.session.open'
@@ -56,6 +64,7 @@ export type RendererEvent =
     }
   | {
       type: 'renderer.done'
+      attachments?: ReplyAttachment[]
       answerMarkdown?: string
       error?: string
       /** The execution was stopped before it finished. */
