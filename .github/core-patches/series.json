@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "dc2d3314cd111ac8d75375f863be71dec02fc579",
+  "result_tree": "271fb6a4fe07fab8fe71b9ef0b4650ce7873fc5e",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -562,7 +562,7 @@
     },
     {
       "file": "0141-codemode-timing-guidance-and-catalog-budget.patch",
-      "sha256": "a3a1aabebb7c7cd774176ec029047a24c2f963082a04bc2f42960c111cbb9c2c"
+      "sha256": "0286ccdd57b07431466155cd6c2eb0ff189727fdd7232c0731260f2011ce9b4c"
     }
   ]
 }

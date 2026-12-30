@@ -320,7 +320,7 @@ pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
             }
         });
     let response: ExecOutcome = serde_json::from_value(body)?;
-    let timing = format_slow_cell_timing(response.ms, &response.calls);
+    let timing = format_slow_cell_timing(&response.ms, &response.calls);
     if response.ok {
         let mut raw = match response.result.as_ref() {
             Some(result) => serde_json::to_string_pretty(result)?,
@@ -379,14 +379,15 @@ pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
     Ok(Rendered::error(text))
 }
 
-fn format_slow_cell_timing(ms: Option<u64>, calls: &[ExecCall]) -> Option<String> {
-    let ms = ms.filter(|&ms| ms >= SLOW_CELL_THRESHOLD_MS)?;
+fn format_slow_cell_timing(ms: &Value, calls: &Value) -> Option<String> {
+    let ms = ms.as_u64().filter(|&ms| ms >= SLOW_CELL_THRESHOLD_MS)?;
     let cell_s = ms as f64 / 1000.0;
+    let calls = calls.as_array().map_or(&[][..], Vec::as_slice);
     let noun = if calls.len() == 1 { "call" } else { "calls" };
     if calls.is_empty() {
         return Some(format!("[cell ran {cell_s:.1}s; 0 connector calls]"));
     }
-    match calls.iter().filter_map(|call| call.ms).max() {
+    match calls.iter().filter_map(|call| call["ms"].as_u64()).max() {
         Some(longest_ms) => {
             let longest_s = longest_ms as f64 / 1000.0;
             Some(format!(
@@ -424,16 +425,11 @@ struct ExecOutcome {
     error: Option<ExecFailure>,
     #[serde(default)]
     logs: Vec<String>,
+    // Timing only. An unexpected shape must not turn a result into an error.
     #[serde(default)]
-    calls: Vec<ExecCall>,
+    calls: Value,
     #[serde(default)]
-    ms: Option<u64>,
-}
-
-#[derive(Default, serde::Deserialize)]
-struct ExecCall {
-    #[serde(default)]
-    ms: Option<u64>,
+    ms: Value,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -654,6 +650,16 @@ mod tests {
             slow_with_logs.text,
             "42\n\nlogs:\nfirst line\n[cell ran 10.0s; 1 connector call, longest 0.5s including queue and JS time]"
         );
+
+        for (calls, ms) in [
+            (json!(1), json!(3)),
+            (json!([{"ms": -1}, 7]), json!("slow")),
+        ] {
+            let odd = render_exec(json!({"ok": true, "result": 42, "calls": calls, "ms": ms}));
+            let odd = odd.unwrap();
+            assert!(!odd.is_error);
+            assert_eq!(odd.text, "42");
+        }
 
         let slow_zero_calls = render_exec(json!({
             "ok": false,

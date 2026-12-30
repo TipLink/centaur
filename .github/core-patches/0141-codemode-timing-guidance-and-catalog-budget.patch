@@ -24,7 +24,7 @@ index 5c465bde..d4e13905 100644
          let lease: Lease = serde_json::from_value(lease_json("prn_a")).unwrap();
          let text = checkout_text(&lease);
 diff --git a/crates/centaur-codemode-protocol/src/tools.rs b/crates/centaur-codemode-protocol/src/tools.rs
-index 039db3fa..fe15769f 100644
+index 039db3fa..0f0136e7 100644
 --- a/crates/centaur-codemode-protocol/src/tools.rs
 +++ b/crates/centaur-codemode-protocol/src/tools.rs
 @@ -30,7 +30,9 @@ pub const INSTRUCTIONS: &str = concat!(
@@ -67,7 +67,7 @@ index 039db3fa..fe15769f 100644
              }
          });
      let response: ExecOutcome = serde_json::from_value(body)?;
-+    let timing = format_slow_cell_timing(response.ms, &response.calls);
++    let timing = format_slow_cell_timing(&response.ms, &response.calls);
      if response.ok {
          let mut raw = match response.result.as_ref() {
              Some(result) => serde_json::to_string_pretty(result)?,
@@ -79,7 +79,7 @@ index 039db3fa..fe15769f 100644
          // Try compact JSON before losing evidence to indentation. Bound the
          // second encoding by the space left after logs. On overflow, preserve
          // the original rendering for the normal truncation notice.
-@@ -366,17 +374,47 @@ pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
+@@ -366,17 +374,48 @@ pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
      {
          raw.push_str(&format!("\n\n{extra}"));
      }
@@ -91,14 +91,15 @@ index 039db3fa..fe15769f 100644
  
 -fn append_logs(text: &mut String, logs: &[String]) {
 -    if logs.is_empty() {
-+fn format_slow_cell_timing(ms: Option<u64>, calls: &[ExecCall]) -> Option<String> {
-+    let ms = ms.filter(|&ms| ms >= SLOW_CELL_THRESHOLD_MS)?;
++fn format_slow_cell_timing(ms: &Value, calls: &Value) -> Option<String> {
++    let ms = ms.as_u64().filter(|&ms| ms >= SLOW_CELL_THRESHOLD_MS)?;
 +    let cell_s = ms as f64 / 1000.0;
++    let calls = calls.as_array().map_or(&[][..], Vec::as_slice);
 +    let noun = if calls.len() == 1 { "call" } else { "calls" };
 +    if calls.is_empty() {
 +        return Some(format!("[cell ran {cell_s:.1}s; 0 connector calls]"));
 +    }
-+    match calls.iter().filter_map(|call| call.ms).max() {
++    match calls.iter().filter_map(|call| call["ms"].as_u64()).max() {
 +        Some(longest_ms) => {
 +            let longest_s = longest_ms as f64 / 1000.0;
 +            Some(format!(
@@ -131,24 +132,19 @@ index 039db3fa..fe15769f 100644
  }
  
  #[derive(serde::Deserialize)]
-@@ -386,6 +424,16 @@ struct ExecOutcome {
+@@ -386,6 +425,11 @@ struct ExecOutcome {
      error: Option<ExecFailure>,
      #[serde(default)]
      logs: Vec<String>,
++    // Timing only. An unexpected shape must not turn a result into an error.
 +    #[serde(default)]
-+    calls: Vec<ExecCall>,
++    calls: Value,
 +    #[serde(default)]
-+    ms: Option<u64>,
-+}
-+
-+#[derive(Default, serde::Deserialize)]
-+struct ExecCall {
-+    #[serde(default)]
-+    ms: Option<u64>,
++    ms: Value,
  }
  
  #[derive(Default, serde::Deserialize)]
-@@ -475,7 +523,7 @@ mod tests {
+@@ -475,7 +519,7 @@ mod tests {
          let rows = vec![json!({"id": "9007199254740993", "minutes": null}); 800];
          let result = json!({"rows": rows, "padding": ""});
          let mut compact = serde_json::to_string(&result).unwrap();
@@ -157,7 +153,7 @@ index 039db3fa..fe15769f 100644
          let pad = budget.checked_sub(compact.len()).unwrap();
          for delta in [0, 1] {
              let result = json!({"rows": rows, "padding": "a".repeat(pad + delta)});
-@@ -554,4 +602,80 @@ mod tests {
+@@ -554,4 +598,90 @@ mod tests {
                  .starts_with("Warning: truncated output (original token count: ")
          );
      }
@@ -213,6 +209,16 @@ index 039db3fa..fe15769f 100644
 +            slow_with_logs.text,
 +            "42\n\nlogs:\nfirst line\n[cell ran 10.0s; 1 connector call, longest 0.5s including queue and JS time]"
 +        );
++
++        for (calls, ms) in [
++            (json!(1), json!(3)),
++            (json!([{"ms": -1}, 7]), json!("slow")),
++        ] {
++            let odd = render_exec(json!({"ok": true, "result": 42, "calls": calls, "ms": ms}));
++            let odd = odd.unwrap();
++            assert!(!odd.is_error);
++            assert_eq!(odd.text, "42");
++        }
 +
 +        let slow_zero_calls = render_exec(json!({
 +            "ok": false,
