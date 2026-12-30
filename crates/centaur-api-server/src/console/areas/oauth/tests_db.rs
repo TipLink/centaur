@@ -39,7 +39,7 @@ const AR_SALT: &str = "oauth-area-test-encryption-salt";
 
 static ENV: Once = Once::new();
 
-fn init_env() {
+pub(super) fn init_env() {
     ENV.call_once(|| {
         // SAFETY: this runs once, before any test in this module reads these
         // variables, and every value is stable for the process lifetime.
@@ -106,7 +106,7 @@ impl Fixture {
     }
 }
 
-async fn insert_user(pool: &PgPool, email: &str, admin: bool) -> i64 {
+pub(super) async fn insert_user(pool: &PgPool, email: &str, admin: bool) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO users (email, admin, status, created_at, updated_at) \
          VALUES ($1, $2, 'active', now(), now()) RETURNING id",
@@ -132,7 +132,7 @@ async fn insert_api_key(pool: &PgPool, user_id: i64, token: &str, name: &str) {
     .unwrap();
 }
 
-async fn insert_app(
+pub(super) async fn insert_app(
     pool: &PgPool,
     slug: &str,
     provider: &str,

@@ -522,6 +522,25 @@ fn display_name(identity: &Identity) -> String {
         .unwrap_or_else(|| identity.subject.clone())
 }
 
+/// Drafts only. The Google scope also permits sending, and these rules reach
+/// the owner's ordinary turns as soon as consent commits. The send route is
+/// added for one approved call by `approved_account_config`.
+fn gmail_draft_rules() -> Vec<WrappingRule> {
+    let rule = |method: &str, paths: &[&str]| WrappingRule {
+        host: "gmail.mtls.googleapis.com".to_owned(),
+        http_methods: vec![method.to_owned()],
+        paths: paths
+            .iter()
+            .map(|path| format!("/gmail/v1/users/me/{path}"))
+            .collect(),
+    };
+    vec![
+        rule("GET", &["profile", "drafts", "drafts/*"]),
+        rule("POST", &["drafts"]),
+        rule("PUT", &["drafts/*"]),
+    ]
+}
+
 async fn upsert_credential(
     pool: &sqlx::PgPool,
     app: &DbOauthApp,
@@ -639,6 +658,8 @@ async fn upsert_credential(
     let (inject, replace) = provider.wrapping_secret_config();
     let rules = if payload.slack.is_some() {
         personal_slack::rules()
+    } else if app.provider == "google" && app.slug == "google-gmail-drafts" {
+        gmail_draft_rules()
     } else {
         provider.credential_request_rules().unwrap_or_else(|| {
             provider
@@ -1278,6 +1299,178 @@ mod tests {
         assert_eq!(
             params.get("resource").map(String::as_str),
             Some("https://api.example.test/mcp")
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_drafts_consent_never_grants_sending_to_ordinary_turns() {
+        use super::super::tests_db::{init_env, insert_app, insert_user};
+        use centaur_console_db::{
+            SecretValues, Subject, account_grants, approved_account_config,
+            areas::oauth::find_oauth_app_by_slug, build_config,
+        };
+
+        init_env();
+        if crate::console::tests_db::test_pool().await.is_none() {
+            return;
+        }
+        let pool = crate::delegation_tests::private_console(
+            &std::env::var("CONSOLE_DB_TEST_DATABASE_URL").unwrap(),
+            &uuid::Uuid::new_v4(),
+        )
+        .await;
+        insert_user(&pool, "admin@example.test", true).await;
+        let owner = insert_user(&pool, "person@example.test", false).await;
+        let principal: i64 = sqlx::query_scalar(
+            "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
+             VALUES ('user',$1,$1,now(),now()) RETURNING id",
+        )
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let user = find_console_user(&pool, owner).await.unwrap().unwrap();
+        let scope = "https://www.googleapis.com/auth/gmail.compose".to_owned();
+        for slug in ["google-gmail-drafts", "google-other"] {
+            insert_app(
+                &pool,
+                slug,
+                "google",
+                false,
+                true,
+                std::slice::from_ref(&scope),
+                &Map::new(),
+            )
+            .await;
+        }
+        let connect = async |slug: &str, subject: &str, email: &str| {
+            let app = find_oauth_app_by_slug(&pool, slug).await.unwrap().unwrap();
+            let provider = Provider::from_app(&app).unwrap();
+            let payload = StatePayload {
+                app: slug.to_owned(),
+                scopes: vec![scope.clone()],
+                nonce: "n".to_owned(),
+                user_id: owner,
+                config: "digest".to_owned(),
+                slack: None,
+                expires_at: unix_now() + 60,
+            };
+            let result = CodeExchangeResult {
+                access_token: "synthetic-access".to_owned(),
+                refresh_token: Some("synthetic-refresh".to_owned()),
+                expires_in: Some(3600),
+                scope: Some(json!(scope)),
+                id_token: None,
+                response: json!({}),
+            };
+            let identity = Identity {
+                subject: subject.to_owned(),
+                email: Some(email.to_owned()),
+                name: None,
+                labels: Map::new(),
+                team_id: None,
+            };
+            upsert_credential(&pool, &app, &provider, &user, &payload, &result, &identity)
+                .await
+                .ok()
+                .expect("consent is stored")
+        };
+        let ordinary_rules = async || {
+            let subject = Subject {
+                principal_id: principal,
+                principal: None,
+                console_user_id: Some(owner),
+                console_user_email: None,
+                slack_history_channel_ids: &json!([]),
+                proxy_labels: &json!({}),
+            };
+            build_config(&pool, SecretValues::Redacted, &subject, None, None)
+                .await
+                .unwrap()
+                .secrets
+                .iter()
+                .map(|secret| secret["rules"].clone())
+                .collect::<Vec<_>>()
+        };
+        let host = "gmail.mtls.googleapis.com";
+        let drafts = json!([
+            {"host": host, "methods": ["GET"], "paths": [
+                "/gmail/v1/users/me/profile",
+                "/gmail/v1/users/me/drafts",
+                "/gmail/v1/users/me/drafts/*",
+            ]},
+            {"host": host, "methods": ["POST"], "paths": ["/gmail/v1/users/me/drafts"]},
+            {"host": host, "methods": ["PUT"], "paths": ["/gmail/v1/users/me/drafts/*"]},
+        ]);
+
+        let app = "google-gmail-drafts";
+        let first = connect(app, "subject-1", "person@example.test").await;
+        assert_eq!(ordinary_rules().await, vec![drafts.clone()]);
+
+        // Only the approved call gains the send route.
+        let accounts = account_grants(&pool, principal).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        let binding = accounts[0]["binding"].as_str().unwrap();
+        let approved = approved_account_config(&pool, SecretValues::Redacted, principal, binding)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut with_send = drafts.as_array().unwrap().clone();
+        with_send.push(json!({"host": host, "methods": ["POST"], "paths": [
+            "/gmail/v1/users/me/messages/send",
+            "/gmail/v1/users/me/drafts/send",
+        ]}));
+        assert_eq!(approved["rules"], Value::Array(with_send));
+
+        // Reconnecting keeps the wrapper, including a rule an operator reviewed.
+        sqlx::query(
+            "UPDATE request_rules SET paths = paths || '[\"/gmail/v1/users/person@example.test/messages\"]'
+             WHERE http_methods = '[\"GET\"]'::jsonb",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reviewed = ordinary_rules().await;
+        assert_ne!(reviewed, vec![drafts.clone()]);
+        assert_eq!(
+            connect(app, "subject-1", "person@example.test").await,
+            first
+        );
+        assert_eq!(ordinary_rules().await, reviewed);
+
+        // A different Google account is a new credential and starts narrow too.
+        let second = connect(app, "subject-2", "someone.else@example.test").await;
+        assert_ne!(second, first);
+        let rules_of = async |credential: i64| -> Vec<(String, Value, Value)> {
+            sqlx::query_as(
+                "SELECT r.host, r.http_methods, r.paths FROM request_rules r
+                 JOIN static_secrets s ON s.id = r.static_secret_id
+                 WHERE s.broker_credential_id = $1 ORDER BY r.position",
+            )
+            .bind(credential)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let expected: Vec<_> = drafts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| {
+                (
+                    host.to_owned(),
+                    rule["methods"].clone(),
+                    rule["paths"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(rules_of(second).await, expected);
+
+        // Other Google apps keep the provider's default hosts.
+        let other = connect("google-other", "subject-1", "person@example.test").await;
+        assert_eq!(
+            rules_of(other).await,
+            vec![("*.googleapis.com".to_owned(), json!([]), json!([]))]
         );
     }
 }
