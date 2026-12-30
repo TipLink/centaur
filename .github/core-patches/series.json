@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "271fb6a4fe07fab8fe71b9ef0b4650ce7873fc5e",
+  "result_tree": "1a50a57d4371ae6e6120206eb57366275af03d3b",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -563,6 +563,10 @@
     {
       "file": "0141-codemode-timing-guidance-and-catalog-budget.patch",
       "sha256": "0286ccdd57b07431466155cd6c2eb0ff189727fdd7232c0731260f2011ce9b4c"
+    },
+    {
+      "file": "0142-approved-gmail-group-replies-and-formatting.patch",
+      "sha256": "63bdd3bf67b1128aa05f4b779196af6ee3b28ff49fde6d34c6a275e2b0e58985"
     }
   ]
 }
