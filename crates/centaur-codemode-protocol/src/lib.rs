@@ -17,6 +17,7 @@
 pub const ACCOUNT_CALL_PATH: &str = "/v1/approved-account-call";
 
 pub mod account;
+mod email_html;
 pub mod token;
 pub mod tools;
 pub mod wire;

@@ -1,5 +1,6 @@
 //! Server-owned operations. Neither the endpoint nor the confirmation text
 //! comes from the model. The authenticated account is supplied separately.
+use crate::email_html;
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -28,6 +29,12 @@ pub enum Action {
         /// An earlier unsent draft that this email replaces and uses up.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft_id: Option<String>,
+        /// A send-as address of the connected account, such as a group.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// The Message-ID of the email this one answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
         to: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cc: Vec<String>,
@@ -183,18 +190,26 @@ impl Operation {
                     detail("Subject", subject),
                     detail("Body", body),
                 ]);
-                let raw = raw_message(&format!("To: {to}"), subject, body);
+                let raw = raw_message(&format!("To: {to}"), subject, body, None);
                 (label, method, url, json!({"message":{"raw":raw}}))
             }
             Action::SendEmail {
                 draft_id,
+                from,
+                in_reply_to,
                 to,
                 cc,
                 bcc,
                 subject,
                 body,
             } => {
-                if ![&to].into_iter().chain(&cc).chain(&bcc).all(|a| mailbox(a))
+                if ![&to]
+                    .into_iter()
+                    .chain(&from)
+                    .chain(&cc)
+                    .chain(&bcc)
+                    .all(|a| mailbox(a))
+                    || !in_reply_to.iter().all(|id| message_id(id))
                     || subject
                         .chars()
                         .any(|c| c.is_control() || directional(c) || invisible(c))
@@ -208,6 +223,14 @@ impl Operation {
                     return None;
                 }
                 let mut recipients = format!("To: {to}");
+                if let Some(from) = from {
+                    details = vec![detail("From", &from), detail("Gmail account", account)];
+                    details.push(detail(
+                        "Sender check",
+                        "Gmail may send from your own address if this one is not set up under Send mail as.",
+                    ));
+                    recipients.insert_str(0, &format!("From: {from}\r\n"));
+                }
                 details.push(detail("To", &to));
                 for (label, list) in [("Cc", &cc), ("Bcc", &bcc)] {
                     if !list.is_empty() {
@@ -215,7 +238,12 @@ impl Operation {
                         recipients.push_str(&format!("\r\n{label}: {}", list.join(",\r\n ")));
                     }
                 }
-                let raw = raw_message(&recipients, &subject, &body);
+                if let Some(id) = in_reply_to {
+                    details.push(detail("In reply to", &id));
+                    recipients.push_str(&format!("\r\nIn-Reply-To: {id}\r\nReferences: {id}"));
+                }
+                let html = email_html::render(&body);
+                let raw = raw_message(&recipients, &subject, &body, html.as_deref());
                 // The full message travels with the send. An edit to the saved
                 // draft in Gmail can never change what the owner approved.
                 let (url, payload) = if let Some(draft_id) = draft_id {
@@ -238,6 +266,12 @@ impl Operation {
                         json!({"raw":raw}),
                     )
                 };
+                if html.is_some() {
+                    details.push(detail(
+                        "Formatting",
+                        "Bold, lists and links in the body are sent as formatting.",
+                    ));
+                }
                 details.extend([detail("Subject", &subject), detail("Body", &body)]);
                 ("Send email", "POST", url, payload)
             }
@@ -368,17 +402,30 @@ impl Operation {
     }
 }
 
-fn raw_message(recipients: &str, subject: &str, body: &str) -> String {
+fn raw_message(headers: &str, subject: &str, body: &str, html: Option<&str>) -> String {
     let subject = subject_header(subject);
-    let encoded = STANDARD.encode(body.as_bytes());
-    let body = encoded
-        .as_bytes()
-        .chunks(76)
-        .map(|line| std::str::from_utf8(line).unwrap())
-        .collect::<Vec<_>>()
-        .join("\r\n");
+    let part = |kind: &str, text: &str| {
+        let encoded = STANDARD.encode(text);
+        let lines = encoded.as_bytes().chunks(76);
+        let lines = lines.map(|line| std::str::from_utf8(line).unwrap());
+        format!(
+            "Content-Type: text/{kind}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            lines.collect::<Vec<_>>().join("\r\n")
+        )
+    };
+    let plain = part("plain", body);
+    // Base64 never contains "=_", so no part can end early.
+    let content = html.map_or_else(
+        || plain.clone(),
+        |html| {
+            format!(
+                "Content-Type: multipart/alternative; boundary=\"=_body\"\r\n\r\n--=_body\r\n{plain}\r\n--=_body\r\n{}\r\n--=_body--\r\n",
+                part("html", html)
+            )
+        },
+    );
     URL_SAFE_NO_PAD.encode(format!(
-        "{recipients}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}"
+        "{headers}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n{content}"
     ))
 }
 
@@ -396,6 +443,21 @@ fn subject_header(mut text: &str) -> String {
 
 fn detail(label: &str, value: &str) -> Value {
     json!({"label":label,"value":value})
+}
+/// A bare Message-ID, short enough for one header line.
+fn message_id(id: &str) -> bool {
+    let inner = id.strip_prefix('<').and_then(|id| id.strip_suffix('>'));
+    id.len() <= 400
+        && inner
+            .and_then(|id| id.split_once('@'))
+            .is_some_and(|(left, right)| {
+                [left, right].iter().all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|c| c.is_ascii_graphic() && !b"<>@".contains(&c))
+                })
+            })
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -500,6 +562,85 @@ mod tests {
         }
     }
     #[test]
+    fn a_send_as_address_is_shown_and_sent() {
+        let grant = json!({"app":"google-gmail-drafts","binding":"bound","email":"me@example.org"});
+        let action =
+            serde_json::from_value(json!({"action":"send_email","from":"group@example.org",
+            "to":"to@example.org","subject":"Hello","body":"Hello"}))
+            .unwrap();
+        let request = Operation::propose(&grant, action).unwrap();
+        let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
+        let op = approved.value();
+        assert_eq!(
+            op["display"]["details"].as_array().unwrap()[..4],
+            [
+                detail("From", "group@example.org"),
+                detail("Gmail account", "me@example.org"),
+                detail(
+                    "Sender check",
+                    "Gmail may send from your own address if this one is not set up under Send mail as."
+                ),
+                detail("To", "to@example.org")
+            ]
+        );
+        let mime = URL_SAFE_NO_PAD
+            .decode(op["payload"]["raw"].as_str().unwrap())
+            .unwrap();
+        assert!(mime.starts_with(b"From: group@example.org\r\nTo: to@example.org\r\nSubject: "));
+        for changed in [json!("other@example.org"), Value::Null] {
+            let mut edited = request.value().clone();
+            edited["action"]["from"] = changed;
+            assert!(Operation::resolve(&edited.to_string(), "bound").is_none());
+        }
+    }
+    #[test]
+    fn a_formatted_reply_is_shown_and_sent() {
+        let grant = json!({"app":"google-gmail-drafts","binding":"bound","email":"me@example.org"});
+        let body = "Hi,\n\n- **One** [form](https://example.org/f)";
+        let action = serde_json::from_value(json!({"action":"send_email","to":"to@example.org",
+            "in_reply_to":"<CA+a=b@mail.example.org>","subject":"Re: Hello","body":body}))
+        .unwrap();
+        let request = Operation::propose(&grant, action).unwrap();
+        let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
+        let op = approved.value();
+        assert_eq!(
+            op["display"]["details"].as_array().unwrap()[1..],
+            [
+                detail("To", "to@example.org"),
+                detail("In reply to", "<CA+a=b@mail.example.org>"),
+                detail(
+                    "Formatting",
+                    "Bold, lists and links in the body are sent as formatting."
+                ),
+                detail("Subject", "Re: Hello"),
+                detail("Body", body),
+            ]
+        );
+        let raw = op["payload"]["raw"].as_str().unwrap();
+        let mime = String::from_utf8(URL_SAFE_NO_PAD.decode(raw).unwrap()).unwrap();
+        assert!(mime.starts_with("To: to@example.org\r\nIn-Reply-To: <CA+a=b@mail.example.org>\r\nReferences: <CA+a=b@mail.example.org>\r\nSubject: "));
+        let parts: Vec<_> = mime.split("--=_body").collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[3], "--\r\n");
+        for (part, kind, text) in [
+            (parts[1], "plain", body.to_owned()),
+            (parts[2], "html", email_html::render(body).unwrap()),
+        ] {
+            let (head, content) = part
+                .trim_matches(['\r', '\n'])
+                .split_once("\r\n\r\n")
+                .unwrap();
+            assert!(head.starts_with(&format!("Content-Type: text/{kind}; charset=UTF-8")));
+            let content = STANDARD.decode(content.replace("\r\n", "")).unwrap();
+            assert_eq!(content, text.as_bytes());
+        }
+        for (key, changed) in [("in_reply_to", Value::Null), ("body", json!("Hi"))] {
+            let mut edited = request.value().clone();
+            edited["action"][key] = changed;
+            assert!(Operation::resolve(&edited.to_string(), "bound").is_none());
+        }
+    }
+    #[test]
     fn sent_email_is_exactly_what_the_owner_sees() {
         let grant =
             json!({"app":"google-gmail-drafts","binding":"bound","email":"from@example.org"});
@@ -555,6 +696,7 @@ mod tests {
             assert_eq!(op["display"]["action"], "Send email");
             assert_eq!(op["display"]["effect"], "write");
             assert_eq!(value("Account"), Some(json!("from@example.org")));
+            assert_eq!(value("From"), None);
             assert_eq!(value("Cc"), Some(json!("a@example.org, b@example.org")));
             assert_eq!(value("Bcc"), Some(json!("hidden@example.org")));
             assert_eq!(value("Body"), Some(input["body"].clone()));
@@ -581,7 +723,12 @@ mod tests {
             ("body", json!(" \n")),
             ("body", json!("a\u{202e}b")),
             ("draft_id", json!("../messages/send")),
-            ("from", json!("other@example.org")),
+            ("from", json!("group@example.org\r\nBcc: x@example.org")),
+            ("from", json!("group@example.org, other@example.org")),
+            ("in_reply_to", json!("a@mail.example.org")),
+            ("in_reply_to", json!("<a@b>\r\nBcc: x@example.org")),
+            ("in_reply_to", json!("<a@b> <c@d>")),
+            ("in_reply_to", json!(format!("<{}@b>", "a".repeat(400)))),
         ] {
             let mut invalid = email.clone();
             invalid[key] = value;
