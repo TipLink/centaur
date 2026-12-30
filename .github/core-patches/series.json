@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "5aa5c6a764ff9f75dcb6d82b8d88def41915d22b",
+  "result_tree": "ca19c840ff24c83e7871f3bf839f9388c44d2859",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -551,6 +551,10 @@
     {
       "file": "0138-approval-review-layout.patch",
       "sha256": "30db92e9e2a7117b3b513d6b59236e8d39c58041cd193acdee04d6d33795bb4c"
+    },
+    {
+      "file": "0139-slack-genui-chart-and-table-resilience.patch",
+      "sha256": "e1ac7bac7f8a84ccea22fabdd36ef06dcf77338a470b6b51ef1b88758dc020fb"
     }
   ]
 }

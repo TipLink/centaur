@@ -137,6 +137,59 @@ describe('buildGenerativeUiCard', () => {
     expect(generativeUiCatalog.componentNames).not.toContain('Button')
     expect(generativeUiCatalog.componentNames).toContain('LinkButton')
   })
+
+  test('defaults missing or blank Chart titles instead of dropping the whole card', () => {
+    const singleSeriesSpec = {
+      root: 'card',
+      elements: {
+        card: {
+          type: 'Card',
+          props: { title: 'Acme monthly volume', subtitle: '2026 · USD' },
+          children: ['chart', 'table', 'note']
+        },
+        chart: {
+          type: 'Chart',
+          props: {
+            chart: {
+              type: 'bar',
+              categories: ['Jan', 'Feb', 'Mar'],
+              series: [{ name: 'Volume ($)', values: [100, 250, 400] }]
+            }
+          },
+          children: []
+        },
+        table: {
+          type: 'Table',
+          props: { headers: ['Month', 'Volume'], rows: [['Jan', '$100'], ['Feb', '$250']] },
+          children: []
+        },
+        note: { type: 'Text', props: { content: 'Synthetic figures.', style: 'muted' }, children: [] }
+      }
+    }
+    const card = buildGenerativeUiCard(JSON.stringify(singleSeriesSpec))
+    expect(card.children.map(child => child.type)).toEqual(['chart', 'table', 'text'])
+    expect((card.children[0] as { title?: string }).title).toBe('Volume ($)')
+
+    const pieSpec = {
+      root: 'card',
+      elements: {
+        card: { type: 'Card', props: { title: 'Revenue share' }, children: ['chart'] },
+        chart: {
+          type: 'Chart',
+          props: {
+            title: '   ',
+            chart: { type: 'pie', segments: [{ label: 'Wire', value: 60 }, { label: 'ACH', value: 40 }] }
+          },
+          children: []
+        }
+      }
+    }
+    const pieCard = buildGenerativeUiCard(JSON.stringify(pieSpec))
+    expect((pieCard.children[0] as { title?: string }).title).toBe('Revenue share')
+
+    const clampedCard = buildGenerativeUiCard(JSON.stringify(pieSpec), { charts: 2, chartTitle: 7 })
+    expect((clampedCard.children[0] as { title?: string }).title).toBe('Revenue')
+  })
 })
 
 describe('generativeUiCatalogPrompt', () => {
@@ -264,6 +317,8 @@ describe('generativeUiTurnNote', () => {
     expect(note).toContain('tables: 1, charts: 2')
     expect(note).toContain('plain text only')
     expect(note).toContain('Field elements MUST be children of a Fields element')
+    expect(note).toContain('standard Markdown pipe tables')
+    expect(note).toContain('Every Chart MUST include a short non-empty "title"')
     expect(note).not.toContain('$bindState')
     expect(generativeUiComponentList()).toStartWith('AVAILABLE COMPONENTS (11):')
     expect(generativeUiTurnNote({ tables: 2 })).toContain('tables: 2.')
