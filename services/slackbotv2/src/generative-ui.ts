@@ -60,6 +60,7 @@ export const generativeUiCatalog = defineCatalog(schema, { components: generativ
 const FENCE_RULES = [
   'Centaur delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.',
   'Use at most one json-render block per answer. Only use a card when the data has a shape a component serves better than prose: row data, a trend, or a few key figures.',
+  'For inline tables outside a card, use standard Markdown pipe tables (| Col | Col |); never use fenced text or ASCII tables.',
   'Do not emit a card when the user asked for plain text only, no interactive blocks or no dashboards.',
   'Buttons that trigger actions are not available. For next steps, use LinkButton with a URL.'
 ]
@@ -128,6 +129,7 @@ function buildGenerativeUiTurnNote(limits: GenerativeUiLimits): string {
     'This Slack surface can render one native card next to your markdown answer.',
     'Use it only when the data has a shape a component serves better than prose: row data (Table), a trend or a share of a whole (Chart), or a few key figures (Fields). Plain answers, questions and code need no card.',
     'Do not use a card when the user asked for plain text only, no interactive blocks or no dashboards.',
+    'For inline tables outside a card, use standard Markdown pipe tables (| Col | Col |); never use fenced text or ASCII tables.',
     'To add a card, put ONE fenced code block tagged json-render anywhere in your final answer. Its body is a single JSON object: {"root": "<key>", "elements": {"<key>": {"type": "<Component>", "props": {...}, "children": ["<key>", ...]}, ...}}. The block is removed from the message and the card is posted right after your prose. Everything outside the fence stays markdown.',
     `An invalid spec is dropped and no card is posted, so validate the JSON before answering. ${limitsRule(limits)} Buttons that trigger actions are not available; use LinkButton with a URL.`,
     '',
@@ -135,6 +137,7 @@ function buildGenerativeUiTurnNote(limits: GenerativeUiLimits): string {
     '',
     'Rules:',
     ...rules.map(rule => `- ${rule}`),
+    '- Every Chart MUST include a short non-empty "title" string (up to 50 characters).',
     '---'
   ].join('\n')
 }
@@ -322,9 +325,66 @@ function asSpec(value: unknown): Spec {
   return record as unknown as Spec
 }
 
+const CHART_FALLBACK_TITLE_MAX = 50
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function trimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed : undefined
+}
+
+function fallbackChartTitle(
+  chartProps: Record<string, unknown>,
+  cardTitle: string | undefined,
+  maxLength: number
+): string {
+  let candidate: string | undefined
+  if (isPlainRecord(chartProps.chart) && Array.isArray(chartProps.chart.series) && chartProps.chart.series.length === 1) {
+    const first = chartProps.chart.series[0]
+    if (isPlainRecord(first)) candidate = trimmedString(first.name)
+  }
+  const title = candidate ?? cardTitle ?? 'Chart'
+  return title.length <= maxLength ? title : title.slice(0, maxLength).trimEnd() || 'Chart'
+}
+
+/**
+ * Fills in a missing or blank Chart.props.title so a valid Card + Chart + Table
+ * is not silently dropped when the model omits a redundant chart title.
+ */
+function normalizeGenerativeUiSpec(spec: Spec, limits: GenerativeUiLimits): Spec {
+  const rootEl = spec.elements[spec.root]
+  const cardTitle = isPlainRecord(rootEl?.props) ? trimmedString(rootEl.props.title) : undefined
+  const maxTitle = Math.max(1, Math.min(CHART_FALLBACK_TITLE_MAX, limits.chartTitle ?? CHART_FALLBACK_TITLE_MAX))
+  let changed = false
+  const elements: Spec['elements'] = {}
+  for (const [key, element] of Object.entries(spec.elements)) {
+    if (
+      element?.type === 'Chart'
+      && isPlainRecord(element.props)
+      && (element.props.title === undefined || element.props.title === null || (typeof element.props.title === 'string' && !element.props.title.trim()))
+    ) {
+      changed = true
+      elements[key] = {
+        ...element,
+        props: {
+          ...element.props,
+          title: fallbackChartTitle(element.props, cardTitle, maxTitle)
+        }
+      }
+    } else {
+      elements[key] = element
+    }
+  }
+  return changed ? { ...spec, elements } : spec
+}
+
 /** Validates a block against the catalog and limits and returns the Chat SDK card. */
 export function buildGenerativeUiCard(block: string, limits: GenerativeUiLimits = DEFAULT_GENERATIVE_UI_LIMITS): CardElement {
-  const spec = parseGenerativeUiSpec(block)
+  const spec = normalizeGenerativeUiSpec(parseGenerativeUiSpec(block), limits)
   try {
     return toCard(spec, { components: generativeUiComponents, limits })
   } catch (error) {
