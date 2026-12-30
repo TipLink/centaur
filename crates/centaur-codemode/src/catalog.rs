@@ -117,10 +117,10 @@ pub struct Catalog {
     pub deployment_policy: Policy,
 }
 
-/// Default byte budget for an ambient TypeScript catalog (~24k tokens), sized so
+/// Default byte budget for an ambient TypeScript catalog (~28k tokens), sized so
 /// curated ~30–35 connector deployments stay in full-signature mode with headroom
 /// while large unrestricted catalogs fall back to a compact index.
-pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 96_000;
+pub const DEFAULT_AMBIENT_MAX_BYTES: usize = 112_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmbientCatalog {
@@ -2036,8 +2036,8 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
     }
 
     #[test]
-    fn default_ambient_max_bytes_is_96kb() {
-        assert_eq!(DEFAULT_AMBIENT_MAX_BYTES, 96_000);
+    fn default_ambient_max_bytes_is_112kb() {
+        assert_eq!(DEFAULT_AMBIENT_MAX_BYTES, 112_000);
     }
 
     #[test]
