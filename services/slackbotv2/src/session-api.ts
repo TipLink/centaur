@@ -213,7 +213,7 @@ export async function fetchWithTimeout(
   })
 }
 
-function sessionApiTimeoutMs(options: SlackbotV2Options): number {
+export function sessionApiTimeoutMs(options: SlackbotV2Options): number {
   return options.sessionApiTimeoutMs ?? DEFAULT_SESSION_API_TIMEOUT_MS
 }
 
@@ -2337,7 +2337,7 @@ function ensureTrailingSlash(value: string): string {
   return value.endsWith('/') ? value : `${value}/`
 }
 
-function apiHeaders(options: SlackbotV2Options, jsonBody = true): HeadersInit {
+export function apiHeaders(options: SlackbotV2Options, jsonBody = true): HeadersInit {
   const apiKey = options.apiKey ?? process.env.SLACKBOT_API_KEY
   return {
     ...(jsonBody ? { 'content-type': 'application/json' } : {}),
@@ -2643,7 +2643,7 @@ function codexInputContent(
   generativeUiNote?: string
 ): JsonValue[] {
   const content: JsonValue[] = []
-  const slackSessionContext = slackUploadSessionContext(message.threadId, message.id)
+  const slackSessionContext = buildSlackSessionContext(message.threadId, message.id)
   if (slackSessionContext) {
     content.push({ type: 'text', text: slackSessionContext })
   }
@@ -2704,14 +2704,14 @@ function slackUploadCodeModeTool(): string {
 
 const SLACK_MESSAGE_TS_PATTERN = /^\d+\.\d+$/
 
-function slackUploadSessionContext(threadId: string, messageId: string): string | undefined {
+function buildSlackSessionContext(threadId: string, messageId: string): string | undefined {
   const destination = slackThreadDestination(threadId)
   if (!destination) return undefined
 
   const lines = [
     '# Slack Session Context',
     '',
-    'API-owned Slack upload destination for this turn:',
+    'Slack conversation for this turn:',
     ...(destination.teamId ? [`- session_context.slack.team_id: ${destination.teamId}`] : []),
     `- session_context.slack.channel_id: ${destination.channelId}`,
     `- session_context.slack.thread_ts: ${destination.threadTs}`,
@@ -2722,15 +2722,15 @@ function slackUploadSessionContext(threadId: string, messageId: string): string 
       : []),
     `- thread_key: ${threadId}`,
     '',
-    'Use these exact IDs for Slack file uploads in this thread.',
-    `Example (Code Mode): ${slackUploadCodeModeTool()}({ channel: "${destination.channelId}", thread_ts: "${destination.threadTs}", path: "<file under the home directory>" })`,
-    'Do not recover this destination with Slack search.',
+    'Use these IDs for thread reads. Do not recover this destination with Slack search.',
+    // Only the native agent has `attach`. The other harnesses still upload by themselves.
+    `Only if centaur_execute has no attach argument, upload files with Code Mode: ${slackUploadCodeModeTool()}({ channel: "${destination.channelId}", thread_ts: "${destination.threadTs}", path: "<file under the home directory>" })`,
     '---'
   ]
   return lines.join('\n')
 }
 
-function slackThreadDestination(threadId: string): SlackThreadDestination | undefined {
+export function slackThreadDestination(threadId: string): SlackThreadDestination | undefined {
   const parts = threadId.split(':')
   if (parts[0] !== 'slack') return undefined
   if (parts.length === 3 && parts[1] && parts[2]) {

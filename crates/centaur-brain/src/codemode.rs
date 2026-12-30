@@ -23,8 +23,9 @@ use centaur_codemode_protocol::{
     token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{
-        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH,
-        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+        AMBIENT_PATH, AmbientResponse, AttachSpec, AttachedFile, EXEC_PATH, EXEC_V2_PATH,
+        ExecRequest, HandTarget, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH,
+        SearchRequest,
     },
 };
 use nanocode::{
@@ -202,6 +203,7 @@ pub struct CodeMode {
     endpoints: Endpoints,
     client: reqwest::Client,
     pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) reply_pool: Option<sqlx::PgPool>,
     pub(crate) account_host: Option<crate::account_calls::Host>,
 }
 
@@ -238,6 +240,7 @@ impl CodeMode {
             endpoints,
             client,
             runtime,
+            reply_pool: None,
             account_host: None,
         })
     }
@@ -311,6 +314,7 @@ impl CodeMode {
                 execution: execution.filter(|_| kind == Kind::Execute).cloned(),
                 spec: kind.spec(credential_selector),
                 images: false,
+                root_session: None,
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
                 hands: hands.clone(),
@@ -332,7 +336,20 @@ impl CodeMode {
         let call_id = call_id.to_owned();
         let task = self.runtime.spawn(async move {
             let _slot = slot;
-            this.call(kind, &turn, &call_id, args).await
+            let requested = kind == Kind::Execute && args.get("attach").is_some();
+            let (mut rendered, metadata) = this.call(kind, &turn, &call_id, args).await;
+            if requested
+                && rendered.is_error
+                && let Some(pool) = &this.reply_pool
+                && crate::reply_files::replace(pool, &turn.thread_key, &turn.request_id, vec![])
+                    .await
+                    .is_err()
+            {
+                rendered
+                    .text
+                    .push_str("\nCould not clear the previous reply attachments.");
+            }
+            (rendered, metadata)
         });
         match AbortOnDrop(task).await {
             Ok(rendered) => rendered,
@@ -470,12 +487,14 @@ impl CodeMode {
                     credentials: ExecuteCredentials,
                     generated_image: Option<String>,
                     preview_image: Option<String>,
+                    attach: Option<Vec<AttachSpec>>,
                 }
                 let Args {
                     code,
                     credentials,
                     generated_image,
                     preview_image,
+                    attach,
                 } = match serde_json::from_value(args) {
                     Ok(args) => args,
                     Err(error) => return (invalid(error), None),
@@ -491,7 +510,10 @@ impl CodeMode {
                     cell_id: call_id.to_owned(),
                     hand,
                 };
-                let path = if generated_image.is_some() || preview_image.is_some() {
+                let requested = attach.as_ref().map(Vec::len);
+                let path = if requested.is_some() {
+                    EXEC_V2_PATH
+                } else if generated_image.is_some() || preview_image.is_some() {
                     IMAGE_EXEC_PATH
                 } else {
                     EXEC_PATH
@@ -500,6 +522,7 @@ impl CodeMode {
                     cell: body,
                     generated_png: generated_image,
                     preview_image,
+                    attach,
                 };
                 let url = format!("{}{path}", self.endpoints.executor_url);
                 match http::post_json(
@@ -513,13 +536,51 @@ impl CodeMode {
                 )
                 .await
                 {
-                    Ok(Reply::Ok(body)) => {
+                    Ok(Reply::Ok(mut body)) => {
                         metadata = operation_metadata(&body);
-                        tools::render_exec(body).unwrap_or_else(|error| {
+                        let attached = requested.map(|_| {
+                            body.get_mut("attached")
+                                .map(Value::take)
+                                .unwrap_or_default()
+                        });
+                        let error = body["attach_error"].as_str().map(str::to_owned);
+                        let mut rendered = tools::render_exec(body).unwrap_or_else(|error| {
                             Rendered::error(format!(
                                 "The executor answered an unreadable cell: {error}"
                             ))
-                        })
+                        });
+                        if !rendered.is_error
+                            && let Some(value) = attached
+                        {
+                            let receipt = match (
+                                serde_json::from_value::<Vec<AttachedFile>>(value),
+                                &self.reply_pool,
+                            ) {
+                                (Ok(files), Some(pool)) if Some(files.len()) == requested => {
+                                    crate::reply_files::replace(
+                                        pool,
+                                        &turn.thread_key,
+                                        &turn.request_id,
+                                        files,
+                                    )
+                                    .await
+                                    .ok()
+                                }
+                                _ => None,
+                            };
+                            if let Some(receipt) = receipt {
+                                rendered.text.push_str(&receipt);
+                            } else {
+                                rendered.is_error = true;
+                                rendered
+                                    .text
+                                    .push_str("\nCell ran. Do not repeat successful actions. ");
+                                rendered.text.push_str(
+                                    error.as_deref().unwrap_or("Could not stage reply files."),
+                                );
+                            }
+                        }
+                        rendered
                     }
                     Ok(reply) => reply.failure("execute"),
                     Err(message) => Rendered::error(message),
@@ -580,6 +641,7 @@ pub struct CentaurTool {
     execution: Option<ExecutionLock>,
     spec: ToolSpec,
     images: bool,
+    root_session: Option<String>,
     thread_key: String,
     log: Arc<dyn Turns>,
     hands: Option<Arc<crate::hands::ThreadHands>>,
@@ -719,10 +781,11 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
 }
 
 impl CentaurTool {
-    pub fn enable_images(&mut self) {
+    pub fn enable_files(&mut self, session: &str, images: bool, files: bool) {
         if self.kind == Kind::Execute {
-            self.images = true;
-            crate::images::extend(&mut self.spec);
+            self.images = images;
+            self.root_session = files.then(|| session.to_owned());
+            crate::images::extend(&mut self.spec, images, files);
         }
     }
 
@@ -798,6 +861,16 @@ impl Tool for CentaurTool {
                     )));
                 }
             };
+            if args.get("attach").is_some()
+                && (self.root_session.as_deref() != Some(context.session_id())
+                    || self.code_mode.reply_pool.is_none()
+                    || running.cancel_requested
+                    || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()))
+            {
+                return Ok(ToolOutput::error(
+                    "Reply attachments are unavailable in this session.",
+                ));
+            }
             let preview = args.get("preview_image").is_some();
             if preview || args.get("generated_image").is_some() {
                 if !self.images || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()) {

@@ -1,0 +1,205 @@
+diff --git a/services/slackbotv2/src/account-approval.ts b/services/slackbotv2/src/account-approval.ts
+index 7d7979eed891c5b4d1e81b60b5732fade63e76d7..b8d80e4aa022d26f3dc3bca42623aa28b289d33b 100644
+--- a/services/slackbotv2/src/account-approval.ts
++++ b/services/slackbotv2/src/account-approval.ts
+@@ -15,8 +15,18 @@ const LOCK_TTL_MS = 120_000
+ const SUBMIT_ACK_TIMEOUT_MS = 2000
+ // Slack's limits for one text section and one modal.
+ const SECTION_TEXT_LIMIT = 3000
++const FIELD_TEXT_LIMIT = 2000
++const SECTION_FIELD_LIMIT = 10
+ const MODAL_BLOCK_LIMIT = 100
+ const MODAL_BYTE_LIMIT = 250_000
++const HEADER_TEXT_LIMIT = 150
++/** The question and the button of the actions we know. Slack allows 24 characters for each. */
++const GMAIL_ACTIONS: Record<string, [title: string, button: string]> = {
++  'Send email': ['Send this email?', 'Send email'],
++  'Create unsent draft': ['Save this draft?', 'Save draft'],
++  'Replace unsent draft': ['Replace this draft?', 'Replace draft'],
++  'Read draft': ['Read this draft?', 'Read draft']
++}
+ const NOT_YOURS = 'Only the person who asked can review this.'
+ const GONE = 'This request is no longer waiting. Nothing was approved here.'
+ 
+@@ -167,7 +177,7 @@ async function submitReview(
+       if (error instanceof SessionApiError && error.status === 409) return notice(GONE)
+       if (error instanceof SessionApiError && error.status === 403) {
+         // Only the owner is given this modal, so their account has changed since.
+-        return notice('Nothing was approved. Your Gmail connection may have changed. Reconnect it and ask again.')
++        return notice('Nothing was approved. Your account connection may have changed. Reconnect it and ask again.')
+       }
+       warn('slackbotv2_account_approval_submit_failed', id, error, options)
+       // The decision may have been recorded before its reply was lost. A
+@@ -220,7 +230,7 @@ async function decide(
+ }
+ 
+ function openCard(id: string): JsonObject {
+-  const text = 'I need approval to use a connected Gmail account. Only the person who asked can review the details.'
++  const text = 'I need approval to use a connected account. Only the person who asked can review the details.'
+   return { mrkdwn: false, text, blocks: [
+     { type: 'section', text: { type: 'plain_text', text } },
+     { type: 'actions', elements: [
+@@ -251,28 +261,23 @@ function modal(title: string, blocks: JsonObject[], extra: JsonObject = {}): Jso
+ }
+ 
+ function notice(text: string): JsonObject {
+-  return modal('Gmail request', [{ type: 'section', text: { type: 'plain_text', text } }])
++  return modal('Approval request', [{ type: 'section', text: { type: 'plain_text', text } }])
+ }
+ 
+ function reviewModal(row: SessionAccountApproval, click: Click): JsonObject {
+   const request = row.request!
+   // The server refuses a plain `allow` for email.
+   const sends = request.service === 'Gmail' && request.action === 'Send email'
+-  const blocks: JsonObject[] = sends ? [] : [{ type: 'section', text: { type: 'plain_text', text: request.action } }]
+-  for (const { label, value } of request.details) {
+-    blocks.push({ type: 'header', text: { type: 'plain_text', text: label, emoji: false } })
+-    // Match code points so a split cannot bisect an emoji, which counts twice.
+-    for (const text of value.match(new RegExp(`.{1,${SECTION_TEXT_LIMIT / 2}}`, 'gsu')) ?? ['(empty)']) {
+-      blocks.push({ type: 'section', text: { type: 'plain_text', text, emoji: false } })
+-    }
+-  }
++  const known = request.service === 'Gmail' ? GMAIL_ACTIONS[request.action] : undefined
++  const blocks: JsonObject[] = known ? [] : [{ type: 'section', text: { type: 'plain_text', text: request.action } }]
++  blocks.push(...detailBlocks(request))
+   blocks.push({ type: 'context', elements: [{
+     type: 'plain_text', text: sends ? 'This sends the email from your Gmail account. It can’t be unsent.'
+-      : 'Everyone in this thread can see the answer.'
++      : `${request.effect === 'write' ? 'This will make a change in your account. ' : ''}Everyone in this thread can see the answer.`
+   }] })
+-  const view = modal(sends ? 'Send this email?' : 'Use your Gmail?', blocks, {
++  const view = modal(known?.[0] ?? `Use your ${request.service}?`, blocks, {
+     callback_id: REVIEW_ACTION,
+-    submit: { type: 'plain_text', text: sends ? 'Send email' : 'Allow' },
++    submit: { type: 'plain_text', text: known?.[1] ?? 'Allow' },
+     private_metadata: JSON.stringify({
+       channel_id: click.place.channel, thread_ts: click.place.threadTs, message_ts: click.card.ts,
+       id: row.approval_id, payload_hash: row.payload_hash, choice: sends ? 'send' : 'allow'
+@@ -284,6 +289,44 @@ function reviewModal(row: SessionAccountApproval, click: Click): JsonObject {
+     : view
+ }
+ 
++/**
++ * The same order as Magnify's approval card: short details as label and value
++ * side by side, then a line, then the text that will be sent or saved. An
++ * email's subject is the heading of its text when it fits in one.
++ * Values are always plain text, so nothing in them can format or link.
++ */
++function detailBlocks(request: NonNullable<SessionAccountApproval['request']>): JsonObject[] {
++  const last = request.details.at(-1)
++  const content = last && (last.label === 'Body' || last.label === 'Message') ? last : undefined
++  const before = content ? request.details.at(-2) : undefined
++  const subject = request.service === 'Gmail' && before?.label === 'Subject'
++    && before.value.trim() && before.value.length <= HEADER_TEXT_LIMIT ? before : undefined
++  const blocks: JsonObject[] = []
++  let fields: JsonObject[] = []
++  for (const detail of request.details.filter(detail => detail !== content && detail !== subject)) {
++    const label = request.service === 'Gmail' && detail.label === 'Account' ? 'From' : detail.label
++    if (detail.value.length > FIELD_TEXT_LIMIT) {
++      blocks.push({ type: 'header', text: { type: 'plain_text', text: label, emoji: false } }, ...textBlocks(detail.value))
++      fields = []
++      continue
++    }
++    if (!fields.length || fields.length === SECTION_FIELD_LIMIT) blocks.push({ type: 'section', fields: fields = [] })
++    fields.push({ type: 'mrkdwn', text: `*${label.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}*` },
++      detail.value ? { type: 'plain_text', text: detail.value, emoji: false } : { type: 'mrkdwn', text: '_Empty_' })
++  }
++  if (content) blocks.push(...(blocks.length ? [{ type: 'divider' }] : []),
++    ...(subject ? [{ type: 'header', text: { type: 'plain_text', text: subject.value, emoji: false } }] : []),
++    ...textBlocks(content.value))
++  return blocks
++}
++
++function textBlocks(value: string): JsonObject[] {
++  if (!value) return [{ type: 'section', text: { type: 'mrkdwn', text: '_Empty_' } }]
++  // Match code points so a split cannot bisect an emoji, which counts twice.
++  return value.match(new RegExp(`.{1,${SECTION_TEXT_LIMIT / 2}}`, 'gsu'))!
++    .map(text => ({ type: 'section', text: { type: 'plain_text', text, emoji: false } }))
++}
++
+ async function updateView(id: string, view: JsonObject, options: SlackbotV2Options): Promise<void> {
+   assertSlackOk('views.update', await slackCall(options, 'views.update', { view_id: id, view }))
+ }
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index c20b0081000b2f8b40f35d22aa5426d5ca537ad4..3a9053dd06d7bfa19a6d60c7a54f526138d738dc 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -469,7 +469,7 @@ export type SessionAccountApproval = {
+   approval_id: string
+   owner_principal?: string
+   status: string
+-  request?: { service: string; action: string; details: { label: string; value: string }[] }
++  request?: { service: string; action: string; effect?: string; details: { label: string; value: string }[] }
+   payload_hash?: string
+ }
+ 
+diff --git a/services/slackbotv2/test/account-approval.test.ts b/services/slackbotv2/test/account-approval.test.ts
+index 41d9787a9da63f706d1c6b1f2949579659c55d7b..4a810c3c36b510c86c97f378298cf1182e0423ec 100644
+--- a/services/slackbotv2/test/account-approval.test.ts
++++ b/services/slackbotv2/test/account-approval.test.ts
+@@ -118,8 +118,9 @@ describe('account approvals in Slack', () => {
+     await h.click('review')
+     const view = h.shown()
+     expect(view.submit).toMatchObject({ text: 'Send email' })
+-    const texts = (view.blocks as { text?: { text: string } }[]).map(block => block.text?.text ?? '')
+-    expect(texts).toContain('customer@example.test')
++    const blocks = view.blocks as { text?: { text: string }; fields?: { text: string }[] }[]
++    const texts = blocks.map(block => block.text?.text ?? '')
++    expect(blocks[0]!.fields!.map(field => field.text)).toEqual(['*To*', 'customer@example.test'])
+     expect(texts.join('')).toContain(long)
+     expect(texts.every(text => text.length <= 3000)).toBe(true)
+ 
+@@ -158,12 +159,48 @@ describe('account approvals in Slack', () => {
+     expect(h.of('chat.update')[0]!.text).toBe('Declined.')
+   })
+ 
+-  test('other Gmail calls use Allow, and an email never does', async () => {
+-    const h = harness({ service: 'Gmail', action: 'Create unsent draft', details: [{ label: 'To', value: 'a@example.test' }] })
++  test('the button says what it does, and only an email sends the send decision', async () => {
++    for (const [service, action, title, button] of [
++      ['Gmail', 'Create unsent draft', 'Save this draft?', 'Save draft'],
++      ['Gmail', 'Replace unsent draft', 'Replace this draft?', 'Replace draft'],
++      ['Gmail', 'Read draft', 'Read this draft?', 'Read draft'],
++      ['Notion', 'Send email', 'Use your Notion?', 'Allow']
++    ] as const) {
++      const h = harness({ service, action, details: [{ label: 'To', value: 'a@example.test' }] })
++      await h.click('review')
++      expect(h.shown()).toMatchObject({ title: { text: title }, submit: { text: button } })
++      expect(JSON.stringify(h.shown().blocks).includes(action)).toBe(service === 'Notion')
++      await h.submit(h.shown())
++      expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'allow' } })
++    }
++  })
++
++  test('a subject too long for a heading keeps its label and is never cut', async () => {
++    const subject = 's'.repeat(151)
++    const h = harness({ service: 'Gmail', action: 'Send email', details: [{ label: 'Subject', value: subject }, { label: 'Body', value: BODY }] })
++    await h.click('review')
++    expect((h.shown().blocks as JsonObject[])[0]).toMatchObject({ type: 'section', fields: [{ text: '*Subject*' }, { text: subject }] })
++  })
++
++  test('details read like the card in Magnify, all of them and as plain text', async () => {
++    const recipients = 'a@example.test, '.repeat(200)
++    const h = harness({ service: 'Gmail', action: 'Send email', details: [
++      { label: 'Account', value: 'ada@example.test' }, { label: 'To', value: '<!channel> *x*' }, { label: 'Cc', value: '' },
++      { label: 'Bcc', value: recipients }, { label: 'New <label>', value: '1' }, { label: 'Subject', value: 'Hello' },
++      { label: 'Body', value: BODY }
++    ] })
+     await h.click('review')
+-    expect(h.shown().submit).toMatchObject({ text: 'Allow' })
+-    await h.submit(h.shown())
+-    expect(h.posted.at(-1)).toMatchObject({ decision: { choice: 'allow' } })
++    const plain = (text: string) => ({ type: 'plain_text', text, emoji: false })
++    const bold = (text: string) => ({ type: 'mrkdwn', text: `*${text}*` })
++    const blocks = h.shown().blocks as JsonObject[]
++    expect(blocks[0]).toEqual({ type: 'section', fields: [
++      bold('From'), plain('ada@example.test'), bold('To'), plain('<!channel> *x*'), bold('Cc'), { type: 'mrkdwn', text: '_Empty_' }
++    ] })
++    expect(blocks[1]).toEqual({ type: 'header', text: plain('Bcc') })
++    const rest = blocks.findIndex(block => block.type === 'section' && Array.isArray(block.fields) && block !== blocks[0])
++    expect(blocks.slice(2, rest).map(block => (block.text as { text: string }).text).join('')).toBe(recipients)
++    expect(blocks[rest]).toEqual({ type: 'section', fields: [bold('New &lt;label&gt;'), plain('1')] })
++    expect(blocks.slice(rest + 1, rest + 4)).toEqual([{ type: 'divider' }, { type: 'header', text: plain('Hello') }, { type: 'section', text: plain(BODY) }])
+   })
+ 
+   test('reading a draft says the thread can see the answer', async () => {

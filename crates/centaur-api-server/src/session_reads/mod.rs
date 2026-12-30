@@ -409,7 +409,7 @@ pub(crate) async fn transcript(
             .as_str()
             .or_else(|| metadata["message_id"].as_str())
             .filter(|s| matches(r"\A[0-9]+\.[0-9]+\z", s));
-        messages.push(json!({
+        let mut message = json!({
             "id": row.try_get::<String, _>("id")?,
             "role": role,
             "author": if role == "user" { author(&metadata, slack_thread) } else { Value::Null },
@@ -417,7 +417,13 @@ pub(crate) async fn transcript(
             "created_at": timestamp(&row,"created_at")?,
             "slack_ts": slack_ts,
             "execution_id": row.try_get::<Option<String>, _>("execution_id")?,
-        }));
+        });
+        if let Some(files) = row.try_get::<Option<Value>, _>("files")?
+            && files.as_array().is_some_and(|a| !a.is_empty())
+        {
+            message["attachments"] = files;
+        }
+        messages.push(message);
     }
     let next = more.then(|| &messages[0]["id"]);
     Ok(Json(json!({

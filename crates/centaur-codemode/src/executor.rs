@@ -30,8 +30,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use centaur_codemode_protocol::{
     token::{TurnClaims, TurnTokenVerifier, bearer},
     wire::{
-        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH,
-        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+        AMBIENT_PATH, AmbientResponse, AttachSpec, AttachedFile, EXEC_PATH, EXEC_V2_PATH,
+        ExecRequest as WireExec, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
+        MAX_ATTACHMENTS, MAX_RESPONSE_BYTES, SEARCH_PATH, SearchRequest,
     },
 };
 use serde_json::{Value, json};
@@ -133,6 +134,12 @@ pub fn router(engine: Engine, config: Config) -> Router {
         .route(EXEC_PATH, post(exec))
         .route(
             IMAGE_EXEC_PATH,
+            post(image_exec).layer(axum::extract::DefaultBodyLimit::max(
+                crate::engine::MAX_RESULT_BYTES,
+            )),
+        )
+        .route(
+            EXEC_V2_PATH,
             post(image_exec).layer(axum::extract::DefaultBodyLimit::max(
                 crate::engine::MAX_RESULT_BYTES,
             )),
@@ -252,21 +259,25 @@ async fn exec(
     headers: HeaderMap,
     Json(request): Json<WireExec>,
 ) -> Response {
-    run_cell(state, turn, headers, request, None, None).await
+    run_cell(state, turn, headers, request, None, None, None).await
 }
 
 async fn image_exec(
     State(state): State<AppState>,
     Extension(turn): Extension<Turn>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Json(request): Json<ImageCell>,
 ) -> Response {
     if turn.claims.as_of.is_some() {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"error":"Images are unavailable in cutoff sessions."})),
+            Json(json!({"error":"Images and reply files are unavailable in cutoff sessions."})),
         )
             .into_response();
+    }
+    if uri.path() != EXEC_V2_PATH && request.attach.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     run_cell(
         state,
@@ -275,6 +286,7 @@ async fn image_exec(
         request.cell,
         request.generated_png,
         request.preview_image,
+        request.attach,
     )
     .await
 }
@@ -286,6 +298,7 @@ async fn run_cell(
     request: WireExec,
     generated_png: Option<String>,
     preview_image: Option<String>,
+    attach: Option<Vec<AttachSpec>>,
 ) -> Response {
     let started = Instant::now();
     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
@@ -375,6 +388,10 @@ async fn run_cell(
             .map(|(_, data)| STANDARD.encode(data)),
         _ => None,
     };
+    let attached = match attach {
+        Some(specs) if response.ok => Some(read_attachments(&files, specs).await),
+        _ => None,
+    };
     drop(scratch);
     // Cell code, arguments, results and logs are never logged.
     tracing::info!(
@@ -388,34 +405,136 @@ async fn run_cell(
         failed_calls = response.calls.iter().filter(|call| !call.ok).count(),
         "request"
     );
-    cell_reply(response, preview)
+    cell_reply(response, preview, attached)
 }
 
-fn cell_reply(response: crate::engine::ExecResponse, preview: Option<String>) -> Response {
-    use axum::body::HttpBody;
-    use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
-    #[derive(serde::Serialize)]
-    struct Reply<'a> {
-        #[serde(flatten)]
-        response: &'a crate::engine::ExecResponse,
-        preview: String,
+const TOO_LARGE: &str = "Reply attachments exceed the 24 MiB cell response budget.";
+
+fn sniff(name: &str, data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
     }
-    if let Some(preview) = preview {
-        let reply = Json(Reply {
-            response: &response,
-            preview,
-        })
-        .into_response();
-        if reply
+    if data.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        return "image/webp";
+    }
+    if data.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if data.get(4..8) == Some(b"ftyp") && data.len() >= 12 {
+        return "video/mp4";
+    }
+    if name.to_ascii_lowercase().ends_with(".svg")
+        || data.windows(4).any(|s| s.eq_ignore_ascii_case(b"<svg"))
+    {
+        return "image/svg+xml";
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        return match ext.as_str() {
+            "csv" => "text/csv",
+            "json" if serde_json::from_slice::<&serde_json::value::RawValue>(data).is_ok() => {
+                "application/json"
+            }
+            _ => "text/plain",
+        };
+    }
+    "application/octet-stream"
+}
+
+async fn read_attachments(
+    files: &Files,
+    specs: Vec<AttachSpec>,
+) -> Result<Vec<AttachedFile>, String> {
+    if specs.len() > MAX_ATTACHMENTS {
+        return Err(format!("Attach at most {MAX_ATTACHMENTS} files per cell."));
+    }
+    let mut remaining = MAX_RESPONSE_BYTES;
+    let mut out = Vec::new();
+    for spec in specs {
+        let mut name: String = spec
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if name.trim().is_empty() {
+            name = "attachment".into();
+        }
+        let (_, data) = files.read(&spec.path).await.map_err(|_| {
+            format!("Cannot attach {name}. Check the cell path and file read limit.")
+        })?;
+        remaining = remaining
+            .checked_sub(data.len().div_ceil(3) * 4)
+            .ok_or(TOO_LARGE)?;
+        out.push(AttachedFile {
+            mimetype: sniff(&name, &data).into(),
+            name,
+            size: data.len() as u64,
+            alt: spec.alt,
+            sha256: hex::encode(Sha256::digest(&data)),
+            data_base64: STANDARD.encode(data),
+        });
+    }
+    Ok(out)
+}
+
+fn cell_reply(
+    response: crate::engine::ExecResponse,
+    preview: Option<String>,
+    attached: Option<Result<Vec<AttachedFile>, String>>,
+) -> Response {
+    use axum::body::HttpBody;
+    #[derive(serde::Serialize)]
+    struct Reply {
+        #[serde(flatten)]
+        response: crate::engine::ExecResponse,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attached: Option<Vec<AttachedFile>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attach_error: Option<String>,
+    }
+    let (attached, attach_error) = match attached {
+        Some(Ok(files)) => (Some(files), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+    let mut reply = Reply {
+        response,
+        preview,
+        attached,
+        attach_error,
+    };
+    // Measure the actual JSON, including receipts and base64. Drop the optional
+    // preview first, then reject the whole attachment set without losing actions.
+    while reply.preview.is_some() || reply.attached.is_some() {
+        let encoded = Json(&reply).into_response();
+        if encoded
             .body()
             .size_hint()
             .upper()
-            .is_some_and(|bytes| bytes <= MAX_RESPONSE_BYTES as u64)
+            .is_some_and(|n| n <= MAX_RESPONSE_BYTES as u64)
         {
-            return reply;
+            return encoded;
+        }
+        if reply.preview.take().is_none() {
+            reply.attached = None;
+            reply.attach_error = Some(TOO_LARGE.into());
         }
     }
-    Json(response).into_response()
+    Json(reply).into_response()
 }
 
 async fn search_tools(
@@ -602,6 +721,76 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn attachments_use_scratch_bytes_and_fail_as_a_set() {
+        let scratch = tempfile::tempdir().unwrap();
+        let files = Files::new_ephemeral(scratch.path(), None).unwrap();
+        let spec = |p: &str| AttachSpec {
+            path: p.into(),
+            alt: Some("notes".into()),
+        };
+        files.write("dir/name\n.png", b"abc").await.unwrap();
+        let f = read_attachments(&files, vec![spec("dir/name\n.png")])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(f.name, "name.png");
+        assert_eq!(f.mimetype, "text/plain");
+        assert_eq!(f.data_base64, "YWJj");
+        assert_eq!(
+            f.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(
+            read_attachments(&files, vec![spec("dir/name\n.png"), spec("../missing")])
+                .await
+                .is_err()
+        );
+        assert_eq!(sniff("bad.png", b"<svg>"), "image/svg+xml");
+        assert_eq!(sniff("x", b"\x89PNG\r\n\x1a\n"), "image/png");
+        assert_eq!(sniff("x.jpg", b"\xff\xff"), "application/octet-stream");
+        assert_eq!(sniff("x", b"%PDF-1.4"), "application/pdf");
+        for (head, mime) in [
+            (&b"\x89PNG\r\n\x1a\n"[..], "image/png"),
+            (b"\xff\xd8\xff", "image/jpeg"),
+            (b"GIF89a", "image/gif"),
+            (b"RIFF\0\0\0\0WEBP", "image/webp"),
+            (b"%PDF-1.4", "application/pdf"),
+            (b"\0\0\0\x18ftypmp42", "video/mp4"),
+        ] {
+            assert_eq!(sniff("x", &[head, b"<svg>"].concat()), mime);
+        }
+    }
+
+    #[tokio::test]
+    async fn over_budget_attachments_keep_the_action_receipt() {
+        let response = crate::engine::ExecResponse {
+            ok: true,
+            result: Some(json!({"receipt":"sent"})),
+            error: None,
+            logs: vec![],
+            calls: vec![],
+            ms: 1,
+        };
+        let file = AttachedFile {
+            name: "x".into(),
+            mimetype: "text/plain".into(),
+            size: 0,
+            sha256: "test".into(),
+            alt: None,
+            data_base64: "x".repeat(MAX_RESPONSE_BYTES),
+        };
+        let reply = cell_reply(response, None, Some(Ok(vec![file])));
+        let bytes = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["result"]["receipt"], "sent");
+        assert!(value.get("attached").is_none());
+        assert_eq!(value["attach_error"], TOO_LARGE);
+    }
+
+    #[tokio::test]
     async fn an_optional_preview_cannot_push_a_successful_receipt_over_the_brain_budget() {
         use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
 
@@ -617,7 +806,7 @@ mod preview_tests {
         };
         // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
         let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
-        let reply = cell_reply(result, Some(preview));
+        let reply = cell_reply(result, Some(preview), None);
         let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
             .await
             .unwrap();

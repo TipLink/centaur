@@ -1002,6 +1002,7 @@ pub(crate) mod tests {
         let (commands, receiver) = mpsc::unbounded_channel();
         let sessions = SessionIds::new(database_url.as_deref()).unwrap();
         let mut code_mode = crate::codemode::tests::code_mode(code_mode_url);
+        std::sync::Arc::get_mut(&mut code_mode).unwrap().reply_pool = sessions.store.clone();
         std::sync::Arc::get_mut(&mut code_mode)
             .unwrap()
             .account_host = sessions
@@ -1489,7 +1490,9 @@ pub(crate) mod tests {
                 let call = json!({
                     "type": "function_call", "id": format!("fc_{turn}"), "call_id": format!("call_cell_{turn}"), "status": "completed",
                     "name": if account { crate::account_calls::NAME } else if native_questions { crate::user_input::NAME } else { "centaur_execute" },
-                    "arguments": if send_slack {
+                    "arguments": if input.get(last_user).is_some_and(|v|v.to_string().contains("attach test file")) {
+                        json!({"code":"return 42","attach":[{"path":"a.txt"}]}).to_string()
+                    } else if send_slack {
                         json!({"action":"slack_send","channel":"C123","channel_name":"partners","private":true,"external":true,"text":"private outbound text"}).to_string()
                     } else if preview {
                         json!({"action":"slack_history","channel":"C123"}).to_string()
@@ -1588,6 +1591,161 @@ pub(crate) mod tests {
         );
         assert!(stream.contains("giving up after"), "{stream}");
         assert_eq!(bodies.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires an empty disposable REPLY_FILE_TEST_DATABASE_URL"]
+    async fn reply_files_survive_completion_and_sse_replay() {
+        use crate::codemode::tests::{Seen, serve};
+        let admin = std::env::var("REPLY_FILE_TEST_DATABASE_URL").unwrap();
+        let mut url = url::Url::parse(&admin).unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.path(), "/reply_brain");
+        url.set_username("centaur_brain").unwrap();
+        url.set_password(Some("synthetic")).unwrap();
+        crate::migrate::run(&admin, Some(url.as_ref()))
+            .await
+            .unwrap();
+        let seen = Seen::default();
+        let cell = json!({
+            "ok":true, "calls":[], "logs":[], "ms":1, "result":42,
+            "attached":[{"name":"a.txt","mimetype":"text/plain","size":3,
+                "sha256":"digest","data_base64":"YWJj"}]
+        });
+        let executor = serve(vec![("/v2/exec", 200, cell)], &seen).await;
+        let (model, bodies) = model_server(None).await;
+        let brain = brain_with_storage(
+            &model,
+            &executor,
+            None,
+            None,
+            worker::AllowedBackends::ALL,
+            Some(url.to_string()),
+        )
+        .await;
+        let thread = "api:acl_test:files";
+        let (token, _) = brain.token(thread, now());
+        let request = json!({
+            "request_id":"exe_file","tool_token":token,
+            "input_line":{"type":"user","message":{"content":[{"type":"text","text":"attach test file"}]}}
+        });
+        let (status, _) = brain.submit_body(thread, request).await;
+        assert_eq!(status, 200);
+        let stream = events(&brain, thread, "exe_file").await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(
+            bodies
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Staged reply attachment: a.txt")
+        );
+        let frames: Vec<Value> = stream
+            .lines()
+            .filter_map(|s| serde_json::from_str(s.strip_prefix("data:")?).ok())
+            .collect();
+        let turn = frames
+            .iter()
+            .find(|f| f["method"] == "turn/completed")
+            .unwrap();
+        let files = &turn["params"]["turn"]["attachments"];
+        assert_eq!(files[0]["name"], "a.txt");
+        assert!(files[0].get("alt").is_none());
+        assert_eq!(&frames.last().unwrap()["attachments"], files);
+        assert!(!stream.contains("YWJj"));
+        assert_eq!(events(&brain, thread, "exe_file").await, stream);
+        let pool = brain.sessions.store.as_ref().unwrap();
+        let bytes:Vec<u8>=sqlx::query_scalar(
+            "SELECT data FROM nanocode.reply_files WHERE published_at IS NOT NULL AND thread_key=$1",
+        )
+            .bind(thread).fetch_one(pool).await.unwrap();
+        assert_eq!(bytes, b"abc");
+        // A later event made the result readable before the host published.
+        sqlx::query("UPDATE nanocode.reply_files SET published_at=NULL WHERE thread_key=$1")
+            .bind(thread)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE nanocode.log_turns SET metadata=(metadata::jsonb - 'reply_files')::text
+             WHERE request_id='exe_file'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(events(&brain, thread, "exe_file").await, stream);
+        // The drafts of a failed turn stay private however often it is read.
+        let (model, _) = scripted_model(None, |_| true).await;
+        let failing = brain_with_storage(
+            &model,
+            &executor,
+            None,
+            None,
+            worker::AllowedBackends::ALL,
+            Some(url.to_string()),
+        )
+        .await;
+        let failed = "api:acl_test:failed";
+        assert_eq!(failing.submit(failed, "exe_failed", None).await.0, 200);
+        let first = events(&failing, failed, "exe_failed").await;
+        assert!(first.contains("event: session.execution_failed"));
+        sqlx::query(
+            "INSERT INTO nanocode.reply_files
+                (file_id,thread_key,execution_id,name,mimetype,size_bytes,sha256,data)
+             VALUES ('att_' || repeat('0',32),$1,'exe_failed','a','text/plain',1,'digest','a')",
+        )
+        .bind(failed)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(events(&failing, failed, "exe_failed").await, first);
+        let published: i64 = sqlx::query_scalar(
+            "SELECT count(published_at) FROM nanocode.reply_files WHERE thread_key=$1",
+        )
+        .bind(failed)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(published, 0);
+        sqlx::query("UPDATE nanocode.log_turns SET status='running' WHERE request_id='exe_file'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let draft = || centaur_codemode_protocol::wire::AttachedFile {
+            name: "draft".into(),
+            mimetype: "text/plain".into(),
+            alt: None,
+            size: 3,
+            sha256: "digest".into(),
+            data_base64: "YWJj".into(),
+        };
+        for count in [2, 1, 0, 1] {
+            crate::reply_files::replace(
+                pool,
+                thread,
+                "exe_file",
+                (0..count).map(|_| draft()).collect(),
+            )
+            .await
+            .unwrap();
+            let actual:i64=sqlx::query_scalar(
+                "SELECT count(*) FROM nanocode.reply_files WHERE thread_key=$1 AND published_at IS NULL",
+            )
+                .bind(thread).fetch_one(pool).await.unwrap();
+            assert_eq!(actual, count);
+        }
+        crate::reply_files::finish(pool, thread, "exe_file", false)
+            .await
+            .unwrap();
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM nanocode.reply_files WHERE thread_key=$1")
+                .bind(thread)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 1);
     }
 
     async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
@@ -2596,46 +2754,63 @@ pub(crate) mod tests {
             &Seen::default(),
         )
         .await;
-        let (model_url, bodies) = model_server(None).await;
-        let brain = brain_with(&model_url, &executor, None).await;
-        let thread = "slack:T:C:astra";
-        let (token, _) = brain.token(thread, now());
-        let (status, body) = brain.submit_body(thread, json!({
+        for thread in ["slack:T:C:astra", "wf:task:agent:console_workflow"] {
+            let (model_url, bodies) = model_server(None).await;
+            let brain = brain_with(&model_url, &executor, None).await;
+            let (token, _) = brain.token(thread, now());
+            let (status, body) = brain.submit_body(thread, json!({
             "request_id": "exe_1",
             "input_line": {"type":"user","model":"gpt-6.3-astra","reasoning":"high",
                            "message":{"content":[{"type":"text","text":"read the result"}]}},
             "tool_token":token
         })).await;
-        assert_eq!(status, 200, "{body}");
-        assert!(
-            events(&brain, thread, "exe_1")
-                .await
-                .contains("session.execution_completed")
-        );
-        let bodies = bodies.lock().unwrap();
-        let last = bodies.last().unwrap();
-        assert_eq!(last["model"], "gpt-6.3-astra");
-        // Check the SDK's actual DirectOnly inventory, including built-ins and
-        // subagents, on both the initial request and a continuation after a tool call.
-        for request in bodies.iter() {
-            assert_eq!(request["parallel_tool_calls"], false);
-            let bytes = serde_json::to_vec(request).unwrap();
-            let converted = crate::astra::ordinary(&bytes, false)
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                events(&brain, thread, "exe_1")
+                    .await
+                    .contains("session.execution_completed")
+            );
+            let bodies = bodies.lock().unwrap();
+            let last = bodies.last().unwrap();
+            assert_eq!(last["model"], "gpt-6.3-astra");
+            // Check the SDK's actual DirectOnly inventory, including built-ins and
+            // subagents, on both the initial request and a continuation after a tool call.
+            for request in bodies.iter() {
+                assert_eq!(request["parallel_tool_calls"], false);
+                let bytes = serde_json::to_vec(request).unwrap();
+                let converted = crate::astra::ordinary(&bytes, false)
+                    .unwrap()
+                    .expect("current SDK inventory must convert");
+                let ordinary: Value = serde_json::from_slice(&converted).unwrap();
+                assert_eq!(ordinary["tools"], request["input"][0]["tools"][0]["tools"]);
+                assert_eq!(ordinary["parallel_tool_calls"], true);
+                // A workflow turn has no automatic delivery, so neither the tool
+                // nor the prompt offers it.
+                let execute = ordinary["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["name"] == "centaur_execute")
+                    .unwrap();
+                let automatic = !thread.starts_with("wf:");
+                assert_eq!(
+                    execute["parameters"]["properties"].get("attach").is_some(),
+                    automatic
+                );
+                let prompt = developer_texts(request).concat();
+                assert_eq!(prompt.contains("is automatic on completion"), automatic);
+                assert_eq!(prompt.contains("upload it explicitly"), !automatic);
+            }
+            assert_eq!(last["reasoning"]["effort"], "high");
+            assert!(last.get("service_tier").is_none());
+            let result = last["input"]
+                .as_array()
                 .unwrap()
-                .expect("current SDK inventory must convert");
-            let ordinary: Value = serde_json::from_slice(&converted).unwrap();
-            assert_eq!(ordinary["tools"], request["input"][0]["tools"][0]["tools"]);
-            assert_eq!(ordinary["parallel_tool_calls"], true);
+                .iter()
+                .find(|item| item["type"] == "function_call_output")
+                .unwrap();
+            assert!(result["output"].to_string().contains(&value));
         }
-        assert_eq!(last["reasoning"]["effort"], "high");
-        assert!(last.get("service_tier").is_none());
-        let result = last["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["type"] == "function_call_output")
-            .unwrap();
-        assert!(result["output"].to_string().contains(&value));
     }
 
     /// A model's Code Mode call reaches the executor with the turn's token,

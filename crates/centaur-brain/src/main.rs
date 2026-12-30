@@ -12,6 +12,7 @@ mod migrate;
 mod otel;
 mod projector;
 mod prompt;
+mod reply_files;
 mod server;
 mod sessions;
 mod translate;
@@ -139,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (commands, receiver) = mpsc::unbounded_channel();
     let mut code_mode =
         codemode::CodeMode::new(setup.endpoints, tokio::runtime::Handle::current())?;
+    code_mode.reply_pool = sessions.store.clone();
     code_mode.account_host = sessions.account_calls().map(|store| account_calls::Host {
         store,
         commands: commands.downgrade(),

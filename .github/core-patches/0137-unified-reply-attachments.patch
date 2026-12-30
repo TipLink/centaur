@@ -1,0 +1,2818 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 81b917d605956571f8034ddfc71e409dcaff6740..e0da4bd257ea0577968ad045cd7f703b8c162b3a 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -1208,15 +1208,16 @@ async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
+             f.send(&file("..%2Fauth.test"), &room, &[], None, missing)
+                 .await;
+ 
+-            // Only an API client with this channel's grant.
+             let own = format!("/api/session/api:{}:own", f.machine.0);
+             let create = json!({"harness_type":"nanocode"});
+             f.send(&own, &room, &[], Some(&create), OK).await;
+-            for path in [files.clone(), file("F00000001")] {
+-                let native = path.replace(&f.slack(""), &own);
+-                f.send(&native, &room, &[], None, missing).await;
+-                f.send(&path, "test-slackbot-key", &[], None, missing).await;
+-            }
++            assert_eq!(
++                f.send(&format!("{own}/files"), &room, &[], None, OK).await,
++                json!({"files":[]})
++            );
++            f.send(&format!("{own}/files/F00000001"), &room, &[], None, missing)
++                .await;
++            f.send(&files, "test-slackbot-key", &[], None, OK).await;
+         })
+         .await;
+     let f = f.with_admission(&[("API_RS_DISABLE_FILES", "true")]);
+@@ -1235,6 +1236,90 @@ async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
+     }
+ }
+ 
++#[tokio::test]
++#[ignore = "requires a disposable session DB with Brain migrations and a test Console DB"]
++async fn published_reply_files_are_scoped_to_the_authorized_thread() {
++    let f = Fixture::new().await.unwrap();
++    let mine = f.native("files", "");
++    f.as_person(&f.ada, &mine, Some(&json!({"harness_type":"nanocode"})), OK)
++        .await;
++    let key = mine.strip_prefix("/api/session/").unwrap();
++    let native = format!("att_{}", uuid::Uuid::new_v4().simple());
++    let slack = format!("att_{}", uuid::Uuid::new_v4().simple());
++    let draft = format!("att_{}", uuid::Uuid::new_v4().simple());
++    for (thread, id, published) in [
++        (key, &native, true),
++        (&f.slack_key, &slack, true),
++        (key, &draft, false),
++    ] {
++        sqlx::query("INSERT INTO nanocode.thread_sessions(thread_key,session_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
++            .bind(thread).bind(id).execute(f.store.pool()).await.unwrap();
++        sqlx::query("INSERT INTO nanocode.reply_files(file_id,thread_key,execution_id,name,mimetype,size_bytes,sha256,data,published_at)
++            VALUES ($1,$2,'exe_test','plot.png','image/png',4,'hash','fish',CASE WHEN $3 THEN now() END)")
++            .bind(id).bind(thread).bind(published).execute(f.store.pool()).await.unwrap();
++    }
++    let files = format!("{mine}/files");
++    let listed = f.as_person(&f.ada, &files, None, OK).await;
++    assert_eq!(
++        listed,
++        json!({"files":[{"id":native,"execution_id":"exe_test","from_agent":true,
++        "name":"plot.png","mimetype":"image/png","size":4}]})
++    );
++    f.as_person(&f.grace, &files, None, FORBIDDEN).await;
++    for id in [&draft, &slack] {
++        f.as_person(
++            &f.ada,
++            &format!("{files}/{id}"),
++            None,
++            StatusCode::NOT_FOUND,
++        )
++        .await;
++    }
++    let url = f.slack(&format!("/files/{slack}"));
++    let bot = "test-slackbot-key";
++    let r = f.response(&url, bot, &[("range", "bytes=1-2")], None).await;
++    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
++    assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 1-2/4");
++    assert_eq!(
++        r.headers()[header::CONTENT_DISPOSITION],
++        "inline; filename=\"plot.png\""
++    );
++    assert_eq!(to_bytes(r.into_body(), 4).await.unwrap(), "is");
++    let r = f
++        .response(&url, &f.machine.1, &[("range", "bytes=4-")], None)
++        .await;
++    assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
++    let path = format!(
++        "{}/slack",
++        url.replace("/api/session/", "/api/internal/session/")
++    );
++    let body = json!({"slack_file_id":"F12345678"});
++    f.send(&path, &f.machine.1, &[], Some(&body), FORBIDDEN)
++        .await;
++    for _ in 0..2 {
++        f.send(&path, bot, &[], Some(&body), OK).await;
++    }
++    let r = f.response(&url, bot, &[], None).await;
++    assert_eq!(r.headers()["x-slack-file-id"], "F12345678");
++    let replies = post(async || {
++        Json(json!({"ok":true,"messages":[{
++            "ts":"1700000000.000100",
++            "files":[{"id":"F12345678","mode":"hosted","url_private_download":"https://files.slack.com/bytes"}]
++        }]}))
++    });
++    let service = spawn(Router::new().route("/conversations.replies", replies)).await;
++    let merged = crate::slack_proxy::READER_TEST_URL
++        .scope(
++            service,
++            f.send(&f.slack("/files"), &f.machine.1, &[], None, OK),
++        )
++        .await;
++    assert_eq!(merged["files"].as_array().unwrap().len(), 1);
++    assert_eq!(merged["files"][0]["id"], "F12345678");
++    let f = f.with_admission(&[("COMPLIANCE_ZDR_ENCLAVE", "true")]);
++    f.send(&url, bot, &[], None, FORBIDDEN).await;
++}
++
+ #[tokio::test]
+ async fn channel_policy_and_zdr_apply_to_api_clients() {
+     let Some(f) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index a545f1d6af0b1737d29764205bdac86623f38f59..2de863d95e8ab1361eb7d4c2961e9ccae0d1ce2e 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -839,6 +839,15 @@ mod tests {
+         assert_eq!(by_key(&keys[2])["preview"], "hello <@U12345678>");
+         assert!(!found.to_string().contains("PRIVATE"));
+         assert!(!brain.to_string().contains("PRIVATE"));
++        sqlx::query(r#"UPDATE nanocode.log_turns SET result='{"ok":{"message":""}}',
++            metadata='{"reply_files":[{"id":"att_0123456789abcdef0123456789abcdef","name":"a.csv","size":3,"mimetype":"text/csv"}]}'
++            WHERE request_id='done'"#).execute(db).await.unwrap();
++        let file_only = history_for(nano).await;
++        assert_eq!(file_only["messages"][1]["text"], "");
++        assert_eq!(file_only["messages"][1]["attachments"][0]["name"], "a.csv");
++        assert!(file_only["messages"][0].get("attachments").is_none());
++        sqlx::query(r#"UPDATE nanocode.log_turns SET result='{"ok":{"message":"Brain answer"}}' WHERE request_id='done'"#)
++            .execute(db).await.unwrap();
+         // Both turns get the Slack surface note. Only slackbotv2 appended
+         // "hello" before executing. The direct API turn still needs a row.
+         sqlx::raw_sql(r#"
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 40dfea1946cbba962c3cfb0d584b2e163e8233ec..2ff46573f70e501480a4abd7a41059184c831780 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -425,6 +425,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
+                 (Method::POST, Capability::SessionsWrite),
+             ],
+         )
++        .methods(
++            "/api/internal/session/{thread_key}/files/{file_id}/slack",
++            post(thread_images::confirm),
++            [(Method::POST, Capability::SessionsWrite)],
++        )
+         .methods(
+             "/api/session/{thread_key}/files",
+             get(thread_images::list),
+@@ -1581,7 +1586,7 @@ async fn current_account_grants(state: &AppState, principal: &str) -> Result<Vec
+         .map_err(|_| ApiError::Forbidden("account approval unavailable".into()))
+ }
+ 
+-fn is_slackbot(caller: &AuthenticatedCaller, key: &ThreadKey) -> bool {
++pub(crate) fn is_slackbot(caller: &AuthenticatedCaller, key: &ThreadKey) -> bool {
+     caller.class() == CallerClass::Ingress
+         && caller.identity() == "slackbot"
+         && key.as_str().starts_with("slack:")
+diff --git a/crates/centaur-api-server/src/session_reads/mod.rs b/crates/centaur-api-server/src/session_reads/mod.rs
+index 8f7df46678657dc764036fa209dade7033eb3c84..432d21932c53aab649d3e18cb345d1fe8892c8dc 100644
+--- a/crates/centaur-api-server/src/session_reads/mod.rs
++++ b/crates/centaur-api-server/src/session_reads/mod.rs
+@@ -409,7 +409,7 @@ pub(crate) async fn transcript(
+             .as_str()
+             .or_else(|| metadata["message_id"].as_str())
+             .filter(|s| matches(r"\A[0-9]+\.[0-9]+\z", s));
+-        messages.push(json!({
++        let mut message = json!({
+             "id": row.try_get::<String, _>("id")?,
+             "role": role,
+             "author": if role == "user" { author(&metadata, slack_thread) } else { Value::Null },
+@@ -417,7 +417,13 @@ pub(crate) async fn transcript(
+             "created_at": timestamp(&row,"created_at")?,
+             "slack_ts": slack_ts,
+             "execution_id": row.try_get::<Option<String>, _>("execution_id")?,
+-        }));
++        });
++        if let Some(files) = row.try_get::<Option<Value>, _>("files")?
++            && files.as_array().is_some_and(|a| !a.is_empty())
++        {
++            message["attachments"] = files;
++        }
++        messages.push(message);
+     }
+     let next = more.then(|| &messages[0]["id"]);
+     Ok(Json(json!({
+diff --git a/crates/centaur-api-server/src/session_reads/public_messages.sql b/crates/centaur-api-server/src/session_reads/public_messages.sql
+index b6d43dc26282bdb1ac360411df0c414652cb2436..b72ac7246917879191978237f0cbf98093d2b727 100644
+--- a/crates/centaur-api-server/src/session_reads/public_messages.sql
++++ b/crates/centaur-api-server/src/session_reads/public_messages.sql
+@@ -31,34 +31,45 @@ public_messages AS MATERIALIZED (
+         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
+           AND (s.execution_id=a.request_id OR a.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
+ ), answers AS (
+-    SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body
++    SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body,NULL::jsonb AS files
+     FROM page p JOIN session_executions x USING(thread_key)
+     JOIN session_events e ON e.execution_id=x.execution_id AND e.thread_key=x.thread_key
+     WHERE p.harness_type<>'nanocode' AND e.event_type='session.execution_completed'
+       AND jsonb_typeof(e.payload->'result_text')='string'
+     UNION ALL
+-    SELECT p.thread_key,'brain:'||b.request_id,coalesce(b.activity,p.updated_at),b.request_id,b.result#>>'{ok,message}'
++    SELECT p.thread_key,'brain:'||b.request_id,coalesce(b.activity,p.updated_at),b.request_id,
++           coalesce(b.result#>>'{ok,message}',''),nullif(b.metadata->'reply_files','[]'::jsonb)
+     FROM page p JOIN brain b USING(thread_key)
+-    WHERE p.harness_type='nanocode' AND b.status='completed' AND jsonb_typeof(b.result#>'{ok,message}')='string'
++    WHERE p.harness_type='nanocode' AND b.status='completed'
++      AND (jsonb_typeof(b.result#>'{ok,message}')='string' OR b.metadata->'reply_files'<>'[]'::jsonb)
+ ), unmatched AS (
+     -- Match explicit execution IDs first. Slack backfills without an ID
+     -- consume one occurrence each, so identical answers on later turns survive.
+     SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY created_at,id) AS occurrence
+-    FROM answers a WHERE body<>'' AND NOT EXISTS (
++    FROM answers a WHERE (body<>'' OR files IS NOT NULL) AND NOT EXISTS (
+         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+-          AND s.execution_id=a.execution_id AND s.body=a.body)
++          AND s.execution_id=a.execution_id AND s.body=a.body AND s.body<>'')
+ )
+-    SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
++    SELECT s.thread_key,s.id,s.role,s.metadata,s.created_at,coalesce(s.execution_id,a.execution_id) AS execution_id,s.body,a.files
++    FROM (SELECT *, row_number() OVER (PARTITION BY thread_key,role,body,execution_id ORDER BY created_at,id) AS occurrence
++          FROM stored WHERE body<>'') s
++    LEFT JOIN LATERAL (
++        SELECT execution_id,files FROM answers WHERE s.execution_id=execution_id
++          AND thread_key=s.thread_key AND body=s.body AND files IS NOT NULL
++        UNION ALL
++        SELECT execution_id,files FROM unmatched WHERE s.execution_id IS NULL AND thread_key=s.thread_key
++          AND body=s.body AND occurrence=s.occurrence AND files IS NOT NULL
++    ) a ON s.role='assistant'
+     UNION ALL
+-    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
++    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body,NULL::jsonb
+     FROM missing a WHERE occurrence > (
+         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
+           AND s.execution_id IS NULL AND s.body=a.body
+           AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
+               AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
+     UNION ALL
+-    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body
+-    FROM unmatched a WHERE occurrence > (
++    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body,files
++    FROM unmatched a WHERE body='' OR occurrence > (
+         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
+           AND s.execution_id IS NULL AND s.body=a.body)
+     ) x
+diff --git a/crates/centaur-api-server/src/slack_proxy/thread_images.rs b/crates/centaur-api-server/src/slack_proxy/thread_images.rs
+index 1216c2a92e5a0af68b9f8595b76b7f9d1b9f88f5..d7a2e7fc3e953ec1971f0b57899cebd7c5be1cd9 100644
+--- a/crates/centaur-api-server/src/slack_proxy/thread_images.rs
++++ b/crates/centaur-api-server/src/slack_proxy/thread_images.rs
+@@ -1,13 +1,12 @@
+-//! The files shared in a Slack thread, for API clients that may read it.
+-//! Every route here needs the [`ChannelPrincipal`] authorization attaches, so
+-//! the channel and thread come only from the verified thread key.
++//! Session files. The route guard verifies each API client's thread binding
++//! or channel grant before these handlers. Only Slack ingress may confirm uploads.
+ 
+ use std::collections::BTreeSet;
+ 
+ use axum::{
+     Extension, Json,
+     extract::{Path, State},
+-    http::{HeaderMap, HeaderValue, header},
++    http::{HeaderMap, HeaderValue, StatusCode, header},
+     response::Response,
+ };
+ use serde_json::{Value, json};
+@@ -18,7 +17,14 @@ use super::{
+     download_slack_file_from_url, http_client, is_huddle_canvas, is_slack_canvas,
+     is_slack_file_url, slack_file_id, slack_file_info_with_share_retry, validate_slack_file_id,
+ };
+-use crate::{ApiError, api_clients::ChannelPrincipal, routes::AppState};
++use crate::{
++    ApiError,
++    api_clients::{ApiClientContext, ChannelPrincipal},
++    auth::AuthenticatedCaller,
++    routes::{AppState, is_slackbot},
++};
++use centaur_session_core::ThreadKey;
++use sqlx::Row;
+ 
+ /// How Slack marks the files people post. Canvases, posts, external files and
+ /// deleted or hidden files have modes of their own.
+@@ -28,18 +34,43 @@ fn not_found() -> ApiError {
+     ApiError::NotFound("file not found".to_owned())
+ }
+ 
+-/// The channel ID and thread timestamp of an authorized Slack thread.
+-fn slack_thread<'a>(
++fn check_files(state: &AppState) -> Result<(), ApiError> {
++    if !state.session_admission().native_sessions_allowed() {
++        return Err(ApiError::Forbidden(
++            "files are disabled on this deployment".into(),
++        ));
++    }
++    state.session_admission().reject_files(true)
++}
++
++fn authorize(
+     state: &AppState,
+-    channel: Option<&'a ChannelPrincipal>,
+-    thread_key: &'a str,
+-) -> Result<(&'a ChannelPrincipal, &'a str, &'a str), ApiError> {
+-    let channel = channel.ok_or_else(not_found)?;
+-    state.session_admission().reject_files(true)?;
+-    let id = channel.channel["channel_id"].as_str();
+-    let ts = thread_key.rsplit(':').next();
+-    let (id, ts) = id.zip(ts).ok_or_else(not_found)?;
+-    Ok((channel, id, ts))
++    caller: &AuthenticatedCaller,
++    client: Option<&ApiClientContext>,
++    channel: Option<&ChannelPrincipal>,
++    key: &str,
++) -> Result<bool, ApiError> {
++    check_files(state)?;
++    let thread = ThreadKey::try_from(key.to_owned())?;
++    let bot = is_slackbot(caller, &thread);
++    if bot || channel.is_some() || client.is_some_and(|c| c.owns_thread_key(&thread)) {
++        Ok(bot)
++    } else {
++        Err(ApiError::Forbidden(
++            "caller is not authorized for session files".into(),
++        ))
++    }
++}
++
++fn slack_thread(key: &str) -> Result<(&str, &str), ApiError> {
++    let parts: Vec<_> = key.split(':').collect();
++    let (channel, ts) = match parts.as_slice() {
++        ["slack", channel, ts] | ["slack", _, channel, ts] => (*channel, *ts),
++        _ => return Err(not_found()),
++    };
++    super::validate_slack_channel_id(channel)?;
++    super::validate_slack_thread_ts(ts)?;
++    Ok((channel, ts))
+ }
+ 
+ /// Where Slack serves `file`, when it is a live file Slack hosts. Canvases stay
+@@ -75,10 +106,56 @@ fn shared_in_thread(file: &Value, channel: &str, thread_ts: &str) -> bool {
+ 
+ pub(crate) async fn list(
+     State(state): State<AppState>,
++    Extension(caller): Extension<AuthenticatedCaller>,
++    client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path(thread_key): Path<String>,
+ ) -> Result<Json<Value>, ApiError> {
+-    let (principal, channel, thread_ts) = slack_thread(&state, channel.as_deref(), &thread_key)?;
++    authorize(
++        &state,
++        &caller,
++        client.as_deref(),
++        channel.as_deref(),
++        &thread_key,
++    )?;
++    let mut files = if thread_key.starts_with("slack:") {
++        slack_files(&thread_key, channel.as_deref()).await?
++    } else {
++        Vec::new()
++    };
++    let pool = state.pool()?;
++    // A session store without Brain has only Slack files.
++    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('nanocode.reply_files') IS NOT NULL")
++        .fetch_one(&pool)
++        .await?
++    {
++        let rows = sqlx::query(
++            "SELECT slack_file_id,jsonb_strip_nulls(jsonb_build_object(
++            'id',file_id,'name',name,'mimetype',mimetype,'size',size_bytes,'alt',alt,
++            'execution_id',execution_id,'from_agent',true)) AS descriptor
++            FROM nanocode.reply_files WHERE thread_key=$1 AND published_at IS NOT NULL
++            ORDER BY published_at,file_id",
++        )
++        .bind(&thread_key)
++        .fetch_all(&pool)
++        .await?;
++        for row in rows {
++            if let Some(id) = row.try_get::<Option<String>, _>("slack_file_id")?
++                && files.iter().any(|f| f["id"] == id)
++            {
++                continue;
++            }
++            files.push(row.try_get("descriptor")?);
++        }
++    }
++    Ok(Json(json!({"files":files})))
++}
++
++async fn slack_files(
++    thread_key: &str,
++    principal: Option<&ChannelPrincipal>,
++) -> Result<Vec<Value>, ApiError> {
++    let (channel, thread_ts) = slack_thread(thread_key)?;
+     let form = [("channel", channel), ("ts", thread_ts)];
+     let mut messages = pages(
+         api_client_config()?,
+@@ -107,20 +184,52 @@ pub(crate) async fn list(
+                 "size": file["size"],
+                 "message_ts": message["ts"],
+                 "user_id": message["user"],
+-                "from_agent": message["user"] == principal.bot_user_id.as_str(),
++                "from_agent": principal.map_or_else(||message["bot_id"].is_string(),|p|message["user"]==p.bot_user_id.as_str()),
+             }));
+         }
+     }
+-    Ok(Json(json!({"files": files})))
++    Ok(files)
+ }
+ 
+ pub(crate) async fn download(
+     State(state): State<AppState>,
++    Extension(caller): Extension<AuthenticatedCaller>,
++    client: Option<Extension<ApiClientContext>>,
+     channel: Option<Extension<ChannelPrincipal>>,
+     Path((thread_key, file_id)): Path<(String, String)>,
+     headers: HeaderMap,
+ ) -> Result<Response, ApiError> {
+-    let (_, channel, thread_ts) = slack_thread(&state, channel.as_deref(), &thread_key)?;
++    let bot = authorize(
++        &state,
++        &caller,
++        client.as_deref(),
++        channel.as_deref(),
++        &thread_key,
++    )?;
++    if file_id.starts_with("att_") {
++        let row = sqlx::query(
++            "SELECT name,mimetype,data,slack_file_id FROM nanocode.reply_files
++            WHERE thread_key=$1 AND file_id=$2 AND published_at IS NOT NULL",
++        )
++        .bind(&thread_key)
++        .bind(&file_id)
++        .fetch_optional(&state.pool()?)
++        .await?
++        .ok_or_else(not_found)?;
++        let mut response = reply_bytes(
++            row.try_get("name")?,
++            row.try_get("mimetype")?,
++            row.try_get("data")?,
++            &headers,
++        )?;
++        if bot && let Some(id) = row.try_get::<Option<&str>, _>("slack_file_id")? {
++            response
++                .headers_mut()
++                .insert("x-slack-file-id", id.parse().map_err(|_| not_found())?);
++        }
++        return Ok(response);
++    }
++    let (channel, thread_ts) = slack_thread(&thread_key)?;
+     validate_slack_file_id(&file_id).map_err(|_| not_found())?;
+     let config = api_client_config()?;
+     let client = http_client();
+@@ -160,3 +269,141 @@ pub(crate) async fn download(
+     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
+     Ok(response)
+ }
++
++fn byte_range(raw: &str, len: usize) -> Option<std::ops::Range<usize>> {
++    let (start, end) = raw.strip_prefix("bytes=")?.split_once('-')?;
++    let number = |s: &str| {
++        s.bytes()
++            .all(|b| b.is_ascii_digit())
++            .then(|| s.parse::<usize>().ok())
++            .flatten()
++    };
++    if start.is_empty() {
++        let suffix = number(end)?;
++        return (suffix > 0 && len > 0).then_some(len.saturating_sub(suffix)..len);
++    }
++    let start = number(start)?;
++    let end = if end.is_empty() {
++        len
++    } else {
++        number(end)?.saturating_add(1).min(len)
++    };
++    (start < end).then_some(start..end)
++}
++
++fn reply_bytes(
++    name: &str,
++    mime: &str,
++    data: Vec<u8>,
++    headers: &HeaderMap,
++) -> Result<Response, ApiError> {
++    let len = data.len();
++    let mut builder = Response::builder()
++        .header(header::ACCEPT_RANGES, "bytes")
++        .header(header::CACHE_CONTROL, "private")
++        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
++        .header(header::CONTENT_TYPE, mime);
++    let inline = matches!(
++        mime,
++        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "video/mp4"
++    );
++    let safe: String = name
++        .chars()
++        .map(|c| {
++            if c.is_ascii() && !c.is_control() && !matches!(c, '"' | '\\' | '/') {
++                c
++            } else {
++                '_'
++            }
++        })
++        .collect();
++    builder = builder.header(
++        header::CONTENT_DISPOSITION,
++        format!(
++            "{}; filename=\"{safe}\"",
++            if inline { "inline" } else { "attachment" }
++        ),
++    );
++    let mut bytes = axum::body::Bytes::from(data);
++    if let Some(range) = headers.get(header::RANGE) {
++        if let Some(span) = range.to_str().ok().and_then(|s| byte_range(s, len))
++            && headers.get_all(header::RANGE).iter().count() == 1
++        {
++            builder = builder.status(StatusCode::PARTIAL_CONTENT).header(
++                header::CONTENT_RANGE,
++                format!("bytes {}-{}/{len}", span.start, span.end - 1),
++            );
++            bytes = bytes.slice(span);
++        } else {
++            builder = builder
++                .status(StatusCode::RANGE_NOT_SATISFIABLE)
++                .header(header::CONTENT_RANGE, format!("bytes */{len}"));
++            bytes = axum::body::Bytes::new();
++        }
++    }
++    builder
++        .header(header::CONTENT_LENGTH, bytes.len())
++        .body(bytes.into())
++        .map_err(|_| not_found())
++}
++
++#[derive(serde::Deserialize)]
++pub(crate) struct Confirmation {
++    slack_file_id: String,
++}
++
++pub(crate) async fn confirm(
++    State(state): State<AppState>,
++    Extension(caller): Extension<AuthenticatedCaller>,
++    Path((key, id)): Path<(String, String)>,
++    Json(body): Json<Confirmation>,
++) -> Result<Json<Value>, ApiError> {
++    check_files(&state)?;
++    if !is_slackbot(&caller, &ThreadKey::try_from(key.clone())?) {
++        return Err(ApiError::Forbidden(
++            "only Slack ingress may confirm a file".into(),
++        ));
++    }
++    validate_slack_file_id(&body.slack_file_id)?;
++    let updated = sqlx::query(
++        "UPDATE nanocode.reply_files SET slack_file_id=$3
++        WHERE thread_key=$1 AND file_id=$2 AND published_at IS NOT NULL
++        AND (slack_file_id IS NULL OR slack_file_id=$3)",
++    )
++    .bind(key)
++    .bind(id)
++    .bind(body.slack_file_id)
++    .execute(&state.pool()?)
++    .await?;
++    if updated.rows_affected() == 0 {
++        return Err(not_found());
++    }
++    Ok(Json(json!({"ok":true})))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn single_ranges_and_active_downloads() {
++        assert_eq!(byte_range("bytes=2-9", 4), Some(2..4));
++        assert_eq!(byte_range("bytes=-2", 4), Some(2..4));
++        assert_eq!(byte_range("bytes=1-", 4), Some(1..4));
++        for raw in ["bytes=4-", "bytes=-0", "bytes=2-1", "bytes=0-0,2-3"] {
++            assert_eq!(byte_range(raw, 4), None);
++        }
++        for mime in [
++            "image/svg+xml",
++            "text/html",
++            "application/pdf",
++            "application/octet-stream",
++        ] {
++            let r = reply_bytes("file\"\r\n", mime, vec![], &HeaderMap::new()).unwrap();
++            assert_eq!(
++                r.headers()[header::CONTENT_DISPOSITION],
++                "attachment; filename=\"file___\""
++            );
++            assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
++        }
++    }
++}
+diff --git a/crates/centaur-brain/migrations/0005_reply_files.sql b/crates/centaur-brain/migrations/0005_reply_files.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..75ecf14208495ce1e4c7ba2d56b1b26adf29e30c
+--- /dev/null
++++ b/crates/centaur-brain/migrations/0005_reply_files.sql
+@@ -0,0 +1,20 @@
++create table nanocode.reply_files (
++    file_id text primary key check (file_id ~ '^att_[0-9a-f]{32}$'),
++    thread_key text not null references nanocode.thread_sessions(thread_key) on delete cascade,
++    execution_id text not null,
++    name text not null check (name <> ''),
++    mimetype text not null check (mimetype <> ''),
++    alt text,
++    size_bytes bigint not null check (size_bytes >= 0),
++    sha256 text not null check (sha256 <> ''),
++    data bytea not null,
++    published_at timestamptz,
++    slack_file_id text,
++    created_at timestamptz not null default now()
++);
++create index on nanocode.reply_files (thread_key, execution_id);
++create index on nanocode.reply_files (thread_key, published_at) where published_at is not null;
++
++revoke all on nanocode.reply_files from public;
++revoke all privileges on nanocode.reply_files from centaur_brain;
++grant select, insert, update (published_at, slack_file_id), delete on nanocode.reply_files to centaur_brain;
+diff --git a/crates/centaur-brain/src/astra.rs b/crates/centaur-brain/src/astra.rs
+index b85a1b3ec490815977aec522c2416d45a58e1c51..265eeb9b237f3f4edcff7a06f0f3f15161d4d690 100644
+--- a/crates/centaur-brain/src/astra.rs
++++ b/crates/centaur-brain/src/astra.rs
+@@ -49,6 +49,7 @@ fn subagent_definitions() -> &'static [nanocode::oai::ToolDefinition] {
+ fn definitions(
+     with_hand: bool,
+     images: bool,
++    files: bool,
+     credential_selector: bool,
+     with_subagents: bool,
+     with_user_input: bool,
+@@ -57,10 +58,10 @@ fn definitions(
+     // Match the SDK's direct-tool order and canonicalization in both the Lite
+     // inventory and ordinary requests.
+     let mut specs = tools::specs_for(credential_selector);
++    for spec in &mut specs {
++        crate::images::extend(spec, images, files);
++    }
+     if images {
+-        for spec in &mut specs {
+-            crate::images::extend(spec);
+-        }
+         specs.push(crate::images::spec());
+     }
+     if with_hand {
+@@ -116,14 +117,19 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
+     let with_subagents = has("spawn_agent");
+     let with_user_input = has(crate::user_input::NAME);
+     let with_account = has(crate::account_calls::NAME);
+-    let credential_selector = declared.is_some_and(|items| {
+-        items.iter().any(|t| {
+-            t["name"] == tools::EXECUTE && t["parameters"]["properties"]["credentials"].is_object()
++    let execute_has = |property: &str| {
++        declared.is_some_and(|items| {
++            items.iter().any(|t| {
++                t["name"] == tools::EXECUTE && t["parameters"]["properties"][property].is_object()
++            })
+         })
+-    });
++    };
++    let credential_selector = execute_has("credentials");
++    let files = execute_has("attach");
+     let functions = definitions(
+         with_hand,
+         saved_images,
++        files,
+         credential_selector,
+         with_subagents,
+         with_user_input,
+@@ -164,6 +170,7 @@ pub(super) fn ordinary(body: &[u8], images: bool) -> Result<Option<Vec<u8>>, Err
+         definitions(
+             with_hand,
+             images,
++            files,
+             credential_selector,
+             with_subagents,
+             with_user_input,
+@@ -226,6 +233,7 @@ mod tests {
+         let mut inventory = ResponseItem::additional_tools(definitions(
+             with_hand,
+             images,
++            crate::reply_files::enabled(),
+             credential_selector,
+             with_subagents,
+             with_user_input,
+@@ -289,6 +297,7 @@ mod tests {
+         resumed["tools"] = json!(definitions(
+             with_hand,
+             !images,
++            crate::reply_files::enabled(),
+             credential_selector,
+             with_subagents,
+             with_user_input,
+@@ -459,7 +468,7 @@ mod tests {
+                     .without_defaults()
+                     .exposure(ToolExposure::DirectOnly);
+                 for mut spec in tools::specs_for(true) {
+-                    crate::images::extend(&mut spec);
++                    crate::images::extend(&mut spec, true, crate::reply_files::enabled());
+                     tools =
+                         tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
+                             spec.name,
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index 96311bf82ffbb4cf2ad909fbb29e8089d058fba2..a467999082d191abf6fce560781f62a330543c2a 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -23,8 +23,9 @@ use centaur_codemode_protocol::{
+     token::{HANDS_AUDIENCE, TurnTokenVerifier},
+     tools::{self, Rendered, ToolSpec},
+     wire::{
+-        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest, HandTarget, IMAGE_EXEC_PATH,
+-        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
++        AMBIENT_PATH, AmbientResponse, AttachSpec, AttachedFile, EXEC_PATH, EXEC_V2_PATH,
++        ExecRequest, HandTarget, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH,
++        SearchRequest,
+     },
+ };
+ use nanocode::{
+@@ -202,6 +203,7 @@ pub struct CodeMode {
+     endpoints: Endpoints,
+     client: reqwest::Client,
+     pub(crate) runtime: tokio::runtime::Handle,
++    pub(crate) reply_pool: Option<sqlx::PgPool>,
+     pub(crate) account_host: Option<crate::account_calls::Host>,
+ }
+ 
+@@ -238,6 +240,7 @@ impl CodeMode {
+             endpoints,
+             client,
+             runtime,
++            reply_pool: None,
+             account_host: None,
+         })
+     }
+@@ -311,6 +314,7 @@ impl CodeMode {
+                 execution: execution.filter(|_| kind == Kind::Execute).cloned(),
+                 spec: kind.spec(credential_selector),
+                 images: false,
++                root_session: None,
+                 thread_key: thread_key.to_owned(),
+                 log: Arc::clone(log),
+                 hands: hands.clone(),
+@@ -332,7 +336,20 @@ impl CodeMode {
+         let call_id = call_id.to_owned();
+         let task = self.runtime.spawn(async move {
+             let _slot = slot;
+-            this.call(kind, &turn, &call_id, args).await
++            let requested = kind == Kind::Execute && args.get("attach").is_some();
++            let (mut rendered, metadata) = this.call(kind, &turn, &call_id, args).await;
++            if requested
++                && rendered.is_error
++                && let Some(pool) = &this.reply_pool
++                && crate::reply_files::replace(pool, &turn.thread_key, &turn.request_id, vec![])
++                    .await
++                    .is_err()
++            {
++                rendered
++                    .text
++                    .push_str("\nCould not clear the previous reply attachments.");
++            }
++            (rendered, metadata)
+         });
+         match AbortOnDrop(task).await {
+             Ok(rendered) => rendered,
+@@ -470,12 +487,14 @@ impl CodeMode {
+                     credentials: ExecuteCredentials,
+                     generated_image: Option<String>,
+                     preview_image: Option<String>,
++                    attach: Option<Vec<AttachSpec>>,
+                 }
+                 let Args {
+                     code,
+                     credentials,
+                     generated_image,
+                     preview_image,
++                    attach,
+                 } = match serde_json::from_value(args) {
+                     Ok(args) => args,
+                     Err(error) => return (invalid(error), None),
+@@ -491,7 +510,10 @@ impl CodeMode {
+                     cell_id: call_id.to_owned(),
+                     hand,
+                 };
+-                let path = if generated_image.is_some() || preview_image.is_some() {
++                let requested = attach.as_ref().map(Vec::len);
++                let path = if requested.is_some() {
++                    EXEC_V2_PATH
++                } else if generated_image.is_some() || preview_image.is_some() {
+                     IMAGE_EXEC_PATH
+                 } else {
+                     EXEC_PATH
+@@ -500,6 +522,7 @@ impl CodeMode {
+                     cell: body,
+                     generated_png: generated_image,
+                     preview_image,
++                    attach,
+                 };
+                 let url = format!("{}{path}", self.endpoints.executor_url);
+                 match http::post_json(
+@@ -513,13 +536,51 @@ impl CodeMode {
+                 )
+                 .await
+                 {
+-                    Ok(Reply::Ok(body)) => {
++                    Ok(Reply::Ok(mut body)) => {
+                         metadata = operation_metadata(&body);
+-                        tools::render_exec(body).unwrap_or_else(|error| {
++                        let attached = requested.map(|_| {
++                            body.get_mut("attached")
++                                .map(Value::take)
++                                .unwrap_or_default()
++                        });
++                        let error = body["attach_error"].as_str().map(str::to_owned);
++                        let mut rendered = tools::render_exec(body).unwrap_or_else(|error| {
+                             Rendered::error(format!(
+                                 "The executor answered an unreadable cell: {error}"
+                             ))
+-                        })
++                        });
++                        if !rendered.is_error
++                            && let Some(value) = attached
++                        {
++                            let receipt = match (
++                                serde_json::from_value::<Vec<AttachedFile>>(value),
++                                &self.reply_pool,
++                            ) {
++                                (Ok(files), Some(pool)) if Some(files.len()) == requested => {
++                                    crate::reply_files::replace(
++                                        pool,
++                                        &turn.thread_key,
++                                        &turn.request_id,
++                                        files,
++                                    )
++                                    .await
++                                    .ok()
++                                }
++                                _ => None,
++                            };
++                            if let Some(receipt) = receipt {
++                                rendered.text.push_str(&receipt);
++                            } else {
++                                rendered.is_error = true;
++                                rendered
++                                    .text
++                                    .push_str("\nCell ran. Do not repeat successful actions. ");
++                                rendered.text.push_str(
++                                    error.as_deref().unwrap_or("Could not stage reply files."),
++                                );
++                            }
++                        }
++                        rendered
+                     }
+                     Ok(reply) => reply.failure("execute"),
+                     Err(message) => Rendered::error(message),
+@@ -580,6 +641,7 @@ pub struct CentaurTool {
+     execution: Option<ExecutionLock>,
+     spec: ToolSpec,
+     images: bool,
++    root_session: Option<String>,
+     thread_key: String,
+     log: Arc<dyn Turns>,
+     hands: Option<Arc<crate::hands::ThreadHands>>,
+@@ -719,10 +781,11 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+ }
+ 
+ impl CentaurTool {
+-    pub fn enable_images(&mut self) {
++    pub fn enable_files(&mut self, session: &str, images: bool, files: bool) {
+         if self.kind == Kind::Execute {
+-            self.images = true;
+-            crate::images::extend(&mut self.spec);
++            self.images = images;
++            self.root_session = files.then(|| session.to_owned());
++            crate::images::extend(&mut self.spec, images, files);
+         }
+     }
+ 
+@@ -798,6 +861,16 @@ impl Tool for CentaurTool {
+                     )));
+                 }
+             };
++            if args.get("attach").is_some()
++                && (self.root_session.as_deref() != Some(context.session_id())
++                    || self.code_mode.reply_pool.is_none()
++                    || running.cancel_requested
++                    || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()))
++            {
++                return Ok(ToolOutput::error(
++                    "Reply attachments are unavailable in this session.",
++                ));
++            }
+             let preview = args.get("preview_image").is_some();
+             if preview || args.get("generated_image").is_some() {
+                 if !self.images || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()) {
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index 8e981b5e4fa8e8738e84032d5e94479812446827..5c465bdebd2c928a845e04a0ea0d5aefe57c0bfd 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -66,7 +66,7 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
+ |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
+ |- `tools.hand.apply_patch({ input })` applies a patch in the `*** Begin Patch` format.
+ |- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
+-|- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) for upload by an authorized connector in the same cell.
++|- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) for use in the same cell.
+ |- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory into the hand's workspace (returns `{ path, bytes }`).
+ |Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
+ |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
+diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
+index 58dd072b049edd3d06bc73b422662931f202a4d9..16fccf26b464ebb5530b0a239bb7357cb8833759 100644
+--- a/crates/centaur-brain/src/images.rs
++++ b/crates/centaur-brain/src/images.rs
+@@ -38,7 +38,7 @@ const PNG: &str = "data:image/png;base64,";
+ pub fn spec() -> ToolSpec {
+     ToolSpec {
+         name: GENERATE,
+-        description: "Generate or edit raster imagery (photos, backgrounds, artwork, physical concepts, avatars) or edit the last images in this thread. Do not use for app/product UI screens, component mockups, or design-system layouts when Figma or a design skill is available—check those first. The result is visible to you; use its call ID in centaur_execute to deliver it.",
++        description: "Generate or edit raster imagery (photos, backgrounds, artwork, physical concepts, avatars) or edit the last images in this thread. Do not use for app/product UI screens, component mockups, or design-system layouts when Figma or a design skill is available—check those first. The result is visible to you. Use its call ID in centaur_execute to work with generated.png.",
+         input_schema: json!({
+             "type":"object", "additionalProperties":false, "required":["prompt"],
+             "properties": {
+@@ -51,9 +51,18 @@ pub fn spec() -> ToolSpec {
+     }
+ }
+ 
+-pub fn extend(spec: &mut ToolSpec) {
++pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
+     if spec.name == EXECUTE {
+         let props = &mut spec.input_schema["properties"];
++        if files {
++            props["attach"] = json!({"type":"array","maxItems":centaur_codemode_protocol::wire::MAX_ATTACHMENTS,
++                "description":"Replace the reply files with these cell-relative paths. Omit to keep or pass [] to clear.",
++                "items":{"type":"object","additionalProperties":false,"required":["path"],
++                "properties":{"path":{"type":"string","minLength":1},"alt":{"type":"string"}}}});
++        }
++        if !images {
++            return;
++        }
+         props["generated_image"] = json!({"type":"string","minLength":1,
+             "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
+         props["preview_image"] = json!({"type":"string","minLength":1,
+diff --git a/crates/centaur-brain/src/main.rs b/crates/centaur-brain/src/main.rs
+index 5be2edba2a9ac3b406f4068ecc4c7e4aa6e343a6..ba9f22978a7c679b508d06fd72dd10158854cf9b 100644
+--- a/crates/centaur-brain/src/main.rs
++++ b/crates/centaur-brain/src/main.rs
+@@ -12,6 +12,7 @@ mod migrate;
+ mod otel;
+ mod projector;
+ mod prompt;
++mod reply_files;
+ mod server;
+ mod sessions;
+ mod translate;
+@@ -139,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+     let (commands, receiver) = mpsc::unbounded_channel();
+     let mut code_mode =
+         codemode::CodeMode::new(setup.endpoints, tokio::runtime::Handle::current())?;
++    code_mode.reply_pool = sessions.store.clone();
+     code_mode.account_host = sessions.account_calls().map(|store| account_calls::Host {
+         store,
+         commands: commands.downgrade(),
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index b04f2a202b8987711e8ccd05a8e4813e3d0f92d1..badb5a5300c0e1dd3c057f13853c450b640df638 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -517,8 +517,23 @@ impl Projector {
+         }
+         match status {
+             "completed" => {
++                let files = body["reply_files"].as_array().filter(|a| !a.is_empty());
++                if let Some(files) = files {
++                    base["attachments"] = json!(files);
++                }
+                 if let Some(running) = &mut running {
+-                    out.lines(running.turn.complete(at_ms));
++                    let mut lines = running.turn.complete(at_ms);
++                    if let Some(files) = files {
++                        for line in &mut lines {
++                            if let Ok(mut notification) = serde_json::from_str::<Value>(line)
++                                && notification["method"] == "turn/completed"
++                            {
++                                notification["params"]["turn"]["attachments"] = json!(files);
++                                *line = notification.to_string();
++                            }
++                        }
++                    }
++                    out.lines(lines);
+                 }
+                 let mut payload = base;
+                 payload["completion_reason"] = json!("turn_completed");
+diff --git a/crates/centaur-brain/src/prompt.rs b/crates/centaur-brain/src/prompt.rs
+index a06fd95155d188d698c8689db2b8cdbb51ea5884..a95cd13ef38fe5e7b0d85dd1e2733f4d18a89db9 100644
+--- a/crates/centaur-brain/src/prompt.rs
++++ b/crates/centaur-brain/src/prompt.rs
+@@ -8,6 +8,8 @@
+ //! because it is the most specific. Each part is separated by a horizontal
+ //! rule, as the sandbox composes its prompt.
+ 
++use crate::reply_files::Delivery;
++
+ /// The brain's built-in prompt, with a `{workspace}` line [`base`] fills in.
+ const BASE: &str = include_str!("prompts/base.md");
+ 
+@@ -16,11 +18,20 @@ const NO_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You hav
+ const HAND_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You have no shell, filesystem, or repository checkout of your own; for that work, check out a hand (see [Hands]), a Linux machine for this conversation, and work there. Guidance about editing files, running terminal commands, applying patches, or working in a repository applies to work on the hand.";
+ 
+ /// The brain's built-in prompt for a thread with or without hands.
++#[cfg(test)]
+ pub fn base(hands: bool) -> String {
++    capability_prompt(hands, Delivery::new("slack:C:1", None))
++}
++
++fn capability_prompt(hands: bool, files: Delivery) -> String {
+     BASE.trim().replace(
+         "{workspace}",
+         if hands { HAND_WORKSPACE } else { NO_WORKSPACE },
+-    )
++    ).replace("{reply_files}", match files {
++        Delivery::Automatic => "Attach charts, images and files with `centaur_execute` using `attach: [{path, alt}]`. Inspect images with `preview_image` in the same call when available. Each list replaces the previous draft, [] clears it, and omission preserves it. Delivery to this conversation is automatic on completion. Never upload the same reply manually to this thread.",
++        Delivery::Manual => "Files are not delivered automatically from this run. When the task needs a file sent, upload it explicitly with a connector, in the same cell that creates or downloads it.",
++        Delivery::Unavailable => "This conversation cannot receive file attachments. Answer inline with text or Markdown tables. Do not render files to send.",
++    })
+ }
+ 
+ const SEPARATOR: &str = "\n\n---\n\n";
+@@ -83,7 +94,14 @@ fn compose(
+     as_of: Option<&str>,
+     bot_credentials: bool,
+ ) -> String {
+-    compose_with_user_input(custom, hands, as_of, bot_credentials, false)
++    compose_with_user_input(
++        custom,
++        hands,
++        as_of,
++        bot_credentials,
++        false,
++        Delivery::new("slack:C:1", as_of),
++    )
+ }
+ 
+ /// The instructions for a thread, optionally including native question guidance.
+@@ -93,8 +111,9 @@ pub fn compose_with_user_input(
+     as_of: Option<&str>,
+     bot_credentials: bool,
+     user_input: bool,
++    files: Delivery,
+ ) -> String {
+-    let base = base(hands);
++    let base = capability_prompt(hands, files);
+     let cutoff = as_of.map(|as_of| {
+         format!(
+             "[Point-in-time cutoff]\n\
+@@ -206,6 +225,35 @@ mod tests {
+         assert!(!with.contains("{workspace}") && !with.contains(NO_WORKSPACE));
+     }
+ 
++    #[test]
++    fn attachment_instructions_match_the_execute_schema() {
++        for (thread, as_of, delivery) in [
++            ("slack:C:1", None, Delivery::Automatic),
++            ("wf:task:agent:console_workflow", None, Delivery::Manual),
++            ("wf:task:agent:x", Some("2025-06-15"), Delivery::Unavailable),
++            ("slack:C:1", Some("2025-06-15"), Delivery::Unavailable),
++        ] {
++            assert_eq!(Delivery::new(thread, as_of), delivery);
++            let files = delivery == Delivery::Automatic;
++            let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
++            crate::images::extend(&mut spec, true, files);
++            let props = &spec.input_schema["properties"];
++            assert_eq!(props.get("attach").is_some(), files);
++            assert!(props.get("preview_image").is_some());
++            let prompt = capability_prompt(false, delivery);
++            assert_eq!(prompt.contains("`attach:"), files);
++            assert_eq!(prompt.contains("is automatic on completion"), files);
++            assert_eq!(
++                prompt.contains("upload it explicitly"),
++                delivery == Delivery::Manual
++            );
++            assert_eq!(
++                prompt.contains("Do not render files"),
++                delivery == Delivery::Unavailable
++            );
++        }
++    }
++
+     #[test]
+     fn as_of_cutoff_appears_in_composed_prompt() {
+         let composed = compose(
+@@ -264,8 +312,22 @@ mod tests {
+ 
+     #[test]
+     fn user_input_instructions_appear_only_when_enabled() {
+-        let with = compose_with_user_input(Some("Be terse."), true, None, false, true);
+-        let without = compose_with_user_input(Some("Be terse."), true, None, false, false);
++        let with = compose_with_user_input(
++            Some("Be terse."),
++            true,
++            None,
++            false,
++            true,
++            Delivery::Automatic,
++        );
++        let without = compose_with_user_input(
++            Some("Be terse."),
++            true,
++            None,
++            false,
++            false,
++            Delivery::Automatic,
++        );
+         assert!(with.contains(centaur_session_core::user_input::QUESTION_GUIDANCE));
+         assert!(with.contains("[Questions]"));
+         assert!(with.contains(crate::user_input::NAME));
+diff --git a/crates/centaur-brain/src/prompts/base.md b/crates/centaur-brain/src/prompts/base.md
+index 02f9e4b83e9514aa65b814195ef30b7e81750593..fc8de8fd68318d22f022cca1b27904c3160d05f9 100644
+--- a/crates/centaur-brain/src/prompts/base.md
++++ b/crates/centaur-brain/src/prompts/base.md
+@@ -34,7 +34,8 @@
+ |Centaur connectors are typed wrappers over external services such as web search, company context, Slack, Linear, Google Workspace, logs, and metrics. They are your only way to reach external services. Use them even for a single lookup.
+ |Never guess connector or function names. When [Available connectors] lists a function and its input signature, call `centaur_execute` directly as your first tool call without calling `centaur_catalog_search`. Use `centaur_catalog_search` when [Available connectors] is absent, truncated to an index, or missing the needed tool, and call `centaur_catalog_load` when you need full JSDoc or return shapes; the declarations and their JSDoc are the contract. For questions about what this deployment can do, check [Available connectors] or search the catalog rather than relying on memory.
+ |Put independent lookups in one cell with `Promise.all` or `Promise.allSettled`. Run them one after another only when one result shapes the next query.
+-|Credentials are injected outside the cell. Never put keys in a cell. Each cell gets an isolated temporary directory for connector file operations (such as downloads, uploads, and chart rendering); files are deleted when the cell ends, so chain producer and uploader calls in the same cell.
++|Credentials are injected outside the cell. Never put keys in a cell. Each cell has its own temporary directory. Use any files you create or download in that same cell before they disappear.
++|{reply_files}
+ |Do not post replies with `slack.send_message`, `discord.post_message`, `linear.add_comment`, or similar functions unless explicitly asked. When the chat-surface note says Centaur delivers or posts your reply, it does so itself.
+ |For a mutating external action, the first successful response is authoritative. Do not repeat a mutation to get cleaner output. If a retry could duplicate state, explain the risk and ask first.
+ |Follow [Console skills] for listed skills. For others, search the catalog for `skills` to find available lookup and read functions. Skills never expand tool or credential grants.
+diff --git a/crates/centaur-brain/src/reply_files.rs b/crates/centaur-brain/src/reply_files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d02a9779c2ca658339425bc1730a3369f84574b6
+--- /dev/null
++++ b/crates/centaur-brain/src/reply_files.rs
+@@ -0,0 +1,152 @@
++//! Only this authenticated cell exchange carries bytes. The durable public
++//! log contains descriptors and the model sees a short staging receipt.
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use centaur_codemode_protocol::wire::AttachedFile;
++use sqlx::PgPool;
++
++pub fn enabled() -> bool {
++    [
++        "COMPLIANCE_ZDR_ENCLAVE",
++        "API_RS_DISABLE_FILES",
++        "BRAIN_DISABLE_FILES",
++    ]
++    .iter()
++    .all(|key| {
++        matches!(
++            std::env::var(key)
++                .unwrap_or_default()
++                .trim()
++                .to_ascii_lowercase()
++                .as_str(),
++            "" | "0" | "false" | "no" | "off"
++        )
++    })
++}
++
++/// How a thread's files reach its reader. The execute schema and the prompt
++/// both come from this, so they agree.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Delivery {
++    Automatic,
++    /// Workflows read only the final text of their agent turns.
++    Manual,
++    Unavailable,
++}
++
++impl Delivery {
++    pub fn new(thread: &str, as_of: Option<&str>) -> Self {
++        if as_of.is_some() || !enabled() {
++            Self::Unavailable
++        } else if thread.starts_with("wf:") {
++            Self::Manual
++        } else {
++            Self::Automatic
++        }
++    }
++}
++
++pub async fn replace(
++    pool: &PgPool,
++    thread: &str,
++    execution: &str,
++    files: Vec<AttachedFile>,
++) -> Result<String, sqlx::Error> {
++    use std::fmt::Write;
++    let mut tx = pool.begin().await?;
++    sqlx::query(
++        "DELETE FROM nanocode.reply_files
++         WHERE thread_key=$1 AND execution_id=$2 AND published_at IS NULL",
++    )
++    .bind(thread)
++    .bind(execution)
++    .execute(&mut *tx)
++    .await?;
++    let mut receipt = String::new();
++    for file in files {
++        let data = STANDARD
++            .decode(file.data_base64)
++            .map_err(|_| sqlx::Error::Protocol("invalid reply bytes".into()))?;
++        if file.size != data.len() as u64 {
++            return Err(sqlx::Error::Protocol("invalid reply size".into()));
++        }
++        sqlx::query(
++            "INSERT INTO nanocode.reply_files
++                (file_id,thread_key,execution_id,name,mimetype,alt,size_bytes,sha256,data)
++             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 FROM nanocode.thread_sessions t
++             JOIN nanocode.log_turns l ON l.scope=t.session_id
++             WHERE t.thread_key=$2 AND l.request_id=$3 AND l.status='running' AND l.cancel_requested=0
++             RETURNING file_id",
++        )
++        .bind(format!("att_{}", uuid::Uuid::now_v7().simple()))
++        .bind(thread)
++        .bind(execution)
++        .bind(&file.name)
++        .bind(&file.mimetype)
++        .bind(file.alt)
++        .bind(data.len() as i64)
++        .bind(file.sha256)
++        .bind(data)
++        .fetch_one(&mut *tx)
++        .await?;
++        let _ = write!(
++            receipt,
++            "\nStaged reply attachment: {} ({}, {} B)",
++            file.name, file.mimetype, file.size
++        );
++    }
++    tx.commit().await?;
++    Ok(receipt)
++}
++
++pub async fn finish(
++    pool: &PgPool,
++    thread: &str,
++    execution: &str,
++    success: bool,
++) -> Result<(), sqlx::Error> {
++    if !success {
++        replace(pool, thread, execution, vec![]).await?;
++        return Ok(());
++    }
++    // Publish the bytes and append their public descriptors in one statement.
++    // A second notification finds no drafts and preserves the original set.
++    sqlx::query(
++        "WITH published AS (
++        UPDATE nanocode.reply_files SET published_at=now()
++        WHERE thread_key=$1 AND execution_id=$2 AND published_at IS NULL
++        RETURNING file_id,name,mimetype,size_bytes,alt
++    )
++    UPDATE nanocode.log_turns l SET metadata=(l.metadata::jsonb || jsonb_build_object(
++        'reply_files',(SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
++          'id',file_id,'name',name,'mimetype',mimetype,'size',size_bytes,'alt',alt)) ORDER BY file_id)
++          FROM published)))::text
++    FROM nanocode.thread_sessions t WHERE t.thread_key=$1 AND t.session_id=l.scope
++        AND l.request_id=$2 AND EXISTS (SELECT FROM published)",
++    )
++    .bind(thread)
++    .bind(execution)
++    .execute(pool)
++    .await?;
++    Ok(())
++}
++
++/// Publish any drafts these completed turns still have. A host notification
++/// can arrive after a later event has already made the result readable.
++pub async fn finish_completed(
++    pool: &PgPool,
++    thread: &str,
++    executions: &[String],
++) -> Result<(), sqlx::Error> {
++    let drafts: Vec<String> = sqlx::query_scalar(
++        "SELECT DISTINCT execution_id FROM nanocode.reply_files
++         WHERE thread_key=$1 AND execution_id=ANY($2) AND published_at IS NULL",
++    )
++    .bind(thread)
++    .bind(executions)
++    .fetch_all(pool)
++    .await?;
++    for execution in drafts {
++        finish(pool, thread, &execution, true).await?;
++    }
++    Ok(())
++}
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index bfa34fb44273c81db779b3d35673d76cb55fcda1..a3f41c506284c6c75a2ca08cbdafc7bd763ec9dc 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -1002,6 +1002,7 @@ pub(crate) mod tests {
+         let (commands, receiver) = mpsc::unbounded_channel();
+         let sessions = SessionIds::new(database_url.as_deref()).unwrap();
+         let mut code_mode = crate::codemode::tests::code_mode(code_mode_url);
++        std::sync::Arc::get_mut(&mut code_mode).unwrap().reply_pool = sessions.store.clone();
+         std::sync::Arc::get_mut(&mut code_mode)
+             .unwrap()
+             .account_host = sessions
+@@ -1489,7 +1490,9 @@ pub(crate) mod tests {
+                 let call = json!({
+                     "type": "function_call", "id": format!("fc_{turn}"), "call_id": format!("call_cell_{turn}"), "status": "completed",
+                     "name": if account { crate::account_calls::NAME } else if native_questions { crate::user_input::NAME } else { "centaur_execute" },
+-                    "arguments": if send_slack {
++                    "arguments": if input.get(last_user).is_some_and(|v|v.to_string().contains("attach test file")) {
++                        json!({"code":"return 42","attach":[{"path":"a.txt"}]}).to_string()
++                    } else if send_slack {
+                         json!({"action":"slack_send","channel":"C123","channel_name":"partners","private":true,"external":true,"text":"private outbound text"}).to_string()
+                     } else if preview {
+                         json!({"action":"slack_history","channel":"C123"}).to_string()
+@@ -1590,6 +1593,161 @@ pub(crate) mod tests {
+         assert_eq!(bodies.lock().unwrap().len(), 4);
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    #[ignore = "requires an empty disposable REPLY_FILE_TEST_DATABASE_URL"]
++    async fn reply_files_survive_completion_and_sse_replay() {
++        use crate::codemode::tests::{Seen, serve};
++        let admin = std::env::var("REPLY_FILE_TEST_DATABASE_URL").unwrap();
++        let mut url = url::Url::parse(&admin).unwrap();
++        assert_eq!(url.host_str(), Some("127.0.0.1"));
++        assert_eq!(url.path(), "/reply_brain");
++        url.set_username("centaur_brain").unwrap();
++        url.set_password(Some("synthetic")).unwrap();
++        crate::migrate::run(&admin, Some(url.as_ref()))
++            .await
++            .unwrap();
++        let seen = Seen::default();
++        let cell = json!({
++            "ok":true, "calls":[], "logs":[], "ms":1, "result":42,
++            "attached":[{"name":"a.txt","mimetype":"text/plain","size":3,
++                "sha256":"digest","data_base64":"YWJj"}]
++        });
++        let executor = serve(vec![("/v2/exec", 200, cell)], &seen).await;
++        let (model, bodies) = model_server(None).await;
++        let brain = brain_with_storage(
++            &model,
++            &executor,
++            None,
++            None,
++            worker::AllowedBackends::ALL,
++            Some(url.to_string()),
++        )
++        .await;
++        let thread = "api:acl_test:files";
++        let (token, _) = brain.token(thread, now());
++        let request = json!({
++            "request_id":"exe_file","tool_token":token,
++            "input_line":{"type":"user","message":{"content":[{"type":"text","text":"attach test file"}]}}
++        });
++        let (status, _) = brain.submit_body(thread, request).await;
++        assert_eq!(status, 200);
++        let stream = events(&brain, thread, "exe_file").await;
++        assert_eq!(seen.lock().unwrap().len(), 1);
++        assert!(
++            bodies
++                .lock()
++                .unwrap()
++                .last()
++                .unwrap()
++                .to_string()
++                .contains("Staged reply attachment: a.txt")
++        );
++        let frames: Vec<Value> = stream
++            .lines()
++            .filter_map(|s| serde_json::from_str(s.strip_prefix("data:")?).ok())
++            .collect();
++        let turn = frames
++            .iter()
++            .find(|f| f["method"] == "turn/completed")
++            .unwrap();
++        let files = &turn["params"]["turn"]["attachments"];
++        assert_eq!(files[0]["name"], "a.txt");
++        assert!(files[0].get("alt").is_none());
++        assert_eq!(&frames.last().unwrap()["attachments"], files);
++        assert!(!stream.contains("YWJj"));
++        assert_eq!(events(&brain, thread, "exe_file").await, stream);
++        let pool = brain.sessions.store.as_ref().unwrap();
++        let bytes:Vec<u8>=sqlx::query_scalar(
++            "SELECT data FROM nanocode.reply_files WHERE published_at IS NOT NULL AND thread_key=$1",
++        )
++            .bind(thread).fetch_one(pool).await.unwrap();
++        assert_eq!(bytes, b"abc");
++        // A later event made the result readable before the host published.
++        sqlx::query("UPDATE nanocode.reply_files SET published_at=NULL WHERE thread_key=$1")
++            .bind(thread)
++            .execute(pool)
++            .await
++            .unwrap();
++        sqlx::query(
++            "UPDATE nanocode.log_turns SET metadata=(metadata::jsonb - 'reply_files')::text
++             WHERE request_id='exe_file'",
++        )
++        .execute(pool)
++        .await
++        .unwrap();
++        assert_eq!(events(&brain, thread, "exe_file").await, stream);
++        // The drafts of a failed turn stay private however often it is read.
++        let (model, _) = scripted_model(None, |_| true).await;
++        let failing = brain_with_storage(
++            &model,
++            &executor,
++            None,
++            None,
++            worker::AllowedBackends::ALL,
++            Some(url.to_string()),
++        )
++        .await;
++        let failed = "api:acl_test:failed";
++        assert_eq!(failing.submit(failed, "exe_failed", None).await.0, 200);
++        let first = events(&failing, failed, "exe_failed").await;
++        assert!(first.contains("event: session.execution_failed"));
++        sqlx::query(
++            "INSERT INTO nanocode.reply_files
++                (file_id,thread_key,execution_id,name,mimetype,size_bytes,sha256,data)
++             VALUES ('att_' || repeat('0',32),$1,'exe_failed','a','text/plain',1,'digest','a')",
++        )
++        .bind(failed)
++        .execute(pool)
++        .await
++        .unwrap();
++        assert_eq!(events(&failing, failed, "exe_failed").await, first);
++        let published: i64 = sqlx::query_scalar(
++            "SELECT count(published_at) FROM nanocode.reply_files WHERE thread_key=$1",
++        )
++        .bind(failed)
++        .fetch_one(pool)
++        .await
++        .unwrap();
++        assert_eq!(published, 0);
++        sqlx::query("UPDATE nanocode.log_turns SET status='running' WHERE request_id='exe_file'")
++            .execute(pool)
++            .await
++            .unwrap();
++        let draft = || centaur_codemode_protocol::wire::AttachedFile {
++            name: "draft".into(),
++            mimetype: "text/plain".into(),
++            alt: None,
++            size: 3,
++            sha256: "digest".into(),
++            data_base64: "YWJj".into(),
++        };
++        for count in [2, 1, 0, 1] {
++            crate::reply_files::replace(
++                pool,
++                thread,
++                "exe_file",
++                (0..count).map(|_| draft()).collect(),
++            )
++            .await
++            .unwrap();
++            let actual:i64=sqlx::query_scalar(
++                "SELECT count(*) FROM nanocode.reply_files WHERE thread_key=$1 AND published_at IS NULL",
++            )
++                .bind(thread).fetch_one(pool).await.unwrap();
++            assert_eq!(actual, count);
++        }
++        crate::reply_files::finish(pool, thread, "exe_file", false)
++            .await
++            .unwrap();
++        let remaining: i64 =
++            sqlx::query_scalar("SELECT count(*) FROM nanocode.reply_files WHERE thread_key=$1")
++                .bind(thread)
++                .fetch_one(pool)
++                .await
++                .unwrap();
++        assert_eq!(remaining, 1);
++    }
++
+     async fn events(brain: &Brain, thread: &str, execution_id: &str) -> String {
+         events_after(brain, thread, execution_id, 0).await
+     }
+@@ -2596,46 +2754,63 @@ pub(crate) mod tests {
+             &Seen::default(),
+         )
+         .await;
+-        let (model_url, bodies) = model_server(None).await;
+-        let brain = brain_with(&model_url, &executor, None).await;
+-        let thread = "slack:T:C:astra";
+-        let (token, _) = brain.token(thread, now());
+-        let (status, body) = brain.submit_body(thread, json!({
++        for thread in ["slack:T:C:astra", "wf:task:agent:console_workflow"] {
++            let (model_url, bodies) = model_server(None).await;
++            let brain = brain_with(&model_url, &executor, None).await;
++            let (token, _) = brain.token(thread, now());
++            let (status, body) = brain.submit_body(thread, json!({
+             "request_id": "exe_1",
+             "input_line": {"type":"user","model":"gpt-6.3-astra","reasoning":"high",
+                            "message":{"content":[{"type":"text","text":"read the result"}]}},
+             "tool_token":token
+         })).await;
+-        assert_eq!(status, 200, "{body}");
+-        assert!(
+-            events(&brain, thread, "exe_1")
+-                .await
+-                .contains("session.execution_completed")
+-        );
+-        let bodies = bodies.lock().unwrap();
+-        let last = bodies.last().unwrap();
+-        assert_eq!(last["model"], "gpt-6.3-astra");
+-        // Check the SDK's actual DirectOnly inventory, including built-ins and
+-        // subagents, on both the initial request and a continuation after a tool call.
+-        for request in bodies.iter() {
+-            assert_eq!(request["parallel_tool_calls"], false);
+-            let bytes = serde_json::to_vec(request).unwrap();
+-            let converted = crate::astra::ordinary(&bytes, false)
++            assert_eq!(status, 200, "{body}");
++            assert!(
++                events(&brain, thread, "exe_1")
++                    .await
++                    .contains("session.execution_completed")
++            );
++            let bodies = bodies.lock().unwrap();
++            let last = bodies.last().unwrap();
++            assert_eq!(last["model"], "gpt-6.3-astra");
++            // Check the SDK's actual DirectOnly inventory, including built-ins and
++            // subagents, on both the initial request and a continuation after a tool call.
++            for request in bodies.iter() {
++                assert_eq!(request["parallel_tool_calls"], false);
++                let bytes = serde_json::to_vec(request).unwrap();
++                let converted = crate::astra::ordinary(&bytes, false)
++                    .unwrap()
++                    .expect("current SDK inventory must convert");
++                let ordinary: Value = serde_json::from_slice(&converted).unwrap();
++                assert_eq!(ordinary["tools"], request["input"][0]["tools"][0]["tools"]);
++                assert_eq!(ordinary["parallel_tool_calls"], true);
++                // A workflow turn has no automatic delivery, so neither the tool
++                // nor the prompt offers it.
++                let execute = ordinary["tools"]
++                    .as_array()
++                    .unwrap()
++                    .iter()
++                    .find(|tool| tool["name"] == "centaur_execute")
++                    .unwrap();
++                let automatic = !thread.starts_with("wf:");
++                assert_eq!(
++                    execute["parameters"]["properties"].get("attach").is_some(),
++                    automatic
++                );
++                let prompt = developer_texts(request).concat();
++                assert_eq!(prompt.contains("is automatic on completion"), automatic);
++                assert_eq!(prompt.contains("upload it explicitly"), !automatic);
++            }
++            assert_eq!(last["reasoning"]["effort"], "high");
++            assert!(last.get("service_tier").is_none());
++            let result = last["input"]
++                .as_array()
+                 .unwrap()
+-                .expect("current SDK inventory must convert");
+-            let ordinary: Value = serde_json::from_slice(&converted).unwrap();
+-            assert_eq!(ordinary["tools"], request["input"][0]["tools"][0]["tools"]);
+-            assert_eq!(ordinary["parallel_tool_calls"], true);
++                .iter()
++                .find(|item| item["type"] == "function_call_output")
++                .unwrap();
++            assert!(result["output"].to_string().contains(&value));
+         }
+-        assert_eq!(last["reasoning"]["effort"], "high");
+-        assert!(last.get("service_tier").is_none());
+-        let result = last["input"]
+-            .as_array()
+-            .unwrap()
+-            .iter()
+-            .find(|item| item["type"] == "function_call_output")
+-            .unwrap();
+-        assert!(result["output"].to_string().contains(&value));
+     }
+ 
+     /// A model's Code Mode call reaches the executor with the turn's token,
+diff --git a/crates/centaur-brain/src/sessions.rs b/crates/centaur-brain/src/sessions.rs
+index 0779bd58dcfd4e778b451145657f51969487e19a..5d50c2ccd98c97b98c3499d7bffa99910047fb30 100644
+--- a/crates/centaur-brain/src/sessions.rs
++++ b/crates/centaur-brain/src/sessions.rs
+@@ -26,7 +26,7 @@ pub struct Resolved {
+ 
+ #[derive(Clone)]
+ pub struct SessionIds {
+-    store: Option<PgPool>,
++    pub(crate) store: Option<PgPool>,
+     cache: Arc<Mutex<HashMap<String, Resolved>>>,
+ }
+ 
+diff --git a/crates/centaur-brain/src/user_input.rs b/crates/centaur-brain/src/user_input.rs
+index 6330fcc4d9621da4879ed888c105da617899c724..74f64195f5a348414335eaddb63a51a4c864e6e7 100644
+--- a/crates/centaur-brain/src/user_input.rs
++++ b/crates/centaur-brain/src/user_input.rs
+@@ -630,7 +630,7 @@ impl Journal {
+                 "UPDATE log_turns SET metadata = ?3 \
+                  WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
+                  RETURNING request_id",
+-                "UPDATE log_turns SET metadata = $3::text \
++                "UPDATE log_turns SET metadata = (metadata::jsonb || ($3::text::jsonb - 'reply_files'))::text \
+                  WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
+                  RETURNING request_id",
+             ]),
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 1c638ea5e0e20fc6c7f6359c828463492a9d03a2..8ff4e5799cbfdfc75b87b25310874db1ce746d8d 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -751,7 +751,7 @@ impl Brain {
+                 // still wakes the stream.
+                 let opened = self.opened.subscribe();
+                 let outcome = match self.thread(&thread, Open::Existing).await {
+-                    Ok(Some(open)) => open.page(cursor).await,
++                    Ok(Some(open)) => open.page(&self.code_mode, cursor).await,
+                     // No turn yet, so no events. The stream looks again when
+                     // a thread opens.
+                     Ok(None) => Ok(Page {
+@@ -1164,6 +1164,7 @@ impl Brain {
+             .subscription
+             .as_ref()
+             .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
++        let delivery = crate::reply_files::Delivery::new(thread_key, as_of);
+         for mut tool in self.code_mode.tools(
+             thread_key,
+             &turns,
+@@ -1172,9 +1173,11 @@ impl Brain {
+             bot_credentials,
+             execution.as_ref(),
+         ) {
+-            if images.is_some() {
+-                tool.enable_images();
+-            }
++            tool.enable_files(
++                nanocode_session_id,
++                images.is_some(),
++                delivery == crate::reply_files::Delivery::Automatic,
++            );
+             tools = tools.tool(tool);
+         }
+         if interactive.accounts
+@@ -1217,6 +1220,7 @@ impl Brain {
+             as_of,
+             bot_credentials,
+             questions_enabled,
++            delivery,
+         )
+         .into();
+         // Nanocode installs native defaults for missing Codex/Claude harnesses.
+@@ -1261,6 +1265,8 @@ impl Brain {
+         }
+         let runtime = builder.build_async().await?;
+         let host = Arc::new(Host {
++            code_mode: self.code_mode.clone(),
++            thread_key: thread_key.to_owned(),
+             log: Arc::clone(&log),
+             questions: questions.clone(),
+             wake,
+@@ -1986,7 +1992,7 @@ impl Thread {
+         Ok(())
+     }
+ 
+-    async fn page(&self, cursor: PageCursor) -> Result<Page, String> {
++    async fn page(&self, code_mode: &CodeMode, cursor: PageCursor) -> Result<Page, String> {
+         let after = match cursor {
+             PageCursor::After(seq) => seq,
+             PageCursor::Resume(id) => {
+@@ -2012,7 +2018,7 @@ impl Thread {
+             .map(|event| event.expanded(&self.session_id))
+             .collect::<Result<Vec<_>, _>>()
+             .map_err(|error| error.to_string())?;
+-        project_inputs(&self.log, &mut events)
++        project_inputs(&self.log, &mut events, Some((code_mode, &self.thread_key)))
+             .await
+             .map_err(|error| error.to_string())?;
+         Ok(Page {
+@@ -2135,6 +2141,8 @@ impl Thread {
+ /// Flushes the session log and wakes event streams up to the highest committed
+ /// sequence number, then forwards telemetry and activity-summary inputs.
+ struct Host {
++    code_mode: Arc<codemode::CodeMode>,
++    thread_key: String,
+     log: Arc<SessionLog<dyn Sql>>,
+     questions: user_input::Questions,
+     /// The highest committed seq.
+@@ -2166,24 +2174,42 @@ impl InboxHost for Host {
+                     if let Ok(expanded) = event.expanded(&self.session_id)
+                         && let Ok(body) = serde_json::from_str::<Value>(expanded.event.get())
+                         && body["type"] == "result"
++                        && body["source"] != "subagent"
+                         && !(body["status"] == "cancelled" && body["steered"] == true)
+                         && let Some(request_id) = expanded
+                             .request_id
+                             .as_deref()
+                             .or_else(|| body["request_id"].as_str())
+-                        && let Err(error) = self
++                    {
++                        if let Some(pool) = self.code_mode.reply_pool.clone() {
++                            let thread = self.thread_key.clone();
++                            let execution = request_id.to_owned();
++                            let success =
++                                body["status"] == "completed" && crate::reply_files::enabled();
++                            self.code_mode
++                                .runtime
++                                .spawn(async move {
++                                    crate::reply_files::finish(&pool, &thread, &execution, success)
++                                        .await
++                                })
++                                .await
++                                .map_err(|e| e.to_string())?
++                                .map_err(|e| e.to_string())?;
++                        }
++                        if let Err(error) = self
+                             .questions
+                             .cancel_turn(
+                                 request_id,
+                                 "the turn ended before the question was answered",
+                             )
+                             .await
+-                    {
+-                        warn!(
+-                            %error,
+-                            execution_id = request_id,
+-                            "could not close terminal turn's questions"
+-                        );
++                        {
++                            warn!(
++                                %error,
++                                execution_id = request_id,
++                                "could not close terminal turn's questions"
++                            );
++                        }
+                     }
+                 }
+                 self.wake.send_if_modified(|latest| {
+@@ -2585,15 +2611,32 @@ async fn replay_boundary(log: &ThreadLog, id: u64, durable: u64) -> Result<u64,
+     Ok(0)
+ }
+ 
+-/// Read only the public input, in one scoped lookup per page containing
+-/// submissions. SessionLog::turn would also fetch prompts and results, once
+-/// per turn. Match both keys and the first sequence before projecting.
+-async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(), Error> {
++/// Read public inputs and reply descriptors in one scoped lookup per page.
++/// SessionLog::turn would also fetch prompts and results, once per turn.
++/// Match both keys and the submission sequence before projecting.
++/// With `replies`, completed turns on the page publish leftover drafts first.
++async fn project_inputs(
++    log: &ThreadLog,
++    events: &mut [LoggedEvent],
++    replies: Option<(&CodeMode, &str)>,
++) -> Result<(), Error> {
+     let mut queued = HashMap::new();
++    let mut completed = HashMap::new();
+     for event in events {
+         // Only decode potential lifecycle entries. Agent output can also
+         // contain the word "queued", including inside tool results.
+         let raw = event.event.get();
++        if raw.contains("\"result\"") {
++            let body: Value = serde_json::from_str(raw)?;
++            if body["type"] == "result"
++                && body["status"] == "completed"
++                && body["source"] != "subagent"
++                && let Some(id) = event.request_id.as_deref()
++            {
++                completed.insert(id, &mut event.event);
++                continue;
++            }
++        }
+         if raw.contains("\"queued\"") && serde_json::from_str::<Value>(raw)?["type"] == "queued" {
+             let id = event
+                 .request_id
+@@ -2602,15 +2645,27 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
+             queued.insert(id, (event.seq, &mut event.event));
+         }
+     }
+-    if queued.is_empty() {
++    if queued.is_empty() && completed.is_empty() {
+         return Ok(());
+     }
+-    let ids = serde_json::to_string(&queued.keys().collect::<Vec<_>>())?;
++    if !completed.is_empty()
++        && crate::reply_files::enabled()
++        && let Some((code_mode, thread)) = replies
++        && let Some(pool) = code_mode.reply_pool.clone()
++    {
++        let thread = thread.to_owned();
++        let ids: Vec<String> = completed.keys().map(|id| (*id).to_owned()).collect();
++        code_mode
++            .runtime
++            .spawn(async move { crate::reply_files::finish_completed(&pool, &thread, &ids).await })
++            .await??;
++    }
++    let ids = serde_json::to_string(&queued.keys().chain(completed.keys()).collect::<Vec<_>>())?;
+     let select = SqlStatement {
+         sql: log.host().dialect().pick(&[
+-            "SELECT request_id, CAST(first_seq AS TEXT), json_extract(metadata, '$.public_input')
++            "SELECT request_id, CAST(first_seq AS TEXT), json_extract(metadata, '$.public_input'), json_extract(metadata,'$.reply_files')
+              FROM log_turns WHERE scope = ?1 AND request_id IN (SELECT value FROM json_each(?2))",
+-            "SELECT request_id, first_seq::text, (metadata::json -> 'public_input')::text
++            "SELECT request_id, first_seq::text, (metadata::json -> 'public_input')::text, (metadata::json -> 'reply_files')::text
+              FROM log_turns WHERE scope = $1::text AND request_id IN
+              (SELECT json_array_elements_text($2::text::json))",
+         ]),
+@@ -2621,9 +2676,21 @@ async fn project_inputs(log: &ThreadLog, events: &mut [LoggedEvent]) -> Result<(
+         .run(SqlAccess::Read, "read queued user messages", &[select])
+         .await?;
+     for row in &rows[0] {
+-        let [Some(id), Some(seq), message] = row.as_slice() else {
++        let [Some(id), Some(seq), message, files] = row.as_slice() else {
+             return Err("invalid queued user message row".into());
+         };
++        if let Some(event) = completed.remove(id.as_str()) {
++            if let Some(files) = files
++                && crate::reply_files::enabled()
++            {
++                let mut body: Value = serde_json::from_str(event.get())?;
++                body["reply_files"] = serde_json::from_str(files)?;
++                *event = to_raw_value(&body)?;
++            }
++            if !queued.contains_key(id.as_str()) {
++                continue;
++            }
++        }
+         let Some((first, body)) = queued.remove(id.as_str()) else {
+             return Err("unexpected queued user message".into());
+         };
+@@ -4107,7 +4174,7 @@ mod tests {
+                     log.page(after, PAGE_LIMIT).await.unwrap()
+                 };
+                 pages += 1;
+-                project_inputs(log, &mut page.events).await.unwrap();
++                project_inputs(log, &mut page.events, None).await.unwrap();
+                 for item in page.events {
+                     let item = item.expanded(log.scope()).unwrap();
+                     events.extend(projector.project(&Entry {
+@@ -4332,8 +4399,8 @@ mod tests {
+             let mut events = log.page(0, PAGE_LIMIT).await.unwrap().events;
+             let mut wrong = events[1].clone();
+             wrong.seq += 1;
+-            assert!(project_inputs(&log, &mut [wrong]).await.is_err());
+-            project_inputs(&log, &mut events).await.unwrap();
++            assert!(project_inputs(&log, &mut [wrong], None).await.is_err());
++            project_inputs(&log, &mut events, None).await.unwrap();
+             let bodies: Vec<Value> = events
+                 .iter()
+                 .map(|e| serde_json::from_str(e.event.get()).unwrap())
+@@ -4889,7 +4956,10 @@ mod tests {
+                 thread.log.turn("first").await.unwrap().unwrap().state,
+                 TurnState::Completed
+             );
+-            let page = thread.page(PageCursor::After(0)).await.unwrap();
++            let page = thread
++                .page(&brain.code_mode, PageCursor::After(0))
++                .await
++                .unwrap();
+             let mut withdrawn = false;
+             for event in page
+                 .events
+diff --git a/crates/centaur-codemode-protocol/src/wire.rs b/crates/centaur-codemode-protocol/src/wire.rs
+index 4b444489f60dfb17611e4ed641b519c787f71a64..29ad94b99f123882ce2ef3770416f7caf0a8b761 100644
+--- a/crates/centaur-codemode-protocol/src/wire.rs
++++ b/crates/centaur-codemode-protocol/src/wire.rs
+@@ -8,6 +8,7 @@
+ //! |---|---|---|
+ //! | `POST /v1/exec` | [`ExecRequest`] | the cell response: `{ok, result?, error?, logs, calls, ms}` |
+ //! | `POST /v1/exec/images` | [`ImageCell`] | the cell response with an optional base64 preview |
++//! | `POST /v2/exec` | [`ImageCell`] | cell response with optional preview and reply files |
+ //! | `POST /v1/search` | [`SearchRequest`] | `{results, catalog_revision}` |
+ //! | `POST /v1/load` | [`LoadRequest`] | `{tool, description, brief}`, or `404` |
+ //! | `GET /ambient` | — | [`AmbientResponse`]: `{catalog_revision, ambient, truncated}` |
+@@ -26,6 +27,8 @@ pub const EXEC_PATH: &str = "/v1/exec";
+ /// Use a separate route so an older executor refuses the entire cell before
+ /// running a connector with a missing image (for example, an upload).
+ pub const IMAGE_EXEC_PATH: &str = "/v1/exec/images";
++pub const EXEC_V2_PATH: &str = "/v2/exec";
++pub const MAX_ATTACHMENTS: usize = 8;
+ pub const SEARCH_PATH: &str = "/v1/search";
+ pub const LOAD_PATH: &str = "/v1/load";
+ pub const AMBIENT_PATH: &str = "/ambient";
+@@ -60,6 +63,24 @@ pub struct ImageCell {
+     pub generated_png: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub preview_image: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub attach: Option<Vec<AttachSpec>>,
++}
++
++#[derive(Serialize, Deserialize)]
++pub struct AttachSpec {
++    pub path: String,
++    pub alt: Option<String>,
++}
++
++#[derive(Serialize, Deserialize)]
++pub struct AttachedFile {
++    pub name: String,
++    pub mimetype: String,
++    pub size: u64,
++    pub alt: Option<String>,
++    pub sha256: String,
++    pub data_base64: String,
+ }
+ 
+ /// Run one cell.
+@@ -98,6 +119,18 @@ pub struct AmbientResponse {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn omitted_and_empty_attachments_are_distinct() {
++        let mut cell: ImageCell = serde_json::from_str(r#"{"code":"","cell_id":"c"}"#).unwrap();
++        assert!(cell.attach.is_none());
++        assert!(serde_json::to_value(&cell).unwrap().get("attach").is_none());
++        cell.attach = Some(vec![]);
++        assert_eq!(
++            serde_json::to_value(&cell).unwrap()["attach"],
++            serde_json::json!([])
++        );
++    }
++
+     #[test]
+     fn hand_target_debug_redacts_token_and_exec_request_skips_none() {
+         let target = HandTarget {
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index be48d157c8d280cabd3e26d4922842e22644cb47..7e41d7b98be4ee44ed8319abbad4e4251b0f8785 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -30,8 +30,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
+ use centaur_codemode_protocol::{
+     token::{TurnClaims, TurnTokenVerifier, bearer},
+     wire::{
+-        AMBIENT_PATH, AmbientResponse, EXEC_PATH, ExecRequest as WireExec, IMAGE_EXEC_PATH,
+-        ImageCell, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
++        AMBIENT_PATH, AmbientResponse, AttachSpec, AttachedFile, EXEC_PATH, EXEC_V2_PATH,
++        ExecRequest as WireExec, IMAGE_EXEC_PATH, ImageCell, LOAD_PATH, LoadRequest,
++        MAX_ATTACHMENTS, MAX_RESPONSE_BYTES, SEARCH_PATH, SearchRequest,
+     },
+ };
+ use serde_json::{Value, json};
+@@ -137,6 +138,12 @@ pub fn router(engine: Engine, config: Config) -> Router {
+                 crate::engine::MAX_RESULT_BYTES,
+             )),
+         )
++        .route(
++            EXEC_V2_PATH,
++            post(image_exec).layer(axum::extract::DefaultBodyLimit::max(
++                crate::engine::MAX_RESULT_BYTES,
++            )),
++        )
+         .route(SEARCH_PATH, post(search_tools))
+         .route(LOAD_PATH, post(load))
+         .route(AMBIENT_PATH, get(ambient))
+@@ -252,22 +259,26 @@ async fn exec(
+     headers: HeaderMap,
+     Json(request): Json<WireExec>,
+ ) -> Response {
+-    run_cell(state, turn, headers, request, None, None).await
++    run_cell(state, turn, headers, request, None, None, None).await
+ }
+ 
+ async fn image_exec(
+     State(state): State<AppState>,
+     Extension(turn): Extension<Turn>,
+     headers: HeaderMap,
++    uri: axum::http::Uri,
+     Json(request): Json<ImageCell>,
+ ) -> Response {
+     if turn.claims.as_of.is_some() {
+         return (
+             StatusCode::FORBIDDEN,
+-            Json(json!({"error":"Images are unavailable in cutoff sessions."})),
++            Json(json!({"error":"Images and reply files are unavailable in cutoff sessions."})),
+         )
+             .into_response();
+     }
++    if uri.path() != EXEC_V2_PATH && request.attach.is_some() {
++        return StatusCode::BAD_REQUEST.into_response();
++    }
+     run_cell(
+         state,
+         turn,
+@@ -275,6 +286,7 @@ async fn image_exec(
+         request.cell,
+         request.generated_png,
+         request.preview_image,
++        request.attach,
+     )
+     .await
+ }
+@@ -286,6 +298,7 @@ async fn run_cell(
+     request: WireExec,
+     generated_png: Option<String>,
+     preview_image: Option<String>,
++    attach: Option<Vec<AttachSpec>>,
+ ) -> Response {
+     let started = Instant::now();
+     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
+@@ -375,6 +388,10 @@ async fn run_cell(
+             .map(|(_, data)| STANDARD.encode(data)),
+         _ => None,
+     };
++    let attached = match attach {
++        Some(specs) if response.ok => Some(read_attachments(&files, specs).await),
++        _ => None,
++    };
+     drop(scratch);
+     // Cell code, arguments, results and logs are never logged.
+     tracing::info!(
+@@ -388,34 +405,136 @@ async fn run_cell(
+         failed_calls = response.calls.iter().filter(|call| !call.ok).count(),
+         "request"
+     );
+-    cell_reply(response, preview)
++    cell_reply(response, preview, attached)
++}
++
++const TOO_LARGE: &str = "Reply attachments exceed the 24 MiB cell response budget.";
++
++fn sniff(name: &str, data: &[u8]) -> &'static str {
++    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
++        return "image/png";
++    }
++    if data.starts_with(b"\xff\xd8\xff") {
++        return "image/jpeg";
++    }
++    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
++        return "image/gif";
++    }
++    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
++        return "image/webp";
++    }
++    if data.starts_with(b"%PDF-") {
++        return "application/pdf";
++    }
++    if data.get(4..8) == Some(b"ftyp") && data.len() >= 12 {
++        return "video/mp4";
++    }
++    if name.to_ascii_lowercase().ends_with(".svg")
++        || data.windows(4).any(|s| s.eq_ignore_ascii_case(b"<svg"))
++    {
++        return "image/svg+xml";
++    }
++    let ext = name
++        .rsplit_once('.')
++        .map(|(_, e)| e.to_ascii_lowercase())
++        .unwrap_or_default();
++    if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
++        return match ext.as_str() {
++            "csv" => "text/csv",
++            "json" if serde_json::from_slice::<&serde_json::value::RawValue>(data).is_ok() => {
++                "application/json"
++            }
++            _ => "text/plain",
++        };
++    }
++    "application/octet-stream"
++}
++
++async fn read_attachments(
++    files: &Files,
++    specs: Vec<AttachSpec>,
++) -> Result<Vec<AttachedFile>, String> {
++    if specs.len() > MAX_ATTACHMENTS {
++        return Err(format!("Attach at most {MAX_ATTACHMENTS} files per cell."));
++    }
++    let mut remaining = MAX_RESPONSE_BYTES;
++    let mut out = Vec::new();
++    for spec in specs {
++        let mut name: String = spec
++            .path
++            .rsplit(['/', '\\'])
++            .next()
++            .unwrap_or_default()
++            .chars()
++            .filter(|c| !c.is_control())
++            .collect();
++        if name.trim().is_empty() {
++            name = "attachment".into();
++        }
++        let (_, data) = files.read(&spec.path).await.map_err(|_| {
++            format!("Cannot attach {name}. Check the cell path and file read limit.")
++        })?;
++        remaining = remaining
++            .checked_sub(data.len().div_ceil(3) * 4)
++            .ok_or(TOO_LARGE)?;
++        out.push(AttachedFile {
++            mimetype: sniff(&name, &data).into(),
++            name,
++            size: data.len() as u64,
++            alt: spec.alt,
++            sha256: hex::encode(Sha256::digest(&data)),
++            data_base64: STANDARD.encode(data),
++        });
++    }
++    Ok(out)
+ }
+ 
+-fn cell_reply(response: crate::engine::ExecResponse, preview: Option<String>) -> Response {
++fn cell_reply(
++    response: crate::engine::ExecResponse,
++    preview: Option<String>,
++    attached: Option<Result<Vec<AttachedFile>, String>>,
++) -> Response {
+     use axum::body::HttpBody;
+-    use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+     #[derive(serde::Serialize)]
+-    struct Reply<'a> {
++    struct Reply {
+         #[serde(flatten)]
+-        response: &'a crate::engine::ExecResponse,
+-        preview: String,
++        response: crate::engine::ExecResponse,
++        #[serde(skip_serializing_if = "Option::is_none")]
++        preview: Option<String>,
++        #[serde(skip_serializing_if = "Option::is_none")]
++        attached: Option<Vec<AttachedFile>>,
++        #[serde(skip_serializing_if = "Option::is_none")]
++        attach_error: Option<String>,
+     }
+-    if let Some(preview) = preview {
+-        let reply = Json(Reply {
+-            response: &response,
+-            preview,
+-        })
+-        .into_response();
+-        if reply
++    let (attached, attach_error) = match attached {
++        Some(Ok(files)) => (Some(files), None),
++        Some(Err(error)) => (None, Some(error)),
++        None => (None, None),
++    };
++    let mut reply = Reply {
++        response,
++        preview,
++        attached,
++        attach_error,
++    };
++    // Measure the actual JSON, including receipts and base64. Drop the optional
++    // preview first, then reject the whole attachment set without losing actions.
++    while reply.preview.is_some() || reply.attached.is_some() {
++        let encoded = Json(&reply).into_response();
++        if encoded
+             .body()
+             .size_hint()
+             .upper()
+-            .is_some_and(|bytes| bytes <= MAX_RESPONSE_BYTES as u64)
++            .is_some_and(|n| n <= MAX_RESPONSE_BYTES as u64)
+         {
+-            return reply;
++            return encoded;
++        }
++        if reply.preview.take().is_none() {
++            reply.attached = None;
++            reply.attach_error = Some(TOO_LARGE.into());
+         }
+     }
+-    Json(response).into_response()
++    Json(reply).into_response()
+ }
+ 
+ async fn search_tools(
+@@ -601,6 +720,76 @@ mod preview_tests {
+         assert_eq!(parse_ambient_max_bytes(Some("0")), 0);
+     }
+ 
++    #[tokio::test]
++    async fn attachments_use_scratch_bytes_and_fail_as_a_set() {
++        let scratch = tempfile::tempdir().unwrap();
++        let files = Files::new_ephemeral(scratch.path(), None).unwrap();
++        let spec = |p: &str| AttachSpec {
++            path: p.into(),
++            alt: Some("notes".into()),
++        };
++        files.write("dir/name\n.png", b"abc").await.unwrap();
++        let f = read_attachments(&files, vec![spec("dir/name\n.png")])
++            .await
++            .unwrap()
++            .pop()
++            .unwrap();
++        assert_eq!(f.name, "name.png");
++        assert_eq!(f.mimetype, "text/plain");
++        assert_eq!(f.data_base64, "YWJj");
++        assert_eq!(
++            f.sha256,
++            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++        );
++        assert!(
++            read_attachments(&files, vec![spec("dir/name\n.png"), spec("../missing")])
++                .await
++                .is_err()
++        );
++        assert_eq!(sniff("bad.png", b"<svg>"), "image/svg+xml");
++        assert_eq!(sniff("x", b"\x89PNG\r\n\x1a\n"), "image/png");
++        assert_eq!(sniff("x.jpg", b"\xff\xff"), "application/octet-stream");
++        assert_eq!(sniff("x", b"%PDF-1.4"), "application/pdf");
++        for (head, mime) in [
++            (&b"\x89PNG\r\n\x1a\n"[..], "image/png"),
++            (b"\xff\xd8\xff", "image/jpeg"),
++            (b"GIF89a", "image/gif"),
++            (b"RIFF\0\0\0\0WEBP", "image/webp"),
++            (b"%PDF-1.4", "application/pdf"),
++            (b"\0\0\0\x18ftypmp42", "video/mp4"),
++        ] {
++            assert_eq!(sniff("x", &[head, b"<svg>"].concat()), mime);
++        }
++    }
++
++    #[tokio::test]
++    async fn over_budget_attachments_keep_the_action_receipt() {
++        let response = crate::engine::ExecResponse {
++            ok: true,
++            result: Some(json!({"receipt":"sent"})),
++            error: None,
++            logs: vec![],
++            calls: vec![],
++            ms: 1,
++        };
++        let file = AttachedFile {
++            name: "x".into(),
++            mimetype: "text/plain".into(),
++            size: 0,
++            sha256: "test".into(),
++            alt: None,
++            data_base64: "x".repeat(MAX_RESPONSE_BYTES),
++        };
++        let reply = cell_reply(response, None, Some(Ok(vec![file])));
++        let bytes = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
++            .await
++            .unwrap();
++        let value: Value = serde_json::from_slice(&bytes).unwrap();
++        assert_eq!(value["result"]["receipt"], "sent");
++        assert!(value.get("attached").is_none());
++        assert_eq!(value["attach_error"], TOO_LARGE);
++    }
++
+     #[tokio::test]
+     async fn an_optional_preview_cannot_push_a_successful_receipt_over_the_brain_budget() {
+         use centaur_codemode_protocol::wire::MAX_RESPONSE_BYTES;
+@@ -617,7 +806,7 @@ mod preview_tests {
+         };
+         // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
+         let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
+-        let reply = cell_reply(result, Some(preview));
++        let reply = cell_reply(result, Some(preview), None);
+         let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
+             .await
+             .unwrap();
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index 0403650a9c1aca31e0f6fd4ecd8a9c122af18ace..ad96c5abd035956ade1dfc036b1c103c298f3b51 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -608,6 +608,45 @@ async fn signed_connector_grants_and_executor_policy_survive_reload() {
+     }
+ }
+ 
++#[tokio::test]
++async fn reply_files_require_v2_and_a_successful_uncut_cell() {
++    let fx = executor().await;
++    let token = fx.token("prn_files", ToolPolicy::default());
++    let path = "/v2/exec";
++    let save = r#"await tools.demo.save_and_read({path:"out/a.txt",text:"abc"});"#;
++    let mut body = json!({"cell_id":"f","code":format!("{save}return 42;"),"preview_image":"out/a.txt",
++        "attach":[{"path":"out/a.txt","alt":"notes"}]});
++    let cutoff = fx.turn_token_with_as_of(
++        "prn_files",
++        None,
++        ToolPolicy::default(),
++        "exe_files",
++        Some("2025-01-01T00:00:00Z"),
++    );
++    assert_eq!(fx.post(path, Some(&cutoff), body.clone()).await.0, 403);
++    assert_eq!(
++        fx.post("/v1/exec/images", Some(&token), body.clone())
++            .await
++            .0,
++        400
++    );
++    let (status, reply) = fx.post(path, Some(&token), body.clone()).await;
++    assert_eq!(status, 200);
++    assert_eq!(reply["attached"][0]["data_base64"], "YWJj");
++    assert_eq!(reply["attached"][0]["alt"], "notes");
++    assert_eq!(reply["preview"], "YWJj");
++    body["attach"][0]["path"] = json!("missing");
++    let (_, reply) = fx.post(path, Some(&token), body.clone()).await;
++    assert_eq!(reply["result"], 42);
++    assert!(reply["attach_error"].as_str().unwrap().contains("missing"));
++    assert!(reply.get("attached").is_none());
++    body["attach"][0]["path"] = json!("out/a.txt");
++    body["code"] = json!(format!("{save}throw new Error('oops');"));
++    let (_, reply) = fx.post(path, Some(&token), body).await;
++    assert_eq!(reply["ok"], false);
++    assert!(reply.get("attached").is_none());
++}
++
+ #[tokio::test]
+ async fn image_cells_use_only_this_cell_scratch_and_keep_receipts() {
+     use base64::{Engine as _, engine::general_purpose::STANDARD};
+diff --git a/packages/rendering/src/codex-app-server.test.ts b/packages/rendering/src/codex-app-server.test.ts
+index 6ecf6b422223f9cb788471ab37f6575f09f0b2bc..d70b67be2c51ccf52ffa07cfc7492b0c1fbe80fd 100644
+--- a/packages/rendering/src/codex-app-server.test.ts
++++ b/packages/rendering/src/codex-app-server.test.ts
+@@ -8,6 +8,21 @@ import {
+ import type { RendererEvent } from './types'
+ 
+ describe('CodexAppServerRendererEventMapper', () => {
++  it('carries only reply descriptors through native and replayed terminal events', () => {
++    const file = { id: 'att_' + 'a'.repeat(32), name: 'chart.png', mimetype: 'image/png', size: 3, alt: 'Sales' }
++    const attachments = [{ ...file, data_base64: 'private' }, { ...file, id: '../bad' }]
++    for (const source of [
++      { method: 'turn/completed', params: { turn: { status: 'completed', attachments } } },
++      { eventKind: 'session.execution_completed', data: { attachments } }
++    ]) {
++      const mapper = new CodexAppServerRendererEventMapper()
++      expect(mapper.process(source).at(-1)).toMatchObject({
++        type: 'renderer.done', answerMarkdown: '', attachments: [file]
++      })
++      expect(mapper.process(source)).toEqual([])
++    }
++  })
++
+   it.each([
+     ['', ''],
+     ['\n', ''],
+diff --git a/packages/rendering/src/codex-app-server.ts b/packages/rendering/src/codex-app-server.ts
+index 99141aa01d5dbb6d802e927a12239ae2caa0ef36..aac6699de30dcdcfe8ce9a196e2a3e1b03b559cc 100644
+--- a/packages/rendering/src/codex-app-server.ts
++++ b/packages/rendering/src/codex-app-server.ts
+@@ -7,6 +7,7 @@ import {
+ } from './chat-sdk'
+ import { elementsToPlainText, preformatted as pre, section, text } from './rich-text'
+ import type {
++  ReplyAttachment,
+   RendererEvent,
+   RendererLogInfo,
+   RendererTaskBlock,
+@@ -128,7 +129,7 @@ export class CodexAppServerRendererEventMapper
+ 
+     const rustMapped = rustSessionEventToServerNotification(source)
+     if (rustMapped?.kind === 'failed') return this.fail(rustMapped.error)
+-    if (rustMapped?.kind === 'completed') return this.complete(rustMapped.resultText)
++    if (rustMapped?.kind === 'completed') return this.complete(rustMapped.resultText, rustMapped.attachments)
+     if (rustMapped?.kind === 'cancelled') {
+       this.state.interrupted = true
+       return this.complete(
+@@ -149,17 +150,18 @@ export class CodexAppServerRendererEventMapper
+     return notification ? this.processNotification(notification) : []
+   }
+ 
+-  flush(): RendererEvent[] {
++  flush(attachments?: ReplyAttachment[]): RendererEvent[] {
+     if (this.state.done) return []
+     promoteUnphasedMessages(this.state)
+     this.state.done = true
+     const out: RendererEvent[] = []
+     completeOpenTasks(this.state)
+     this.emitActivitySummary(out, { final: true })
+-    this.ensureFinalAnswerText()
++    if (!attachments?.length) this.ensureFinalAnswerText()
+     this.emitPendingAssistantText(out, { force: true })
+     out.push({
+       type: 'renderer.done',
++      ...(attachments?.length ? { attachments } : {}),
+       answerMarkdown: this.state.answerText,
+       ...(this.state.interrupted ? { interrupted: true } : {}),
+       streamFinalUpdates: true,
+@@ -168,7 +170,7 @@ export class CodexAppServerRendererEventMapper
+     return out
+   }
+ 
+-  private complete(resultText?: string): RendererEvent[] {
++  private complete(resultText?: string, attachments?: ReplyAttachment[]): RendererEvent[] {
+     if (this.state.done) return []
+     promoteUnphasedMessages(this.state)
+     const normalized = resultText?.trim() ?? ''
+@@ -177,10 +179,10 @@ export class CodexAppServerRendererEventMapper
+       this.state.harnessAnswerText += normalized
+       recomposeBuffers(this.state)
+       this.emitPendingAssistantText(out, { force: true })
+-      out.push(...this.flush())
++      out.push(...this.flush(attachments))
+       return out
+     }
+-    return this.flush()
++    return this.flush(attachments)
+   }
+ 
+   isDone(): boolean {
+@@ -374,7 +376,9 @@ export class CodexAppServerRendererEventMapper
+         this.emitPendingAssistantText(out, { force: true })
+       }
+       if (willClose) {
+-        out.push(...this.flush())
++        const files = event.type === 'turn.completed' && !this.state.interrupted
++          ? replyAttachments(event.turn?.attachments) : undefined
++        out.push(...this.flush(files))
+       }
+     }
+ 
+@@ -695,7 +699,7 @@ export const INTERRUPTED_TEXT = 'Execution interrupted.'
+ export type RustSessionMappingResult =
+   | { kind: 'notification'; notification: ServerNotification }
+   | { kind: 'failed'; error: string }
+-  | { kind: 'completed'; resultText?: string }
++  | { kind: 'completed'; resultText?: string; attachments?: ReplyAttachment[] }
+   // `notice` is the interruption wording shown when no answer text exists.
+   | { kind: 'cancelled'; resultText?: string; notice: string }
+   | { kind: 'status'; status: string }
+@@ -753,9 +757,11 @@ export function rustSessionEventToServerNotification(source: unknown): RustSessi
+ 
+   if (eventKind === 'session.execution_completed') {
+     const data = isRecord(source.data) ? source.data : source
++    const attachments = replyAttachments(data.attachments)
+     const resultText = terminalResultText(data).trim()
+     return {
+       kind: 'completed',
++      ...(attachments.length ? { attachments } : {}),
+       ...(resultText ? { resultText } : {})
+     }
+   }
+@@ -806,6 +812,17 @@ function isRecord(value: unknown): value is Record<string, any> {
+   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+ }
+ 
++function replyAttachments(value: unknown): ReplyAttachment[] {
++  if (!Array.isArray(value)) return []
++  return value.flatMap(file => {
++    if (!isRecord(file) || typeof file.id !== 'string' || !/^att_[a-f0-9]{32}$/.test(file.id)
++      || typeof file.name !== 'string' || typeof file.mimetype !== 'string'
++      || typeof file.size !== 'number' || !Number.isSafeInteger(file.size) || file.size < 0) return []
++    return [{ id: file.id, name: file.name, mimetype: file.mimetype, size: file.size,
++      ...(typeof file.alt === 'string' ? { alt: file.alt } : {}) }]
++  })
++}
++
+ function normalizeServerNotification(source: unknown): ServerNotification | null {
+   if (!isRecord(source)) return null
+   if (typeof source.type === 'string') return source as ServerNotification
+diff --git a/packages/rendering/src/index.ts b/packages/rendering/src/index.ts
+index 3a388d6aec7151123b25652e9194990a1f023654..1f417c431c21e348546e7417ff60f592b6b09a34 100644
+--- a/packages/rendering/src/index.ts
++++ b/packages/rendering/src/index.ts
+@@ -22,6 +22,7 @@ export type {
+   ChatSDKSessionClosed
+ } from './chat-sdk'
+ export type {
++  ReplyAttachment,
+   RendererEvent,
+   RendererLogInfo,
+   RendererSourceMapper,
+diff --git a/packages/rendering/src/types.ts b/packages/rendering/src/types.ts
+index 750bfdc1c1b20052ae5e6dfcb3cd645a59cccc92..6458d4976ee4fc53b1690399634564b232ba5ab5 100644
+--- a/packages/rendering/src/types.ts
++++ b/packages/rendering/src/types.ts
+@@ -22,6 +22,14 @@ export type RendererSessionOpenInput = {
+   metadata?: Record<string, unknown>
+ }
+ 
++export type ReplyAttachment = {
++  id: string
++  name: string
++  mimetype: string
++  size: number
++  alt?: string
++}
++
+ export type RendererEvent =
+   | {
+       type: 'renderer.session.open'
+@@ -56,6 +64,7 @@ export type RendererEvent =
+     }
+   | {
+       type: 'renderer.done'
++      attachments?: ReplyAttachment[]
+       answerMarkdown?: string
+       error?: string
+       /** The execution was stopped before it finished. */
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index e33633666933300315369951604c154060f06ece..bb7acb4c1eb9adda5c93de6c03c6a6eeacdc6ac1 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -1,3 +1,4 @@
++import { deliverReplyFiles } from './reply-files'
+ import { delegatedMirror, mirrorAllowed, mirrorReceipt, postMirrorHeader } from './delegated-mirror'
+ import { admitSlackThread } from './thread-admission'
+ import { complianceActorAllowed } from './channel-user-policy'
+@@ -3774,6 +3775,13 @@ async function renderFallbackFinalAnswer(
+       outcome = 'superseded'
+       return { lastEventId }
+     }
++    if (fallback.attachments?.length) {
++      if (!replacement) await deliverReplyFiles(options, thread.id, fallback.attachments)
++      if (!fallback.text()) {
++        outcome = 'complete'
++        return { lastEventId }
++      }
++    }
+     const capturedText = fallback.text()
+     if (!capturedText && !fallback.isInterrupted()) {
+       outcome = 'empty'
+@@ -4877,6 +4885,7 @@ class SlackRenderFallback {
+   private markdownText = ''
+   private terminalText = ''
+   private interrupted = false
++  attachments?: Extract<RendererEvent, { type: 'renderer.done' }>['attachments']
+ 
+   async *collectSource(
+     stream: AsyncIterable<SlackbotV2RendererSource>
+@@ -4905,7 +4914,7 @@ class SlackRenderFallback {
+ 
+   /** The text to post; empty when a stop ended the turn before any answer. */
+   textOrDefault(): string {
+-    return this.text() || (this.interrupted ? '' : EMPTY_FINAL_ANSWER_TEXT)
++    return this.text() || (this.interrupted || this.attachments?.length ? '' : EMPTY_FINAL_ANSWER_TEXT)
+   }
+ 
+   isInterrupted(): boolean {
+@@ -4922,7 +4931,10 @@ class SlackRenderFallback {
+     return {
+       ...rendererOptions,
+       onRendererEvent: async (event: RendererEvent) => {
+-        if (event.type === 'renderer.done' && event.interrupted) this.interrupted = true
++        if (event.type === 'renderer.done') {
++          if (event.interrupted) this.interrupted = true
++          this.attachments = event.attachments
++        }
+         await rendererOptions.onRendererEvent?.(event)
+       }
+     }
+@@ -6073,6 +6085,9 @@ function rendererOptions(
+     silentInterrupt: true,
+     ...(options.activitySummaryStatusEnabled ? { summarizedTasks: true } : {}),
+     async onRendererEvent(event: RendererEvent) {
++      if (event.type === 'renderer.done' && event.attachments?.length) {
++        await deliverReplyFiles(options, thread.id, event.attachments)
++      }
+       await mapper?.onRendererEvent?.(event)
+       if (event.type === 'renderer.title.update') {
+         await setAssistantTitle(thread, event.title, options)
+diff --git a/services/slackbotv2/src/reply-files.ts b/services/slackbotv2/src/reply-files.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f4d2afdc400b912d365445613879c5a19309035
+--- /dev/null
++++ b/services/slackbotv2/src/reply-files.ts
+@@ -0,0 +1,70 @@
++import type { ReplyAttachment } from '@centaur/rendering'
++import {
++  apiHeaders, fetchWithTimeout, isSlackFileUrl, sessionApiTimeoutMs,
++  sessionThreadKey, slackApiTimeoutMs, slackThreadDestination
++} from './session-api'
++import type { SlackbotV2Options } from './types'
++import { slackCall } from './user-input'
++import { traceWarn } from './utils'
++
++// The destination is always the rendering thread. Never send a session token
++// to Slack, or a bot token to the signed upload URL.
++export async function deliverReplyFiles(
++  options: SlackbotV2Options, threadId: string, files: ReplyAttachment[]
++): Promise<void> {
++  if (options.disableFiles || options.complianceZdrEnclave) return
++  const destination = slackThreadDestination(threadId)
++  if (!destination) return
++  const key = encodeURIComponent(sessionThreadKey(options, threadId))
++  const request = options.fetch ?? globalThis.fetch
++  for (const file of files) {
++    if (!/^att_[0-9a-f]{32}$/.test(file.id)) continue
++    const path = `/session/${key}/files/${file.id}`
++    try {
++      const response = await fetchWithTimeout(request, new URL(`/api${path}`, options.apiUrl),
++        { headers: apiHeaders(options, false), redirect: 'error' }, sessionApiTimeoutMs(options), 'fetch reply file')
++      if (response.status !== 200) throw new Error('File unavailable')
++      if (response.headers.has('x-slack-file-id')) {
++        await response.body?.cancel()
++        continue
++      }
++      const data = await response.arrayBuffer()
++      if (data.byteLength !== file.size) throw new Error('Incomplete reply file')
++      const form = new URLSearchParams({ filename: file.name, length: String(data.byteLength) })
++      if (file.alt) form.set('alt_txt', file.alt)
++      const ticket = await fetchWithTimeout(request,
++        new URL('files.getUploadURLExternal', options.slackApiUrl ?? 'https://slack.com/api/'),
++        { method: 'POST', headers: { authorization: `Bearer ${options.botToken}` }, body: form, redirect: 'error' },
++        slackApiTimeoutMs(options), 'request Slack upload')
++      const upload = await ticket.json()
++      if (!ticket.ok || upload.ok !== true || typeof upload.file_id !== 'string'
++        || typeof upload.upload_url !== 'string' || !/^F[A-Z0-9]{8,}$/.test(upload.file_id)
++        || !isSlackFileUrl(upload.upload_url)) throw new Error('Invalid Slack upload ticket')
++      const bytes = await fetchWithTimeout(request, upload.upload_url,
++        { method: 'POST', body: data, headers: { 'content-type': file.mimetype }, redirect: 'error' },
++        sessionApiTimeoutMs(options), 'upload reply bytes')
++      if (bytes.status !== 200) throw new Error('Slack rejected upload')
++      // Completion can succeed even if its response is lost. Never retry or
++      // infer success from a ticket, a byte upload or an unrelated file ID.
++      const receipt = await slackCall(options, 'files.completeUploadExternal', {
++        files: [{ id: upload.file_id, title: file.name }],
++        channel_id: destination.channelId, thread_ts: destination.threadTs
++      })
++      if (receipt.ok !== true || !Array.isArray(receipt.files) || receipt.files.length !== 1
++        || receipt.files[0]?.id !== upload.file_id) throw new Error('Unconfirmed Slack upload')
++      const confirmed = await fetchWithTimeout(request, new URL(`/api/internal${path}/slack`, options.apiUrl),
++        { method: 'POST', headers: apiHeaders(options), redirect: 'error',
++          body: JSON.stringify({ slack_file_id: upload.file_id }) }, sessionApiTimeoutMs(options), 'confirm Slack file')
++      if (!confirmed.ok) throw new Error('Could not record Slack file')
++    } catch {
++      // Do not replay the whole turn on an ambiguous upload outcome.
++      traceWarn(options, 'slackbotv2_reply_file_unconfirmed', undefined, { file_id: file.id })
++      // The turn is over, so the agent cannot say it. The name must not mention or link anything.
++      const name = file.name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
++      await slackCall(options, 'chat.postMessage', {
++        channel: destination.channelId, thread_ts: destination.threadTs, mrkdwn: false,
++        text: `I could not confirm the upload of ${name}. If it is missing here, ask me to send it again.`
++      }).catch(() => undefined)
++    }
++  }
++}
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index 94983f06f5907377a45fdf7b891a92beea08e7df..06b281143cc08e728070188b10b5446d85e419e3 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -213,7 +213,7 @@ export async function fetchWithTimeout(
+   })
+ }
+ 
+-function sessionApiTimeoutMs(options: SlackbotV2Options): number {
++export function sessionApiTimeoutMs(options: SlackbotV2Options): number {
+   return options.sessionApiTimeoutMs ?? DEFAULT_SESSION_API_TIMEOUT_MS
+ }
+ 
+@@ -2337,7 +2337,7 @@ function ensureTrailingSlash(value: string): string {
+   return value.endsWith('/') ? value : `${value}/`
+ }
+ 
+-function apiHeaders(options: SlackbotV2Options, jsonBody = true): HeadersInit {
++export function apiHeaders(options: SlackbotV2Options, jsonBody = true): HeadersInit {
+   const apiKey = options.apiKey ?? process.env.SLACKBOT_API_KEY
+   return {
+     ...(jsonBody ? { 'content-type': 'application/json' } : {}),
+@@ -2643,7 +2643,7 @@ function codexInputContent(
+   generativeUiNote?: string
+ ): JsonValue[] {
+   const content: JsonValue[] = []
+-  const slackSessionContext = slackUploadSessionContext(message.threadId, message.id)
++  const slackSessionContext = buildSlackSessionContext(message.threadId, message.id)
+   if (slackSessionContext) {
+     content.push({ type: 'text', text: slackSessionContext })
+   }
+@@ -2704,14 +2704,14 @@ function slackUploadCodeModeTool(): string {
+ 
+ const SLACK_MESSAGE_TS_PATTERN = /^\d+\.\d+$/
+ 
+-function slackUploadSessionContext(threadId: string, messageId: string): string | undefined {
++function buildSlackSessionContext(threadId: string, messageId: string): string | undefined {
+   const destination = slackThreadDestination(threadId)
+   if (!destination) return undefined
+ 
+   const lines = [
+     '# Slack Session Context',
+     '',
+-    'API-owned Slack upload destination for this turn:',
++    'Slack conversation for this turn:',
+     ...(destination.teamId ? [`- session_context.slack.team_id: ${destination.teamId}`] : []),
+     `- session_context.slack.channel_id: ${destination.channelId}`,
+     `- session_context.slack.thread_ts: ${destination.threadTs}`,
+@@ -2722,15 +2722,15 @@ function slackUploadSessionContext(threadId: string, messageId: string): string
+       : []),
+     `- thread_key: ${threadId}`,
+     '',
+-    'Use these exact IDs for Slack file uploads in this thread.',
+-    `Example (Code Mode): ${slackUploadCodeModeTool()}({ channel: "${destination.channelId}", thread_ts: "${destination.threadTs}", path: "<file under the home directory>" })`,
+-    'Do not recover this destination with Slack search.',
++    'Use these IDs for thread reads. Do not recover this destination with Slack search.',
++    // Only the native agent has `attach`. The other harnesses still upload by themselves.
++    `Only if centaur_execute has no attach argument, upload files with Code Mode: ${slackUploadCodeModeTool()}({ channel: "${destination.channelId}", thread_ts: "${destination.threadTs}", path: "<file under the home directory>" })`,
+     '---'
+   ]
+   return lines.join('\n')
+ }
+ 
+-function slackThreadDestination(threadId: string): SlackThreadDestination | undefined {
++export function slackThreadDestination(threadId: string): SlackThreadDestination | undefined {
+   const parts = threadId.split(':')
+   if (parts[0] !== 'slack') return undefined
+   if (parts.length === 3 && parts[1] && parts[2]) {
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 4c143a22dc8323af89d88b7e6bf0a29ff422c218..fc097e8eb7d90567c73ac683ee0d273535633d87 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -4085,6 +4085,53 @@ describe('slackbotv2', () => {
+         })
+       })
+ 
++    it.each(['mention', 'mirror'] as const)('uploads only the terminal reply to the originating thread (%s)', async source => {
++      const id = 'att_' + 'a'.repeat(32)
++      const calls: string[] = []
++      const parent = await postUserMessage('Context')
++      const key = threadKey(parent.ts)
++      codexApi.autoRespond = false
++      bot = createTestBot({ ...enabled, fetch: async (input, init) => {
++        const url = new URL(input instanceof Request ? input.url : String(input))
++        const path = decodeURIComponent(url.pathname)
++        const auth = new Headers(init?.headers).get('authorization')
++        if (path === `/api/session/${key}/files/${id}`) {
++          calls.push('fetch ' + auth)
++          return new Response('abc')
++        }
++        if (path.endsWith('/files.getUploadURLExternal')) {
++          calls.push('ticket ' + String(init?.body))
++          return Response.json({ ok: true, file_id: 'F12345678', upload_url: 'https://files.slack.com/upload/v1/test' })
++        }
++        if (url.hostname === 'files.slack.com') {
++          calls.push(`bytes ${auth} ${await new Response(init?.body).text()}`)
++          return new Response('ok')
++        }
++        if (path.endsWith('/files.completeUploadExternal')) {
++          const raw = String(init?.body)
++          const body = raw.startsWith('{') ? JSON.parse(raw) : Object.fromEntries(new URLSearchParams(raw))
++          const files = typeof body.files === 'string' ? JSON.parse(body.files) : body.files
++          calls.push(`complete ${body.channel_id} ${body.thread_ts} ${files[0].id}`)
++          return Response.json({ ok: true, files: [{ id: 'F12345678' }] })
++        }
++        if (path === `/api/internal/session/${key}/files/${id}/slack`) {
++          calls.push(`${init?.method} ${auth} ${JSON.parse(String(init?.body)).slack_file_id}`)
++          return Response.json({ ok: true })
++        }
++        return fetch(input, init)
++      } })
++      if (source === 'mirror') expect((await notify(key)).ok).toBe(true)
++      else await sendMessage(`<@${BOT_USER_ID}> file it`, { threadTs: parent.ts })
++      await waitFor(() => codexApi.streamCount === 1)
++      codexApi.emitOutputLines(key, [JSON.stringify({
++        method: 'turn/completed', params: { turn: { status: 'completed',
++          attachments: [{ id, name: 'a.txt', mimetype: 'text/plain', size: 3, alt: 'notes' }] } }
++      })], source === 'mirror' ? executionId : undefined)
++      expect(await bot.drain(3000)).toBe(0)
++      expect(calls).toEqual(['fetch Bearer slackbotv2-api-key', 'ticket filename=a.txt&length=3&alt_txt=notes',
++        'bytes null abc', `complete ${key.split(":")[1]} ${parent.ts} F12345678`, 'POST Bearer slackbotv2-api-key F12345678'])
++    })
++
+     it('claims and streams one answer across redeliveries', async () => {
+       const state = createMemoryState()
+       bot = createTestBot({ ...enabled, state })
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 02de1a7bb69c3e2fdb09eae1c9999a43831e86c8..fbc35a1a163b5a1823e2403a9e17d2d2956c3352 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -1,4 +1,5 @@
+ import { describe, expect, test } from 'bun:test'
++import { deliverReplyFiles } from '../src/reply-files'
+ import {
+   ATTACHMENT_ALREADY_PROVIDED,
+   ATTACHMENT_NOT_FETCHED_FOR_SANDBOX,
+@@ -151,6 +152,39 @@ function options(fetchFn: SlackbotV2Options['fetch']): SlackbotV2Options {
+   }
+ }
+ 
++test('disabled, confirmed and ambiguous uploads never issue a duplicate completion', async () => {
++  const files = [{ id: 'att_' + 'b'.repeat(32), name: 'a<!here>.txt', mimetype: 'text/plain', size: 3 }]
++  const calls: string[] = []
++  const notices: unknown[] = []
++  const thread = 'slack:T1:C1:123.456'
++  let confirmed = true
++  const settings = options(async (input, init) => {
++    const path = new URL(String(input)).pathname
++    calls.push(path)
++    if (path.endsWith('chat.postMessage')) {
++      notices.push(new URLSearchParams(String(init?.body)).get('text'))
++      return Response.json({ ok: true, ts: '1.2' })
++    }
++    if (path.includes('/session/')) return new Response('abc', { headers: confirmed ? { 'x-slack-file-id': 'F12345678' } : {} })
++    if (path.endsWith('files.getUploadURLExternal')) return Response.json({
++      ok: true, file_id: 'F12345678', upload_url: 'https://files.slack.com/upload'
++    })
++    if (path.endsWith('files.completeUploadExternal')) return Response.json({ ok: true, files: [{ id: 'F87654321' }] })
++    return new Response('ok')
++  })
++  await deliverReplyFiles({ ...settings, disableFiles: true }, thread, files)
++  await deliverReplyFiles({ ...settings, complianceZdrEnclave: true }, thread, files)
++  expect(calls).toHaveLength(0)
++  await deliverReplyFiles(settings, thread, files)
++  expect(calls).toHaveLength(1)
++  confirmed = false
++  await deliverReplyFiles(settings, thread, files)
++  expect(calls).toHaveLength(6)
++  expect(calls.filter(path => path.endsWith('files.completeUploadExternal'))).toHaveLength(1)
++  expect(calls.at(-1)).toEndWith('chat.postMessage')
++  expect(notices).toEqual(['I could not confirm the upload of a&lt;!here&gt;.txt. If it is missing here, ask me to send it again.'])
++})
++
+ describe('scheduled task cancellation', () => {
+   const payload: SlackbotV2BlockActionPayload = {
+     type: 'block_actions', action_id: 'centaur.schedule.cancel', value: 'tsk_A123',
+@@ -735,7 +769,7 @@ describe('Slack display text fallback', () => {
+     expect(lineContent(line).at(-1)).toEqual({ type: 'text', text: expected })
+   })
+ 
+-  test('includes API-owned Slack upload destination in visible Codex input', async () => {
++  test('includes thread IDs, and the upload tool only for agents that cannot attach', async () => {
+     const { fetchFn, requests } = fakeApi()
+     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('make an image')))
+ 
+@@ -745,6 +779,7 @@ describe('Slack display text fallback', () => {
+     expect(context?.text).toContain('session_context.slack.channel_id: C1')
+     expect(context?.text).toContain('session_context.slack.thread_ts: 1700000000.000100')
+     expect(context?.text).toContain('thread_key: slack:C1:1700000000.000100')
++    expect(context?.text).toContain('Only if centaur_execute has no attach argument')
+     expect(context?.text).toContain('tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"')
+     expect(context?.text).toContain('Do not recover this destination with Slack search.')
+   })
+@@ -993,7 +1028,7 @@ describe('Slack display text fallback', () => {
+         typeof part.text === 'string' && part.text.includes('# Slack Session Context')
+       )
+       expect(customContext?.text).toContain(
+-        'Example (Code Mode): tools.fineas_slack.upload({ channel: "C1", thread_ts: "1700000000.000100"'
++        'upload files with Code Mode: tools.fineas_slack.upload({ channel: "C1", thread_ts: "1700000000.000100"'
+       )
+       expect(customContext?.text).not.toContain('tools.slack.upload_file(')
+ 
+@@ -1004,7 +1039,7 @@ describe('Slack display text fallback', () => {
+         typeof part.text === 'string' && part.text.includes('# Slack Session Context')
+       )
+       expect(invalidContext?.text).toContain(
+-        'Example (Code Mode): tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"'
++        'upload files with Code Mode: tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"'
+       )
+     } finally {
+       if (previous === undefined) {

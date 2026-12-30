@@ -38,7 +38,7 @@ const PNG: &str = "data:image/png;base64,";
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: GENERATE,
-        description: "Generate or edit raster imagery (photos, backgrounds, artwork, physical concepts, avatars) or edit the last images in this thread. Do not use for app/product UI screens, component mockups, or design-system layouts when Figma or a design skill is available—check those first. The result is visible to you; use its call ID in centaur_execute to deliver it.",
+        description: "Generate or edit raster imagery (photos, backgrounds, artwork, physical concepts, avatars) or edit the last images in this thread. Do not use for app/product UI screens, component mockups, or design-system layouts when Figma or a design skill is available—check those first. The result is visible to you. Use its call ID in centaur_execute to work with generated.png.",
         input_schema: json!({
             "type":"object", "additionalProperties":false, "required":["prompt"],
             "properties": {
@@ -51,9 +51,18 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-pub fn extend(spec: &mut ToolSpec) {
+pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
     if spec.name == EXECUTE {
         let props = &mut spec.input_schema["properties"];
+        if files {
+            props["attach"] = json!({"type":"array","maxItems":centaur_codemode_protocol::wire::MAX_ATTACHMENTS,
+                "description":"Replace the reply files with these cell-relative paths. Omit to keep or pass [] to clear.",
+                "items":{"type":"object","additionalProperties":false,"required":["path"],
+                "properties":{"path":{"type":"string","minLength":1},"alt":{"type":"string"}}}});
+        }
+        if !images {
+            return;
+        }
         props["generated_image"] = json!({"type":"string","minLength":1,
             "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
         props["preview_image"] = json!({"type":"string","minLength":1,

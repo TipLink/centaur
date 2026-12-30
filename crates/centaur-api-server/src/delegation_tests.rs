@@ -1208,15 +1208,16 @@ async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
             f.send(&file("..%2Fauth.test"), &room, &[], None, missing)
                 .await;
 
-            // Only an API client with this channel's grant.
             let own = format!("/api/session/api:{}:own", f.machine.0);
             let create = json!({"harness_type":"nanocode"});
             f.send(&own, &room, &[], Some(&create), OK).await;
-            for path in [files.clone(), file("F00000001")] {
-                let native = path.replace(&f.slack(""), &own);
-                f.send(&native, &room, &[], None, missing).await;
-                f.send(&path, "test-slackbot-key", &[], None, missing).await;
-            }
+            assert_eq!(
+                f.send(&format!("{own}/files"), &room, &[], None, OK).await,
+                json!({"files":[]})
+            );
+            f.send(&format!("{own}/files/F00000001"), &room, &[], None, missing)
+                .await;
+            f.send(&files, "test-slackbot-key", &[], None, OK).await;
         })
         .await;
     let f = f.with_admission(&[("API_RS_DISABLE_FILES", "true")]);
@@ -1233,6 +1234,90 @@ async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
     for path in &files {
         f.send(path, &room, &[], None, FORBIDDEN).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable session DB with Brain migrations and a test Console DB"]
+async fn published_reply_files_are_scoped_to_the_authorized_thread() {
+    let f = Fixture::new().await.unwrap();
+    let mine = f.native("files", "");
+    f.as_person(&f.ada, &mine, Some(&json!({"harness_type":"nanocode"})), OK)
+        .await;
+    let key = mine.strip_prefix("/api/session/").unwrap();
+    let native = format!("att_{}", uuid::Uuid::new_v4().simple());
+    let slack = format!("att_{}", uuid::Uuid::new_v4().simple());
+    let draft = format!("att_{}", uuid::Uuid::new_v4().simple());
+    for (thread, id, published) in [
+        (key, &native, true),
+        (&f.slack_key, &slack, true),
+        (key, &draft, false),
+    ] {
+        sqlx::query("INSERT INTO nanocode.thread_sessions(thread_key,session_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(thread).bind(id).execute(f.store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO nanocode.reply_files(file_id,thread_key,execution_id,name,mimetype,size_bytes,sha256,data,published_at)
+            VALUES ($1,$2,'exe_test','plot.png','image/png',4,'hash','fish',CASE WHEN $3 THEN now() END)")
+            .bind(id).bind(thread).bind(published).execute(f.store.pool()).await.unwrap();
+    }
+    let files = format!("{mine}/files");
+    let listed = f.as_person(&f.ada, &files, None, OK).await;
+    assert_eq!(
+        listed,
+        json!({"files":[{"id":native,"execution_id":"exe_test","from_agent":true,
+        "name":"plot.png","mimetype":"image/png","size":4}]})
+    );
+    f.as_person(&f.grace, &files, None, FORBIDDEN).await;
+    for id in [&draft, &slack] {
+        f.as_person(
+            &f.ada,
+            &format!("{files}/{id}"),
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let url = f.slack(&format!("/files/{slack}"));
+    let bot = "test-slackbot-key";
+    let r = f.response(&url, bot, &[("range", "bytes=1-2")], None).await;
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 1-2/4");
+    assert_eq!(
+        r.headers()[header::CONTENT_DISPOSITION],
+        "inline; filename=\"plot.png\""
+    );
+    assert_eq!(to_bytes(r.into_body(), 4).await.unwrap(), "is");
+    let r = f
+        .response(&url, &f.machine.1, &[("range", "bytes=4-")], None)
+        .await;
+    assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let path = format!(
+        "{}/slack",
+        url.replace("/api/session/", "/api/internal/session/")
+    );
+    let body = json!({"slack_file_id":"F12345678"});
+    f.send(&path, &f.machine.1, &[], Some(&body), FORBIDDEN)
+        .await;
+    for _ in 0..2 {
+        f.send(&path, bot, &[], Some(&body), OK).await;
+    }
+    let r = f.response(&url, bot, &[], None).await;
+    assert_eq!(r.headers()["x-slack-file-id"], "F12345678");
+    let replies = post(async || {
+        Json(json!({"ok":true,"messages":[{
+            "ts":"1700000000.000100",
+            "files":[{"id":"F12345678","mode":"hosted","url_private_download":"https://files.slack.com/bytes"}]
+        }]}))
+    });
+    let service = spawn(Router::new().route("/conversations.replies", replies)).await;
+    let merged = crate::slack_proxy::READER_TEST_URL
+        .scope(
+            service,
+            f.send(&f.slack("/files"), &f.machine.1, &[], None, OK),
+        )
+        .await;
+    assert_eq!(merged["files"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["files"][0]["id"], "F12345678");
+    let f = f.with_admission(&[("COMPLIANCE_ZDR_ENCLAVE", "true")]);
+    f.send(&url, bot, &[], None, FORBIDDEN).await;
 }
 
 #[tokio::test]

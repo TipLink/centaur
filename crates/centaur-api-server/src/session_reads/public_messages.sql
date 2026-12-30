@@ -31,34 +31,45 @@ public_messages AS MATERIALIZED (
         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
           AND (s.execution_id=a.request_id OR a.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
 ), answers AS (
-    SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body
+    SELECT p.thread_key,'event:'||e.event_id AS id,e.created_at,e.execution_id,e.payload->>'result_text' AS body,NULL::jsonb AS files
     FROM page p JOIN session_executions x USING(thread_key)
     JOIN session_events e ON e.execution_id=x.execution_id AND e.thread_key=x.thread_key
     WHERE p.harness_type<>'nanocode' AND e.event_type='session.execution_completed'
       AND jsonb_typeof(e.payload->'result_text')='string'
     UNION ALL
-    SELECT p.thread_key,'brain:'||b.request_id,coalesce(b.activity,p.updated_at),b.request_id,b.result#>>'{ok,message}'
+    SELECT p.thread_key,'brain:'||b.request_id,coalesce(b.activity,p.updated_at),b.request_id,
+           coalesce(b.result#>>'{ok,message}',''),nullif(b.metadata->'reply_files','[]'::jsonb)
     FROM page p JOIN brain b USING(thread_key)
-    WHERE p.harness_type='nanocode' AND b.status='completed' AND jsonb_typeof(b.result#>'{ok,message}')='string'
+    WHERE p.harness_type='nanocode' AND b.status='completed'
+      AND (jsonb_typeof(b.result#>'{ok,message}')='string' OR b.metadata->'reply_files'<>'[]'::jsonb)
 ), unmatched AS (
     -- Match explicit execution IDs first. Slack backfills without an ID
     -- consume one occurrence each, so identical answers on later turns survive.
     SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY created_at,id) AS occurrence
-    FROM answers a WHERE body<>'' AND NOT EXISTS (
+    FROM answers a WHERE (body<>'' OR files IS NOT NULL) AND NOT EXISTS (
         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
-          AND s.execution_id=a.execution_id AND s.body=a.body)
+          AND s.execution_id=a.execution_id AND s.body=a.body AND s.body<>'')
 )
-    SELECT thread_key,id,role,metadata,created_at,execution_id,body FROM stored WHERE body<>''
+    SELECT s.thread_key,s.id,s.role,s.metadata,s.created_at,coalesce(s.execution_id,a.execution_id) AS execution_id,s.body,a.files
+    FROM (SELECT *, row_number() OVER (PARTITION BY thread_key,role,body,execution_id ORDER BY created_at,id) AS occurrence
+          FROM stored WHERE body<>'') s
+    LEFT JOIN LATERAL (
+        SELECT execution_id,files FROM answers WHERE s.execution_id=execution_id
+          AND thread_key=s.thread_key AND body=s.body AND files IS NOT NULL
+        UNION ALL
+        SELECT execution_id,files FROM unmatched WHERE s.execution_id IS NULL AND thread_key=s.thread_key
+          AND body=s.body AND occurrence=s.occurrence AND files IS NOT NULL
+    ) a ON s.role='assistant'
     UNION ALL
-    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body
+    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body,NULL::jsonb
     FROM missing a WHERE occurrence > (
         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
           AND s.execution_id IS NULL AND s.body=a.body
           AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
               AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
     UNION ALL
-    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body
-    FROM unmatched a WHERE occurrence > (
+    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body,files
+    FROM unmatched a WHERE body='' OR occurrence > (
         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
           AND s.execution_id IS NULL AND s.body=a.body)
     ) x

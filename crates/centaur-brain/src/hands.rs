@@ -66,7 +66,7 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
 |- `tools.hand.apply_patch({ input })` applies a patch in the `*** Begin Patch` format.
 |- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
-|- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) for upload by an authorized connector in the same cell.
+|- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) for use in the same cell.
 |- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory into the hand's workspace (returns `{ path, bytes }`).
 |Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
 |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.

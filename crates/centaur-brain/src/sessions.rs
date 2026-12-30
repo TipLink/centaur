@@ -26,7 +26,7 @@ pub struct Resolved {
 
 #[derive(Clone)]
 pub struct SessionIds {
-    store: Option<PgPool>,
+    pub(crate) store: Option<PgPool>,
     cache: Arc<Mutex<HashMap<String, Resolved>>>,
 }
 
