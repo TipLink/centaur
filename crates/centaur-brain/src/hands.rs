@@ -60,7 +60,7 @@ const TRANSIENT_FAILURE: &str =
 /// The `[Hands]` section of a thread's instructions when hands are on.
 pub const INSTRUCTIONS: &str = r#"[Hands]
 |For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
-|Do not check out a hand for JSON/CSV/table joins or math that JS can compute directly in `centaur_execute`; for multi-line scripts on a hand, use a `<<'EOF'` heredoc with `String.raw` to avoid JS template-literal escaping errors.
+|Do not check out a hand for small JSON/CSV/table joins or math that JS can compute directly in `centaur_execute` (a hand is fine for large or fuzzy joins); for multi-line scripts on a hand, use a `<<'EOF'` heredoc with `String.raw` to avoid JS template-literal escaping errors.
 |Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
 |- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
@@ -740,6 +740,11 @@ pub(crate) mod tests {
         );
         assert!(
             INSTRUCTIONS.contains("<<'EOF'") && INSTRUCTIONS.contains("String.raw"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(
+            INSTRUCTIONS.contains("small JSON/CSV/table joins")
+                && INSTRUCTIONS.contains("large or fuzzy joins"),
             "{INSTRUCTIONS}"
         );
 

@@ -30,7 +30,9 @@ pub const INSTRUCTIONS: &str = concat!(
     "`Promise.all` or `Promise.allSettled` in one cell instead of several tool calls, ",
     "and `return` the JSON-serializable value you want back. `console.log` output is ",
     "returned with the result. Large outputs are truncated to ~10,000 tokens, so filter ",
-    "and project data in JavaScript before returning. A cell has no `fetch`, no module ",
+    "and project data in JavaScript before returning. Cells run in interpreted QuickJS ",
+    "(no JIT): filter at the source, normalize each row once before comparing, and use ",
+    "`Map`/`Set` for exact matches. A cell has no `fetch`, no module ",
     "imports, no file access and no state between calls, and is limited to 10 minutes, ",
     "1000 calls and 8 concurrent calls."
 );
@@ -156,7 +158,9 @@ pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
                 "same cell instead of several tool calls, and `return` a JSON-serializable value, ",
                 "which becomes the result. `console.log` output is returned too. Large outputs are ",
                 "truncated to ~10,000 tokens, so filter and project data in JavaScript before ",
-                "returning. There is no `fetch`, no module imports, no file access and no state ",
+                "returning. Cells run in interpreted QuickJS (no JIT): filter at the source, ",
+                "normalize each row once before comparing, and use `Map`/`Set` for exact matches. ",
+                "There is no `fetch`, no module imports, no file access and no state ",
                 "between cells. A cell is limited to 10 minutes, 1000 calls and 8 concurrent calls."
             ),
             input_schema: json!({
@@ -299,8 +303,11 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
     ))
 }
 
-/// A cell response (`{ok, result?, error?, logs}`). A failed cell is an error
-/// result carrying its message, the failing tool, its stack and the logs.
+const SLOW_CELL_THRESHOLD_MS: u64 = 10_000;
+
+/// A cell response (`{ok, result?, error?, logs, calls?, ms?}`). A failed cell
+/// is an error result carrying its message, the failing tool, its stack and the
+/// logs. Slow cells append a timing summary as the last line under `logs:`.
 pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
     let preview = body
         .as_object_mut()
@@ -313,13 +320,14 @@ pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
             }
         });
     let response: ExecOutcome = serde_json::from_value(body)?;
+    let timing = format_slow_cell_timing(&response.ms, &response.calls);
     if response.ok {
         let mut raw = match response.result.as_ref() {
             Some(result) => serde_json::to_string_pretty(result)?,
             None => "null".to_owned(),
         };
         let json_len = raw.len();
-        append_logs(&mut raw, &response.logs);
+        append_logs(&mut raw, &response.logs, timing.as_deref());
         // Try compact JSON before losing evidence to indentation. Bound the
         // second encoding by the space left after logs. On overflow, preserve
         // the original rendering for the normal truncation notice.
@@ -366,17 +374,48 @@ pub fn render_exec(mut body: Value) -> Result<Rendered, serde_json::Error> {
     {
         raw.push_str(&format!("\n\n{extra}"));
     }
-    append_logs(&mut raw, &response.logs);
+    append_logs(&mut raw, &response.logs, timing.as_deref());
     let (text, _) = limit_output(raw, MAX_OUTPUT_TOKENS);
     Ok(Rendered::error(text))
 }
 
-fn append_logs(text: &mut String, logs: &[String]) {
-    if logs.is_empty() {
+fn format_slow_cell_timing(ms: &Value, calls: &Value) -> Option<String> {
+    let ms = ms.as_u64().filter(|&ms| ms >= SLOW_CELL_THRESHOLD_MS)?;
+    let cell_s = ms as f64 / 1000.0;
+    let calls = calls.as_array().map_or(&[][..], Vec::as_slice);
+    let noun = if calls.len() == 1 { "call" } else { "calls" };
+    if calls.is_empty() {
+        return Some(format!("[cell ran {cell_s:.1}s; 0 connector calls]"));
+    }
+    match calls.iter().filter_map(|call| call["ms"].as_u64()).max() {
+        Some(longest_ms) => {
+            let longest_s = longest_ms as f64 / 1000.0;
+            Some(format!(
+                "[cell ran {cell_s:.1}s; {} connector {noun}, longest {longest_s:.1}s including queue and JS time]",
+                calls.len()
+            ))
+        }
+        None => Some(format!(
+            "[cell ran {cell_s:.1}s; {} connector {noun}]",
+            calls.len()
+        )),
+    }
+}
+
+fn append_logs(text: &mut String, logs: &[String], timing: Option<&str>) {
+    if logs.is_empty() && timing.is_none() {
         return;
     }
     text.push_str("\n\nlogs:\n");
-    text.push_str(&logs.join("\n"));
+    if !logs.is_empty() {
+        text.push_str(&logs.join("\n"));
+    }
+    if let Some(note) = timing {
+        if !logs.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(note);
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -386,6 +425,11 @@ struct ExecOutcome {
     error: Option<ExecFailure>,
     #[serde(default)]
     logs: Vec<String>,
+    // Timing only. An unexpected shape must not turn a result into an error.
+    #[serde(default)]
+    calls: Value,
+    #[serde(default)]
+    ms: Value,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -475,7 +519,7 @@ mod tests {
         let rows = vec![json!({"id": "9007199254740993", "minutes": null}); 800];
         let result = json!({"rows": rows, "padding": ""});
         let mut compact = serde_json::to_string(&result).unwrap();
-        append_logs(&mut compact, &logs.map(str::to_owned));
+        append_logs(&mut compact, &logs.map(str::to_owned), None);
         let pad = budget.checked_sub(compact.len()).unwrap();
         for delta in [0, 1] {
             let result = json!({"rows": rows, "padding": "a".repeat(pad + delta)});
@@ -553,5 +597,91 @@ mod tests {
             load.text
                 .starts_with("Warning: truncated output (original token count: ")
         );
+    }
+
+    #[test]
+    fn render_exec_appends_timing_under_logs_only_for_slow_cells() {
+        let fast = render_exec(json!({
+            "ok": true,
+            "result": {"a": 1},
+            "logs": [],
+            "ms": 9_999,
+            "calls": [{"tool": "fetch.get", "ok": true, "ms": 200}],
+        }))
+        .unwrap();
+        assert_eq!(fast.text, "{\n  \"a\": 1\n}");
+
+        let slow_no_logs = render_exec(json!({
+            "ok": true,
+            "result": {"rows": [1, 2]},
+            "logs": [],
+            "ms": 222_600,
+            "calls": [
+                {"tool": "fetch.get", "ok": true, "ms": 1_400},
+                {"tool": "fineas_metabase.query", "ok": true, "ms": 600},
+                {"tool": "fineas_metabase.query", "ok": true, "ms": 400},
+            ],
+        }))
+        .unwrap();
+        assert!(!slow_no_logs.is_error);
+        let (json_part, logs_part) = slow_no_logs.text.split_once("\n\nlogs:\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(json_part).unwrap(),
+            json!({"rows": [1, 2]})
+        );
+        assert_eq!(
+            logs_part,
+            "[cell ran 222.6s; 3 connector calls, longest 1.4s including queue and JS time]"
+        );
+        assert_eq!(
+            slow_no_logs.structured,
+            Some(json!({"result": {"rows": [1, 2]}, "logs": []}))
+        );
+
+        let slow_with_logs = render_exec(json!({
+            "ok": true,
+            "result": 42,
+            "logs": ["first line"],
+            "ms": 10_000,
+            "calls": [{"tool": "fetch.get", "ok": true, "ms": 500}],
+        }))
+        .unwrap();
+        assert_eq!(
+            slow_with_logs.text,
+            "42\n\nlogs:\nfirst line\n[cell ran 10.0s; 1 connector call, longest 0.5s including queue and JS time]"
+        );
+
+        for (calls, ms) in [
+            (json!(1), json!(3)),
+            (json!([{"ms": -1}, 7]), json!("slow")),
+        ] {
+            let odd = render_exec(json!({"ok": true, "result": 42, "calls": calls, "ms": ms}));
+            let odd = odd.unwrap();
+            assert!(!odd.is_error);
+            assert_eq!(odd.text, "42");
+        }
+
+        let slow_zero_calls = render_exec(json!({
+            "ok": false,
+            "error": {"message": "cell timed out"},
+            "logs": [],
+            "ms": 60_500,
+            "calls": [],
+        }))
+        .unwrap();
+        assert!(slow_zero_calls.is_error);
+        assert_eq!(
+            slow_zero_calls.text,
+            "cell timed out\n\nlogs:\n[cell ran 60.5s; 0 connector calls]"
+        );
+    }
+
+    #[test]
+    fn instructions_and_execute_spec_warn_about_interpreted_quickjs() {
+        for text in [INSTRUCTIONS, specs()[2].description] {
+            assert!(text.contains("QuickJS"), "{text}");
+            assert!(text.contains("normalize each row once"), "{text}");
+            assert!(text.contains("`Map`/`Set`"), "{text}");
+        }
     }
 }
