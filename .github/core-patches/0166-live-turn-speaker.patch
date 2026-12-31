@@ -623,6 +623,21 @@ index 5159cd99..c775c846 100644
      // Her connected Slack account is not offered here.
      assert_eq!(bound["accounts"], json!([gmail]));
      assert!(turn(who(&f.grace)).await.is_null());
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 2de863d9..3e7fbf09 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -1640,7 +1640,9 @@ mod tests {
+         let one = request.clone();
+         let many = json!({"requests": [request]});
+         let answer = json!({"execution_id": "exe", "responder_user_id": "U1", "answers": {"x": {"answers": ["yes"]}}});
+-        let expected_answer = answer.clone();
++        // Slack proved who answered.
++        let mut expected_answer = answer.clone();
++        expected_answer["verified_responder"] = json!(true);
+         let resolved = {
+             let mut q = request.clone();
+             q["status"] = json!("resolved");
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
 index 4c48a677..a52d9c7b 100644
 --- a/crates/centaur-api-server/src/routes.rs

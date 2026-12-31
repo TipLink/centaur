@@ -1640,7 +1640,9 @@ mod tests {
         let one = request.clone();
         let many = json!({"requests": [request]});
         let answer = json!({"execution_id": "exe", "responder_user_id": "U1", "answers": {"x": {"answers": ["yes"]}}});
-        let expected_answer = answer.clone();
+        // Slack proved who answered.
+        let mut expected_answer = answer.clone();
+        expected_answer["verified_responder"] = json!(true);
         let resolved = {
             let mut q = request.clone();
             q["status"] = json!("resolved");
