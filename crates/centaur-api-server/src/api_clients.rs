@@ -57,6 +57,8 @@ pub(crate) struct ApiClientContext {
     client_id: String,
     /// The verified person this request acts for.
     user: Option<DelegatedUser>,
+    /// Paired proof on a chat write. Never used for delegation or session ownership.
+    pub(crate) speaker: Option<(DelegatedUser, bool)>,
 }
 
 /// A person whose identity Cloudflare Access proved and Console knows.
@@ -237,10 +239,13 @@ impl ApiClientContext {
         only: Option<(Option<&str>, &str)>,
     ) -> Result<Vec<ChannelPrincipal>, ApiError> {
         let rows = centaur_console_db::api_client_channels(pool, self.id, only).await?;
-        let slack = self.user().and_then(DelegatedUser::slack);
+        let slack = self
+            .user()
+            .or_else(|| self.speaker.as_ref().map(|(viewer, _)| viewer))
+            .and_then(DelegatedUser::slack);
         Ok(rows
             .into_iter()
-            .filter(|row| admission.channel_allowed(&row.channel_id, slack))
+            .filter(|row| channel_row_allowed(admission, &row.channel_id, &row.team_id, slack))
             .filter_map(|row| {
                 let prefix = format!("slack:{}:{}:", row.team_id, row.channel_id);
                 centaur_console_db::validate_thread_prefixes(std::slice::from_ref(&prefix)).ok()?;
@@ -442,6 +447,7 @@ pub(crate) async fn refresh_api_client(
         id: client.id,
         client_id: caller.identity().to_owned(),
         user: None,
+        speaker: None,
     })
 }
 
@@ -814,6 +820,21 @@ impl IntoResponse for OAuthError {
     }
 }
 
+/// A person whose linked Slack workspace differs from the channel's workspace
+/// is refused even on an unlisted channel, so they never become a speaker or
+/// teammate there.
+fn channel_row_allowed(
+    admission: &SessionAdmission,
+    channel_id: &str,
+    row_team_id: &str,
+    slack: Option<(&str, &str)>,
+) -> bool {
+    if slack.is_some_and(|(team, _)| team != row_team_id) {
+        return false;
+    }
+    admission.channel_allowed(channel_id, slack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,6 +914,7 @@ mod tests {
             id: 1,
             client_id: "acl_abc".to_owned(),
             user: None,
+            speaker: None,
         };
         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
 
@@ -914,6 +936,7 @@ mod tests {
             id: 1,
             client_id: "acl_abc".to_owned(),
             user: None,
+            speaker: None,
         };
         let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
         let check = async |key: &str| {
@@ -1054,6 +1077,53 @@ mod tests {
         assert!(secret_matches(&digest, "acs_secret"));
         assert!(!secret_matches(&digest, "acs_other"));
         assert!(!secret_matches("", "acs_secret"));
+    }
+
+    #[test]
+    fn foreign_slack_workspace_is_refused_even_on_unlisted_channel() {
+        let policy =
+            json!({"C12345678": {"team_id": "T12345678", "allowed_user_ids": ["U12345678"]}})
+                .to_string();
+        let admission = SessionAdmission::from_settings(|name| {
+            (name == "API_RS_CHANNEL_USER_POLICY").then(|| policy.clone())
+        })
+        .unwrap();
+        assert!(!channel_row_allowed(
+            &admission,
+            "C87654321",
+            "T12345678",
+            Some(("T99999999", "U99999999"))
+        ));
+        assert!(channel_row_allowed(
+            &admission,
+            "C87654321",
+            "T12345678",
+            Some(("T12345678", "U23456789"))
+        ));
+        assert!(channel_row_allowed(
+            &admission,
+            "C87654321",
+            "T12345678",
+            None
+        ));
+        assert!(!channel_row_allowed(
+            &admission,
+            "C12345678",
+            "T12345678",
+            Some(("T99999999", "U12345678"))
+        ));
+        assert!(channel_row_allowed(
+            &admission,
+            "C12345678",
+            "T12345678",
+            Some(("T12345678", "U12345678"))
+        ));
+        assert!(!channel_row_allowed(
+            &admission,
+            "C12345678",
+            "T12345678",
+            None
+        ));
     }
 
     #[test]

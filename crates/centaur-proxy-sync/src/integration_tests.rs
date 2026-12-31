@@ -1228,6 +1228,25 @@ async fn approved_account_rechecks_only_the_chosen_credential() {
     assert_eq!(body["transforms"], json!([]));
     assert!(body.get("postgres").is_none());
 
+    // A read pass covers Slack alone, whatever account it names.
+    let pass = f
+        .turn_signer
+        .sign_read_pass(
+            "api:acl_test:p:room",
+            &centaur_console_db::oid("prn", actor),
+            "one",
+            grants[0]["binding"].as_str().unwrap(),
+            None,
+            i64::MAX,
+            now(),
+        )
+        .unwrap();
+    let (status, response) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&pass), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.get("secrets").is_none());
+
     // The decision is still within its validity period. A revoked connection wins.
     sqlx::query("UPDATE broker_credentials SET dead=true WHERE id=$1")
         .bind(selected)
@@ -1237,6 +1256,138 @@ async fn approved_account_rechecks_only_the_chosen_credential() {
     let (status, response) = fetch().await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(response.get("secrets").is_none());
+}
+
+#[tokio::test]
+async fn a_read_pass_only_reaches_slack_history() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let actor = f.principal("reader").await;
+    sqlx::query("UPDATE users SET status = 'active', admin = false WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE principals SET kind = 'user', foreign_id = NULL, console_user_id = $1 WHERE id = $2")
+        .bind(f.admin).bind(actor).execute(&f.pool).await.unwrap();
+    let scopes = json!([
+        "channels:read",
+        "channels:history",
+        "groups:read",
+        "groups:history",
+        "chat:write"
+    ]);
+    let app: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps(slug,provider,client_id,created_by_id,enabled,allowed_scopes,created_at,updated_at)
+         VALUES ('slack','slack','synthetic',$1,true,$2,now(),now())
+         ON CONFLICT (slug) DO UPDATE SET enabled=true,allowed_scopes=$2 RETURNING id",
+    )
+    .bind(f.admin)
+    .bind(&scopes)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let broker = f.broker_credential("slack", Some(app), true).await;
+    let member = f.name("U1");
+    sqlx::query(
+        "UPDATE broker_credentials SET provider_subject=$1,scopes=$2,
+         labels=jsonb_build_object('slack_team_id','T1') WHERE id=$3",
+    )
+    .bind(&member)
+    .bind(&scopes)
+    .bind(broker)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
+         VALUES ($1,'slack','T1',$2,now(),now())",
+    )
+    .bind(f.admin)
+    .bind(&member)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let wrapper = f.wrapper_secret("slack", broker, broker, "slack.com").await;
+    let paths = json!([
+        "/api/conversations.list",
+        "/api/conversations.info",
+        "/api/conversations.history"
+    ]);
+    sqlx::query("DELETE FROM request_rules WHERE static_secret_id=$1")
+        .bind(wrapper)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for (method, paths) in [("GET", &paths), ("POST", &json!(["/api/chat.postMessage"]))] {
+        sqlx::query(
+            "INSERT INTO request_rules(static_secret_id,host,http_methods,paths,created_at,updated_at)
+             VALUES ($1,'slack.com',jsonb_build_array($2::text),$3,now(),now())",
+        )
+        .bind(wrapper)
+        .bind(method)
+        .bind(paths)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    f.grant(
+        Grantee::Principal(actor),
+        "static_secret_id",
+        wrapper,
+        DIRECT,
+    )
+    .await;
+    let grants = centaur_console_db::account_grants(&f.pool, actor)
+        .await
+        .unwrap();
+    let binding = grants[0]["binding"].as_str().unwrap();
+    let owner = centaur_console_db::oid("prn", actor);
+    let pass = |binding: &str| {
+        f.turn_signer
+            .sign_read_pass(
+                "api:acl:p:chat",
+                &owner,
+                "one",
+                binding,
+                None,
+                i64::MAX,
+                now(),
+            )
+            .unwrap()
+    };
+    let fetch = async |token: &str| {
+        f.codemode(Some(CODEMODE_SYNC_TOKEN), Some(token), json!({}))
+            .await
+    };
+    let (status, body) = fetch(&pass(binding)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["secrets"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        body["secrets"][0]["rules"],
+        json!([{"host":"slack.com","methods":["GET"],"paths":paths}])
+    );
+    assert_eq!(body["transforms"], json!([]));
+    // The same account behind an approval of one exact message can still post.
+    let permit = f
+        .turn_signer
+        .sign_approval("api:acl:p:chat", &owner, "one", binding, binding, now())
+        .unwrap();
+    let (status, body) = fetch(&permit).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["secrets"][0]["rules"].as_array().unwrap().len(), 2);
+
+    // Not another account, and not after Slack is disconnected.
+    assert_eq!(fetch(&pass(&"b".repeat(64))).await.0, StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE broker_credentials SET dead=true WHERE id=$1")
+        .bind(broker)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, body) = fetch(&pass(binding)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.get("secrets").is_none());
 }
 
 #[tokio::test]

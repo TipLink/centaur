@@ -1537,7 +1537,7 @@ async fn sandbox_permissions_check_turn_claims_before_attesting() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["data"]["turn"],
-        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null})
+        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null, "speaker": null})
     );
 
     claims["requester"] = json!(subject_oid);
@@ -1622,8 +1622,9 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let brain_url = format!("http://{}", listener.local_addr().unwrap());
-    let (running, status_rx) =
-        tokio::sync::watch::channel(json!({"running": execution, "queued": []}));
+    let (running, status_rx) = tokio::sync::watch::channel(
+        json!({"running": execution, "queued": [], "speaker":requester}),
+    );
     let expected_thread = key.to_string();
     let brain_app = Router::new().route(
         "/v1/threads/{key}",
@@ -1669,10 +1670,38 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
     assert_eq!(
         body["data"]["turn"],
         json!({
-            "thread_key": key, "execution_id": execution, "active": true,
+            "thread_key": key, "execution_id": execution, "active": true, "speaker":null,
             "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T98765432"}
         })
     );
+
+    // A shared token never acquires a requester. Same signed token, fresh
+    // Brain snapshot each time, root cell only.
+    let mut shared = claims.clone();
+    shared.as_object_mut().unwrap().remove("requester");
+    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &shared));
+    let live = async || {
+        let response = send(
+            &app,
+            request(
+                Method::GET,
+                "/api/v1/sandbox/permissions",
+                &[("authorization", &auth), ("x-centaur-root-cell", "1")],
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        json_body(response).await["data"]["turn"].clone()
+    };
+    let turn = live().await;
+    assert_eq!(turn["speaker"], body["data"]["turn"]["requester"]);
+    assert!(turn["requester"].is_null());
+    running.send_replace(json!({"running":"exe_other","speaker":requester}));
+    assert!(live().await["speaker"].is_null());
+    running.send_replace(json!({"running":execution}));
+    assert!(live().await["speaker"].is_null());
+    assert_eq!(live().await["active"], true);
 
     check_brain_automation(&f, &app, &claims, &running).await;
 

@@ -186,6 +186,33 @@ impl ApprovedCall {
     }
 }
 
+/// Lets one turn read Slack history as `owner`, without an approval per read.
+/// It names what it may read and has no execution_id or payload hash, so it is
+/// neither a turn grant nor an approved call. The subject is unique because the
+/// tenancy proxy caches a config by subject.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadPass {
+    pub iss: String,
+    pub aud: String,
+    pub sub: String,
+    pub thread_key: String,
+    pub owner: String,
+    pub binding: String,
+    read_only: SlackHistory,
+    /// The one channel name it covers. `None` covers every eligible channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SlackHistory {
+    SlackHistory,
+}
+
 #[derive(Debug, Error)]
 pub enum TokenError {
     #[error("invalid token key: {0}")]
@@ -317,6 +344,35 @@ impl TurnTokenSigner {
             .map_err(|error| TokenError::Sign(error.to_string()))
     }
 
+    /// Mint a [`ReadPass`] that ends with the owner's sign-in at `until`, or
+    /// after [`TTL_SECS`]. `id` must be new for every pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_read_pass(
+        &self,
+        thread: &str,
+        owner: &str,
+        id: &str,
+        binding: &str,
+        channel: Option<&str>,
+        until: i64,
+        now: i64,
+    ) -> Result<String, TokenError> {
+        let pass = ReadPass {
+            iss: ISSUER.into(),
+            aud: AUDIENCE.into(),
+            sub: format!("slack-read:{id}"),
+            thread_key: thread.into(),
+            owner: owner.into(),
+            binding: binding.into(),
+            read_only: SlackHistory::SlackHistory,
+            channel: channel.map(str::to_owned),
+            iat: now,
+            exp: until.min(now + TTL_SECS),
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &pass, &self.key)
+            .map_err(|error| TokenError::Sign(error.to_string()))
+    }
+
     /// Mint a short-lived bearer token authenticating one api-rs request to
     /// `centaur-brain` for `thread_key`, valid from `now` (unix seconds) for
     /// [`BRAIN_TTL_SECS`].
@@ -386,31 +442,44 @@ impl TurnTokenVerifier {
     }
 
     pub fn verify_approval(&self, token: &str) -> Result<ApprovedCall, TokenError> {
+        let invalid = || TokenError::Invalid("invalid account approval".into());
+        let grant: ApprovedCall = self.account_claims(token).ok_or_else(invalid)?;
+        if grant.id().is_empty()
+            || grant.exp != grant.iat.saturating_add(BRAIN_TTL_SECS)
+            || !account_scope(&grant.owner, grant.iat, grant.exp)
+            || !digest(&grant.payload_hash)
+            || !digest(&grant.binding)
+        {
+            return Err(invalid());
+        }
+        Ok(grant)
+    }
+
+    pub fn verify_read_pass(&self, token: &str) -> Result<ReadPass, TokenError> {
+        let invalid = || TokenError::Invalid("invalid read pass".into());
+        let pass: ReadPass = self.account_claims(token).ok_or_else(invalid)?;
+        if pass
+            .sub
+            .strip_prefix("slack-read:")
+            .is_none_or(str::is_empty)
+            || pass.exp > pass.iat.saturating_add(TTL_SECS)
+            || !account_scope(&pass.owner, pass.iat, pass.exp)
+            || !digest(&pass.binding)
+        {
+            return Err(invalid());
+        }
+        Ok(pass)
+    }
+
+    fn account_claims<T: serde::de::DeserializeOwned>(&self, token: &str) -> Option<T> {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[ISSUER]);
         validation.set_audience(&[AUDIENCE]);
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
         validation.leeway = 0;
-        let grant = jsonwebtoken::decode::<ApprovedCall>(token, &self.key, &validation)
-            .map_err(|_| TokenError::Invalid("invalid account approval".into()))?
-            .claims;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        if self.audience != AUDIENCE
-            || grant.id().is_empty()
-            || !grant.owner.starts_with("prn_")
-            || grant.iat > now + LEEWAY_SECS as i64
-            || grant.exp <= now
-            || grant.exp != grant.iat.saturating_add(BRAIN_TTL_SECS)
-            || [&grant.payload_hash, &grant.binding]
-                .iter()
-                .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(TokenError::Invalid("invalid account approval".into()));
-        }
-        Ok(grant)
+        (self.audience == AUDIENCE)
+            .then(|| jsonwebtoken::decode::<T>(token, &self.key, &validation).ok())?
+            .map(|data| data.claims)
     }
 
     /// Verify a brain request token's signature, issuer, audience, issued-at
@@ -443,6 +512,19 @@ impl TurnTokenVerifier {
         }
         Ok(data.claims)
     }
+}
+
+/// The checks a call to a person's own account shares with a read pass.
+fn account_scope(owner: &str, iat: i64, exp: i64) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    owner.starts_with("prn_") && iat <= now + LEEWAY_SECS as i64 && exp > now
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The bearer token in an `Authorization` header value.
@@ -727,6 +809,54 @@ mod tests {
                 .verify_brain_request(&token, "thread")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_read_pass_is_no_other_token_and_ends_with_the_sign_in() {
+        let (pem, _) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(pem.as_bytes()).unwrap();
+        let verifier = signer.verifier_for(AUDIENCE);
+        let binding = "a".repeat(64);
+        let sign = |owner: &str, channel, until, at| {
+            signer
+                .sign_read_pass("thread", owner, "one", &binding, channel, until, at)
+                .unwrap()
+        };
+        let hour = now() + TTL_SECS;
+        let token = sign("prn_1", Some("partner-x"), i64::MAX, now());
+        let pass = verifier.verify_read_pass(&token).unwrap();
+        assert_eq!(pass.exp - pass.iat, TTL_SECS);
+        assert_eq!(pass.channel.as_deref(), Some("partner-x"));
+        assert_eq!((&*pass.thread_key, &*pass.owner), ("thread", "prn_1"));
+        let short = sign("prn_1", None, now() + 90, now());
+        let short = verifier.verify_read_pass(&short).unwrap();
+        assert!(short.exp <= now() + 90 && short.channel.is_none());
+
+        // Not a turn, a send permit, a hand lease or a request to the brain.
+        assert!(verifier.verify(&token).is_err());
+        assert!(verifier.verify_approval(&token).is_err());
+        assert!(signer.verifier_for(HANDS_AUDIENCE).verify(&token).is_err());
+        assert!(verifier.verify_brain_request(&token, "thread").is_err());
+        let hands = signer.verifier_for(HANDS_AUDIENCE);
+        assert!(hands.verify_read_pass(&token).is_err());
+        // And none of those is a read pass.
+        let approval = signer
+            .sign_approval("thread", "prn_1", "one", &binding, &binding, now())
+            .unwrap();
+        let turn = signer.sign(&grant(), now()).unwrap().0;
+        let brain = signer.sign_brain_request("thread", now()).unwrap().0;
+        for other in [approval, turn, brain] {
+            assert!(verifier.verify_read_pass(&other).is_err());
+        }
+
+        for bad in [
+            sign("prn_1", None, now(), now()),
+            sign("prn_1", None, i64::MAX, now() - TTL_SECS - 1),
+            sign("prn_1", None, hour * 2, now() + LEEWAY_SECS as i64 + 1_000),
+            sign("someone", None, hour, now()),
+        ] {
+            assert!(verifier.verify_read_pass(&bad).is_err());
+        }
     }
 }
 #[cfg(test)]

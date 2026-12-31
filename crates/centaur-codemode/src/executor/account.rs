@@ -14,11 +14,12 @@ use base64::{
 };
 use centaur_codemode_protocol::{
     account::Operation,
-    token::{ApprovedCall, bearer},
+    token::{ApprovedCall, ReadPass, bearer},
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
     let mut digest = Sha256::new();
@@ -27,7 +28,18 @@ fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
     if hex::encode(digest.finalize()) != claims.payload_hash {
         return None;
     }
-    Operation::resolve(raw, &claims.binding)
+    Operation::resolve(raw, &claims.binding).filter(|op| !op.reads_slack())
+}
+
+/// A pass reads Slack history as its owner, and only its own channel if it names one.
+fn readable(pass: &ReadPass, raw: &str) -> Option<Operation> {
+    Operation::resolve(raw, &pass.binding).filter(|op| {
+        op.reads_slack()
+            && pass
+                .channel
+                .as_ref()
+                .is_none_or(|name| op.value()["channel_name"] == *name)
+    })
 }
 
 pub(super) async fn execute(State(state): State<AppState>, request: Request) -> Response {
@@ -39,9 +51,11 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> 
     else {
         return refused("missing approval");
     };
-    let Ok(grant) = state.verifier.verify_approval(raw) else {
+    let approval = state.verifier.verify_approval(raw).ok();
+    let pass = state.verifier.verify_read_pass(raw).ok();
+    if approval.is_none() && pass.is_none() {
         return refused("invalid approval");
-    };
+    }
     let Ok(mut auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {raw}")) else {
         return refused("invalid approval");
     };
@@ -55,7 +69,11 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> 
     // Reject malformed bodies without reflecting any private text in errors.
     let Some(operation) = serde_json::from_slice::<String>(&bytes)
         .ok()
-        .and_then(|raw| authorized(&grant, &raw))
+        .and_then(|raw| match (&approval, &pass) {
+            (Some(claims), _) => authorized(claims, &raw),
+            (_, Some(pass)) => readable(pass, &raw),
+            _ => None,
+        })
     else {
         return StatusCode::FORBIDDEN.into_response();
     };
@@ -69,7 +87,10 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> 
 }
 
 async fn read(request: RequestBuilder) -> Option<Value> {
-    let mut response = request.send().await.ok()?;
+    read_response(request.send().await.ok()?).await
+}
+
+async fn read_response(mut response: reqwest::Response) -> Option<Value> {
     if !response.status().is_success() {
         return None;
     }
@@ -162,22 +183,6 @@ fn slack_url(op: &Value, api: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
-fn slack_page(response: &Value, mut output: Value) -> Option<Value> {
-    if let Some(cursor) = response["response_metadata"]["next_cursor"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    {
-        output["next_cursor"] = json!(cursor);
-    } else if response["has_more"] == true {
-        // For time-paged history the last timestamp is an exclusive upper bound.
-        let last = output["messages"].as_array()?.last()?["ts"].as_str()?;
-        output["next_latest"] = json!(last);
-    }
-    output["has_more"] =
-        json!(output.get("next_cursor").is_some() || output.get("next_latest").is_some());
-    Some(output)
-}
-
 async fn invoke(client: &Client, op: &Value) -> Option<Value> {
     let url = op["url"].as_str()?;
     if op["display"]["service"] == "Gmail" {
@@ -198,8 +203,8 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
     slack_call(client, op, "https://slack.com/api/").await
 }
 
-/// Find the approved channel with the owner's own access. An error is the
-/// reason that nothing was posted.
+/// Find the named channel with the owner's own access. An error is the reason
+/// that nothing was posted or read.
 async fn destination(client: &Client, op: &Value, api: &str) -> Result<Value, &'static str> {
     const UNAVAILABLE: &str = "unavailable";
     let named = |c: &Value| c["name"] == op["channel_name"];
@@ -221,7 +226,7 @@ async fn destination(client: &Client, op: &Value, api: &str) -> Result<Value, &'
         channel
     } else {
         // Slack accepts a limit below 1000. Read every page, because a second
-        // channel with this name makes the approved one unclear.
+        // channel with this name makes the named one unclear.
         let mut list = json!({"url":"https://slack.com/api/conversations.list","query":{
             "types":"public_channel,private_channel","exclude_archived":"true","limit":"999"}});
         let mut found = None;
@@ -243,22 +248,30 @@ async fn destination(client: &Client, op: &Value, api: &str) -> Result<Value, &'
             }
         }
     };
-    if channel["is_ext_shared"] == true && op["external"] != true {
-        return Err("external");
-    }
-    Ok(channel["id"].clone())
+    Ok(channel)
 }
 
 /// Post the approved message once. `None` means that it may have been sent.
 async fn slack_send(client: &Client, op: &Value, api: &str) -> Option<Value> {
     let channel = match destination(client, op, api).await {
-        Ok(channel) => channel,
+        Ok(channel) if channel["is_ext_shared"] == true && op["external"] != true => {
+            Err("external")
+        }
+        found => found.map(|channel| channel["id"].clone()),
+    };
+    let channel = match channel {
+        Ok(id) => id,
         Err(reason) => return Some(json!({"sent":false,"reason":reason})),
     };
     let mut payload = op["payload"].clone();
     payload["channel"] = channel.clone();
     let post = client.post(format!("{api}chat.postMessage"));
-    let sent = read(post.json(&payload)).await?;
+    let response = post.json(&payload).send().await.ok()?;
+    // Slack refuses a rate limited post before it handles it.
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Some(json!({"sent":false,"reason":"unavailable"}));
+    }
+    let sent = read_response(response).await?;
     // With these errors Slack posted nothing. Any other failure stays uncertain.
     let refused = match sent["error"].as_str().filter(|_| sent["ok"] == false) {
         Some("channel_not_found") => Some("not_found"),
@@ -279,71 +292,78 @@ async fn slack_send(client: &Client, op: &Value, api: &str) -> Option<Value> {
     Some(json!({"sent":true,"ts":sent["ts"].as_str()?}))
 }
 
+/// The model gets a longer tool result with its middle cut out, so a read stops here.
+const HISTORY_BYTES: usize = 44 * 1024;
+
+/// Read the last hours of the named channel, newest first. `complete` is false
+/// if a later page failed or the text is long. The next read then starts `before`.
+async fn slack_history(client: &Client, op: &Value, api: &str) -> Value {
+    let refused = |reason: &str| json!({"read":false,"reason":reason});
+    let channel = match destination(client, op, api).await {
+        Ok(channel) => channel,
+        Err(reason) => return refused(reason),
+    };
+    // Time passes between reads, so a later one starts a little earlier.
+    let hours = op["hours"].as_u64().unwrap_or_default() + u64::from(op["before"].is_string());
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return refused("unavailable");
+    };
+    let now = now.as_secs();
+    let oldest = now.saturating_sub(hours * 3600);
+    // Without `latest`, Slack starts at the oldest message instead of the newest.
+    let mut page = json!({"url":op["url"],"query":{"channel":channel["id"],
+        "oldest":oldest.to_string(),"latest":op["before"].as_str().map_or_else(|| now.to_string(), str::to_owned),"limit":"999"}});
+    let (mut messages, mut size, mut complete) = (Vec::new(), 0, false);
+    'pages: loop {
+        let history = match slack_url(&page, api) {
+            Some(url) => read(client.get(url)).await,
+            None => None,
+        };
+        let Some((history, rows)) = history
+            .as_ref()
+            .filter(|h| h["ok"] == true)
+            .and_then(|h| Some((h, h["messages"].as_array()?)))
+        else {
+            if messages.is_empty() {
+                return refused("unavailable");
+            }
+            break;
+        };
+        for m in rows {
+            let row =
+                json!({"user":m["user"].as_str(),"text":m["text"].as_str(),"ts":m["ts"].as_str()});
+            size += row.to_string().len() + 1;
+            if size > HISTORY_BYTES && !messages.is_empty() {
+                break 'pages;
+            }
+            messages.push(row);
+        }
+        match history["response_metadata"]["next_cursor"].as_str() {
+            Some(next) if !next.is_empty() => page["query"]["cursor"] = json!(next),
+            _ => {
+                complete = history["has_more"] != true;
+                break;
+            }
+        }
+    }
+    let before = messages
+        .last()
+        .filter(|_| !complete)
+        .map(|m: &Value| m["ts"].clone());
+    json!({"read":true,"channel":channel_summary(&channel),"messages":messages,"complete":complete,"before":before})
+}
+
 async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
     if op["method"] == "POST" {
-        return slack_send(client, op, api).await;
-    }
-    // The typed adapter accepts only channel identifiers made of ASCII
-    // letters and digits. A C prefix alone does not establish public access.
-    let channel = if let Some(id) = op["query"]["channel"].as_str() {
-        id
+        slack_send(client, op, api).await
     } else {
-        let result = read(client.get(slack_url(op, api)?)).await?;
-        if result["ok"] != true {
-            return None;
-        }
-        let rows = result["channels"]
-            .as_array()?
-            .iter()
-            .filter(|c| eligible_channel(c))
-            .map(channel_summary)
-            .collect::<Vec<_>>();
-        return slack_page(&result, json!({"channels":rows}));
-    };
-    let info = read(client.get(format!("{api}conversations.info?channel={channel}"))).await?;
-    let meta = &info["channel"];
-    if info["ok"] != true || !eligible_channel(meta) || meta["id"] != channel {
-        return None;
+        Some(slack_history(client, op, api).await)
     }
-    let history = read(client.get(slack_url(op, api)?)).await?;
-    if history["ok"] != true {
-        return None;
-    }
-    let rows = history["messages"]
-        .as_array()?
-        .iter()
-        .map(|m| json!({"user":m["user"].as_str(),"text":m["text"].as_str(),"ts":m["ts"].as_str()}))
-        .collect::<Vec<_>>();
-    slack_page(
-        &history,
-        json!({"channel":channel_summary(meta),"messages":rows}),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slack_next_page_is_explicit_and_encoded_once() {
-        let response = json!({"response_metadata":{"next_cursor":"a+/="}});
-        let out = slack_page(&response, json!({"channels":[]})).unwrap();
-        assert_eq!(out["next_cursor"], "a+/=");
-        assert_eq!(out["has_more"], true);
-        let op = json!({"url":"https://slack.com/api/conversations.list",
-            "query":{"cursor":out["next_cursor"],"types":"public_channel"}});
-        let url = slack_url(&op, "https://slack.com/api/").unwrap();
-        assert!(url.as_str().contains("cursor=a%2B%2F%3D"));
-        assert_eq!(url.query_pairs().count(), 2);
-        let messages = json!({"messages":[{"ts":"200.2"},{"ts":"100.1"}]});
-        let older = slack_page(&json!({"has_more":true}), messages.clone()).unwrap();
-        assert_eq!(older["next_latest"], "100.1");
-        assert_eq!(older["has_more"], true);
-        assert_eq!(
-            slack_page(&json!({"response_metadata":{"next_cursor":""}}), messages).unwrap()["has_more"],
-            false
-        );
-    }
 
     fn channel(external: bool) -> Value {
         json!({"name":"release","id":"C123","is_member":true,"is_channel":true,"is_mpim":false,"is_im":false,"is_group":false,
@@ -609,6 +629,11 @@ mod tests {
             assert_eq!(result, refusal(reason), "{error}");
             assert_eq!(posts.len(), 1);
         }
+        let limited = (StatusCode::TOO_MANY_REQUESTS, json!({}));
+        let op = send(Some("C123"), false);
+        let (result, _, posts) = deliver(&op, info, vec![], limited).await;
+        assert_eq!(result, refusal("unavailable"));
+        assert_eq!(posts.len(), 1);
     }
 
     #[test]
@@ -660,63 +685,153 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn private_history_and_discovery_require_verified_connect() {
+    /// Answer one read from fake channels and history pages, and return its
+    /// result with the queries it made for the history.
+    async fn read_history(hours: u32, listed: Value, pages: Vec<Value>) -> (Value, Vec<String>) {
+        read_history_before(None, hours, listed, pages).await
+    }
+
+    async fn read_history_before(
+        before: Option<&str>,
+        hours: u32,
+        listed: Value,
+        pages: Vec<Value>,
+    ) -> (Value, Vec<String>) {
         use axum::{Router, routing::get};
-        use centaur_codemode_protocol::account::Action;
-        let client = Client::builder().no_proxy().build().unwrap();
-        for external in [false, true] {
-            let mut candidate = channel(external);
-            candidate["is_private"] = json!(true);
-            let mut internal = candidate.clone();
-            internal["id"] = json!("C999");
-            internal["name"] = json!("excluded");
-            internal["is_ext_shared"] = json!(false);
-            internal["is_shared"] = json!(false);
-            let list = json!({"ok":true,"channels":[candidate, internal]});
-            let (called, mut received) = tokio::sync::mpsc::unbounded_channel();
-            let app=Router::new()
-                .route("/conversations.info",get(move || async move {Json(json!({"ok":true,"channel":candidate}))}))
-                .route("/conversations.list",get(move |uri:axum::http::Uri|async move {
-                    assert_eq!(uri.query(),Some("types=public_channel%2Cprivate_channel"));
-                    Json(list)
-                }))
-                .route("/conversations.history",get(move |uri:axum::http::Uri|async move {
-                    called.send(uri).unwrap();
-                    Json(json!({"ok":true,"messages":[{"user":"U1","text":"sample","ts":"123.456","file":"excluded"}]}))
-                }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let local = format!("http://{}/", listener.local_addr().unwrap());
-            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let list =
-                Operation::slack("T1", "U1", Action::SlackChannels { cursor: None }).unwrap();
-            let result = slack_call(&client, list.value(), &local).await.unwrap();
-            assert!(!result.to_string().contains("excluded"));
-            assert_eq!(
-                result["channels"].as_array().unwrap().len(),
-                usize::from(external)
-            );
-            let read = Operation::slack(
-                "T1",
-                "U1",
-                Action::SlackHistory {
-                    channel: "C123".into(),
-                    cursor: None,
-                    latest: None,
-                },
+        use std::sync::{Arc, Mutex};
+        let action = json!({"action":"slack_history","channel_name":"release","question":"What is new?","hours":hours,"before":before});
+        let op = Operation::slack("T1", "U1", serde_json::from_value(action).unwrap()).unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let seen = queries.clone();
+        let app = Router::new()
+            .route(
+                "/conversations.list",
+                get(move || async move { Json(json!({"ok":true,"channels":[listed]})) }),
             )
-            .unwrap();
-            let result = slack_call(&client, read.value(), &local).await;
-            task.abort();
-            if external {
-                let result = result.unwrap();
-                assert_eq!(result["messages"][0]["text"], "sample");
-                assert!(!result.to_string().contains("excluded"));
-                assert_eq!(received.try_recv().unwrap().query(), Some("channel=C123"));
-            } else {
-                assert!(result.is_none());
+            .route(
+                "/conversations.history",
+                get(move |uri: axum::http::Uri| async move {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(uri.query().unwrap().to_owned());
+                    Json(pages[seen.len() - 1].clone())
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = slack_call(&client, op.value(), &local).await.unwrap();
+        task.abort();
+        let queries = queries.lock().unwrap().clone();
+        (result, queries)
+    }
+
+    #[tokio::test]
+    async fn history_reads_every_page_of_the_named_channel_in_its_time_range() {
+        let message =
+            |text: &str| json!({"user":"U1","text":text,"ts":"123.456","file":"excluded"});
+        let page = |text: &str, next: &str| json!({"ok":true,"messages":[message(text)],"response_metadata":{"next_cursor":next}});
+        let failed = json!({"ok":false,"error":"ratelimited"});
+        let mut connect = channel(true);
+        connect["is_private"] = json!(true);
+        for (pages, texts, complete) in [
+            (vec![page("new", "")], vec!["new"], true),
+            (
+                vec![page("new", "a+/="), page("old", "")],
+                vec!["new", "old"],
+                true,
+            ),
+            (
+                vec![page("new", "next"), failed.clone()],
+                vec!["new"],
+                false,
+            ),
+        ] {
+            let count = pages.len();
+            let (result, queries) = read_history(2, connect.clone(), pages).await;
+            let messages = texts
+                .iter()
+                .map(|text| json!({"user":"U1","text":text,"ts":"123.456"}))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                result,
+                json!({"read":true,"channel":{"id":"C123","name":"release","external":true,"private":true},
+                    "messages":messages,"complete":complete,
+                    "before":if complete { Value::Null } else { json!("123.456") }})
+            );
+            assert_eq!(queries.len(), count);
+            let query = |i: usize| {
+                reqwest::Url::parse(&format!("http://local/?{}", queries[i]))
+                    .unwrap()
+                    .query_pairs()
+                    .into_owned()
+                    .collect::<std::collections::HashMap<_, _>>()
+            };
+            let first = query(0);
+            assert_eq!(first["channel"], "C123");
+            let time = |key: &str| first[key].parse::<u64>().unwrap();
+            assert_eq!(time("latest") - time("oldest"), 2 * 3600);
+            if count == 2 {
+                assert!(["a+/=", "next"].contains(&query(1)["cursor"].as_str()));
             }
-            assert!(received.try_recv().is_err());
+        }
+        let (result, _) = read_history(u32::MAX, channel(false), vec![failed]).await;
+        assert_eq!(result, json!({"read":false,"reason":"unavailable"}));
+    }
+
+    #[tokio::test]
+    async fn a_long_history_stops_whole_and_says_where_to_continue() {
+        let ts = |i: usize| format!("{}.000100", 1_767_200_000 - i);
+        let sent = (0..700)
+            .map(|i| json!({"user":"U012345678","text":format!("m{i} {}", "word ".repeat(30)),"ts":ts(i)}))
+            .collect::<Vec<_>>();
+        // Read until nothing is missing. Slack's `latest` leaves out its own message.
+        let (mut next, mut read, mut reads) = (None::<String>, Vec::new(), 0);
+        loop {
+            let rest = sent[read.len()..].to_vec();
+            let page = json!({"ok":true,"messages":rest});
+            let (result, queries) =
+                read_history_before(next.as_deref(), 24, channel(false), vec![page]).await;
+            assert!(result.to_string().len() < 47_000);
+            if let Some(before) = &next {
+                assert!(
+                    queries[0].contains(&format!("latest={before}&")),
+                    "{queries:?}"
+                );
+            }
+            read.extend(result["messages"].as_array().unwrap().clone());
+            reads += 1;
+            next = result["before"].as_str().map(str::to_owned);
+            assert_eq!(result["complete"], next.is_none());
+            match &next {
+                Some(before) => assert_eq!(*before, ts(read.len() - 1)),
+                None => break,
+            }
+        }
+        assert_eq!(reads, 4);
+        assert_eq!(read, sent);
+    }
+
+    #[tokio::test]
+    async fn history_never_reads_a_channel_outside_the_limits() {
+        for (field, value) in [
+            ("is_private", json!(true)),
+            ("is_member", json!(false)),
+            ("is_im", json!(true)),
+            ("is_mpim", json!(true)),
+            ("is_archived", json!(true)),
+            ("name", json!("release-notes")),
+        ] {
+            let reason = if field == "name" {
+                "not_found"
+            } else {
+                "not_allowed"
+            };
+            let mut listed = channel(false);
+            listed[field] = value;
+            let (result, queries) = read_history(24, listed, vec![]).await;
+            assert_eq!(result, json!({"read":false,"reason":reason}), "{field}");
+            assert!(queries.is_empty(), "{field}");
         }
     }
 }

@@ -9,7 +9,10 @@ pub(crate) mod stall;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use centaur_codemode_protocol::token::TurnClaims;
-use centaur_session_core::dispatch::{Dispatch, Receipt};
+use centaur_session_core::{
+    AppChat, ThreadKey,
+    dispatch::{Dispatch, Receipt},
+};
 use std::{
     collections::HashMap,
     future::Future,
@@ -268,6 +271,7 @@ pub enum Command {
 #[derive(Debug)]
 pub struct ThreadStatus {
     pub running: Option<String>,
+    pub speaker: Option<String>,
     pub queued: Vec<String>,
     /// Whether an API client submitted the running turn.
     pub started_by_api_client: bool,
@@ -552,7 +556,7 @@ impl InteractiveTools {
         metadata
             .and_then(|m| m.get("account_approver"))
             .and_then(|a| a["accounts"].as_array())
-            .is_some_and(|accounts| !accounts.is_empty())
+            .is_some()
     }
 }
 
@@ -725,7 +729,8 @@ impl Brain {
                     && let Some(joined) = self.open_thread(&thread.session_id)
                     && let Some((_, claims)) = &fresh.tool_token
                     && let Err(error) =
-                        admission::renew(&joined.log, &claims.execution_id, fresh, false).await
+                        admission::renew(&joined.log, &claims.execution_id, fresh, false, false)
+                            .await
                 {
                     warn!(session_id = %thread.session_id, %error, "could not renew the steered turn's tokens");
                 }
@@ -760,6 +765,7 @@ impl Brain {
                     Ok(Some(thread)) => thread.status().await.map_err(ThreadError::Internal),
                     Ok(None) => Ok(ThreadStatus {
                         running: None,
+                        speaker: None,
                         queued: Vec::new(),
                         started_by_api_client: false,
                     }),
@@ -1153,6 +1159,9 @@ impl Brain {
                     == Some(true),
             });
         let questions_enabled = interactive.questions;
+        let app_chat = ThreadKey::parse(thread_key)
+            .ok()
+            .and_then(|key| key.app_chat());
         let (facts, store) = self.storage.open_session_store(&session_model)?;
         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
         let hands_on = self.hands.is_some() && as_of.is_none();
@@ -1221,9 +1230,7 @@ impl Brain {
         }
         if interactive.accounts
             && as_of.is_none()
-            && (thread_key.starts_with("slack:")
-                || (thread_key.starts_with("api:")
-                    && (thread_key.contains(":s:") || thread_key.contains(":case:"))))
+            && (thread_key.starts_with("slack:") || app_chat.is_some())
             && let Some(host) = self.code_mode.account_host.clone()
         {
             tools = tools.tool(crate::account_calls::AccountTool {
@@ -1259,6 +1266,7 @@ impl Brain {
             as_of,
             bot_credentials,
             questions_enabled,
+            app_chat == Some(AppChat::Personal),
             delivery,
         )
         .into();
@@ -1751,6 +1759,20 @@ impl Thread {
             .await
             .map_err(|err| ThreadError::Internal(err.to_owned()))?;
         let caller = caller_metadata.and_then(centaur_session_core::TurnCaller::from_metadata);
+        let speaker = caller_metadata
+            .and_then(|m| m["turn_speaker"].as_str())
+            .filter(|id| id.starts_with("prn_") && self.as_of.is_none())
+            .filter(|_| {
+                if thread_key.starts_with("slack:") {
+                    return caller.is_some();
+                }
+                let Some(centaur_session_core::TurnCaller::ApiClient(id)) = &caller else {
+                    return false;
+                };
+                ["p", "s"]
+                    .iter()
+                    .any(|kind| thread_key.starts_with(&format!("api:{id}:{kind}:")))
+            });
         // Check the token and capture its turn id from the same log snapshot.
         // A refusal must leave no queued submission for the driver to pick up.
         let running = if steer {
@@ -1806,10 +1828,12 @@ impl Thread {
             {
                 return Err(ThreadError::Conflict("no running turn to steer".into()));
             }
+            let clear_speaker = running.speaker.is_some() && running.speaker.as_deref() != speaker;
             if admission == Admission::GiveUpAccessThenJoin {
                 let given_up = match running_tokens {
                     Some(fresh) => {
-                        admission::renew(&self.log, &running.request_id, fresh, true).await
+                        admission::renew(&self.log, &running.request_id, fresh, true, clear_speaker)
+                            .await
                     }
                     None => Ok(false),
                 };
@@ -1817,7 +1841,10 @@ impl Thread {
                     return Err(ThreadError::Conflict(admission::REFUSED.into()));
                 }
             }
-            Some(running.request_id)
+            Some((
+                running.request_id,
+                clear_speaker && admission != Admission::GiveUpAccessThenJoin,
+            ))
         } else {
             None
         };
@@ -1847,9 +1874,8 @@ impl Thread {
             let room = match client {
                 Some(id) => {
                     !id.is_empty()
-                        && ["s", "case"]
-                            .iter()
-                            .any(|kind| thread_key.starts_with(&format!("api:{id}:{kind}:")))
+                        && thread_key.starts_with(&format!("api:{id}:"))
+                        && ThreadKey::parse(thread_key).is_ok_and(|key| key.app_chat().is_some())
                 }
                 None => thread_key.starts_with("slack:"),
             };
@@ -1869,6 +1895,9 @@ impl Thread {
             } else {
                 return Err(ThreadError::BadRequest("invalid account binding".into()));
             }
+        }
+        if let Some(speaker) = speaker {
+            metadata["speaker"] = json!(speaker);
         }
         if let Some(caller) = caller {
             metadata["caller"] = json!(caller);
@@ -1968,7 +1997,7 @@ impl Thread {
             }
         };
         let mut steered = false;
-        if let Some(running) = running {
+        if let Some((running, clear_speaker)) = running {
             // Lets a test end the running turn exactly here.
             #[cfg(test)]
             while request_id == "exe_late_steer"
@@ -1976,14 +2005,26 @@ impl Thread {
             {
                 nanocode_executor::sleep(DRIVE_POLL).await;
             }
-            steered = matches!(
-                self.active_session()
-                    .inbox
-                    .move_queued(request_id, Some(&running))
-                    .await
-                    .map_err(|error| internal(&error))?,
-                MovedQueued::Moved
-            );
+            // Once moved, the text can be consumed immediately. Clear first.
+            // A turn that already ended leaves this queued input its own speaker.
+            let may_join = !clear_speaker
+                || admission::merge_running_metadata(
+                    &self.log,
+                    &running,
+                    json!({"speaker":null}),
+                    None,
+                )
+                .await
+                .map_err(ThreadError::Internal)?;
+            steered = may_join
+                && matches!(
+                    self.active_session()
+                        .inbox
+                        .move_queued(request_id, Some(&running))
+                        .await
+                        .map_err(|error| internal(&error))?,
+                    MovedQueued::Moved
+                );
             if steered
                 && let Err(error) = self
                     .questions
@@ -2040,6 +2081,7 @@ impl Thread {
             .map_err(|error| error.to_string())?;
         let mut status = ThreadStatus {
             running: None,
+            speaker: None,
             queued: Vec::new(),
             started_by_api_client: false,
         };
@@ -2049,6 +2091,9 @@ impl Thread {
                     let metadata: Value =
                         serde_json::from_str(record.metadata.get()).unwrap_or_default();
                     status.started_by_api_client = metadata["caller"]["ApiClient"].is_string();
+                    if !record.cancel_requested {
+                        status.speaker = metadata["speaker"].as_str().map(str::to_owned);
+                    }
                     status.running = Some(record.request_id);
                 }
                 TurnState::Queued => status.queued.push(record.request_id),
@@ -5210,6 +5255,7 @@ pub(crate) mod tests {
             ..test_claims(id, Some("prn_ada"))
         };
         let running = codemode::Running {
+            speaker: None,
             account_approver: None,
             cancel_requested: false,
             caller: None,
@@ -5348,7 +5394,7 @@ pub(crate) mod tests {
                 hands_token: Some((test_hands_token(&hands), hands)),
                 room_tool_token: None,
             };
-            renewed_tokens(metadata, &fresh, false)
+            renewed_tokens(metadata, &fresh, false, false)
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -5562,6 +5608,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             other.log.start("unbound").await.unwrap().unwrap();
+            let mut late = own.clone();
+            late["teammate"] = json!(true);
             let result = brain
                 .submit(
                     &room,
@@ -5573,7 +5621,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     None,
-                    Some(&own),
+                    Some(&late),
                     None,
                     None,
                     None,

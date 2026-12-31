@@ -43,10 +43,6 @@ pub enum Action {
         subject: String,
         body: String,
     },
-    SlackChannels {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cursor: Option<String>,
-    },
     SlackSend {
         /// Without an ID, the executor finds the channel by its exact name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,12 +56,19 @@ pub enum Action {
         thread_ts: Option<String>,
     },
     SlackHistory {
-        channel: String,
+        channel_name: String,
+        /// What the person wants to know, kept for a choice they make later.
+        question: String,
+        #[serde(default = "one_day")]
+        hours: u32,
+        /// Continue a long read with the messages older than this timestamp.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        cursor: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        latest: Option<String>,
+        before: Option<String>,
     },
+}
+
+fn one_day() -> u32 {
+    24
 }
 
 impl Action {
@@ -75,9 +78,7 @@ impl Action {
             | Self::CreateDraft { .. }
             | Self::ReplaceDraft { .. }
             | Self::SendEmail { .. } => "google-gmail-drafts",
-            Self::SlackChannels { .. } | Self::SlackHistory { .. } | Self::SlackSend { .. } => {
-                "slack"
-            }
+            Self::SlackHistory { .. } | Self::SlackSend { .. } => "slack",
         }
     }
 }
@@ -111,9 +112,7 @@ impl Operation {
             return None;
         }
         match action {
-            Action::SlackChannels { .. }
-            | Action::SlackHistory { .. }
-            | Action::SlackSend { .. } => {
+            Action::SlackHistory { .. } | Action::SlackSend { .. } => {
                 Self::slack(grant["team"].as_str()?, grant["member"].as_str()?, action)
             }
             _ => Self::gmail(grant["email"].as_str()?, action),
@@ -132,16 +131,22 @@ impl Operation {
         Self::target(grant, action)
     }
 
-    /// The second decision releases exactly the owner's preview to the chat.
-    /// Store only its digest. No Slack operation can be rebuilt from this record.
-    pub fn slack_disclosure(&self, preview: &Value) -> Option<Self> {
-        use aws_lc_rs::digest::{SHA256, digest};
-        let grant = &self.0["grant"];
-        if grant["app"] != "slack" || self.0["display"]["service"] != "Slack" {
-            return None;
-        }
-        let hash = URL_SAFE_NO_PAD.encode(digest(&SHA256, preview.to_string().as_bytes()).as_ref());
-        Some(Self(json!({"grant":grant,"disclosure":hash})))
+    /// Whether this resolved operation only reads Slack history. A read pass
+    /// runs nothing else, and an approval never runs this.
+    pub fn reads_slack(&self) -> bool {
+        self.0["display"]["service"] == "Slack" && self.0["method"] == "GET"
+    }
+
+    /// A proposed Slack read its owner has yet to open privately or share. It
+    /// names no account binding, so nothing can run from this record.
+    pub fn slack_choice(&self, now: &str) -> Option<Self> {
+        let read = &self.0["action"];
+        (read["action"] == "slack_history").then(|| {
+            Self(
+                json!({"grant":{"app":"slack"},"choice":{"channel_name":read["channel_name"],
+                "hours":read["hours"],"question":read["question"],"created_at":now}}),
+            )
+        })
     }
 
     pub fn gmail(account: &str, action: Action) -> Option<Self> {
@@ -301,14 +306,7 @@ impl Operation {
             if !channel
                 .iter()
                 .all(|id| slack_id(id, 'C') || slack_id(id, 'G'))
-                || channel_name.trim().is_empty()
-                || channel_name.chars().any(|c| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(c, '#' | '<' | '>' | '|' | '@')
-                        || directional(c)
-                        || invisible(c)
-                })
+                || !slack_name(&channel_name)
                 || text.trim().is_empty()
                 || text
                     .chars()
@@ -349,60 +347,29 @@ impl Operation {
                 "display":{"service":"Slack","action":"Send as you in Slack","effect":"write","details":details}}),
             ));
         }
-        let mut details = vec![
-            detail("Workspace ID", team),
-            detail("Member ID", user),
-            detail(
-                "Scope",
-                "Joined public channels and Slack Connect, including private Slack Connect only",
-            ),
-        ];
-        let (label, path, mut params, cursor) = match action {
-            Action::SlackChannels { cursor } => (
-                "Preview joined Slack channels privately",
-                "conversations.list",
-                json!({"types":"public_channel,private_channel"}),
-                cursor,
-            ),
-            Action::SlackHistory {
-                channel,
-                cursor,
-                latest,
-            } if slack_id(&channel, 'C') || slack_id(&channel, 'G') => {
-                // Check membership again for every page, even with a cursor.
-                details.push(detail("Channel ID", &channel));
-                let mut params = json!({"channel":channel});
-                if let Some(ts) = latest {
-                    if cursor.is_some() || !slack_timestamp(&ts) {
-                        return None;
-                    }
-                    details.push(detail("Before (Slack timestamp)", &ts));
-                    params["latest"] = Value::String(ts);
-                }
-                (
-                    "Preview Slack history privately",
-                    "conversations.history",
-                    params,
-                    cursor,
-                )
-            }
-            _ => return None,
+        let Action::SlackHistory {
+            channel_name,
+            question,
+            hours,
+            before,
+        } = action
+        else {
+            return None;
         };
-        if let Some(page) = cursor {
-            if page.is_empty()
-                || !page.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
-                })
-            {
-                return None;
-            }
-            details.push(detail("Page cursor", &page));
-            params["cursor"] = Value::String(page);
+        if !slack_name(&channel_name)
+            || hours == 0
+            || before.as_deref().is_some_and(|ts| !slack_timestamp(ts))
+            || question.trim().is_empty()
+            || question
+                .chars()
+                .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || directional(c))
+        {
+            return None;
         }
         Some(Self(
             json!({"account":{"team":team,"user":user},"method":"GET",
-            "url":format!("https://slack.com/api/{path}"),"query":params,
-            "display":{"service":"Slack","action":label,"effect":"read","details":details}}),
+            "url":"https://slack.com/api/conversations.history","channel_name":channel_name,"hours":hours,"before":before,
+            "display":{"service":"Slack"}}),
         ))
     }
 }
@@ -487,6 +454,16 @@ fn slack_timestamp(ts: &str) -> bool {
             .iter()
             .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+fn slack_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '#' | '<' | '>' | '|' | '@')
+                || directional(c)
+                || invisible(c)
+        })
 }
 fn slack_id(id: &str, prefix: char) -> bool {
     id.strip_prefix(prefix).is_some_and(|rest| {
@@ -860,60 +837,70 @@ mod tests {
         }
     }
     #[test]
-    fn slack_pages_are_part_of_the_exact_approval() {
+    fn a_slack_read_names_a_channel_a_question_and_hours() {
         let grant =
             json!({"app":"slack","binding":"bound","history":true,"team":"T1","member":"U1"});
-        for (input, key) in [
-            (
-                json!({"action":"slack_channels","cursor":"c2VlZA=="}),
-                "cursor",
-            ),
-            (
-                json!({"action":"slack_history","channel":"C1","cursor":"a+b/c="}),
-                "cursor",
-            ),
-            (
-                json!({"action":"slack_history","channel":"C1","latest":"1456729090.143201"}),
-                "latest",
-            ),
+        let propose = |grant: &Value, v: Value| {
+            serde_json::from_value(v)
+                .ok()
+                .and_then(|action| Operation::propose(grant, action))
+        };
+        let read =
+            json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"});
+        let proposal = propose(&grant, read.clone()).unwrap();
+        let resolved = Operation::resolve(&proposal.value().to_string(), "bound").unwrap();
+        assert!(resolved.reads_slack());
+        assert_eq!(resolved.value()["channel_name"], "partner-x");
+        assert_eq!(resolved.value()["hours"], 24);
+        assert!(Operation::resolve(&proposal.value().to_string(), "other").is_none());
+        // The saved choice keeps the request, and nothing can run from it.
+        let choice = proposal.slack_choice("2030-01-01T00:00:00Z").unwrap();
+        assert_eq!(
+            choice.value(),
+            &json!({"grant":{"app":"slack"},"choice":{"channel_name":"partner-x","hours":24,
+                "question":"What is new?","created_at":"2030-01-01T00:00:00Z"}})
+        );
+        assert!(Operation::resolve(&choice.value().to_string(), "bound").is_none());
+        let mut older = read.clone();
+        older["before"] = json!("1767200000.000100");
+        let older = propose(&grant, older).unwrap().value().to_string();
+        let older = Operation::resolve(&older, "bound").unwrap();
+        assert_eq!(older.value()["before"], "1767200000.000100");
+        let mut disconnected = grant.clone();
+        disconnected["history"] = json!(false);
+        assert!(propose(&disconnected, read.clone()).is_none());
+        for (key, value) in [
+            ("channel_name", json!("#partner-x")),
+            ("channel_name", json!("partner\u{200b}-x")),
+            ("channel_name", json!("")),
+            ("hours", json!(0)),
+            ("hours", json!(-1)),
+            ("question", json!(" ")),
+            ("question", json!("unsafe\u{202e}")),
+            ("question", Value::Null),
+            ("cursor", json!("next")),
+            ("before", json!("1&inclusive=true")),
+            ("latest", json!("123.456")),
+            ("channel", json!("C1")),
         ] {
-            let action = serde_json::from_value(input.clone()).unwrap();
-            let proposal = Operation::propose(&grant, action).unwrap();
-            let approved = Operation::resolve(&proposal.value().to_string(), "bound").unwrap();
-            assert_eq!(approved.value()["query"][key], input[key]);
-            assert_eq!(
-                approved.value()["display"]["details"]
-                    .as_array()
-                    .unwrap()
-                    .last()
-                    .unwrap()["value"],
-                input[key]
-            );
-            let mut edited = proposal.value().clone();
-            edited["action"][key] = json!("other");
-            assert!(Operation::resolve(&edited.to_string(), "bound").is_none());
+            let mut wrong = read.clone();
+            wrong[key] = value;
+            assert!(propose(&grant, wrong).is_none(), "{key}");
         }
-        for invalid in [
-            json!({"action":"slack_channels","cursor":""}),
-            json!({"action":"slack_channels","cursor":"next&types=private_channel"}),
-            json!({"action":"slack_history","channel":"C1","cursor":"x","latest":"12.345"}),
-            json!({"action":"slack_history","channel":"C1","latest":"1&inclusive=true"}),
-            json!({"action":"slack_history","channel":"D1","cursor":"c2VlZA=="}),
-        ] {
-            assert!(
-                serde_json::from_value(invalid)
-                    .ok()
-                    .and_then(|action| Operation::propose(&grant, action))
-                    .is_none()
-            );
-        }
+        let send = json!({"action":"slack_send","channel_name":"partner-x","text":"Hello"});
+        let mut sender = grant;
+        sender["send"] = json!(true);
+        let send = propose(&sender, send).unwrap();
+        assert!(send.slack_choice("2030-01-01T00:00:00Z").is_none());
+        let send = Operation::resolve(&send.value().to_string(), "bound").unwrap();
+        assert!(!send.reads_slack());
     }
 
     #[test]
     fn rejects_extra_authority() {
         for input in [
             json!({"action":"send"}),
-            json!({"action":"slack_channels","url":"elsewhere"}),
+            json!({"action":"slack_channels"}),
             json!({"action":"read_draft","draft_id":"a","account":"other"}),
         ] {
             assert!(serde_json::from_value::<Action>(input).is_err());
@@ -942,43 +929,11 @@ mod tests {
             Operation::slack(
                 "T1",
                 "U1",
-                Action::SlackHistory {
-                    channel: "D1".into(),
-                    cursor: None,
-                    latest: None,
-                }
-            )
-            .is_none()
-        );
-        assert!(Operation::slack("T1", "U1", Action::SlackChannels { cursor: None }).is_some());
-        assert!(
-            Operation::slack(
-                "T1",
-                "U1",
                 Action::ReadDraft {
                     draft_id: "d1".into()
                 }
             )
             .is_none()
         );
-    }
-
-    #[test]
-    fn disclosure_is_bound_to_the_exact_preview_and_is_not_a_provider_action() {
-        let grant =
-            json!({"binding":"bound","app":"slack","team":"T1","member":"U1","history":true});
-        let read = Operation::propose(&grant, Action::SlackChannels { cursor: None }).unwrap();
-        let decision = read
-            .slack_disclosure(&json!({"result":"private example"}))
-            .unwrap();
-        let serialized = decision.value().to_string();
-        assert!(!serialized.contains("private example"));
-        assert_ne!(
-            decision.value(),
-            read.slack_disclosure(&json!({"result":"other"}))
-                .unwrap()
-                .value()
-        );
-        assert!(Operation::resolve(&serialized, "bound").is_none());
     }
 }

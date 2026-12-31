@@ -24,6 +24,7 @@ pub fn teammate<'a>(thread_key: &ThreadKey, metadata: &'a Value) -> Option<&'a s
         Some(ChatDestination::Slack { channel_id, .. }) => {
             !channel_id.starts_with('D')
                 && (is_delegated(Some(metadata))
+                    || speaker_field(metadata, "turn_speaker").is_some()
                     || (speaker_field(metadata, "slack_user_id").is_some()
                         && centaur_iron_control::eligible_slack_requester_team(metadata).is_some()))
         }
@@ -44,6 +45,8 @@ pub struct Responder<'a> {
     pub user_id: &'a str,
     /// Who they are, when they answer in place of the requester. See [`teammate`].
     pub teammate: Option<&'a Value>,
+    /// Whether ingress proved the responder's identity.
+    pub verified: bool,
 }
 
 pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
@@ -51,10 +54,15 @@ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
     if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    // Only api-rs sets `question_asker`: a verified person whose access the turn
+    // Slack's existing question cards address a Slack user, even when the
+    // corresponding principal is also known as the live speaker.
+    if metadata["slackbot_human"] == true {
+        return speaker_field(metadata, "user_id");
+    }
+    // Only api-rs sets `turn_speaker`: a verified person whose access the turn
     // does not have. Otherwise a verified person who has no Slack ID here is
     // known by their principal.
-    speaker_field(metadata, "question_asker")
+    speaker_field(metadata, "turn_speaker")
         .or_else(|| speaker_field(metadata, "user_id"))
         .or_else(|| {
             is_delegated(Some(metadata))
@@ -194,6 +202,7 @@ impl SessionRuntime {
                     execution_id,
                     responder_user_id,
                     teammate,
+                    responder.verified,
                     answers,
                     brain::RefreshedAnswerTokens {
                         tool_token: tool_token.as_deref(),
@@ -538,9 +547,19 @@ mod tests {
             ),
             // Someone verified by the app that Slack threads are read in.
             (channel, app.clone(), ben),
+            (
+                channel,
+                json!({"api_client_id":"acl_a","turn_speaker":"prn_ben"}),
+                Some("A teammate"),
+            ),
             ("slack:T1:D1:1.1", slack.clone(), None),
             ("slack:bot:ea:T1:D1:1.1", slack.clone(), None),
             ("slack:T1:D1:1.1", app.clone(), None),
+            (
+                "slack:T1:D1:1.1",
+                json!({"api_client_id":"acl_a","turn_speaker":"prn_ben"}),
+                None,
+            ),
             // Another company, a failed profile lookup, a bot, a GitHub comment.
             (
                 channel,
@@ -876,6 +895,7 @@ mod tests {
                 "exe_legacy",
                 "U1",
                 None,
+                false,
                 &answers,
                 brain::RefreshedAnswerTokens::default(),
             )

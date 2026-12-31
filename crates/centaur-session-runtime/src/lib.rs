@@ -638,6 +638,14 @@ pub struct SteeringOutcome {
     pub reason: Option<SteeringReason>,
 }
 
+/// Request-scoped proof. The two roles are independent, and neither sets
+/// the signed requester on a shared turn.
+#[derive(Clone, Copy)]
+pub struct SteerProof<'a> {
+    pub speaker: Option<&'a str>,
+    pub account_approver: Option<&'a str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppendMessagesOutcome {
     pub message_ids: Vec<String>,
@@ -1140,13 +1148,40 @@ impl SessionRuntime {
         decision: Option<Value>,
         accounts: &[Value],
     ) -> Result<Value, SessionRuntimeError> {
-        let brain = self
-            .brain
-            .as_ref()
-            .ok_or_else(|| SessionRuntimeError::BadRequest("brain is not configured".into()))?;
-        Ok(brain
+        Ok(self
+            .brain_client()?
             .account_approvals(key, viewer, decision, accounts)
             .await?)
+    }
+
+    /// The Slack reads waiting for `viewer` to open privately or share.
+    pub async fn account_choices(
+        &self,
+        key: &ThreadKey,
+        viewer: &str,
+    ) -> Result<Vec<Value>, SessionRuntimeError> {
+        Ok(self.brain_client()?.account_choices(key, viewer).await?)
+    }
+
+    /// Sign the pass one turn needs to read Slack as `owner`. A steer never
+    /// gets one.
+    pub fn sign_read_pass(
+        &self,
+        key: &ThreadKey,
+        owner: &str,
+        binding: &str,
+        channel: Option<&str>,
+        until: i64,
+    ) -> Result<String, SessionRuntimeError> {
+        Ok(self
+            .brain_client()?
+            .sign_read_pass(key, owner, binding, channel, until)?)
+    }
+
+    fn brain_client(&self) -> Result<&BrainClient, SessionRuntimeError> {
+        self.brain
+            .as_deref()
+            .ok_or_else(|| SessionRuntimeError::BadRequest("brain is not configured".into()))
     }
 
     /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
@@ -1179,26 +1214,23 @@ impl SessionRuntime {
             .await?)
     }
 
-    /// Whether the named principal still owns this nanocode session and its
-    /// brain is running this exact execution.
-    pub async fn brain_turn_active(
+    /// Check ownership and execution against the same snapshot as the speaker.
+    pub async fn active_brain_turn(
         &self,
         thread_key: &ThreadKey,
         execution_id: &str,
         principal: &str,
-    ) -> bool {
-        let Ok(session) = self.session(thread_key).await else {
-            return false;
-        };
-        let Some(brain) = self.nanocode_brain(&session) else {
-            return false;
-        };
-        // Only the session owner can attest a turn, including on named-bot DMs.
-        session.iron_control_principal.as_deref() == Some(principal)
-            && brain
-                .thread_status(thread_key)
-                .await
-                .is_ok_and(|status| status.running.as_deref() == Some(execution_id))
+    ) -> Option<brain::ThreadStatus> {
+        let session = self.session(thread_key).await.ok()?;
+        if session.iron_control_principal.as_deref() != Some(principal) {
+            return None;
+        }
+        let status = self
+            .nanocode_brain(&session)?
+            .thread_status(thread_key)
+            .await
+            .ok()?;
+        (status.running.as_deref() == Some(execution_id)).then_some(status)
     }
 
     fn resolve_stored_persona(
@@ -1871,13 +1903,13 @@ impl SessionRuntime {
     }
 
     /// Appends messages and forwards user messages to the thread's active
-    /// execution, reporting whether that steer was delivered. `account_principal`
-    /// is the person verified beside a shared client. It is not stored.
+    /// execution, reporting whether that steer was delivered. The proof is
+    /// never stored in the appended messages.
     pub async fn append_messages_with_steering(
         &self,
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
-        account_principal: Option<&str>,
+        proof: Option<SteerProof<'_>>,
     ) -> Result<AppendMessagesOutcome, SessionRuntimeError> {
         let span = info_span!(
             "centaur.api_rs.session.messages.append",
@@ -1947,13 +1979,8 @@ impl SessionRuntime {
         };
         let steering = match session {
             Some(session) => {
-                self.forward_messages_to_active_execution(
-                    &session,
-                    messages,
-                    &appended,
-                    account_principal,
-                )
-                .await
+                self.forward_messages_to_active_execution(&session, messages, &appended, proof)
+                    .await
             }
             None => None,
         };
@@ -2924,6 +2951,15 @@ impl SessionRuntime {
             .filter(|r| !r.is_empty())
             .map(str::to_owned);
         let traceparent = centaur_telemetry::traceparent_for_span(&tracing::Span::current());
+        let mut metadata = input.metadata;
+        if let Some(fields) = metadata.as_mut()
+            && fields["slackbot_human"] == true
+        {
+            let requester = grant
+                .as_ref()
+                .and_then(|(_, grant)| grant.requester.as_deref());
+            fields["turn_speaker"] = json!(self.slack_speaker(thread_key, fields, requester).await);
+        }
         let submitted = brain
             .submit_turn(
                 thread_key,
@@ -2935,7 +2971,7 @@ impl SessionRuntime {
                 bot_grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
-                input.metadata.as_ref(),
+                metadata.as_ref(),
                 input.max_duration_ms,
                 traceparent.as_deref(),
             )
@@ -3614,6 +3650,23 @@ impl SessionRuntime {
         })
     }
 
+    // Only authenticated human Slack ingress gets this marker. A DM's
+    // verified user owns the session and has no separate requester claim.
+    async fn slack_speaker(
+        &self,
+        key: &ThreadKey,
+        fields: &Value,
+        requester: Option<&str>,
+    ) -> Option<String> {
+        if fields["slackbot_human"] != true || !key.as_str().starts_with("slack:") {
+            return None;
+        }
+        if key.is_slack_dm() {
+            return self.slack_account_owner(key, fields).await.ok().flatten();
+        }
+        requester.map(str::to_owned)
+    }
+
     /// Fold appended user messages into the thread's running brain turn.
     async fn submit_brain_steer<'a>(
         &self,
@@ -3622,7 +3675,7 @@ impl SessionRuntime {
         session: &Session,
         input_lines: Vec<String>,
         metadata: impl Iterator<Item = &'a Value>,
-        account_principal: Option<&str>,
+        proof: Option<SteerProof<'_>>,
     ) -> SteeringOutcome {
         let status = match brain.thread_status(thread_key).await {
             Ok(status) => status,
@@ -3661,10 +3714,12 @@ impl SessionRuntime {
             };
         };
         let mut metadata = metadata.peekable();
-        let delegated = is_delegated(metadata.peek().copied());
-        let teammate = metadata
-            .peek()
-            .is_some_and(|fields| teammate(thread_key, fields).is_some());
+        let first = metadata.peek().copied();
+        let delegated = is_delegated(first);
+        let teammate = first.is_some_and(|fields| teammate(thread_key, fields).is_some())
+            || proof.and_then(|p| p.speaker).is_some_and(|speaker| {
+                teammate(thread_key, &json!({"turn_speaker": speaker})).is_some()
+            });
         let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
             return SteeringOutcome {
                 status: SteeringStatus::NotDelivered,
@@ -3714,13 +3769,22 @@ impl SessionRuntime {
             if let Some(id) = &requester {
                 public.insert("principal_id".into(), json!(id));
             }
-            // The Brain compares this with the running turn. It stays out of
-            // the replay event, which copies only public fields.
-            if let Some(id) = account_principal {
+            // Case approval is separate from speaker proof. Neither is public
+            // replay metadata, and a missed steer keeps only its speaker.
+            if let Some(id) = proof.and_then(|p| p.account_approver) {
                 public.insert("account_approver".into(), json!({"principal": id}));
             }
             if teammate {
                 public.insert("teammate".into(), json!(true));
+            }
+            if let Some(id) = proof.and_then(|p| p.speaker) {
+                public.insert("turn_speaker".into(), json!(id));
+            } else if let Some(first) = first
+                && let Some(id) = self
+                    .slack_speaker(thread_key, first, requester.as_deref())
+                    .await
+            {
+                public.insert("turn_speaker".into(), json!(id));
             }
             // The running turn can end or restart before it reads the steer,
             // which then runs as a turn of its own and needs its own tokens. If
@@ -3972,7 +4036,7 @@ impl SessionRuntime {
         session: &Session,
         messages: &[SessionMessageInput],
         appended: &[AppendedMessage],
-        account_principal: Option<&str>,
+        proof: Option<SteerProof<'_>>,
     ) -> Option<SteeringOutcome> {
         let thread_key = &session.thread_key;
         let (input_lines, metadata, message_ids) =
@@ -3984,15 +4048,8 @@ impl SessionRuntime {
         let metadata = metadata.into_iter();
         if let Some(brain) = self.nanocode_brain(session) {
             return Some(
-                self.submit_brain_steer(
-                    &brain,
-                    thread_key,
-                    session,
-                    input_lines,
-                    metadata,
-                    account_principal,
-                )
-                .await,
+                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata, proof)
+                    .await,
             );
         }
 
@@ -4126,7 +4183,7 @@ impl SessionRuntime {
     /// Stop the active turn. `api_client_id` limits an API client to its own
     /// turns. `requester` is the metadata of the person asking: with a client ID
     /// they may stop only their own turn, and without one (Slack) any turn that
-    /// an API client does not run for someone else. Operators pass neither.
+    /// an API client did not start. Operators pass neither.
     pub async fn interrupt_active_execution(
         &self,
         thread_key: &ThreadKey,
@@ -13246,6 +13303,7 @@ mod adoption_tests {
                     Responder {
                         user_id: "U-other",
                         teammate: None,
+                        verified: false,
                     },
                     &answers
                 )
@@ -13260,6 +13318,7 @@ mod adoption_tests {
                 Responder {
                     user_id: "U-requester",
                     teammate: None,
+                    verified: false,
                 },
                 &answers,
             )
@@ -13295,6 +13354,7 @@ mod adoption_tests {
                 Responder {
                     user_id: "U-requester",
                     teammate: None,
+                    verified: false,
                 },
                 &answers,
             )

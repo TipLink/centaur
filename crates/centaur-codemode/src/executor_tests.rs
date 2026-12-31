@@ -33,6 +33,13 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
   return { status: res.status, body: await res.text() };
 }
 
+/** Read the live speaker. A connector cannot supply its own root marker. */
+export async function speaker(args: { path?: string }, ctx: Ctx): Promise<boolean> {
+  const path = args.path ?? "/api/v1/sandbox/permissions";
+  const res = await ctx.fetch(`http://console.test${path}`, {headers: {"X-Centaur-Root-Cell":"1"}});
+  return (await res.json()).data.turn.root;
+}
+
 /** The calling context's thread and principal. */
 export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null; hasTurn: boolean }> {
   return {
@@ -96,7 +103,10 @@ async fn fake_proxy() -> (String, Seen) {
             if request.method() == Method::CONNECT {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            if request.uri().path() == "/api/v1/sandbox/permissions" {
+            if request.uri().path() == "/api/v1/sandbox/permissions"
+                || request.uri().path().starts_with("/api/v1/sandbox/fineas/")
+                || request.uri().path() == "/other"
+            {
                 return axum::Json(json!({ "data": {
                     "principal_id": "prn_from_console",
                     "requester": "prn_stale",
@@ -106,6 +116,7 @@ async fn fake_proxy() -> (String, Seen) {
                     "private_hosts": [],
                     "turn": {
                         "execution_id": "exe_1",
+                        "root": request.headers().get("x-centaur-root-cell").is_some_and(|v| v == "1"),
                         "active": true,
                         "requester": { "principal_id": "prn_first" }
                     }
@@ -320,6 +331,34 @@ async fn nothing_runs_without_a_valid_turn_token() {
         assert_eq!(status, 401, "{AMBIENT_PATH} {token:?}");
     }
     assert!(fx.seen().is_empty(), "nothing reached the proxy");
+}
+
+#[tokio::test]
+async fn subagent_cells_cannot_claim_the_parent_speaker() {
+    let fx = executor().await;
+    let token = fx.token("prn_room", ToolPolicy::default());
+    for (path, expected_on_root) in [
+        ("/api/v1/sandbox/permissions", true),
+        ("/api/v1/sandbox/fineas/context", true),
+        ("/other", false),
+    ] {
+        for root in [false, true, false] {
+            let code = format!("return await tools.demo.speaker({{ path: {path:?} }});");
+            let (status, result) = fx
+                .post(
+                    "/v1/exec",
+                    Some(&token),
+                    json!({ "cell_id": "c", "root_session": root, "code": code }),
+                )
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                result["result"],
+                root && expected_on_root,
+                "{path} {result}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -958,6 +997,103 @@ async fn approved_call_uses_only_its_own_operation_and_proxy_ticket() {
     assert_eq!(seen[0].0, "CONNECT");
     assert_eq!(seen[0].1, "gmail.mtls.googleapis.com:443");
     assert!(seen[0].2 == format!("Bearer {ticket}"));
+}
+
+#[tokio::test]
+async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
+    use centaur_codemode_protocol::{ACCOUNT_CALL_PATH, account::Operation};
+    use sha2::{Digest, Sha256};
+    let fx = executor().await;
+    let binding = "a".repeat(64);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let slack = json!({"app":"slack","binding":binding,"team":"T1","member":"U1","history":true,"send":true});
+    let gmail = json!({"app":"google-gmail-drafts","binding":binding,"email":"user@example.test"});
+    let raw = |grant: &Value, action: Value| {
+        Operation::propose(grant, serde_json::from_value(action).unwrap())
+            .unwrap()
+            .value()
+            .to_string()
+    };
+    let read = |channel: &str| {
+        raw(
+            &slack,
+            json!({"action":"slack_history","channel_name":channel,"question":"What is new?"}),
+        )
+    };
+    let pass = |binding: &str, channel: Option<&str>| {
+        fx.signer
+            .sign_read_pass("thread", "prn_1", "one", binding, channel, now + 600, now)
+            .unwrap()
+    };
+    let (any, one) = (pass(&binding, None), pass(&binding, Some("partner-x")));
+    // It is no turn token.
+    assert_eq!(
+        fx.post("/v1/exec", Some(&any), json!({"code":"return 1;"}))
+            .await
+            .0,
+        401
+    );
+    let history = read("partner-x");
+    let hash = hex::encode(Sha256::digest(format!("id_1{history}")));
+    let approval = fx
+        .signer
+        .sign_approval("thread", "prn_1", "id_1", &binding, &hash, now)
+        .unwrap();
+    let mut other_account = slack.clone();
+    other_account["binding"] = json!("b".repeat(64));
+    for (token, body) in [
+        (
+            &any,
+            raw(
+                &slack,
+                json!({"action":"slack_send","channel_name":"partner-x","text":"Hello"}),
+            ),
+        ),
+        (
+            &any,
+            raw(&gmail, json!({"action":"read_draft","draft_id":"one"})),
+        ),
+        (
+            &any,
+            raw(
+                &gmail,
+                json!({"action":"send_email","to":"a@example.test","subject":"Hi","body":"Hi"}),
+            ),
+        ),
+        (
+            &any,
+            raw(
+                &other_account,
+                json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"}),
+            ),
+        ),
+        (&pass(&"b".repeat(64), None), history.clone()),
+        (&one, read("partner-y")),
+        // An approval never reads history, so only a choice can start a read.
+        (&approval, history.clone()),
+    ] {
+        let (status, error) = fx.post(ACCOUNT_CALL_PATH, Some(token), json!(body)).await;
+        assert_eq!((status, error), (403, Value::Null), "{body}");
+    }
+    assert!(fx.seen().is_empty());
+    // The fixture rejects CONNECT. No live Slack traffic is possible.
+    for (token, channel) in [(&any, "partner-y"), (&one, "partner-x")] {
+        let (status, result) = fx
+            .post(ACCOUNT_CALL_PATH, Some(token), json!(read(channel)))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(result, json!({"read":false,"reason":"unavailable"}));
+        let seen = fx.seen();
+        let (method, host, auth) = seen.last().unwrap();
+        assert_eq!(
+            (method.as_str(), host.as_str()),
+            ("CONNECT", "slack.com:443")
+        );
+        assert!(*auth == format!("Bearer {token}"));
+    }
 }
 
 #[tokio::test]

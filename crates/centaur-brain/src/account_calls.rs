@@ -34,7 +34,6 @@ pub struct Proposal<'a> {
 pub enum Decision {
     Allow,
     Send,
-    Share,
     Decline,
 }
 
@@ -74,7 +73,6 @@ pub trait Connector {
 
 #[derive(PartialEq, Debug)]
 pub enum Dispatch {
-    Private,
     Denied,
     NotClaimed,
     Complete(Value),
@@ -99,12 +97,14 @@ impl AccountCalls {
         {
             return Ok(Dispatch::Denied);
         }
-        let Some(id) = self.insert_approval(p, scope, &review.id).await? else {
+        let Some(id) = self
+            .insert_approval(p, scope, &review.id, "pending")
+            .await?
+        else {
             return Ok(Dispatch::NotClaimed);
         };
         let invalidate = async |pending: bool| {
-            // Slack calls and disclosure decisions are discovered through the
-            // owner's private list. Even empty room events reveal their outcome.
+            // Slack calls are discovered through the owner's private list. Even empty room events reveal their outcome.
             if p.operation.value()["grant"]["app"] == "slack" {
                 return true;
             }
@@ -159,8 +159,44 @@ impl AccountCalls {
         p: Proposal<'_>,
         scope: &str,
     ) -> Result<Option<String>, sqlx::Error> {
-        self.insert_approval(p, scope, &uuid::Uuid::new_v4().to_string())
+        self.insert_approval(p, scope, &uuid::Uuid::new_v4().to_string(), "pending")
             .await
+    }
+
+    /// Save a Slack read for its owner to open privately or share, instead of
+    /// reading anything. It is settled from the start, so it never waits, runs or
+    /// expires. The fixed call ID allows one per turn.
+    pub async fn save_choice(&self, p: Proposal<'_>, scope: &str) -> Result<bool, sqlx::Error> {
+        let id = format!(
+            "{}{}",
+            centaur_codemode_protocol::ACCOUNT_CHOICE_PREFIX,
+            uuid::Uuid::new_v4()
+        );
+        let p = Proposal {
+            call: "choice",
+            ..p
+        };
+        let saved = self.insert_approval(p, scope, &id, "declined").await?;
+        Ok(saved.is_some())
+    }
+
+    /// Only the owner's own choices, also after their turn ended.
+    pub async fn choices_for_viewer(
+        &self,
+        thread: &str,
+        viewer: &str,
+    ) -> Result<Vec<Value>, sqlx::Error> {
+        sqlx::query_scalar(
+            "select operation->'choice' || jsonb_build_object('choice_id',approval_id,
+                 'execution_id',execution_id,'owner_principal',owner_principal,'service','slack')
+             from nanocode.account_call_approvals
+             where thread_key=$1 and owner_principal=$2 and operation ? 'choice'
+             order by operation #>> '{choice,created_at}',approval_id",
+        )
+        .bind(thread)
+        .bind(viewer)
+        .fetch_all(&self.pool)
+        .await
     }
 
     async fn insert_approval(
@@ -168,6 +204,7 @@ impl AccountCalls {
         p: Proposal<'_>,
         scope: &str,
         id: &str,
+        status: &str,
     ) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar("with live as (
             select l.request_id as execution_id,
@@ -179,12 +216,12 @@ impl AccountCalls {
             and l.metadata::jsonb #>> '{public_input,payload,client_user_message_id}'=$4
             and l.status='running' and l.cancel_requested=0 for update of l)
             insert into nanocode.account_call_approvals
-            (approval_id,thread_key,execution_id,input_id,call_id,owner_principal,operation,expires_at)
-            select $9,$1,execution_id,$4,$5,$6,$7,least($8,valid_until) from live
+            (approval_id,thread_key,execution_id,input_id,call_id,owner_principal,operation,expires_at,status)
+            select $9,$1,execution_id,$4,$5,$6,$7,least($8,valid_until),$10 from live
             where $8 > clock_timestamp() and valid_until > clock_timestamp()
             on conflict (thread_key,execution_id,input_id,call_id) do nothing returning approval_id")
             .bind(p.thread).bind(p.execution).bind(scope).bind(p.input).bind(p.call)
-            .bind(p.owner).bind(p.operation.value()).bind(p.expires_at).bind(id).fetch_optional(&self.pool).await
+            .bind(p.owner).bind(p.operation.value()).bind(p.expires_at).bind(id).bind(status).fetch_optional(&self.pool).await
     }
 
     #[cfg(test)]
@@ -222,8 +259,7 @@ impl AccountCalls {
             "select owner_principal,status,expires_at<=clock_timestamp(),claimed_at is null,
              encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3,
              operation #>> '{grant,binding}',
-             case when operation ? 'disclosure' then 'share'
-                  when operation #>> '{action,action}' in ('slack_send','send_email') then 'send'
+             case when operation #>> '{action,action}' in ('slack_send','send_email') then 'send'
                   else 'allow' end
              from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
         )
@@ -242,11 +278,10 @@ impl AccountCalls {
             return Ok(Outcome::Conflict);
         }
         // Check the stored operation even on repeats. An older client's
-        // generic approval must never send a message or release a preview.
+        // generic approval must never send a message.
         let target = match decision {
             Decision::Allow if required == "allow" => "allowed",
             Decision::Send if required == "send" => "allowed",
-            Decision::Share if required == "share" => "allowed",
             Decision::Decline => "declined",
             _ => return Ok(Outcome::Conflict),
         };
@@ -376,13 +411,14 @@ impl AccountCalls {
         thread: &str,
         viewer: &str,
     ) -> Result<Vec<AccountCallView>, sqlx::Error> {
+        // Only rows from before Slack choices are previews and shares.
         sqlx::query_as("with visible as (
             select *, case when status in ('pending','allowed') and claimed_at is null and not exists (
             select 1 from nanocode.log_turns l join nanocode.thread_sessions t on l.scope=t.session_id
             where t.thread_key=$1 and l.request_id=execution_id and l.status='running' and l.cancel_requested=0)
             then 'cancelled' when status in ('pending','allowed') and claimed_at is null and expires_at<=statement_timestamp()
             then 'expired' else status end as effective_status
-            from nanocode.account_call_approvals where thread_key=$1
+            from nanocode.account_call_approvals where thread_key=$1 and not operation ? 'choice'
               and (owner_principal=$2 or operation #>> '{grant,app}' is distinct from 'slack'))
             select approval_id,execution_id,owner_principal,expires_at,effective_status as status,
             case when operation #>> '{grant,app}'='slack' then
@@ -599,9 +635,10 @@ mod tests {
                     "T1",
                     "U1",
                     operation::Action::SlackHistory {
-                        channel: "C1".into(),
-                        cursor: None,
-                        latest: None,
+                        channel_name: "partner-x".into(),
+                        question: "What is new?".into(),
+                        hours: 24,
+                        before: None,
                     },
                 )
                 .unwrap(),
@@ -609,9 +646,10 @@ mod tests {
                     "T1",
                     "U2",
                     operation::Action::SlackHistory {
-                        channel: "C1".into(),
-                        cursor: None,
-                        latest: None,
+                        channel_name: "partner-x".into(),
+                        question: "What is new?".into(),
+                        hours: 24,
+                        before: None,
                     },
                 )
                 .unwrap(),
@@ -862,6 +900,91 @@ mod tests {
         sqlx::query("update nanocode.log_turns set cancel_requested=0")
             .execute(&pool)
             .await?;
+        let choice = |channel: &str| {
+            let grant =
+                json!({"app":"slack","binding":"b","team":"T1","member":"U1","history":true});
+            let read = operation::Action::SlackHistory {
+                channel_name: channel.into(),
+                question: "What is new?".into(),
+                hours: 24,
+                before: None,
+            };
+            let read = Operation::propose(&grant, read).unwrap();
+            read.slack_choice("2030-01-01T00:00:00Z").unwrap()
+        };
+        let (first, other) = (choice("partner-x"), choice("partner-y"));
+        let read = Proposal {
+            operation: &first,
+            ..p
+        };
+        let approvals = store.account_calls_for_viewer("room", "alice").await?.len();
+        // Never for another person, another worker or a stopped turn.
+        for (proposal, scope) in [
+            (
+                Proposal {
+                    owner: "bob",
+                    ..read
+                },
+                "worker",
+            ),
+            (read, "other"),
+        ] {
+            assert!(!store.save_choice(proposal, scope).await?);
+        }
+        sqlx::query("update nanocode.log_turns set cancel_requested=1")
+            .execute(&pool)
+            .await?;
+        assert!(!store.save_choice(read, "worker").await?);
+        sqlx::query("update nanocode.log_turns set cancel_requested=0")
+            .execute(&pool)
+            .await?;
+        // One per turn, for the first channel.
+        assert!(store.save_choice(read, "worker").await?);
+        let again = Proposal {
+            operation: &other,
+            ..p
+        };
+        assert!(!store.save_choice(again, "worker").await?);
+        let saved = store.choices_for_viewer("room", "alice").await?;
+        let choice_id = saved[0]["choice_id"].as_str().unwrap();
+        assert!(choice_id.starts_with(centaur_codemode_protocol::ACCOUNT_CHOICE_PREFIX));
+        assert_eq!(
+            json!(saved),
+            json!([{"choice_id":choice_id,"execution_id":"exec","owner_principal":"alice",
+                "service":"slack","channel_name":"partner-x","hours":24,
+                "question":"What is new?","created_at":"2030-01-01T00:00:00Z"}])
+        );
+        for (room, viewer) in [("room", "bob"), ("elsewhere", "alice")] {
+            assert!(store.choices_for_viewer(room, viewer).await?.is_empty());
+        }
+        // It is no approval: nobody sees it among them, and it cannot run.
+        let listed = store.account_calls_for_viewer("room", "alice").await?;
+        assert_eq!(listed.len(), approvals);
+        let hash: String = sqlx::query_scalar(
+            "select encode(sha256(convert_to(approval_id || operation::text,'UTF8')),'hex')
+             from nanocode.account_call_approvals where approval_id=$1",
+        )
+        .bind(choice_id)
+        .fetch_one(&pool)
+        .await?;
+        for decision in [Decision::Allow, Decision::Send] {
+            assert_eq!(
+                store
+                    .decide_account_call("room", choice_id, "alice", &hash, decision)
+                    .await?,
+                Outcome::Conflict
+            );
+        }
+        let claimed = Proposal {
+            call: "choice",
+            ..read
+        };
+        assert!(
+            store
+                .claim_account_call(choice_id, claimed, "worker")
+                .await?
+                .is_none()
+        );
         let second = store
             .propose_account_call(Proposal { call: "two", ..p }, "worker")
             .await?
@@ -869,6 +992,7 @@ mod tests {
         sqlx::query("update nanocode.log_turns set status='cancelled'")
             .execute(&pool)
             .await?;
+        assert_eq!(store.choices_for_viewer("room", "alice").await?, saved);
         let rows = store.account_calls_for_viewer("room", "alice").await?;
         assert!(rows.iter().all(|r| r.request.is_none()));
         let timeout_id = timeout_id.unwrap();

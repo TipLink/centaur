@@ -317,6 +317,7 @@ impl CodeMode {
                 preview_images: false,
                 preview_max_data_url_bytes: None,
                 root_session: None,
+                reply_files: false,
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
                 hands: hands.clone(),
@@ -518,6 +519,7 @@ impl CodeMode {
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
+                    root_session: turn.root_session,
                     hand,
                 };
                 let requested = attach.as_ref().map(Vec::len);
@@ -654,6 +656,7 @@ pub struct CentaurTool {
     preview_images: bool,
     preview_max_data_url_bytes: Option<usize>,
     root_session: Option<String>,
+    reply_files: bool,
     thread_key: String,
     log: Arc<dyn Turns>,
     hands: Option<Arc<crate::hands::ThreadHands>>,
@@ -721,6 +724,7 @@ fn parse_execute_credentials(args: &Value) -> Result<ExecuteCredentials, serde_j
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub thread_key: String,
+    pub root_session: bool,
     pub request_id: String,
     pub token: Option<TurnToken>,
     pub bot_token: Option<TurnToken>,
@@ -731,6 +735,7 @@ pub struct Turn {
 /// The thread's running turn, as a tool call sees it.
 #[derive(Clone, Debug)]
 pub struct Running {
+    pub speaker: Option<String>,
     pub account_approver: Option<Value>,
     pub cancel_requested: bool,
     pub caller: Option<centaur_session_core::TurnCaller>,
@@ -862,6 +867,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
         Box::pin(async move {
             #[derive(Default, Deserialize)]
             struct Metadata {
+                speaker: Option<String>,
                 account_approver: Option<serde_json::Value>,
                 caller: Option<centaur_session_core::TurnCaller>,
                 #[serde(default)]
@@ -882,6 +888,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
             let metadata =
                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
             Ok(Some(Running {
+                speaker: metadata.speaker,
                 account_approver: metadata.account_approver,
                 cancel_requested: record.cancel_requested,
                 request_id: record.request_id,
@@ -907,7 +914,8 @@ impl CentaurTool {
             self.images = generated_images;
             self.preview_images = preview_images;
             self.preview_max_data_url_bytes = preview_max_data_url_bytes;
-            self.root_session = files.then(|| session.to_owned());
+            self.root_session = Some(session.to_owned());
+            self.reply_files = files;
             crate::images::extend(
                 &mut self.spec,
                 generated_images,
@@ -974,6 +982,7 @@ impl Tool for CentaurTool {
                 .as_deref()
                 .and_then(|tracer| tracer.traceparent(&running.request_id));
             let turn = Turn {
+                root_session: self.root_session.as_deref() == Some(context.session_id()),
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
                 token: running.token,
@@ -991,7 +1000,8 @@ impl Tool for CentaurTool {
                 }
             };
             if args.get("attach").is_some()
-                && (self.root_session.as_deref() != Some(context.session_id())
+                && (!self.reply_files
+                    || !turn.root_session
                     || self.code_mode.reply_pool.is_none()
                     || running.cancel_requested
                     || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()))
@@ -1161,6 +1171,7 @@ pub(crate) mod tests {
             }
         }
         let turns: Arc<dyn Turns> = Arc::new(PrivateHistoryTurns(Running {
+            speaker: None,
             account_approver: None,
             cancel_requested: false,
             caller: None,
@@ -1293,6 +1304,7 @@ pub(crate) mod tests {
     /// A turn of `thread-1`, with a token when given one.
     fn turn(token: Option<(&str, i64)>) -> Turn {
         Turn {
+            root_session: false,
             thread_key: "thread-1".into(),
             request_id: "exe_1".into(),
             token: token.map(|(token, expires_at)| TurnToken {
@@ -1386,6 +1398,7 @@ pub(crate) mod tests {
         async fn exec(State(state): State<Executor>, Json(body): Json<Value>) -> Json<Value> {
             let field = |name: &str| body[name].as_str().unwrap().to_owned();
             let session = field("code");
+            assert_ne!(body["root_session"], true);
             {
                 let mut active = state.active.lock().unwrap();
                 assert!(!active.contains(&session), "one session ran two cells");
@@ -1412,6 +1425,7 @@ pub(crate) mod tests {
         tokio::spawn(async move { axum::serve(listener, router).await });
 
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            speaker: None,
             account_approver: None,
             cancel_requested: false,
             caller: None,
@@ -1765,6 +1779,7 @@ pub(crate) mod tests {
         .await;
         let code_mode = code_mode(&server);
         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            speaker: None,
             account_approver: None,
             cancel_requested: false,
             caller: None,
@@ -1836,6 +1851,7 @@ pub(crate) mod tests {
         for turns in [
             Fixed(None),
             Fixed(Some(Running {
+                speaker: None,
                 account_approver: None,
                 cancel_requested: false,
                 caller: None,
@@ -1932,6 +1948,7 @@ pub(crate) mod tests {
             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
         );
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            speaker: None,
             account_approver: None,
             cancel_requested: false,
             caller: None,
@@ -2122,6 +2139,7 @@ pub(crate) mod tests {
         .await;
         let cm = code_mode(&server);
         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            speaker: None,
             account_approver: None,
             cancel_requested: false,
             caller: None,

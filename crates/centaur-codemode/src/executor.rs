@@ -305,7 +305,7 @@ async fn run_cell(
         tracing::warn!(route = EXEC_PATH, "busy");
         return busy();
     };
-    let egress = match state.egress_for(&turn) {
+    let mut egress = match state.egress_for(&turn) {
         Ok(egress) => egress,
         Err(error) => {
             tracing::error!(%error, "building turn egress clients");
@@ -354,6 +354,9 @@ async fn run_cell(
                 .into_response();
         }
     }
+    // Egress is a per-call clone. Root and child cells share a token
+    // and cached HTTP clients, but never inherit each other's attribution.
+    egress.root_session = request.root_session;
     let context = state.context(&turn, &egress).await;
     let trace = headers
         .get("traceparent")

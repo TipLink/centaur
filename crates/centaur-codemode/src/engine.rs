@@ -88,6 +88,7 @@ const NO_HAND_HINT: &str = "\nNo hand is attached to this cell, so `tools.hand` 
 /// iron-proxy, which injects the sandbox token Console authenticates.
 const CONSOLE_URL_ENV: &str = "CENTAUR_CONSOLE_URL";
 const PERMISSIONS_PATH: &str = "/api/v1/sandbox/permissions";
+const FINEAS_GATEWAY_PREFIX: &str = "/api/v1/sandbox/fineas/";
 const CONTEXT_VERSION: u64 = 1;
 /// Refresh a successful Console context this long after the last success.
 const CONTEXT_TTL: Duration = Duration::from_secs(60);
@@ -138,6 +139,7 @@ pub struct ExecRequest {
 /// Connector clients share proxy and trust settings. Redirect handling is per request.
 #[derive(Clone, Debug)]
 pub struct Egress {
+    pub(crate) root_session: bool,
     pub http: reqwest::Client,
     http_no_redirect: reqwest::Client,
     pub ws_http: reqwest::Client,
@@ -156,6 +158,7 @@ impl Egress {
             client
         };
         Ok(Self {
+            root_session: false,
             http: builder().timeout(TOOL_TIMEOUT).build()?,
             http_no_redirect: builder()
                 .timeout(TOOL_TIMEOUT)
@@ -426,6 +429,7 @@ impl Engine {
             allowed,
             context,
             as_of: request.as_of.clone(),
+            root_session: egress.root_session,
             http_no_redirect: egress.http_no_redirect,
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
@@ -898,6 +902,7 @@ impl Deadline {
 
 /// Per-cell state shared by the host functions of the cell and its calls.
 struct Cell {
+    root_session: bool,
     catalog: Arc<Catalog>,
     allowed: Vec<String>,
     /// The sandbox context file as JSON text, or `null`.
@@ -2635,8 +2640,18 @@ async fn send_with_redirects(
         let mut request = cell
             .http_no_redirect
             .request(current_method.clone(), current_url.clone());
+        // A connector cannot promote a child cell by supplying the header,
+        // including after a redirect. Only the host knows the session.
         for (name, value) in &current_headers {
-            request = request.header(name, value);
+            if !name.eq_ignore_ascii_case("x-centaur-root-cell") {
+                request = request.header(name, value);
+            }
+        }
+        if cell.root_session
+            && (current_url.path() == PERMISSIONS_PATH
+                || current_url.path().starts_with(FINEAS_GATEWAY_PREFIX))
+        {
+            request = request.header("x-centaur-root-cell", "1");
         }
         let had_body = current_body.is_some();
         let next_body = if redirect == RedirectPolicy::Follow {
@@ -3964,6 +3979,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             context: "null".to_owned(),
             as_of: None,
             ws_http: engine.egress.ws_http.clone(),
+            root_session: false,
             http_no_redirect: engine.egress.http_no_redirect.clone(),
             hand_http: engine.hand_http.clone(),
             hand: None,

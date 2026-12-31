@@ -280,7 +280,7 @@ async fn authorize_bearer(
                 && caller.has_capability(required)
                 && let Some(binding) = caller.sandbox()
                 && binding.proxy.is_none()
-                && !binding.turn_active(&guard.state).await
+                && binding.active_turn(&guard.state).await.is_none()
             {
                 record_outcome(caller.class().as_str(), "forbidden");
                 return ConsoleError::new(StatusCode::FORBIDDEN, "Code Mode turn is not active")
@@ -359,6 +359,20 @@ async fn authorize_bearer(
                             .await
                         {
                             record_outcome(caller.class().as_str(), "forbidden");
+                            return error.into_response();
+                        }
+                        // A room's bearer grants the channel. Its speaker must also
+                        // pass the channel-user rule before the write is admitted.
+                        if let Err(error) = crate::routes::verify_turn_speaker(
+                            &guard.state,
+                            &mut client,
+                            request.method(),
+                            &matched_route(&request),
+                            crate::routes::session_thread_key_from_request(&request),
+                            request.headers(),
+                        )
+                        .await
+                        {
                             return error.into_response();
                         }
                         request.extensions_mut().insert(client);

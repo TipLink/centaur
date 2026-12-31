@@ -3031,6 +3031,7 @@ struct TurnAttestation<'a> {
     execution_id: &'a str,
     active: bool,
     requester: Option<TurnRequester>,
+    speaker: Option<TurnRequester>,
 }
 
 #[derive(serde::Serialize)]
@@ -3054,6 +3055,7 @@ struct PermissionsData<'a> {
 async fn sandbox_permissions_show(
     State(state): State<AppState>,
     context: SandboxContext,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
     let permissions = match context.principal_id() {
@@ -3079,10 +3081,18 @@ async fn sandbox_permissions_show(
     let turn = if let (Some(thread_key), Some(execution_id)) =
         (&claims.thread_key, &claims.execution_id)
     {
+        let active = context.active_turn(&state).await;
+        // Direct subagents share the execution token. Only the executor's
+        // root session may use its live speaker. Older executors omit this.
+        let speaker = active
+            .as_ref()
+            .filter(|_| headers.get("x-centaur-root-cell").is_some_and(|h| h == "1"))
+            .and_then(|turn| turn.speaker.as_deref());
         Some(TurnAttestation {
             thread_key,
             execution_id,
-            active: context.turn_active(&state).await,
+            active: active.is_some(),
+            speaker: SandboxContext::attested_speaker(&pool, speaker).await?,
             requester: context.attested_requester(&pool).await?,
         })
     } else {

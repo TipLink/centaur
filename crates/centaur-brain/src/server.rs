@@ -14,7 +14,10 @@ use axum::{
     routing::{get, post},
 };
 use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier, bearer};
-use centaur_session_core::dispatch::{Dispatch, DispatchRequest, Mode};
+use centaur_session_core::{
+    AppChat, ThreadKey,
+    dispatch::{Dispatch, DispatchRequest, Mode},
+};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -362,6 +365,33 @@ async fn submit(
                 .map_err(|failure| warn!(thread_key, %failure, "ignoring a steer's renewed tokens"))
                 .ok()
         });
+    // Refused, not dropped: the turn exists only to read with it. A steer never
+    // brings one. The verified claims replace the token's own copy.
+    if let Some(approver) = request
+        .metadata
+        .as_mut()
+        .and_then(|metadata| metadata.get_mut("account_approver"))
+        && let Some(raw) = approver.get("read_pass").cloned()
+    {
+        let pass = raw
+            .as_str()
+            .and_then(|token| state.verifier.verify_read_pass(token).ok())
+            .filter(|pass| {
+                let Ok(thread) = ThreadKey::parse(thread_key.as_str()) else {
+                    return false;
+                };
+                !request.steer
+                    && pass.thread_key == thread_key
+                    && approver["principal"] == pass.owner
+                    // Only a private chat may read more than the chosen channel.
+                    && (thread.is_private()
+                        || (thread.app_chat() == Some(AppChat::Shared) && pass.channel.is_some()))
+            });
+        let Some(pass) = pass else {
+            return error(StatusCode::BAD_REQUEST, "invalid read pass");
+        };
+        approver["read_pass"] = json!({"token":raw,"channel":pass.channel,"expires_at":pass.exp});
+    }
     // The thread's first non-steer turn pins its ambient catalog and custom
     // system prompt for life.
     let pin = (!request.steer).then_some((
@@ -602,6 +632,9 @@ struct ApprovalQuery {
     viewer: String,
     decision: Option<ApprovalDecision>,
     permit: Option<String>,
+    /// List the viewer's saved choices instead.
+    #[serde(default)]
+    choices: bool,
 }
 
 #[derive(Deserialize)]
@@ -618,21 +651,22 @@ async fn account_approvals(
     Json(query): Json<ApprovalQuery>,
 ) -> Response {
     use crate::account_calls::Outcome;
+    let chat = ThreadKey::parse(key.as_str())
+        .ok()
+        .and_then(|key| key.app_chat());
     let mut parts = key.split(':');
     let scoped = match parts.next() {
         Some("api") => {
-            let client = parts.next().is_some_and(|client| !client.is_empty());
-            let kind = parts.next();
             let id = parts
-                .next()
+                .nth(2)
                 .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
             // A case chat also names its case.
-            let named = match (kind, parts.next()) {
-                (Some("s"), None) => true,
-                (Some("case"), Some(case)) => !case.is_empty(),
+            let named = match (chat, parts.next()) {
+                (Some(AppChat::Shared | AppChat::Personal), None) => true,
+                (Some(AppChat::Case), Some(case)) => !case.is_empty(),
                 _ => false,
             };
-            client && id && named && parts.next().is_none()
+            id && named && parts.next().is_none()
         }
         // api-rs has already resolved which person clicked.
         Some("slack") => parts.clone().count() >= 2 && parts.all(|part| !part.is_empty()),
@@ -644,6 +678,16 @@ async fn account_approvals(
     let Some(store) = state.sessions.account_calls() else {
         return unavailable();
     };
+    if query.choices {
+        return match store.choices_for_viewer(&key, &query.viewer).await {
+            Ok(choices) => (
+                [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+                Json(choices),
+            )
+                .into_response(),
+            Err(_) => unavailable(),
+        };
+    }
     if let Some(d) = query.decision {
         let ticket = query
             .permit
@@ -692,30 +736,9 @@ async fn account_approvals(
             Err(_) => return unavailable(),
         }
     }
-    let Ok(mut rows) = store.account_calls_for_viewer(&key, &query.viewer).await else {
+    let Ok(rows) = store.account_calls_for_viewer(&key, &query.viewer).await else {
         return unavailable();
     };
-    for row in &mut rows {
-        if row.owner_principal != query.viewer || row.status != "pending" || row.request.is_some() {
-            continue;
-        }
-        // Only a disclosure has a digest instead of a stored display. Look up
-        // its exact preview in the live worker, never in a shared event or log.
-        let Ok(thread) = state.thread(key.clone(), None).await else {
-            return unavailable();
-        };
-        let op = crate::user_input::Operation::AccountPreview {
-            id: row.approval_id.clone(),
-        };
-        match ask(&state, |reply| Command::Questions { thread, op, reply }).await {
-            Some(Ok(preview)) if preview.is_object() => row.request = Some(preview),
-            _ => {
-                // The tool may already have completed, expired, or stopped.
-                row.payload_hash = None;
-                row.binding = None;
-            }
-        }
-    }
     (
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(rows),
@@ -767,6 +790,7 @@ async fn answer_question(
             execution_id: answer.execution_id,
             responder_user_id: answer.responder_user_id,
             teammate: answer.teammate,
+            verified_responder: answer.verified_responder,
             answers: answer.answers,
             refreshed_tokens,
         })),
@@ -782,6 +806,9 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
     match ask(&state, |reply| Command::Status { thread, reply }).await {
         Some(Ok(status)) => {
             let mut body = json!({"running": status.running, "queued": status.queued});
+            if let Some(speaker) = status.speaker {
+                body["speaker"] = json!(speaker);
+            }
             if status.started_by_api_client {
                 body["started_by_api_client"] = json!(true);
             }
@@ -1518,9 +1545,19 @@ pub(crate) mod tests {
                 .filter(|item| item["type"] == "function_call_output")
                 .count();
             let native_questions = offers_question_tool(&body);
-            let preview = input
+            // Such a turn asks first and reads Slack after the answer.
+            let outputs = input[last_user..]
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .count();
+            let asks_first = input
                 .get(last_user)
-                .is_some_and(|v| v.to_string().contains("preview test channel"));
+                .is_some_and(|v| v.to_string().contains("ask, then read test channel"));
+            let answered = answered && !(asks_first && outputs == 1);
+            let read_slack = input
+                .get(last_user)
+                .is_some_and(|v| v.to_string().contains("read test channel"))
+                && !(asks_first && outputs == 0);
             let send_slack = input
                 .get(last_user)
                 .is_some_and(|v| v.to_string().contains("approve test post"));
@@ -1529,7 +1566,7 @@ pub(crate) mod tests {
                 .is_some_and(|v| v.to_string().contains("approve a test email"));
             let account = send_slack
                 || send_email
-                || preview
+                || read_slack
                 || input
                     .get(last_user)
                     .is_some_and(|v| v.to_string().contains("approve a test draft"));
@@ -1565,8 +1602,8 @@ pub(crate) mod tests {
                         json!({"code":"return 42","attach":[{"path":"a.txt"}]}).to_string()
                     } else if send_slack {
                         json!({"action":"slack_send","channel_name":"partners","text":"private outbound text"}).to_string()
-                    } else if preview {
-                        json!({"action":"slack_history","channel":"C123"}).to_string()
+                    } else if read_slack {
+                        json!({"action":"slack_history","channel_name":"partners","question":"What is new?"}).to_string()
                     } else if send_email {
                         json!({"action":"send_email","to":"friend@example.test","cc":["cc@example.test"],"subject":"Proposal","body":"private body"}).to_string()
                     } else if account {
@@ -1680,6 +1717,7 @@ pub(crate) mod tests {
                 json!({
                     "request_id": id, "steer": steer, "tool_token": token,
                     "requester": "prn_ada",
+                    "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada")},
                     "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
                 })
             };
@@ -1702,8 +1740,8 @@ pub(crate) mod tests {
                 outcome
             } else {
                 let release = async {
-                    let queued = async || -> bool {
-                        let status: Value = brain
+                    let status = async || -> Value {
+                        brain
                             .client
                             .get(format!("{}/v1/threads/{thread}", brain.url))
                             .header(AUTHORIZATION, brain.auth_header(thread))
@@ -1712,10 +1750,18 @@ pub(crate) mod tests {
                             .unwrap()
                             .json()
                             .await
-                            .unwrap();
-                        status["queued"] == json!([steer_id])
+                            .unwrap()
                     };
-                    while !queued().await {
+                    while status().await["queued"] != json!([steer_id]) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    gate.add_permits(1);
+                    loop {
+                        let state = status().await;
+                        if state["running"] == steer_id {
+                            assert_eq!(state["speaker"], "prn_ada");
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     gate.add_permits(10);
@@ -3319,6 +3365,179 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_speaker_survives_only_its_own_proved_steers() {
+        for other in [Some("prn_grace"), None] {
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+            let thread = "api:acl_a:s:room";
+            let submit = async |id: &str, speaker: Option<&str>| {
+                let grant = TurnGrant {
+                    principal: "prn_room".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: thread.into(),
+                    execution_id: id.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                };
+                let token = brain
+                    .signer
+                    .sign_with_private_hosts(&grant, Some(vec![]), now())
+                    .unwrap()
+                    .0;
+                brain.submit_body(thread,json!({"request_id":id,"steer":id!="exe_1","tool_token":token,
+                    "metadata":{"api_client_id":"acl_a","turn_speaker":speaker},
+                    "input_line":{"type":"user","message":{"content":[{"type":"text","text":id}]}}})).await
+            };
+            let speaker = async || {
+                let status: Value = brain
+                    .client
+                    .get(format!("{}/v1/threads/{thread}", brain.url))
+                    .header(AUTHORIZATION, brain.auth_header(thread))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(status["running"], "exe_1");
+                status["speaker"].clone()
+            };
+            assert_eq!(submit("exe_1", Some("prn_ada")).await.0, 200);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while bodies.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(speaker().await, "prn_ada");
+            for (id, from, expected) in [
+                ("exe_2", Some("prn_ada"), json!("prn_ada")),
+                ("exe_3", other, Value::Null),
+                ("exe_4", Some("prn_ada"), Value::Null),
+            ] {
+                let (status, body) = submit(id, from).await;
+                assert_eq!((status, &body["steered"]), (200, &json!(true)));
+                assert_eq!(speaker().await, expected);
+            }
+            gate.add_permits(10);
+        }
+    }
+
+    /// Ada starts a Slack turn and steers it from Magnify. The turn gives up
+    /// her Slack requester access, keeps her speaker in the same write, clears
+    /// it when Ben joins, and never restores it once gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn same_person_steering_slack_turn_from_magnify_drops_access_but_keeps_speaker() {
+        let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let cell = {
+            let gate = gate.clone();
+            move |headers: axum::http::HeaderMap| {
+                let (gate, called) = (gate.clone(), called.clone());
+                async move {
+                    let token = headers[AUTHORIZATION].to_str().unwrap();
+                    let token = token.strip_prefix("Bearer ").unwrap();
+                    called
+                        .send(crate::user_input::decode_jwt_claims(token))
+                        .unwrap();
+                    gate.acquire().await.unwrap().forget();
+                    Json(json!({"ok":true,"result":1,"logs":[],
+                        "trace_scope":"private","personal_access":false}))
+                }
+            }
+        };
+        let router = axum::Router::new().route("/v1/exec", axum::routing::post(cell));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let executor = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let (model, _) = model_server(None).await;
+        let brain = brain_with(&model, &executor, None).await;
+        let thread = "slack:T1:C1:8";
+        let sign = |id: &str, requester: Option<&str>, issued: i64| {
+            let grant = TurnGrant {
+                principal: "prn_channel".into(),
+                fallback_principal: None,
+                requester: requester.map(str::to_owned),
+                thread_key: thread.into(),
+                execution_id: id.into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            let hosts = requester.map(|_| "gmail.googleapis.com".to_owned());
+            let hosts = Some(hosts.into_iter().collect());
+            brain
+                .signer
+                .sign_with_private_hosts(&grant, hosts, issued)
+                .unwrap()
+                .0
+        };
+        let speaker = async || {
+            let status: Value = brain
+                .client
+                .get(format!("{}/v1/threads/{thread}", brain.url))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(status["running"], "exe_1");
+            status["speaker"].clone()
+        };
+        let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+        let start = json!({"request_id":"exe_1","requester":"prn_ada","input_line":input,
+            "tool_token":sign("exe_1", Some("prn_ada"), now()),
+            "metadata":{"slack_team_id":"T1","slack_user_id":"U1","turn_speaker":"prn_ada"}});
+        assert_eq!(brain.submit_body(thread, start).await.0, 200);
+        let first = tokio::time::timeout(Duration::from_secs(30), calls.recv())
+            .await
+            .expect("first cell runs")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.requester.as_deref(), Some("prn_ada"));
+        assert_eq!(speaker().await, "prn_ada");
+
+        let magnify_steer = |id: &str, who: &str, offset: i64| {
+            let room = sign("exe_1", None, now() + offset);
+            json!({"request_id":id,"steer":true,"input_line":input,
+                "tool_token":sign(id, None, now() + offset),
+                "metadata":{"api_client_id":"acl_a","turn_speaker":who,"teammate":true,
+                    "running_turn_tokens":{"execution_id":"exe_1","tool_token":room}}})
+        };
+        // Ada steers from Magnify: personal requester drops, speaker stays Ada.
+        let (status, body) = brain
+            .submit_body(thread, magnify_steer("exe_2", "prn_ada", 5))
+            .await;
+        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+        assert_eq!(speaker().await, "prn_ada");
+
+        // Ben steers from Magnify: speaker clears to null.
+        let (status, body) = brain
+            .submit_body(thread, magnify_steer("exe_3", "prn_ben", 10))
+            .await;
+        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+        assert_eq!(speaker().await, Value::Null);
+
+        // Ada steers again from Magnify: cleared speaker never comes back.
+        let (status, body) = brain
+            .submit_body(thread, magnify_steer("exe_4", "prn_ada", 15))
+            .await;
+        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+        assert_eq!(speaker().await, Value::Null);
+
+        gate.add_permits(10);
+        let next = tokio::time::timeout(Duration::from_secs(30), calls.recv())
+            .await
+            .expect("second cell runs")
+            .unwrap()
+            .unwrap();
+        assert_eq!((next.requester, next.private_hosts), (None, Some(vec![])));
+    }
+
     /// A shared turn holds nothing of the person who started it, so a teammate
     /// can add to it whoever has linked accounts. Unknown or private access waits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3415,6 +3634,187 @@ pub(crate) mod tests {
                 gate.add_permits(10);
             }
         }
+    }
+
+    /// A turn in a private chat takes only its owner. A teammate can join one with
+    /// a read pass in a shared chat, but only if its token can be replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_its_owner_steers_a_private_turn() {
+        for kind in ["p", "s"] {
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+            let thread = format!("api:acl_a:{kind}:{}", uuid::Uuid::new_v4());
+            let submit = async |id: &str, steer: bool, approver: Value, teammate: bool| {
+                let grant = TurnGrant {
+                    principal: "prn_shared".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: thread.clone(),
+                    execution_id: id.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                };
+                let token = brain
+                    .signer
+                    .sign_with_private_hosts(&grant, Some(vec![]), now())
+                    .unwrap()
+                    .0;
+                let mut metadata = json!({"api_client_id":"acl_a"});
+                if !approver.is_null() {
+                    metadata["account_approver"] = approver;
+                }
+                if teammate {
+                    metadata["teammate"] = json!(true);
+                }
+                let input = json!({"type":"user","client_user_message_id":id,
+                "message":{"content":[{"type":"text","text":"hi"}]}});
+                brain
+                    .submit_body(
+                        &thread,
+                        json!({"request_id":id,"steer":steer,"tool_token":token,
+                        "metadata":metadata,"input_line":input}),
+                    )
+                    .await
+            };
+            let mut ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
+            if kind == "s" {
+                let pass = brain
+                    .signer
+                    .sign_read_pass(
+                        &thread,
+                        "prn_ada",
+                        "one",
+                        &"a".repeat(64),
+                        Some("partners"),
+                        i64::MAX,
+                        now(),
+                    )
+                    .unwrap();
+                ada["read_pass"] = json!(pass);
+            }
+            assert_eq!(submit("exe_1", false, ada, false).await.0, 200);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while bodies.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            for other in [json!({"principal":"prn_grace"}), Value::Null] {
+                let (status, body) = submit("exe_2", true, other, kind == "s").await;
+                assert_eq!(status, 409, "{body}");
+                assert_eq!(body["error"], "account turns require a separate input");
+            }
+            let (status, body) = submit("exe_3", true, json!({"principal":"prn_ada"}), false).await;
+            assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+            gate.add_permits(10);
+        }
+        // An owner whose turn has no approver still steers it.
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
+        let thread = format!("api:acl_a:p:{}", uuid::Uuid::new_v4());
+        let submit = async |id: &str, client: &str, approver: Value| {
+            let grant = TurnGrant {
+                principal: "prn_shared".into(),
+                fallback_principal: None,
+                requester: None,
+                thread_key: thread.clone(),
+                execution_id: id.into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            let token = brain.signer.sign(&grant, now()).unwrap().0;
+            let mut metadata = json!({"api_client_id":client});
+            if !approver.is_null() {
+                metadata["account_approver"] = approver;
+            }
+            let input = json!({"type":"user","client_user_message_id":id,
+                "message":{"content":[{"type":"text","text":"hi"}]}});
+            brain
+                .submit_body(
+                    &thread,
+                    json!({"request_id":id,"steer":id != "exe_1","tool_token":token,
+                        "metadata":metadata,"input_line":input}),
+                )
+                .await
+        };
+        assert_eq!(submit("exe_1", "acl_a", Value::Null).await.0, 200);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while bodies.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let ada = || json!({"principal":"prn_ada"});
+        assert_eq!(submit("exe_2", "acl_b", ada()).await.0, 409);
+        let (status, body) = submit("exe_3", "acl_a", ada()).await;
+        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+        gate.add_permits(10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_pass_runs_only_with_the_turn_it_was_signed_for() {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (brain, _, _) = brain_with_cells(Some(gate.clone())).await;
+        let binding = "a".repeat(64);
+        let pass = |thread: &str, owner: &str, channel: Option<&str>| {
+            brain
+                .signer
+                .sign_read_pass(thread, owner, "one", &binding, channel, i64::MAX, now())
+                .unwrap()
+        };
+        let id = uuid::Uuid::new_v4();
+        let [personal, shared, case, other] =
+            ["p", "s", "case", "p-other"].map(|kind| match kind {
+                "case" => format!("api:acl_a:case:{id}:inq_1"),
+                "p-other" => format!("api:acl_a:p:{}", uuid::Uuid::new_v4()),
+                kind => format!("api:acl_a:{kind}:{id}"),
+            });
+        let submit = async |thread: &str, request: &str, steer: bool, pass: String| {
+            let grant = TurnGrant {
+                principal: "prn_shared".into(),
+                fallback_principal: None,
+                requester: None,
+                thread_key: thread.into(),
+                execution_id: request.into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            let tool_token = brain.signer.sign(&grant, now()).unwrap().0;
+            let input = json!({"type":"user","client_user_message_id":request,
+                "message":{"content":[{"type":"text","text":"hi"}]}});
+            brain
+                .submit_body(
+                    thread,
+                    json!({"request_id":request,"steer":steer,"tool_token":tool_token,"input_line":input,
+                        "metadata":{"api_client_id":"acl_a","account_approver":{"principal":"prn_ada",
+                            "accounts":[{"app":"slack","binding":binding}],"expires_at":i64::MAX,
+                            "read_pass":pass}}}),
+                )
+                .await
+                .0
+        };
+        let approval = brain
+            .signer
+            .sign_approval(&personal, "prn_ada", "one", &binding, &binding, now())
+            .unwrap();
+        for (thread, pass) in [
+            (&personal, pass(&other, "prn_ada", None)),
+            (&personal, pass(&personal, "prn_grace", None)),
+            (&personal, approval),
+            // Everyone reads a shared chat, so its pass must name one channel.
+            (&shared, pass(&shared, "prn_ada", None)),
+            (&case, pass(&case, "prn_ada", Some("partner-x"))),
+        ] {
+            assert_eq!(submit(thread, "exe_bad", false, pass).await, 400);
+        }
+        for (thread, channel) in [(&personal, None), (&shared, Some("partner-x"))] {
+            let good = || pass(thread, "prn_ada", channel);
+            assert_eq!(submit(thread, "exe_1", false, good()).await, 200);
+            assert_eq!(submit(thread, "exe_2", true, good()).await, 400);
+        }
+        gate.add_permits(10);
     }
 
     /// A question has no time limit, so a teammate must be able to move on
@@ -3814,7 +4214,7 @@ pub(crate) mod tests {
         assert_eq!(seen[0].1, format!("Bearer {token}"));
         assert_eq!(
             seen[0].2,
-            json!({"code": "return 42", "cell_id": "call_cell_1"})
+            json!({"code": "return 42", "cell_id": "call_cell_1", "root_session": true})
         );
 
         // The model sees the tools as direct functions and the instructions

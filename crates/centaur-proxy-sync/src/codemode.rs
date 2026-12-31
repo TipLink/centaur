@@ -30,20 +30,34 @@ pub(crate) async fn tenant_config(
     // Approved calls have no turn grant. The subject belongs only to this
     // approval, so no tenant can reuse a cached machine or user config.
     let Ok(claims) = verifier.verify(token) else {
-        let claims = verifier
-            .verify_approval(token)
-            .map_err(|_| ApiError::codemode_forbidden("invalid or missing tenant token"))?;
+        let (owner, binding, read_only) = match verifier.verify_approval(token) {
+            Ok(call) => (call.owner, call.binding, false),
+            Err(_) => {
+                let pass = verifier
+                    .verify_read_pass(token)
+                    .map_err(|_| ApiError::codemode_forbidden("invalid or missing tenant token"))?;
+                (pass.owner, pass.binding, true)
+            }
+        };
         use sha2::{Digest, Sha256};
         let denied = || ApiError::codemode_forbidden("account approval no longer valid");
-        let principal = decode_oid("prn", &claims.owner).ok_or_else(denied)?;
-        let credential = centaur_console_db::approved_account_config(
+        let principal = decode_oid("prn", &owner).ok_or_else(denied)?;
+        let mut credential = centaur_console_db::approved_account_config(
             &state.pool,
             centaur_console_db::SecretValues::Live(&state.encryption),
             principal,
-            &claims.binding,
+            &binding,
         )
         .await?
         .ok_or_else(denied)?;
+        if read_only {
+            let rules = credential["rules"].as_array_mut().ok_or_else(denied)?;
+            rules.retain(|rule| rule["host"] == "slack.com" && rule["methods"] == json!(["GET"]));
+            // A credential without rules would reach every host.
+            if rules.is_empty() {
+                return Err(denied());
+            }
+        }
         let hash = hex::encode(Sha256::digest(credential.to_string().as_bytes()));
         return Ok(Json(
             json!({"config_hash":format!("sha256:{hash}"),"secrets":[credential],"transforms":[]}),
