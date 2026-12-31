@@ -555,7 +555,7 @@ async fn upsert_credential(
     let now = centaur_console_db::timestamp::now();
     let refreshable = provider.refreshable_result(result);
     let scopes = match result.scope.as_ref() {
-        // Checked already. Without Slack's own `identify`, which every later comparison would refuse.
+        // Checked already. Without the extras Slack adds, which every later comparison would refuse.
         _ if payload.slack.is_some() => payload.scopes.clone(),
         Some(scope) if !scope_blank(scope) => provider.parse_granted_scopes(scope),
         _ => payload.scopes.clone(),

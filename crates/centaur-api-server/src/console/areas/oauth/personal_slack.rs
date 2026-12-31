@@ -19,6 +19,10 @@ pub(super) fn exact_scopes(scopes: &[String]) -> bool {
     scopes.len() == SCOPES.len() && SCOPES.iter().all(|s| scopes.iter().any(|g| g == s))
 }
 
+/// Slack can grant these without being asked. They are never saved, and `rules` reaches nothing that
+/// needs them: `identify` only tells whose token this is, and `search:read.public` searches public channels.
+const IGNORED: [&str; 2] = ["identify", "search:read.public"];
+
 /// Why Slack's answer cannot be used. Holds no code, token or ID, so it can be shown and logged.
 pub(super) struct Refusal {
     pub reason: &'static str,
@@ -78,12 +82,11 @@ impl Binding {
                 "Slack did not return personal access. Try again.",
             ));
         }
-        // Slack can add `identify` by itself. It only tells whose token this is.
         let granted = provider.parse_granted_scopes(&user["scope"]);
         let extra: Vec<_> = granted
             .iter()
             .map(String::as_str)
-            .filter(|scope| *scope != "identify" && !SCOPES.contains(scope))
+            .filter(|scope| !IGNORED.contains(scope) && !SCOPES.contains(scope))
             .collect();
         let missing: Vec<_> = SCOPES
             .into_iter()
