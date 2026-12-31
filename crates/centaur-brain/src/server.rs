@@ -3235,6 +3235,70 @@ pub(crate) mod tests {
         }
     }
 
+    /// A question has no time limit, so a teammate must be able to move on
+    /// without the person who was asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_teammate_closes_an_open_question_in_a_shared_turn() {
+        let (model, _) = model_server(None).await;
+        let brain = brain_with(&model, "http://127.0.0.1:1", None).await;
+        let thread = "api:acl_a:s:room";
+        let sign = |id: &str, issued: i64| {
+            let grant = TurnGrant {
+                principal: "prn_shared".into(),
+                fallback_principal: None,
+                requester: None,
+                thread_key: thread.into(),
+                execution_id: id.into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            brain
+                .signer
+                .sign_with_private_hosts(&grant, Some(vec![]), issued)
+                .unwrap()
+                .0
+        };
+        let ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
+        let input =
+            json!({"type":"user","message":{"content":[{"type":"text","text":"Help choose"}]}});
+        let turn = json!({"request_id":"exe_1","supports_user_input":true,"requester_user_id":"prn_ada",
+            "tool_token":sign("exe_1", now()),"input_line":input,
+            "metadata":{"api_client_id":"acl_a","account_approver":ada}});
+        assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+        let root = format!("{}/v1/threads/{thread}/user-input", brain.url);
+        let list = async || {
+            brain
+                .client
+                .get(&root)
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while list().await["requests"][0]["status"] != "pending" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the turn asks prn_ada");
+
+        let steer = json!({"request_id":"exe_2","steer":true,"tool_token":sign("exe_2", now()),
+            "input_line":{"type":"user","message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
+            "metadata":{"api_client_id":"acl_a","account_approver":{"principal":"prn_grace"},
+                "running_turn_tokens":{"execution_id":"exe_1","tool_token":sign("exe_1", now() + 5)}}});
+        let (status, body) = brain.submit_body(thread, steer).await;
+        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
+        let replay = events(&brain, thread, "exe_1").await;
+        let resolved = replay.find("event: session.user_input.resolved").unwrap();
+        assert!(replay[resolved..].contains("\"reason\":\"cancelled\""));
+        assert!(replay[resolved..].contains("event: session.execution_completed"));
+        assert_eq!(list().await, json!({"requests": []}));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn steer_requires_the_running_requester_before_inbox_submission() {
         for requester in [Some("prn_ada"), None] {

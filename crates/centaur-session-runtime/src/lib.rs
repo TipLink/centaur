@@ -8743,6 +8743,12 @@ fn proxy_labels_from_session_metadata(
     // server-assigned proxy without forwarding the key or accepting a client label.
     if thread_key.as_str().starts_with("wf:") {
         labels.insert("centaur.workflow".to_owned(), "true".to_owned());
+        // The workflow engine writes this name over whatever a workflow passes.
+        insert_metadata_string_label(
+            &mut labels,
+            "centaur.workflow_name",
+            metadata.get("workflow_name"),
+        );
     }
     if thread_key.is_slack_dm()
         && !thread_key.as_str().starts_with("slack:bot:")
@@ -12244,9 +12250,22 @@ mod tests {
             labels.get("centaur.workflow").map(String::as_str),
             Some("true")
         );
-        let labels =
-            proxy_labels_from_session_metadata(&ordinary, &json!({"centaur.workflow":"true"}));
-        assert!(!labels.contains_key("centaur.workflow"));
+        assert!(!labels.contains_key("centaur.workflow_name"));
+        // The key does not name the workflow: its code can choose the key.
+        let claimed = ThreadKey::parse("wf:demo:agent:fineas_native_task_courier").unwrap();
+        let labels = proxy_labels_from_session_metadata(
+            &claimed,
+            &json!({"workflow_name":"console_workflow","centaur.workflow_name":"fineas_native_task_courier"}),
+        );
+        assert_eq!(
+            labels.get("centaur.workflow_name").map(String::as_str),
+            Some("console_workflow")
+        );
+        let labels = proxy_labels_from_session_metadata(
+            &ordinary,
+            &json!({"centaur.workflow":"true","workflow_name":"fineas_native_task_courier"}),
+        );
+        assert!(labels.is_empty());
     }
 
     #[test]

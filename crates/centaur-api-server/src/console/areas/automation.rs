@@ -551,7 +551,7 @@ async fn sandbox_index(
     context: SandboxContext,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&pool, &context, None, false, true).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -574,7 +574,7 @@ async fn sandbox_show(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&pool, &context, None, false, true).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -636,7 +636,7 @@ async fn sandbox_create(
     ConsoleData(data): ConsoleData<SandboxTaskData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), true).await? {
+    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), true, true).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -657,7 +657,7 @@ async fn sandbox_update(
     ConsoleData(data): ConsoleData<SandboxTaskData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), false).await? {
+    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), false, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -683,7 +683,7 @@ async fn sandbox_destroy(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&pool, &context, None, false, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -705,7 +705,7 @@ async fn sandbox_run(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
+    let (owner, _) = match sandbox_owner(&pool, &context, None, false, false).await? {
         Ok(owner) => owner,
         Err(response) => return Ok(response),
     };
@@ -793,8 +793,11 @@ async fn sandbox_owner(
     context: &SandboxContext,
     data: Option<&SandboxTaskData>,
     creating: bool,
+    courier_may: bool,
 ) -> Result<Result<(db::TaskOwner, bool), Response>, ApiError> {
     // A scheduled run uses the author's credentials but may not manage jobs.
+    // The Slack courier saves the one its author asked for: it looks for that
+    // task, creates it and reads it back.
     if context
         .claims
         .thread_key
@@ -803,7 +806,7 @@ async fn sandbox_owner(
         || context
             .proxy
             .as_ref()
-            .is_some_and(|proxy| proxy.is_workflow())
+            .is_some_and(|proxy| proxy.is_workflow() && !(courier_may && proxy.is_task_courier()))
     {
         return Ok(Err(sandbox_forbidden()));
     }

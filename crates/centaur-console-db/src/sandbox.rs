@@ -36,6 +36,17 @@ impl ConsoleProxy {
         self.labels.get("centaur.workflow").and_then(Value::as_str) == Some("true")
     }
 
+    /// Whether this proxy belongs to the one workflow that saves a schedule its
+    /// author just asked for in Slack.
+    pub fn is_task_courier(&self) -> bool {
+        self.is_workflow()
+            && self
+                .labels
+                .get("centaur.workflow_name")
+                .and_then(Value::as_str)
+                == Some("fineas_native_task_courier")
+    }
+
     /// Whether this proxy was registered for a default-bot Slack DM turn.
     pub fn is_slack_dm(&self) -> bool {
         self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")

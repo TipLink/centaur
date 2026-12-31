@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "633f8a76741d884cfe6d68c15529c7581f8bc000",
+  "result_tree": "dc21665c122a19bc7bcc463836492db281be0b49",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -599,6 +599,14 @@
     {
       "file": "0158-personal-slack-public-search-scope.patch",
       "sha256": "37bb2667dfbc16f085c01b81a9a318a3536205e7d77c0073eb16bd2482f04aca"
+    },
+    {
+      "file": "0159-magnify-chat-questions.patch",
+      "sha256": "231c01acd9c9b252d5a34a4e89995fdb525b61653cb48471743d432f962bd6e1"
+    },
+    {
+      "file": "0160-task-courier-saves-schedules.patch",
+      "sha256": "33f9583d3ed3320c698e61a32043dd935e3ccf2fb58baa2023ea0adb5a09a74d"
     }
   ]
 }

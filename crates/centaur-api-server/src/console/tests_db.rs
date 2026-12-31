@@ -2101,7 +2101,16 @@ async fn workflow_sandboxes_cannot_manage_their_authors_schedules() {
     };
     let app = app(&f);
     let (user, _) = f.user("author", "active", false).await;
-    let principal = f.principal("user", Some("T12345678"), user).await;
+    let principal = f.principal("user", Some("T0COURIER"), user).await;
+    let channel = format!("C{}", f.unique.to_ascii_uppercase());
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
+         VALUES ('T0COURIER', $1, 'general', 'U12345678', false, true, false, now(), now())",
+    )
+    .bind(&channel)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let (proxy, name) = f.proxy(principal).await;
     let claims = sandbox_claims(
         &oid("prx", proxy),
@@ -2122,37 +2131,69 @@ async fn workflow_sandboxes_cannot_manage_their_authors_schedules() {
         StatusCode::OK
     );
     // A proxy token has no signed thread key. Console checks the live binding.
-    sqlx::query("UPDATE proxies SET labels = $1 WHERE id = $2")
-        .bind(json!({"centaur.workflow":"true"}))
-        .bind(proxy)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    let label = async |labels: Value| {
+        sqlx::query("UPDATE proxies SET labels = $1 WHERE id = $2")
+            .bind(labels)
+            .bind(proxy)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
     let run = format!("{path}/run");
-    for (method, url, data) in [
-        (Method::GET, tasks, None),
-        (Method::GET, path.as_str(), None),
+    let courier = "fineas_native_task_courier";
+    // Scheduled runs are console_workflow. Only the exact name on a workflow's
+    // own proxy lets the courier look for, create and read back a task.
+    for (labels, saves) in [
+        (json!({"centaur.workflow":"true"}), false),
         (
-            Method::POST,
-            tasks,
-            Some(
-                json!({"data":{"name":"from a workflow","prompt":"test","enabled":false,"cron_expression":"0 9 * * *","delivery_channel":"C12345678"}}),
-            ),
+            json!({"centaur.workflow":"true","centaur.workflow_name":"console_workflow"}),
+            false,
         ),
         (
-            Method::PATCH,
-            &path,
-            Some(json!({"data":{"prompt":"changed"}})),
+            json!({"centaur.workflow":"true","centaur.workflow_name":format!("{courier}2")}),
+            false,
         ),
-        (Method::POST, &run, None),
-        (Method::DELETE, &path, None),
+        (
+            json!({"centaur.workflow":"true","centaur.workflow_name":courier}),
+            true,
+        ),
     ] {
-        let (status, reply) = call(&app, method.clone(), url, &auth, data).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {url}");
-        assert_eq!(
-            reply["error"]["message"],
-            "sandbox request is not allowed to manage scheduled tasks"
-        );
+        label(labels.clone()).await;
+        for (method, url, data) in [
+            (Method::GET, tasks, None),
+            (Method::GET, path.as_str(), None),
+            (
+                Method::POST,
+                tasks,
+                Some(
+                    json!({"data":{"name":"from a workflow","prompt":"test","enabled":false,"cron_expression":"0 9 * * *","delivery_channel":channel}}),
+                ),
+            ),
+            (
+                Method::PATCH,
+                &path,
+                Some(json!({"data":{"prompt":"changed"}})),
+            ),
+            (Method::POST, &run, None),
+            (Method::DELETE, &path, None),
+        ] {
+            let creates = method == Method::POST && url == tasks;
+            let (status, reply) = call(&app, method.clone(), url, &auth, data).await;
+            if saves && (creates || method == Method::GET) {
+                let expected = if creates {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(status, expected, "{method} {url}: {reply}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::FORBIDDEN, "{labels} {method} {url}");
+            assert_eq!(
+                reply["error"]["message"],
+                "sandbox request is not allowed to manage scheduled tasks"
+            );
+        }
     }
 }
 

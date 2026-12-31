@@ -20,12 +20,16 @@ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
     if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    // A verified person who has no Slack ID here is known by their principal.
-    speaker_field(metadata, "user_id").or_else(|| {
-        is_delegated(Some(metadata))
-            .then(|| speaker_field(metadata, "requester_principal_foreign_id"))
-            .flatten()
-    })
+    // Only api-rs sets `question_asker`: a verified person whose access the turn
+    // does not have. Otherwise a verified person who has no Slack ID here is
+    // known by their principal.
+    speaker_field(metadata, "question_asker")
+        .or_else(|| speaker_field(metadata, "user_id"))
+        .or_else(|| {
+            is_delegated(Some(metadata))
+                .then(|| speaker_field(metadata, "requester_principal_foreign_id"))
+                .flatten()
+        })
 }
 
 fn map_brain_user_input_error(error: BrainError) -> SessionRuntimeError {
