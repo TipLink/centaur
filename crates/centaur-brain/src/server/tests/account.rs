@@ -89,6 +89,9 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         };
         plain("before").await;
         let owner = "prn_ada";
+        if !slack && !sending && allow && !lost_delivery {
+            question_closes_on_approval(&brain, thread, &admin).await;
+        }
         // Only here does the token say that nothing in the turn is private.
         let shared = !slack && !sending;
         // A Slack channel's token names its speaker. A shared room's never does.
@@ -169,9 +172,9 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         .await
         .expect("pending approval during live turn");
         assert_eq!(seen.lock().unwrap().len(), prior);
-        // While a decision is pending, only the turn's verified person can add
-        // to it, unless the turn is shared. No steer decides or changes the
-        // exact approval, which still waits for its owner.
+        // While a decision is pending, the turn's own person or a teammate can
+        // add to it. A case chat has no teammates. No steer decides or changes
+        // the exact approval, which still waits for its owner.
         // Newer than the turn's own, so the turn takes it.
         let renewed = {
             let grant = TurnGrant {
@@ -195,6 +198,9 @@ async fn shared_account_call_parks_and_resumes_only_once() {
             if !approver.is_null() {
                 metadata["account_approver"] = approver;
             }
+            if shared {
+                metadata["teammate"] = json!(true);
+            }
             brain
                 .submit_body(thread, json!({
                     "request_id":id,"steer":true,"tool_token":sign_for(id, None).0,
@@ -210,19 +216,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
             let expected = if shared { 200 } else { 409 };
             assert_eq!(steer(id, approver).await.0, expected);
         }
-        let slack_steer = async |id: &str, requester: &str| {
+        let slack_steer = async |id: &str, requester: &str, metadata: Value| {
             brain
                 .submit_body(thread, json!({
                     "request_id":id,"steer":true,"requester":requester,
                     "tool_token":sign_for(id, Some(requester)).0,
                     "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
-                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1","running_turn_tokens":running}
+                    "metadata":metadata
                 }))
                 .await
         };
         let (status, outcome) = if slack {
-            assert_eq!(slack_steer("steer-other", "prn_other").await.0, 409);
-            slack_steer("steer-own", owner).await
+            let from = |user: &str| json!({"slack_team_id":"T1","slack_user_id":user,"running_turn_tokens":running});
+            let other = slack_steer("steer-other", "prn_other", from("U2")).await;
+            assert_eq!(other.0, 409);
+            slack_steer("steer-own", owner, from("U1")).await
         } else {
             steer("steer-own", json!({"principal":owner})).await
         };
@@ -235,7 +243,7 @@ async fn shared_account_call_parks_and_resumes_only_once() {
                     metadata::jsonb #>> '{account_approver,principal}'
              FROM nanocode.log_turns WHERE scope=$1 AND request_id='exe_1'",
         )
-        .bind(session)
+        .bind(&session)
         .fetch_one(brain.sessions.store.as_ref().unwrap())
         .await
         .unwrap();
@@ -243,6 +251,38 @@ async fn shared_account_call_parks_and_resumes_only_once() {
             (token.as_str(), principal.as_str()),
             (renewed.as_str(), owner)
         );
+        if slack {
+            // A teammate joins, so the turn gives up its owner's access. The
+            // approval below is still the owner's alone, and still works.
+            let grant = TurnGrant {
+                principal: "prn_channel".into(),
+                fallback_principal: None,
+                requester: None,
+                thread_key: thread.into(),
+                execution_id: "exe_1".into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            let room = brain
+                .signer
+                .sign_with_private_hosts(&grant, Some(vec![]), now() + 5)
+                .unwrap()
+                .0;
+            let metadata = json!({"slack_team_id":"T1","slack_user_id":"U2","teammate":true,
+                "running_turn_tokens":{"execution_id":"exe_1","tool_token":renewed,"room_tool_token":room}});
+            let (status, outcome) = slack_steer("steer-teammate", "prn_other", metadata).await;
+            assert_eq!(status, 200, "{outcome}");
+            let turn = brain.sessions.store.as_ref().unwrap();
+            let requester: Option<String> = sqlx::query_scalar(
+                "SELECT metadata::jsonb #>> '{tool_token,requester}'
+                 FROM nanocode.log_turns WHERE scope=$1 AND request_id='exe_1'",
+            )
+            .bind(&session)
+            .fetch_one(turn)
+            .await
+            .unwrap();
+            assert_eq!(requester, None);
+        }
         let (status, list) = request(json!({"viewer":owner})).await;
         assert_eq!(status, 200);
         let row = &list[0];
@@ -393,6 +433,90 @@ async fn shared_account_call_parks_and_resumes_only_once() {
     owner_only_slack_result(url.as_str(), true).await;
 }
 
+/// The question is open to teammates, then an approval commits, then a teammate answers.
+async fn question_closes_on_approval(brain: &Brain, thread: &str, admin: &str) {
+    let grant = TurnGrant {
+        principal: "prn_channel".into(),
+        fallback_principal: None,
+        requester: None,
+        thread_key: thread.into(),
+        execution_id: "exe_asks".into(),
+        tools: ToolPolicy::default(),
+        as_of: None,
+    };
+    let sign = |issued| {
+        let signed = brain
+            .signer
+            .sign_with_private_hosts(&grant, Some(vec![]), issued);
+        signed.unwrap().0
+    };
+    let input = json!({"type":"user","message":{"content":[{"type":"text","text":"Help choose"}]}});
+    let turn = json!({"request_id":"exe_asks","supports_user_input":true,"requester_user_id":"prn_ada",
+        "tool_token":sign(now()),"input_line":input,"metadata":{"api_client_id":"acl_test"}});
+    assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+    let root = format!("{}/v1/threads/{thread}/user-input", brain.url);
+    let list = async || {
+        let request = brain
+            .client
+            .get(&root)
+            .header(AUTHORIZATION, brain.auth_header(thread));
+        let body: Value = request.send().await.unwrap().json().await.unwrap();
+        body["requests"][0].clone()
+    };
+    let question = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let question = list().await;
+            if question["status"] == "pending" {
+                return question;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the turn asks");
+    assert_eq!(question["open_to_teammates"], true);
+    let pool = sqlx::PgPool::connect(admin).await.unwrap();
+    sqlx::query(
+        "insert into nanocode.account_call_approvals (approval_id,thread_key,execution_id,input_id,
+         call_id,owner_principal,operation,expires_at,status)
+         values ('early',$1,'exe_asks','input','call','prn_ada','{}',now()+interval '1 hour','allowed')",
+    )
+    .bind(thread)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let id = question["request_id"].as_str().unwrap();
+    let asked = question["questions"].as_array().unwrap();
+    let answers: serde_json::Map<String, Value> = asked
+        .iter()
+        .map(|q| {
+            (
+                q["id"].as_str().unwrap().into(),
+                json!({"answers":["Mine"]}),
+            )
+        })
+        .collect();
+    let answer = async |who: &str| {
+        let body = json!({"execution_id":"exe_asks","responder_user_id":who,"teammate":"Grace","answers":answers});
+        let request = brain.client.post(format!("{root}/{id}/answers"));
+        let request = request
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .json(&body);
+        request.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(answer("prn_grace").await, 403);
+    assert!(list().await.get("open_to_teammates").is_none());
+    // The rest of the test counts this chat's approvals.
+    sqlx::query("delete from nanocode.account_call_approvals where approval_id='early'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(answer("prn_ada").await, 200);
+    let log = events(brain, thread, "exe_asks").await;
+    assert!(log.contains("The answer is 42."));
+    assert!(!log.contains("answered_by"));
+}
+
 async fn owner_only_slack_result(storage: &str, sending: bool) {
     let seen = Seen::default();
     let executor = serve(
@@ -424,10 +548,13 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
     .await;
     let binding = "b".repeat(64);
     let owner = "prn_ada";
-    for choice in ["deny_call", "decline", "expire", "share"] {
-        if sending && choice == "expire" {
-            continue;
-        }
+    // A send has one decision, and its result goes straight back to the model.
+    let choices: &[&str] = if sending {
+        &["deny_call", "send"]
+    } else {
+        &["deny_call", "decline", "expire", "share"]
+    };
+    for &choice in choices {
         let approved = choice != "deny_call";
         let share = choice == "share";
         let calls_before = seen.lock().unwrap().len();
@@ -459,7 +586,7 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
         assert_eq!(status, 200, "{response}");
         let mut previous = String::new();
         for disclosure in [false, true] {
-            if disclosure && !approved {
+            if disclosure && (!approved || sending) {
                 break;
             }
             let allow = if disclosure { share } else { approved };
@@ -503,11 +630,7 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
             let card = row["request"].to_string();
             assert_eq!(card.contains("private-result-marker"), disclosure);
             if disclosure {
-                if sending {
-                    assert!(card.contains("Sent as you"));
-                } else {
-                    assert!(card.contains("Private Slack Connect") && card.contains("partners"));
-                }
+                assert!(card.contains("Private Slack Connect") && card.contains("partners"));
                 let store = brain.sessions.account_calls().unwrap();
                 let rows = store.account_calls_for_viewer(thread, owner).await.unwrap();
                 assert!(
@@ -591,8 +714,12 @@ async fn owner_only_slack_result(storage: &str, sending: bool) {
                 .unwrap()
                 .to_string()
                 .contains("private-result-marker"),
-            share
+            share || (sending && approved)
         );
+        if sending {
+            let rows = request(json!({"viewer":owner})).await.1;
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+        }
         assert_eq!(request(json!({"viewer":"prn_other"})).await.1, json!([]));
         assert_eq!(
             seen.lock().unwrap().len(),

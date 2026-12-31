@@ -8,7 +8,7 @@ mod dispatch;
 pub(crate) mod stall;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use centaur_codemode_protocol::token::{ToolPolicy, TurnClaims};
+use centaur_codemode_protocol::token::TurnClaims;
 use centaur_session_core::dispatch::{Dispatch, Receipt};
 use std::{
     collections::HashMap,
@@ -59,6 +59,7 @@ use tracing::{info, warn};
 
 use crate::{
     activity_summary::ActivityInput,
+    admission::{self, Admission, Sender, same_principals},
     blocks::{self, Input},
     codemode::{self, CodeMode, Turns},
     hands, otel, prompt, user_input,
@@ -714,6 +715,7 @@ impl Brain {
                         metadata.as_ref(),
                         max_duration_ms,
                         traceparent.as_deref(),
+                        running_tokens.as_deref(),
                     )
                     .await;
                 // The steer is already part of the turn, so failing to renew
@@ -721,7 +723,9 @@ impl Brain {
                 if outcome.as_ref().is_ok_and(|outcome| outcome.steered)
                     && let Some(fresh) = &running_tokens
                     && let Some(joined) = self.open_thread(&thread.session_id)
-                    && let Err(error) = joined.renew_running_tokens(fresh).await
+                    && let Some((_, claims)) = &fresh.tool_token
+                    && let Err(error) =
+                        admission::renew(&joined.log, &claims.execution_id, fresh, false).await
                 {
                     warn!(session_id = %thread.session_id, %error, "could not renew the steered turn's tokens");
                 }
@@ -821,6 +825,7 @@ impl Brain {
         caller_metadata: Option<&Value>,
         max_duration_ms: Option<u64>,
         traceparent: Option<&str>,
+        running_tokens: Option<&user_input::RefreshedTokens>,
     ) -> Result<SubmitOutcome, ThreadError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| ThreadError::BadRequest(error.to_string()))?;
@@ -894,6 +899,7 @@ impl Brain {
                 traceparent,
                 &turn.goal_text,
                 turn.client_user_message_id.as_deref(),
+                running_tokens,
             )
             .await?;
         if outcome.created
@@ -1613,30 +1619,6 @@ fn token_claims(token: &str) -> Option<TurnClaims> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
 }
 
-/// Whether two tokens act for the same principals and person, at the same cutoff.
-fn same_identity(a: &TurnClaims, b: &TurnClaims) -> bool {
-    a.thread_key == b.thread_key
-        && a.sub == b.sub
-        && a.fallback_principal == b.fallback_principal
-        && a.requester == b.requester
-        && a.as_of == b.as_of
-}
-
-/// Whether `new` allows nothing that `ceiling` does not.
-fn within_policy(new: &ToolPolicy, ceiling: &ToolPolicy) -> bool {
-    match (&new.allowlist, &ceiling.allowlist) {
-        (Some(names), _) => names
-            .iter()
-            .all(|name| !new.allows(name) || ceiling.allows(name)),
-        (None, Some(_)) => false,
-        (None, None) => ceiling
-            .blocklist
-            .iter()
-            .flatten()
-            .all(|name| !new.allows(name)),
-    }
-}
-
 /// Refuse a steer that would run on its own with less access than the turn it
 /// was meant for, with someone else's, or with another turn's. Its tokens must
 /// all name its own request, and the principals of the running turn.
@@ -1671,15 +1653,15 @@ fn check_steer_tokens(
     // The bot and hands tokens name one principal and nobody else.
     let bound = |token: &str, principal: &str| {
         own(token).is_some_and(|other| {
-            same_identity(
-                &other,
-                &TurnClaims {
-                    sub: principal.to_owned(),
-                    fallback_principal: None,
-                    requester: None,
-                    ..claims.clone()
-                },
-            )
+            other.requester.is_none()
+                && same_principals(
+                    &other,
+                    &TurnClaims {
+                        sub: principal.to_owned(),
+                        fallback_principal: None,
+                        ..claims.clone()
+                    },
+                )
         })
     };
     let bot_matches = match (bot, &claims.fallback_principal) {
@@ -1691,7 +1673,8 @@ fn check_steer_tokens(
         return Err("steer tokens do not belong together");
     }
     let same_principals = running.token.as_ref().is_none_or(|token| {
-        token_claims(&token.token).is_some_and(|running| same_identity(&running, &claims))
+        // Another person may join, so `admit` decides about the requester.
+        token_claims(&token.token).is_some_and(|running| same_principals(&running, &claims))
     }) && running
         .hands_token
         .as_ref()
@@ -1700,46 +1683,6 @@ fn check_steer_tokens(
         return Err("steer token names another principal");
     }
     Ok(())
-}
-
-/// The token fields of a running turn that `fresh` may replace: those the turn
-/// already has, for the same identity, with no tool it could not already call.
-fn renewed_tokens(metadata: &Value, fresh: &user_input::RefreshedTokens) -> Map<String, Value> {
-    let mut renewed = Map::new();
-    let held = |key: &str| metadata[key]["token"].as_str().and_then(token_claims);
-    let same_turn = |old: &TurnClaims, new: &TurnClaims| {
-        old.execution_id == new.execution_id && same_identity(old, new)
-    };
-    // The bot and hands tokens name no requester, so the tool token vouches for
-    // the whole set.
-    let Some((_, tool)) = &fresh.tool_token else {
-        return renewed;
-    };
-    if !held("tool_token").is_some_and(|old| same_turn(&old, tool)) {
-        return renewed;
-    }
-    let tokens = [
-        fresh
-            .tool_token
-            .as_ref()
-            .map(|(token, claims)| ("tool_token", json!(token), claims)),
-        fresh
-            .bot_tool_token
-            .as_ref()
-            .map(|(token, claims)| ("bot_tool_token", json!(token), claims)),
-        fresh
-            .hands_token
-            .as_ref()
-            .map(|(token, claims)| ("hands_token", json!(token), claims)),
-    ];
-    for (key, token, new) in tokens.into_iter().flatten() {
-        if held(key).is_some_and(|old| {
-            same_turn(&old, new) && new.exp > old.exp && within_policy(&new.tools, &old.tools)
-        }) {
-            renewed.insert(key.into(), token);
-        }
-    }
-    renewed
 }
 
 impl Thread {
@@ -1766,6 +1709,7 @@ impl Thread {
         traceparent: Option<&str>,
         goal_text: &str,
         client_user_message_id: Option<&str>,
+        running_tokens: Option<&user_input::RefreshedTokens>,
     ) -> Result<SubmitOutcome, ThreadError> {
         if self.as_of.as_deref() != tool_token.as_ref().and_then(|t| t.as_of.as_deref()) {
             return Err(ThreadError::BadRequest(
@@ -1816,28 +1760,14 @@ impl Thread {
                 .await
                 .map_err(|error| internal(&error))?
                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
-            // A shared room has one API client for everyone. If either side has a
-            // verified person, both must have the same one, unless the turn holds
-            // only shared access. Then its owner still approves each account call,
-            // and `check_steer_tokens` below proves the sender has the same access.
-            // If neither side has one, the turn has no accounts to call, and that
-            // check alone decides.
-            let owner = running.account_approver.as_ref().map(|a| &a["principal"]);
-            let sender = caller_metadata
-                .and_then(|m| m.get("account_approver"))
-                .map(|a| &a["principal"]);
-            // Slack names its speaker on every message, so `same_speaker` below
-            // already proves it.
-            let named = thread_key.starts_with("slack:") && sender.is_none();
-            let malformed = [owner, sender]
-                .into_iter()
-                .flatten()
-                .any(|id| !id.is_string());
-            let shared = running
-                .token
-                .as_ref()
-                .is_some_and(codemode::TurnToken::shared);
-            if !named && (malformed || (owner != sender && !shared)) {
+            let fields = caller_metadata.unwrap_or(&Value::Null);
+            let sender = Sender::Message {
+                requester: requester.as_deref(),
+                caller: caller.as_ref(),
+                approver: fields.get("account_approver"),
+                teammate: fields["teammate"] == true,
+            };
+            let Some(admission) = admission::admit(&self.log, &running, sender).await else {
                 // A team run records no access and takes no steers from anyone,
                 // so it must not be reported as someone's private turn.
                 let team = self
@@ -1848,23 +1778,10 @@ impl Thread {
                 let reason = if team {
                     "no running turn to steer"
                 } else {
-                    "account turns require a separate input"
+                    admission::REFUSED
                 };
                 return Err(ThreadError::Conflict(reason.into()));
-            }
-            if !centaur_session_core::TurnCaller::same_speaker(
-                running
-                    .token
-                    .as_ref()
-                    .and_then(|token| token.requester.as_deref()),
-                requester.as_deref(),
-                running.caller.as_ref(),
-                caller.as_ref(),
-            ) {
-                return Err(ThreadError::Conflict(
-                    "steer requester differs from running turn".into(),
-                ));
-            }
+            };
             // The running turn can end or restart before it reads the steer,
             // which then runs on its own.
             check_steer_tokens(
@@ -1888,6 +1805,17 @@ impl Thread {
                     .any(|(id, _)| id == &running.request_id)
             {
                 return Err(ThreadError::Conflict("no running turn to steer".into()));
+            }
+            if admission == Admission::GiveUpAccessThenJoin {
+                let given_up = match running_tokens {
+                    Some(fresh) => {
+                        admission::renew(&self.log, &running.request_id, fresh, true).await
+                    }
+                    None => Ok(false),
+                };
+                if given_up != Ok(true) {
+                    return Err(ThreadError::Conflict(admission::REFUSED.into()));
+                }
             }
             Some(running.request_id)
         } else {
@@ -2092,53 +2020,6 @@ impl Thread {
         })
     }
 
-    /// Give the running turn the access a steer brought for it, so a turn that
-    /// people keep steering outlives the tokens it started with.
-    async fn renew_running_tokens(
-        &self,
-        fresh: &user_input::RefreshedTokens,
-    ) -> Result<(), String> {
-        let Some((_, claims)) = &fresh.tool_token else {
-            return Ok(());
-        };
-        let turn = self
-            .log
-            .turn(&claims.execution_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let Some(turn) =
-            turn.filter(|turn| turn.state == TurnState::Running && !turn.cancel_requested)
-        else {
-            return Ok(());
-        };
-        let metadata =
-            serde_json::from_str(turn.metadata.get()).map_err(|error| error.to_string())?;
-        let renewed = renewed_tokens(&metadata, fresh);
-        if renewed.is_empty() {
-            return Ok(());
-        }
-        let renewed = Value::Object(renewed).to_string();
-        // One statement writes every token, and only while the turn still runs.
-        // It merges, because the turn's other metadata can change meanwhile.
-        let update = SqlStatement {
-            sql: self.log.host().dialect().pick(&[
-                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
-                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
-                 RETURNING request_id",
-                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
-                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
-                 RETURNING request_id",
-            ]),
-            params: vec![self.log.scope(), &turn.request_id, &renewed],
-        };
-        self.log
-            .host()
-            .run(SqlAccess::Write, "renew steered turn tokens", &[update])
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
     async fn running(&self) -> Result<Option<String>, String> {
         let pending = self
             .log
@@ -2194,7 +2075,7 @@ impl Thread {
                 running,
                 turn.caller.as_ref(),
                 &requester,
-                api_client_id.is_some(),
+                api_client_id.as_deref(),
             ) {
                 return Err(ThreadError::Forbidden);
             }
@@ -4094,8 +3975,10 @@ async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Err
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::admission::{renewed_tokens, within_policy};
+    use centaur_codemode_protocol::token::ToolPolicy;
 
     #[test]
     fn fast_matches_only_the_selected_codex_model() {
@@ -4482,7 +4365,7 @@ mod tests {
         assert_eq!(parse_model_telemetry(&delta), None);
     }
 
-    fn run_on_executor<F: Future<Output = ()>>(fut: F) {
+    pub(crate) fn run_on_executor<F: Future<Output = ()>>(fut: F) {
         nanocode_executor::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -5317,34 +5200,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_signed_shared_token_is_shared() {
-        let shared = |change: fn(&mut TurnClaims)| {
-            let mut claims = TurnClaims {
-                private_hosts: Some(vec![]),
-                ..test_claims("exe_1", None)
-            };
-            change(&mut claims);
-            test_token(&claims).shared()
-        };
-        assert!(shared(|_| {}));
-        let private: [fn(&mut TurnClaims); 5] = [
-            |c| c.private_hosts = None,
-            |c| c.private_hosts = Some(vec!["gmail.googleapis.com".into()]),
-            |c| c.private_hosts = Some(vec!["*".into()]),
-            |c| c.requester = Some("prn_ada".into()),
-            |c| c.fallback_principal = Some("prn_bot".into()),
-        ];
-        for change in private {
-            assert!(!shared(change));
-        }
-        let unreadable = codemode::TurnToken {
-            token: "junk".into(),
-            ..test_token(&test_claims("exe_1", None))
-        };
-        assert!(!unreadable.shared());
-    }
-
-    #[test]
     fn a_steer_needs_a_whole_token_set_of_its_own() {
         let bot = |id: &str| TurnClaims {
             sub: "prn_bot".into(),
@@ -5491,8 +5346,9 @@ mod tests {
                 tool_token: Some((test_token(&tool), tool)),
                 bot_tool_token: Some((test_token(&bot), bot)),
                 hands_token: Some((test_hands_token(&hands), hands)),
+                room_tool_token: None,
             };
-            renewed_tokens(metadata, &fresh)
+            renewed_tokens(metadata, &fresh, false)
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -5581,6 +5437,7 @@ mod tests {
                         Some(fields),
                         None,
                         None,
+                        None,
                     )
                     .await
             };
@@ -5613,6 +5470,7 @@ mod tests {
                     None,
                     "draft",
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -5634,6 +5492,7 @@ mod tests {
                         None,
                         None,
                         fields,
+                        None,
                         None,
                         None,
                     )
@@ -5698,6 +5557,7 @@ mod tests {
                     None,
                     "draft",
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -5714,6 +5574,7 @@ mod tests {
                     None,
                     None,
                     Some(&own),
+                    None,
                     None,
                     None,
                 )
@@ -5779,6 +5640,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
             assert!(
@@ -5786,6 +5648,38 @@ mod tests {
                 "{result:?}"
             );
             assert!(thread.log.turn("follow").await.unwrap().is_none());
+
+            // A teammate's message does not cost that turn its access either.
+            let pair = |claims: TurnClaims| Some((test_token(&claims), claims));
+            let mut room = test_claims("parent", None);
+            room.private_hosts = Some(vec![]);
+            let fresh = crate::user_input::RefreshedTokens {
+                room_tool_token: pair(room),
+                ..Default::default()
+            };
+            let result = brain
+                .submit(
+                    &root,
+                    "follow",
+                    &json!({"type":"user","message":{"content":[{"type":"text","text":"follow"}]}}),
+                    true,
+                    Some("prn_ben".into()),
+                    Some(test_token(&test_claims("follow", Some("prn_ben")))),
+                    None,
+                    None,
+                    None,
+                    Some(&json!({"teammate": true})),
+                    None,
+                    None,
+                    Some(&fresh),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ThreadError::Conflict(ref message)) if message == "no running turn to steer"),
+                "{result:?}"
+            );
+            let running = thread.log.running().await.unwrap().unwrap();
+            assert_eq!(running.token.unwrap().requester.as_deref(), Some("prn_ada"));
         });
     }
 
@@ -5806,6 +5700,7 @@ mod tests {
                         None,
                         None,
                         (!steer && id != "queued").then_some("U1"),
+                        None,
                         None,
                         None,
                         None,

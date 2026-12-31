@@ -57,7 +57,8 @@ effective_grants AS (
                 COALESCE(grant_role.foreign_id = ANY($4::text[]), false)
                 OR (g.role_id IS NULL AND g.principal_id = $1 AND primary_p.kind = 'slack_channel')
             )
-        ) AS shared_scope
+        ) AS shared_scope,
+        COALESCE(g.principal_id = $2, false) AS from_requester
     FROM candidate_grants g
     LEFT JOIN roles grant_role ON grant_role.id = g.role_id
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
@@ -99,7 +100,8 @@ credential_refs AS (
         ref.credential_id,
         g.tier AS effective_tier,
         g.priority AS effective_priority,
-        bool_and(g.shared_scope) OVER (PARTITION BY ref.kind, ref.credential_id) AS shared_scope
+        bool_and(g.shared_scope) OVER (PARTITION BY ref.kind, ref.credential_id) AS shared_scope,
+        bool_or(g.from_requester) OVER (PARTITION BY ref.kind, ref.credential_id) AS from_requester
     FROM effective_grants AS g
     CROSS JOIN LATERAL (
         VALUES
@@ -220,6 +222,7 @@ SELECT
     c.effective_tier,
     c.effective_priority,
     c.shared_scope,
+    c.from_requester,
     c.credential,
     COALESCE(s.sources, '[]'::jsonb) AS sources,
     COALESCE(r.rules, '[]'::jsonb) AS rules

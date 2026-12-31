@@ -411,28 +411,27 @@ async fn run_cell(
         .and_then(|u| reqwest::Url::parse(u).ok())
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     // Classify with the token's hosts first; only re-resolve private_hosts from
-    // Console when the cell made calls that look shared, so request-free or
-    // already-private cells avoid an extra Console round trip while mid-turn
-    // account connections still fail closed.
-    let initial_scope =
-        classify_trace_scope(&turn.claims, &response, console_host.as_deref(), None);
-    let trace_scope = if initial_scope == "shared"
-        && !response.calls.is_empty()
+    // Console when the cell made calls that look shared or that a person's
+    // access could have served, so other cells avoid an extra Console round trip
+    // while mid-turn account connections still fail closed.
+    let classify = |fresh: Option<&Result<ConsoleHosts, String>>| {
+        let console = console_host.as_deref();
+        (
+            classify_trace_scope(&turn.claims, &response, console, fresh),
+            used_personal_access(&turn.claims, &response, console, fresh),
+        )
+    };
+    let (mut trace_scope, mut personal_access) = classify(None);
+    if !response.calls.is_empty()
+        && (trace_scope == "shared" || response.calls.iter().any(can_be_personal))
         && turn.claims.requester.is_some()
         && state.console_url.is_some()
         && turn.claims.private_hosts.is_some()
     {
         let fresh_private_hosts = state.fetch_private_hosts(&egress).await;
-        classify_trace_scope(
-            &turn.claims,
-            &response,
-            console_host.as_deref(),
-            Some(&fresh_private_hosts),
-        )
-    } else {
-        initial_scope
-    };
-    cell_reply(response, preview, attached, trace_scope)
+        (trace_scope, personal_access) = classify(Some(&fresh_private_hosts));
+    }
+    cell_reply(response, preview, attached, trace_scope, personal_access)
 }
 
 fn host_matches(host: &str, pattern: &str) -> bool {
@@ -470,6 +469,14 @@ fn is_potentially_personal_tool(tool: &str) -> bool {
     PREFIXES.iter().any(|prefix| tool.starts_with(prefix))
 }
 
+/// The hosts that Console says a turn's private credentials reach.
+struct ConsoleHosts {
+    private: Vec<String>,
+    /// Those that the requester's own credentials reach. An older Console does
+    /// not say.
+    requester: Option<Vec<String>>,
+}
+
 /// Authoritative trace scope for a finished Code Mode cell: `"shared"` only
 /// when the turn token explicitly lists `private_hosts` without `"*"`, the
 /// post-cell host re-check matches (when a requester is present), and no call
@@ -480,57 +487,82 @@ fn classify_trace_scope(
     claims: &TurnClaims,
     response: &crate::engine::ExecResponse,
     console_host: Option<&str>,
-    fresh_private_hosts: Option<&Result<Vec<String>, String>>,
+    fresh: Option<&Result<ConsoleHosts, String>>,
 ) -> &'static str {
-    let Some(private_hosts) = claims.private_hosts.as_deref() else {
+    let Some(private_hosts) = known_private_hosts(claims, fresh) else {
         return "private";
     };
-    if private_hosts.iter().any(|h| h.trim() == "*") {
-        return "private";
+    let private = response.calls.iter().any(|call| {
+        is_potentially_personal_tool(&call.tool)
+            || (!private_hosts.is_empty() && (call.unfinished || call.requests.is_empty()))
+            || reached(call, private_hosts, console_host)
+    });
+    if private { "private" } else { "shared" }
+}
+
+/// Whether the cell could have used the access of the person its token names.
+/// Unlike the trace scope, this ignores what a connector is called, the room's
+/// own credentials, and calls that cannot carry that access.
+fn used_personal_access(
+    claims: &TurnClaims,
+    response: &crate::engine::ExecResponse,
+    console_host: Option<&str>,
+    fresh: Option<&Result<ConsoleHosts, String>>,
+) -> bool {
+    let mut calls = response
+        .calls
+        .iter()
+        .filter(|call| can_be_personal(call))
+        .peekable();
+    if calls.peek().is_none() {
+        return false;
     }
-    if let Some(fresh) = fresh_private_hosts {
-        match fresh {
-            Ok(hosts) if hosts.as_slice() == private_hosts => {}
-            _ => return "private",
-        }
-    }
-    for call in &response.calls {
-        if is_potentially_personal_tool(&call.tool) {
-            return "private";
-        }
-        if !private_hosts.is_empty() && (call.unfinished || call.requests.is_empty()) {
-            return "private";
-        }
-        for req in &call.requests {
-            if req.redirect_unknown {
-                return "private";
-            }
-            let urls: Vec<&str> = if req.contacted_urls.is_empty() {
-                vec![req.url.as_str()]
-            } else {
-                req.contacted_urls.iter().map(String::as_str).collect()
-            };
-            for raw_url in urls {
-                let Ok(url) = reqwest::Url::parse(raw_url) else {
-                    return "private";
-                };
-                let Some(host) = url.host_str() else {
-                    return "private";
+    let Some(private_hosts) = known_private_hosts(claims, fresh) else {
+        return true;
+    };
+    let requester_hosts = fresh
+        .and_then(|fresh| fresh.as_ref().ok()?.requester.as_deref())
+        .unwrap_or(private_hosts);
+    calls.any(|call| {
+        (!private_hosts.is_empty() && call.unfinished)
+            || reached(call, requester_hosts, console_host)
+    })
+}
+
+/// The hand's tokens name no person, and a call that sent nothing used nothing.
+fn can_be_personal(call: &crate::engine::CallRecord) -> bool {
+    !call.tool.starts_with("hand.") && (call.unfinished || !call.requests.is_empty())
+}
+
+/// The turn's private hosts, unless they are unknown or have changed since.
+fn known_private_hosts<'a>(
+    claims: &'a TurnClaims,
+    fresh: Option<&Result<ConsoleHosts, String>>,
+) -> Option<&'a [String]> {
+    let hosts = claims.private_hosts.as_deref()?;
+    let changed =
+        fresh.is_some_and(|fresh| !fresh.as_ref().is_ok_and(|fresh| fresh.private == hosts));
+    (!changed && !hosts.iter().any(|host| host.trim() == "*")).then_some(hosts)
+}
+
+/// Whether a call reached one of `hosts` or Console, or could have.
+fn reached(call: &crate::engine::CallRecord, hosts: &[String], console_host: Option<&str>) -> bool {
+    call.requests.iter().any(|req| {
+        let urls = match req.contacted_urls.as_slice() {
+            [] => std::slice::from_ref(&req.url),
+            urls => urls,
+        };
+        req.redirect_unknown
+            || urls.iter().any(|raw_url| {
+                let url = reqwest::Url::parse(raw_url).ok();
+                let Some(host) = url.as_ref().and_then(reqwest::Url::host_str) else {
+                    return true;
                 };
                 let host = host.to_ascii_lowercase();
-                if console_host.is_some_and(|ch| host == ch) {
-                    return "private";
-                }
-                if private_hosts
-                    .iter()
-                    .any(|pattern| host_matches(&host, pattern))
-                {
-                    return "private";
-                }
-            }
-        }
-    }
-    "shared"
+                console_host.is_some_and(|console| host == console)
+                    || hosts.iter().any(|pattern| host_matches(&host, pattern))
+            })
+    })
 }
 
 const TOO_LARGE: &str = "Reply attachments exceed the 24 MiB cell response budget.";
@@ -619,6 +651,7 @@ fn cell_reply(
     preview: Option<String>,
     attached: Option<Result<Vec<AttachedFile>, String>>,
     trace_scope: &'static str,
+    personal_access: bool,
 ) -> Response {
     use axum::body::HttpBody;
     #[derive(serde::Serialize)]
@@ -626,6 +659,7 @@ fn cell_reply(
         #[serde(flatten)]
         response: crate::engine::ExecResponse,
         trace_scope: &'static str,
+        personal_access: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -641,6 +675,7 @@ fn cell_reply(
     let mut reply = Reply {
         response,
         trace_scope,
+        personal_access,
         preview,
         attached,
         attach_error,
@@ -816,6 +851,7 @@ impl AppState {
                 "thread_key",
                 "execution_id",
                 "private_hosts",
+                "requester_hosts",
             ] {
                 permissions.remove(key);
             }
@@ -825,7 +861,7 @@ impl AppState {
 
     /// Uncached live lookup of `private_hosts` from Console's sandbox
     /// permissions endpoint after a cell finishes.
-    async fn fetch_private_hosts(&self, egress: &Egress) -> Result<Vec<String>, String> {
+    async fn fetch_private_hosts(&self, egress: &Egress) -> Result<ConsoleHosts, String> {
         let Some(console_url) = &self.console_url else {
             return Err("Console is not configured".to_owned());
         };
@@ -856,17 +892,16 @@ impl AppState {
             .await
             .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
         let data = permissions_data(&body)?;
-        let Some(list) = data.get("private_hosts").and_then(Value::as_array) else {
-            return Err("Console permissions omitted private_hosts".to_owned());
+        let hosts = |key: &str| -> Result<Option<Vec<String>>, String> {
+            let list = data.get(key).cloned();
+            list.map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| format!("Console {key} is not a list of hosts"))
         };
-        let mut hosts = Vec::with_capacity(list.len());
-        for item in list {
-            let Some(host) = item.as_str() else {
-                return Err("Console private_hosts contained a non-string entry".to_owned());
-            };
-            hosts.push(host.to_owned());
-        }
-        Ok(hosts)
+        Ok(ConsoleHosts {
+            private: hosts("private_hosts")?.ok_or("Console permissions omitted private_hosts")?,
+            requester: hosts("requester_hosts")?,
+        })
     }
 }
 
@@ -955,7 +990,7 @@ mod preview_tests {
             alt: None,
             data_base64: "x".repeat(MAX_RESPONSE_BYTES),
         };
-        let reply = cell_reply(response, None, Some(Ok(vec![file])), "shared");
+        let reply = cell_reply(response, None, Some(Ok(vec![file])), "shared", false);
         let bytes = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
             .await
             .unwrap();
@@ -981,7 +1016,7 @@ mod preview_tests {
         };
         // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
         let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
-        let reply = cell_reply(result, Some(preview), None, "shared");
+        let reply = cell_reply(result, Some(preview), None, "shared", false);
         let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
             .await
             .unwrap();
@@ -1037,6 +1072,13 @@ mod preview_tests {
             }
         };
         let resp = |tool: &str, urls: &[&str]| resp_with(tool, urls, false, false);
+        let fresh = |private: &[&str], requester: Option<&[&str]>| {
+            let list = |hosts: &[&str]| hosts.iter().map(|host| (*host).to_owned()).collect();
+            Ok(ConsoleHosts {
+                private: list(private),
+                requester: requester.map(list),
+            })
+        };
         // Missing or wildcard private_hosts always fail closed.
         assert_eq!(
             classify_trace_scope(
@@ -1062,7 +1104,7 @@ mod preview_tests {
                 &claims(Some(vec![])),
                 &resp("github.list", &["https://api.github.com/a"]),
                 Some("console.internal"),
-                Some(&Ok(vec![])),
+                Some(&fresh(&[], None)),
             ),
             "shared"
         );
@@ -1072,7 +1114,7 @@ mod preview_tests {
                 &claims(Some(vec![])),
                 &resp("gmail.list_drafts", &["https://gmail.googleapis.com/v1"]),
                 Some("console.internal"),
-                Some(&Ok(vec![])),
+                Some(&fresh(&[], None)),
             ),
             "private"
         );
@@ -1084,7 +1126,7 @@ mod preview_tests {
                     &["https://console.internal/api/v1/sandbox/scheduled_tasks"]
                 ),
                 Some("console.internal"),
-                Some(&Ok(vec![])),
+                Some(&fresh(&[], None)),
             ),
             "private"
         );
@@ -1096,7 +1138,7 @@ mod preview_tests {
                     &["https://console.internal/api/v1/sandbox/scheduled_tasks"]
                 ),
                 Some("console.internal"),
-                Some(&Ok(vec![])),
+                Some(&fresh(&[], None)),
             ),
             "private"
         );
@@ -1106,7 +1148,7 @@ mod preview_tests {
                 &claims(Some(vec![])),
                 &resp("fetch.get", &["https://api.example.com/v1"]),
                 Some("console.internal"),
-                Some(&Ok(vec!["gmail.googleapis.com".into()])),
+                Some(&fresh(&["gmail.googleapis.com"], None)),
             ),
             "private"
         );
@@ -1205,5 +1247,84 @@ mod preview_tests {
             classify_trace_scope(&mixed, &resp("fetch.get", &["not a url"]), None, None),
             "private"
         );
+
+        // Whoever joins the turn asks something else: was the person's own access
+        // used? The trace scope stays as it was.
+        let (drive, github) = ("https://www.googleapis.com/a", "https://api.github.com/a");
+        let gmail = "https://gmail.mtls.googleapis.com/gmail/v1";
+        let attio = "https://api.attio.com/v2";
+        let scheduled = "https://console.internal/api/v1/sandbox/scheduled_tasks";
+        let console = Some("console.internal");
+        // The room reaches Attio. Ada reaches Gmail.
+        let both = claims(Some(vec!["api.attio.com", "gmail.mtls.googleapis.com"]));
+        let hosts = ["api.attio.com", "gmail.mtls.googleapis.com"];
+        let hers = fresh(&hosts, Some(&["gmail.mtls.googleapis.com"]));
+        let nobodys = fresh(&hosts, Some(&[]));
+        let everyones = fresh(&hosts, Some(&hosts));
+        let old_console = fresh(&hosts, None);
+        let connected = fresh(&["api.attio.com"], Some(&[]));
+        let down = Err("down".to_owned());
+        for (response, fresh, personal, scope) in [
+            // The room's own credentials, unless she can use the same host herself.
+            (resp("attio.list", &[attio]), &hers, false, "private"),
+            (resp("attio.list", &[attio]), &nobodys, false, "private"),
+            (resp("attio.list", &[attio]), &everyones, true, "private"),
+            (resp("attio.list", &[attio]), &old_console, true, "private"),
+            (resp("fetch.get", &[gmail]), &hers, true, "private"),
+            (
+                resp("google_drive.search", &[drive]),
+                &hers,
+                false,
+                "private",
+            ),
+            (resp("github.list", &[github]), &hers, false, "shared"),
+            (resp("fetch.get", &[scheduled]), &hers, true, "private"),
+            // Nothing was sent, or only by the hand, whose tokens name no person.
+            (resp("custom.helper", &[]), &hers, false, "private"),
+            (resp("hand.exec", &[]), &hers, false, "private"),
+            (resp("hand.exec", &[]), &down, false, "private"),
+            (
+                resp_with("custom.helper", &[], true, false),
+                &hers,
+                true,
+                "private",
+            ),
+            (
+                resp_with("fetch.get", &[drive], false, true),
+                &hers,
+                true,
+                "private",
+            ),
+            // An account connected or removed during the turn, or no answer.
+            (
+                resp("google_drive.search", &[drive]),
+                &connected,
+                true,
+                "private",
+            ),
+            (
+                resp("google_drive.search", &[drive]),
+                &down,
+                true,
+                "private",
+            ),
+        ] {
+            let tool = &response.calls[0].tool;
+            let fresh = Some(fresh);
+            assert_eq!(
+                used_personal_access(&both, &response, console, fresh),
+                personal,
+                "{tool}"
+            );
+            assert_eq!(
+                classify_trace_scope(&both, &response, console, fresh),
+                scope,
+                "{tool}"
+            );
+        }
+        for unknown in [claims(None), claims(Some(vec!["*"]))] {
+            let sent = resp("github.list", &[github]);
+            assert!(used_personal_access(&unknown, &sent, console, None));
+        }
     }
 }

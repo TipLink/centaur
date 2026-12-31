@@ -571,17 +571,25 @@ impl TurnCaller {
         }
     }
 
-    /// Whether the person `requester` may stop a turn. `strict` callers may stop
-    /// only their own. Slack may stop any turn except one that an API client
-    /// runs for someone else.
+    /// Whether the person `requester` may stop a turn. Through an API client they
+    /// may stop only their own. A turn that names nobody, as after a teammate
+    /// joins, belongs to the client that started it. Slack may stop any turn
+    /// except one that an API client started.
     pub fn may_interrupt(
         running: Option<&str>,
         owner: Option<&Self>,
         requester: &str,
-        strict: bool,
+        client: Option<&str>,
     ) -> bool {
+        let app = match owner {
+            Some(Self::ApiClient(id)) => Some(id.as_str()),
+            _ => None,
+        };
         running == Some(requester)
-            || (!strict && (running.is_none() || !matches!(owner, Some(Self::ApiClient(_)))))
+            || match client {
+                Some(_) => running.is_none() && app == client,
+                None => app.is_none(),
+            }
     }
 }
 
@@ -659,7 +667,37 @@ pub fn empty_object() -> Value {
 mod tests {
     use std::str::FromStr;
 
-    use super::{ChatDestination, GithubThreadKind, HarnessType, ThreadKey};
+    use super::{ChatDestination, GithubThreadKind, HarnessType, ThreadKey, TurnCaller};
+
+    #[test]
+    fn a_turn_is_stopped_by_its_person_its_client_or_anyone_in_slack() {
+        let slack = TurnCaller::Slack {
+            team: "T1".into(),
+            user: "U1".into(),
+        };
+        let app = TurnCaller::ApiClient("acl_a".into());
+        // Who the turn acts for and who started it, then who may stop it: from
+        // Slack, through the client that started it, and through another one.
+        for (running, owner, [from_slack, same_client, other_client]) in [
+            (Some("prn_ada"), Some(&slack), [true, false, false]),
+            (Some("prn_ada"), Some(&app), [false, false, false]),
+            (Some("prn_ada"), None, [true, false, false]),
+            // Nobody's, as after a teammate joined.
+            (None, Some(&slack), [true, false, false]),
+            (None, Some(&app), [false, true, false]),
+            (None, None, [true, false, false]),
+        ] {
+            for (client, expected) in [
+                (None, from_slack),
+                (Some("acl_a"), same_client),
+                (Some("acl_b"), other_client),
+            ] {
+                let may = |who| TurnCaller::may_interrupt(running, owner, who, client);
+                assert_eq!(may("prn_ben"), expected, "{running:?} {owner:?} {client:?}");
+                assert_eq!(may("prn_ada"), expected || running.is_some());
+            }
+        }
+    }
 
     #[test]
     fn chat_destination_resolves_slack_keys() {

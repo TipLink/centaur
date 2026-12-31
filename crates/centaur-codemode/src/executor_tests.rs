@@ -1024,6 +1024,7 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
         .await
         .unwrap();
     assert_eq!(resp["trace_scope"], "shared", "{resp}");
+    assert_eq!(resp["personal_access"], false, "{resp}");
 
     // 2. Shared host redirecting to private.test -> MUST be private
     let resp: Value = client
@@ -1038,6 +1039,7 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
         .unwrap();
     assert_eq!(resp["ok"], true, "{resp}");
     assert_eq!(resp["trace_scope"], "private", "{resp}");
+    assert_eq!(resp["personal_access"], true, "{resp}");
 
     // 3. Unawaited in-flight call to private.test/slow -> MUST be private
     let resp: Value = client
@@ -1056,6 +1058,7 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
     assert_eq!(resp["ok"], true, "{resp}");
     assert_eq!(resp["calls"].as_array().unwrap().len(), 1, "{resp}");
     assert_eq!(resp["trace_scope"], "private", "{resp}");
+    assert_eq!(resp["personal_access"], true, "{resp}");
 
     // 4. 304 Not Modified and 308 without Location return normally and stay shared.
     let resp: Value = client
@@ -1094,7 +1097,7 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
 }
 
 #[tokio::test]
-async fn post_cell_console_lookup_runs_only_for_shared_cells_with_calls() {
+async fn post_cell_console_lookup_runs_only_for_cells_that_sent_something() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let fetch_connector = r#"
@@ -1118,9 +1121,9 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
         async move {
             if request.uri().path() == "/api/v1/sandbox/permissions" {
                 perm_hits.fetch_add(1, Ordering::SeqCst);
-                return axum::Json(
-                    json!({ "data": { "private_hosts": ["newly-connected.test"] } }),
-                )
+                return axum::Json(json!({ "data": {
+                        "private_hosts": ["newly-connected.test"], "requester_hosts": []
+                    } }))
                 .into_response();
             }
             "ok".into_response()
@@ -1198,7 +1201,7 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
     assert_eq!(resp["trace_scope"], "private", "{resp}");
     assert_eq!(perm_hits.load(Ordering::SeqCst), 2);
 
-    // 3. Already-private cell (token already names private.test) -> pays at most its own context fetch, ZERO post-cell lookup.
+    // 3. A private host is the person's or the room's, and only Console knows which. The hosts it lists have changed.
     let (priv_token, _) = signer
         .sign_with_private_hosts(&grant, Some(vec!["private.test".into()]), now)
         .unwrap();
@@ -1218,6 +1221,27 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
             .await
             .unwrap();
         assert_eq!(resp["trace_scope"], "private", "{resp}");
+        assert_eq!(resp["personal_access"], true, "{resp}");
     }
-    assert_eq!(perm_hits.load(Ordering::SeqCst), before);
+    assert_eq!(perm_hits.load(Ordering::SeqCst), before + 2);
+
+    // 4. The room's own credential: private for the trace, but nobody's personal access.
+    let (room_token, _) = signer
+        .sign_with_private_hosts(&grant, Some(vec!["newly-connected.test".into()]), now)
+        .unwrap();
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&room_token)
+        .json(&json!({
+            "cell_id": "c6",
+            "code": "return await tools.fetch.get({ url: 'http://newly-connected.test/a' });"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["trace_scope"], "private", "{resp}");
+    assert_eq!(resp["personal_access"], false, "{resp}");
 }

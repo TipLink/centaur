@@ -182,7 +182,8 @@ async fn private_credential_hosts_respects_shared_roles_no_requester_and_direct_
     //    On workflow, the direct grant must NOT fail with NULL decode — only its host + compliance are private.
     let wf_business_no_req = private_credential_hosts(&pool, workflow, None, None, &business_roles)
         .await
-        .unwrap();
+        .unwrap()
+        .all;
     assert_eq!(
         wf_business_no_req,
         vec!["api.persona.test", "private.workflow.test"]
@@ -192,20 +193,23 @@ async fn private_credential_hosts_respects_shared_roles_no_requester_and_direct_
     let wf_compliance_no_req =
         private_credential_hosts(&pool, workflow, None, None, &compliance_roles)
             .await
-            .unwrap();
+            .unwrap()
+            .all;
     assert_eq!(wf_compliance_no_req, vec!["private.workflow.test"]);
 
     // 3. On slack_channel with NO requester, general + infra + direct channel grant are all shared.
     let ch_no_req = private_credential_hosts(&pool, channel, None, None, &business_roles)
         .await
-        .unwrap();
+        .unwrap()
+        .all;
     assert!(ch_no_req.is_empty(), "expected empty, got {ch_no_req:?}");
 
     // 4. On slack_channel WITH a requester (no personal apps), still empty (general + infra shared).
     let ch_with_req =
         private_credential_hosts(&pool, channel, None, Some(requester), &business_roles)
             .await
-            .unwrap();
+            .unwrap()
+            .all;
     assert!(
         ch_with_req.is_empty(),
         "expected empty, got {ch_with_req:?}"
@@ -215,6 +219,44 @@ async fn private_credential_hosts_respects_shared_roles_no_requester_and_direct_
     let user_hosts =
         private_credential_hosts(&pool, requester, None, Some(requester), &business_roles)
             .await
-            .unwrap();
+            .unwrap()
+            .all;
     assert_eq!(user_hosts, vec!["*"]);
+
+    // 6. A role outside the shared ones is the room's. Only what the requester
+    //    connected is theirs, also on a host that the room reaches too.
+    assign_role(&pool, channel, role_comp).await;
+    for host in ["gmail.googleapis.com", "api.persona.test"] {
+        let own = insert_static_secret(&pool, &format!("own-{host}-{u}"), host, admin).await;
+        sqlx::query(
+            "WITH app AS (INSERT INTO oauth_apps (provider, slug, client_id, always_available,
+                     created_by_id, created_at, updated_at)
+                 VALUES ('google', $1, $1, true, $2, now(), now()) RETURNING id),
+             broker AS (INSERT INTO broker_credentials (token_endpoint, oauth_app_id, created_at, updated_at)
+                 SELECT 'https://example.test/token', id, now(), now() FROM app RETURNING id),
+             source AS (INSERT INTO secret_sources (static_secret_id, broker_credential_id,
+                     source_type, created_at, updated_at)
+                 SELECT $3, id, 'token_broker', now(), now() FROM broker)
+             UPDATE static_secrets SET broker_credential_id = (SELECT id FROM broker) WHERE id = $3",
+        )
+        .bind(format!("app-{host}-{u}"))
+        .bind(admin)
+        .bind(own)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before =
+            private_credential_hosts(&pool, channel, None, Some(requester), &business_roles);
+        let before = before.await.unwrap();
+        assert!(!before.requester.contains(&host.to_owned()));
+        assert!(before.all.contains(&"api.persona.test".to_owned()));
+        grant_static_secret(&pool, Some(requester), None, own, admin).await;
+        let after =
+            private_credential_hosts(&pool, channel, None, Some(requester), &business_roles);
+        assert!(after.await.unwrap().requester.contains(&host.to_owned()));
+    }
+    let nobody = private_credential_hosts(&pool, channel, None, None, &business_roles);
+    let nobody = nobody.await.unwrap();
+    assert_eq!(nobody.all, ["api.persona.test"]);
+    assert!(nobody.requester.is_empty());
 }

@@ -673,19 +673,6 @@ pub struct TurnToken {
     pub as_of: Option<String>,
 }
 
-impl TurnToken {
-    /// Whether everything the turn can use without asking someone belongs to
-    /// the room: its token names no person and lists no private host. Anything
-    /// unknown counts as private.
-    pub(crate) fn shared(&self) -> bool {
-        crate::user_input::decode_jwt_claims(&self.token).is_ok_and(|claims| {
-            claims.requester.is_none()
-                && claims.fallback_principal.is_none()
-                && claims.private_hosts.is_some_and(|hosts| hosts.is_empty())
-        })
-    }
-}
-
 /// A verified hands token and the principal it was minted for. A hand belongs
 /// to its thread and that principal; the token names no requester.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,61 +761,101 @@ pub trait Turns: Send + Sync {
     }
 }
 
+/// Whether `hit` is true for any event after `after` that contains one of
+/// `words`. A log that cannot be read counts as a hit.
+async fn any_event<H: Sql + Send + Sync + ?Sized + 'static>(
+    log: &SessionLog<H>,
+    mut after: u64,
+    words: &[&str],
+    mut hit: impl FnMut(&Value) -> bool,
+) -> bool {
+    loop {
+        let Ok(page) = log.page_bounded(after, 256, 2 * 1024 * 1024).await else {
+            return true;
+        };
+        for event in page.events {
+            let raw = event.event.get();
+            if !words.iter().any(|word| raw.contains(word)) {
+                continue;
+            }
+            let Ok(expanded) = event.expanded(log.scope()) else {
+                return true;
+            };
+            let Ok(body) = serde_json::from_str::<Value>(expanded.event.get()) else {
+                return true;
+            };
+            if hit(&body) {
+                return true;
+            }
+        }
+        if !page.has_more || page.next_cursor <= after {
+            return false;
+        }
+        after = page.next_cursor;
+    }
+}
+
+/// The tool and metadata of a finished call, by the root agent or a subagent.
+fn tool_result(body: &Value) -> Option<(&str, &Value)> {
+    let inner = if body["source"] == "subagent" {
+        &body["update"]["event"]
+    } else if body.get("event").is_some_and(Value::is_object) {
+        &body["event"]
+    } else {
+        body
+    };
+    let payload = (inner["type"] == "tool.result").then(|| &inner["payload"])?;
+    let metadata = match &payload["result"]["metadata"] {
+        Value::Null => &payload["metadata"],
+        metadata => metadata,
+    };
+    Some((payload["tool"].as_str().unwrap_or(""), metadata))
+}
+
+/// Whether a call that finished since `turn` started could have used the access
+/// of the person it acts for. Subagents log under turn ids of their own, so this
+/// goes by position in the log. Approved account calls are recorded elsewhere.
+pub(crate) async fn used_personal_access<H: Sql + Send + Sync + ?Sized + 'static>(
+    log: &SessionLog<H>,
+    turn: &str,
+) -> bool {
+    let Ok(Some(record)) = log.turn(turn).await else {
+        return true;
+    };
+    // A turn can wait in line behind another one, whose calls are not its own.
+    let mut started = false;
+    let words = ["tool.result", "\"running\""];
+    let used = any_event(log, record.first_seq, &words, |body| {
+        started |= body["type"] == "running" && body["request_id"] == turn;
+        started
+            && tool_result(body).is_some_and(|(tool, metadata)| {
+                tool == "centaur_execute" && metadata["personal_access"] != false
+            })
+    })
+    .await;
+    used || !started
+}
+
 impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
     fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async move {
-            let mut after = 0u64;
-            loop {
-                let Ok(page) = self.page_bounded(after, 256, 2 * 1024 * 1024).await else {
-                    return true;
-                };
-                for event in page.events {
-                    let raw = event.event.get();
-                    if !raw.contains("tool.result")
-                        && !raw.contains("centaur_execute")
-                        && !raw.contains(crate::account_calls::EVENT)
-                        && !raw.contains(crate::account_calls::NAME)
-                    {
-                        continue;
+        Box::pin(any_event(
+            self,
+            0,
+            &[
+                "tool.result",
+                "centaur_execute",
+                crate::account_calls::EVENT,
+                crate::account_calls::NAME,
+            ],
+            |body| {
+                body["type"] == crate::account_calls::EVENT
+                    || match tool_result(body) {
+                        Some(("centaur_execute", metadata)) => metadata["trace_scope"] != "shared",
+                        Some((tool, _)) => tool == crate::account_calls::NAME,
+                        None => false,
                     }
-                    let Ok(expanded) = event.expanded(self.scope()) else {
-                        return true;
-                    };
-                    let Ok(body) = serde_json::from_str::<Value>(expanded.event.get()) else {
-                        return true;
-                    };
-                    if body["type"] == crate::account_calls::EVENT {
-                        return true;
-                    }
-                    let inner = if body["source"] == "subagent" {
-                        &body["update"]["event"]
-                    } else if body.get("event").is_some_and(Value::is_object) {
-                        &body["event"]
-                    } else {
-                        &body
-                    };
-                    if inner["type"] == "tool.result" {
-                        let payload = &inner["payload"];
-                        let tool = payload["tool"].as_str().unwrap_or("");
-                        if tool == "centaur_execute" {
-                            let scope = payload["result"]["metadata"]["trace_scope"]
-                                .as_str()
-                                .or_else(|| payload["metadata"]["trace_scope"].as_str());
-                            if scope != Some("shared") {
-                                return true;
-                            }
-                        } else if tool == crate::account_calls::NAME {
-                            return true;
-                        }
-                    }
-                }
-                if !page.has_more || page.next_cursor <= after {
-                    break;
-                }
-                after = page.next_cursor;
-            }
-            false
-        })
+            },
+        ))
     }
 
     fn running(&self) -> RunningFuture<'_> {
@@ -1079,7 +1106,8 @@ fn is_hand_or_request_free_calls(calls: Option<&Value>) -> bool {
 }
 
 /// Stored metadata for one `centaur_execute` result: the operation allowlist
-/// plus the executor's authoritative `trace_scope` (`"shared"` or `"private"`).
+/// plus the executor's authoritative `trace_scope` (`"shared"` or `"private"`)
+/// and whether the cell could have used the access of the person it ran for.
 fn exec_metadata(body: &Value) -> Option<Value> {
     let mut meta = operation_metadata(body)?;
     let scope = match body.get("trace_scope").and_then(Value::as_str) {
@@ -1088,6 +1116,9 @@ fn exec_metadata(body: &Value) -> Option<Value> {
     };
     if let Value::Object(map) = &mut meta {
         map.insert("trace_scope".to_owned(), Value::String(scope.to_owned()));
+        // An executor that does not say counts as personal.
+        let personal = body["personal_access"] != false;
+        map.insert("personal_access".to_owned(), Value::Bool(personal));
     }
     Some(meta)
 }
@@ -1759,7 +1790,8 @@ pub(crate) mod tests {
                     {"tool":"slack.post", "ok":false, "ms":3},
                     {"tool":"demo.echo", "ok":true, "ms":0}
                 ],
-                "trace_scope": "private"
+                "trace_scope": "private",
+                "personal_access": true
             })
         );
         assert_eq!(seen.lock().unwrap()[0].2["cell_id"], "call-9");

@@ -76,7 +76,7 @@ pub use title_generator::SessionTitleGenerationError;
 use title_generator::{
     OpenAiSessionTitleGenerator, sanitize_session_title, session_title_source_from_parts,
 };
-pub use user_input::UserInputError;
+pub use user_input::{Responder, UserInputError, teammate};
 
 pub const SESSION_OUTPUT_LINE_EVENT: &str = "session.output.line";
 pub const SESSION_FIRST_TOKEN_EVENT: &str = "session.first_token";
@@ -3484,9 +3484,11 @@ impl SessionRuntime {
 
     /// The tokens a steer needs as a turn of its own, bound to its request id
     /// and already-resolved requester, and the same access signed again for
-    /// `running_id`, the turn it is meant to join. `Err` means that some access
+    /// `running_id`, the turn it is meant to join. A teammate also brings the
+    /// room's own access for that turn, which names nobody. `Err` means that some access
     /// a new turn would get could not be minted. Without a signer or a session
     /// principal no turn gets any, so the steer needs none.
+    #[allow(clippy::too_many_arguments)]
     async fn brain_steer_tokens(
         &self,
         thread_key: &ThreadKey,
@@ -3495,6 +3497,7 @@ impl SessionRuntime {
         running_id: &str,
         requester: Option<String>,
         delegated: bool,
+        teammate: bool,
     ) -> Result<BrainSteerTokens, ()> {
         // A verified person's turn never runs without that person.
         if delegated && requester.is_none() {
@@ -3545,28 +3548,27 @@ impl SessionRuntime {
                 .then(|| self.brain_hands_token(thread_key, session, id).ok_or(()))
                 .transpose()
         };
-        let running_private_hosts = match self
-            .iron_control
-            .private_credential_hosts(
-                &tool_grant.principal,
-                tool_grant.fallback_principal.as_deref(),
-                tool_grant.requester.as_deref(),
-            )
-            .await
-        {
-            Ok(hosts) => hosts,
-            Err(error) => {
-                warn!(
-                    component = COMPONENT_SESSION_RUNTIME,
-                    event = "session_brain_steer_private_hosts_failed",
-                    thread_key = %thread_key,
-                    principal_id = %tool_grant.principal,
-                    %error,
-                    "resolving private credential hosts for renewed token failed; failing closed on trace scope"
-                );
-                None
-            }
+        let private_hosts = async |grant: &TurnGrant| {
+            self.iron_control
+                .private_credential_hosts(
+                    &grant.principal,
+                    grant.fallback_principal.as_deref(),
+                    grant.requester.as_deref(),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_steer_private_hosts_failed",
+                        thread_key = %thread_key,
+                        principal_id = %grant.principal,
+                        %error,
+                        "resolving private credential hosts for renewed token failed; failing closed on trace scope"
+                    );
+                    None
+                })
         };
+        let running_private_hosts = private_hosts(&tool_grant).await;
         let for_running_tool = |grant: &TurnGrant, private_hosts: Option<Vec<String>>| {
             let grant = TurnGrant {
                 execution_id: running_id.to_owned(),
@@ -3587,11 +3589,22 @@ impl SessionRuntime {
                 .map(|(token, _)| token)
                 .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
         };
+        let room_tool = if teammate && tool_grant.requester.is_some() {
+            let grant = TurnGrant {
+                requester: None,
+                ..tool_grant.clone()
+            };
+            let hosts = private_hosts(&grant).await;
+            for_running_tool(&grant, hosts).ok()
+        } else {
+            None
+        };
         let running = json!({
             "execution_id": running_id,
             "tool_token": for_running_tool(&tool_grant, running_private_hosts)?,
             "bot_tool_token": bot.as_ref().map(|(_, grant)| for_running_bot(grant)).transpose()?,
             "hands_token": hands_token(running_id)?,
+            "room_tool_token": room_tool,
         });
         Ok(BrainSteerTokens {
             tool: Some(tool),
@@ -3649,6 +3662,9 @@ impl SessionRuntime {
         };
         let mut metadata = metadata.peekable();
         let delegated = is_delegated(metadata.peek().copied());
+        let teammate = metadata
+            .peek()
+            .is_some_and(|fields| teammate(thread_key, fields).is_some());
         let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
             return SteeringOutcome {
                 status: SteeringStatus::NotDelivered,
@@ -3703,6 +3719,9 @@ impl SessionRuntime {
             if let Some(id) = account_principal {
                 public.insert("account_approver".into(), json!({"principal": id}));
             }
+            if teammate {
+                public.insert("teammate".into(), json!(true));
+            }
             // The running turn can end or restart before it reads the steer,
             // which then runs as a turn of its own and needs its own tokens. If
             // the steer does join it, that turn needs its access renewed.
@@ -3715,6 +3734,7 @@ impl SessionRuntime {
                     &execution_id,
                     requester.clone(),
                     delegated,
+                    teammate,
                 )
                 .await
             else {
@@ -4155,7 +4175,7 @@ impl SessionRuntime {
                         running.as_deref(),
                         owner.as_ref(),
                         requester,
-                        api_client_id.is_some(),
+                        api_client_id,
                     )
                 });
             if !allowed {
@@ -13223,7 +13243,10 @@ mod adoption_tests {
                     &thread_key,
                     &execution.execution_id,
                     &request_id,
-                    "U-other",
+                    Responder {
+                        user_id: "U-other",
+                        teammate: None,
+                    },
                     &answers
                 )
                 .await,
@@ -13234,7 +13257,10 @@ mod adoption_tests {
                 &thread_key,
                 &execution.execution_id,
                 &request_id,
-                "U-requester",
+                Responder {
+                    user_id: "U-requester",
+                    teammate: None,
+                },
                 &answers,
             )
             .await
@@ -13266,7 +13292,10 @@ mod adoption_tests {
                 &thread_key,
                 &execution.execution_id,
                 &request_id,
-                "U-requester",
+                Responder {
+                    user_id: "U-requester",
+                    teammate: None,
+                },
                 &answers,
             )
             .await
@@ -15175,7 +15204,11 @@ mod adoption_tests {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, vec![]));
         let (io, _stdout, stdin) = mock_io();
         backend.push_io(io).await;
+        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let runtime = runtime_with_registrar(&store, backend, registrar.clone())
+            .with_codemode_token_signer(Some(Arc::new(signer)))
             .with_brain(Some(Arc::new(brain)));
         runtime
             .create_or_get_session(
@@ -15216,11 +15249,27 @@ mod adoption_tests {
         );
         let turn = &fake.recorded_turns()[0].body;
         assert_eq!(turn["requester"], speaker.id);
+        let mut metadata = turn["metadata"].clone();
+        let renewed = metadata["running_turn_tokens"].take();
         assert_eq!(
-            turn["metadata"],
-            json!({"principal_id":speaker.id,"slack_display_name":"Ada",
-                "slack_user_id":"U12345678","slack_team_id":team})
+            metadata,
+            json!({"principal_id":speaker.id,"slack_display_name":"Ada","teammate":true,
+                "slack_user_id":"U12345678","slack_team_id":team,"running_turn_tokens":null})
         );
+        // Her own access for the running turn, and the room's, which names nobody.
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        let [own, room] = ["tool_token", "room_tool_token"]
+            .map(|key| verifier.verify(renewed[key].as_str().unwrap()).unwrap());
+        assert_eq!(own.requester, Some(speaker.id));
+        assert_eq!((room.requester, room.private_hosts), (None, Some(vec![])));
+        assert_eq!((room.sub, room.tools), (own.sub, own.tools));
+        assert_eq!([own.execution_id, room.execution_id], ["exe_active"; 2]);
+        let mut outsider = ada.clone();
+        outsider.metadata["slack_team_id"] = json!("T0THER");
+        steer(&[outsider]).await;
+        let sent = fake.recorded_turns().pop().unwrap().body["metadata"].clone();
+        assert!(sent.get("teammate").is_none());
+        assert!(sent["running_turn_tokens"]["room_tool_token"].is_null());
         assert!(!turn.to_string().contains("private"));
         fake.set_thread_status(
             json!({"running":"exe_active","queued":[],"started_by_api_client":true}),
@@ -15236,7 +15285,7 @@ mod adoption_tests {
             steer(std::slice::from_ref(&grace)).await,
             refused("exe_active")
         );
-        assert_eq!(fake.recorded_turns().len(), 3);
+        assert_eq!(fake.recorded_turns().len(), 4);
         assert!(
             registrar
                 .resolve_requester(key.as_str(), Some(&grace.metadata), false)

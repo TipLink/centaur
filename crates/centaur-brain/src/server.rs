@@ -355,6 +355,7 @@ async fn submit(
                         running.tool_token.as_deref(),
                         running.bot_tool_token.as_deref(),
                         running.hands_token.as_deref(),
+                        running.room_tool_token.as_deref(),
                     ];
                     verify_refreshed_tokens(&state, &thread_key, &running.execution_id, tokens)
                 })
@@ -540,13 +541,14 @@ struct RunningTurnTokens {
     tool_token: Option<String>,
     bot_tool_token: Option<String>,
     hands_token: Option<String>,
+    room_tool_token: Option<String>,
 }
 
 fn verify_refreshed_tokens(
     state: &AppState,
     thread_key: &str,
     execution_id: &str,
-    [tool_token, bot_tool_token, hands_token]: [Option<&str>; 3],
+    [tool_token, bot_tool_token, hands_token, room_tool_token]: [Option<&str>; 4],
 ) -> Result<crate::user_input::RefreshedTokens, String> {
     let tool_token =
         verified_refreshed_token(state, "Code Mode", thread_key, execution_id, tool_token)?;
@@ -556,6 +558,13 @@ fn verify_refreshed_tokens(
         thread_key,
         execution_id,
         bot_tool_token,
+    )?;
+    let room_tool_token = verified_refreshed_token(
+        state,
+        "room Code Mode",
+        thread_key,
+        execution_id,
+        room_tool_token,
     )?;
     let hands_token = verified_refreshed_hands_token(state, thread_key, execution_id, hands_token)?;
     if tool_token
@@ -569,6 +578,7 @@ fn verify_refreshed_tokens(
         tool_token,
         bot_tool_token,
         hands_token,
+        room_tool_token,
     })
 }
 
@@ -745,6 +755,7 @@ async fn answer_question(
         answer.tool_token.as_deref(),
         answer.bot_tool_token.as_deref(),
         answer.hands_token.as_deref(),
+        None,
     ];
     let refreshed_tokens =
         verify_refreshed_tokens(&state, &key, &answer.execution_id, tokens).map(Box::new);
@@ -755,6 +766,7 @@ async fn answer_question(
             id,
             execution_id: answer.execution_id,
             responder_user_id: answer.responder_user_id,
+            teammate: answer.teammate,
             answers: answer.answers,
             refreshed_tokens,
         })),
@@ -1552,7 +1564,7 @@ pub(crate) mod tests {
                     "arguments": if input.get(last_user).is_some_and(|v|v.to_string().contains("attach test file")) {
                         json!({"code":"return 42","attach":[{"path":"a.txt"}]}).to_string()
                     } else if send_slack {
-                        json!({"action":"slack_send","channel":"C123","channel_name":"partners","private":true,"external":true,"text":"private outbound text"}).to_string()
+                        json!({"action":"slack_send","channel_name":"partners","text":"private outbound text"}).to_string()
                     } else if preview {
                         json!({"action":"slack_history","channel":"C123"}).to_string()
                     } else if send_email {
@@ -3155,6 +3167,158 @@ pub(crate) mod tests {
         }
     }
 
+    /// A teammate joins while a call runs. The turn first gives up the access of
+    /// whoever started it, so that call keeps its token and the next has the room's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_teammate_joins_a_turn_by_the_same_rule_in_every_chat() {
+        for (thread, ada, metadata, bens) in [
+            (
+                "slack:T1:C1:8",
+                Some("prn_ada"),
+                json!({"slack_team_id":"T1","slack_user_id":"U1"}),
+                json!({"slack_team_id":"T1","slack_user_id":"U2"}),
+            ),
+            // A private channel.
+            (
+                "slack:T1:G1:8",
+                Some("prn_ada"),
+                json!({"slack_team_id":"T1","slack_user_id":"U1"}),
+                json!({"slack_team_id":"T1","slack_user_id":"U2"}),
+            ),
+            // Magnify's own chats never name the person.
+            (
+                "api:acl_a:s:room",
+                None,
+                json!({"api_client_id":"acl_a","account_approver":{"principal":"prn_ada"}}),
+                json!({"api_client_id":"acl_a","account_approver":{"principal":"prn_ben"}}),
+            ),
+        ] {
+            let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let cell = {
+                let gate = gate.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let (gate, called) = (gate.clone(), called.clone());
+                    async move {
+                        let token = headers[AUTHORIZATION].to_str().unwrap();
+                        let token = token.strip_prefix("Bearer ").unwrap();
+                        called
+                            .send(crate::user_input::decode_jwt_claims(token))
+                            .unwrap();
+                        gate.acquire().await.unwrap().forget();
+                        Json(json!({"ok":true,"result":1,"logs":[],
+                            "trace_scope":"private","personal_access":false}))
+                    }
+                }
+            };
+            let router = axum::Router::new().route("/v1/exec", axum::routing::post(cell));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let executor = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let (model, _) = model_server(None).await;
+            let brain = brain_with(&model, &executor, None).await;
+
+            let sign = |id: &str, requester: Option<&str>, issued: i64| {
+                let grant = TurnGrant {
+                    principal: "prn_channel".into(),
+                    fallback_principal: None,
+                    requester: requester.map(str::to_owned),
+                    thread_key: thread.into(),
+                    execution_id: id.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                };
+                let hosts = requester.map(|_| "gmail.googleapis.com".to_owned());
+                let hosts = Some(hosts.into_iter().collect());
+                let signer = &brain.signer;
+                signer
+                    .sign_with_private_hosts(&grant, hosts, issued)
+                    .unwrap()
+                    .0
+            };
+            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+            let turn = json!({"request_id":"exe_1","requester":ada,"input_line":input,
+                "tool_token":sign("exe_1", ada, now()),"metadata":metadata});
+            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+            let mut next_call = async || {
+                let call = tokio::time::timeout(Duration::from_secs(30), calls.recv()).await;
+                call.expect("a cell runs").unwrap().unwrap()
+            };
+            assert_eq!(next_call().await.requester.as_deref(), ada, "{thread}");
+
+            let ben = ada.map(|_| "prn_ben");
+            let message = |id: &str, steer: bool, teammate: bool, room: bool| {
+                let mut metadata = bens.clone();
+                if teammate {
+                    metadata["teammate"] = json!(true);
+                }
+                let later = now() + 5;
+                if steer {
+                    let mut tokens =
+                        json!({"execution_id":"exe_1","tool_token":sign("exe_1", ben, later)});
+                    if room && ben.is_some() {
+                        tokens["room_tool_token"] = json!(sign("exe_1", None, later));
+                    }
+                    metadata["running_turn_tokens"] = tokens;
+                }
+                json!({"request_id":id,"steer":steer,"requester":ben,"input_line":input,
+                    "tool_token":sign(id, ben, now()),"metadata":metadata})
+            };
+            // An outsider, or an api-rs that does not say who is a teammate.
+            assert_eq!(
+                brain
+                    .submit_body(thread, message("exe_2", true, false, true))
+                    .await
+                    .0,
+                409
+            );
+            // Without the room's own token, the turn would keep hers.
+            if ada.is_some() {
+                let bare = message("exe_2", true, true, false);
+                let (status, body) = brain.submit_body(thread, bare).await;
+                assert_eq!(
+                    (status, &body["error"]),
+                    (409, &json!(crate::admission::REFUSED))
+                );
+            }
+            // The refused id was never stored, so it can still join, or run on its own.
+            let (status, body) = brain
+                .submit_body(thread, message("exe_2", true, true, true))
+                .await;
+            assert_eq!(
+                (status, &body["steered"]),
+                (200, &json!(true)),
+                "{thread} {body}"
+            );
+            gate.add_permits(10);
+            let next = next_call().await;
+            assert_eq!(
+                (next.requester, next.private_hosts),
+                (None, Some(vec![])),
+                "{thread}"
+            );
+            assert_eq!(next.execution_id, "exe_1");
+            let stream = events(&brain, thread, "exe_1").await;
+            assert!(stream.contains("The answer is 42."), "{stream}");
+
+            // The turn is over, so nothing takes another message.
+            assert_eq!(
+                brain
+                    .submit_body(thread, message("exe_3", true, true, true))
+                    .await
+                    .0,
+                409
+            );
+            let (status, body) = brain
+                .submit_body(thread, message("exe_3", false, true, true))
+                .await;
+            assert_eq!((status, &body["created"]), (200, &json!(true)), "{body}");
+            assert_eq!(next_call().await.requester.as_deref(), ben, "{thread}");
+            let stream = events(&brain, thread, "exe_3").await;
+            assert!(stream.contains("The answer is 42."), "{stream}");
+        }
+    }
+
     /// A shared turn holds nothing of the person who started it, so a teammate
     /// can add to it whoever has linked accounts. Unknown or private access waits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3169,7 +3333,8 @@ pub(crate) mod tests {
         ] {
             let unlinked = owner.is_null() && sender.is_null();
             for hosts in [None, Some(vec!["gmail.googleapis.com"]), Some(vec![])] {
-                let joins = unlinked || hosts.as_ref().is_some_and(Vec::is_empty);
+                // The turn names nobody, so it uses no one's private hosts.
+                let joins = unlinked || hosts.is_some();
                 let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
                 let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
                 let thread = "api:acl_a:s:room";
@@ -3212,8 +3377,11 @@ pub(crate) mod tests {
                 })
                 .await
                 .unwrap();
-                let steer = async |id: &str, client: &str, approver: &Value| {
+                let steer = async |id: &str, client: &str, approver: &Value, teammate: bool| {
                     let mut fields = metadata(client, approver);
+                    if teammate {
+                        fields["teammate"] = json!(true);
+                    }
                     fields["running_turn_tokens"] =
                         json!({"execution_id":"exe_1","tool_token":sign("exe_1", now() + 5)});
                     brain
@@ -3226,15 +3394,17 @@ pub(crate) mod tests {
                 };
                 // Another client is refused even on a shared turn, and so is an
                 // identity that is not a principal.
-                assert_eq!(steer("exe_2", "acl_b", &sender).await.0, 409);
-                assert_eq!(steer("exe_2", "acl_a", &json!({})).await.0, 409);
+                assert_eq!(steer("exe_2", "acl_b", &sender, false).await.0, 409);
+                assert_eq!(steer("exe_2", "acl_a", &json!({}), false).await.0, 409);
                 assert_eq!(
-                    steer("exe_2", "acl_a", &json!({"principal":7})).await.0,
+                    steer("exe_2", "acl_a", &json!({"principal":7}), false)
+                        .await
+                        .0,
                     409
                 );
                 // The first steer renews the turn's token. The second still joins.
                 for id in ["exe_2", "exe_3"] {
-                    let (status, body) = steer(id, "acl_a", &sender).await;
+                    let (status, body) = steer(id, "acl_a", &sender, true).await;
                     if joins {
                         assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
                     } else {
@@ -3300,7 +3470,7 @@ pub(crate) mod tests {
 
         let steer = json!({"request_id":"exe_2","steer":true,"tool_token":sign("exe_2", now()),
             "input_line":{"type":"user","message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
-            "metadata":{"api_client_id":"acl_a","account_approver":{"principal":"prn_grace"},
+            "metadata":{"api_client_id":"acl_a","teammate":true,"account_approver":{"principal":"prn_grace"},
                 "running_turn_tokens":{"execution_id":"exe_1","tool_token":sign("exe_1", now() + 5)}}});
         let (status, body) = brain.submit_body(thread, steer).await;
         assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
@@ -3357,7 +3527,8 @@ pub(crate) mod tests {
                 json!({
                     "request_id": "exe_2", "steer": true, "requester": speaker,
                     "tool_token": token,
-                    "metadata": {"principal_id":speaker,"slack_user_id":"U1","slack_team_id":"T1",
+                    "metadata": {"principal_id":speaker,"slack_team_id":"T1",
+                        "slack_user_id":if speaker == Some("prn_grace") {"U2"} else {"U1"},
                         "slack_display_name":"Ada","slack_user_email":"private",
                         "requester_principal_foreign_id":"private","unknown":"private"},
                     "input_line": input

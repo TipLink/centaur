@@ -305,7 +305,8 @@ fn requester_plan(thread_key: &str, metadata: &Value) -> Option<RequesterPlan> {
     .map(RequesterPlan::UpsertDerived)
 }
 
-fn eligible_slack_requester_team(metadata: &Value) -> Option<&str> {
+/// The team of a Slack person whom ingress verified as one of our own.
+pub fn eligible_slack_requester_team(metadata: &Value) -> Option<&str> {
     let requester_team = metadata
         .get("slack_team_id")
         .and_then(Value::as_str)

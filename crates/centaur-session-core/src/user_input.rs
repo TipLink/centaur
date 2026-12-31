@@ -53,6 +53,13 @@ pub struct SessionUserInputRequest {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answers: Option<UserInputAnswers>,
+    /// Any teammate in the chat may read and answer it now. Worked out for
+    /// each read, so nothing stores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_to_teammates: bool,
+    /// The name of the teammate who answered in place of the requester.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
 }
 
 pub fn validate_user_input_questions(questions: &[UserInputQuestion]) -> Result<(), String> {

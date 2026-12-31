@@ -155,6 +155,19 @@ impl ApiClientContext {
         self.user.as_ref()
     }
 
+    /// The fields of a message that `user` would send through this client.
+    pub(crate) fn metadata_of(
+        &self,
+        user: &DelegatedUser,
+        channel: Option<&ChannelPrincipal>,
+    ) -> Value {
+        let client = Self {
+            user: Some(user.clone()),
+            ..self.clone()
+        };
+        client.metadata(channel, None)
+    }
+
     /// Bind the request to the person its assertion names, if this client
     /// delegates. Fails closed on any doubt about who that is.
     pub(crate) async fn verify_user(

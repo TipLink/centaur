@@ -198,13 +198,94 @@ async fn invoke(client: &Client, op: &Value) -> Option<Value> {
     slack_call(client, op, "https://slack.com/api/").await
 }
 
+/// Find the approved channel with the owner's own access. An error is the
+/// reason that nothing was posted.
+async fn destination(client: &Client, op: &Value, api: &str) -> Result<Value, &'static str> {
+    const UNAVAILABLE: &str = "unavailable";
+    let named = |c: &Value| c["name"] == op["channel_name"];
+    let allowed = |c: &Value| eligible_channel(c) && c["is_archived"] == false;
+    let channel = if let Some(id) = op["payload"]["channel"].as_str() {
+        let url = format!("{api}conversations.info?channel={id}");
+        let mut info = read(client.get(url)).await.ok_or(UNAVAILABLE)?;
+        let missing = info["error"] == "channel_not_found";
+        if info["ok"] != true && !missing {
+            return Err(UNAVAILABLE);
+        }
+        let channel = info["channel"].take();
+        if missing || channel["id"] != id || !named(&channel) {
+            return Err("not_found");
+        }
+        if !allowed(&channel) {
+            return Err("not_allowed");
+        }
+        channel
+    } else {
+        // Slack accepts a limit below 1000. Read every page, because a second
+        // channel with this name makes the approved one unclear.
+        let mut list = json!({"url":"https://slack.com/api/conversations.list","query":{
+            "types":"public_channel,private_channel","exclude_archived":"true","limit":"999"}});
+        let mut found = None;
+        let mut absent = "not_found";
+        loop {
+            let url = slack_url(&list, api).ok_or(UNAVAILABLE)?;
+            let page = read(client.get(url)).await.ok_or(UNAVAILABLE)?;
+            let rows = page["channels"].as_array().filter(|_| page["ok"] == true);
+            for c in rows.ok_or(UNAVAILABLE)? {
+                if named(c) && !allowed(c) {
+                    absent = "not_allowed";
+                } else if named(c) && found.replace(c.clone()).is_some() {
+                    return Err("ambiguous");
+                }
+            }
+            match page["response_metadata"]["next_cursor"].as_str() {
+                Some(next) if !next.is_empty() => list["query"]["cursor"] = json!(next),
+                _ => break found.ok_or(absent)?,
+            }
+        }
+    };
+    if channel["is_ext_shared"] == true && op["external"] != true {
+        return Err("external");
+    }
+    Ok(channel["id"].clone())
+}
+
+/// Post the approved message once. `None` means that it may have been sent.
+async fn slack_send(client: &Client, op: &Value, api: &str) -> Option<Value> {
+    let channel = match destination(client, op, api).await {
+        Ok(channel) => channel,
+        Err(reason) => return Some(json!({"sent":false,"reason":reason})),
+    };
+    let mut payload = op["payload"].clone();
+    payload["channel"] = channel.clone();
+    let post = client.post(format!("{api}chat.postMessage"));
+    let sent = read(post.json(&payload)).await?;
+    // With these errors Slack posted nothing. Any other failure stays uncertain.
+    let refused = match sent["error"].as_str().filter(|_| sent["ok"] == false) {
+        Some("channel_not_found") => Some("not_found"),
+        Some("not_in_channel" | "is_archived" | "restricted_action") => Some("not_allowed"),
+        Some("msg_too_long") => Some("too_long"),
+        Some("ratelimited") => Some("unavailable"),
+        _ => None,
+    };
+    if let Some(reason) = refused {
+        return Some(json!({"sent":false,"reason":reason}));
+    }
+    if sent["ok"] != true
+        || sent["channel"] != channel
+        || sent["message"]["user"] != op["account"]["user"]
+    {
+        return None;
+    }
+    Some(json!({"sent":true,"ts":sent["ts"].as_str()?}))
+}
+
 async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
+    if op["method"] == "POST" {
+        return slack_send(client, op, api).await;
+    }
     // The typed adapter accepts only channel identifiers made of ASCII
     // letters and digits. A C prefix alone does not establish public access.
-    let sending = op["method"] == "POST";
-    let channel = if sending {
-        op["payload"]["channel"].as_str()?
-    } else if let Some(id) = op["query"]["channel"].as_str() {
+    let channel = if let Some(id) = op["query"]["channel"].as_str() {
         id
     } else {
         let result = read(client.get(slack_url(op, api)?)).await?;
@@ -223,29 +304,6 @@ async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
     let meta = &info["channel"];
     if info["ok"] != true || !eligible_channel(meta) || meta["id"] != channel {
         return None;
-    }
-    if sending {
-        // A rename or a change in the audience invalidates the displayed confirmation.
-        if meta["name"] != op["channel_name"]
-            || meta["is_ext_shared"] != op["external"]
-            || meta["is_private"] != op["private"]
-            || meta["is_archived"] != false
-        {
-            return None;
-        }
-        let sent = read(
-            client
-                .post(format!("{api}chat.postMessage"))
-                .json(&op["payload"]),
-        )
-        .await?;
-        if sent["ok"] != true
-            || sent["channel"] != channel
-            || sent["message"]["user"] != op["account"]["user"]
-        {
-            return None;
-        }
-        return Some(json!({"sent":true,"ts":sent["ts"].as_str()?}));
     }
     let history = read(client.get(slack_url(op, api)?)).await?;
     if history["ok"] != true {
@@ -337,81 +395,247 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn one_message_only_after_rechecking_channel_membership_and_audience() {
+    fn send(channel: Option<&str>, external: bool) -> Operation {
+        let action = json!({"action":"slack_send","channel":channel,"channel_name":"release",
+            "external":external,"text":"Hello <everyone>"});
+        Operation::slack("T1", "U1", serde_json::from_value(action).unwrap()).unwrap()
+    }
+
+    /// Answer one send from fake channels, and return its result with every
+    /// lookup and post it made. `pages` are the pages of the channel list.
+    async fn deliver(
+        op: &Operation,
+        info: Value,
+        pages: Vec<Value>,
+        posted: (StatusCode, Value),
+    ) -> (Option<Value>, Vec<String>, Vec<Value>) {
         use axum::{
             Router,
             routing::{get, post},
         };
-        use centaur_codemode_protocol::account::Action;
-        let client = Client::builder().no_proxy().build().unwrap();
-        let (posts, mut received) = tokio::sync::mpsc::unbounded_channel();
-        for (field, value) in [
-            ("is_private", json!(true)),
-            ("is_archived", json!(true)),
-            ("is_member", json!(false)),
-            ("id", json!("C456")),
-            ("name", json!("changed")),
-            ("is_pending_ext_shared", json!(true)),
-            ("is_ext_shared", json!(true)),
-            ("is_ext_shared", json!(false)),
-            ("private_connect", json!(true)),
-            ("ok", json!(false)),
-            ("ok", json!(true)),
-        ] {
-            let mut current = channel(true);
-            current[field] = value;
-            let external = current["is_ext_shared"] == true;
-            current["is_shared"] = json!(external);
-            let expected_external = if field == "is_ext_shared" {
-                !external
-            } else {
-                true
-            };
-            let private = field == "private_connect";
-            if private {
-                current["is_private"] = json!(true);
-            }
-            let accepted = field == "ok" || private;
-            let success = private || (accepted && current["ok"] == true);
-            let posts = posts.clone();
-            let app=Router::new()
-                .route("/conversations.info",get(move |uri: axum::http::Uri| async move {
-                    assert_eq!(uri.query(),Some("channel=C123"));
-                    Json(json!({"ok":true,"channel":current}))
-                }))
-                .route("/chat.postMessage",post(move |Json(body): Json<Value>| async move {
-                    posts.send(body).unwrap();
-                    Json(json!({"ok":success,"channel":"C123","ts":"123.456","message":{"user":"U1","text":"not returned"}}))
-                }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let local = format!("http://{}/", listener.local_addr().unwrap());
-            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let op = Operation::slack(
-                "T1",
-                "U1",
-                Action::SlackSend {
-                    channel: "C123".into(),
-                    channel_name: "release".into(),
-                    external: expected_external,
-                    private,
-                    text: "Hello <everyone>".into(),
-                    thread_ts: None,
-                },
+        use std::sync::{Arc, Mutex};
+        let lookups = Arc::new(Mutex::new(Vec::new()));
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let (seen, listed, received) = (lookups.clone(), lookups.clone(), posts.clone());
+        let app = Router::new()
+            .route(
+                "/conversations.info",
+                get(move |uri: axum::http::Uri| async move {
+                    seen.lock().unwrap().push(uri.to_string());
+                    Json(info)
+                }),
             )
-            .unwrap();
-            let result = slack_call(&client, op.value(), &local).await;
-            task.abort();
-            if success {
-                assert_eq!(result, Some(json!({"sent":true,"ts":"123.456"})));
+            .route(
+                "/conversations.list",
+                get(move |uri: axum::http::Uri| async move {
+                    let mut listed = listed.lock().unwrap();
+                    listed.push(uri.to_string());
+                    Json(pages[listed.len() - 1].clone())
+                }),
+            )
+            .route(
+                "/chat.postMessage",
+                post(move |Json(body): Json<Value>| async move {
+                    received.lock().unwrap().push(body);
+                    (posted.0, Json(posted.1))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = slack_call(&client, op.value(), &local).await;
+        task.abort();
+        let (lookups, posts) = (lookups.lock().unwrap(), posts.lock().unwrap());
+        (result, lookups.clone(), posts.clone())
+    }
+
+    fn receipt() -> (StatusCode, Value) {
+        let body = json!({"ok":true,"channel":"C123","ts":"123.456","message":{"user":"U1","text":"not returned"}});
+        (StatusCode::OK, body)
+    }
+
+    fn refusal(reason: &str) -> Option<Value> {
+        Some(json!({"sent":false,"reason":reason}))
+    }
+
+    #[tokio::test]
+    async fn a_known_channel_is_checked_before_one_post() {
+        let page = |c: Value| json!({"ok":true,"channel":c});
+        for (field, value, reason) in [
+            ("is_member", json!(true), None),
+            ("private_connect", json!(true), None),
+            ("name", json!("changed"), Some("not_found")),
+            ("id", json!("C456"), Some("not_found")),
+            ("is_private", json!(true), Some("not_allowed")),
+            ("is_archived", json!(true), Some("not_allowed")),
+            ("is_member", json!(false), Some("not_allowed")),
+            ("is_pending_ext_shared", json!(true), Some("not_allowed")),
+        ] {
+            let mut current = channel(field == "private_connect");
+            if field == "private_connect" {
+                current["is_private"] = json!(true);
             } else {
-                assert!(result.is_none(), "{field}");
+                current[field] = value;
             }
-            if accepted {
-                assert_eq!(received.try_recv().unwrap(), op.value()["payload"]);
+            let op = send(Some("C123"), field == "private_connect");
+            let (result, lookups, posts) = deliver(&op, page(current), vec![], receipt()).await;
+            assert_eq!(lookups, ["/conversations.info?channel=C123"]);
+            if let Some(reason) = reason {
+                assert_eq!(result, refusal(reason), "{field}");
+                assert!(posts.is_empty(), "{field}");
+            } else {
+                assert_eq!(result, Some(json!({"sent":true,"ts":"123.456"})));
+                assert_eq!(posts, [op.value()["payload"].clone()]);
             }
-            assert!(received.try_recv().is_err(), "{field}");
         }
+        for (info, reason) in [
+            (page(channel(true)), "external"),
+            (json!({"ok":false,"error":"channel_not_found"}), "not_found"),
+            (json!({"ok":false,"error":"ratelimited"}), "unavailable"),
+        ] {
+            let (result, _, posts) =
+                deliver(&send(Some("C123"), false), info, vec![], receipt()).await;
+            assert_eq!(result, refusal(reason));
+            assert!(posts.is_empty(), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_finds_exactly_one_channel_across_every_page() {
+        let named = |id: &str, name: &str, external: bool| {
+            let mut c = channel(external);
+            c["id"] = json!(id);
+            c["name"] = json!(name);
+            c
+        };
+        let page = |channels: Vec<Value>, next: &str| json!({"ok":true,"channels":channels,"response_metadata":{"next_cursor":next}});
+        let other = || named("C1", "release-notes", false);
+        let release = || named("C123", "release", false);
+        let mut unjoined = named("C2", "release", false);
+        unjoined["is_member"] = json!(false);
+        let first = "/conversations.list?exclude_archived=true&limit=999&types=public_channel%2Cprivate_channel";
+        for (pages, external, reason) in [
+            (vec![page(vec![other(), release()], "")], false, None),
+            (
+                vec![
+                    page(vec![other(), unjoined.clone()], "a+/="),
+                    page(vec![release()], ""),
+                ],
+                false,
+                None,
+            ),
+            (
+                vec![page(vec![named("C123", "release", true)], "")],
+                true,
+                None,
+            ),
+            (
+                vec![page(vec![other(), unjoined], "")],
+                false,
+                Some("not_allowed"),
+            ),
+            (vec![page(vec![other()], "")], false, Some("not_found")),
+            (
+                vec![
+                    page(vec![release()], "next"),
+                    page(vec![named("C9", "release", true)], ""),
+                ],
+                true,
+                Some("ambiguous"),
+            ),
+            (
+                vec![page(vec![named("C123", "release", true)], "")],
+                false,
+                Some("external"),
+            ),
+            (
+                vec![
+                    page(vec![release()], "next"),
+                    json!({"ok":false,"error":"ratelimited"}),
+                ],
+                false,
+                Some("unavailable"),
+            ),
+        ] {
+            let count = pages.len();
+            let op = send(None, external);
+            let (result, lookups, posts) = deliver(&op, Value::Null, pages, receipt()).await;
+            assert_eq!(lookups.len(), count);
+            assert_eq!(lookups[0], first);
+            if let Some(reason) = reason {
+                assert_eq!(result, refusal(reason));
+                assert!(posts.is_empty(), "{reason}");
+            } else {
+                assert_eq!(result, Some(json!({"sent":true,"ts":"123.456"})));
+                let mut payload = op.value()["payload"].clone();
+                payload["channel"] = json!("C123");
+                assert_eq!(posts, [payload]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_post_starts_is_uncertain_and_never_repeated() {
+        let info = json!({"ok":true,"channel":channel(false)});
+        let mut other_user = receipt();
+        other_user.1["message"]["user"] = json!("U2");
+        for posted in [
+            (StatusCode::BAD_GATEWAY, json!({})),
+            (StatusCode::OK, json!({"ok":false,"error":"internal_error"})),
+            other_user,
+        ] {
+            let op = send(Some("C123"), false);
+            let (result, _, posts) = deliver(&op, info.clone(), vec![], posted).await;
+            assert!(result.is_none());
+            assert_eq!(posts.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_definite_slack_refusal_of_the_post_is_not_uncertain() {
+        let info = json!({"ok":true,"channel":channel(false)});
+        for (error, reason) in [
+            ("channel_not_found", "not_found"),
+            ("not_in_channel", "not_allowed"),
+            ("is_archived", "not_allowed"),
+            ("restricted_action", "not_allowed"),
+            ("msg_too_long", "too_long"),
+            ("ratelimited", "unavailable"),
+        ] {
+            let posted = (StatusCode::OK, json!({"ok":false,"error":error}));
+            let op = send(Some("C123"), false);
+            let (result, _, posts) = deliver(&op, info.clone(), vec![], posted).await;
+            assert_eq!(result, refusal(reason), "{error}");
+            assert_eq!(posts.len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_approval_covers_only_its_own_channel() {
+        let grant = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","send":true});
+        let raw = |channel: &str| {
+            let action = json!({"action":"slack_send","channel":channel,"channel_name":"release","text":"Hello"});
+            let action = serde_json::from_value(action).unwrap();
+            Operation::propose(&grant, action)
+                .unwrap()
+                .value()
+                .to_string()
+        };
+        let mut claims = ApprovedCall {
+            iss: String::new(),
+            aud: String::new(),
+            sub: "approval:one".into(),
+            thread_key: String::new(),
+            owner: String::new(),
+            binding: "bound".into(),
+            payload_hash: String::new(),
+            iat: 0,
+            exp: 0,
+        };
+        claims.payload_hash = hex::encode(Sha256::digest(format!("one{}", raw("C123"))));
+        assert!(authorized(&claims, &raw("C123")).is_some());
+        assert!(authorized(&claims, &raw("C456")).is_none());
     }
 
     #[test]

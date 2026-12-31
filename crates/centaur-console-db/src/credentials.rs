@@ -64,6 +64,15 @@ pub async fn load_credentials(
         .collect()
 }
 
+/// Hosts that a turn reaches with more than the shared roles' credentials.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PrivateHosts {
+    pub all: Vec<String>,
+    /// Those that the requester's own credentials reach. The same host can also
+    /// be reached with the room's.
+    pub requester: Vec<String>,
+}
+
 /// Normalized lowercase hosts covered by credentials on this turn outside
 /// `shared_roles` (e.g. a requester's personal OAuth app, a privileged role
 /// outside `shared_roles`, or a personal `user` principal).
@@ -75,17 +84,21 @@ pub async fn private_credential_hosts(
     fallback_principal_id: Option<i64>,
     requester_id: Option<i64>,
     shared_roles: &[String],
-) -> Result<Vec<String>> {
+) -> Result<PrivateHosts> {
+    let unknown = || PrivateHosts {
+        all: vec!["*".to_owned()],
+        requester: vec!["*".to_owned()],
+    };
     let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
     if fallback_principal_id.is_some() {
-        return Ok(vec!["*".to_owned()]);
+        return Ok(unknown());
     }
     let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = $1")
         .bind(principal_id)
         .fetch_optional(pool)
         .await?;
     if !matches!(kind.as_deref(), Some(k) if k != "user") {
-        return Ok(vec!["*".to_owned()]);
+        return Ok(unknown());
     }
     let rows = sqlx::query(CREDENTIALS_SQL)
         .bind(principal_id)
@@ -94,7 +107,7 @@ pub async fn private_credential_hosts(
         .bind(shared_roles)
         .fetch_all(pool)
         .await?;
-    let mut hosts = BTreeSet::new();
+    let (mut all, mut requester) = (BTreeSet::new(), BTreeSet::new());
     for row in rows {
         let shared: bool = row.try_get("shared_scope")?;
         if shared {
@@ -105,28 +118,33 @@ pub async fn private_credential_hosts(
         let kind = CredentialKind::parse(&kind_name).ok_or_else(|| {
             Error::InvalidData(format!("credential {id} has unknown kind {kind_name:?}"))
         })?;
-        if kind == CredentialKind::PgDsn {
-            return Ok(vec!["*".to_owned()]);
-        }
         let rules: Vec<RequestRule> = deserialize_json(id, "rules", row.try_get("rules")?)?;
-        if rules.is_empty() {
-            return Ok(vec!["*".to_owned()]);
+        let hosts: Option<BTreeSet<String>> = rules
+            .iter()
+            .map(|rule| {
+                let host = rule.host.as_deref()?.trim().to_ascii_lowercase();
+                (!host.is_empty() && host != "*").then_some(host)
+            })
+            .collect();
+        // Without a host on every rule it can reach anything.
+        let hosts = hosts
+            .filter(|hosts| kind != CredentialKind::PgDsn && !hosts.is_empty())
+            .unwrap_or_else(|| BTreeSet::from(["*".to_owned()]));
+        if row.try_get("from_requester")? {
+            requester.extend(hosts.iter().cloned());
         }
-        for rule in rules {
-            match rule
-                .host
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-            {
-                Some(host) if host != "*" => {
-                    hosts.insert(host.to_ascii_lowercase());
-                }
-                _ => return Ok(vec!["*".to_owned()]),
-            }
-        }
+        all.extend(hosts);
     }
-    Ok(hosts.into_iter().collect())
+    let list = |hosts: BTreeSet<String>| {
+        if hosts.contains("*") {
+            return vec!["*".to_owned()];
+        }
+        hosts.into_iter().collect()
+    };
+    Ok(PrivateHosts {
+        all: list(all),
+        requester: list(requester),
+    })
 }
 
 pub async fn slack_channels(

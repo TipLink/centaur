@@ -389,12 +389,14 @@ impl BrainClient {
         self.user_input_request(key, self.control.get(url)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn answer_user_input(
         &self,
         key: &ThreadKey,
         id: &str,
         execution_id: &str,
         responder_user_id: &str,
+        teammate: Option<&str>,
         answers: &UserInputAnswers,
         tokens: RefreshedAnswerTokens<'_>,
     ) -> Result<SessionUserInputRequest, BrainError> {
@@ -405,6 +407,7 @@ impl BrainClient {
         let request = self.control.post(url).json(&AnswerUserInputBody {
             execution_id,
             responder_user_id,
+            teammate,
             answers,
             tool_token: tokens.tool_token,
             bot_tool_token: tokens.bot_tool_token,
@@ -568,6 +571,8 @@ pub(super) struct RefreshedAnswerTokens<'a> {
 struct AnswerUserInputBody<'a> {
     execution_id: &'a str,
     responder_user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teammate: Option<&'a str>,
     answers: &'a UserInputAnswers,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_token: Option<&'a str>,
