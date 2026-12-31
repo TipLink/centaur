@@ -33,10 +33,14 @@ use crate::codemode;
 
 pub const GENERATE: &str = "centaur_generate_image";
 /// Maximum data-URL length for Claude `preview_image` tool outputs (~225 KiB
-/// raw JPEG). Keeps dense 150-dpi document pages legible while staying well
-/// below both Nanocode's base64 token-estimate compaction threshold and the
-/// Bedrock gateway's 3,932,160-byte image limit.
+/// raw JPEG, ~77k estimated tokens in Nanocode's base64 heuristic). Keeps
+/// dense 150-dpi document pages legible and stays under the Bedrock gateway's
+/// 3,932,160-byte image limit, while staying below Nanocode's 167k compaction
+/// threshold for one preview per response up to ~90k tokens of context.
 pub const CLAUDE_PREVIEW_MAX_DATA_URL_BYTES: usize = 300 * 1024;
+/// Maximum edge length Nanocode's Claude backend resizes images to before
+/// sending them.
+const CLAUDE_PREVIEW_MAX_DIMENSION: u32 = 1568;
 const BASE: &str = "https://chatgpt.com/backend-api/codex";
 const PNG: &str = "data:image/png;base64,";
 
@@ -56,7 +60,13 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-pub fn extend(spec: &mut ToolSpec, generated_images: bool, preview_images: bool, files: bool) {
+pub fn extend(
+    spec: &mut ToolSpec,
+    generated_images: bool,
+    preview_images: bool,
+    single_preview_per_response: bool,
+    files: bool,
+) {
     if spec.name == EXECUTE {
         let props = &mut spec.input_schema["properties"];
         if files {
@@ -70,8 +80,13 @@ pub fn extend(spec: &mut ToolSpec, generated_images: bool, preview_images: bool,
                 "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
         }
         if preview_images {
+            let description = if single_preview_per_response {
+                "Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it. Preview one image per response; wait for it before the next."
+            } else {
+                "Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."
+            };
             props["preview_image"] = json!({"type":"string","minLength":1,
-                "description":"Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."});
+                "description":description});
         }
     }
 }
@@ -299,6 +314,53 @@ async fn checked_image(
     require_png: bool,
     max_data_url_bytes: Option<usize>,
 ) -> Option<String> {
+    if let Some(max_bytes) = max_data_url_bytes {
+        let encoded = nanocode_executor::spawn_blocking(move || {
+            let bytes = STANDARD.decode(&encoded).ok()?;
+            let mime = nanocode_image::guess_format(&bytes)?.mime_type();
+            (matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            ) && (!require_png || mime == "image/png"))
+                .then_some(encoded)
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let (prepared_b64, prepared_mime) =
+            nanocode_image::prepare_base64_images(vec![encoded], CLAUDE_PREVIEW_MAX_DIMENSION)
+                .await
+                .into_iter()
+                .next()?
+                .ok()?;
+        return nanocode_executor::spawn_blocking(move || {
+            let url = format!("data:{prepared_mime};base64,{prepared_b64}");
+            let final_url = if url.len() > max_bytes {
+                nanocode_image::fit_data_url(&url, max_bytes).ok()?
+            } else {
+                url
+            };
+            if let Some((_, b64)) = final_url.split_once(";base64,")
+                && let Ok(final_bytes) = STANDARD.decode(b64)
+                && let Some(final_fmt) = nanocode_image::guess_format(&final_bytes)
+                && let Ok(decoder) = nanocode_image::Decoder::new(
+                    &final_bytes,
+                    final_fmt,
+                    nanocode_image::Limits {
+                        alloc_bytes_max: nanocode_image::DEFAULT_ALLOC_BYTES_MAX,
+                        dimension_max: None,
+                    },
+                )
+            {
+                let (w, h) = decoder.dimensions();
+                nanocode_image::remember(&final_bytes, w, h);
+            }
+            Some(final_url)
+        })
+        .await
+        .ok()
+        .flatten();
+    }
     nanocode_executor::spawn_blocking(move || {
         let bytes = STANDARD.decode(&encoded).ok()?;
         let format = nanocode_image::guess_format(&bytes)?;
@@ -321,34 +383,8 @@ async fn checked_image(
         .and_then(nanocode_image::Decoder::decode)
         .ok()?
         .image;
-        let url = format!("data:{mime};base64,{encoded}");
-        if let Some(max_bytes) = max_data_url_bytes
-            && url.len() > max_bytes
-        {
-            let fitted = nanocode_image::fit_data_url(&url, max_bytes).ok()?;
-            if let Some(fitted_b64) = fitted.strip_prefix("data:image/jpeg;base64,")
-                && let Ok(fitted_bytes) = STANDARD.decode(fitted_b64)
-                && let Some(fitted_fmt) = nanocode_image::guess_format(&fitted_bytes)
-                && let Ok(decoded) = nanocode_image::Decoder::new(
-                    &fitted_bytes,
-                    fitted_fmt,
-                    nanocode_image::Limits {
-                        alloc_bytes_max: nanocode_image::DEFAULT_ALLOC_BYTES_MAX,
-                        dimension_max: None,
-                    },
-                )
-                .and_then(nanocode_image::Decoder::decode)
-            {
-                nanocode_image::remember(
-                    &fitted_bytes,
-                    decoded.image.width(),
-                    decoded.image.height(),
-                );
-            }
-            return Some(fitted);
-        }
         nanocode_image::remember(&bytes, image.width(), image.height());
-        Some(url)
+        Some(format!("data:{mime};base64,{encoded}"))
     })
     .await
     .ok()
@@ -646,11 +682,26 @@ mod tests {
     #[tokio::test]
     async fn claude_preview_exposes_preview_without_generation_and_returns_image() {
         let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
-        extend(&mut spec, false, true, false);
+        extend(&mut spec, false, true, true, false);
         let props = &spec.input_schema["properties"];
         assert!(props.get("preview_image").is_some());
+        assert!(
+            props["preview_image"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Preview one image per response; wait for it before the next.")
+        );
         assert!(props.get("generated_image").is_none());
         assert!(props.get("attach").is_none());
+
+        let mut astra_spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
+        extend(&mut astra_spec, true, true, false, false);
+        assert!(
+            !astra_spec.input_schema["properties"]["preview_image"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Preview one image per response")
+        );
 
         let result = preview(
             "cell ok".into(),

@@ -881,7 +881,13 @@ impl CentaurTool {
             self.preview_images = preview_images;
             self.preview_max_data_url_bytes = preview_max_data_url_bytes;
             self.root_session = files.then(|| session.to_owned());
-            crate::images::extend(&mut self.spec, generated_images, preview_images, files);
+            crate::images::extend(
+                &mut self.spec,
+                generated_images,
+                preview_images,
+                preview_max_data_url_bytes.is_some(),
+                files,
+            );
         }
     }
 
@@ -2160,6 +2166,46 @@ pub(crate) mod tests {
         ));
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(seen.lock().unwrap()[0].2["preview_image"], "page-1.png");
+
+        // When preview_images is disabled (e.g. non-workflow threads under
+        // COMPLIANCE_ZDR_ENCLAVE), preview_image is omitted from the schema
+        // and refused before contacting the executor.
+        let mut disabled = cm
+            .tools(
+                "api:magnify-compliance:case:case_1",
+                &turns,
+                None,
+                None,
+                false,
+                None,
+            )
+            .into_iter()
+            .find(|tool| tool.kind() == Kind::Execute)
+            .unwrap();
+        disabled.enable_files("sess-chat", false, false, None, false);
+        assert!(
+            disabled.spec.input_schema["properties"]
+                .get("preview_image")
+                .is_none()
+        );
+        let denied = disabled
+            .execute(
+                ToolInput::Function(
+                    serde_json::value::to_raw_value(
+                        &json!({"code": "return 'nope'", "preview_image": "page-1.png"}),
+                    )
+                    .unwrap(),
+                ),
+                ToolContext::new("claude", "sess-chat", "call-denied", &[], usize::MAX),
+            )
+            .await
+            .unwrap();
+        assert!(!denied.success);
+        assert!(matches!(
+            denied.output,
+            nanocode::tool_contract::ToolOutputBody::Text(ref t) if t == UNAVAILABLE
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

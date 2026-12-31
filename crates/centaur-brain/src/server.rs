@@ -4232,6 +4232,12 @@ pub(crate) mod tests {
                     .expect("centaur_execute tool");
                 let props = &execute["input_schema"]["properties"];
                 assert!(props.get("preview_image").is_some());
+                assert!(
+                    props["preview_image"]["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("Preview one image per response; wait for it before the next.")
+                );
                 assert!(props.get("generated_image").is_none());
             }
 
@@ -4390,251 +4396,12 @@ pub(crate) mod tests {
         assert!(stats.max_request_bytes.load(Ordering::SeqCst) <= GATEWAY_REQUEST_MAX_BYTES);
     }
 
-    /// With `COMPLIANCE_ZDR_ENCLAVE` enabled, Claude `preview_image` stays
-    /// available on `wf:` threads (e.g. document reviews) while case chats and
-    /// other non-workflow threads omit `preview_image` from the tool schema and
-    /// refuse it with `UNAVAILABLE` if invoked anyway.
+    /// Both a large (>1 MiB) PNG and a small (<300 KiB) 1-bit high-resolution
+    /// scan PNG that expands inside `nanocode_image::prepare_base64_images` are
+    /// prepared and fitted in `images::preview`, so Nanocode's base64 token
+    /// estimator does not trigger mid-turn compaction or drop earlier images.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn claude_preview_image_gates_non_workflow_threads_when_zdr_enclave_enabled() {
-        use axum::{extract::State as Shared, response::IntoResponse};
-        use std::sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        static ZDR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        struct ZdrGuard(Option<String>);
-        impl Drop for ZdrGuard {
-            fn drop(&mut self) {
-                // SAFETY: guarded by ZDR_ENV_LOCK in this test process.
-                unsafe {
-                    match &self.0 {
-                        Some(prev) => std::env::set_var("COMPLIANCE_ZDR_ENCLAVE", prev),
-                        None => std::env::remove_var("COMPLIANCE_ZDR_ENCLAVE"),
-                    }
-                }
-            }
-        }
-        let _lock = ZDR_ENV_LOCK.lock().await;
-        let _guard = ZdrGuard(std::env::var("COMPLIANCE_ZDR_ENCLAVE").ok());
-        // SAFETY: guarded by ZDR_ENV_LOCK in this test process.
-        unsafe { std::env::set_var("COMPLIANCE_ZDR_ENCLAVE", "true") };
-
-        const SAMPLE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-        let exec_calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let exec_router = Router::new()
-            .route(
-                centaur_codemode_protocol::wire::IMAGE_EXEC_PATH,
-                post(
-                    async move |Shared(calls): Shared<std::sync::Arc<AtomicUsize>>,
-                                Json(_body): Json<Value>| {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        Json(json!({
-                            "ok": true,
-                            "result": "rendered page 1",
-                            "logs": [],
-                            "preview": SAMPLE_PNG_B64,
-                        }))
-                    },
-                ),
-            )
-            .with_state(std::sync::Arc::clone(&exec_calls));
-        let exec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let exec_url = format!("http://{}", exec_listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(exec_listener, exec_router).await });
-
-        let seen_requests: std::sync::Arc<Mutex<Vec<Value>>> = Default::default();
-        async fn messages(
-            Shared(seen): Shared<std::sync::Arc<Mutex<Vec<Value>>>>,
-            Json(body): Json<Value>,
-        ) -> impl IntoResponse {
-            let mut guard = seen.lock().unwrap();
-            let has_tool_result = body["messages"].as_array().into_iter().flatten().any(|m| {
-                m["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|b| b["type"].as_str() == Some("tool_result"))
-            });
-            guard.push(body);
-            drop(guard);
-
-            let events: Vec<(&str, Value)> = if !has_tool_result {
-                let tool_input = json!({
-                    "code": "return 'ok';",
-                    "preview_image": "page-01.png",
-                })
-                .to_string();
-                vec![
-                    (
-                        "message_start",
-                        json!({"type": "message_start", "message": {"id": "msg_call", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 10, "output_tokens": 5}}}),
-                    ),
-                    (
-                        "content_block_start",
-                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_zdr_1", "name": "centaur_execute", "input": {}}}),
-                    ),
-                    (
-                        "content_block_delta",
-                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": tool_input}}),
-                    ),
-                    (
-                        "content_block_stop",
-                        json!({"type": "content_block_stop", "index": 0}),
-                    ),
-                    (
-                        "message_delta",
-                        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 10}}),
-                    ),
-                    ("message_stop", json!({"type": "message_stop"})),
-                ]
-            } else {
-                vec![
-                    (
-                        "message_start",
-                        json!({"type": "message_start", "message": {"id": "msg_done", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 20, "output_tokens": 5}}}),
-                    ),
-                    (
-                        "content_block_start",
-                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-                    ),
-                    (
-                        "content_block_delta",
-                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Done."}}),
-                    ),
-                    (
-                        "content_block_stop",
-                        json!({"type": "content_block_stop", "index": 0}),
-                    ),
-                    (
-                        "message_delta",
-                        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 5}}),
-                    ),
-                    ("message_stop", json!({"type": "message_stop"})),
-                ]
-            };
-            let stream = events
-                .into_iter()
-                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
-                .collect::<String>();
-            ([("content-type", "text/event-stream")], stream)
-        }
-
-        let model = Router::new()
-            .route("/v1/messages", post(messages))
-            .with_state(std::sync::Arc::clone(&seen_requests));
-        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(model_listener, model).await });
-
-        let allowed =
-            worker::AllowedBackends::parse(Some("claude"), Some("https://proxy.example")).unwrap();
-        let brain = brain_with_tracer(&model_url, &exec_url, None, None, allowed).await;
-
-        // 1. Workflow thread (`wf:`): preview_image is exposed and returns an image block.
-        let wf_thread = "wf:task-zdr:agent:compliance_document_review:case1";
-        let (wf_token, _) = brain.token(wf_thread, now());
-        let (status, body) = brain
-            .submit_body(
-                wf_thread,
-                json!({
-                    "request_id": "exe_zdr_wf",
-                    "input_line": {"type": "user", "model": "claude-opus-4-6", "message": {"content": [{"type": "text", "text": "Preview page."}]}},
-                    "tool_token": wf_token,
-                }),
-            )
-            .await;
-        assert_eq!(status, 200, "{body}");
-        let wf_log = tokio::time::timeout(
-            Duration::from_secs(15),
-            events(&brain, wf_thread, "exe_zdr_wf"),
-        )
-        .await
-        .expect("wf turn finishes");
-        assert!(wf_log.contains("Done."), "{wf_log}");
-        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
-
-        {
-            let reqs = seen_requests.lock().unwrap();
-            assert_eq!(reqs.len(), 2);
-            let exec_tool = reqs[0]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["name"].as_str() == Some("centaur_execute"))
-                .expect("centaur_execute tool");
-            assert!(
-                exec_tool["input_schema"]["properties"]
-                    .get("preview_image")
-                    .is_some(),
-                "wf: thread must expose preview_image under COMPLIANCE_ZDR_ENCLAVE"
-            );
-            let second_str = reqs[1]["messages"].to_string();
-            assert!(
-                second_str.contains("\"type\":\"image\""),
-                "wf: thread must forward preview image block: {second_str}"
-            );
-        }
-
-        // 2. Case chat thread (`api:...:case:`): preview_image is omitted from the
-        //    schema and refused before reaching the executor if called anyway.
-        seen_requests.lock().unwrap().clear();
-        let chat_thread = "api:magnify-compliance:case:case_zdr_1";
-        let (chat_token, _) = brain.token(chat_thread, now());
-        let (status, body) = brain
-            .submit_body(
-                chat_thread,
-                json!({
-                    "request_id": "exe_zdr_chat",
-                    "input_line": {"type": "user", "model": "claude-opus-4-6", "message": {"content": [{"type": "text", "text": "Try preview."}]}},
-                    "tool_token": chat_token,
-                }),
-            )
-            .await;
-        assert_eq!(status, 200, "{body}");
-        let chat_log = tokio::time::timeout(
-            Duration::from_secs(15),
-            events(&brain, chat_thread, "exe_zdr_chat"),
-        )
-        .await
-        .expect("case chat turn finishes");
-        assert!(chat_log.contains("Done."), "{chat_log}");
-        assert_eq!(
-            exec_calls.load(Ordering::SeqCst),
-            1,
-            "case chat preview_image must be refused before reaching the executor"
-        );
-
-        let reqs = seen_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 2);
-        let exec_tool = reqs[0]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"].as_str() == Some("centaur_execute"))
-            .expect("centaur_execute tool");
-        assert!(
-            exec_tool["input_schema"]["properties"]
-                .get("preview_image")
-                .is_none(),
-            "case chat must not expose preview_image under COMPLIANCE_ZDR_ENCLAVE"
-        );
-        let second_str = reqs[1]["messages"].to_string();
-        assert!(
-            !second_str.contains("\"type\":\"image\""),
-            "case chat must not forward an image block: {second_str}"
-        );
-        assert!(
-            second_str.contains(crate::codemode::UNAVAILABLE),
-            "case chat preview_image call must return UNAVAILABLE: {second_str}"
-        );
-    }
-
-    /// A large (>1 MiB) PNG previewed on Claude is re-encoded to a compact JPEG
-    /// in `images::preview`, so Nanocode's base64 token estimator does not
-    /// trigger spurious mid-turn compaction or drop earlier images.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn claude_preview_image_reencodes_large_png_without_compaction() {
+    async fn claude_preview_image_reencodes_large_and_expanding_pngs_without_compaction() {
         use axum::{extract::State as Shared, response::IntoResponse};
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use std::sync::{
@@ -4674,29 +4441,124 @@ pub(crate) mod tests {
             STANDARD.encode(&png)
         }
 
-        let large_png_b64 = std::sync::Arc::new(make_large_png_b64());
+        // Build a small (<250 KiB data URL) 1-bit 1800x800 grayscale PNG scan.
+        // Because 1800 > 1568, Nanocode resizes and re-encodes it as RGB PNG
+        // (>1 MiB), which would trigger compaction if checked before prepare.
+        fn make_small_1bit_scan_png_b64() -> String {
+            fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &byte in kind.iter().chain(data.iter()) {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+            fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&crc32(kind, data).to_be_bytes());
+            }
+
+            let (w, h) = (1800u32, 800u32);
+            let row_bytes = (w / 8) as usize;
+            let mut raw = vec![0u8; (1 + row_bytes) * h as usize];
+            let mut state: u64 = 0xd1b5_4a32_d192_ed03;
+            for row in raw.chunks_exact_mut(1 + row_bytes) {
+                // row[0] = 0 (PNG filter: None)
+                for byte in &mut row[1..] {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    *byte = (state >> 56) as u8;
+                }
+            }
+
+            // Stored-block zlib wrapper around raw scanlines.
+            let mut zlib = Vec::with_capacity(raw.len() + 64);
+            zlib.extend_from_slice(&[0x78, 0x01]);
+            let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let bfinal = u8::from(i + 1 == chunks.len());
+                let len = u16::try_from(chunk.len()).unwrap();
+                zlib.push(bfinal);
+                zlib.extend_from_slice(&len.to_le_bytes());
+                zlib.extend_from_slice(&(!len).to_le_bytes());
+                zlib.extend_from_slice(chunk);
+            }
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in &raw {
+                s1 = (s1 + u32::from(b)) % 65_521;
+                s2 = (s2 + s1) % 65_521;
+            }
+            zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // 1-bit grayscale
+
+            let mut png = Vec::with_capacity(zlib.len() + 64);
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            push_chunk(&mut png, b"IHDR", &ihdr);
+            push_chunk(&mut png, b"IDAT", &zlib);
+            push_chunk(&mut png, b"IEND", &[]);
+
+            let b64 = STANDARD.encode(&png);
+            let input_data_url_len = "data:image/png;base64,".len() + b64.len();
+            assert!(
+                input_data_url_len < crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES,
+                "expected 1-bit scan input data URL < 300 KiB, got {input_data_url_len} bytes"
+            );
+            b64
+        }
+
+        let large_png_b64 = make_large_png_b64();
+        let small_1bit_png_b64 = make_small_1bit_scan_png_b64();
+        // Verify the 1-bit PNG actually expands past 1 MiB when Nanocode prepares it.
+        let (expanded_b64, expanded_mime) =
+            nanocode_image::prepare_base64_images(vec![small_1bit_png_b64.clone()], 1568)
+                .await
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+        assert_eq!(expanded_mime, "image/png");
+        assert!(
+            expanded_b64.len() > 1024 * 1024,
+            "expected prepared 1-bit scan to expand past 1 MiB, got {} base64 bytes",
+            expanded_b64.len()
+        );
+
+        let previews = std::sync::Arc::new(vec![large_png_b64, small_1bit_png_b64]);
         let exec_calls = std::sync::Arc::new(AtomicUsize::new(0));
         let exec_router = Router::new()
             .route(
                 centaur_codemode_protocol::wire::IMAGE_EXEC_PATH,
                 post(
-                    async move |Shared((png_b64, calls)): Shared<(
-                        std::sync::Arc<String>,
+                    async move |Shared((previews, calls)): Shared<(
+                        std::sync::Arc<Vec<String>>,
                         std::sync::Arc<AtomicUsize>,
                     )>,
                                 Json(_body): Json<Value>| {
-                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let idx = calls.fetch_add(1, Ordering::SeqCst);
                         Json(json!({
                             "ok": true,
-                            "result": format!("id photo {n}"),
+                            "result": format!("id photo {}", idx + 1),
                             "logs": [],
-                            "preview": png_b64.as_str(),
+                            "preview": previews[idx].as_str(),
                         }))
                     },
                 ),
             )
             .with_state((
-                std::sync::Arc::clone(&large_png_b64),
+                std::sync::Arc::clone(&previews),
                 std::sync::Arc::clone(&exec_calls),
             ));
         let exec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4809,7 +4671,7 @@ pub(crate) mod tests {
             events(&brain, thread, "exe_large_png"),
         )
         .await
-        .expect("large PNG turn finishes");
+        .expect("large and expanding PNG turn finishes");
         assert!(
             log.contains("Both ID sides checked without compaction."),
             "{log}"
@@ -4822,7 +4684,8 @@ pub(crate) mod tests {
             3,
             "expected exactly 3 model calls (2 tool steps + final answer, zero compaction)"
         );
-        // Final request must still carry BOTH images, re-encoded as compact JPEGs.
+        // Final request must still carry BOTH images (earlier front image and
+        // expanded-then-fitted 1-bit back scan), re-encoded as compact JPEGs.
         let mut final_images = Vec::new();
         for msg in reqs[2]["messages"].as_array().unwrap() {
             if let Some(blocks) = msg["content"].as_array() {

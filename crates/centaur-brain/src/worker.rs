@@ -1188,7 +1188,10 @@ impl Brain {
             .as_ref()
             .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
         let claude_preview = session_model.backend.as_str() == "claude"
-            && (!crate::reply_files::compliance_zdr_enclave() || thread_key.starts_with("wf:"));
+            && crate::reply_files::claude_preview_allowed(
+                crate::reply_files::compliance_zdr_enclave(),
+                thread_key,
+            );
         let preview_images = as_of.is_none() && (images.is_some() || claude_preview);
         let preview_max_data_url_bytes = (claude_preview && images.is_none())
             .then_some(crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES);

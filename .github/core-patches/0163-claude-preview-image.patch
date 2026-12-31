@@ -1,5 +1,21 @@
+From 30bdc75fbf928d366b4b8802c6d35f73938567e2 Mon Sep 17 00:00:00 2001
+From: Fin <fin-sa@Fins-Mac-mini-3.local>
+Date: Thu, 31 Dec 2026 14:59:40 -0500
+Subject: [PATCH] 0163: enable preview_image for Claude sessions in Code Mode
+ (ZDR wf: gate + 300KiB JPEG fit)
+
+---
+ crates/centaur-brain/src/astra.rs       |  10 +-
+ crates/centaur-brain/src/codemode.rs    | 180 ++++++-
+ crates/centaur-brain/src/images.rs      | 144 +++++-
+ crates/centaur-brain/src/prompt.rs      |   2 +-
+ crates/centaur-brain/src/reply_files.rs |  67 ++-
+ crates/centaur-brain/src/server.rs      | 610 ++++++++++++++++++++++++
+ crates/centaur-brain/src/worker.rs      |  10 +
+ 7 files changed, 991 insertions(+), 32 deletions(-)
+
 diff --git a/crates/centaur-brain/src/astra.rs b/crates/centaur-brain/src/astra.rs
-index 265eeb9b237f3f4edcff7a06f0f3f15161d4d690..1941120db672ab69b5d7df3075de6df99ae1851b 100644
+index 265eeb9b..22168674 100644
 --- a/crates/centaur-brain/src/astra.rs
 +++ b/crates/centaur-brain/src/astra.rs
 @@ -59,7 +59,7 @@ fn definitions(
@@ -7,21 +23,27 @@ index 265eeb9b237f3f4edcff7a06f0f3f15161d4d690..1941120db672ab69b5d7df3075de6df9
      let mut specs = tools::specs_for(credential_selector);
      for spec in &mut specs {
 -        crate::images::extend(spec, images, files);
-+        crate::images::extend(spec, images, images, files);
++        crate::images::extend(spec, images, images, false, files);
      }
      if images {
          specs.push(crate::images::spec());
-@@ -468,7 +468,7 @@ mod tests {
+@@ -468,7 +468,13 @@ mod tests {
                      .without_defaults()
                      .exposure(ToolExposure::DirectOnly);
                  for mut spec in tools::specs_for(true) {
 -                    crate::images::extend(&mut spec, true, crate::reply_files::enabled());
-+                    crate::images::extend(&mut spec, true, true, crate::reply_files::enabled());
++                    crate::images::extend(
++                        &mut spec,
++                        true,
++                        true,
++                        false,
++                        crate::reply_files::enabled(),
++                    );
                      tools =
                          tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
                              spec.name,
 diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
-index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c81cda050a 100644
+index 0a42f5d1..902b1f56 100644
 --- a/crates/centaur-brain/src/codemode.rs
 +++ b/crates/centaur-brain/src/codemode.rs
 @@ -314,6 +314,8 @@ impl CodeMode {
@@ -42,7 +64,7 @@ index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c8
      root_session: Option<String>,
      thread_key: String,
      log: Arc<dyn Turns>,
-@@ -864,11 +868,20 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+@@ -864,11 +868,26 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
  }
  
  impl CentaurTool {
@@ -62,11 +84,17 @@ index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c8
 +            self.preview_max_data_url_bytes = preview_max_data_url_bytes;
              self.root_session = files.then(|| session.to_owned());
 -            crate::images::extend(&mut self.spec, images, files);
-+            crate::images::extend(&mut self.spec, generated_images, preview_images, files);
++            crate::images::extend(
++                &mut self.spec,
++                generated_images,
++                preview_images,
++                preview_max_data_url_bytes.is_some(),
++                files,
++            );
          }
      }
  
-@@ -955,8 +968,12 @@ impl Tool for CentaurTool {
+@@ -955,8 +974,12 @@ impl Tool for CentaurTool {
                  ));
              }
              let preview = args.get("preview_image").is_some();
@@ -81,7 +109,7 @@ index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c8
                      return Ok(ToolOutput::error(UNAVAILABLE));
                  }
                  if preview && args["preview_image"].as_str().is_none_or(str::is_empty) {
-@@ -994,7 +1011,12 @@ impl Tool for CentaurTool {
+@@ -994,7 +1017,12 @@ impl Tool for CentaurTool {
                  );
              }
              let result = if preview && !rendered.is_error {
@@ -95,7 +123,7 @@ index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c8
              } else {
                  output(rendered)
              };
-@@ -1380,7 +1402,7 @@ pub(crate) mod tests {
+@@ -1380,7 +1408,7 @@ pub(crate) mod tests {
              .into_iter()
              .find(|tool| tool.kind() == Kind::Execute)
              .unwrap();
@@ -104,7 +132,7 @@ index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c8
          let run = |session: &'static str| {
              let args = json!({"code": session, "generated_image": "image"});
              let input = ToolInput::Function(serde_json::value::to_raw_value(&args).unwrap());
-@@ -2042,6 +2064,104 @@ pub(crate) mod tests {
+@@ -2042,6 +2070,144 @@ pub(crate) mod tests {
          );
      }
  
@@ -204,37 +232,87 @@ index 0a42f5d11acc7781526cc4c83420d4e0772a642e..088eeb9bd7fee297a7523bc7be4ec7c8
 +        ));
 +        assert_eq!(seen.lock().unwrap().len(), 1);
 +        assert_eq!(seen.lock().unwrap()[0].2["preview_image"], "page-1.png");
++
++        // When preview_images is disabled (e.g. non-workflow threads under
++        // COMPLIANCE_ZDR_ENCLAVE), preview_image is omitted from the schema
++        // and refused before contacting the executor.
++        let mut disabled = cm
++            .tools(
++                "api:magnify-compliance:case:case_1",
++                &turns,
++                None,
++                None,
++                false,
++                None,
++            )
++            .into_iter()
++            .find(|tool| tool.kind() == Kind::Execute)
++            .unwrap();
++        disabled.enable_files("sess-chat", false, false, None, false);
++        assert!(
++            disabled.spec.input_schema["properties"]
++                .get("preview_image")
++                .is_none()
++        );
++        let denied = disabled
++            .execute(
++                ToolInput::Function(
++                    serde_json::value::to_raw_value(
++                        &json!({"code": "return 'nope'", "preview_image": "page-1.png"}),
++                    )
++                    .unwrap(),
++                ),
++                ToolContext::new("claude", "sess-chat", "call-denied", &[], usize::MAX),
++            )
++            .await
++            .unwrap();
++        assert!(!denied.success);
++        assert!(matches!(
++            denied.output,
++            nanocode::tool_contract::ToolOutputBody::Text(ref t) if t == UNAVAILABLE
++        ));
++        assert_eq!(seen.lock().unwrap().len(), 1);
 +    }
 +
      #[tokio::test]
      async fn ambient_fetches_snapshot_and_degrades_gracefully_on_failures() {
          use axum::routing::get;
 diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
-index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39858ca07c 100644
+index 16fccf26..decfc509 100644
 --- a/crates/centaur-brain/src/images.rs
 +++ b/crates/centaur-brain/src/images.rs
-@@ -32,6 +32,11 @@ use serde_json::{Value, json};
+@@ -32,6 +32,15 @@ use serde_json::{Value, json};
  use crate::codemode;
  
  pub const GENERATE: &str = "centaur_generate_image";
 +/// Maximum data-URL length for Claude `preview_image` tool outputs (~225 KiB
-+/// raw JPEG). Keeps dense 150-dpi document pages legible while staying well
-+/// below both Nanocode's base64 token-estimate compaction threshold and the
-+/// Bedrock gateway's 3,932,160-byte image limit.
++/// raw JPEG, ~77k estimated tokens in Nanocode's base64 heuristic). Keeps
++/// dense 150-dpi document pages legible and stays under the Bedrock gateway's
++/// 3,932,160-byte image limit, while staying below Nanocode's 167k compaction
++/// threshold for one preview per response up to ~90k tokens of context.
 +pub const CLAUDE_PREVIEW_MAX_DATA_URL_BYTES: usize = 300 * 1024;
++/// Maximum edge length Nanocode's Claude backend resizes images to before
++/// sending them.
++const CLAUDE_PREVIEW_MAX_DIMENSION: u32 = 1568;
  const BASE: &str = "https://chatgpt.com/backend-api/codex";
  const PNG: &str = "data:image/png;base64,";
  
-@@ -51,7 +56,7 @@ pub fn spec() -> ToolSpec {
+@@ -51,7 +60,13 @@ pub fn spec() -> ToolSpec {
      }
  }
  
 -pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
-+pub fn extend(spec: &mut ToolSpec, generated_images: bool, preview_images: bool, files: bool) {
++pub fn extend(
++    spec: &mut ToolSpec,
++    generated_images: bool,
++    preview_images: bool,
++    single_preview_per_response: bool,
++    files: bool,
++) {
      if spec.name == EXECUTE {
          let props = &mut spec.input_schema["properties"];
          if files {
-@@ -60,13 +65,14 @@ pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
+@@ -60,13 +75,19 @@ pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
                  "items":{"type":"object","additionalProperties":false,"required":["path"],
                  "properties":{"path":{"type":"string","minLength":1},"alt":{"type":"string"}}}});
          }
@@ -245,8 +323,13 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
 +                "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
 +        }
 +        if preview_images {
++            let description = if single_preview_per_response {
++                "Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it. Preview one image per response; wait for it before the next."
++            } else {
++                "Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."
++            };
 +            props["preview_image"] = json!({"type":"string","minLength":1,
-+                "description":"Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."});
++                "description":description});
          }
 -        props["generated_image"] = json!({"type":"string","minLength":1,
 -            "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
@@ -255,7 +338,7 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
      }
  }
  
-@@ -208,7 +214,7 @@ impl Tool for Generate {
+@@ -208,7 +229,7 @@ impl Tool for Generate {
                  for item in items {
                      if let ToolOutputContent::InputImage { image_url, .. } = item
                          && let Some(png) = image_url.strip_prefix(PNG)
@@ -264,7 +347,7 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
                      {
                          return Ok(with_image(
                              format!(
-@@ -263,9 +269,13 @@ pub fn generated<'a>(history: &'a [ResponseItem], id: &str) -> Option<&'a str> {
+@@ -263,9 +284,13 @@ pub fn generated<'a>(history: &'a [ResponseItem], id: &str) -> Option<&'a str> {
      png
  }
  
@@ -280,7 +363,7 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
      {
          return with_image(text, image);
      }
-@@ -284,7 +294,11 @@ fn with_image(text: String, image_url: String) -> ToolOutput {
+@@ -284,7 +309,58 @@ fn with_image(text: String, image_url: String) -> ToolOutput {
      ])
  }
  
@@ -290,46 +373,57 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
 +    require_png: bool,
 +    max_data_url_bytes: Option<usize>,
 +) -> Option<String> {
-     nanocode_executor::spawn_blocking(move || {
-         let bytes = STANDARD.decode(&encoded).ok()?;
-         let format = nanocode_image::guess_format(&bytes)?;
-@@ -307,8 +321,34 @@ async fn checked_image(encoded: String, require_png: bool) -> Option<String> {
-         .and_then(nanocode_image::Decoder::decode)
-         .ok()?
-         .image;
-+        let url = format!("data:{mime};base64,{encoded}");
-+        if let Some(max_bytes) = max_data_url_bytes
-+            && url.len() > max_bytes
-+        {
-+            let fitted = nanocode_image::fit_data_url(&url, max_bytes).ok()?;
-+            if let Some(fitted_b64) = fitted.strip_prefix("data:image/jpeg;base64,")
-+                && let Ok(fitted_bytes) = STANDARD.decode(fitted_b64)
-+                && let Some(fitted_fmt) = nanocode_image::guess_format(&fitted_bytes)
-+                && let Ok(decoded) = nanocode_image::Decoder::new(
-+                    &fitted_bytes,
-+                    fitted_fmt,
++    if let Some(max_bytes) = max_data_url_bytes {
++        let encoded = nanocode_executor::spawn_blocking(move || {
++            let bytes = STANDARD.decode(&encoded).ok()?;
++            let mime = nanocode_image::guess_format(&bytes)?.mime_type();
++            (matches!(
++                mime,
++                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
++            ) && (!require_png || mime == "image/png"))
++                .then_some(encoded)
++        })
++        .await
++        .ok()
++        .flatten()?;
++        let (prepared_b64, prepared_mime) =
++            nanocode_image::prepare_base64_images(vec![encoded], CLAUDE_PREVIEW_MAX_DIMENSION)
++                .await
++                .into_iter()
++                .next()?
++                .ok()?;
++        return nanocode_executor::spawn_blocking(move || {
++            let url = format!("data:{prepared_mime};base64,{prepared_b64}");
++            let final_url = if url.len() > max_bytes {
++                nanocode_image::fit_data_url(&url, max_bytes).ok()?
++            } else {
++                url
++            };
++            if let Some((_, b64)) = final_url.split_once(";base64,")
++                && let Ok(final_bytes) = STANDARD.decode(b64)
++                && let Some(final_fmt) = nanocode_image::guess_format(&final_bytes)
++                && let Ok(decoder) = nanocode_image::Decoder::new(
++                    &final_bytes,
++                    final_fmt,
 +                    nanocode_image::Limits {
 +                        alloc_bytes_max: nanocode_image::DEFAULT_ALLOC_BYTES_MAX,
 +                        dimension_max: None,
 +                    },
 +                )
-+                .and_then(nanocode_image::Decoder::decode)
 +            {
-+                nanocode_image::remember(
-+                    &fitted_bytes,
-+                    decoded.image.width(),
-+                    decoded.image.height(),
-+                );
++                let (w, h) = decoder.dimensions();
++                nanocode_image::remember(&final_bytes, w, h);
 +            }
-+            return Some(fitted);
-+        }
-         nanocode_image::remember(&bytes, image.width(), image.height());
--        Some(format!("data:{mime};base64,{encoded}"))
-+        Some(url)
-     })
-     .await
-     .ok()
-@@ -588,6 +628,7 @@ mod tests {
++            Some(final_url)
++        })
++        .await
++        .ok()
++        .flatten();
++    }
+     nanocode_executor::spawn_blocking(move || {
+         let bytes = STANDARD.decode(&encoded).ok()?;
+         let format = nanocode_image::guess_format(&bytes)?;
+@@ -588,6 +664,7 @@ mod tests {
          let result = preview(
              "posted once".into(),
              Some(STANDARD.encode(b"\x89PNG\r\n\x1a\n")),
@@ -337,7 +431,7 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
          )
          .await;
          let ToolOutputBody::Text(text) = result.output else {
-@@ -595,10 +636,38 @@ mod tests {
+@@ -595,10 +672,53 @@ mod tests {
          };
          assert!(result.success && text.contains("posted once") && text.contains("Do not repeat"));
          assert_eq!(
@@ -352,11 +446,26 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
 +    #[tokio::test]
 +    async fn claude_preview_exposes_preview_without_generation_and_returns_image() {
 +        let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
-+        extend(&mut spec, false, true, false);
++        extend(&mut spec, false, true, true, false);
 +        let props = &spec.input_schema["properties"];
 +        assert!(props.get("preview_image").is_some());
++        assert!(
++            props["preview_image"]["description"]
++                .as_str()
++                .unwrap_or_default()
++                .contains("Preview one image per response; wait for it before the next.")
++        );
 +        assert!(props.get("generated_image").is_none());
 +        assert!(props.get("attach").is_none());
++
++        let mut astra_spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
++        extend(&mut astra_spec, true, true, false, false);
++        assert!(
++            !astra_spec.input_schema["properties"]["preview_image"]["description"]
++                .as_str()
++                .unwrap_or_default()
++                .contains("Preview one image per response")
++        );
 +
 +        let result = preview(
 +            "cell ok".into(),
@@ -378,7 +487,7 @@ index 16fccf26b464ebb5530b0a239bb7357cb8833759..be6be5c77cd05b0809daab59061d0a39
 +    }
  }
 diff --git a/crates/centaur-brain/src/prompt.rs b/crates/centaur-brain/src/prompt.rs
-index 5558079e1c27e7209d98f4d25c67eb5388f5ee3d..7ae28f59e0e529ba277d4a5b375e7cd619316881 100644
+index 5558079e..2403cfb9 100644
 --- a/crates/centaur-brain/src/prompt.rs
 +++ b/crates/centaur-brain/src/prompt.rs
 @@ -260,7 +260,7 @@ mod tests {
@@ -386,15 +495,15 @@ index 5558079e1c27e7209d98f4d25c67eb5388f5ee3d..7ae28f59e0e529ba277d4a5b375e7cd6
              let files = delivery == Delivery::Automatic;
              let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
 -            crate::images::extend(&mut spec, true, files);
-+            crate::images::extend(&mut spec, true, true, files);
++            crate::images::extend(&mut spec, true, true, false, files);
              let props = &spec.input_schema["properties"];
              assert_eq!(props.get("attach").is_some(), files);
              assert!(props.get("preview_image").is_some());
 diff --git a/crates/centaur-brain/src/reply_files.rs b/crates/centaur-brain/src/reply_files.rs
-index d02a9779c2ca658339425bc1730a3369f84574b6..3d3df7acd98f0a36d3b61bce8d7265f24209a669 100644
+index d02a9779..fb2dfac8 100644
 --- a/crates/centaur-brain/src/reply_files.rs
 +++ b/crates/centaur-brain/src/reply_files.rs
-@@ -4,6 +4,21 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
+@@ -4,6 +4,25 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
  use centaur_codemode_protocol::wire::AttachedFile;
  use sqlx::PgPool;
  
@@ -413,10 +522,14 @@ index d02a9779c2ca658339425bc1730a3369f84574b6..3d3df7acd98f0a36d3b61bce8d7265f2
 +    env_flag_enabled("COMPLIANCE_ZDR_ENCLAVE")
 +}
 +
++pub fn claude_preview_allowed(zdr: bool, thread_key: &str) -> bool {
++    !zdr || thread_key.starts_with("wf:")
++}
++
  pub fn enabled() -> bool {
      [
          "COMPLIANCE_ZDR_ENCLAVE",
-@@ -11,16 +26,7 @@ pub fn enabled() -> bool {
+@@ -11,16 +30,7 @@ pub fn enabled() -> bool {
          "BRAIN_DISABLE_FILES",
      ]
      .iter()
@@ -434,11 +547,52 @@ index d02a9779c2ca658339425bc1730a3369f84574b6..3d3df7acd98f0a36d3b61bce8d7265f2
  }
  
  /// How a thread's files reach its reader. The execute schema and the prompt
+@@ -150,3 +160,40 @@ pub async fn finish_completed(
+     }
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::claude_preview_allowed;
++
++    #[test]
++    fn claude_preview_allowed_gates_non_workflow_threads_in_zdr_enclave() {
++        for thread in [
++            "wf:task-1:agent:compliance_document_review:case1",
++            "api:magnify-compliance:case:case_1",
++            "api:magnify:s:1",
++            "slack:C123:1700000000.000100",
++        ] {
++            assert!(
++                claude_preview_allowed(false, thread),
++                "non-ZDR should allow {thread}"
++            );
++        }
++
++        assert!(claude_preview_allowed(
++            true,
++            "wf:task-1:agent:compliance_document_review:case1"
++        ));
++        for refused in [
++            "api:magnify-compliance:case:case_1",
++            "api:magnify:s:1",
++            "slack:C123:1700000000.000100",
++            "xwf:task-1",
++            "",
++        ] {
++            assert!(
++                !claude_preview_allowed(true, refused),
++                "ZDR enclave must refuse {refused}"
++            );
++        }
++    }
++}
 diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
-index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989480d419d 100644
+index e8aef560..47a2165b 100644
 --- a/crates/centaur-brain/src/server.rs
 +++ b/crates/centaur-brain/src/server.rs
-@@ -4112,6 +4112,753 @@ pub(crate) mod tests {
+@@ -4112,6 +4112,616 @@ pub(crate) mod tests {
          );
      }
  
@@ -562,6 +716,12 @@ index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989
 +                    .expect("centaur_execute tool");
 +                let props = &execute["input_schema"]["properties"];
 +                assert!(props.get("preview_image").is_some());
++                assert!(
++                    props["preview_image"]["description"]
++                        .as_str()
++                        .unwrap_or_default()
++                        .contains("Preview one image per response; wait for it before the next.")
++                );
 +                assert!(props.get("generated_image").is_none());
 +            }
 +
@@ -720,251 +880,12 @@ index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989
 +        assert!(stats.max_request_bytes.load(Ordering::SeqCst) <= GATEWAY_REQUEST_MAX_BYTES);
 +    }
 +
-+    /// With `COMPLIANCE_ZDR_ENCLAVE` enabled, Claude `preview_image` stays
-+    /// available on `wf:` threads (e.g. document reviews) while case chats and
-+    /// other non-workflow threads omit `preview_image` from the tool schema and
-+    /// refuse it with `UNAVAILABLE` if invoked anyway.
++    /// Both a large (>1 MiB) PNG and a small (<300 KiB) 1-bit high-resolution
++    /// scan PNG that expands inside `nanocode_image::prepare_base64_images` are
++    /// prepared and fitted in `images::preview`, so Nanocode's base64 token
++    /// estimator does not trigger mid-turn compaction or drop earlier images.
 +    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-+    async fn claude_preview_image_gates_non_workflow_threads_when_zdr_enclave_enabled() {
-+        use axum::{extract::State as Shared, response::IntoResponse};
-+        use std::sync::{
-+            Mutex,
-+            atomic::{AtomicUsize, Ordering},
-+        };
-+
-+        static ZDR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-+        struct ZdrGuard(Option<String>);
-+        impl Drop for ZdrGuard {
-+            fn drop(&mut self) {
-+                // SAFETY: guarded by ZDR_ENV_LOCK in this test process.
-+                unsafe {
-+                    match &self.0 {
-+                        Some(prev) => std::env::set_var("COMPLIANCE_ZDR_ENCLAVE", prev),
-+                        None => std::env::remove_var("COMPLIANCE_ZDR_ENCLAVE"),
-+                    }
-+                }
-+            }
-+        }
-+        let _lock = ZDR_ENV_LOCK.lock().await;
-+        let _guard = ZdrGuard(std::env::var("COMPLIANCE_ZDR_ENCLAVE").ok());
-+        // SAFETY: guarded by ZDR_ENV_LOCK in this test process.
-+        unsafe { std::env::set_var("COMPLIANCE_ZDR_ENCLAVE", "true") };
-+
-+        const SAMPLE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-+        let exec_calls = std::sync::Arc::new(AtomicUsize::new(0));
-+        let exec_router = Router::new()
-+            .route(
-+                centaur_codemode_protocol::wire::IMAGE_EXEC_PATH,
-+                post(
-+                    async move |Shared(calls): Shared<std::sync::Arc<AtomicUsize>>,
-+                                Json(_body): Json<Value>| {
-+                        calls.fetch_add(1, Ordering::SeqCst);
-+                        Json(json!({
-+                            "ok": true,
-+                            "result": "rendered page 1",
-+                            "logs": [],
-+                            "preview": SAMPLE_PNG_B64,
-+                        }))
-+                    },
-+                ),
-+            )
-+            .with_state(std::sync::Arc::clone(&exec_calls));
-+        let exec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-+        let exec_url = format!("http://{}", exec_listener.local_addr().unwrap());
-+        tokio::spawn(async move { axum::serve(exec_listener, exec_router).await });
-+
-+        let seen_requests: std::sync::Arc<Mutex<Vec<Value>>> = Default::default();
-+        async fn messages(
-+            Shared(seen): Shared<std::sync::Arc<Mutex<Vec<Value>>>>,
-+            Json(body): Json<Value>,
-+        ) -> impl IntoResponse {
-+            let mut guard = seen.lock().unwrap();
-+            let has_tool_result = body["messages"].as_array().into_iter().flatten().any(|m| {
-+                m["content"]
-+                    .as_array()
-+                    .into_iter()
-+                    .flatten()
-+                    .any(|b| b["type"].as_str() == Some("tool_result"))
-+            });
-+            guard.push(body);
-+            drop(guard);
-+
-+            let events: Vec<(&str, Value)> = if !has_tool_result {
-+                let tool_input = json!({
-+                    "code": "return 'ok';",
-+                    "preview_image": "page-01.png",
-+                })
-+                .to_string();
-+                vec![
-+                    (
-+                        "message_start",
-+                        json!({"type": "message_start", "message": {"id": "msg_call", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 10, "output_tokens": 5}}}),
-+                    ),
-+                    (
-+                        "content_block_start",
-+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_zdr_1", "name": "centaur_execute", "input": {}}}),
-+                    ),
-+                    (
-+                        "content_block_delta",
-+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": tool_input}}),
-+                    ),
-+                    (
-+                        "content_block_stop",
-+                        json!({"type": "content_block_stop", "index": 0}),
-+                    ),
-+                    (
-+                        "message_delta",
-+                        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 10}}),
-+                    ),
-+                    ("message_stop", json!({"type": "message_stop"})),
-+                ]
-+            } else {
-+                vec![
-+                    (
-+                        "message_start",
-+                        json!({"type": "message_start", "message": {"id": "msg_done", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 20, "output_tokens": 5}}}),
-+                    ),
-+                    (
-+                        "content_block_start",
-+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-+                    ),
-+                    (
-+                        "content_block_delta",
-+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Done."}}),
-+                    ),
-+                    (
-+                        "content_block_stop",
-+                        json!({"type": "content_block_stop", "index": 0}),
-+                    ),
-+                    (
-+                        "message_delta",
-+                        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 5}}),
-+                    ),
-+                    ("message_stop", json!({"type": "message_stop"})),
-+                ]
-+            };
-+            let stream = events
-+                .into_iter()
-+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
-+                .collect::<String>();
-+            ([("content-type", "text/event-stream")], stream)
-+        }
-+
-+        let model = Router::new()
-+            .route("/v1/messages", post(messages))
-+            .with_state(std::sync::Arc::clone(&seen_requests));
-+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
-+        tokio::spawn(async move { axum::serve(model_listener, model).await });
-+
-+        let allowed =
-+            worker::AllowedBackends::parse(Some("claude"), Some("https://proxy.example")).unwrap();
-+        let brain = brain_with_tracer(&model_url, &exec_url, None, None, allowed).await;
-+
-+        // 1. Workflow thread (`wf:`): preview_image is exposed and returns an image block.
-+        let wf_thread = "wf:task-zdr:agent:compliance_document_review:case1";
-+        let (wf_token, _) = brain.token(wf_thread, now());
-+        let (status, body) = brain
-+            .submit_body(
-+                wf_thread,
-+                json!({
-+                    "request_id": "exe_zdr_wf",
-+                    "input_line": {"type": "user", "model": "claude-opus-4-6", "message": {"content": [{"type": "text", "text": "Preview page."}]}},
-+                    "tool_token": wf_token,
-+                }),
-+            )
-+            .await;
-+        assert_eq!(status, 200, "{body}");
-+        let wf_log = tokio::time::timeout(
-+            Duration::from_secs(15),
-+            events(&brain, wf_thread, "exe_zdr_wf"),
-+        )
-+        .await
-+        .expect("wf turn finishes");
-+        assert!(wf_log.contains("Done."), "{wf_log}");
-+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
-+
-+        {
-+            let reqs = seen_requests.lock().unwrap();
-+            assert_eq!(reqs.len(), 2);
-+            let exec_tool = reqs[0]["tools"]
-+                .as_array()
-+                .unwrap()
-+                .iter()
-+                .find(|t| t["name"].as_str() == Some("centaur_execute"))
-+                .expect("centaur_execute tool");
-+            assert!(
-+                exec_tool["input_schema"]["properties"]
-+                    .get("preview_image")
-+                    .is_some(),
-+                "wf: thread must expose preview_image under COMPLIANCE_ZDR_ENCLAVE"
-+            );
-+            let second_str = reqs[1]["messages"].to_string();
-+            assert!(
-+                second_str.contains("\"type\":\"image\""),
-+                "wf: thread must forward preview image block: {second_str}"
-+            );
-+        }
-+
-+        // 2. Case chat thread (`api:...:case:`): preview_image is omitted from the
-+        //    schema and refused before reaching the executor if called anyway.
-+        seen_requests.lock().unwrap().clear();
-+        let chat_thread = "api:magnify-compliance:case:case_zdr_1";
-+        let (chat_token, _) = brain.token(chat_thread, now());
-+        let (status, body) = brain
-+            .submit_body(
-+                chat_thread,
-+                json!({
-+                    "request_id": "exe_zdr_chat",
-+                    "input_line": {"type": "user", "model": "claude-opus-4-6", "message": {"content": [{"type": "text", "text": "Try preview."}]}},
-+                    "tool_token": chat_token,
-+                }),
-+            )
-+            .await;
-+        assert_eq!(status, 200, "{body}");
-+        let chat_log = tokio::time::timeout(
-+            Duration::from_secs(15),
-+            events(&brain, chat_thread, "exe_zdr_chat"),
-+        )
-+        .await
-+        .expect("case chat turn finishes");
-+        assert!(chat_log.contains("Done."), "{chat_log}");
-+        assert_eq!(
-+            exec_calls.load(Ordering::SeqCst),
-+            1,
-+            "case chat preview_image must be refused before reaching the executor"
-+        );
-+
-+        let reqs = seen_requests.lock().unwrap();
-+        assert_eq!(reqs.len(), 2);
-+        let exec_tool = reqs[0]["tools"]
-+            .as_array()
-+            .unwrap()
-+            .iter()
-+            .find(|t| t["name"].as_str() == Some("centaur_execute"))
-+            .expect("centaur_execute tool");
-+        assert!(
-+            exec_tool["input_schema"]["properties"]
-+                .get("preview_image")
-+                .is_none(),
-+            "case chat must not expose preview_image under COMPLIANCE_ZDR_ENCLAVE"
-+        );
-+        let second_str = reqs[1]["messages"].to_string();
-+        assert!(
-+            !second_str.contains("\"type\":\"image\""),
-+            "case chat must not forward an image block: {second_str}"
-+        );
-+        assert!(
-+            second_str.contains(crate::codemode::UNAVAILABLE),
-+            "case chat preview_image call must return UNAVAILABLE: {second_str}"
-+        );
-+    }
-+
-+    /// A large (>1 MiB) PNG previewed on Claude is re-encoded to a compact JPEG
-+    /// in `images::preview`, so Nanocode's base64 token estimator does not
-+    /// trigger spurious mid-turn compaction or drop earlier images.
-+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-+    async fn claude_preview_image_reencodes_large_png_without_compaction() {
++    async fn claude_preview_image_reencodes_large_and_expanding_pngs_without_compaction() {
 +        use axum::{extract::State as Shared, response::IntoResponse};
 +        use base64::{Engine as _, engine::general_purpose::STANDARD};
 +        use std::sync::{
@@ -1004,29 +925,124 @@ index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989
 +            STANDARD.encode(&png)
 +        }
 +
-+        let large_png_b64 = std::sync::Arc::new(make_large_png_b64());
++        // Build a small (<250 KiB data URL) 1-bit 1800x800 grayscale PNG scan.
++        // Because 1800 > 1568, Nanocode resizes and re-encodes it as RGB PNG
++        // (>1 MiB), which would trigger compaction if checked before prepare.
++        fn make_small_1bit_scan_png_b64() -> String {
++            fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
++                let mut crc = 0xFFFF_FFFFu32;
++                for &byte in kind.iter().chain(data.iter()) {
++                    crc ^= u32::from(byte);
++                    for _ in 0..8 {
++                        crc = if crc & 1 != 0 {
++                            (crc >> 1) ^ 0xEDB8_8320
++                        } else {
++                            crc >> 1
++                        };
++                    }
++                }
++                !crc
++            }
++            fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
++                out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
++                out.extend_from_slice(kind);
++                out.extend_from_slice(data);
++                out.extend_from_slice(&crc32(kind, data).to_be_bytes());
++            }
++
++            let (w, h) = (1800u32, 800u32);
++            let row_bytes = (w / 8) as usize;
++            let mut raw = vec![0u8; (1 + row_bytes) * h as usize];
++            let mut state: u64 = 0xd1b5_4a32_d192_ed03;
++            for row in raw.chunks_exact_mut(1 + row_bytes) {
++                // row[0] = 0 (PNG filter: None)
++                for byte in &mut row[1..] {
++                    state = state
++                        .wrapping_mul(6_364_136_223_846_793_005)
++                        .wrapping_add(1_442_695_040_888_963_407);
++                    *byte = (state >> 56) as u8;
++                }
++            }
++
++            // Stored-block zlib wrapper around raw scanlines.
++            let mut zlib = Vec::with_capacity(raw.len() + 64);
++            zlib.extend_from_slice(&[0x78, 0x01]);
++            let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
++            for (i, chunk) in chunks.iter().enumerate() {
++                let bfinal = u8::from(i + 1 == chunks.len());
++                let len = u16::try_from(chunk.len()).unwrap();
++                zlib.push(bfinal);
++                zlib.extend_from_slice(&len.to_le_bytes());
++                zlib.extend_from_slice(&(!len).to_le_bytes());
++                zlib.extend_from_slice(chunk);
++            }
++            let (mut s1, mut s2) = (1u32, 0u32);
++            for &b in &raw {
++                s1 = (s1 + u32::from(b)) % 65_521;
++                s2 = (s2 + s1) % 65_521;
++            }
++            zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
++
++            let mut ihdr = Vec::with_capacity(13);
++            ihdr.extend_from_slice(&w.to_be_bytes());
++            ihdr.extend_from_slice(&h.to_be_bytes());
++            ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // 1-bit grayscale
++
++            let mut png = Vec::with_capacity(zlib.len() + 64);
++            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
++            push_chunk(&mut png, b"IHDR", &ihdr);
++            push_chunk(&mut png, b"IDAT", &zlib);
++            push_chunk(&mut png, b"IEND", &[]);
++
++            let b64 = STANDARD.encode(&png);
++            let input_data_url_len = "data:image/png;base64,".len() + b64.len();
++            assert!(
++                input_data_url_len < crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES,
++                "expected 1-bit scan input data URL < 300 KiB, got {input_data_url_len} bytes"
++            );
++            b64
++        }
++
++        let large_png_b64 = make_large_png_b64();
++        let small_1bit_png_b64 = make_small_1bit_scan_png_b64();
++        // Verify the 1-bit PNG actually expands past 1 MiB when Nanocode prepares it.
++        let (expanded_b64, expanded_mime) =
++            nanocode_image::prepare_base64_images(vec![small_1bit_png_b64.clone()], 1568)
++                .await
++                .into_iter()
++                .next()
++                .unwrap()
++                .unwrap();
++        assert_eq!(expanded_mime, "image/png");
++        assert!(
++            expanded_b64.len() > 1024 * 1024,
++            "expected prepared 1-bit scan to expand past 1 MiB, got {} base64 bytes",
++            expanded_b64.len()
++        );
++
++        let previews = std::sync::Arc::new(vec![large_png_b64, small_1bit_png_b64]);
 +        let exec_calls = std::sync::Arc::new(AtomicUsize::new(0));
 +        let exec_router = Router::new()
 +            .route(
 +                centaur_codemode_protocol::wire::IMAGE_EXEC_PATH,
 +                post(
-+                    async move |Shared((png_b64, calls)): Shared<(
-+                        std::sync::Arc<String>,
++                    async move |Shared((previews, calls)): Shared<(
++                        std::sync::Arc<Vec<String>>,
 +                        std::sync::Arc<AtomicUsize>,
 +                    )>,
 +                                Json(_body): Json<Value>| {
-+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
++                        let idx = calls.fetch_add(1, Ordering::SeqCst);
 +                        Json(json!({
 +                            "ok": true,
-+                            "result": format!("id photo {n}"),
++                            "result": format!("id photo {}", idx + 1),
 +                            "logs": [],
-+                            "preview": png_b64.as_str(),
++                            "preview": previews[idx].as_str(),
 +                        }))
 +                    },
 +                ),
 +            )
 +            .with_state((
-+                std::sync::Arc::clone(&large_png_b64),
++                std::sync::Arc::clone(&previews),
 +                std::sync::Arc::clone(&exec_calls),
 +            ));
 +        let exec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1139,7 +1155,7 @@ index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989
 +            events(&brain, thread, "exe_large_png"),
 +        )
 +        .await
-+        .expect("large PNG turn finishes");
++        .expect("large and expanding PNG turn finishes");
 +        assert!(
 +            log.contains("Both ID sides checked without compaction."),
 +            "{log}"
@@ -1152,7 +1168,8 @@ index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989
 +            3,
 +            "expected exactly 3 model calls (2 tool steps + final answer, zero compaction)"
 +        );
-+        // Final request must still carry BOTH images, re-encoded as compact JPEGs.
++        // Final request must still carry BOTH images (earlier front image and
++        // expanded-then-fitted 1-bit back scan), re-encoded as compact JPEGs.
 +        let mut final_images = Vec::new();
 +        for msg in reqs[2]["messages"].as_array().unwrap() {
 +            if let Some(blocks) = msg["content"].as_array() {
@@ -1193,22 +1210,25 @@ index e8aef560618a3fee5ba24a3fc225ceeb19eac78c..e4448df054487e83daa382ef2fad5989
      /// `WebSearch` and `WebFetch` tools (which bypass time-bounded connectors)
      /// and pins the environment date to the cutoff day.
 diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
-index 93f833983c6fd5c222745ec9e7d22cc862459775..01cc3992e19fdec5ce638fe56d2058682208ab8d 100644
+index 93f83398..a23f6eb0 100644
 --- a/crates/centaur-brain/src/worker.rs
 +++ b/crates/centaur-brain/src/worker.rs
-@@ -1187,6 +1187,11 @@ impl Brain {
+@@ -1187,6 +1187,14 @@ impl Brain {
              .subscription
              .as_ref()
              .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
 +        let claude_preview = session_model.backend.as_str() == "claude"
-+            && (!crate::reply_files::compliance_zdr_enclave() || thread_key.starts_with("wf:"));
++            && crate::reply_files::claude_preview_allowed(
++                crate::reply_files::compliance_zdr_enclave(),
++                thread_key,
++            );
 +        let preview_images = as_of.is_none() && (images.is_some() || claude_preview);
 +        let preview_max_data_url_bytes = (claude_preview && images.is_none())
 +            .then_some(crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES);
          let delivery = crate::reply_files::Delivery::new(thread_key, as_of);
          for mut tool in self.code_mode.tools(
              thread_key,
-@@ -1199,6 +1204,8 @@ impl Brain {
+@@ -1199,6 +1207,8 @@ impl Brain {
              tool.enable_files(
                  nanocode_session_id,
                  images.is_some(),
@@ -1217,3 +1237,6 @@ index 93f833983c6fd5c222745ec9e7d22cc862459775..01cc3992e19fdec5ce638fe56d205868
                  delivery == crate::reply_files::Delivery::Automatic,
              );
              tools = tools.tool(tool);
+-- 
+2.50.1 (Apple Git-155)
+
