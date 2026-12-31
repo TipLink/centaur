@@ -1119,37 +1119,62 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
     let valid = json!({"ok":true,"team":{"id":"T12345"},"authed_user":{
        "id":"U12345","scope":"channels:history,channels:read,groups:read,groups:history,chat:write","access_token":"synthetic-user","token_type":"user"}});
     let mut replies = Vec::new();
-    for (key, value) in [
-        ("id", "U99999"),
-        ("token_type", "bot"),
-        ("scope", "channels:read"),
-        ("scope", "channels:read,channels:history"),
-        ("scope", "channels:read,channels:history,chat:write"),
+    let mut refusals = Vec::new();
+    let not_granted = "Slack did not grant these permissions: ";
+    let not_allowed = "Slack granted permissions that are not allowed here: ";
+    for (key, value, message) in [
+        ("id", "U99999", "different Slack account".to_owned()),
+        ("token_type", "bot", "did not return personal access".into()),
         (
             "scope",
-            "channels:read,channels:history,groups:read,groups:history,chat:write,im:history",
+            "identify,channels:read",
+            format!("{not_granted}channels:history, groups:read, groups:history, chat:write."),
         ),
         (
             "scope",
-            "channels:read,channels:history,groups:read,groups:history,chat:write,search:read",
+            "channels:read,channels:history,groups:read,groups:history",
+            format!("{not_granted}chat:write."),
+        ),
+        (
+            "scope",
+            "channels:read,channels:history,groups:read,groups:history,chat:write,im:history",
+            format!("{not_allowed}im:history."),
+        ),
+        (
+            "scope",
+            "identify,channels:read,channels:history,groups:read,groups:history,chat:write,search:read",
+            format!("{not_allowed}search:read."),
+        ),
+        (
+            "scope",
+            "channels:read,channels:history,groups:read,groups:history,im:history",
+            format!("{not_granted}chat:write. {not_allowed}im:history."),
         ),
     ] {
         let mut bad = valid.clone();
         bad["authed_user"][key] = json!(value);
         replies.push(bad.to_string());
+        refusals.push(message);
     }
     let mut wrong_team = valid.clone();
     wrong_team["team"]["id"] = json!("T00000");
     replies.push(wrong_team.to_string());
+    refusals.push("different Slack workspace".into());
     replies.push(
         json!({"ok":true,"team":{"id":"T12345"},"authed_user":{"id":"U12345"},
         "scope":"channels:read,channels:history,groups:read,groups:history,chat:write","token_type":"bot","access_token":"synthetic-bot"})
         .to_string(),
     );
+    refusals.push("did not return personal access".into());
     // A successful exchange response need not contain a personal grant.
     replies
         .push(json!({"ok":true,"team":{"id":"T12345"},"authed_user":{"id":"U12345"}}).to_string());
     replies.push(valid.to_string());
+    // Slack can add `identify` to what was asked for.
+    let mut identify = valid.clone();
+    identify["authed_user"]["scope"] =
+        json!("identify,channels:history,channels:read,groups:read,groups:history,chat:write");
+    replies.push(identify.to_string());
     let (base, handle) = spawn_mock(replies).await;
     super::SLACK_API_BASE
         .scope(base, async {
@@ -1264,13 +1289,30 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
                 .await
                 .unwrap()
             };
-            for _ in 0..9 {
+            for message in &refusals {
+                let refused = connect(owner, get(&router, owner, start).await).await;
+                assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+                let page = std::str::from_utf8(&body).unwrap();
+                assert!(page.contains(message), "{message}: {page}");
+                // Following the page must never uninstall the app for the whole workspace.
                 assert_eq!(
-                    connect(owner, get(&router, owner, start).await)
-                        .await
-                        .status(),
-                    StatusCode::UNPROCESSABLE_ENTITY
+                    page.contains(not_allowed),
+                    page.contains("Do not remove the app in Slack"),
+                    "{page}"
                 );
+                for hidden in [
+                    "synthetic",
+                    "code=mock",
+                    "state=",
+                    "identify",
+                    "U12345",
+                    "U99999",
+                    "T12345",
+                    "T00000",
+                ] {
+                    assert!(!page.contains(hidden), "{hidden}: {page}");
+                }
                 assert_eq!(count().await, 0);
             }
             let incomplete = connect(owner, get(&router, owner, start).await).await;
@@ -1281,13 +1323,32 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
             assert!(!page.contains("Try again") && !page.contains("(parse)"));
             assert!(!page.contains("U12345") && !page.contains("T12345"));
             assert_eq!(count().await, 0);
-            assert_eq!(
-                connect(owner, get(&router, owner, start).await)
+            // Exactly the five, and then again with `identify`, which is not saved.
+            for _ in 0..2 {
+                assert_eq!(
+                    connect(owner, get(&router, owner, start).await)
+                        .await
+                        .status(),
+                    StatusCode::FOUND
+                );
+                assert_eq!(count().await, 1);
+                assert_eq!(
+                    sqlx::query_scalar::<_, Value>(
+                        "SELECT scopes FROM broker_credentials WHERE oauth_app_id=$1"
+                    )
+                    .bind(app_id)
+                    .fetch_one(&pool)
                     .await
-                    .status(),
-                StatusCode::FOUND
-            );
-            assert_eq!(count().await, 1);
+                    .unwrap(),
+                    json!([
+                        "channels:read",
+                        "channels:history",
+                        "groups:read",
+                        "groups:history",
+                        "chat:write"
+                    ])
+                );
+            }
             let card = json_body(get(&router, owner, settings).await).await;
             let slack = card["data"]["apps"]
                 .as_array()
