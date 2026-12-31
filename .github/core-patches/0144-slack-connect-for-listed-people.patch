@@ -1,0 +1,139 @@
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs b/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs
+index 7aa44ac4..9c3eca30 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs
+@@ -91,7 +91,7 @@ pub(super) async fn eligible(
+     Ok(binding(pool, app, user).await?.filter(|b| {
+         state
+             .user_assertions()
+-            .sole_settings_owner(&oid("prn", b.principal))
++            .settings_owner(&oid("prn", b.principal))
+     }))
+ }
+ 
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs b/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
+index bcf4d6a8..4a96aca1 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
+@@ -1055,22 +1055,31 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+     .await;
+     let other = insert_user(&pool, "admin@example.test", true).await;
+     let owner = insert_user(&pool, "person@example.test", false).await;
+-    let pid: i64 = sqlx::query_scalar(
+-        "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
+-        VALUES ('user',$1,$1,now(),now()) RETURNING id",
+-    )
+-    .bind(owner)
+-    .fetch_one(&pool)
+-    .await
+-    .unwrap();
+-    sqlx::query(
+-        "INSERT INTO user_identities(user_id,provider,subject,team_id,created_at,updated_at)
+-       VALUES ($1,'slack','U12345','T12345',now(),now())",
+-    )
+-    .bind(owner)
+-    .execute(&pool)
+-    .await
+-    .unwrap();
++    let colleague = insert_user(&pool, "colleague@example.test", false).await;
++    // `other` could connect Slack as well, but is not listed.
++    let mut principals = Vec::new();
++    for (user, member) in [(owner, "U12345"), (colleague, "U67890"), (other, "U24680")] {
++        principals.push(
++            sqlx::query_scalar::<_, i64>(
++                "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
++                VALUES ('user',$1,$1,now(),now()) RETURNING id",
++            )
++            .bind(user)
++            .fetch_one(&pool)
++            .await
++            .unwrap(),
++        );
++        sqlx::query(
++            "INSERT INTO user_identities(user_id,provider,subject,team_id,created_at,updated_at)
++           VALUES ($1,'slack',$2,'T12345',now(),now())",
++        )
++        .bind(user)
++        .bind(member)
++        .execute(&pool)
++        .await
++        .unwrap();
++    }
++    let pid = principals[0];
+     let app_id = insert_app(
+         &pool,
+         "slack",
+@@ -1093,9 +1102,15 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+         .with_console_session(config());
+     let unconfigured = build_router_with_app_state(state.clone());
+     let issuer = TestIssuer::new("test", Algorithm::ES256);
+-    let router = build_router_with_app_state(state.with_user_assertions(
+-        issuer.assertions_with_settings("test-client", &format!("test-client:{}", oid("prn", pid))),
+-    ));
++    let router =
++        build_router_with_app_state(state.with_user_assertions(issuer.assertions_with_settings(
++            "test-client",
++            &format!(
++                "test-client:{},test-client:{}",
++                oid("prn", pid),
++                oid("prn", principals[1])
++            ),
++        )));
+     let get = async |r: &Router, uid, path: &str| {
+         send(r, request(Method::GET, path, &console_headers(uid), None)).await
+     };
+@@ -1194,6 +1209,16 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+                 .await
+             };
+             assert_eq!(connect(other, begin).await.status(), StatusCode::NOT_FOUND);
++            // Another listed person has a connection of their own, and never finishes somebody else's.
++            assert_eq!(
++                get(&router, colleague, start).await.status(),
++                StatusCode::FOUND
++            );
++            let begin = get(&router, owner, start).await;
++            assert_eq!(
++                connect(colleague, begin).await.status(),
++                StatusCode::BAD_REQUEST
++            );
+             // App substitution and browser-session mix-ups are rejected before exchanging a code.
+             let start_for_original = get(&router, owner, start).await;
+             sqlx::query("update oauth_apps set client_id='other-client' where id=$1")
+@@ -1276,6 +1301,12 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+             assert_eq!(accounts.len(), 1);
+             assert_eq!(accounts[0]["history"], true);
+             assert_eq!(accounts[0]["send"], true);
++            assert!(
++                account_grants(&pool, principals[1])
++                    .await
++                    .unwrap()
++                    .is_empty()
++            );
+             let binding = accounts[0]["binding"].as_str().unwrap();
+             let config = approved_account_config(&pool, SecretValues::Redacted, pid, binding)
+                 .await
+diff --git a/crates/centaur-api-server/src/user_assertion.rs b/crates/centaur-api-server/src/user_assertion.rs
+index 52d26ff9..45cd420e 100644
+--- a/crates/centaur-api-server/src/user_assertion.rs
++++ b/crates/centaur-api-server/src/user_assertion.rs
+@@ -80,14 +80,13 @@ impl UserAssertions {
+         })
+     }
+ 
+-    // Browser consent has a signed Console session, not an API client. Fail
+-    // closed if the personal settings pilot is absent or is expanded.
+-    pub(crate) fn sole_settings_owner(&self, principal: &str) -> bool {
++    // Browser consent has a signed Console session, not an API client. Only a
++    // person listed for the personal settings may start it.
++    pub(crate) fn settings_owner(&self, principal: &str) -> bool {
+         self.0.as_ref().is_some_and(|v| {
+-            v.settings_access.len() == 1
+-                && v.client_ids
+-                    .iter()
+-                    .any(|id| self.settings_allowed(id, principal))
++            v.client_ids
++                .iter()
++                .any(|id| self.settings_allowed(id, principal))
+         })
+     }
+ 

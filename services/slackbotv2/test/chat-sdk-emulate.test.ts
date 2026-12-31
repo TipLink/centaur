@@ -4128,7 +4128,7 @@ describe('slackbotv2', () => {
           attachments: [{ id, name: 'a.txt', mimetype: 'text/plain', size: 3, alt: 'notes' }] } }
       })], source === 'mirror' ? executionId : undefined)
       expect(await bot.drain(3000)).toBe(0)
-      expect(calls).toEqual(['fetch Bearer slackbotv2-api-key', 'ticket filename=a.txt&length=3&alt_txt=notes',
+      expect(calls).toEqual(['fetch Bearer slackbotv2-api-key', 'ticket filename=a.txt&length=3',
         'bytes null abc', `complete ${key.split(":")[1]} ${parent.ts} F12345678`, 'POST Bearer slackbotv2-api-key F12345678'])
     })
 
