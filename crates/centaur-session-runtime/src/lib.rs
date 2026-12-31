@@ -2796,6 +2796,11 @@ impl SessionRuntime {
                 folded.len()
             )));
         }
+        if matches!(input.max_duration_ms, Some(0)) {
+            return Err(SessionRuntimeError::BadRequest(
+                "max_duration_ms must be greater than 0".to_owned(),
+            ));
+        }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
         let resolved_bot = self.brain_bot_config(thread_key, session).await?;
         let line = folded.into_iter().next().expect("exactly one input line");
@@ -2931,6 +2936,7 @@ impl SessionRuntime {
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
                 input.metadata.as_ref(),
+                input.max_duration_ms,
                 traceparent.as_deref(),
             )
             .await?;
@@ -3742,6 +3748,7 @@ impl SessionRuntime {
                     tokens.hands.as_deref(),
                     None,
                     Some(&Value::Object(public)),
+                    None,
                     None,
                 )
                 .await

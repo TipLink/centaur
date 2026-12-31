@@ -32,6 +32,11 @@ use serde_json::{Value, json};
 use crate::codemode;
 
 pub const GENERATE: &str = "centaur_generate_image";
+/// Maximum data-URL length for Claude `preview_image` tool outputs (~225 KiB
+/// raw JPEG). Keeps dense 150-dpi document pages legible while staying well
+/// below both Nanocode's base64 token-estimate compaction threshold and the
+/// Bedrock gateway's 3,932,160-byte image limit.
+pub const CLAUDE_PREVIEW_MAX_DATA_URL_BYTES: usize = 300 * 1024;
 const BASE: &str = "https://chatgpt.com/backend-api/codex";
 const PNG: &str = "data:image/png;base64,";
 
@@ -51,7 +56,7 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
+pub fn extend(spec: &mut ToolSpec, generated_images: bool, preview_images: bool, files: bool) {
     if spec.name == EXECUTE {
         let props = &mut spec.input_schema["properties"];
         if files {
@@ -60,13 +65,14 @@ pub fn extend(spec: &mut ToolSpec, images: bool, files: bool) {
                 "items":{"type":"object","additionalProperties":false,"required":["path"],
                 "properties":{"path":{"type":"string","minLength":1},"alt":{"type":"string"}}}});
         }
-        if !images {
-            return;
+        if generated_images {
+            props["generated_image"] = json!({"type":"string","minLength":1,
+                "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
         }
-        props["generated_image"] = json!({"type":"string","minLength":1,
-            "description":"Prior centaur_generate_image call ID. Makes the PNG available to connectors at generated.png in this cell only."});
-        props["preview_image"] = json!({"type":"string","minLength":1,
-            "description":"Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."});
+        if preview_images {
+            props["preview_image"] = json!({"type":"string","minLength":1,
+                "description":"Show yourself one image from a connector's cell-relative output path, e.g. after tools.hand.pull_file in this cell. Does not post it."});
+        }
     }
 }
 
@@ -208,7 +214,7 @@ impl Tool for Generate {
                 for item in items {
                     if let ToolOutputContent::InputImage { image_url, .. } = item
                         && let Some(png) = image_url.strip_prefix(PNG)
-                        && let Some(image) = checked_image(png.to_owned(), true).await
+                        && let Some(image) = checked_image(png.to_owned(), true, None).await
                     {
                         return Ok(with_image(
                             format!(
@@ -263,9 +269,13 @@ pub fn generated<'a>(history: &'a [ResponseItem], id: &str) -> Option<&'a str> {
     png
 }
 
-pub async fn preview(text: String, preview: Option<String>) -> ToolOutput {
+pub async fn preview(
+    text: String,
+    preview: Option<String>,
+    max_data_url_bytes: Option<usize>,
+) -> ToolOutput {
     if let Some(bytes) = preview
-        && let Some(image) = checked_image(bytes, false).await
+        && let Some(image) = checked_image(bytes, false, max_data_url_bytes).await
     {
         return with_image(text, image);
     }
@@ -284,7 +294,11 @@ fn with_image(text: String, image_url: String) -> ToolOutput {
     ])
 }
 
-async fn checked_image(encoded: String, require_png: bool) -> Option<String> {
+async fn checked_image(
+    encoded: String,
+    require_png: bool,
+    max_data_url_bytes: Option<usize>,
+) -> Option<String> {
     nanocode_executor::spawn_blocking(move || {
         let bytes = STANDARD.decode(&encoded).ok()?;
         let format = nanocode_image::guess_format(&bytes)?;
@@ -307,8 +321,34 @@ async fn checked_image(encoded: String, require_png: bool) -> Option<String> {
         .and_then(nanocode_image::Decoder::decode)
         .ok()?
         .image;
+        let url = format!("data:{mime};base64,{encoded}");
+        if let Some(max_bytes) = max_data_url_bytes
+            && url.len() > max_bytes
+        {
+            let fitted = nanocode_image::fit_data_url(&url, max_bytes).ok()?;
+            if let Some(fitted_b64) = fitted.strip_prefix("data:image/jpeg;base64,")
+                && let Ok(fitted_bytes) = STANDARD.decode(fitted_b64)
+                && let Some(fitted_fmt) = nanocode_image::guess_format(&fitted_bytes)
+                && let Ok(decoded) = nanocode_image::Decoder::new(
+                    &fitted_bytes,
+                    fitted_fmt,
+                    nanocode_image::Limits {
+                        alloc_bytes_max: nanocode_image::DEFAULT_ALLOC_BYTES_MAX,
+                        dimension_max: None,
+                    },
+                )
+                .and_then(nanocode_image::Decoder::decode)
+            {
+                nanocode_image::remember(
+                    &fitted_bytes,
+                    decoded.image.width(),
+                    decoded.image.height(),
+                );
+            }
+            return Some(fitted);
+        }
         nanocode_image::remember(&bytes, image.width(), image.height());
-        Some(format!("data:{mime};base64,{encoded}"))
+        Some(url)
     })
     .await
     .ok()
@@ -588,6 +628,7 @@ mod tests {
         let result = preview(
             "posted once".into(),
             Some(STANDARD.encode(b"\x89PNG\r\n\x1a\n")),
+            None,
         )
         .await;
         let ToolOutputBody::Text(text) = result.output else {
@@ -595,10 +636,38 @@ mod tests {
         };
         assert!(result.success && text.contains("posted once") && text.contains("Do not repeat"));
         assert_eq!(
-            checked_image(SAMPLE.strip_prefix(PNG).unwrap().into(), true)
+            checked_image(SAMPLE.strip_prefix(PNG).unwrap().into(), true, None)
                 .await
                 .as_deref(),
             Some(SAMPLE)
         );
+    }
+
+    #[tokio::test]
+    async fn claude_preview_exposes_preview_without_generation_and_returns_image() {
+        let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
+        extend(&mut spec, false, true, false);
+        let props = &spec.input_schema["properties"];
+        assert!(props.get("preview_image").is_some());
+        assert!(props.get("generated_image").is_none());
+        assert!(props.get("attach").is_none());
+
+        let result = preview(
+            "cell ok".into(),
+            Some(SAMPLE.strip_prefix(PNG).unwrap().into()),
+            Some(CLAUDE_PREVIEW_MAX_DATA_URL_BYTES),
+        )
+        .await;
+        assert!(result.success);
+        let ToolOutputBody::Content(items) = result.output else {
+            panic!("expected image tool output for Claude preview")
+        };
+        assert!(matches!(
+            items.as_slice(),
+            [
+                ToolOutputContent::InputText { text },
+                ToolOutputContent::InputImage { image_url, .. }
+            ] if text == "cell ok" && image_url == SAMPLE
+        ));
     }
 }

@@ -225,6 +225,8 @@ pub enum Command {
         running_tokens: Option<Box<user_input::RefreshedTokens>>,
         /// Optional caller-supplied execution metadata for telemetry attribution.
         metadata: Option<Value>,
+        /// Optional wall-clock duration budget for this turn, in milliseconds.
+        max_duration_ms: Option<u64>,
         requester_user_id: Option<String>,
         /// Optional W3C `traceparent` header from the caller.
         traceparent: Option<String>,
@@ -581,6 +583,7 @@ struct ActiveSession {
     initial: Mutex<InitialSettings>,
     store: SessionStore,
     inbox: TurnInbox<ThreadLog>,
+    host: Arc<Host>,
     execution: Option<codemode::ExecutionLock>,
     tracer: Option<Arc<otel::ThreadTracer>>,
     /// Kept alive for the inbox's lifetime.
@@ -692,6 +695,7 @@ impl Brain {
                 hands_token,
                 running_tokens,
                 metadata,
+                max_duration_ms,
                 requester_user_id,
                 traceparent,
                 reply,
@@ -708,6 +712,7 @@ impl Brain {
                         hands_token,
                         requester_user_id.as_deref(),
                         metadata.as_ref(),
+                        max_duration_ms,
                         traceparent.as_deref(),
                     )
                     .await;
@@ -814,6 +819,7 @@ impl Brain {
         hands_token: Option<codemode::HandsToken>,
         requester_user_id: Option<&str>,
         caller_metadata: Option<&Value>,
+        max_duration_ms: Option<u64>,
         traceparent: Option<&str>,
     ) -> Result<SubmitOutcome, ThreadError> {
         let line = serde_json::to_string(input_line)
@@ -879,6 +885,7 @@ impl Brain {
                 hands_token,
                 requester_user_id,
                 caller_metadata,
+                max_duration_ms,
                 turn.model.as_deref(),
                 model,
                 thinking,
@@ -1180,6 +1187,11 @@ impl Brain {
             .subscription
             .as_ref()
             .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
+        let claude_preview = session_model.backend.as_str() == "claude"
+            && (!crate::reply_files::compliance_zdr_enclave() || thread_key.starts_with("wf:"));
+        let preview_images = as_of.is_none() && (images.is_some() || claude_preview);
+        let preview_max_data_url_bytes = (claude_preview && images.is_none())
+            .then_some(crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES);
         let delivery = crate::reply_files::Delivery::new(thread_key, as_of);
         for mut tool in self.code_mode.tools(
             thread_key,
@@ -1192,6 +1204,8 @@ impl Brain {
             tool.enable_files(
                 nanocode_session_id,
                 images.is_some(),
+                preview_images,
+                preview_max_data_url_bytes,
                 delivery == crate::reply_files::Delivery::Automatic,
             );
             tools = tools.tool(tool);
@@ -1327,8 +1341,16 @@ impl Brain {
         if existing.is_none() || needs_overwrite {
             save_record(self.storage.sql.as_ref(), &record, existing.is_some()).await?;
         }
-        let (inbox, pump) =
-            TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
+        let inbox_host: Arc<dyn InboxHost> = host.clone();
+        let (inbox, pump) = TurnInbox::open(
+            (*runtime).clone(),
+            &store,
+            record,
+            log,
+            inbox_host,
+            LOG_WINDOW,
+        )
+        .await?;
         nanocode_executor::spawn(pump);
         Ok(ActiveSession {
             interactive,
@@ -1337,6 +1359,7 @@ impl Brain {
             initial: Mutex::new(initial),
             store,
             inbox,
+            host,
             execution,
             tracer,
             _runtime: runtime,
@@ -1731,6 +1754,7 @@ impl Thread {
         hands_token: Option<codemode::HandsToken>,
         requester_user_id: Option<&str>,
         caller_metadata: Option<&Value>,
+        max_duration_ms: Option<u64>,
         requested_model_raw: Option<&str>,
         requested_model: Option<ModelSelection>,
         requested_thinking: Option<Thinking>,
@@ -1929,6 +1953,9 @@ impl Thread {
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);
+        }
+        if !steer && let Some(max_duration_ms) = max_duration_ms.filter(|ms| *ms > 0) {
+            metadata["max_duration_ms"] = json!(max_duration_ms);
         }
         if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
             metadata["turn_metadata"] = Value::Object(turn_metadata);
@@ -2278,6 +2305,127 @@ impl Thread {
         });
     }
 
+    /// Return `(max_duration_ms, deadline_epoch_ms)` for a turn that carries a
+    /// duration budget, persisting `deadline_epoch_ms` into `log_turns.metadata`
+    /// the first time the turn is driven so Brain restarts keep the original
+    /// deadline instead of resetting the clock.
+    async fn ensure_turn_deadline(&self, request_id: &str) -> Result<Option<(u64, u64)>, String> {
+        let Some(turn) = self
+            .log
+            .turn(request_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        if turn.state.is_terminal() {
+            return Ok(None);
+        }
+        let Some((max_duration_ms, existing_deadline)) = turn_duration_limit(turn.metadata.get())
+        else {
+            return Ok(None);
+        };
+        if let Some(deadline_epoch_ms) = existing_deadline {
+            return Ok(Some((max_duration_ms, deadline_epoch_ms)));
+        }
+        let deadline_epoch_ms = now_epoch_ms().saturating_add(max_duration_ms);
+        let patch = json!({ "deadline_epoch_ms": deadline_epoch_ms }).to_string();
+        let update = SqlStatement {
+            sql: self.log.host().dialect().pick(&[
+                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
+                 WHERE scope = ?1 AND request_id = ?2 AND status IN ('queued', 'running') \
+                 RETURNING request_id",
+                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
+                 WHERE scope = $1::text AND request_id = $2::text AND status IN ('queued', 'running') \
+                 RETURNING request_id",
+            ]),
+            params: vec![self.log.scope(), request_id, &patch],
+        };
+        self.log
+            .host()
+            .run(SqlAccess::Write, "persist turn deadline", &[update])
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Some((max_duration_ms, deadline_epoch_ms)))
+    }
+
+    /// Fail a turn whose `max_duration_ms` budget has elapsed and cancel any
+    /// live in-flight execution in the nanocode agent. Returns `true` only if
+    /// this call transitioned the turn to `Failed`.
+    async fn fail_timed_out_turn(
+        &self,
+        active: &ActiveSession,
+        request_id: &str,
+        max_duration_ms: u64,
+    ) -> Result<bool, String> {
+        let error = format!("execution exceeded max_duration_ms={max_duration_ms}");
+        let fields = Map::from_iter([("error".to_owned(), json!(error))]);
+        let Some((_, event)) = self
+            .log
+            .finish(request_id, TurnState::Failed, &fields)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        let seq = event.seq;
+        if let Err(publish_error) = active.host.publish(vec![event]).await {
+            self.wake(seq);
+            warn!(
+                session_id = %self.session_id,
+                execution_id = %request_id,
+                %publish_error,
+                "could not publish timed-out turn event"
+            );
+        }
+        match active.inbox.agent().cancel_request(request_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // The main agent pass is no longer active (e.g., waiting on
+                // subagents or a subagent completion pass, or expired across a
+                // restart). Close active subagents and cancel any remaining
+                // completion passes for this turn; never run this branch when
+                // `cancel_request` returned `true` so we cannot touch a next
+                // queued turn.
+                if let Some(subagents) = active._runtime.subagents()
+                    && let Err(close_error) = subagents.close_all(&active.session_id).await
+                {
+                    warn!(
+                        session_id = %self.session_id,
+                        execution_id = %request_id,
+                        %close_error,
+                        "could not close subagents on timed-out turn"
+                    );
+                }
+                for (live_id, _) in active.inbox.agent().turn_controls() {
+                    if (live_id == request_id
+                        || live_id
+                            .starts_with(nanocode::durability::facts::COMPLETION_REQUEST_PREFIX))
+                        && let Err(cancel_error) =
+                            active.inbox.agent().cancel_request(&live_id).await
+                    {
+                        warn!(
+                            session_id = %self.session_id,
+                            execution_id = %request_id,
+                            live_request_id = %live_id,
+                            %cancel_error,
+                            "could not cancel timed-out completion request"
+                        );
+                    }
+                }
+            }
+            Err(cancel_error) => {
+                warn!(
+                    session_id = %self.session_id,
+                    execution_id = %request_id,
+                    %cancel_error,
+                    "could not cancel timed-out nanocode request"
+                );
+            }
+        }
+        Ok(true)
+    }
+
     /// Run queued turns until the inbox is idle. One driver per thread.
     fn drive(self: &Arc<Self>, brain: &Arc<Brain>, thread_ref: &ThreadRef) {
         if self.driving.swap(true, Ordering::AcqRel) {
@@ -2301,7 +2449,72 @@ impl Thread {
                     NextTurn::Run(id) => Some(id),
                 };
                 let active = thread.active_session();
-                match active.inbox.drive(target.as_deref()).await {
+                let tracked_turn = match &target {
+                    Some(id) => Some(id.clone()),
+                    None => thread.running().await.ok().flatten(),
+                };
+                let mut deadline_guard = None;
+                if let Some(turn_id) = tracked_turn {
+                    match thread.ensure_turn_deadline(&turn_id).await {
+                        Ok(Some((max_duration_ms, deadline_epoch_ms))) => {
+                            let remaining_ms = deadline_epoch_ms.saturating_sub(now_epoch_ms());
+                            if remaining_ms == 0 {
+                                if let Err(error) = thread
+                                    .fail_timed_out_turn(&active, &turn_id, max_duration_ms)
+                                    .await
+                                {
+                                    warn!(
+                                        session_id = %thread.session_id,
+                                        request_id = %turn_id,
+                                        %error,
+                                        "failed to expire timed-out turn"
+                                    );
+                                }
+                                continue;
+                            }
+                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                            let watch_thread = Arc::clone(&thread);
+                            let watch_active = Arc::clone(&active);
+                            nanocode_executor::spawn(async move {
+                                let wait =
+                                    nanocode_executor::sleep(Duration::from_millis(remaining_ms));
+                                tokio::select! {
+                                    _ = wait => {
+                                        if let Err(error) = watch_thread
+                                            .fail_timed_out_turn(
+                                                &watch_active,
+                                                &turn_id,
+                                                max_duration_ms,
+                                            )
+                                            .await
+                                        {
+                                            warn!(
+                                                session_id = %watch_thread.session_id,
+                                                request_id = %turn_id,
+                                                %error,
+                                                "failed to enforce turn max_duration_ms"
+                                            );
+                                        }
+                                    }
+                                    _ = cancel_rx => {}
+                                }
+                            });
+                            deadline_guard = Some(cancel_tx);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!(
+                                session_id = %thread.session_id,
+                                request_id = %turn_id,
+                                %error,
+                                "could not read or persist turn deadline"
+                            );
+                        }
+                    }
+                }
+                let driven = active.inbox.drive(target.as_deref()).await;
+                drop(deadline_guard);
+                match driven {
                     Ok(Driven::Idle) => {
                         let pending = thread.log.pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
@@ -2395,66 +2608,82 @@ struct Host {
     tracer: Option<Arc<otel::ThreadTracer>>,
 }
 
+/// Returns `(request_id, completed)` when `body` is a turn's own non-steered
+/// terminal `result` event (excluding subagent events and steered cancellations).
+fn root_terminal_result<'a>(
+    request_id: Option<&'a str>,
+    body: &'a Value,
+) -> Option<(&'a str, bool)> {
+    if body["type"] == "result"
+        && body["source"] != "subagent"
+        && !(body["status"] == "cancelled" && body["steered"] == true)
+    {
+        let request_id = request_id.or_else(|| body["request_id"].as_str())?;
+        Some((request_id, body["status"] == "completed"))
+    } else {
+        None
+    }
+}
+
 impl InboxHost for Host {
     fn publish(&self, events: Vec<LoggedEvent>) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let Some(seq) = events.iter().map(|event| event.seq).max() else {
                 return Ok(());
             };
-            if seq > *self.wake.borrow() {
+            let terminal_results: Vec<(u64, String, bool)> = events
+                .iter()
+                .filter_map(|event| {
+                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
+                        return None;
+                    }
+                    let expanded = event.expanded(&self.session_id).ok()?;
+                    let body = serde_json::from_str::<Value>(expanded.event.get()).ok()?;
+                    let (request_id, completed) =
+                        root_terminal_result(expanded.request_id.as_deref(), &body)?;
+                    Some((event.seq, request_id.to_owned(), completed))
+                })
+                .collect();
+            let has_terminal_result = !terminal_results.is_empty();
+            if seq > *self.wake.borrow() || has_terminal_result {
                 self.log.flush().await.map_err(|error| error.to_string())?;
                 // Cancel any still-pending questions for a terminal turn before
                 // waking SSE streams so an immediate `GET /user-input/{id}`
                 // sees `status: "cancelled"` and dismisses the Slack card.
-                for event in &events {
-                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
-                        continue;
-                    }
-                    if let Ok(expanded) = event.expanded(&self.session_id)
-                        && let Ok(body) = serde_json::from_str::<Value>(expanded.event.get())
-                        && body["type"] == "result"
-                        && body["source"] != "subagent"
-                        && !(body["status"] == "cancelled" && body["steered"] == true)
-                        && let Some(request_id) = expanded
-                            .request_id
-                            .as_deref()
-                            .or_else(|| body["request_id"].as_str())
-                    {
-                        if let Some(pool) = self.code_mode.reply_pool.clone() {
-                            let thread = self.thread_key.clone();
-                            let execution = request_id.to_owned();
-                            let success =
-                                body["status"] == "completed" && crate::reply_files::enabled();
-                            self.code_mode
-                                .runtime
-                                .spawn(async move {
-                                    crate::reply_files::finish(&pool, &thread, &execution, success)
-                                        .await
-                                })
-                                .await
-                                .map_err(|e| e.to_string())?
-                                .map_err(|e| e.to_string())?;
-                        }
-                        if let Err(error) = self
-                            .questions
-                            .cancel_turn(
-                                request_id,
-                                "the turn ended before the question was answered",
-                            )
+                for (_, request_id, completed) in &terminal_results {
+                    if let Some(pool) = self.code_mode.reply_pool.clone() {
+                        let thread = self.thread_key.clone();
+                        let execution = request_id.clone();
+                        let success = *completed && crate::reply_files::enabled();
+                        self.code_mode
+                            .runtime
+                            .spawn(async move {
+                                crate::reply_files::finish(&pool, &thread, &execution, success)
+                                    .await
+                            })
                             .await
-                        {
-                            warn!(
-                                %error,
-                                execution_id = request_id,
-                                "could not close terminal turn's questions"
-                            );
-                        }
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Err(error) = self
+                        .questions
+                        .cancel_turn(
+                            request_id,
+                            "the turn ended before the question was answered",
+                        )
+                        .await
+                    {
+                        warn!(
+                            %error,
+                            execution_id = request_id,
+                            "could not close terminal turn's questions"
+                        );
                     }
                 }
                 self.wake.send_if_modified(|latest| {
                     let newer = seq > *latest;
                     *latest = (*latest).max(seq);
-                    newer
+                    newer || has_terminal_result
                 });
             }
             let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
@@ -2462,12 +2691,20 @@ impl InboxHost for Host {
                 // Live-only telemetry events (`model.call.completed`,
                 // `model.attempt.*`) arrive with `seq == 0`; durable events
                 // (including `model.call.failed`) arrive with `seq > 0`.
+                // Always forward a turn's own terminal `result` event even if a
+                // concurrent streaming event advanced `last_forwarded_seq`
+                // while `publish` awaited log/question/reply-file cleanup.
                 let is_live_telemetry = event.seq == 0;
                 let is_new_durable = event.seq > prev_forwarded;
-                if !is_live_telemetry && !is_new_durable {
+                let is_terminal_result = event.seq > 0
+                    && terminal_results
+                        .iter()
+                        .any(|(term_seq, _, _)| *term_seq == event.seq);
+                if !is_live_telemetry && !is_new_durable && !is_terminal_result {
                     continue;
                 }
-                let needs_activity = is_new_durable && self.activity_events.is_some();
+                let needs_activity =
+                    (is_new_durable || is_terminal_result) && self.activity_events.is_some();
                 let raw = event.event.get();
                 let maybe_model_telemetry = has_model_telemetry(raw);
                 let needs_otel = self
@@ -3793,6 +4030,24 @@ async fn fail_exhausted_restarts(
         }
     }
     Ok(max_seq)
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn turn_duration_limit(metadata: &str) -> Option<(u64, Option<u64>)> {
+    let value: Value = serde_json::from_str(metadata).ok()?;
+    let max_duration_ms = value
+        .get("max_duration_ms")?
+        .as_u64()
+        .filter(|ms| *ms > 0)?;
+    let deadline_epoch_ms = value.get("deadline_epoch_ms").and_then(Value::as_u64);
+    Some((max_duration_ms, deadline_epoch_ms))
 }
 
 async fn has_legacy_nanocode_log(sql: &dyn Sql) -> Result<bool, Error> {
@@ -5322,6 +5577,7 @@ mod tests {
                         None,
                         Some(fields),
                         None,
+                        None,
                     )
                     .await
             };
@@ -5345,6 +5601,7 @@ mod tests {
                     None,
                     None,
                     Some(&metadata),
+                    None,
                     None,
                     None,
                     None,
@@ -5374,6 +5631,7 @@ mod tests {
                         None,
                         None,
                         fields,
+                        None,
                         None,
                     )
                     .await
@@ -5431,6 +5689,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     brain.thinking,
                     &brain.codex_fast_models,
                     None,
@@ -5452,6 +5711,7 @@ mod tests {
                     None,
                     None,
                     Some(&own),
+                    None,
                     None,
                 )
                 .await;
@@ -5515,6 +5775,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
             assert!(
@@ -5542,6 +5803,7 @@ mod tests {
                         None,
                         None,
                         (!steer && id != "queued").then_some("U1"),
+                        None,
                         None,
                         None,
                     )

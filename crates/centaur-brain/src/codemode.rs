@@ -314,6 +314,8 @@ impl CodeMode {
                 execution: execution.filter(|_| kind == Kind::Execute).cloned(),
                 spec: kind.spec(credential_selector),
                 images: false,
+                preview_images: false,
+                preview_max_data_url_bytes: None,
                 root_session: None,
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
@@ -649,6 +651,8 @@ pub struct CentaurTool {
     execution: Option<ExecutionLock>,
     spec: ToolSpec,
     images: bool,
+    preview_images: bool,
+    preview_max_data_url_bytes: Option<usize>,
     root_session: Option<String>,
     thread_key: String,
     log: Arc<dyn Turns>,
@@ -864,11 +868,20 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
 }
 
 impl CentaurTool {
-    pub fn enable_files(&mut self, session: &str, images: bool, files: bool) {
+    pub fn enable_files(
+        &mut self,
+        session: &str,
+        generated_images: bool,
+        preview_images: bool,
+        preview_max_data_url_bytes: Option<usize>,
+        files: bool,
+    ) {
         if self.kind == Kind::Execute {
-            self.images = images;
+            self.images = generated_images;
+            self.preview_images = preview_images;
+            self.preview_max_data_url_bytes = preview_max_data_url_bytes;
             self.root_session = files.then(|| session.to_owned());
-            crate::images::extend(&mut self.spec, images, files);
+            crate::images::extend(&mut self.spec, generated_images, preview_images, files);
         }
     }
 
@@ -955,8 +968,12 @@ impl Tool for CentaurTool {
                 ));
             }
             let preview = args.get("preview_image").is_some();
-            if preview || args.get("generated_image").is_some() {
-                if !self.images || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()) {
+            let generated = args.get("generated_image").is_some();
+            if preview || generated {
+                if (preview && !self.preview_images)
+                    || (generated && !self.images)
+                    || turn.token.as_ref().is_none_or(|t| t.as_of.is_some())
+                {
                     return Ok(ToolOutput::error(UNAVAILABLE));
                 }
                 if preview && args["preview_image"].as_str().is_none_or(str::is_empty) {
@@ -994,7 +1011,12 @@ impl Tool for CentaurTool {
                 );
             }
             let result = if preview && !rendered.is_error {
-                crate::images::preview(rendered.text, rendered.preview).await
+                crate::images::preview(
+                    rendered.text,
+                    rendered.preview,
+                    self.preview_max_data_url_bytes,
+                )
+                .await
             } else {
                 output(rendered)
             };
@@ -1380,7 +1402,7 @@ pub(crate) mod tests {
             .into_iter()
             .find(|tool| tool.kind() == Kind::Execute)
             .unwrap();
-        cell.enable_files("parent", true, false);
+        cell.enable_files("parent", true, true, None, false);
         let run = |session: &'static str| {
             let args = json!({"code": session, "generated_image": "image"});
             let input = ToolInput::Function(serde_json::value::to_raw_value(&args).unwrap());
@@ -2040,6 +2062,104 @@ pub(crate) mod tests {
             exec_with.spec.input_schema["properties"]["credentials"]["enum"],
             json!(["user", "bot"])
         );
+    }
+
+    #[tokio::test]
+    async fn claude_preview_image_runs_while_generated_image_is_refused() {
+        const SAMPLE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let seen = Seen::default();
+        let server = serve(
+            vec![(
+                IMAGE_EXEC_PATH,
+                200,
+                json!({
+                    "ok": true,
+                    "result": "rendered",
+                    "logs": [],
+                    "preview": SAMPLE_PNG,
+                }),
+            )],
+            &seen,
+        )
+        .await;
+        let cm = code_mode(&server);
+        let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            account_approver: None,
+            cancel_requested: false,
+            caller: None,
+            request_id: "req-claude".into(),
+            token: Some(TurnToken {
+                token: "tok-claude".into(),
+                expires_at: now_secs() + 600,
+                as_of: None,
+                requester: None,
+            }),
+            bot_token: None,
+            hands_token: None,
+        })));
+        let mut exec = cm
+            .tools("thread-claude", &turns, None, None, false, None)
+            .into_iter()
+            .find(|tool| tool.kind() == Kind::Execute)
+            .unwrap();
+        exec.enable_files("sess-claude", false, true, None, false);
+
+        assert!(
+            exec.spec.input_schema["properties"]
+                .get("preview_image")
+                .is_some()
+        );
+        assert!(
+            exec.spec.input_schema["properties"]
+                .get("generated_image")
+                .is_none()
+        );
+
+        let refused = exec
+            .execute(
+                ToolInput::Function(
+                    serde_json::value::to_raw_value(
+                        &json!({"code": "return 1", "generated_image": "img-1"}),
+                    )
+                    .unwrap(),
+                ),
+                ToolContext::new("claude", "sess-claude", "call-gen", &[], usize::MAX),
+            )
+            .await
+            .unwrap();
+        assert!(!refused.success);
+        assert!(matches!(
+            refused.output,
+            nanocode::tool_contract::ToolOutputBody::Text(ref t) if t == UNAVAILABLE
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+
+        let preview = exec
+            .execute(
+                ToolInput::Function(
+                    serde_json::value::to_raw_value(
+                        &json!({"code": "return 'rendered'", "preview_image": "page-1.png"}),
+                    )
+                    .unwrap(),
+                ),
+                ToolContext::new("claude", "sess-claude", "call-prev", &[], usize::MAX),
+            )
+            .await
+            .unwrap();
+        assert!(preview.success);
+        let nanocode::tool_contract::ToolOutputBody::Content(items) = preview.output else {
+            panic!("expected image tool output from preview_image");
+        };
+        let expected_url = format!("data:image/png;base64,{SAMPLE_PNG}");
+        assert!(matches!(
+            items.as_slice(),
+            [
+                nanocode::tool_contract::ToolOutputContent::InputText { .. },
+                nanocode::tool_contract::ToolOutputContent::InputImage { image_url, .. }
+            ] if image_url == &expected_url
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap()[0].2["preview_image"], "page-1.png");
     }
 
     #[tokio::test]

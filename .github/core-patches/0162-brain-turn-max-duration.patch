@@ -1,0 +1,1647 @@
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index e3207ccaec591f35ddd6b597111f47c871cdad4c..e8aef560618a3fee5ba24a3fc225ceeb19eac78c 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -230,6 +230,9 @@ struct SubmitRequest {
+     /// Caller-supplied execution metadata for telemetry attribution.
+     #[serde(default)]
+     metadata: Option<Value>,
++    /// Optional wall-clock duration budget for this turn, in milliseconds.
++    #[serde(default)]
++    max_duration_ms: Option<u64>,
+ }
+ 
+ async fn dispatch_modes(State(state): State<AppState>) -> Json<Vec<Mode>> {
+@@ -365,6 +368,12 @@ async fn submit(
+         tool_token.as_ref(),
+         traceparent.as_deref(),
+     ));
++    if !request.steer && matches!(request.max_duration_ms, Some(0)) {
++        return error(
++            StatusCode::BAD_REQUEST,
++            "max_duration_ms must be greater than 0",
++        );
++    }
+     let thread = match state.thread(thread_key, pin).await {
+         Ok(thread) => thread,
+         Err(response) => return *response,
+@@ -380,6 +389,9 @@ async fn submit(
+         hands_token,
+         running_tokens: running_tokens.map(Box::new),
+         metadata: request.metadata,
++        max_duration_ms: (!request.steer)
++            .then_some(request.max_duration_ms)
++            .flatten(),
+         requester_user_id: request
+             .requester_user_id
+             .map(|id| id.trim().to_owned())
+@@ -7028,4 +7040,983 @@ pub(crate) mod tests {
+         assert_eq!(exec_calls.len(), 2);
+         assert_eq!(exec_calls[1].1, format!("Bearer {as_of_fresh}"));
+     }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn max_duration_ms_completes_when_turn_finishes_in_time_and_rejects_zero() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(
++            vec![(
++                "/v1/exec",
++                200,
++                json!({"ok": true, "result": 42, "logs": []}),
++            )],
++            &executor_seen,
++        )
++        .await;
++        let (model, _) = model_server(None).await;
++        let brain = brain_with(&model, &executor, None).await;
++        let thread = "slack:C123:timeout-ok.1";
++        let (token, _) = brain.token(thread, now());
++
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_zero",
++                    "tool_token": token,
++                    "max_duration_ms": 0,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Hi"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 400, "{body}");
++
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_in_time",
++                    "tool_token": token,
++                    "max_duration_ms": 15_000,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Hi"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++
++        let seen = events(&brain, thread, "exe_in_time").await;
++        assert!(
++            seen.contains("event: session.execution_completed"),
++            "expected completed event, got {seen}"
++        );
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn max_duration_ms_cuts_slow_turn_and_leaves_thread_usable() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(
++            vec![(
++                "/v1/exec",
++                200,
++                json!({"ok": true, "result": 42, "logs": []}),
++            )],
++            &executor_seen,
++        )
++        .await;
++        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++        let (model, _) = model_server(Some(gate.clone())).await;
++        let brain = brain_with(&model, &executor, None).await;
++        let thread = "slack:C123:timeout-cut.1";
++        let (token, _) = brain.token(thread, now());
++
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_slow",
++                    "tool_token": token,
++                    "max_duration_ms": 250,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Slow turn"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++
++        let seen =
++            tokio::time::timeout(Duration::from_secs(10), events(&brain, thread, "exe_slow"))
++                .await
++                .expect("timed-out turn should terminate promptly");
++        assert!(
++            seen.contains("event: session.execution_failed"),
++            "expected execution_failed, got {seen}"
++        );
++        assert!(
++            seen.contains("execution exceeded max_duration_ms=250"),
++            "expected max_duration_ms error, got {seen}"
++        );
++
++        // Release the stalled first request and allow a follow-up turn to finish.
++        gate.add_permits(4);
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_after_timeout",
++                    "tool_token": token,
++                    "max_duration_ms": 15_000,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Follow-up"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++        let followup = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain, thread, "exe_after_timeout"),
++        )
++        .await
++        .expect("follow-up turn should complete");
++        assert!(
++            followup.contains("event: session.execution_completed"),
++            "expected completed follow-up, got {followup}"
++        );
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn max_duration_ms_persists_deadline_across_brain_restart() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(vec![], &executor_seen).await;
++        let dir = tempfile::tempdir().unwrap();
++        let db_path = dir.path().join("timeout-restart.sqlite");
++        let db_url = format!("sqlite:{}", db_path.display());
++        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++        let (model, requests) = model_server(Some(gate.clone())).await;
++        let keypair = keys::pair();
++        let sessions = SessionIds::new(None).unwrap();
++
++        let spawn = |sessions: SessionIds, keypair: (String, String)| {
++            let db_url = db_url.clone();
++            let model = model.clone();
++            let executor = executor.clone();
++            async move {
++                let (private, public) = keypair;
++                let (commands, receiver) = mpsc::unbounded_channel();
++                let code_mode = crate::codemode::tests::code_mode(&executor);
++                worker::spawn(
++                    worker::Config {
++                        allowed: worker::AllowedBackends::ALL,
++                        hands: None,
++                        database_url: Some(db_url),
++                        default_model: "luna".into(),
++                        thinking: "low".into(),
++                        codex_fast_models: Vec::new(),
++                        openai: worker::openai_client(Some(&model), worker::CodexAuthMode::ApiKey)
++                            .unwrap(),
++                        anthropic_base_url: Some(model.clone()),
++                        anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
++                        gemini_base_url: Some(model),
++                        code_mode: code_mode.clone(),
++                        activity_events: None,
++                        tracer: None,
++                        capture_transcripts: false,
++                        capture_tool_traces: false,
++                    },
++                    receiver,
++                )
++                .unwrap();
++                let state = AppState {
++                    allowed: worker::AllowedBackends::ALL,
++                    allowed_slack_channels: None,
++                    code_mode,
++                    commands,
++                    sessions: sessions.clone(),
++                    verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
++                    hands_verifier: TurnTokenVerifier::from_pem_for(
++                        public.as_bytes(),
++                        HANDS_AUDIENCE,
++                    )
++                    .unwrap(),
++                };
++                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let url = format!("http://{}", listener.local_addr().unwrap());
++                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
++                let server = tokio::spawn(async move {
++                    let _ = axum::serve(listener, router(state))
++                        .with_graceful_shutdown(async move {
++                            let _ = shutdown_rx.await;
++                        })
++                        .await;
++                });
++                let brain = Brain {
++                    url,
++                    signer: TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
++                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
++                    sessions,
++                };
++                (brain, shutdown_tx, server)
++            }
++        };
++
++        // Case A: Brain restarts while a limited turn is running; remaining
++        // budget is honored and cuts the turn without resetting the clock.
++        let thread_a = "slack:C123:timeout-restart-a.1";
++        let (brain1, shutdown1, server1) = spawn(sessions.clone(), keypair.clone()).await;
++        let started_a = std::time::Instant::now();
++        assert_eq!(
++            brain1
++                .submit_body(
++                    thread_a,
++                    json!({
++                        "request_id": "exe_restart_rem",
++                        "max_duration_ms": 800,
++                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Slow across restart"}]}}
++                    }),
++                )
++                .await
++                .0,
++            200
++        );
++        tokio::time::timeout(Duration::from_secs(10), async {
++            loop {
++                if !requests.lock().unwrap().is_empty() {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(15)).await;
++            }
++        })
++        .await
++        .expect("turn should reach model before restart");
++        let _ = shutdown1.send(());
++        let _ = server1.await;
++        drop(brain1);
++
++        let (brain2, shutdown2, server2) = spawn(sessions.clone(), keypair.clone()).await;
++        let seen_a = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain2, thread_a, "exe_restart_rem"),
++        )
++        .await
++        .expect("restarted brain should cut turn at persisted deadline");
++        assert!(
++            seen_a.contains("event: session.execution_failed"),
++            "expected execution_failed after restart, got {seen_a}"
++        );
++        assert!(
++            seen_a.contains("execution exceeded max_duration_ms=800"),
++            "expected max_duration_ms=800 error after restart, got {seen_a}"
++        );
++        assert!(
++            started_a.elapsed() < Duration::from_secs(4),
++            "persisted deadline should not reset to a fresh long window"
++        );
++
++        // Case B: Deadline expires while Brain is down; restarted Brain fails
++        // the turn immediately without issuing a second model request.
++        let thread_b = "slack:C123:timeout-restart-b.1";
++        let before_b = requests.lock().unwrap().len();
++        assert_eq!(
++            brain2
++                .submit_body(
++                    thread_b,
++                    json!({
++                        "request_id": "exe_restart_past",
++                        "max_duration_ms": 250,
++                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Expires during downtime"}]}}
++                    }),
++                )
++                .await
++                .0,
++            200
++        );
++        tokio::time::timeout(Duration::from_secs(10), async {
++            loop {
++                if requests.lock().unwrap().len() > before_b {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(15)).await;
++            }
++        })
++        .await
++        .expect("turn B should start before restart");
++        let count_at_shutdown = requests.lock().unwrap().len();
++        let _ = shutdown2.send(());
++        let _ = server2.await;
++        drop(brain2);
++
++        tokio::time::sleep(Duration::from_millis(350)).await;
++        let (brain3, shutdown3, server3) = spawn(sessions, keypair).await;
++        let seen_b = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain3, thread_b, "exe_restart_past"),
++        )
++        .await
++        .expect("restarted brain should fail already-expired turn");
++        assert!(
++            seen_b.contains("event: session.execution_failed"),
++            "expected execution_failed for expired turn, got {seen_b}"
++        );
++        assert!(
++            seen_b.contains("execution exceeded max_duration_ms=250"),
++            "expected max_duration_ms=250 error for expired turn, got {seen_b}"
++        );
++        assert_eq!(
++            requests.lock().unwrap().len(),
++            count_at_shutdown,
++            "expired turn must not dispatch another model request after restart"
++        );
++        gate.add_permits(8);
++        let _ = shutdown3.send(());
++        let _ = server3.await;
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn no_max_duration_ms_leaves_turn_behavior_unchanged() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(
++            vec![(
++                "/v1/exec",
++                200,
++                json!({"ok": true, "result": 42, "logs": []}),
++            )],
++            &executor_seen,
++        )
++        .await;
++        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++        let (model, requests) = model_server(Some(gate.clone())).await;
++        let brain = brain_with(&model, &executor, None).await;
++        let thread = "slack:C123:timeout-none.1";
++        let (token, _) = brain.token(thread, now());
++
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_unlimited",
++                    "tool_token": token,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "No limit"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++
++        tokio::time::timeout(Duration::from_secs(10), async {
++            loop {
++                if !requests.lock().unwrap().is_empty() {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(15)).await;
++            }
++        })
++        .await
++        .expect("unlimited turn should reach model");
++
++        tokio::time::sleep(Duration::from_millis(350)).await;
++        let status_body: Value = brain
++            .client
++            .get(format!("{}/v1/threads/{thread}", brain.url))
++            .header(AUTHORIZATION, brain.auth_header(thread))
++            .send()
++            .await
++            .unwrap()
++            .json()
++            .await
++            .unwrap();
++        assert_eq!(
++            status_body["running"],
++            json!("exe_unlimited"),
++            "turn without max_duration_ms must stay running"
++        );
++
++        gate.add_permits(2);
++        let seen = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain, thread, "exe_unlimited"),
++        )
++        .await
++        .expect("unlimited turn should complete once unblocked");
++        assert!(
++            seen.contains("event: session.execution_completed"),
++            "expected completed event, got {seen}"
++        );
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn max_duration_ms_closes_running_subagent_and_unblocks_follow_up_turn() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        use axum::extract::State;
++        use std::sync::atomic::{AtomicBool, Ordering};
++
++        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
++        type SubState = (
++            Bodies,
++            std::sync::Arc<tokio::sync::Semaphore>,
++            std::sync::Arc<AtomicBool>,
++        );
++
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(vec![], &executor_seen).await;
++
++        async fn responses(
++            State((bodies, subagent_gate, subagent_started)): State<SubState>,
++            Json(body): Json<Value>,
++        ) -> ([(&'static str, &'static str); 1], String) {
++            bodies.lock().unwrap().push(body.clone());
++            let input_str = body["input"].to_string();
++            let is_subagent = input_str.contains("Act as a specialist subagent.");
++            let outputs: Vec<&Value> = body["input"]
++                .as_array()
++                .into_iter()
++                .flatten()
++                .filter(|item| item["type"] == "function_call_output")
++                .collect();
++            let usage = json!({
++                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
++                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
++                "total_tokens": 15
++            });
++            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
++            let msg_events = |id: &str, text: &str| {
++                let part = json!({"type": "output_text", "text": text, "annotations": []});
++                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
++                vec![
++                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
++                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
++                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
++                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
++                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
++                ]
++            };
++            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
++                let call = json!({
++                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
++                    "name": name, "arguments": args.to_string()
++                });
++                vec![
++                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
++                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
++                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
++                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
++                ]
++            };
++
++            let events = if is_subagent {
++                subagent_started.store(true, Ordering::Release);
++                // Hold the subagent open past the parent turn's deadline.
++                let _ = subagent_gate.acquire().await;
++                msg_events("msg_sub_late", "Late subagent answer.")
++            } else if input_str.contains("Follow-up after subagent timeout") {
++                msg_events("msg_followup", "Follow-up succeeded.")
++            } else if outputs.is_empty() {
++                call_events(
++                    "fc_root_1",
++                    "call_root_spawn",
++                    "spawn_agent",
++                    json!({
++                        "role": "researcher",
++                        "task": "Slow subagent work"
++                    }),
++                )
++            } else {
++                // Root finishes its first pass while the subagent is still
++                // blocked, so `TurnInbox::children` is what owns the wait.
++                msg_events("msg_root_wait", "Waiting for researcher.")
++            };
++
++            let stream = events
++                .into_iter()
++                .enumerate()
++                .map(|(sequence, mut event)| {
++                    event["sequence_number"] = json!(sequence);
++                    format!(
++                        "event: {}\ndata: {event}\n\n",
++                        event["type"].as_str().unwrap()
++                    )
++                })
++                .collect::<String>();
++            ([("content-type", "text/event-stream")], stream)
++        }
++
++        let bodies = Bodies::default();
++        let subagent_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++        let subagent_started = std::sync::Arc::new(AtomicBool::new(false));
++        let model_router = Router::new()
++            .route("/v1/responses", post(responses))
++            .with_state((
++                std::sync::Arc::clone(&bodies),
++                std::sync::Arc::clone(&subagent_gate),
++                std::sync::Arc::clone(&subagent_started),
++            ));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, model_router).await });
++
++        let brain = brain_with(&model_url, &executor, None).await;
++        let thread = "slack:C123:timeout-subagent.1";
++        let (token, _) = brain.token(thread, now());
++
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_sub_timeout",
++                    "tool_token": token,
++                    "max_duration_ms": 450,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Spawn slow researcher"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++
++        // Confirm the subagent actually reached the model before the timeout.
++        tokio::time::timeout(Duration::from_secs(10), async {
++            loop {
++                if subagent_started.load(Ordering::Acquire) {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("subagent should have started");
++
++        let seen = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain, thread, "exe_sub_timeout"),
++        )
++        .await
++        .expect("timed-out turn waiting on subagent should terminate promptly");
++        assert!(
++            seen.contains("event: session.execution_failed"),
++            "expected execution_failed, got {seen}"
++        );
++        assert!(
++            seen.contains("execution exceeded max_duration_ms=450"),
++            "expected max_duration_ms=450 error, got {seen}"
++        );
++
++        // Even while the subagent's held model HTTP handler has NOT been
++        // released yet, closing the subagent must unblock the thread so a
++        // follow-up turn runs and completes promptly.
++        let (status, body) = brain
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_after_sub_timeout",
++                    "tool_token": token,
++                    "max_duration_ms": 15_000,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Follow-up after subagent timeout"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++        let followup = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain, thread, "exe_after_sub_timeout"),
++        )
++        .await
++        .expect("follow-up turn must not stay blocked on closed subagent");
++        assert!(
++            followup.contains("event: session.execution_completed"),
++            "expected completed follow-up, got {followup}"
++        );
++        assert!(
++            followup.contains("Follow-up succeeded."),
++            "expected follow-up reply, got {followup}"
++        );
++
++        // Release the held handler and confirm no stray completion pass ran.
++        subagent_gate.add_permits(4);
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        let recorded = bodies.lock().unwrap();
++        assert!(
++            !recorded
++                .iter()
++                .any(|b| b["input"].to_string().contains("Late subagent answer.")),
++            "closed subagent must not trigger a post-timeout completion pass"
++        );
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn max_duration_ms_closes_restored_subagent_after_restart_expiry() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        use axum::extract::State;
++        use std::sync::atomic::{AtomicBool, Ordering};
++
++        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
++        type SubState = (
++            Bodies,
++            std::sync::Arc<tokio::sync::Semaphore>,
++            std::sync::Arc<AtomicBool>,
++        );
++
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(vec![], &executor_seen).await;
++        let dir = tempfile::tempdir().unwrap();
++        let db_path = dir.path().join("timeout-subagent-restart.sqlite");
++        let db_url = format!("sqlite:{}", db_path.display());
++
++        async fn responses(
++            State((bodies, subagent_gate, subagent_started)): State<SubState>,
++            Json(body): Json<Value>,
++        ) -> ([(&'static str, &'static str); 1], String) {
++            bodies.lock().unwrap().push(body.clone());
++            let input_str = body["input"].to_string();
++            let is_subagent = input_str.contains("Act as a specialist subagent.");
++            let outputs: Vec<&Value> = body["input"]
++                .as_array()
++                .into_iter()
++                .flatten()
++                .filter(|item| item["type"] == "function_call_output")
++                .collect();
++            let usage = json!({
++                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
++                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
++                "total_tokens": 15
++            });
++            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
++            let msg_events = |id: &str, text: &str| {
++                let part = json!({"type": "output_text", "text": text, "annotations": []});
++                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
++                vec![
++                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
++                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
++                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
++                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
++                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
++                ]
++            };
++            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
++                let call = json!({
++                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
++                    "name": name, "arguments": args.to_string()
++                });
++                vec![
++                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
++                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
++                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
++                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
++                ]
++            };
++
++            let events = if is_subagent {
++                subagent_started.store(true, Ordering::Release);
++                let _ = subagent_gate.acquire().await;
++                msg_events("msg_sub_late", "Late subagent answer.")
++            } else if input_str.contains("Follow-up after restart subagent timeout") {
++                msg_events("msg_followup", "Post-restart follow-up succeeded.")
++            } else if outputs.is_empty() {
++                call_events(
++                    "fc_root_1",
++                    "call_root_spawn",
++                    "spawn_agent",
++                    json!({
++                        "role": "researcher",
++                        "task": "Slow subagent across restart"
++                    }),
++                )
++            } else {
++                msg_events("msg_root_wait", "Waiting for researcher.")
++            };
++
++            let stream = events
++                .into_iter()
++                .enumerate()
++                .map(|(sequence, mut event)| {
++                    event["sequence_number"] = json!(sequence);
++                    format!(
++                        "event: {}\ndata: {event}\n\n",
++                        event["type"].as_str().unwrap()
++                    )
++                })
++                .collect::<String>();
++            ([("content-type", "text/event-stream")], stream)
++        }
++
++        let bodies = Bodies::default();
++        let subagent_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++        let subagent_started = std::sync::Arc::new(AtomicBool::new(false));
++        let model_router = Router::new()
++            .route("/v1/responses", post(responses))
++            .with_state((
++                std::sync::Arc::clone(&bodies),
++                std::sync::Arc::clone(&subagent_gate),
++                std::sync::Arc::clone(&subagent_started),
++            ));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, model_router).await });
++
++        let keypair = keys::pair();
++        let sessions = SessionIds::new(None).unwrap();
++        let spawn = |sessions: SessionIds, keypair: (String, String)| {
++            let db_url = db_url.clone();
++            let model_url = model_url.clone();
++            let executor = executor.clone();
++            async move {
++                let (private, public) = keypair;
++                let (commands, receiver) = mpsc::unbounded_channel();
++                let code_mode = crate::codemode::tests::code_mode(&executor);
++                worker::spawn(
++                    worker::Config {
++                        allowed: worker::AllowedBackends::ALL,
++                        hands: None,
++                        database_url: Some(db_url),
++                        default_model: "luna".into(),
++                        thinking: "low".into(),
++                        codex_fast_models: Vec::new(),
++                        openai: worker::openai_client(
++                            Some(&model_url),
++                            worker::CodexAuthMode::ApiKey,
++                        )
++                        .unwrap(),
++                        anthropic_base_url: Some(model_url.clone()),
++                        anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
++                        gemini_base_url: Some(model_url),
++                        code_mode: code_mode.clone(),
++                        activity_events: None,
++                        tracer: None,
++                        capture_transcripts: false,
++                        capture_tool_traces: false,
++                    },
++                    receiver,
++                )
++                .unwrap();
++                let state = AppState {
++                    allowed: worker::AllowedBackends::ALL,
++                    allowed_slack_channels: None,
++                    code_mode,
++                    commands,
++                    sessions: sessions.clone(),
++                    verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
++                    hands_verifier: TurnTokenVerifier::from_pem_for(
++                        public.as_bytes(),
++                        HANDS_AUDIENCE,
++                    )
++                    .unwrap(),
++                };
++                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++                let url = format!("http://{}", listener.local_addr().unwrap());
++                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
++                let server = tokio::spawn(async move {
++                    let _ = axum::serve(listener, router(state))
++                        .with_graceful_shutdown(async move {
++                            let _ = shutdown_rx.await;
++                        })
++                        .await;
++                });
++                let brain = Brain {
++                    url,
++                    signer: TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
++                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
++                    sessions,
++                };
++                (brain, shutdown_tx, server)
++            }
++        };
++
++        let thread = "slack:C123:timeout-subagent-restart.1";
++        let (brain1, shutdown1, server1) = spawn(sessions.clone(), keypair.clone()).await;
++        let (token, _) = brain1.token(thread, now());
++        assert_eq!(
++            brain1
++                .submit_body(
++                    thread,
++                    json!({
++                        "request_id": "exe_sub_restart",
++                        "tool_token": token,
++                        "max_duration_ms": 400,
++                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Spawn slow researcher across restart"}]}}
++                    }),
++                )
++                .await
++                .0,
++            200
++        );
++        tokio::time::timeout(Duration::from_secs(10), async {
++            loop {
++                if subagent_started.load(Ordering::Acquire) {
++                    break;
++                }
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("subagent should start before restart");
++
++        let _ = shutdown1.send(());
++        let _ = server1.await;
++        drop(brain1);
++
++        // Let the persisted deadline elapse while Brain is down.
++        tokio::time::sleep(Duration::from_millis(500)).await;
++
++        let (brain2, shutdown2, server2) = spawn(sessions, keypair).await;
++        let seen = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain2, thread, "exe_sub_restart"),
++        )
++        .await
++        .expect("restarted brain should fail expired subagent turn");
++        assert!(
++            seen.contains("event: session.execution_failed"),
++            "expected execution_failed, got {seen}"
++        );
++        assert!(
++            seen.contains("execution exceeded max_duration_ms=400"),
++            "expected max_duration_ms=400 error, got {seen}"
++        );
++
++        let (status, body) = brain2
++            .submit_body(
++                thread,
++                json!({
++                    "request_id": "exe_sub_restart_followup",
++                    "tool_token": token,
++                    "max_duration_ms": 15_000,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Follow-up after restart subagent timeout"}]}}
++                }),
++            )
++            .await;
++        assert_eq!(status, 200, "{body}");
++        let followup = tokio::time::timeout(
++            Duration::from_secs(10),
++            events(&brain2, thread, "exe_sub_restart_followup"),
++        )
++        .await
++        .expect("follow-up turn after restart expiry must complete promptly");
++        assert!(
++            followup.contains("event: session.execution_completed"),
++            "expected completed follow-up, got {followup}"
++        );
++        assert!(
++            followup.contains("Post-restart follow-up succeeded."),
++            "expected follow-up reply, got {followup}"
++        );
++
++        subagent_gate.add_permits(4);
++        let _ = shutdown2.send(());
++        let _ = server2.await;
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn max_duration_ms_closes_otlp_span_while_model_is_streaming() {
++        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
++        use axum::{body::Body, http::header::CONTENT_TYPE};
++        use futures_util::StreamExt as _;
++        use opentelemetry::trace::{Status, TracerProvider as _};
++        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
++
++        let exporter = InMemorySpanExporter::default();
++        let provider = SdkTracerProvider::builder()
++            .with_simple_exporter(exporter.clone())
++            .build();
++        let tracer = provider.tracer("centaur-brain");
++
++        let executor_seen = ExecutorSeen::default();
++        let executor = serve(vec![], &executor_seen).await;
++
++        let responses = || async move {
++            let resp = json!({
++                "id": "resp_stream_timeout",
++                "object": "response",
++                "model": "luna",
++                "status": "in_progress",
++                "output": [],
++            });
++            let msg = json!({
++                "type": "message",
++                "id": "msg_stream_timeout",
++                "role": "assistant",
++                "status": "in_progress",
++                "content": [],
++            });
++            let head = [
++                json!({"type": "response.created", "sequence_number": 0, "response": resp}),
++                json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": msg}),
++            ]
++            .into_iter()
++            .map(|event| {
++                format!(
++                    "event: {}\ndata: {event}\n\n",
++                    event["type"].as_str().unwrap()
++                )
++            })
++            .collect::<String>();
++            let deltas = futures_util::stream::unfold(2u64, |seq| async move {
++                tokio::time::sleep(Duration::from_millis(2)).await;
++                let event = json!({
++                    "type": "response.output_text.delta",
++                    "sequence_number": seq,
++                    "item_id": "msg_stream_timeout",
++                    "output_index": 0,
++                    "content_index": 0,
++                    "delta": format!("chunk-{seq} "),
++                });
++                let frame = format!("event: response.output_text.delta\ndata: {event}\n\n");
++                Some((frame, seq + 1))
++            });
++            let body = futures_util::stream::iter([head])
++                .chain(deltas)
++                .map(Ok::<_, Infallible>);
++            (
++                [(CONTENT_TYPE, "text/event-stream")],
++                Body::from_stream(body),
++            )
++        };
++        let model_router = Router::new().route("/v1/responses", post(responses));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, model_router).await });
++
++        let brain = brain_with_tracer(
++            &model_url,
++            &executor,
++            None,
++            Some(tracer),
++            worker::AllowedBackends::ALL,
++        )
++        .await;
++
++        for round in 0..5 {
++            exporter.reset();
++            let thread = format!("slack:C123:timeout-stream-otel.{round}");
++            let request_id = format!("exe_stream_otel_{round}");
++            let (token, _) = brain.token(&thread, now());
++            let (status, body) = brain
++                .submit_body(
++                    &thread,
++                    json!({
++                        "request_id": request_id,
++                        "tool_token": token,
++                        "max_duration_ms": 120,
++                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Stream until timeout"}]}}
++                    }),
++                )
++                .await;
++            assert_eq!(status, 200, "round {round}: {body}");
++
++            let seen = tokio::time::timeout(
++                Duration::from_secs(10),
++                events(&brain, &thread, &request_id),
++            )
++            .await
++            .expect("streaming timed-out turn should terminate promptly");
++            assert!(
++                seen.contains("event: session.execution_failed"),
++                "round {round}: expected execution_failed, got {seen}"
++            );
++            assert!(
++                seen.contains("execution exceeded max_duration_ms=120"),
++                "round {round}: expected max_duration_ms=120 error, got {seen}"
++            );
++
++            // Wait briefly for the async publish forwarding to export the span.
++            let turn_span = tokio::time::timeout(Duration::from_secs(2), async {
++                loop {
++                    let spans = exporter.get_finished_spans().unwrap();
++                    if let Some(span) = spans.into_iter().find(|s| s.name == "centaur.brain.turn") {
++                        break span;
++                    }
++                    tokio::time::sleep(Duration::from_millis(10)).await;
++                }
++            })
++            .await
++            .unwrap_or_else(|_| panic!("round {round}: expected finished centaur.brain.turn span"));
++
++            match &turn_span.status {
++                Status::Error { description } => {
++                    assert!(
++                        description.contains("execution exceeded max_duration_ms=120"),
++                        "round {round}: unexpected span error status: {description}"
++                    );
++                }
++                other => {
++                    panic!("round {round}: expected Error status on turn span, got {other:?}")
++                }
++            }
++        }
++    }
+ }
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 95132075be78b6e618fe003a3082b0b40486c64b..93f833983c6fd5c222745ec9e7d22cc862459775 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -225,6 +225,8 @@ pub enum Command {
+         running_tokens: Option<Box<user_input::RefreshedTokens>>,
+         /// Optional caller-supplied execution metadata for telemetry attribution.
+         metadata: Option<Value>,
++        /// Optional wall-clock duration budget for this turn, in milliseconds.
++        max_duration_ms: Option<u64>,
+         requester_user_id: Option<String>,
+         /// Optional W3C `traceparent` header from the caller.
+         traceparent: Option<String>,
+@@ -581,6 +583,7 @@ struct ActiveSession {
+     initial: Mutex<InitialSettings>,
+     store: SessionStore,
+     inbox: TurnInbox<ThreadLog>,
++    host: Arc<Host>,
+     execution: Option<codemode::ExecutionLock>,
+     tracer: Option<Arc<otel::ThreadTracer>>,
+     /// Kept alive for the inbox's lifetime.
+@@ -692,6 +695,7 @@ impl Brain {
+                 hands_token,
+                 running_tokens,
+                 metadata,
++                max_duration_ms,
+                 requester_user_id,
+                 traceparent,
+                 reply,
+@@ -708,6 +712,7 @@ impl Brain {
+                         hands_token,
+                         requester_user_id.as_deref(),
+                         metadata.as_ref(),
++                        max_duration_ms,
+                         traceparent.as_deref(),
+                     )
+                     .await;
+@@ -814,6 +819,7 @@ impl Brain {
+         hands_token: Option<codemode::HandsToken>,
+         requester_user_id: Option<&str>,
+         caller_metadata: Option<&Value>,
++        max_duration_ms: Option<u64>,
+         traceparent: Option<&str>,
+     ) -> Result<SubmitOutcome, ThreadError> {
+         let line = serde_json::to_string(input_line)
+@@ -879,6 +885,7 @@ impl Brain {
+                 hands_token,
+                 requester_user_id,
+                 caller_metadata,
++                max_duration_ms,
+                 turn.model.as_deref(),
+                 model,
+                 thinking,
+@@ -1327,8 +1334,16 @@ impl Brain {
+         if existing.is_none() || needs_overwrite {
+             save_record(self.storage.sql.as_ref(), &record, existing.is_some()).await?;
+         }
+-        let (inbox, pump) =
+-            TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
++        let inbox_host: Arc<dyn InboxHost> = host.clone();
++        let (inbox, pump) = TurnInbox::open(
++            (*runtime).clone(),
++            &store,
++            record,
++            log,
++            inbox_host,
++            LOG_WINDOW,
++        )
++        .await?;
+         nanocode_executor::spawn(pump);
+         Ok(ActiveSession {
+             interactive,
+@@ -1337,6 +1352,7 @@ impl Brain {
+             initial: Mutex::new(initial),
+             store,
+             inbox,
++            host,
+             execution,
+             tracer,
+             _runtime: runtime,
+@@ -1731,6 +1747,7 @@ impl Thread {
+         hands_token: Option<codemode::HandsToken>,
+         requester_user_id: Option<&str>,
+         caller_metadata: Option<&Value>,
++        max_duration_ms: Option<u64>,
+         requested_model_raw: Option<&str>,
+         requested_model: Option<ModelSelection>,
+         requested_thinking: Option<Thinking>,
+@@ -1930,6 +1947,9 @@ impl Thread {
+         if let Some(token) = hands_token {
+             metadata["hands_token"] = json!(token);
+         }
++        if !steer && let Some(max_duration_ms) = max_duration_ms.filter(|ms| *ms > 0) {
++            metadata["max_duration_ms"] = json!(max_duration_ms);
++        }
+         if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
+             metadata["turn_metadata"] = Value::Object(turn_metadata);
+         }
+@@ -2278,6 +2298,127 @@ impl Thread {
+         });
+     }
+ 
++    /// Return `(max_duration_ms, deadline_epoch_ms)` for a turn that carries a
++    /// duration budget, persisting `deadline_epoch_ms` into `log_turns.metadata`
++    /// the first time the turn is driven so Brain restarts keep the original
++    /// deadline instead of resetting the clock.
++    async fn ensure_turn_deadline(&self, request_id: &str) -> Result<Option<(u64, u64)>, String> {
++        let Some(turn) = self
++            .log
++            .turn(request_id)
++            .await
++            .map_err(|error| error.to_string())?
++        else {
++            return Ok(None);
++        };
++        if turn.state.is_terminal() {
++            return Ok(None);
++        }
++        let Some((max_duration_ms, existing_deadline)) = turn_duration_limit(turn.metadata.get())
++        else {
++            return Ok(None);
++        };
++        if let Some(deadline_epoch_ms) = existing_deadline {
++            return Ok(Some((max_duration_ms, deadline_epoch_ms)));
++        }
++        let deadline_epoch_ms = now_epoch_ms().saturating_add(max_duration_ms);
++        let patch = json!({ "deadline_epoch_ms": deadline_epoch_ms }).to_string();
++        let update = SqlStatement {
++            sql: self.log.host().dialect().pick(&[
++                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
++                 WHERE scope = ?1 AND request_id = ?2 AND status IN ('queued', 'running') \
++                 RETURNING request_id",
++                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
++                 WHERE scope = $1::text AND request_id = $2::text AND status IN ('queued', 'running') \
++                 RETURNING request_id",
++            ]),
++            params: vec![self.log.scope(), request_id, &patch],
++        };
++        self.log
++            .host()
++            .run(SqlAccess::Write, "persist turn deadline", &[update])
++            .await
++            .map_err(|error| error.to_string())?;
++        Ok(Some((max_duration_ms, deadline_epoch_ms)))
++    }
++
++    /// Fail a turn whose `max_duration_ms` budget has elapsed and cancel any
++    /// live in-flight execution in the nanocode agent. Returns `true` only if
++    /// this call transitioned the turn to `Failed`.
++    async fn fail_timed_out_turn(
++        &self,
++        active: &ActiveSession,
++        request_id: &str,
++        max_duration_ms: u64,
++    ) -> Result<bool, String> {
++        let error = format!("execution exceeded max_duration_ms={max_duration_ms}");
++        let fields = Map::from_iter([("error".to_owned(), json!(error))]);
++        let Some((_, event)) = self
++            .log
++            .finish(request_id, TurnState::Failed, &fields)
++            .await
++            .map_err(|error| error.to_string())?
++        else {
++            return Ok(false);
++        };
++        let seq = event.seq;
++        if let Err(publish_error) = active.host.publish(vec![event]).await {
++            self.wake(seq);
++            warn!(
++                session_id = %self.session_id,
++                execution_id = %request_id,
++                %publish_error,
++                "could not publish timed-out turn event"
++            );
++        }
++        match active.inbox.agent().cancel_request(request_id).await {
++            Ok(true) => {}
++            Ok(false) => {
++                // The main agent pass is no longer active (e.g., waiting on
++                // subagents or a subagent completion pass, or expired across a
++                // restart). Close active subagents and cancel any remaining
++                // completion passes for this turn; never run this branch when
++                // `cancel_request` returned `true` so we cannot touch a next
++                // queued turn.
++                if let Some(subagents) = active._runtime.subagents()
++                    && let Err(close_error) = subagents.close_all(&active.session_id).await
++                {
++                    warn!(
++                        session_id = %self.session_id,
++                        execution_id = %request_id,
++                        %close_error,
++                        "could not close subagents on timed-out turn"
++                    );
++                }
++                for (live_id, _) in active.inbox.agent().turn_controls() {
++                    if (live_id == request_id
++                        || live_id
++                            .starts_with(nanocode::durability::facts::COMPLETION_REQUEST_PREFIX))
++                        && let Err(cancel_error) =
++                            active.inbox.agent().cancel_request(&live_id).await
++                    {
++                        warn!(
++                            session_id = %self.session_id,
++                            execution_id = %request_id,
++                            live_request_id = %live_id,
++                            %cancel_error,
++                            "could not cancel timed-out completion request"
++                        );
++                    }
++                }
++            }
++            Err(cancel_error) => {
++                warn!(
++                    session_id = %self.session_id,
++                    execution_id = %request_id,
++                    %cancel_error,
++                    "could not cancel timed-out nanocode request"
++                );
++            }
++        }
++        Ok(true)
++    }
++
+     /// Run queued turns until the inbox is idle. One driver per thread.
+     fn drive(self: &Arc<Self>, brain: &Arc<Brain>, thread_ref: &ThreadRef) {
+         if self.driving.swap(true, Ordering::AcqRel) {
+@@ -2301,7 +2442,72 @@ impl Thread {
+                     NextTurn::Run(id) => Some(id),
+                 };
+                 let active = thread.active_session();
+-                match active.inbox.drive(target.as_deref()).await {
++                let tracked_turn = match &target {
++                    Some(id) => Some(id.clone()),
++                    None => thread.running().await.ok().flatten(),
++                };
++                let mut deadline_guard = None;
++                if let Some(turn_id) = tracked_turn {
++                    match thread.ensure_turn_deadline(&turn_id).await {
++                        Ok(Some((max_duration_ms, deadline_epoch_ms))) => {
++                            let remaining_ms = deadline_epoch_ms.saturating_sub(now_epoch_ms());
++                            if remaining_ms == 0 {
++                                if let Err(error) = thread
++                                    .fail_timed_out_turn(&active, &turn_id, max_duration_ms)
++                                    .await
++                                {
++                                    warn!(
++                                        session_id = %thread.session_id,
++                                        request_id = %turn_id,
++                                        %error,
++                                        "failed to expire timed-out turn"
++                                    );
++                                }
++                                continue;
++                            }
++                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
++                            let watch_thread = Arc::clone(&thread);
++                            let watch_active = Arc::clone(&active);
++                            nanocode_executor::spawn(async move {
++                                let wait =
++                                    nanocode_executor::sleep(Duration::from_millis(remaining_ms));
++                                tokio::select! {
++                                    _ = wait => {
++                                        if let Err(error) = watch_thread
++                                            .fail_timed_out_turn(
++                                                &watch_active,
++                                                &turn_id,
++                                                max_duration_ms,
++                                            )
++                                            .await
++                                        {
++                                            warn!(
++                                                session_id = %watch_thread.session_id,
++                                                request_id = %turn_id,
++                                                %error,
++                                                "failed to enforce turn max_duration_ms"
++                                            );
++                                        }
++                                    }
++                                    _ = cancel_rx => {}
++                                }
++                            });
++                            deadline_guard = Some(cancel_tx);
++                        }
++                        Ok(None) => {}
++                        Err(error) => {
++                            warn!(
++                                session_id = %thread.session_id,
++                                request_id = %turn_id,
++                                %error,
++                                "could not read or persist turn deadline"
++                            );
++                        }
++                    }
++                }
++                let driven = active.inbox.drive(target.as_deref()).await;
++                drop(deadline_guard);
++                match driven {
+                     Ok(Driven::Idle) => {
+                         let pending = thread.log.pending().await;
+                         if pending.is_ok_and(|pending| pending.is_empty()) {
+@@ -2395,66 +2601,82 @@ struct Host {
+     tracer: Option<Arc<otel::ThreadTracer>>,
+ }
+ 
++/// Returns `(request_id, completed)` when `body` is a turn's own non-steered
++/// terminal `result` event (excluding subagent events and steered cancellations).
++fn root_terminal_result<'a>(
++    request_id: Option<&'a str>,
++    body: &'a Value,
++) -> Option<(&'a str, bool)> {
++    if body["type"] == "result"
++        && body["source"] != "subagent"
++        && !(body["status"] == "cancelled" && body["steered"] == true)
++    {
++        let request_id = request_id.or_else(|| body["request_id"].as_str())?;
++        Some((request_id, body["status"] == "completed"))
++    } else {
++        None
++    }
++}
++
+ impl InboxHost for Host {
+     fn publish(&self, events: Vec<LoggedEvent>) -> HostFuture<'_, Result<(), String>> {
+         Box::pin(async move {
+             let Some(seq) = events.iter().map(|event| event.seq).max() else {
+                 return Ok(());
+             };
+-            if seq > *self.wake.borrow() {
++            let terminal_results: Vec<(u64, String, bool)> = events
++                .iter()
++                .filter_map(|event| {
++                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
++                        return None;
++                    }
++                    let expanded = event.expanded(&self.session_id).ok()?;
++                    let body = serde_json::from_str::<Value>(expanded.event.get()).ok()?;
++                    let (request_id, completed) =
++                        root_terminal_result(expanded.request_id.as_deref(), &body)?;
++                    Some((event.seq, request_id.to_owned(), completed))
++                })
++                .collect();
++            let has_terminal_result = !terminal_results.is_empty();
++            if seq > *self.wake.borrow() || has_terminal_result {
+                 self.log.flush().await.map_err(|error| error.to_string())?;
+                 // Cancel any still-pending questions for a terminal turn before
+                 // waking SSE streams so an immediate `GET /user-input/{id}`
+                 // sees `status: "cancelled"` and dismisses the Slack card.
+-                for event in &events {
+-                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
+-                        continue;
++                for (_, request_id, completed) in &terminal_results {
++                    if let Some(pool) = self.code_mode.reply_pool.clone() {
++                        let thread = self.thread_key.clone();
++                        let execution = request_id.clone();
++                        let success = *completed && crate::reply_files::enabled();
++                        self.code_mode
++                            .runtime
++                            .spawn(async move {
++                                crate::reply_files::finish(&pool, &thread, &execution, success)
++                                    .await
++                            })
++                            .await
++                            .map_err(|e| e.to_string())?
++                            .map_err(|e| e.to_string())?;
+                     }
+-                    if let Ok(expanded) = event.expanded(&self.session_id)
+-                        && let Ok(body) = serde_json::from_str::<Value>(expanded.event.get())
+-                        && body["type"] == "result"
+-                        && body["source"] != "subagent"
+-                        && !(body["status"] == "cancelled" && body["steered"] == true)
+-                        && let Some(request_id) = expanded
+-                            .request_id
+-                            .as_deref()
+-                            .or_else(|| body["request_id"].as_str())
++                    if let Err(error) = self
++                        .questions
++                        .cancel_turn(
++                            request_id,
++                            "the turn ended before the question was answered",
++                        )
++                        .await
+                     {
+-                        if let Some(pool) = self.code_mode.reply_pool.clone() {
+-                            let thread = self.thread_key.clone();
+-                            let execution = request_id.to_owned();
+-                            let success =
+-                                body["status"] == "completed" && crate::reply_files::enabled();
+-                            self.code_mode
+-                                .runtime
+-                                .spawn(async move {
+-                                    crate::reply_files::finish(&pool, &thread, &execution, success)
+-                                        .await
+-                                })
+-                                .await
+-                                .map_err(|e| e.to_string())?
+-                                .map_err(|e| e.to_string())?;
+-                        }
+-                        if let Err(error) = self
+-                            .questions
+-                            .cancel_turn(
+-                                request_id,
+-                                "the turn ended before the question was answered",
+-                            )
+-                            .await
+-                        {
+-                            warn!(
+-                                %error,
+-                                execution_id = request_id,
+-                                "could not close terminal turn's questions"
+-                            );
+-                        }
++                        warn!(
++                            %error,
++                            execution_id = request_id,
++                            "could not close terminal turn's questions"
++                        );
+                     }
+                 }
+                 self.wake.send_if_modified(|latest| {
+                     let newer = seq > *latest;
+                     *latest = (*latest).max(seq);
+-                    newer
++                    newer || has_terminal_result
+                 });
+             }
+             let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
+@@ -2462,12 +2684,20 @@ impl InboxHost for Host {
+                 // Live-only telemetry events (`model.call.completed`,
+                 // `model.attempt.*`) arrive with `seq == 0`; durable events
+                 // (including `model.call.failed`) arrive with `seq > 0`.
++                // Always forward a turn's own terminal `result` event even if a
++                // concurrent streaming event advanced `last_forwarded_seq`
++                // while `publish` awaited log/question/reply-file cleanup.
+                 let is_live_telemetry = event.seq == 0;
+                 let is_new_durable = event.seq > prev_forwarded;
+-                if !is_live_telemetry && !is_new_durable {
++                let is_terminal_result = event.seq > 0
++                    && terminal_results
++                        .iter()
++                        .any(|(term_seq, _, _)| *term_seq == event.seq);
++                if !is_live_telemetry && !is_new_durable && !is_terminal_result {
+                     continue;
+                 }
+-                let needs_activity = is_new_durable && self.activity_events.is_some();
++                let needs_activity =
++                    (is_new_durable || is_terminal_result) && self.activity_events.is_some();
+                 let raw = event.event.get();
+                 let maybe_model_telemetry = has_model_telemetry(raw);
+                 let needs_otel = self
+@@ -3795,6 +4025,24 @@ async fn fail_exhausted_restarts(
+     Ok(max_seq)
+ }
+ 
++fn now_epoch_ms() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis()
++        .min(u128::from(u64::MAX)) as u64
++}
++
++fn turn_duration_limit(metadata: &str) -> Option<(u64, Option<u64>)> {
++    let value: Value = serde_json::from_str(metadata).ok()?;
++    let max_duration_ms = value
++        .get("max_duration_ms")?
++        .as_u64()
++        .filter(|ms| *ms > 0)?;
++    let deadline_epoch_ms = value.get("deadline_epoch_ms").and_then(Value::as_u64);
++    Some((max_duration_ms, deadline_epoch_ms))
++}
++
+ async fn has_legacy_nanocode_log(sql: &dyn Sql) -> Result<bool, Error> {
+     let val = sql_scalar(
+         sql,
+@@ -5322,6 +5570,7 @@ mod tests {
+                         None,
+                         Some(fields),
+                         None,
++                        None,
+                     )
+                     .await
+             };
+@@ -5348,6 +5597,7 @@ mod tests {
+                     None,
+                     None,
+                     None,
++                    None,
+                     brain.thinking,
+                     &brain.codex_fast_models,
+                     None,
+@@ -5375,6 +5625,7 @@ mod tests {
+                         None,
+                         fields,
+                         None,
++                        None,
+                     )
+                     .await
+             };
+@@ -5431,6 +5682,7 @@ mod tests {
+                     None,
+                     None,
+                     None,
++                    None,
+                     brain.thinking,
+                     &brain.codex_fast_models,
+                     None,
+@@ -5453,6 +5705,7 @@ mod tests {
+                     None,
+                     Some(&own),
+                     None,
++                    None,
+                 )
+                 .await;
+             assert!(
+@@ -5515,6 +5768,7 @@ mod tests {
+                     None,
+                     None,
+                     None,
++                    None,
+                 )
+                 .await;
+             assert!(
+@@ -5544,6 +5798,7 @@ mod tests {
+                         (!steer && id != "queued").then_some("U1"),
+                         None,
+                         None,
++                        None,
+                     )
+                     .await
+                     .unwrap()
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index d500b960d2ab801425580b18a7afb71adba92b19..40bbb7de907b91e3e5ebf688522d1073c21cbf15 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -215,6 +215,7 @@ impl BrainClient {
+         hands_token: Option<&str>,
+         system_prompt: Option<&str>,
+         metadata: Option<&Value>,
++        max_duration_ms: Option<u64>,
+         traceparent: Option<&str>,
+     ) -> Result<TurnSubmitted, BrainError> {
+         let requester_user_id = (!steer)
+@@ -237,6 +238,7 @@ impl BrainClient {
+                 hands_token,
+                 system_prompt,
+                 metadata,
++                max_duration_ms: if steer { None } else { max_duration_ms },
+                 supports_user_input: requester_user_id.is_some(),
+                 requester_user_id,
+             });
+@@ -597,6 +599,8 @@ struct SubmitTurn<'a> {
+     /// `centaur-hands` audience. Absent when hands are disabled.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     hands_token: Option<&'a str>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    max_duration_ms: Option<u64>,
+     /// The deployment's custom system prompt; absent when there is none. The
+     /// brain applies the one the thread's first turn brought.
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -1012,6 +1016,7 @@ mod tests {
+                 None,
+                 None,
+                 None,
++                None,
+             )
+             .await
+             .unwrap();
+@@ -1040,6 +1045,7 @@ mod tests {
+                 None,
+                 Some("Answer in French."),
+                 Some(&json!({"supports_user_input": true, "user_id": "U1"})),
++                Some(45_000),
+                 None,
+             )
+             .await
+@@ -1054,8 +1060,10 @@ mod tests {
+         // No token is sent as no field, not as null.
+         assert!(turns[0].body.get("tool_token").is_none());
+         assert!(turns[0].body.get("bot_tool_token").is_none());
++        assert!(turns[0].body.get("max_duration_ms").is_none());
+         assert_eq!(turns[1].body["tool_token"], "token");
+         assert_eq!(turns[1].body["bot_tool_token"], "bot-token");
++        assert_eq!(turns[1].body["max_duration_ms"], 45_000);
+         assert_eq!(turns[0].body["supports_user_input"], false);
+         assert!(turns[0].body.get("requester_user_id").is_none());
+         assert_eq!(turns[1].body["supports_user_input"], true);
+@@ -1089,6 +1097,7 @@ mod tests {
+                 None,
+                 None,
+                 None,
++                None,
+             )
+             .await
+             .unwrap_err();
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index e2677a276b43b5975e15b0c9ec951e611c3d04ad..d02a2f282fa1ad90a097fb48203932816fecc3f8 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -2796,6 +2796,11 @@ impl SessionRuntime {
+                 folded.len()
+             )));
+         }
++        if matches!(input.max_duration_ms, Some(0)) {
++            return Err(SessionRuntimeError::BadRequest(
++                "max_duration_ms must be greater than 0".to_owned(),
++            ));
++        }
+         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
+         let resolved_bot = self.brain_bot_config(thread_key, session).await?;
+         let line = folded.into_iter().next().expect("exactly one input line");
+@@ -2931,6 +2936,7 @@ impl SessionRuntime {
+                 hands_token.as_deref(),
+                 system_prompt.as_deref(),
+                 input.metadata.as_ref(),
++                input.max_duration_ms,
+                 traceparent.as_deref(),
+             )
+             .await?;
+@@ -3743,6 +3749,7 @@ impl SessionRuntime {
+                     None,
+                     Some(&Value::Object(public)),
+                     None,
++                    None,
+                 )
+                 .await
+             {

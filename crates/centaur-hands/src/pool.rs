@@ -272,6 +272,33 @@ impl HandPool {
             }
         }
 
+        for hand in self.store.list_dead_workflow_hands().await? {
+            let retired = match self
+                .store
+                .retire(&hand.id, &hand.state, hand.lease_id.as_deref())
+                .await?
+            {
+                Some(row) => Some(row),
+                // Catch a `binding -> leased` transition for the exact same lease.
+                None if hand.state == "binding" => {
+                    self.store
+                        .retire(&hand.id, "leased", hand.lease_id.as_deref())
+                        .await?
+                }
+                None => None,
+            };
+            if let Some(row) = retired {
+                info!(
+                    hand_id = %row.id,
+                    thread_key = ?row.thread_key,
+                    prior_state = %hand.state,
+                    lease_id = ?row.lease_id,
+                    "deleting hand owned by finished workflow"
+                );
+                self.finish_delete(&row).await;
+            }
+        }
+
         let live: BTreeSet<String> = self
             .store
             .list_all()
@@ -590,6 +617,12 @@ mod tests {
         /// A winner delivered instead of claiming a ready row, to simulate
         /// losing the per-thread unique race.
         race_winner: Mutex<Option<HandBox>>,
+        /// Thread keys whose owning workflow task has reached a terminal state,
+        /// returned by `list_dead_workflow_hands`.
+        dead_workflow_threads: Mutex<BTreeSet<String>>,
+        /// Hand IDs that transition `binding -> leased` on the next
+        /// `retire(..., "binding", ...)` attempt to test the mid-sweep race.
+        promote_binding_on_retire: Mutex<BTreeSet<String>>,
     }
 
     impl FakeStore {
@@ -793,6 +826,20 @@ mod tests {
             expected_state: &str,
             lease_id: Option<&str>,
         ) -> HandsResult<Option<HandBox>> {
+            if expected_state == "binding"
+                && self
+                    .promote_binding_on_retire
+                    .lock()
+                    .expect("promote lock")
+                    .remove(id)
+            {
+                let _ = self.transition(id, "binding", lease_id, |hand| {
+                    hand.state = "leased".to_owned();
+                    hand.lease_expires_at =
+                        Some(OffsetDateTime::now_utc() + time::Duration::seconds(300));
+                });
+                return Ok(None);
+            }
             Ok(self.transition(id, expected_state, lease_id, |hand| {
                 hand.state = "deleting".to_owned();
             }))
@@ -803,6 +850,22 @@ mod tests {
             let before = hands.len();
             hands.retain(|hand| !(hand.id == id && hand.state == "deleting"));
             Ok(hands.len() < before)
+        }
+
+        async fn list_dead_workflow_hands(&self) -> HandsResult<Vec<HandBox>> {
+            let dead = self.dead_workflow_threads.lock().expect("dead lock");
+            Ok(self
+                .hands()
+                .iter()
+                .filter(|hand| {
+                    (hand.state == "binding" || hand.state == "leased")
+                        && hand
+                            .thread_key
+                            .as_deref()
+                            .is_some_and(|key| dead.contains(key))
+                })
+                .cloned()
+                .collect())
         }
     }
 
@@ -1392,6 +1455,66 @@ mod tests {
                 .iter()
                 .any(|id| id == "hnd_old_uncached"),
             "sweep must retire stale ready hands with mismatched repo cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_retires_finished_workflow_leased_and_binding_hands_only() {
+        let store = FakeStore::with_ready(3);
+        let mut dead_binding = hand("hnd_dead_binding", "binding", Some("10.0.0.9"));
+        dead_binding.lease_id = Some("hls_dead_bind".to_owned());
+        dead_binding.thread_key = Some("wf:done-binding:agent:review".to_owned());
+        dead_binding.principal = Some("prn_wf".to_owned());
+        store.insert_raw(dead_binding);
+
+        let mut dead_binding_race = hand("hnd_dead_binding_race", "binding", Some("10.0.0.10"));
+        dead_binding_race.lease_id = Some("hls_dead_race".to_owned());
+        dead_binding_race.thread_key = Some("wf:done-race:agent:review".to_owned());
+        dead_binding_race.principal = Some("prn_wf".to_owned());
+        store.insert_raw(dead_binding_race);
+        store
+            .promote_binding_on_retire
+            .lock()
+            .expect("promote lock")
+            .insert("hnd_dead_binding_race".to_owned());
+
+        let pool = pool(store, FakeInfra::default(), 10);
+        let dead_leased = pool
+            .lease(request("wf:done-leased:agent:review", "prn_wf"))
+            .await
+            .expect("dead leased");
+        let live_wf = pool
+            .lease(request("wf:still-running:agent:review", "prn_wf"))
+            .await
+            .expect("live wf");
+        let chat = pool
+            .lease(request("slack:C999:1700.2", "prn_analyst"))
+            .await
+            .expect("chat");
+
+        {
+            let mut dead = pool.store.dead_workflow_threads.lock().expect("dead lock");
+            dead.insert("wf:done-leased:agent:review".to_owned());
+            dead.insert("wf:done-binding:agent:review".to_owned());
+            dead.insert("wf:done-race:agent:review".to_owned());
+        }
+
+        pool.sweep_once().await.expect("sweep");
+
+        let deleted: BTreeSet<String> = pool.infra_deleted().into_iter().collect();
+        assert!(deleted.contains(&dead_leased.hand_id));
+        assert!(deleted.contains("hnd_dead_binding"));
+        assert!(deleted.contains("hnd_dead_binding_race"));
+        assert!(!deleted.contains(&live_wf.hand_id));
+        assert!(!deleted.contains(&chat.hand_id));
+        assert_eq!(pool.store_hands().len(), 2);
+        // Retired binding hand can never transition to leased afterwards.
+        assert!(
+            pool.store
+                .mark_leased("hnd_dead_binding", "hls_dead_bind", Duration::from_secs(60))
+                .await
+                .expect("mark_leased")
+                .is_none()
         );
     }
 }

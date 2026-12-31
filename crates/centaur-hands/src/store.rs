@@ -73,6 +73,12 @@ pub trait HandStore: Send + Sync {
     ) -> HandsResult<Option<HandBox>>;
     /// Delete the row only after its resources are gone.
     async fn delete_deleting(&self, id: &str) -> HandsResult<bool>;
+    /// `binding` or `leased` hands for workflow-owned threads whose owning
+    /// Absurd workflow task has reached a terminal state (`completed`,
+    /// `failed`, or `cancelled`).
+    async fn list_dead_workflow_hands(&self) -> HandsResult<Vec<HandBox>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Postgres-backed pool and lease state. api-rs applies the `hand_boxes`
@@ -283,6 +289,35 @@ impl HandStore for PgHandStore {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn list_dead_workflow_hands(&self) -> HandsResult<Vec<HandBox>> {
+        let tasks_present: bool =
+            sqlx::query_scalar("select to_regclass('absurd.t_centaur_workflows') is not null")
+                .fetch_one(&self.pool)
+                .await?;
+        if !tasks_present {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as::<_, HandBox>(
+            r#"
+            select h.*
+            from hand_boxes h
+            join sessions s on s.thread_key = h.thread_key
+            where h.state in ('binding', 'leased')
+              and s.metadata->>'workflow_owned_thread' = 'true'
+              and coalesce(s.metadata->>'workflow_task_id', '') <> ''
+              and exists (
+                  select 1
+                  from absurd.t_centaur_workflows t
+                  where t.task_id::text = s.metadata->>'workflow_task_id'
+                    and t.state in ('completed', 'failed', 'cancelled')
+              )
+            order by h.created_at
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 }
 
@@ -612,5 +647,190 @@ mod tests {
             .expect("repo-cache claim claims repo-cache hand");
         assert_eq!(claimed.id, "hnd_cached");
         assert!(claimed.repo_cache);
+    }
+
+    #[tokio::test]
+    async fn list_dead_workflow_hands_uses_absurd_terminal_states_and_skips_chats() {
+        let Some((store, _exclusive)) = test_store().await else {
+            eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
+            return;
+        };
+        sqlx::query("delete from absurd.r_centaur_workflows")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from absurd.t_centaur_workflows")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let insert_session = |thread_key: &'static str, metadata: serde_json::Value| {
+            let pool = store.pool.clone();
+            async move {
+                sqlx::query(
+                    "insert into sessions (thread_key, harness_type, status, metadata)
+                     values ($1, 'nanocode', 'idle', $2)
+                     on conflict (thread_key) do update set metadata = excluded.metadata",
+                )
+                .bind(thread_key)
+                .bind(metadata)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let spawn_and_claim = |max_attempts: i32| {
+            let pool = store.pool.clone();
+            async move {
+                let (task_id, run_id): (String, String) = sqlx::query_as(
+                    "select task_id::text, run_id::text from absurd.spawn_task(
+                        'centaur_workflows',
+                        'centaur_workflow',
+                        '{\"workflow_name\":\"test\"}'::jsonb,
+                        jsonb_build_object('max_attempts', $1)
+                    )",
+                )
+                .bind(max_attempts)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let claimed: Vec<(String,)> = sqlx::query_as(
+                    "select run_id::text from absurd.claim_task('centaur_workflows', 'test-worker', 300, 1)",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(claimed, vec![(run_id.clone(),)]);
+                (task_id, run_id)
+            }
+        };
+        let task_state = |task_id: String| {
+            let pool = store.pool.clone();
+            async move {
+                let (state,): (String,) = sqlx::query_as(
+                    "select state from absurd.t_centaur_workflows where task_id = $1::uuid",
+                )
+                .bind(task_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                state
+            }
+        };
+
+        // Spawn and claim all tasks first so later claims cannot pick up a
+        // retry queued by an earlier `fail_run`.
+        let (t_done, r_done) = spawn_and_claim(2).await;
+        let (t_cancel, _r_cancel) = spawn_and_claim(2).await;
+        let (t_fail_final, r_fail_final) = spawn_and_claim(1).await;
+        let (t_bind_final, r_bind_final) = spawn_and_claim(1).await;
+        let (t_retry, r_retry) = spawn_and_claim(2).await;
+        let (t_expired_claim, r_expired_claim) = spawn_and_claim(2).await;
+        let (t_live, _r_live) = spawn_and_claim(2).await;
+
+        // 1. Completed task -> hand must be released.
+        sqlx::query("select absurd.complete_run('centaur_workflows', $1::uuid, '{}'::jsonb)")
+            .bind(&r_done)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_state(t_done.clone()).await, "completed");
+
+        // 2. Cancelled task -> hand must be released.
+        sqlx::query("select absurd.cancel_task('centaur_workflows', $1::uuid)")
+            .bind(&t_cancel)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_state(t_cancel.clone()).await, "cancelled");
+
+        // 3. Last attempt failed -> hand must be released (both leased and binding).
+        sqlx::query("select absurd.fail_run('centaur_workflows', $1::uuid, '{\"error\":\"boom\"}'::jsonb, null)")
+            .bind(&r_fail_final)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_state(t_fail_final.clone()).await, "failed");
+        sqlx::query("select absurd.fail_run('centaur_workflows', $1::uuid, '{\"error\":\"boom\"}'::jsonb, null)")
+            .bind(&r_bind_final)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_state(t_bind_final.clone()).await, "failed");
+
+        // 4. Failed attempt with retries left (task returns to pending) -> hand MUST stay.
+        sqlx::query("select absurd.fail_run('centaur_workflows', $1::uuid, '{\"error\":\"retryable\"}'::jsonb, null)")
+            .bind(&r_retry)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_state(t_retry.clone()).await, "pending");
+
+        // 5. Expired claim after api-rs restart (waiting for worker slot) -> hand MUST stay.
+        sqlx::query(
+            "update absurd.r_centaur_workflows
+             set claim_expires_at = now() - interval '10 seconds'
+             where run_id = $1::uuid",
+        )
+        .bind(&r_expired_claim)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(task_state(t_expired_claim.clone()).await, "running");
+
+        // 6. Live running task -> hand MUST stay.
+        assert_eq!(task_state(t_live.clone()).await, "running");
+
+        for (thread, task_id, owned) in [
+            ("test:wf:done", Some(t_done.as_str()), true),
+            ("test:wf:cancel", Some(t_cancel.as_str()), true),
+            ("test:wf:fail_final", Some(t_fail_final.as_str()), true),
+            ("test:wf:bind_final", Some(t_bind_final.as_str()), true),
+            ("test:wf:retry", Some(t_retry.as_str()), true),
+            (
+                "test:wf:expired_claim",
+                Some(t_expired_claim.as_str()),
+                true,
+            ),
+            ("test:wf:live", Some(t_live.as_str()), true),
+            ("test:wf:non_owned", Some(t_done.as_str()), false),
+            ("test:chat:analyst", None, false),
+        ] {
+            let meta = match task_id {
+                Some(id) => serde_json::json!({
+                    "workflow_owned_thread": owned,
+                    "workflow_task_id": id,
+                }),
+                None => serde_json::json!({"source": "slack"}),
+            };
+            insert_session(thread, meta).await;
+        }
+
+        leased_hand(&store, "hnd_done", "test:wf:done").await;
+        leased_hand(&store, "hnd_cancel", "test:wf:cancel").await;
+        leased_hand(&store, "hnd_fail_final", "test:wf:fail_final").await;
+        ready_hand(&store, "hnd_bind_final").await;
+        store
+            .claim_ready(&claim("test:wf:bind_final"))
+            .await
+            .unwrap()
+            .expect("binding hand");
+        leased_hand(&store, "hnd_retry", "test:wf:retry").await;
+        leased_hand(&store, "hnd_expired_claim", "test:wf:expired_claim").await;
+        leased_hand(&store, "hnd_live", "test:wf:live").await;
+        leased_hand(&store, "hnd_non_owned", "test:wf:non_owned").await;
+        leased_hand(&store, "hnd_chat", "test:chat:analyst").await;
+
+        let mut ids: Vec<String> = store
+            .list_dead_workflow_hands()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["hnd_bind_final", "hnd_cancel", "hnd_done", "hnd_fail_final",]
+        );
     }
 }

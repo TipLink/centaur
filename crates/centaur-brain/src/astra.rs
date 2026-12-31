@@ -59,7 +59,7 @@ fn definitions(
     // inventory and ordinary requests.
     let mut specs = tools::specs_for(credential_selector);
     for spec in &mut specs {
-        crate::images::extend(spec, images, files);
+        crate::images::extend(spec, images, images, files);
     }
     if images {
         specs.push(crate::images::spec());
@@ -468,7 +468,7 @@ mod tests {
                     .without_defaults()
                     .exposure(ToolExposure::DirectOnly);
                 for mut spec in tools::specs_for(true) {
-                    crate::images::extend(&mut spec, true, crate::reply_files::enabled());
+                    crate::images::extend(&mut spec, true, true, crate::reply_files::enabled());
                     tools =
                         tools.tool(NoopTool(nanocode::tool_contract::ToolDefinition::function(
                             spec.name,

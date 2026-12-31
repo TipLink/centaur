@@ -4,6 +4,21 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use centaur_codemode_protocol::wire::AttachedFile;
 use sqlx::PgPool;
 
+fn env_flag_enabled(key: &str) -> bool {
+    !matches!(
+        std::env::var(key)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
+pub fn compliance_zdr_enclave() -> bool {
+    env_flag_enabled("COMPLIANCE_ZDR_ENCLAVE")
+}
+
 pub fn enabled() -> bool {
     [
         "COMPLIANCE_ZDR_ENCLAVE",
@@ -11,16 +26,7 @@ pub fn enabled() -> bool {
         "BRAIN_DISABLE_FILES",
     ]
     .iter()
-    .all(|key| {
-        matches!(
-            std::env::var(key)
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    })
+    .all(|key| !env_flag_enabled(key))
 }
 
 /// How a thread's files reach its reader. The execute schema and the prompt

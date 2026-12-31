@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "dc21665c122a19bc7bcc463836492db281be0b49",
+  "result_tree": "800ec9fa952ebd781b947757ab381b4549a82406",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -607,6 +607,18 @@
     {
       "file": "0160-task-courier-saves-schedules.patch",
       "sha256": "33f9583d3ed3320c698e61a32043dd935e3ccf2fb58baa2023ea0adb5a09a74d"
+    },
+    {
+      "file": "0161-workflow-release-hands.patch",
+      "sha256": "f753ab851e6035f950d1d6f5d15c284a9ce1b9ddf2db2b92e4be5928ec1de71c"
+    },
+    {
+      "file": "0162-brain-turn-max-duration.patch",
+      "sha256": "2e5eadb48955c295d8176f81b0883255158bf0dce12fdbfcf84dbd4afa2af261"
+    },
+    {
+      "file": "0163-claude-preview-image.patch",
+      "sha256": "fdd1ba834a4581547b3e681d61e9caf096fc34e700917c4b7cf52b32c1626aa2"
     }
   ]
 }
