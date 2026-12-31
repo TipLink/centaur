@@ -1,0 +1,415 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index e0da4bd2..2eb70ea6 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -979,6 +979,108 @@ async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked()
+     }
+ }
+ 
++#[tokio::test]
++async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let room = f.machine.1.as_str();
++    let bearer = format!("Bearer {}", f.client.1);
++    let [ada, grace, stranger] =
++        [&f.ada.email, &f.grace.email, "stranger@example.test"].map(|email| f.issuer.token(email));
++    let proof = |jwt| {
++        [
++            (ACCOUNT_AUTHORIZATION, bearer.as_str()),
++            (ACCOUNT_ASSERTION, jwt),
++        ]
++    };
++    let (as_ada, as_grace) = (proof(ada.as_str()), proof(grace.as_str()));
++    // A caller can claim anything here. Only the opt-in counts.
++    let claim = |opts_in: bool| {
++        let mut body = execute();
++        body["metadata"] = json!({"supports_user_input":opts_in,"question_asker":f.ada.principal,
++            "user_id":f.ada.slack,"requester_principal_foreign_id":f.ada.principal,
++            "client_metadata":{"supports_user_input":true,"question_asker":f.ada.principal}});
++        body
++    };
++    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
++    for kind in ["s", "p", "case"] {
++        let id = uuid::Uuid::new_v4();
++        let chat = format!("/api/session/api:{}:{kind}:{id}", f.machine.0);
++        let path = format!("{chat}/execute");
++        f.send(&chat, room, &[], Some(&create), OK).await;
++        // Without the opt-in the pair keeps its older meaning, and so it does
++        // outside the two kinds of chat that show questions.
++        f.send(&path, room, &as_grace, Some(&claim(false)), FORBIDDEN)
++            .await;
++        if kind == "case" {
++            f.send(&path, room, &as_grace, Some(&claim(true)), FORBIDDEN)
++                .await;
++            continue;
++        }
++        let unknown = proof(stranger.as_str());
++        for bad in [&unknown[..], &as_grace[..1], &as_grace[1..]] {
++            f.send(&path, room, bad, Some(&claim(true)), FORBIDDEN)
++                .await;
++        }
++        // Grace has no enrolled accounts, and can be asked all the same.
++        f.send(&path, room, &as_grace, Some(&claim(true)), OK).await;
++        let asked = f.last_brain_call("turns");
++        assert_eq!(asked["supports_user_input"], true);
++        assert_eq!(asked["requester_user_id"], json!(f.grace.principal));
++        f.send(&path, room, &[], Some(&claim(true)), OK).await;
++        let unproved = f.last_brain_call("turns");
++        assert_eq!(unproved["supports_user_input"], false);
++        assert!(unproved["requester_user_id"].is_null());
++        // Being asked adds nothing to what the turn may do.
++        let [with, without] = [&asked, &unproved].map(|turn| {
++            for field in [
++                "account_approver",
++                "requester_principal_foreign_id",
++                "principal_id",
++                "user_id",
++            ] {
++                assert!(turn["metadata"].get(field).is_none(), "{field}");
++            }
++            let token = turn["tool_token"].as_str().unwrap();
++            let grant = f.grants.verify(token).unwrap();
++            assert_eq!((&grant.sub, &grant.requester), (&f.shared_principal, &None));
++            json!([grant.fallback_principal, grant.tools])
++        });
++        assert_eq!(with, without);
++
++        *f.questions.lock().unwrap() = vec![json!({"request_id":"q","execution_id":"exe_1",
++            "requester_user_id":f.grace.principal,"questions":[],"status":"pending"})];
++        let list = format!("{chat}/user-input");
++        let one = format!("{list}/q");
++        let answer = json!({"execution_id":"exe_1","answers":{},
++            "responder_user_id":f.grace.principal});
++        let before = f.brain.lock().unwrap().len();
++        // Neither the room's client nor an operator can stand in for a person.
++        for token in [room, "test-admin-key"] {
++            f.send(&list, token, &[], None, FORBIDDEN).await;
++            f.send(&one, token, &[], None, FORBIDDEN).await;
++            f.send(&one, token, &[], Some(&answer), FORBIDDEN).await;
++        }
++        let listed = f.send(&list, room, &as_ada, None, OK).await;
++        assert_eq!(listed, json!({"requests":[],"viewer":f.ada.principal}));
++        f.send(&one, room, &as_ada, None, FORBIDDEN).await;
++        f.send(&one, room, &as_ada, Some(&answer), FORBIDDEN).await;
++        assert_eq!(f.brain.lock().unwrap().len(), before);
++
++        let listed = f.send(&list, room, &as_grace, None, OK).await;
++        assert_eq!(listed["requests"].as_array().unwrap().len(), 1);
++        assert_eq!(listed["viewer"], json!(f.grace.principal));
++        let mut forged = answer.clone();
++        forged["responder_user_id"] = json!(f.ada.principal);
++        f.send(&one, room, &as_grace, Some(&forged), OK).await;
++        assert_eq!(
++            f.last_brain_call("answers")["responder_user_id"],
++            json!(f.grace.principal)
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
+     let Some(f) = Fixture::new().await else {
+@@ -2129,6 +2231,22 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+         turn["metadata"]["account_approver"]["accounts"],
+         json!(accounts)
+     );
++    // Opting in to questions changes nothing about accounts, and a personal
++    // chat still has no approver.
++    let approver = turn["metadata"]["account_approver"].clone();
++    let mut asks = execute();
++    asks["metadata"] = json!({"supports_user_input":true});
++    let personal = format!("/api/session/api:{}:p:mine", f.machine.0);
++    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
++    f.send(&personal, &f.machine.1, &[], Some(&create), OK)
++        .await;
++    for (chat, approver) in [(&room, approver), (&personal, Value::Null)] {
++        let path = format!("{chat}/execute");
++        f.send(&path, &f.machine.1, &headers, Some(&asks), OK).await;
++        let turn = f.last_brain_call("turns");
++        assert_eq!(turn["requester_user_id"], json!(f.ada.principal));
++        assert_eq!(turn["metadata"]["account_approver"], approver);
++    }
+     let hash = "b".repeat(64);
+     *f.approvals.lock().unwrap() = vec![
+         json!({"approval_id":"a","owner_principal":f.ada.principal,"binding":binding,
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index e4e3264f..0b431716 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1293,21 +1293,38 @@ async fn execute_session(
+     if headers.contains_key("x-centaur-account-authorization")
+         || headers.contains_key("x-centaur-account-assertion")
+     {
+-        let (viewer, _) = account_viewer(
+-            &state,
+-            api_client.as_deref(),
+-            &thread_key,
+-            &headers,
+-            Method::POST,
+-        )
+-        .await?;
+-        let accounts = current_account_grants(&state, &viewer.principal).await?;
+-        // Keep the approver separate from requester_principal_foreign_id. The latter
+-        // would grant an entire shared turn access to personal credentials.
++        // A chat whose client shows questions may ask anyone the pair proves.
++        // Accounts still need an enrolled person in a shared chat.
++        let asks = api_client.as_deref().filter(|_| {
++            is_native_chat(&thread_key)
++                && metadata
++                    .as_ref()
++                    .is_some_and(|fields| fields["client_metadata"]["supports_user_input"] == true)
++        });
++        let (viewer, approves) = if let Some(client) = asks {
++            let (viewer, enrolled) = paired_viewer(&state, client, &headers, Method::POST).await?;
++            let shared = format!("{}s:", client.thread_key_prefix());
++            (viewer, enrolled && thread_key.as_str().starts_with(&shared))
++        } else {
++            let client = api_client.as_deref();
++            account_viewer(&state, client, &thread_key, &headers, Method::POST).await?
++        };
++        let accounts = if approves {
++            current_account_grants(&state, &viewer.principal).await?
++        } else {
++            Vec::new()
++        };
++        let fields = metadata
++            .as_mut()
++            .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?;
++        // Keep the asker and the approver separate from requester_principal_foreign_id.
++        // The latter would grant an entire shared turn access to personal credentials.
++        if asks.is_some() {
++            fields["supports_user_input"] = json!(true);
++            fields["question_asker"] = json!(viewer.principal);
++        }
+         if !accounts.is_empty() {
+-            metadata
+-                .as_mut()
+-                .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
++            fields["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
+         }
+     }
+     SessionTarget::from_thread_key(&thread_key)
+@@ -1548,6 +1565,7 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value)
+     if let Value::Object(fields) = metadata {
+         fields.remove("api_client_id");
+         fields.remove("account_approver");
++        fields.remove("question_asker");
+         if caller_class != CallerClass::Console {
+             fields.remove("requester_principal_foreign_id");
+         }
+@@ -1811,22 +1829,35 @@ async fn decide_account_calls(
+     }
+ }
+ 
+-/// Whose questions an API client may reach. `None` leaves other callers, and a
+-/// machine client's own sessions, to their existing rules. On a channel thread
+-/// a client that acts for nobody must prove a person or is refused.
++/// A chat people have in an API client's own app: `s:` is shared, `p:` personal.
++fn is_native_chat(key: &ThreadKey) -> bool {
++    let mut parts = key.as_str().splitn(4, ':');
++    parts.next() == Some("api") && matches!(parts.nth(1), Some("s" | "p")) && parts.next().is_some()
++}
++
++/// Whose questions a caller may reach. In a channel thread or a native chat an
++/// API client that acts for nobody must prove a person or is refused, and no
++/// other caller reaches a native chat's questions. `None` leaves the rest to
++/// their existing rules.
+ async fn question_viewer(
+     state: &AppState,
+     client: Option<&ApiClientContext>,
+     channel: Option<&ChannelPrincipal>,
++    key: &ThreadKey,
+     headers: &HeaderMap,
+     method: Method,
+ ) -> Result<Option<crate::api_clients::DelegatedUser>, ApiError> {
++    let native = is_native_chat(key);
+     let Some(client) = client else {
+-        return Ok(None);
++        return if native {
++            Err(SessionRuntimeError::from(UserInputError::Forbidden).into())
++        } else {
++            Ok(None)
++        };
+     };
+-    let Some(channel) = channel else {
++    if channel.is_none() && !native {
+         return Ok(client.user().cloned());
+-    };
++    }
+     let paired = headers.contains_key("x-centaur-account-authorization")
+         || headers.contains_key("x-centaur-account-assertion");
+     if let Some(user) = client.user()
+@@ -1835,7 +1866,9 @@ async fn question_viewer(
+         return Ok(Some(user.clone()));
+     }
+     let (mut viewer, _) = paired_viewer(state, client, headers, method).await?;
+-    viewer.find_slack_in(channel).await;
++    if let Some(channel) = channel {
++        viewer.find_slack_in(channel).await;
++    }
+     Ok(Some(viewer))
+ }
+ 
+@@ -1851,19 +1884,24 @@ async fn list_user_input_requests(
+         &state,
+         api_client.as_deref(),
+         channel.as_deref(),
++        &thread_key,
+         &headers,
+         Method::GET,
+     )
+     .await?;
+     let runtime = state.runtime()?;
+     let mut requests = runtime.list_user_input_requests(&thread_key).await?;
+-    if let Some(user) = viewer {
+-        requests.retain(|request| {
+-            user.responder(channel.as_deref(), request.requester_user_id.as_deref())
+-                .is_some()
+-        });
+-    }
+-    Ok(Json(json!({"requests": requests})))
++    let Some(user) = viewer else {
++        return Ok(Json(json!({"requests": requests})));
++    };
++    requests.retain(|request| {
++        user.responder(channel.as_deref(), request.requester_user_id.as_deref())
++            .is_some()
++    });
++    // Tells the client that this list is one person's, and whose.
++    Ok(Json(
++        json!({"requests": requests, "viewer": user.principal}),
++    ))
+ }
+ 
+ async fn get_user_input_request(
+@@ -1878,6 +1916,7 @@ async fn get_user_input_request(
+         &state,
+         api_client.as_deref(),
+         channel.as_deref(),
++        &thread_key,
+         &headers,
+         Method::GET,
+     )
+@@ -1918,6 +1957,7 @@ async fn answer_user_input(
+         &state,
+         api_client.as_deref(),
+         channel.as_deref(),
++        &thread_key,
+         &headers,
+         Method::POST,
+     )
+@@ -2346,6 +2386,10 @@ mod session_authorization_tests {
+             sanitize_requester_metadata(caller_class, &mut other);
+             assert_eq!(other, json!({ "source": "console" }));
+         }
++        // Only the server names whom a turn may ask.
++        console["question_asker"] = json!("prn_ada");
++        sanitize_requester_metadata(CallerClass::Console, &mut console);
++        assert_eq!(console, metadata);
+     }
+ }
+ 
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index a93e53c5..e3207cca 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -3235,6 +3235,70 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// A question has no time limit, so a teammate must be able to move on
++    /// without the person who was asked.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn a_teammate_closes_an_open_question_in_a_shared_turn() {
++        let (model, _) = model_server(None).await;
++        let brain = brain_with(&model, "http://127.0.0.1:1", None).await;
++        let thread = "api:acl_a:s:room";
++        let sign = |id: &str, issued: i64| {
++            let grant = TurnGrant {
++                principal: "prn_shared".into(),
++                fallback_principal: None,
++                requester: None,
++                thread_key: thread.into(),
++                execution_id: id.into(),
++                tools: ToolPolicy::default(),
++                as_of: None,
++            };
++            brain
++                .signer
++                .sign_with_private_hosts(&grant, Some(vec![]), issued)
++                .unwrap()
++                .0
++        };
++        let ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
++        let input =
++            json!({"type":"user","message":{"content":[{"type":"text","text":"Help choose"}]}});
++        let turn = json!({"request_id":"exe_1","supports_user_input":true,"requester_user_id":"prn_ada",
++            "tool_token":sign("exe_1", now()),"input_line":input,
++            "metadata":{"api_client_id":"acl_a","account_approver":ada}});
++        assert_eq!(brain.submit_body(thread, turn).await.0, 200);
++        let root = format!("{}/v1/threads/{thread}/user-input", brain.url);
++        let list = async || {
++            brain
++                .client
++                .get(&root)
++                .header(AUTHORIZATION, brain.auth_header(thread))
++                .send()
++                .await
++                .unwrap()
++                .json::<Value>()
++                .await
++                .unwrap()
++        };
++        tokio::time::timeout(Duration::from_secs(20), async {
++            while list().await["requests"][0]["status"] != "pending" {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        })
++        .await
++        .expect("the turn asks prn_ada");
++
++        let steer = json!({"request_id":"exe_2","steer":true,"tool_token":sign("exe_2", now()),
++            "input_line":{"type":"user","message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
++            "metadata":{"api_client_id":"acl_a","account_approver":{"principal":"prn_grace"},
++                "running_turn_tokens":{"execution_id":"exe_1","tool_token":sign("exe_1", now() + 5)}}});
++        let (status, body) = brain.submit_body(thread, steer).await;
++        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
++        let replay = events(&brain, thread, "exe_1").await;
++        let resolved = replay.find("event: session.user_input.resolved").unwrap();
++        assert!(replay[resolved..].contains("\"reason\":\"cancelled\""));
++        assert!(replay[resolved..].contains("event: session.execution_completed"));
++        assert_eq!(list().await, json!({"requests": []}));
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn steer_requires_the_running_requester_before_inbox_submission() {
+         for requester in [Some("prn_ada"), None] {
+diff --git a/crates/centaur-session-runtime/src/user_input.rs b/crates/centaur-session-runtime/src/user_input.rs
+index 9481ddaa..1c9675b6 100644
+--- a/crates/centaur-session-runtime/src/user_input.rs
++++ b/crates/centaur-session-runtime/src/user_input.rs
+@@ -20,12 +20,16 @@ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
+     if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
+         return None;
+     }
+-    // A verified person who has no Slack ID here is known by their principal.
+-    speaker_field(metadata, "user_id").or_else(|| {
+-        is_delegated(Some(metadata))
+-            .then(|| speaker_field(metadata, "requester_principal_foreign_id"))
+-            .flatten()
+-    })
++    // Only api-rs sets `question_asker`: a verified person whose access the turn
++    // does not have. Otherwise a verified person who has no Slack ID here is
++    // known by their principal.
++    speaker_field(metadata, "question_asker")
++        .or_else(|| speaker_field(metadata, "user_id"))
++        .or_else(|| {
++            is_delegated(Some(metadata))
++                .then(|| speaker_field(metadata, "requester_principal_foreign_id"))
++                .flatten()
++        })
+ }
+ 
+ fn map_brain_user_input_error(error: BrainError) -> SessionRuntimeError {

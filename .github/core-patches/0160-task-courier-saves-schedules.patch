@@ -1,0 +1,317 @@
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 43b82efb..2add4528 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -551,7 +551,7 @@ async fn sandbox_index(
+     context: SandboxContext,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
++    let (owner, _) = match sandbox_owner(&pool, &context, None, false, true).await? {
+         Ok(owner) => owner,
+         Err(response) => return Ok(response),
+     };
+@@ -574,7 +574,7 @@ async fn sandbox_show(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
++    let (owner, _) = match sandbox_owner(&pool, &context, None, false, true).await? {
+         Ok(owner) => owner,
+         Err(response) => return Ok(response),
+     };
+@@ -636,7 +636,7 @@ async fn sandbox_create(
+     ConsoleData(data): ConsoleData<SandboxTaskData>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), true).await? {
++    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), true, true).await? {
+         Ok(owner) => owner,
+         Err(response) => return Ok(response),
+     };
+@@ -657,7 +657,7 @@ async fn sandbox_update(
+     ConsoleData(data): ConsoleData<SandboxTaskData>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), false).await? {
++    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), false, false).await? {
+         Ok(owner) => owner,
+         Err(response) => return Ok(response),
+     };
+@@ -683,7 +683,7 @@ async fn sandbox_destroy(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
++    let (owner, _) = match sandbox_owner(&pool, &context, None, false, false).await? {
+         Ok(owner) => owner,
+         Err(response) => return Ok(response),
+     };
+@@ -705,7 +705,7 @@ async fn sandbox_run(
+     Path(id): Path<String>,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
++    let (owner, _) = match sandbox_owner(&pool, &context, None, false, false).await? {
+         Ok(owner) => owner,
+         Err(response) => return Ok(response),
+     };
+@@ -793,8 +793,11 @@ async fn sandbox_owner(
+     context: &SandboxContext,
+     data: Option<&SandboxTaskData>,
+     creating: bool,
++    courier_may: bool,
+ ) -> Result<Result<(db::TaskOwner, bool), Response>, ApiError> {
+     // A scheduled run uses the author's credentials but may not manage jobs.
++    // The Slack courier saves the one its author asked for: it looks for that
++    // task, creates it and reads it back.
+     if context
+         .claims
+         .thread_key
+@@ -803,7 +806,7 @@ async fn sandbox_owner(
+         || context
+             .proxy
+             .as_ref()
+-            .is_some_and(|proxy| proxy.is_workflow())
++            .is_some_and(|proxy| proxy.is_workflow() && !(courier_may && proxy.is_task_courier()))
+     {
+         return Ok(Err(sandbox_forbidden()));
+     }
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index a4a2b54d..960f779d 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -2101,7 +2101,16 @@ async fn workflow_sandboxes_cannot_manage_their_authors_schedules() {
+     };
+     let app = app(&f);
+     let (user, _) = f.user("author", "active", false).await;
+-    let principal = f.principal("user", Some("T12345678"), user).await;
++    let principal = f.principal("user", Some("T0COURIER"), user).await;
++    let channel = format!("C{}", f.unique.to_ascii_uppercase());
++    sqlx::query(
++        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, private, active, archived, created_at, updated_at)
++         VALUES ('T0COURIER', $1, 'general', 'U12345678', false, true, false, now(), now())",
++    )
++    .bind(&channel)
++    .execute(&f.pool)
++    .await
++    .unwrap();
+     let (proxy, name) = f.proxy(principal).await;
+     let claims = sandbox_claims(
+         &oid("prx", proxy),
+@@ -2122,37 +2131,69 @@ async fn workflow_sandboxes_cannot_manage_their_authors_schedules() {
+         StatusCode::OK
+     );
+     // A proxy token has no signed thread key. Console checks the live binding.
+-    sqlx::query("UPDATE proxies SET labels = $1 WHERE id = $2")
+-        .bind(json!({"centaur.workflow":"true"}))
+-        .bind(proxy)
+-        .execute(&f.pool)
+-        .await
+-        .unwrap();
++    let label = async |labels: Value| {
++        sqlx::query("UPDATE proxies SET labels = $1 WHERE id = $2")
++            .bind(labels)
++            .bind(proxy)
++            .execute(&f.pool)
++            .await
++            .unwrap();
++    };
+     let run = format!("{path}/run");
+-    for (method, url, data) in [
+-        (Method::GET, tasks, None),
+-        (Method::GET, path.as_str(), None),
++    let courier = "fineas_native_task_courier";
++    // Scheduled runs are console_workflow. Only the exact name on a workflow's
++    // own proxy lets the courier look for, create and read back a task.
++    for (labels, saves) in [
++        (json!({"centaur.workflow":"true"}), false),
+         (
+-            Method::POST,
+-            tasks,
+-            Some(
+-                json!({"data":{"name":"from a workflow","prompt":"test","enabled":false,"cron_expression":"0 9 * * *","delivery_channel":"C12345678"}}),
+-            ),
++            json!({"centaur.workflow":"true","centaur.workflow_name":"console_workflow"}),
++            false,
+         ),
+         (
+-            Method::PATCH,
+-            &path,
+-            Some(json!({"data":{"prompt":"changed"}})),
++            json!({"centaur.workflow":"true","centaur.workflow_name":format!("{courier}2")}),
++            false,
++        ),
++        (
++            json!({"centaur.workflow":"true","centaur.workflow_name":courier}),
++            true,
+         ),
+-        (Method::POST, &run, None),
+-        (Method::DELETE, &path, None),
+     ] {
+-        let (status, reply) = call(&app, method.clone(), url, &auth, data).await;
+-        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {url}");
+-        assert_eq!(
+-            reply["error"]["message"],
+-            "sandbox request is not allowed to manage scheduled tasks"
+-        );
++        label(labels.clone()).await;
++        for (method, url, data) in [
++            (Method::GET, tasks, None),
++            (Method::GET, path.as_str(), None),
++            (
++                Method::POST,
++                tasks,
++                Some(
++                    json!({"data":{"name":"from a workflow","prompt":"test","enabled":false,"cron_expression":"0 9 * * *","delivery_channel":channel}}),
++                ),
++            ),
++            (
++                Method::PATCH,
++                &path,
++                Some(json!({"data":{"prompt":"changed"}})),
++            ),
++            (Method::POST, &run, None),
++            (Method::DELETE, &path, None),
++        ] {
++            let creates = method == Method::POST && url == tasks;
++            let (status, reply) = call(&app, method.clone(), url, &auth, data).await;
++            if saves && (creates || method == Method::GET) {
++                let expected = if creates {
++                    StatusCode::CREATED
++                } else {
++                    StatusCode::OK
++                };
++                assert_eq!(status, expected, "{method} {url}: {reply}");
++                continue;
++            }
++            assert_eq!(status, StatusCode::FORBIDDEN, "{labels} {method} {url}");
++            assert_eq!(
++                reply["error"]["message"],
++                "sandbox request is not allowed to manage scheduled tasks"
++            );
++        }
+     }
+ }
+ 
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 0b431716..246b20ed 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -820,6 +820,7 @@ async fn create_or_get_session(
+     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+     if let Some(metadata) = &mut request.metadata {
+         sanitize_requester_metadata(caller.class(), metadata);
++        sanitize_workflow_name(&thread_key, metadata);
+     }
+     let harness =
+         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
+@@ -1572,6 +1573,16 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value)
+     }
+ }
+ 
++/// Console trusts a workflow session's name, and the workflow engine sets it
++/// without coming through this API. No caller may claim one here.
++fn sanitize_workflow_name(thread_key: &ThreadKey, metadata: &mut Value) {
++    if let Value::Object(fields) = metadata
++        && thread_key.as_str().starts_with("wf:")
++    {
++        fields.remove("workflow_name");
++    }
++}
++
+ async fn interrupt_session_execution(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+@@ -2222,7 +2233,7 @@ mod session_authorization_tests {
+     use super::{
+         AuthenticatedCaller, CallerClass, Capability, caller_may_read_workflow_run,
+         caller_may_start_workflow, caller_may_start_workflow_with_capabilities,
+-        principal_subject_owns_session, sanitize_requester_metadata,
++        principal_subject_owns_session, sanitize_requester_metadata, sanitize_workflow_name,
+     };
+     use serde_json::json;
+ 
+@@ -2366,6 +2377,17 @@ mod session_authorization_tests {
+         assert!(!principal_subject_owns_session(Some("prn_owner"), None));
+     }
+ 
++    #[test]
++    fn no_caller_may_name_the_workflow_behind_a_workflow_session() {
++        let metadata = json!({"source": "x", "workflow_name": "fineas_native_task_courier"});
++        for (key, kept) in [("wf:demo:agent:a", false), ("cli:demo", true)] {
++            let mut fields = metadata.clone();
++            sanitize_workflow_name(&super::ThreadKey::parse(key).unwrap(), &mut fields);
++            assert_eq!(fields.get("workflow_name").is_some(), kept, "{key}");
++            assert_eq!(fields["source"], "x");
++        }
++    }
++
+     #[test]
+     fn only_console_callers_may_assert_a_requester_principal_foreign_id() {
+         let metadata = json!({
+diff --git a/crates/centaur-console-db/src/sandbox.rs b/crates/centaur-console-db/src/sandbox.rs
+index 07db8fbd..34a65dd2 100644
+--- a/crates/centaur-console-db/src/sandbox.rs
++++ b/crates/centaur-console-db/src/sandbox.rs
+@@ -36,6 +36,17 @@ impl ConsoleProxy {
+         self.labels.get("centaur.workflow").and_then(Value::as_str) == Some("true")
+     }
+ 
++    /// Whether this proxy belongs to the one workflow that saves a schedule its
++    /// author just asked for in Slack.
++    pub fn is_task_courier(&self) -> bool {
++        self.is_workflow()
++            && self
++                .labels
++                .get("centaur.workflow_name")
++                .and_then(Value::as_str)
++                == Some("fineas_native_task_courier")
++    }
++
+     /// Whether this proxy was registered for a default-bot Slack DM turn.
+     pub fn is_slack_dm(&self) -> bool {
+         self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 7ed52a32..e2677a27 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -8743,6 +8743,12 @@ fn proxy_labels_from_session_metadata(
+     // server-assigned proxy without forwarding the key or accepting a client label.
+     if thread_key.as_str().starts_with("wf:") {
+         labels.insert("centaur.workflow".to_owned(), "true".to_owned());
++        // The workflow engine writes this name over whatever a workflow passes.
++        insert_metadata_string_label(
++            &mut labels,
++            "centaur.workflow_name",
++            metadata.get("workflow_name"),
++        );
+     }
+     if thread_key.is_slack_dm()
+         && !thread_key.as_str().starts_with("slack:bot:")
+@@ -12244,9 +12250,22 @@ mod tests {
+             labels.get("centaur.workflow").map(String::as_str),
+             Some("true")
+         );
+-        let labels =
+-            proxy_labels_from_session_metadata(&ordinary, &json!({"centaur.workflow":"true"}));
+-        assert!(!labels.contains_key("centaur.workflow"));
++        assert!(!labels.contains_key("centaur.workflow_name"));
++        // The key does not name the workflow: its code can choose the key.
++        let claimed = ThreadKey::parse("wf:demo:agent:fineas_native_task_courier").unwrap();
++        let labels = proxy_labels_from_session_metadata(
++            &claimed,
++            &json!({"workflow_name":"console_workflow","centaur.workflow_name":"fineas_native_task_courier"}),
++        );
++        assert_eq!(
++            labels.get("centaur.workflow_name").map(String::as_str),
++            Some("console_workflow")
++        );
++        let labels = proxy_labels_from_session_metadata(
++            &ordinary,
++            &json!({"centaur.workflow":"true","workflow_name":"fineas_native_task_courier"}),
++        );
++        assert!(labels.is_empty());
+     }
+ 
+     #[test]

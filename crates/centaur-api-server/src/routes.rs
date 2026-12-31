@@ -820,6 +820,7 @@ async fn create_or_get_session(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     if let Some(metadata) = &mut request.metadata {
         sanitize_requester_metadata(caller.class(), metadata);
+        sanitize_workflow_name(&thread_key, metadata);
     }
     let harness =
         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
@@ -1293,21 +1294,38 @@ async fn execute_session(
     if headers.contains_key("x-centaur-account-authorization")
         || headers.contains_key("x-centaur-account-assertion")
     {
-        let (viewer, _) = account_viewer(
-            &state,
-            api_client.as_deref(),
-            &thread_key,
-            &headers,
-            Method::POST,
-        )
-        .await?;
-        let accounts = current_account_grants(&state, &viewer.principal).await?;
-        // Keep the approver separate from requester_principal_foreign_id. The latter
-        // would grant an entire shared turn access to personal credentials.
+        // A chat whose client shows questions may ask anyone the pair proves.
+        // Accounts still need an enrolled person in a shared chat.
+        let asks = api_client.as_deref().filter(|_| {
+            is_native_chat(&thread_key)
+                && metadata
+                    .as_ref()
+                    .is_some_and(|fields| fields["client_metadata"]["supports_user_input"] == true)
+        });
+        let (viewer, approves) = if let Some(client) = asks {
+            let (viewer, enrolled) = paired_viewer(&state, client, &headers, Method::POST).await?;
+            let shared = format!("{}s:", client.thread_key_prefix());
+            (viewer, enrolled && thread_key.as_str().starts_with(&shared))
+        } else {
+            let client = api_client.as_deref();
+            account_viewer(&state, client, &thread_key, &headers, Method::POST).await?
+        };
+        let accounts = if approves {
+            current_account_grants(&state, &viewer.principal).await?
+        } else {
+            Vec::new()
+        };
+        let fields = metadata
+            .as_mut()
+            .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?;
+        // Keep the asker and the approver separate from requester_principal_foreign_id.
+        // The latter would grant an entire shared turn access to personal credentials.
+        if asks.is_some() {
+            fields["supports_user_input"] = json!(true);
+            fields["question_asker"] = json!(viewer.principal);
+        }
         if !accounts.is_empty() {
-            metadata
-                .as_mut()
-                .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
+            fields["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
         }
     }
     SessionTarget::from_thread_key(&thread_key)
@@ -1548,9 +1566,20 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) 
     if let Value::Object(fields) = metadata {
         fields.remove("api_client_id");
         fields.remove("account_approver");
+        fields.remove("question_asker");
         if caller_class != CallerClass::Console {
             fields.remove("requester_principal_foreign_id");
         }
+    }
+}
+
+/// Console trusts a workflow session's name, and the workflow engine sets it
+/// without coming through this API. No caller may claim one here.
+fn sanitize_workflow_name(thread_key: &ThreadKey, metadata: &mut Value) {
+    if let Value::Object(fields) = metadata
+        && thread_key.as_str().starts_with("wf:")
+    {
+        fields.remove("workflow_name");
     }
 }
 
@@ -1811,22 +1840,35 @@ async fn decide_account_calls(
     }
 }
 
-/// Whose questions an API client may reach. `None` leaves other callers, and a
-/// machine client's own sessions, to their existing rules. On a channel thread
-/// a client that acts for nobody must prove a person or is refused.
+/// A chat people have in an API client's own app: `s:` is shared, `p:` personal.
+fn is_native_chat(key: &ThreadKey) -> bool {
+    let mut parts = key.as_str().splitn(4, ':');
+    parts.next() == Some("api") && matches!(parts.nth(1), Some("s" | "p")) && parts.next().is_some()
+}
+
+/// Whose questions a caller may reach. In a channel thread or a native chat an
+/// API client that acts for nobody must prove a person or is refused, and no
+/// other caller reaches a native chat's questions. `None` leaves the rest to
+/// their existing rules.
 async fn question_viewer(
     state: &AppState,
     client: Option<&ApiClientContext>,
     channel: Option<&ChannelPrincipal>,
+    key: &ThreadKey,
     headers: &HeaderMap,
     method: Method,
 ) -> Result<Option<crate::api_clients::DelegatedUser>, ApiError> {
+    let native = is_native_chat(key);
     let Some(client) = client else {
-        return Ok(None);
+        return if native {
+            Err(SessionRuntimeError::from(UserInputError::Forbidden).into())
+        } else {
+            Ok(None)
+        };
     };
-    let Some(channel) = channel else {
+    if channel.is_none() && !native {
         return Ok(client.user().cloned());
-    };
+    }
     let paired = headers.contains_key("x-centaur-account-authorization")
         || headers.contains_key("x-centaur-account-assertion");
     if let Some(user) = client.user()
@@ -1835,7 +1877,9 @@ async fn question_viewer(
         return Ok(Some(user.clone()));
     }
     let (mut viewer, _) = paired_viewer(state, client, headers, method).await?;
-    viewer.find_slack_in(channel).await;
+    if let Some(channel) = channel {
+        viewer.find_slack_in(channel).await;
+    }
     Ok(Some(viewer))
 }
 
@@ -1851,19 +1895,24 @@ async fn list_user_input_requests(
         &state,
         api_client.as_deref(),
         channel.as_deref(),
+        &thread_key,
         &headers,
         Method::GET,
     )
     .await?;
     let runtime = state.runtime()?;
     let mut requests = runtime.list_user_input_requests(&thread_key).await?;
-    if let Some(user) = viewer {
-        requests.retain(|request| {
-            user.responder(channel.as_deref(), request.requester_user_id.as_deref())
-                .is_some()
-        });
-    }
-    Ok(Json(json!({"requests": requests})))
+    let Some(user) = viewer else {
+        return Ok(Json(json!({"requests": requests})));
+    };
+    requests.retain(|request| {
+        user.responder(channel.as_deref(), request.requester_user_id.as_deref())
+            .is_some()
+    });
+    // Tells the client that this list is one person's, and whose.
+    Ok(Json(
+        json!({"requests": requests, "viewer": user.principal}),
+    ))
 }
 
 async fn get_user_input_request(
@@ -1878,6 +1927,7 @@ async fn get_user_input_request(
         &state,
         api_client.as_deref(),
         channel.as_deref(),
+        &thread_key,
         &headers,
         Method::GET,
     )
@@ -1918,6 +1968,7 @@ async fn answer_user_input(
         &state,
         api_client.as_deref(),
         channel.as_deref(),
+        &thread_key,
         &headers,
         Method::POST,
     )
@@ -2182,7 +2233,7 @@ mod session_authorization_tests {
     use super::{
         AuthenticatedCaller, CallerClass, Capability, caller_may_read_workflow_run,
         caller_may_start_workflow, caller_may_start_workflow_with_capabilities,
-        principal_subject_owns_session, sanitize_requester_metadata,
+        principal_subject_owns_session, sanitize_requester_metadata, sanitize_workflow_name,
     };
     use serde_json::json;
 
@@ -2327,6 +2378,17 @@ mod session_authorization_tests {
     }
 
     #[test]
+    fn no_caller_may_name_the_workflow_behind_a_workflow_session() {
+        let metadata = json!({"source": "x", "workflow_name": "fineas_native_task_courier"});
+        for (key, kept) in [("wf:demo:agent:a", false), ("cli:demo", true)] {
+            let mut fields = metadata.clone();
+            sanitize_workflow_name(&super::ThreadKey::parse(key).unwrap(), &mut fields);
+            assert_eq!(fields.get("workflow_name").is_some(), kept, "{key}");
+            assert_eq!(fields["source"], "x");
+        }
+    }
+
+    #[test]
     fn only_console_callers_may_assert_a_requester_principal_foreign_id() {
         let metadata = json!({
             "source": "console",
@@ -2346,6 +2408,10 @@ mod session_authorization_tests {
             sanitize_requester_metadata(caller_class, &mut other);
             assert_eq!(other, json!({ "source": "console" }));
         }
+        // Only the server names whom a turn may ask.
+        console["question_asker"] = json!("prn_ada");
+        sanitize_requester_metadata(CallerClass::Console, &mut console);
+        assert_eq!(console, metadata);
     }
 }
 

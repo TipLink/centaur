@@ -980,6 +980,108 @@ async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked() 
 }
 
 #[tokio::test]
+async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let room = f.machine.1.as_str();
+    let bearer = format!("Bearer {}", f.client.1);
+    let [ada, grace, stranger] =
+        [&f.ada.email, &f.grace.email, "stranger@example.test"].map(|email| f.issuer.token(email));
+    let proof = |jwt| {
+        [
+            (ACCOUNT_AUTHORIZATION, bearer.as_str()),
+            (ACCOUNT_ASSERTION, jwt),
+        ]
+    };
+    let (as_ada, as_grace) = (proof(ada.as_str()), proof(grace.as_str()));
+    // A caller can claim anything here. Only the opt-in counts.
+    let claim = |opts_in: bool| {
+        let mut body = execute();
+        body["metadata"] = json!({"supports_user_input":opts_in,"question_asker":f.ada.principal,
+            "user_id":f.ada.slack,"requester_principal_foreign_id":f.ada.principal,
+            "client_metadata":{"supports_user_input":true,"question_asker":f.ada.principal}});
+        body
+    };
+    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
+    for kind in ["s", "p", "case"] {
+        let id = uuid::Uuid::new_v4();
+        let chat = format!("/api/session/api:{}:{kind}:{id}", f.machine.0);
+        let path = format!("{chat}/execute");
+        f.send(&chat, room, &[], Some(&create), OK).await;
+        // Without the opt-in the pair keeps its older meaning, and so it does
+        // outside the two kinds of chat that show questions.
+        f.send(&path, room, &as_grace, Some(&claim(false)), FORBIDDEN)
+            .await;
+        if kind == "case" {
+            f.send(&path, room, &as_grace, Some(&claim(true)), FORBIDDEN)
+                .await;
+            continue;
+        }
+        let unknown = proof(stranger.as_str());
+        for bad in [&unknown[..], &as_grace[..1], &as_grace[1..]] {
+            f.send(&path, room, bad, Some(&claim(true)), FORBIDDEN)
+                .await;
+        }
+        // Grace has no enrolled accounts, and can be asked all the same.
+        f.send(&path, room, &as_grace, Some(&claim(true)), OK).await;
+        let asked = f.last_brain_call("turns");
+        assert_eq!(asked["supports_user_input"], true);
+        assert_eq!(asked["requester_user_id"], json!(f.grace.principal));
+        f.send(&path, room, &[], Some(&claim(true)), OK).await;
+        let unproved = f.last_brain_call("turns");
+        assert_eq!(unproved["supports_user_input"], false);
+        assert!(unproved["requester_user_id"].is_null());
+        // Being asked adds nothing to what the turn may do.
+        let [with, without] = [&asked, &unproved].map(|turn| {
+            for field in [
+                "account_approver",
+                "requester_principal_foreign_id",
+                "principal_id",
+                "user_id",
+            ] {
+                assert!(turn["metadata"].get(field).is_none(), "{field}");
+            }
+            let token = turn["tool_token"].as_str().unwrap();
+            let grant = f.grants.verify(token).unwrap();
+            assert_eq!((&grant.sub, &grant.requester), (&f.shared_principal, &None));
+            json!([grant.fallback_principal, grant.tools])
+        });
+        assert_eq!(with, without);
+
+        *f.questions.lock().unwrap() = vec![json!({"request_id":"q","execution_id":"exe_1",
+            "requester_user_id":f.grace.principal,"questions":[],"status":"pending"})];
+        let list = format!("{chat}/user-input");
+        let one = format!("{list}/q");
+        let answer = json!({"execution_id":"exe_1","answers":{},
+            "responder_user_id":f.grace.principal});
+        let before = f.brain.lock().unwrap().len();
+        // Neither the room's client nor an operator can stand in for a person.
+        for token in [room, "test-admin-key"] {
+            f.send(&list, token, &[], None, FORBIDDEN).await;
+            f.send(&one, token, &[], None, FORBIDDEN).await;
+            f.send(&one, token, &[], Some(&answer), FORBIDDEN).await;
+        }
+        let listed = f.send(&list, room, &as_ada, None, OK).await;
+        assert_eq!(listed, json!({"requests":[],"viewer":f.ada.principal}));
+        f.send(&one, room, &as_ada, None, FORBIDDEN).await;
+        f.send(&one, room, &as_ada, Some(&answer), FORBIDDEN).await;
+        assert_eq!(f.brain.lock().unwrap().len(), before);
+
+        let listed = f.send(&list, room, &as_grace, None, OK).await;
+        assert_eq!(listed["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["viewer"], json!(f.grace.principal));
+        let mut forged = answer.clone();
+        forged["responder_user_id"] = json!(f.ada.principal);
+        f.send(&one, room, &as_grace, Some(&forged), OK).await;
+        assert_eq!(
+            f.last_brain_call("answers")["responder_user_id"],
+            json!(f.grace.principal)
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_room_client_reads_only_the_files_of_its_own_slack_thread() {
     let Some(f) = Fixture::new().await else {
         return;
@@ -2129,6 +2231,22 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
         turn["metadata"]["account_approver"]["accounts"],
         json!(accounts)
     );
+    // Opting in to questions changes nothing about accounts, and a personal
+    // chat still has no approver.
+    let approver = turn["metadata"]["account_approver"].clone();
+    let mut asks = execute();
+    asks["metadata"] = json!({"supports_user_input":true});
+    let personal = format!("/api/session/api:{}:p:mine", f.machine.0);
+    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
+    f.send(&personal, &f.machine.1, &[], Some(&create), OK)
+        .await;
+    for (chat, approver) in [(&room, approver), (&personal, Value::Null)] {
+        let path = format!("{chat}/execute");
+        f.send(&path, &f.machine.1, &headers, Some(&asks), OK).await;
+        let turn = f.last_brain_call("turns");
+        assert_eq!(turn["requester_user_id"], json!(f.ada.principal));
+        assert_eq!(turn["metadata"]["account_approver"], approver);
+    }
     let hash = "b".repeat(64);
     *f.approvals.lock().unwrap() = vec![
         json!({"approval_id":"a","owner_principal":f.ada.principal,"binding":binding,
