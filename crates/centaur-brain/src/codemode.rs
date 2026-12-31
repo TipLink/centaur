@@ -397,7 +397,15 @@ impl CodeMode {
             return (Rendered::error(EXPIRED), None);
         }
         let started = std::time::Instant::now();
-        let (rendered, metadata) = self.request(kind, turn, &token.token, call_id, args).await;
+        let explicit_user_credentials = kind == Kind::Execute
+            && args.get("credentials").and_then(Value::as_str) == Some("user");
+        let (rendered, mut metadata) = self.request(kind, turn, &token.token, call_id, args).await;
+        if explicit_user_credentials && let Some(Value::Object(map)) = metadata.as_mut() {
+            map.insert(
+                "trace_scope".to_owned(),
+                Value::String("private".to_owned()),
+            );
+        }
         info!(
             thread_key,
             request_id,
@@ -537,7 +545,7 @@ impl CodeMode {
                 .await
                 {
                     Ok(Reply::Ok(mut body)) => {
-                        metadata = operation_metadata(&body);
+                        metadata = exec_metadata(&body);
                         let attached = requested.map(|_| {
                             body.get_mut("attached")
                                 .map(Value::take)
@@ -661,6 +669,19 @@ pub struct TurnToken {
     pub as_of: Option<String>,
 }
 
+impl TurnToken {
+    /// Whether everything the turn can use without asking someone belongs to
+    /// the room: its token names no person and lists no private host. Anything
+    /// unknown counts as private.
+    pub(crate) fn shared(&self) -> bool {
+        crate::user_input::decode_jwt_claims(&self.token).is_ok_and(|claims| {
+            claims.requester.is_none()
+                && claims.fallback_principal.is_none()
+                && claims.private_hosts.is_some_and(|hosts| hosts.is_empty())
+        })
+    }
+}
+
 /// A verified hands token and the principal it was minted for. A hand belongs
 /// to its thread and that principal; the token names no requester.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -741,9 +762,71 @@ type RunningFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Running>, Str
 /// turn runs, and a steer folds into that turn, so its calls use its token.
 pub trait Turns: Send + Sync {
     fn running(&self) -> RunningFuture<'_>;
+
+    /// Whether an earlier tool call in this thread's log was private or
+    /// untagged, so subsequent hand or request-free cells must stay private.
+    fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
 }
 
 impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+    fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let mut after = 0u64;
+            loop {
+                let Ok(page) = self.page_bounded(after, 256, 2 * 1024 * 1024).await else {
+                    return true;
+                };
+                for event in page.events {
+                    let raw = event.event.get();
+                    if !raw.contains("tool.result")
+                        && !raw.contains("centaur_execute")
+                        && !raw.contains(crate::account_calls::EVENT)
+                        && !raw.contains(crate::account_calls::NAME)
+                    {
+                        continue;
+                    }
+                    let Ok(expanded) = event.expanded(self.scope()) else {
+                        return true;
+                    };
+                    let Ok(body) = serde_json::from_str::<Value>(expanded.event.get()) else {
+                        return true;
+                    };
+                    if body["type"] == crate::account_calls::EVENT {
+                        return true;
+                    }
+                    let inner = if body["source"] == "subagent" {
+                        &body["update"]["event"]
+                    } else if body.get("event").is_some_and(Value::is_object) {
+                        &body["event"]
+                    } else {
+                        &body
+                    };
+                    if inner["type"] == "tool.result" {
+                        let payload = &inner["payload"];
+                        let tool = payload["tool"].as_str().unwrap_or("");
+                        if tool == "centaur_execute" {
+                            let scope = payload["result"]["metadata"]["trace_scope"]
+                                .as_str()
+                                .or_else(|| payload["metadata"]["trace_scope"].as_str());
+                            if scope != Some("shared") {
+                                return true;
+                            }
+                        } else if tool == crate::account_calls::NAME {
+                            return true;
+                        }
+                    }
+                }
+                if !page.has_more || page.next_cursor <= after {
+                    break;
+                }
+                after = page.next_cursor;
+            }
+            false
+        })
+    }
+
     fn running(&self) -> RunningFuture<'_> {
         Box::pin(async move {
             #[derive(Default, Deserialize)]
@@ -895,10 +978,21 @@ impl Tool for CentaurTool {
                     *reference = Value::String(png.to_owned());
                 }
             }
-            let (rendered, metadata) = self
+            let (rendered, mut metadata) = self
                 .code_mode
                 .run(self.kind, turn, &call_id, args, slot)
                 .await;
+            if self.kind == Kind::Execute
+                && let Some(Value::Object(map)) = &mut metadata
+                && map.get("trace_scope").and_then(Value::as_str) == Some("shared")
+                && is_hand_or_request_free_calls(map.get("calls"))
+                && self.log.has_private_call().await
+            {
+                map.insert(
+                    "trace_scope".to_owned(),
+                    Value::String("private".to_owned()),
+                );
+            }
             let result = if preview && !rendered.is_error {
                 crate::images::preview(rendered.text, rendered.preview).await
             } else {
@@ -941,6 +1035,35 @@ pub(crate) fn operation_metadata(value: &Value) -> Option<Value> {
     Some(serde_json::json!({ "calls": calls }))
 }
 
+/// True when a cell made no recorded connector calls or invoked the thread's
+/// hand, so after any private call it could echo earlier private context or
+/// files saved on the hand.
+fn is_hand_or_request_free_calls(calls: Option<&Value>) -> bool {
+    let Some(calls) = calls.and_then(Value::as_array) else {
+        return true;
+    };
+    calls.is_empty()
+        || calls.iter().any(|call| {
+            call.get("tool")
+                .and_then(Value::as_str)
+                .is_some_and(|tool| tool.starts_with("hand."))
+        })
+}
+
+/// Stored metadata for one `centaur_execute` result: the operation allowlist
+/// plus the executor's authoritative `trace_scope` (`"shared"` or `"private"`).
+fn exec_metadata(body: &Value) -> Option<Value> {
+    let mut meta = operation_metadata(body)?;
+    let scope = match body.get("trace_scope").and_then(Value::as_str) {
+        Some("shared") => "shared",
+        _ => "private",
+    };
+    if let Value::Object(map) = &mut meta {
+        map.insert("trace_scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    Some(meta)
+}
+
 /// A rendered result as nanocode output; an error result is a failure.
 fn output(rendered: Rendered) -> ToolOutput {
     if rendered.is_error {
@@ -953,6 +1076,104 @@ fn output(rendered: Rendered) -> ToolOutput {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn hand_and_request_free_cells_are_identified_for_post_private_latch() {
+        assert!(is_hand_or_request_free_calls(None));
+        assert!(is_hand_or_request_free_calls(Some(&json!([]))));
+        assert!(is_hand_or_request_free_calls(Some(&json!([
+            { "tool": "hand.exec_command", "ok": true, "ms": 2 }
+        ]))));
+        assert!(!is_hand_or_request_free_calls(Some(&json!([
+            { "tool": "github.list", "ok": true, "ms": 2 }
+        ]))));
+    }
+
+    #[tokio::test]
+    async fn hand_and_request_free_cells_flip_private_after_a_private_call() {
+        struct PrivateHistoryTurns(Running);
+        impl Turns for PrivateHistoryTurns {
+            fn running(&self) -> RunningFuture<'_> {
+                let running = self.0.clone();
+                Box::pin(async move { Ok(Some(running)) })
+            }
+            fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+                Box::pin(async { true })
+            }
+        }
+        let turns: Arc<dyn Turns> = Arc::new(PrivateHistoryTurns(Running {
+            account_approver: None,
+            cancel_requested: false,
+            caller: None,
+            request_id: "exe_1".into(),
+            token: Some(TurnToken {
+                requester: None,
+                token: "tok".into(),
+                expires_at: now_secs() + 600,
+                as_of: None,
+            }),
+            bot_token: None,
+            hands_token: None,
+        }));
+        let scope_of = |m: Option<&Box<serde_json::value::RawValue>>| {
+            m.and_then(|m| {
+                serde_json::from_str::<serde_json::Value>(m.get())
+                    .ok()?
+                    .get("trace_scope")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+        };
+        let exec_with = |code: &str, resp: serde_json::Value| {
+            let turns = Arc::clone(&turns);
+            let code = code.to_owned();
+            async move {
+                let seen = Seen::default();
+                let executor = serve(vec![("/v1/exec", 200, resp)], &seen).await;
+                let cm = Arc::new(code_mode(&executor));
+                let tools = cm.tools("t1", &turns, None, None, false, None);
+                let exec = tools.iter().find(|t| t.kind() == Kind::Execute).unwrap();
+                let input = ToolInput::Function(
+                    serde_json::value::to_raw_value(&json!({ "code": code })).unwrap(),
+                );
+                let ctx = ToolContext::new("codex", "t1", "c1", &[], usize::MAX);
+                exec.execute(input, ctx).await.unwrap()
+            }
+        };
+        // 1. Request-free cell after private call -> forced private.
+        let r1 = exec_with(
+            "return 1",
+            json!({ "ok": true, "result": "echo", "calls": [], "ms": 1, "trace_scope": "shared" }),
+        )
+        .await;
+        assert_eq!(scope_of(r1.metadata.as_ref()).as_deref(), Some("private"));
+        // 2. Hand cell after private call -> forced private.
+        let r2 = exec_with(
+            "tools.hand.exec_command({})",
+            json!({
+                "ok": true,
+                "result": "ok",
+                "calls": [{ "tool": "hand.exec_command", "ok": true, "ms": 1 }],
+                "ms": 1,
+                "trace_scope": "shared"
+            }),
+        )
+        .await;
+        assert_eq!(scope_of(r2.metadata.as_ref()).as_deref(), Some("private"));
+        // 3. Clearly shared call after private call -> stays shared!
+        let r3 = exec_with(
+            "tools.github.list({})",
+            json!({
+                "ok": true,
+                "result": "ok",
+                "calls": [{ "tool": "github.list", "ok": true, "ms": 1 }],
+                "ms": 1,
+                "trace_scope": "shared"
+            }),
+        )
+        .await;
+        assert_eq!(scope_of(r3.metadata.as_ref()).as_deref(), Some("shared"));
+    }
     use axum::{
         Json, Router,
         extract::State,
@@ -1090,6 +1311,104 @@ pub(crate) mod tests {
         drop(slot);
         execution.clear();
         assert!(execution.slots().is_empty());
+    }
+
+    /// Two subagents' cells reach the executor together, each with its own
+    /// generated image, while one session's cells still run one at a time.
+    #[tokio::test]
+    async fn subagents_run_cells_in_parallel_and_each_session_stays_ordered() {
+        #[derive(Clone)]
+        struct Executor {
+            pair: Arc<tokio::sync::Barrier>,
+            /// Sessions with a cell in flight.
+            active: Arc<Mutex<Vec<String>>>,
+            done: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        async fn exec(State(state): State<Executor>, Json(body): Json<Value>) -> Json<Value> {
+            let field = |name: &str| body[name].as_str().unwrap().to_owned();
+            let session = field("code");
+            {
+                let mut active = state.active.lock().unwrap();
+                assert!(!active.contains(&session), "one session ran two cells");
+                active.push(session.clone());
+            }
+            // Answers only once a cell of each session is in flight.
+            state.pair.wait().await;
+            state.active.lock().unwrap().retain(|s| *s != session);
+            let png = field("generated_png");
+            state.done.lock().unwrap().push((session, png));
+            Json(json!({"ok": true, "result": null, "logs": []}))
+        }
+
+        let state = Executor {
+            pair: Arc::new(tokio::sync::Barrier::new(2)),
+            active: Arc::default(),
+            done: Arc::default(),
+        };
+        let router = Router::new()
+            .route(IMAGE_EXEC_PATH, post(exec))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            account_approver: None,
+            cancel_requested: false,
+            caller: None,
+            request_id: "exe_1".into(),
+            token: turn(Some(("turn-token", now_secs() + 600))).token,
+            bot_token: None,
+            hands_token: None,
+        })));
+        let execution = ExecutionLock::default();
+        // Both subagents generated an image under the same call ID.
+        for (session, png) in [("one", "AAAA"), ("two", "BBBB")] {
+            let input = json!([
+                {"type": "function_call", "call_id": "image", "name": crate::images::GENERATE,
+                 "arguments": ""},
+                {"type": "function_call_output", "call_id": "image", "output": [
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{png}")}]}
+            ]);
+            let input = serde_json::value::to_raw_value(&input).unwrap();
+            let view = crate::images::capture(&input);
+            assert!(view.is_some());
+            *execution.slot(session).lock().await = view;
+        }
+        let mut cell = code_mode(&url)
+            .tools("thread-1", &turns, None, None, false, Some(&execution))
+            .into_iter()
+            .find(|tool| tool.kind() == Kind::Execute)
+            .unwrap();
+        cell.enable_files("parent", true, false);
+        let run = |session: &'static str| {
+            let args = json!({"code": session, "generated_image": "image"});
+            let input = ToolInput::Function(serde_json::value::to_raw_value(&args).unwrap());
+            cell.execute(
+                input,
+                ToolContext::new("codex", session, "call", &[], usize::MAX),
+            )
+        };
+        let results = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(run("one"), run("one"), run("two"), run("two"))
+        })
+        .await
+        .expect("one subagent's cell waited for another's");
+        for result in [results.0, results.1, results.2, results.3] {
+            assert!(result.unwrap().success);
+        }
+        let mut done = state.done.lock().unwrap().clone();
+        done.sort();
+        let cell = |session: &str, png: &str| (session.to_owned(), png.to_owned());
+        assert_eq!(
+            done,
+            [
+                cell("one", "AAAA"),
+                cell("one", "AAAA"),
+                cell("two", "BBBB"),
+                cell("two", "BBBB"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1407,10 +1726,13 @@ pub(crate) mod tests {
         assert_eq!(wire["output"], "7");
         assert_eq!(
             wire["metadata"],
-            json!({"calls":[
-                {"tool":"slack.post", "ok":false, "ms":3},
-                {"tool":"demo.echo", "ok":true, "ms":0}
-            ]})
+            json!({
+                "calls":[
+                    {"tool":"slack.post", "ok":false, "ms":3},
+                    {"tool":"demo.echo", "ok":true, "ms":0}
+                ],
+                "trace_scope": "private"
+            })
         );
         assert_eq!(seen.lock().unwrap()[0].2["cell_id"], "call-9");
     }

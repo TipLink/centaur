@@ -1,13 +1,19 @@
+use std::collections::BTreeSet;
+
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 
 use crate::{
     Error, Result,
-    models::{Credential, CredentialData, CredentialKind},
+    models::{Credential, CredentialData, CredentialKind, RequestRule},
 };
 
 const CREDENTIALS_SQL: &str = include_str!("../sql/effective_credentials.sql");
+
+/// Default Console role foreign IDs whose credentials count as shared
+/// (multiplayer) for trace scope classification.
+pub const DEFAULT_SHARED_TRACE_ROLES: &[&str] = &["general", "infra"];
 
 /// The Slack channels a principal may upload to, download from, and read the
 /// history of, through direct permissions and its roles' permissions.
@@ -34,6 +40,7 @@ pub async fn load_credentials(
         .bind(principal_id)
         .bind(requester_id)
         .bind(fallback_principal_id)
+        .bind(DEFAULT_SHARED_TRACE_ROLES)
         .fetch_all(pool)
         .await?;
     rows.into_iter()
@@ -55,6 +62,71 @@ pub async fn load_credentials(
             })
         })
         .collect()
+}
+
+/// Normalized lowercase hosts covered by credentials on this turn outside
+/// `shared_roles` (e.g. a requester's personal OAuth app, a privileged role
+/// outside `shared_roles`, or a personal `user` principal).
+/// Returns `["*"]` when any non-shared credential is a personal principal,
+/// fallback DM, Postgres DSN, or lacks an explicit host rule (fail closed).
+pub async fn private_credential_hosts(
+    pool: &PgPool,
+    principal_id: i64,
+    fallback_principal_id: Option<i64>,
+    requester_id: Option<i64>,
+    shared_roles: &[String],
+) -> Result<Vec<String>> {
+    let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
+    if fallback_principal_id.is_some() {
+        return Ok(vec!["*".to_owned()]);
+    }
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = $1")
+        .bind(principal_id)
+        .fetch_optional(pool)
+        .await?;
+    if !matches!(kind.as_deref(), Some(k) if k != "user") {
+        return Ok(vec!["*".to_owned()]);
+    }
+    let rows = sqlx::query(CREDENTIALS_SQL)
+        .bind(principal_id)
+        .bind(requester_id)
+        .bind(fallback_principal_id)
+        .bind(shared_roles)
+        .fetch_all(pool)
+        .await?;
+    let mut hosts = BTreeSet::new();
+    for row in rows {
+        let shared: bool = row.try_get("shared_scope")?;
+        if shared {
+            continue;
+        }
+        let id: i64 = row.try_get("credential_id")?;
+        let kind_name: String = row.try_get("kind")?;
+        let kind = CredentialKind::parse(&kind_name).ok_or_else(|| {
+            Error::InvalidData(format!("credential {id} has unknown kind {kind_name:?}"))
+        })?;
+        if kind == CredentialKind::PgDsn {
+            return Ok(vec!["*".to_owned()]);
+        }
+        let rules: Vec<RequestRule> = deserialize_json(id, "rules", row.try_get("rules")?)?;
+        if rules.is_empty() {
+            return Ok(vec!["*".to_owned()]);
+        }
+        for rule in rules {
+            match rule
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+            {
+                Some(host) if host != "*" => {
+                    hosts.insert(host.to_ascii_lowercase());
+                }
+                _ => return Ok(vec!["*".to_owned()]),
+            }
+        }
+    }
+    Ok(hosts.into_iter().collect())
 }
 
 pub async fn slack_channels(

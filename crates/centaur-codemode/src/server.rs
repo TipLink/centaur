@@ -536,9 +536,12 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
                     status: *status,
                     error: None,
                     ms: 1,
+                    contacted_urls: vec!["https://example.invalid/path".to_owned()],
+                    redirect_unknown: false,
                 })
                 .collect(),
             files: Vec::new(),
+            unfinished: false,
         }
     }
 

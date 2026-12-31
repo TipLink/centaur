@@ -90,6 +90,9 @@ pub struct AppState {
     /// Verifies the person an API client acts for. Disabled by default.
     user_assertions: UserAssertions,
     session_admission: SessionAdmission,
+    /// Console role foreign IDs whose credentials count as shared (multiplayer)
+    /// for trace scope classification.
+    shared_trace_roles: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -112,7 +115,22 @@ impl AppState {
             hands_enabled: false,
             user_assertions: UserAssertions::default(),
             session_admission: SessionAdmission::default(),
+            shared_trace_roles: centaur_console_db::DEFAULT_SHARED_TRACE_ROLES
+                .iter()
+                .map(|role| (*role).to_owned())
+                .collect(),
         }
+    }
+
+    /// Sets which Console role foreign IDs count as shared (multiplayer) for
+    /// trace scope classification.
+    pub fn with_shared_trace_roles(mut self, roles: Vec<String>) -> Self {
+        self.shared_trace_roles = roles;
+        self
+    }
+
+    pub(crate) fn shared_trace_roles(&self) -> &[String] {
+        &self.shared_trace_roles
     }
 
     /// Lets allowlisted API clients act for a verified person.

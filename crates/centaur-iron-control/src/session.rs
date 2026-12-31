@@ -181,6 +181,17 @@ impl SessionRegistrar {
         self.client.get_principal(principal).await
     }
 
+    pub async fn private_credential_hosts(
+        &self,
+        principal: &str,
+        fallback_principal: Option<&str>,
+        requester: Option<&str>,
+    ) -> Result<Vec<String>> {
+        self.client
+            .private_credential_hosts(principal, fallback_principal, requester)
+            .await
+    }
+
     /// Fold an existing principal's labels under the freshly derived ones so
     /// labels an operator or the console added survive re-registration.
     /// Returns the existing record when one was found.

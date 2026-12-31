@@ -1,34 +1,46 @@
-//! Auto keeps its ordinary root stream. Build each child's public timeline
-//! from the durable log, without replaying its private event payloads.
+//! Auto keeps its ordinary root stream. Build each child's timeline from the
+//! durable log: its role, task, thinking summaries and tool calls, scrubbed of
+//! credentials and cut short. Clients decide who may read the details.
 use super::{DispatchStep as Step, Entry, Out, Projector, StreamEvent};
+use crate::translate::{
+    clip, completed_trace_scope, detail, is_coordination, result_text, scrub, start_trace_scope,
+};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub(super) struct Subagent {
     pub(super) owner: String,
     number: usize,
-    title: &'static str,
+    title: String,
+    task: Option<String>,
     node: Uuid,
     parent: Option<Uuid>,
     running: bool,
     trace: Vec<Value>,
     calls: usize,
     thinking: bool,
+    /// The current thought, until the model moves on to something else.
+    thought: String,
     drafting: bool,
     retrying: bool,
     tools: HashMap<String, usize>,
+    user_tools: HashSet<String>,
 }
 
-// Role and task are arbitrary, private model output. Only emit a host-owned
-// title on an exact role match. Never publish a fragment of the descriptor.
-fn job_title(role: Option<&str>) -> &'static str {
-    let role = role
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', '-'], " ");
-    match role.as_str() {
+const TITLE_CHARS: usize = 48;
+// Enough to fill a trace's text after scrubbing, however long the model thinks.
+const THOUGHT_BYTES: usize = 16 * 1024;
+
+// Common roles share one title. Any other role is the model's own words, on one line.
+fn job_title(role: Option<&str>) -> String {
+    let role = scrub(role.unwrap_or_default())
+        .replace(['_', '-'], " ")
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = match role.to_ascii_lowercase().as_str() {
         "thread research" | "thread researcher" | "slack researcher" => "Thread research",
         "issue review" | "issue reviewer" | "ticket reviewer" => "Issue review",
         "code review" | "code reviewer" => "Code review",
@@ -41,8 +53,14 @@ fn job_title(role: Option<&str>) -> &'static str {
         "planning" | "planner" => "Planning",
         "implementation" | "implementer" | "developer" | "builder" => "Implementation",
         "writing" | "writer" | "editor" => "Writing",
-        _ => "Agent",
-    }
+        "" => "Agent",
+        _ => {
+            let mut letters = role.chars();
+            let first = letters.next().into_iter().flat_map(char::to_uppercase);
+            return clip(&first.chain(letters).collect::<String>(), TITLE_CHARS);
+        }
+    };
+    title.to_owned()
 }
 
 impl Projector {
@@ -60,8 +78,8 @@ impl Projector {
             && !self.subagent_turns.contains_key(&id)
             && let Some(owner) = self.active_turn.clone()
         {
-            // The descriptor (including task, role, raw IDs and workspace)
-            // is private. Use a repeatable identity scoped to this execution.
+            // Raw IDs and the workspace stay private. Use a repeatable
+            // identity scoped to this execution.
             let number = self.subagent_turns.len() + 1;
             let parent = descriptor["parent"]
                 .as_u64()
@@ -78,15 +96,21 @@ impl Projector {
                     owner,
                     number,
                     title: job_title(descriptor["role"].as_str()),
+                    task: descriptor["task"]
+                        .as_str()
+                        .map(detail)
+                        .filter(|task| !task.is_empty()),
                     node,
                     parent,
                     running: false,
                     trace: Vec::new(),
                     calls: 0,
                     thinking: false,
+                    thought: String::new(),
                     drafting: false,
                     retrying: false,
                     tools: HashMap::new(),
+                    user_tools: HashSet::new(),
                 },
             );
         }
@@ -96,12 +120,23 @@ impl Projector {
         let Some(parent) = self.turns.get(&child.owner) else {
             return vec![];
         };
-        let (state, mut step) = match kind {
+        let (state, step) = match kind {
             Some("status" | "completion") if child.running != start => match state {
                 Some("running") => ("running", json!(Step::Started { sources: vec![] })),
-                Some("completed") => ("completed", json!(Step::Completed { text: None })),
+                Some("completed") => {
+                    let text = Some(detail(&result_text(&update["status"]["output"])));
+                    let text = text.filter(|text| !text.is_empty());
+                    ("completed", json!(Step::Completed { text }))
+                }
                 Some("interrupted" | "closed") => ("cancelled", json!(Step::Cancelled)),
-                Some("failed") => ("failed", json!(Step::Failed)),
+                Some("failed") => {
+                    let mut step = json!(Step::Failed);
+                    let error = detail(&result_text(&update["status"]["error"]));
+                    if !error.is_empty() {
+                        step["text"] = json!(error);
+                    }
+                    ("failed", step)
+                }
                 _ => return vec![],
             },
             Some("event") if child.running => {
@@ -114,17 +149,27 @@ impl Projector {
         };
         child.running = state == "running";
         let mut out = Out::new(entry.seq, &child.owner);
-        step["atMs"] = json!(entry.created_at_ms);
-        step["sequence"] = json!(out.next_id());
-        child.trace.push(step);
+        let known = child.trace.len();
+        // A finished thought comes first. This entry has one event, so the
+        // cursors after it are free to order its steps.
+        let thought = if step["kind"] == "thinking" {
+            None
+        } else {
+            child.take_thought()
+        };
+        for (index, mut step) in thought.into_iter().chain([step]).enumerate() {
+            step["atMs"] = json!(entry.created_at_ms);
+            step["sequence"] = json!(out.next_id() + index as u64);
+            child.trace.push(step);
+        }
         let trace = if child.running {
-            &child.trace[child.trace.len() - 1..]
+            &child.trace[known..]
         } else {
             &child.trace
         };
         let agent = json!({
             "mode":"auto","role":"subagent","nodeId":child.node,"parentId":child.parent,
-            "label":child.title,"ordinal":child.number,"state":state,"canSteer":false,
+            "label":child.title,"task":child.task,"ordinal":child.number,"state":state,"canSteer":false,
             "trace":trace,
             "activity":{
                 "startedAtMs":child.trace[0]["atMs"],"updatedAtMs":entry.created_at_ms,
@@ -152,6 +197,17 @@ impl Projector {
 }
 
 impl Subagent {
+    fn take_thought(&mut self) -> Option<Value> {
+        let mut thought = std::mem::take(&mut self.thought);
+        if thought.len() >= THOUGHT_BYTES {
+            // The last word may be half of a credential.
+            let end = thought.rfind(char::is_whitespace).unwrap_or(0);
+            thought.truncate(end);
+        }
+        let text = detail(&thought);
+        (!text.is_empty()).then(|| json!({"kind":"thinking","text":text}))
+    }
+
     fn activity(&mut self, event: &Value) -> Option<Value> {
         let payload = &event["payload"];
         let step = match event["type"].as_str()? {
@@ -165,8 +221,16 @@ impl Subagent {
             "model.call.completed" | "model.call.failed" => {
                 Step::call_end(payload, event["type"] == "model.call.completed")
             }
-            // A phase change, never the content of the model's reasoning.
-            "reasoning.summary.delta" if !self.thinking => {
+            "reasoning.summary.delta" => {
+                if self.thought.len() < THOUGHT_BYTES {
+                    self.thought
+                        .push_str(payload["text"].as_str().unwrap_or_default());
+                }
+                // Say at once that the model is thinking. The text follows whole,
+                // so a credential split across deltas cannot slip through.
+                if self.thinking {
+                    return None;
+                }
                 self.thinking = true;
                 Step::Thinking
             }
@@ -175,6 +239,8 @@ impl Subagent {
                 Step::Drafting
             }
             "model.attempt.retrying" if !self.retrying => {
+                // The next attempt thinks again from the start.
+                self.thought.clear();
                 self.thinking = false;
                 self.drafting = false;
                 self.retrying = true;
@@ -193,26 +259,43 @@ impl Subagent {
     }
 
     fn tool(&mut self, payload: &Value, done: bool) -> Option<Value> {
-        // No copied arguments, source text, untrusted tool names, questions,
-        // errors, outputs, workspace paths, or coordination messages.
-        let name = match payload["tool"].as_str()? {
+        // A question has its own events, another subagent its own trace, and a
+        // submitted result is the text of the completion.
+        if payload["tool"] == crate::user_input::NAME
+            || payload["tool"] == "submit_result"
+            || is_coordination(&payload["tool"])
+        {
+            return None;
+        }
+        let raw_tool = payload["tool"].as_str()?;
+        let name = match raw_tool {
             "centaur_execute" => "execute",
             "centaur_catalog_load" => "load",
             "centaur_catalog_search" => "search",
             "centaur_hand_checkout" => "checkout",
             "web_search" => "webSearch",
             "web_fetch" => "webFetch",
-            _ => return None,
+            other if is_tool_name(other) => other,
+            _ => "tool",
         };
         let id = payload["call_id"].as_str()?;
         let next = self.tools.len() + 1;
         let number = *self.tools.entry(id.to_owned()).or_insert(next);
         let mut step = json!({"kind":"tool","name":name,"number":number});
+        if !done && let Some(input) = tool_input(&payload["arguments"]) {
+            step["input"] = json!(input);
+        }
         if !done
             && name == "execute"
             && let Some(account @ ("user" | "bot")) = payload["arguments"]["credentials"].as_str()
         {
+            if account == "user" {
+                self.user_tools.insert(id.to_owned());
+            }
             step["credentials"] = json!(account);
+        }
+        if !done && let Some(scope) = start_trace_scope(raw_tool, &payload["arguments"]) {
+            step["traceScope"] = json!(scope);
         }
         if done {
             step["ok"] = json!(payload["status"] == "completed");
@@ -229,12 +312,63 @@ impl Subagent {
             {
                 step["calls"] = activity["calls"].take();
             }
+            let args = if self.user_tools.remove(id) {
+                json!({"credentials": "user"})
+            } else {
+                Value::Null
+            };
+            if let Some(scope) = completed_trace_scope(raw_tool, &args, metadata) {
+                step["traceScope"] = json!(scope);
+            }
+            let text = result_text(body);
+            let shown = detail(&text);
+            if step["ok"] == false {
+                step["error"] = json!(if shown.is_empty() {
+                    format!(
+                        "the tool call was {}",
+                        payload["status"].as_str().unwrap_or("failed")
+                    )
+                } else {
+                    shown
+                });
+            } else if !shown.is_empty() {
+                step["output"] = json!(shown);
+            }
             if step["ok"] == true && matches!(name, "execute" | "search" | "load") {
-                result_facts(&mut step, &crate::translate::result_text(body));
+                result_facts(&mut step, &text);
             }
         }
         Some(step)
     }
+}
+
+fn is_tool_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// The one string that says what a call does (code, a query, a URL), or all its arguments.
+fn tool_input(raw: &Value) -> Option<String> {
+    let mut input = crate::translate::arguments(raw);
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("credentials");
+    }
+    let input = crate::translate::scrub_value(&input);
+    let text = match &input {
+        Value::Null => return None,
+        Value::String(text) => text.clone(),
+        Value::Object(fields) if fields.is_empty() => return None,
+        Value::Object(fields) => match (&fields.get("code"), fields.values().next()) {
+            (Some(Value::String(code)), _) => code.clone(),
+            (_, Some(Value::String(only))) if fields.len() == 1 => only.clone(),
+            _ => input.to_string(),
+        },
+        other => other.to_string(),
+    };
+    Some(detail(&text)).filter(|text| !text.is_empty())
 }
 
 // Mirror the root's public Code Mode facts. A result can contain a log
@@ -351,6 +485,8 @@ fn collection_facts(step: &mut Value, body: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The cut text and its ellipsis.
+    const DETAIL_LIMIT: usize = 2_001;
 
     #[test]
     fn child_result_facts_exclude_values_logs_and_partial_results() {
@@ -401,39 +537,107 @@ mod tests {
     }
 
     #[test]
-    fn only_public_job_names_can_be_projected() {
+    fn job_names_are_one_short_line_without_credentials() {
         assert_eq!(super::job_title(Some("Thread-research")), "Thread research");
         assert_eq!(super::job_title(Some("code reviewer")), "Code review");
-        for input in [
-            None,
-            Some(""),
-            Some("reviewer: private"),
-            Some("private researcher"),
-            Some("review\\nprivate"),
-        ] {
+        assert_eq!(super::job_title(Some("Animation")), "Animation");
+        assert_eq!(
+            super::job_title(Some("  payout_path\n\u{7}reviewer ")),
+            "Payout path reviewer"
+        );
+        assert_eq!(
+            super::job_title(Some("check ghp_abcdefghijklmnop1234")),
+            "Check [redacted]"
+        );
+        assert_eq!(super::job_title(Some(&"é".repeat(90))).chars().count(), 49);
+        for input in [None, Some(""), Some(" \n")] {
             assert_eq!(super::job_title(input), "Agent");
         }
     }
 
     #[test]
-    fn nested_auto_activity_survives_replay_without_private_fields() {
+    fn long_details_are_cut_and_a_failed_child_says_why() {
+        let mut projector = Projector::new("s", "chat");
+        projector.project(&Entry {
+            seq: 1,
+            request_id: Some("turn"),
+            created_at_ms: 1,
+            body: &json!({"type":"running"}),
+        });
+        let event = |kind: &str, payload: Value| json!({"type":"event","id":1,"event":{"type":kind,"payload":payload}});
+        let long = "word ".repeat(9_000);
+        let agent = [
+            json!({"type":"added","agent":{"id":1,"role":"Animation","task":long}}),
+            json!({"type":"status","id":1,"status":{"state":"running"}}),
+            event(
+                "reasoning.summary.delta",
+                json!({"text":"dropped by the retry"}),
+            ),
+            event("model.attempt.retrying", json!({})),
+            event("reasoning.summary.delta", json!({"text":long})),
+            event(
+                "tool.call",
+                json!({"call_id":"c","tool":"web_fetch","arguments":{"url":long}}),
+            ),
+            event(
+                "tool.result",
+                json!({"call_id":"c","tool":"web_fetch","status":"cancelled"}),
+            ),
+            json!({"type":"completion","id":1,"status":{"state":"failed","error":"out of quota"}}),
+        ]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, update)| {
+            projector.project(&Entry {
+                seq: i as u64 + 2,
+                request_id: None,
+                created_at_ms: 2,
+                body: &json!({"source":"subagent","update":update}),
+            })
+        })
+        .last()
+        .map(|e| serde_json::from_str::<Value>(&e.data).unwrap()["params"]["item"]["agent"].take())
+        .unwrap();
+        let size = |v: &Value| v.as_str().unwrap().chars().count();
+        assert!((1_990..=DETAIL_LIMIT).contains(&size(&agent["task"])));
+        let steps = agent["trace"].as_array().unwrap();
+        let thoughts = steps
+            .iter()
+            .filter(|s| s["kind"] == "thinking" && s.get("text").is_some());
+        assert_eq!(
+            thoughts.map(|s| size(&s["text"])).collect::<Vec<_>>(),
+            [size(&agent["task"])]
+        );
+        let tools = steps
+            .iter()
+            .filter(|s| s["kind"] == "tool")
+            .collect::<Vec<_>>();
+        assert!(size(&tools[0]["input"]) <= DETAIL_LIMIT);
+        assert_eq!(tools[1]["error"], "the tool call was cancelled");
+        assert_eq!(steps.last().unwrap()["text"], "out of quota");
+    }
+
+    #[test]
+    fn nested_auto_activity_survives_replay_without_private_fields_or_credentials() {
         let events = vec![
-            json!({"type":"added","agent":{"id":24,"role":"private","task":"private"}}),
+            json!({"type":"added","agent":{"id":24,"role":"payout_watcher","task":"Watch it","workspace":"private"}}),
             json!({"type":"status","id":24,"status":{"state":"running"}}),
-            json!({"type":"added","agent":{"id":30,"parent":24,"role":"Issue_reviewer","task":"private"}}),
+            json!({"type":"added","agent":{"id":30,"parent":24,"role":"Issue_reviewer","task":"Review OPS-412 with token=private1"}}),
             json!({"type":"status","id":30,"status":{"state":"running"}}),
             json!({"type":"event","id":30,"event":{"type":"model.call.started","payload":{"model":"gpt-6.3-astra","effort":"medium","prompt_cache_key":"private"}}}),
-            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"private"}}}),
-            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"private more"}}}),
+            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"Compare the Bearer pri"}}}),
+            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"vate123 replies."}}}),
             json!({"type":"event","id":30,"event":{"type":"assistant.message","payload":{"text":"private"}}}),
             json!({"type":"event","id":30,"event":{"type":"model.call.completed","payload":{"duration_ns":345678901,"usage":{
                 "input_tokens":150,"output_tokens":40,"output_tokens_details":{"reasoning_tokens":20,"private":"private"}}}}}),
-            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"call_id":"private","tool":"centaur_execute","arguments":{"code":"private","credentials":"user"}}}}),
+            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"call_id":"private","tool":"centaur_execute","arguments":{"code":"slack.search({api_key: 'private'})","credentials":"user"}}}}),
             json!({"type":"event","id":30,"event":{"type":"tool.result","payload":{"call_id":"private","tool":"centaur_execute","status":"completed","duration_ns":21789000,
-                "result":{"success":true,"output":"private","metadata":{"calls":[{"tool":"slack.search","ok":true,"ms":16,"output":"private"},{"tool":"invalid.private.input","ok":false,"ms":1}]}}}}}),
-            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"private","call_id":"private"}}}),
+                "result":{"success":true,"output":"{\"password\":\"private\",\"hits\":2}","metadata":{"calls":[{"tool":"slack.search","ok":true,"ms":16,"output":"private"},{"tool":"invalid.private.input","ok":false,"ms":1}]}}}}}),
+            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"fs_read","call_id":"private2","arguments":{"path":"notes.md"}}}}),
             json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"spawn_agent","call_id":"private","arguments":"private"}}}),
-            json!({"type":"completion","id":30,"status":{"state":"completed","output":"private"}}),
+            json!({"type":"event","id":30,"event":{"type":"tool.result","payload":{"tool":"fs_read","call_id":"private2","status":"failed","result":"notes.md: no such file"}}}),
+            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":crate::user_input::NAME,"call_id":"private3","arguments":"private"}}}),
+            json!({"type":"completion","id":30,"status":{"state":"completed","output":"Two replies match."}}),
             json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"centaur_execute","call_id":"late"}}}),
             json!({"type":"status","id":24,"status":{"state":"interrupted","error":"private"}}),
         ];
@@ -457,7 +661,11 @@ mod tests {
                     })
                 })
                 .map(|e| {
-                    assert!(!e.data.contains("private"));
+                    assert!(
+                        !e.data
+                            .replace("\"traceScope\":\"private\"", "")
+                            .contains("private")
+                    );
                     serde_json::from_str::<Value>(&e.data).unwrap()["params"]["item"]["agent"]
                         .take()
                 })
@@ -466,21 +674,23 @@ mod tests {
         let frames = replay("first");
         assert_eq!(frames, replay("first"));
         assert_ne!(frames[0]["nodeId"], replay("second")[0]["nodeId"]);
-        assert_eq!(frames.len(), 10);
+        assert_eq!(frames.len(), 12);
         assert!(
             frames
                 .iter()
                 .filter(|a| a["state"] == "running")
-                .all(|a| a["trace"].as_array().unwrap().len() == 1)
+                .all(|a| (1..=2).contains(&a["trace"].as_array().unwrap().len()))
         );
-        let child = &frames[8];
+        let child = &frames[10];
         assert_eq!(child["parentId"], frames[0]["nodeId"]);
-        assert_eq!(frames[0]["label"], "Agent");
+        assert_eq!(frames[0]["label"], "Payout watcher");
+        assert_eq!(frames[0]["task"], "Watch it");
+        assert_eq!(child["task"], "Review OPS-412 with token=[redacted]");
         assert_eq!(child["label"], "Issue review");
         assert_eq!(child["ordinal"], 2);
         assert_eq!(child["canSteer"], false);
         assert_eq!(child["state"], "completed");
-        assert_eq!(frames[9]["state"], "cancelled");
+        assert_eq!(frames[11]["state"], "cancelled");
         let steps = child["trace"].as_array().unwrap();
         assert!(
             steps
@@ -496,23 +706,35 @@ mod tests {
                 "started",
                 "call",
                 "thinking",
+                "thinking",
                 "drafting",
                 "callEnd",
+                "tool",
+                "tool",
                 "tool",
                 "tool",
                 "completed"
             ]
         );
         assert_eq!(steps[1]["model"], "Astra");
-        assert_eq!(steps[4]["reasoningTokens"], 20);
+        assert!(steps[2].get("text").is_none());
+        assert_eq!(steps[3]["text"], "Compare the Bearer [redacted] replies.");
+        assert_eq!(steps[5]["reasoningTokens"], 20);
         assert_eq!(
             steps.iter().find(|s| s["kind"] == "tool").unwrap()["credentials"],
             "user"
         );
-        assert_eq!(steps[4]["durationMs"], 345);
-        assert_eq!(steps[5]["number"], steps[6]["number"]);
+        assert_eq!(steps[5]["durationMs"], 345);
+        assert_eq!(steps[6]["number"], steps[7]["number"]);
+        assert_eq!(steps[6]["input"], "slack.search({api_key: '[redacted]'})");
+        assert_eq!(steps[7]["output"], r#"{"password":"[redacted]","hits":2}"#);
+        assert_eq!(steps[8]["name"], "fs_read");
+        assert_eq!(steps[8]["input"], "notes.md");
+        assert_eq!(steps[9]["error"], "notes.md: no such file");
+        assert!(steps[9].get("output").is_none());
+        assert_eq!(steps[10]["text"], "Two replies match.");
         assert_eq!(
-            steps[6]["calls"],
+            steps[7]["calls"],
             json!([{"tool":"slack.search","ok":true,"ms":16}])
         );
     }

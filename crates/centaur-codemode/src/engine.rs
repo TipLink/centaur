@@ -211,6 +211,9 @@ pub struct CallRecord {
     /// Files the call read or wrote through the files capability.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRecord>,
+    /// True when the cell ended while this call was still in flight.
+    #[serde(skip_serializing)]
+    pub unfinished: bool,
 }
 
 /// One file operation made by a connector call.
@@ -237,6 +240,14 @@ pub struct RequestRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub ms: u64,
+    /// Every URL contacted across the initial request and any redirect hops
+    /// (recorded before each hop is sent), used for fail-closed trace scope.
+    #[serde(skip_serializing)]
+    pub contacted_urls: Vec<String>,
+    /// True when redirect resolution failed or exceeded the hop limit, making
+    /// the full contacted chain unknown (fail closed for trace scope).
+    #[serde(skip_serializing)]
+    pub redirect_unknown: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -415,7 +426,6 @@ impl Engine {
             allowed,
             context,
             as_of: request.as_of.clone(),
-            http: egress.http,
             http_no_redirect: egress.http_no_redirect,
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
@@ -895,7 +905,6 @@ struct Cell {
     /// Optional point-in-time cutoff (RFC 3339 UTC timestamp), exposed to
     /// connectors as `ctx.asOf`.
     as_of: Option<String>,
-    http: reqwest::Client,
     http_no_redirect: reqwest::Client,
     ws_http: reqwest::Client,
     hand_http: reqwest::Client,
@@ -952,9 +961,10 @@ impl Cell {
         calls
             .iter()
             .map(|call| {
+                let unfinished = call.ended.is_none();
                 let (ended, result) = call.ended.clone().unwrap_or_else(|| {
-                    let unfinished = "unfinished: the cell ended before this call settled";
-                    (now, Err(unfinished.to_owned()))
+                    let msg = "unfinished: the cell ended before this call settled";
+                    (now, Err(msg.to_owned()))
                 });
                 CallRecord {
                     tool: call.tool.clone(),
@@ -963,6 +973,7 @@ impl Cell {
                     ms: ended.duration_since(call.started).as_millis() as u64,
                     requests: call.requests.iter().map(|(_, _, r)| r.clone()).collect(),
                     files: call.files.clone(),
+                    unfinished,
                 }
             })
             .collect()
@@ -1014,15 +1025,80 @@ impl Cell {
         started: Instant,
         status: std::result::Result<u16, &String>,
     ) {
+        let redacted = redact_url(url);
         let request = RequestRecord {
             method: method.to_ascii_uppercase(),
-            url: redact_url(url),
+            url: redacted.clone(),
             status: status.ok(),
             error: status.err().cloned(),
             ms: started.elapsed().as_millis() as u64,
+            contacted_urls: vec![redacted],
+            redirect_unknown: false,
         };
         if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call) {
             call.requests.push((started, Instant::now(), request));
+        }
+    }
+
+    /// Record a request URL before sending so an in-flight/unawaited call
+    /// already exposes the contacted host to trace-scope classification.
+    fn start_request(
+        &self,
+        call: usize,
+        method: &str,
+        url: &str,
+        started: Instant,
+    ) -> Option<usize> {
+        let redacted = redact_url(url);
+        let request = RequestRecord {
+            method: method.to_ascii_uppercase(),
+            url: redacted.clone(),
+            status: None,
+            error: Some("in-flight".to_owned()),
+            ms: 0,
+            contacted_urls: vec![redacted],
+            redirect_unknown: false,
+        };
+        let mut calls = self.calls.lock().expect("calls lock");
+        let entry = calls.get_mut(call)?;
+        let idx = entry.requests.len();
+        entry.requests.push((started, started, request));
+        Some(idx)
+    }
+
+    /// Append a redirect hop URL before sending that hop so trace-scope
+    /// classification checks every host actually contacted.
+    fn record_hop(&self, call: usize, idx: Option<usize>, url: &str) {
+        let Some(idx) = idx else {
+            return;
+        };
+        if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call)
+            && let Some((_, _, req)) = call.requests.get_mut(idx)
+        {
+            req.contacted_urls.push(redact_url(url));
+        }
+    }
+
+    fn finish_request(
+        &self,
+        call: usize,
+        idx: Option<usize>,
+        started: Instant,
+        status: std::result::Result<u16, &String>,
+        redirect_unknown: bool,
+    ) {
+        let Some(idx) = idx else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call)
+            && let Some((_, ended, req)) = call.requests.get_mut(idx)
+        {
+            *ended = now;
+            req.status = status.ok();
+            req.error = status.err().cloned();
+            req.ms = started.elapsed().as_millis() as u64;
+            req.redirect_unknown = req.redirect_unknown || redirect_unknown;
         }
     }
 
@@ -1050,7 +1126,7 @@ impl Cell {
         &self,
         call: usize,
         parts: Option<Vec<BodyPart>>,
-    ) -> std::result::Result<Option<(u64, reqwest::Body)>, String> {
+    ) -> std::result::Result<Option<PreparedBody>, String> {
         const STREAM_CHUNK_BYTES: usize = 64 * 1024;
         enum StreamPart {
             Bytes(Vec<u8>),
@@ -1073,8 +1149,7 @@ impl Cell {
                     body.extend_from_slice(&bytes);
                 }
             }
-            let len = body.len() as u64;
-            return Ok(Some((len, reqwest::Body::from(body))));
+            return Ok(Some(PreparedBody::Bytes(body)));
         }
 
         let mut total: u64 = 0;
@@ -1138,7 +1213,10 @@ impl Cell {
                 }
             }
         });
-        Ok(Some((total, reqwest::Body::wrap_stream(stream))))
+        Ok(Some(PreparedBody::Stream(
+            total,
+            reqwest::Body::wrap_stream(stream),
+        )))
     }
 
     /// The `invoke` host function: record, check policy, run, record.
@@ -1245,7 +1323,8 @@ impl Cell {
     /// Forward `tools.hand.<name>(args)` to the cell's hand, directly: the
     /// hand has its own credential sidecar, so this skips the egress proxy.
     /// `pull_file` and `push_file` stream files between the hand's workspace
-    /// and the cell's `Files` directory; other calls hit `POST /tools/{name}`.
+    /// and the cell's `Files` directory, and `write_file` puts text there;
+    /// other calls hit `POST /tools/{name}`.
     async fn call_hand(
         &self,
         function: &str,
@@ -1263,6 +1342,9 @@ impl Cell {
         }
         if function == "push_file" {
             return self.hand_push_file(hand, args, id).await;
+        }
+        if function == "write_file" {
+            return self.hand_write_file(hand, args, id).await;
         }
         let valid_name = !function.is_empty()
             && function
@@ -1420,6 +1502,38 @@ impl Cell {
         let args: HandFileArgs = serde_json::from_str(&args).map_err(|error| {
             ExecError::new(format!("{LABEL} expects {{ path, hand_path }}: {error}"))
         })?;
+        self.hand_put_file(hand, LABEL, &args.hand_path, BodyPart::File(args.path), id)
+            .await
+    }
+
+    /// Write text from the cell to a file in the hand's workspace, so file
+    /// contents never pass through a shell command.
+    async fn hand_write_file(
+        &self,
+        hand: &HandTarget,
+        args: String,
+        id: usize,
+    ) -> Result<String, ExecError> {
+        const LABEL: &str = "hand.write_file";
+        let args: HandWriteArgs = serde_json::from_str(&args).map_err(|error| {
+            ExecError::new(format!(
+                "{LABEL} expects {{ hand_path, content }} with string content: {error}"
+            ))
+        })?;
+        let content = BodyPart::Bytes(args.content.into_bytes());
+        self.hand_put_file(hand, LABEL, &args.hand_path, content, id)
+            .await
+    }
+
+    /// `PUT` one file to the hand, which keeps it inside its workspace.
+    async fn hand_put_file(
+        &self,
+        hand: &HandTarget,
+        label: &str,
+        hand_path: &str,
+        content: BodyPart,
+        id: usize,
+    ) -> Result<String, ExecError> {
         let _permit = self
             .permits
             .clone()
@@ -1428,13 +1542,14 @@ impl Cell {
             .map_err(|_| ExecError::new("cell is shutting down"))?;
         let started = Instant::now();
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
-        let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
+        let (url, request_url) = hand_file_url(hand, hand_path, label)?;
         let call = async {
             let (len, body) = self
-                .request_body(id, Some(vec![BodyPart::File(args.path)]))
+                .request_body(id, Some(vec![content]))
                 .await
-                .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
-                .expect("file body part produces a body");
+                .map_err(|error| ExecError::new(format!("{label}: {error}")))?
+                .expect("a body part produces a body")
+                .into_len_and_body();
             let mut response = self
                 .hand_http
                 .put(request_url)
@@ -1447,15 +1562,15 @@ impl Cell {
                 .map_err(|error| {
                     let message = transport(error);
                     self.record_request(id, "PUT", &url, started, Err(&message));
-                    ExecError::new(format!("{LABEL}: {message}"))
+                    ExecError::new(format!("{label}: {message}"))
                 })?;
             let status = response.status();
             self.record_request(id, "PUT", &url, started, Ok(status.as_u16()));
             let body = body_within(&mut response, MAX_RESULT_BYTES)
                 .await
-                .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
+                .map_err(|error| ExecError::new(format!("{label}: {error}")))?
                 .ok_or_else(|| {
-                    ExecError::new(format!("{LABEL} response exceeds {MAX_RESULT_BYTES} bytes"))
+                    ExecError::new(format!("{label} response exceeds {MAX_RESULT_BYTES} bytes"))
                 })?;
             match status {
                 reqwest::StatusCode::UNAUTHORIZED => {
@@ -1463,20 +1578,20 @@ impl Cell {
                 }
                 status if !status.is_success() => {
                     let detail = hand_error_detail(&String::from_utf8_lossy(&body));
-                    return Err(ExecError::new(format!("{LABEL}: HTTP {status}: {detail}")));
+                    return Err(ExecError::new(format!("{label}: HTTP {status}: {detail}")));
                 }
                 _ => {}
             }
             let text = String::from_utf8(body)
                 .ok()
                 .filter(|text| serde_json::from_str::<Json>(text).is_ok())
-                .ok_or_else(|| ExecError::new(format!("{LABEL}: the hand's answer is not JSON")))?;
+                .ok_or_else(|| ExecError::new(format!("{label}: the hand's answer is not JSON")))?;
             Ok(text)
         };
         tokio::select! {
             result = call => result,
             () = tokio::time::sleep_until(deadline.into()) => {
-                let message = format!("{LABEL} timed out after {}s", started.elapsed().as_secs());
+                let message = format!("{label} timed out after {}s", started.elapsed().as_secs());
                 self.record_request(id, "PUT", &url, started, Err(&message));
                 Err(ExecError::new(message))
             }
@@ -1502,6 +1617,16 @@ impl Cell {
 struct HandFileArgs {
     hand_path: String,
     path: String,
+}
+
+/// Unknown fields are refused so that a guessed option, such as an append
+/// mode, cannot silently replace a file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandWriteArgs {
+    #[serde(alias = "path")]
+    hand_path: String,
+    content: String,
 }
 
 fn hand_file_url(
@@ -1995,28 +2120,24 @@ fn connector_host<'js>(
                             .request_body(call, parts)
                             .await
                             .map_err(|message| Exception::throw_message(&ctx, &message))?;
-                        let started = Instant::now();
-                        let http = redirect.client(&cell);
-                        let result = match send(http, &url, &method, &headers, timeout, body).await
+                        let result = match send_with_redirects(
+                            &cell, call, &url, &method, &headers, timeout, redirect, body, "fetch",
+                        )
+                        .await
                         {
-                            Ok(response) if redirect.refuses(&response) => {
-                                let status = response.status().as_u16();
-                                cell.record_request(call, &method, &url, started, Ok(status));
-                                return Err(Exception::throw_message(
-                                    &ctx,
-                                    &format!("fetch redirect refused (HTTP {status})"),
-                                ));
+                            Ok((response, req_idx, started)) => {
+                                let out = collect(response).await;
+                                cell.finish_request(
+                                    call,
+                                    req_idx,
+                                    started,
+                                    out.as_ref().map(|o| o.status),
+                                    false,
+                                );
+                                out
                             }
-                            Ok(response) => collect(response).await,
                             Err(error) => Err(error),
                         };
-                        cell.record_request(
-                            call,
-                            &method,
-                            &url,
-                            started,
-                            result.as_ref().map(|out| out.status),
-                        );
                         result.map_err(|message| Exception::throw_message(&ctx, &message))
                     }
                 },
@@ -2118,28 +2239,25 @@ fn connector_host<'js>(
                             .request_body(call, parts)
                             .await
                             .map_err(|message| Exception::throw_message(&ctx, &message))?;
-                        let started = Instant::now();
-                        let http = redirect.client(&cell);
-                        let result = match send(http, &url, &method, &headers, timeout, body).await
+                        let result = match send_with_redirects(
+                            &cell, call, &url, &method, &headers, timeout, redirect, body,
+                            "download",
+                        )
+                        .await
                         {
-                            Ok(response) if redirect.refuses(&response) => {
-                                let status = response.status().as_u16();
-                                cell.record_request(call, &method, &url, started, Ok(status));
-                                return Err(Exception::throw_message(
-                                    &ctx,
-                                    &format!("download redirect refused (HTTP {status})"),
-                                ));
+                            Ok((response, req_idx, started)) => {
+                                let out = download(&files, &path, response).await;
+                                cell.finish_request(
+                                    call,
+                                    req_idx,
+                                    started,
+                                    out.as_ref().map(|o| o.status),
+                                    false,
+                                );
+                                out
                             }
-                            Ok(response) => download(&files, &path, response).await,
                             Err(error) => Err(error),
                         };
-                        cell.record_request(
-                            call,
-                            &method,
-                            &url,
-                            started,
-                            result.as_ref().map(|out| out.status),
-                        );
                         if let Ok(out) = &result
                             && let Some(info) = &out.file
                         {
@@ -2296,8 +2414,15 @@ fn websocket_host<'js>(
                     let throw = |message: String| Exception::throw_message(&ctx, &message);
                     sockets.attempt().map_err(throw)?;
                     let started = Instant::now();
+                    let req_idx = cell.start_request(call, "WS", &url, started);
                     let result = websocket::connect(&cell.ws_http, &url, timeout).await;
-                    cell.record_request(call, "WS", &url, started, result.as_ref().map(|_| 101));
+                    cell.finish_request(
+                        call,
+                        req_idx,
+                        started,
+                        result.as_ref().map(|_| 101),
+                        false,
+                    );
                     Ok::<_, rquickjs::Error>(sockets.insert(result.map_err(throw)?))
                 }
             }),
@@ -2429,52 +2554,174 @@ impl<'js> FromJs<'js> for RedirectPolicy {
 }
 
 impl RedirectPolicy {
-    fn client(self, cell: &Cell) -> &reqwest::Client {
-        match self {
-            Self::Follow => &cell.http,
-            Self::Error | Self::Manual => &cell.http_no_redirect,
-        }
-    }
-
     fn refuses(self, response: &reqwest::Response) -> bool {
         self == Self::Error && response.status().is_redirection()
     }
 }
 
-/// Build and send one request; the caller reads the body.
-async fn send(
-    http: &reqwest::Client,
+enum PreparedBody {
+    Bytes(Vec<u8>),
+    Stream(u64, reqwest::Body),
+}
+
+impl PreparedBody {
+    fn clone_if_bytes(&self) -> Option<Self> {
+        match self {
+            Self::Bytes(bytes) => Some(Self::Bytes(bytes.clone())),
+            Self::Stream(_, _) => None,
+        }
+    }
+
+    fn into_len_and_body(self) -> (u64, reqwest::Body) {
+        match self {
+            Self::Bytes(bytes) => (bytes.len() as u64, reqwest::Body::from(bytes)),
+            Self::Stream(len, body) => (len, body),
+        }
+    }
+}
+
+const MAX_REDIRECT_HOPS: usize = 10;
+
+/// Build and send one request, following redirects hop-by-hop when
+/// `redirect == RedirectPolicy::Follow` so every contacted URL is recorded
+/// before it is sent. Returns the final response plus the recorded request
+/// index and start instant for body completion.
+#[allow(clippy::too_many_arguments)]
+async fn send_with_redirects(
+    cell: &Cell,
+    call: usize,
     url: &str,
     method: &str,
     headers: &str,
     timeout: Option<Duration>,
-    body: Option<(u64, reqwest::Body)>,
-) -> std::result::Result<reqwest::Response, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!("unsupported URL scheme {:?}", parsed.scheme()));
+    redirect: RedirectPolicy,
+    body: Option<PreparedBody>,
+    kind: &str,
+) -> std::result::Result<(reqwest::Response, Option<usize>, Instant), String> {
+    let mut current_url =
+        reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
+    if !matches!(current_url.scheme(), "http" | "https") {
+        return Err(format!("unsupported URL scheme {:?}", current_url.scheme()));
     }
-    let method = reqwest::Method::from_bytes(method.as_bytes())
+    let mut current_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| format!("invalid HTTP method {method:?}"))?;
-    let headers: BTreeMap<String, String> =
+    let mut current_headers: BTreeMap<String, String> =
         serde_json::from_str(headers).map_err(|error| format!("invalid headers: {error}"))?;
-    let has_content_length = headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case("content-length"));
-    let mut request = http.request(method, parsed);
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    if let Some((len, body)) = body {
-        if !has_content_length {
-            request = request.header(reqwest::header::CONTENT_LENGTH, len);
+    let mut current_body = body;
+    let deadline = timeout.map(|d| Instant::now() + d);
+
+    let started = Instant::now();
+    let req_idx = cell.start_request(call, current_method.as_str(), current_url.as_str(), started);
+
+    for hops in 0..=MAX_REDIRECT_HOPS {
+        if hops > 0 {
+            cell.record_hop(call, req_idx, current_url.as_str());
         }
-        request = request.body(body);
+        let remaining = match deadline {
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let msg = "request timed out".to_owned();
+                    cell.finish_request(call, req_idx, started, Err(&msg), false);
+                    return Err(msg);
+                }
+                Some(left)
+            }
+            None => None,
+        };
+        let has_content_length = current_headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("content-length"));
+        let mut request = cell
+            .http_no_redirect
+            .request(current_method.clone(), current_url.clone());
+        for (name, value) in &current_headers {
+            request = request.header(name, value);
+        }
+        let had_body = current_body.is_some();
+        let next_body = if redirect == RedirectPolicy::Follow {
+            current_body.as_ref().and_then(PreparedBody::clone_if_bytes)
+        } else {
+            None
+        };
+        if let Some(body) = current_body.take() {
+            let (len, body) = body.into_len_and_body();
+            if !has_content_length {
+                request = request.header(reqwest::header::CONTENT_LENGTH, len);
+            }
+            request = request.body(body);
+        }
+        if let Some(left) = remaining {
+            request = request.timeout(left);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let msg = transport(error);
+                cell.finish_request(call, req_idx, started, Err(&msg), false);
+                return Err(msg);
+            }
+        };
+        let status = response.status();
+        if redirect.refuses(&response) {
+            let code = status.as_u16();
+            cell.finish_request(call, req_idx, started, Ok(code), false);
+            return Err(format!("{kind} redirect refused (HTTP {code})"));
+        }
+        let code = status.as_u16();
+        if redirect != RedirectPolicy::Follow || !matches!(code, 301 | 302 | 303 | 307 | 308) {
+            return Ok((response, req_idx, started));
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok((response, req_idx, started));
+        };
+        if hops == MAX_REDIRECT_HOPS {
+            let msg = format!("too many redirects (limit {MAX_REDIRECT_HOPS})");
+            cell.finish_request(call, req_idx, started, Err(&msg), true);
+            return Err(msg);
+        }
+        let next_url = match current_url.join(location) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => parsed,
+            _ => {
+                let msg = format!("invalid redirect target (HTTP {code})");
+                cell.finish_request(call, req_idx, started, Err(&msg), true);
+                return Err(msg);
+            }
+        };
+        if next_url.origin() != current_url.origin() {
+            current_headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("authorization")
+                    && !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("proxy-authorization")
+            });
+        }
+        let drop_body = code == 303
+            || ((code == 301 || code == 302) && current_method == reqwest::Method::POST);
+        if drop_body {
+            if current_method != reqwest::Method::HEAD {
+                current_method = reqwest::Method::GET;
+            }
+            current_headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("content-length")
+                    && !k.eq_ignore_ascii_case("content-type")
+                    && !k.eq_ignore_ascii_case("transfer-encoding")
+            });
+            current_body = None;
+        } else {
+            if had_body && next_body.is_none() {
+                return Ok((response, req_idx, started));
+            }
+            current_body = next_body;
+        }
+        current_url = next_url;
     }
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
-    request.send().await.map_err(transport)
+    let msg = format!("too many redirects (limit {MAX_REDIRECT_HOPS})");
+    cell.finish_request(call, req_idx, started, Err(&msg), true);
+    Err(msg)
 }
 
 /// Transport errors without the URL: query-string keys would otherwise land
@@ -3716,7 +3963,6 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             allowed: Vec::new(),
             context: "null".to_owned(),
             as_of: None,
-            http: engine.egress.http.clone(),
             ws_http: engine.egress.ws_http.clone(),
             http_no_redirect: engine.egress.http_no_redirect.clone(),
             hand_http: engine.hand_http.clone(),
@@ -4372,6 +4618,119 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         assert_eq!(response.calls[1].files[0].bytes, Some(12 * 1024 * 1024));
 
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hand_write_file_sends_text_verbatim_and_reports_refusals() {
+        use axum::{
+            Json as AxumJson, Router,
+            extract::Query,
+            http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+            routing::put,
+        };
+
+        #[derive(Deserialize)]
+        struct PathQuery {
+            path: String,
+        }
+
+        // The hand owns path checks. This one refuses `..` as the real one does.
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let store = seen.clone();
+        let app = Router::new().route(
+            "/files",
+            put(
+                move |Query(q): Query<PathQuery>, headers: HeaderMap, body: String| async move {
+                    assert_eq!(headers[AUTHORIZATION], "Bearer write-token");
+                    if q.path.contains("..") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            AxumJson(serde_json::json!({"error": "path must name a file inside the workspace"})),
+                        );
+                    }
+                    let answer = serde_json::json!({"path": q.path, "bytes": body.len()});
+                    store.lock().unwrap().push((q.path, body));
+                    (StatusCode::OK, AxumJson(answer))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let tricky = "const a = `x ${1 + 1}`;\n'single' \"double\" \\n \\\\ $HOME $(id)\r\n\tEOF\nEOF\n雪🦀\u{0}\u{2028}";
+        let code = r#"
+            const write = (args) => tools.hand.write_file(args);
+            const fail = async (args) => {
+              try { await write(args); return null; } catch (error) { return error.message; }
+            };
+            const written = await write({ hand_path: "a dir/snow 雪&x=1#.js", content: TRICKY });
+            await write({ path: "raw.js", content: String.raw`/\d+\n/.test("it's")` });
+            const empty = await write({ hand_path: "empty", content: "" });
+            return {
+              written, empty,
+              escape: await fail({ hand_path: "../evil", content: "x" }),
+              object: await fail({ hand_path: "o.json", content: { a: 1 } }),
+              missing: await fail({ hand_path: "m" }),
+              append: await fail({ hand_path: "raw.js", content: "x", append: true }),
+            };
+        "#
+        .replace("TRICKY", &serde_json::to_string(tricky).unwrap());
+        // No files capability: the text never touches the cell's directory.
+        let (_dir, engine) = engine();
+        let response = engine
+            .exec(ExecRequest {
+                code,
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: Some(HandTarget {
+                    url: format!("http://{addr}"),
+                    token: "write-token".to_owned(),
+                }),
+                files: None,
+                as_of: None,
+            })
+            .await;
+        server.abort();
+
+        assert!(response.ok, "{response:?}");
+        let result = response.result.unwrap();
+        assert_eq!(result["written"]["bytes"], tricky.len());
+        assert_eq!(result["empty"]["bytes"], 0);
+        for (case, message) in [
+            (
+                "escape",
+                "HTTP 400 Bad Request: path must name a file inside the workspace",
+            ),
+            ("object", "with string content"),
+            ("missing", "missing field `content`"),
+            ("append", "unknown field `append`"),
+        ] {
+            let error = result[case].as_str().unwrap_or_default();
+            assert!(
+                error.starts_with("hand.write_file") && error.contains(message),
+                "{case}: {result}"
+            );
+        }
+        // Refused arguments never reach the hand.
+        let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                file("a dir/snow 雪&x=1#.js", tricky),
+                file("raw.js", r#"/\d+\n/.test("it's")"#),
+                file("empty", ""),
+            ]
+        );
+        assert_eq!(response.calls[0].tool, "hand.write_file");
+        assert_eq!(response.calls[0].requests[0].method, "PUT");
+        assert_eq!(
+            response.calls[0].requests[0].url,
+            format!("http://{addr}/files")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

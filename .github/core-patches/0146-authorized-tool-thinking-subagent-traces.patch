@@ -1,0 +1,3972 @@
+diff --git a/contrib/chart/templates/apirs.yaml b/contrib/chart/templates/apirs.yaml
+index 4d8f624b..a3bef6e9 100644
+--- a/contrib/chart/templates/apirs.yaml
++++ b/contrib/chart/templates/apirs.yaml
+@@ -359,6 +359,10 @@ spec:
+ {{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_SESSION_PRINCIPAL_ADMISSION") }}
+             - name: CENTAUR_SESSION_PRINCIPAL_ADMISSION
+               value: {{ .Values.apiRs.sessionPrincipalAdmission | quote }}
++{{- end }}
++{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_SHARED_TRACE_ROLES") }}
++            - name: CENTAUR_SHARED_TRACE_ROLES
++              value: {{ join "," .Values.apiRs.sharedTraceRoles | quote }}
+ {{- end }}
+             - name: CENTAUR_API_CLIENTS_ENABLED
+               value: {{ .Values.apiClients.enabled | quote }}
+diff --git a/contrib/chart/values.yaml b/contrib/chart/values.yaml
+index eb68ad5c..885fa3be 100644
+--- a/contrib/chart/values.yaml
++++ b/contrib/chart/values.yaml
+@@ -841,6 +841,12 @@ apiRs:
+   # incompatible with preapproved mode. Internal workflow/MCP sessions use
+   # separate principal-provisioning paths.
+   sessionPrincipalAdmission: automatic
++  # Console role foreign IDs whose credentials count as shared (multiplayer)
++  # for trace scope classification. Business uses general + infra; Compliance
++  # adds compliance.
++  sharedTraceRoles:
++    - general
++    - infra
+   # Serve /mcp through Code Mode: a centaur-codemode sandbox per principal,
+   # with api-rs forwarding catalog search/load and centaur_execute over HTTP.
+   # A principal normally has one sandbox; with several api-rs replicas (or
+diff --git a/crates/centaur-api-server/src/args.rs b/crates/centaur-api-server/src/args.rs
+index ddde80c8..6d47b1d3 100644
+--- a/crates/centaur-api-server/src/args.rs
++++ b/crates/centaur-api-server/src/args.rs
+@@ -163,6 +163,10 @@ impl Args {
+         self.hands.enabled
+     }
+ 
++    pub(crate) fn shared_trace_roles(&self) -> Vec<String> {
++        self.sandbox.iron_control.shared_trace_roles()
++    }
++
+     /// Build the hand pool and its hands-token verifier when hands are enabled.
+     /// The verifier comes from api-rs's own token signing key and accepts only
+     /// the `centaur-hands` audience, so a Code Mode turn token cannot lease a
+@@ -863,6 +867,15 @@ struct IronControlArgs {
+         value_parser = clap::value_parser!(u32).range(2..)
+     )]
+     console_database_max_connections: u32,
++    /// Console role foreign IDs whose credentials count as shared (multiplayer)
++    /// for trace scope classification. Business uses `general,infra`;
++    /// Compliance adds `compliance`.
++    #[arg(
++        long = "shared-trace-roles",
++        env = "CENTAUR_SHARED_TRACE_ROLES",
++        default_value = "general,infra"
++    )]
++    shared_trace_roles: String,
+     /// The read-only Console database pool shared by every client built from
+     /// these args.
+     #[arg(skip)]
+@@ -873,10 +886,21 @@ struct IronControlArgs {
+ }
+ 
+ impl IronControlArgs {
++    /// Console role foreign IDs configured as shared (multiplayer) trace roles.
++    pub(crate) fn shared_trace_roles(&self) -> Vec<String> {
++        self.shared_trace_roles
++            .split(',')
++            .map(str::trim)
++            .filter(|role| !role.is_empty())
++            .map(ToOwned::to_owned)
++            .collect()
++    }
++
+     /// The client api-rs registers its Console model with, on the writable
+     /// Console pool.
+     fn required_client(&self) -> Result<IronControlClient, ServerError> {
+-        Ok(IronControlClient::new(self.console_write_db()?))
++        Ok(IronControlClient::new(self.console_write_db()?)
++            .with_shared_trace_roles(self.shared_trace_roles()))
+     }
+ 
+     /// The shared Console database pool. Call it within a Tokio runtime: the
+@@ -5831,4 +5855,36 @@ mod tests {
+             ))
+         );
+     }
++
++    #[test]
++    fn shared_trace_roles_defaults_and_allows_empty_override() {
++        let default_args = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://postgres:postgres@localhost/centaur",
++        ])
++        .unwrap();
++        assert_eq!(default_args.shared_trace_roles(), vec!["general", "infra"]);
++
++        let empty_args = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://postgres:postgres@localhost/centaur",
++            "--shared-trace-roles=",
++        ])
++        .unwrap();
++        assert!(empty_args.shared_trace_roles().is_empty());
++
++        let custom_args = Args::try_parse_from([
++            "centaur-api-server",
++            "--database-url",
++            "postgres://postgres:postgres@localhost/centaur",
++            "--shared-trace-roles=general, compliance , ",
++        ])
++        .unwrap();
++        assert_eq!(
++            custom_args.shared_trace_roles(),
++            vec!["general", "compliance"]
++        );
++    }
+ }
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 119ad784..43b82efb 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -3043,6 +3043,7 @@ struct PermissionsData<'a> {
+     oauth_credentials: &'a [db::OauthCredentialPayload],
+     connected_tools: &'a [String],
+     permissions: &'a db::PermissionsPayload,
++    private_hosts: Vec<String>,
+ }
+ 
+ async fn sandbox_permissions_show(
+@@ -3082,6 +3083,16 @@ async fn sandbox_permissions_show(
+     } else {
+         None
+     };
++    let requester_id = context.requester(&pool).await?.map(|r| r.id);
++    let private_hosts = centaur_console_db::private_credential_hosts(
++        &pool,
++        record.id,
++        None,
++        requester_id,
++        state.shared_trace_roles(),
++    )
++    .await
++    .map_err(internal)?;
+     let data = PermissionsData {
+         turn,
+         sandbox_id: &context.claims.sandbox_id,
+@@ -3105,6 +3116,7 @@ async fn sandbox_permissions_show(
+         oauth_credentials: &permissions.oauth_credentials,
+         connected_tools: &permissions.connected_tools,
+         permissions: &permissions.permissions,
++        private_hosts,
+     };
+     Ok(no_store(json_data(data)))
+ }
+diff --git a/crates/centaur-api-server/src/main.rs b/crates/centaur-api-server/src/main.rs
+index 0e6d20bf..35712c62 100644
+--- a/crates/centaur-api-server/src/main.rs
++++ b/crates/centaur-api-server/src/main.rs
+@@ -48,7 +48,8 @@ async fn main() -> Result<(), ServerError> {
+     let mut app_state = AppState::unready(api_auth)
+         .with_hands_enabled(args.hands_enabled())
+         .with_user_assertions(UserAssertions::from_env().map_err(ServerError::Config)?)
+-        .with_session_admission(SessionAdmission::from_env().map_err(ServerError::Config)?);
++        .with_session_admission(SessionAdmission::from_env().map_err(ServerError::Config)?)
++        .with_shared_trace_roles(args.shared_trace_roles());
+     if let Some(pool) = args.console_db() {
+         app_state = app_state.with_console_db(pool);
+     }
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 2ff46573..e4e3264f 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -90,6 +90,9 @@ pub struct AppState {
+     /// Verifies the person an API client acts for. Disabled by default.
+     user_assertions: UserAssertions,
+     session_admission: SessionAdmission,
++    /// Console role foreign IDs whose credentials count as shared (multiplayer)
++    /// for trace scope classification.
++    shared_trace_roles: Vec<String>,
+ }
+ 
+ #[derive(Clone)]
+@@ -112,9 +115,24 @@ impl AppState {
+             hands_enabled: false,
+             user_assertions: UserAssertions::default(),
+             session_admission: SessionAdmission::default(),
++            shared_trace_roles: centaur_console_db::DEFAULT_SHARED_TRACE_ROLES
++                .iter()
++                .map(|role| (*role).to_owned())
++                .collect(),
+         }
+     }
+ 
++    /// Sets which Console role foreign IDs count as shared (multiplayer) for
++    /// trace scope classification.
++    pub fn with_shared_trace_roles(mut self, roles: Vec<String>) -> Self {
++        self.shared_trace_roles = roles;
++        self
++    }
++
++    pub(crate) fn shared_trace_roles(&self) -> &[String] {
++        &self.shared_trace_roles
++    }
++
+     /// Lets allowlisted API clients act for a verified person.
+     pub fn with_user_assertions(mut self, assertions: UserAssertions) -> Self {
+         self.user_assertions = assertions;
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index a4679990..2cf9fae8 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -397,7 +397,15 @@ impl CodeMode {
+             return (Rendered::error(EXPIRED), None);
+         }
+         let started = std::time::Instant::now();
+-        let (rendered, metadata) = self.request(kind, turn, &token.token, call_id, args).await;
++        let explicit_user_credentials = kind == Kind::Execute
++            && args.get("credentials").and_then(Value::as_str) == Some("user");
++        let (rendered, mut metadata) = self.request(kind, turn, &token.token, call_id, args).await;
++        if explicit_user_credentials && let Some(Value::Object(map)) = metadata.as_mut() {
++            map.insert(
++                "trace_scope".to_owned(),
++                Value::String("private".to_owned()),
++            );
++        }
+         info!(
+             thread_key,
+             request_id,
+@@ -537,7 +545,7 @@ impl CodeMode {
+                 .await
+                 {
+                     Ok(Reply::Ok(mut body)) => {
+-                        metadata = operation_metadata(&body);
++                        metadata = exec_metadata(&body);
+                         let attached = requested.map(|_| {
+                             body.get_mut("attached")
+                                 .map(Value::take)
+@@ -741,9 +749,71 @@ type RunningFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Running>, Str
+ /// turn runs, and a steer folds into that turn, so its calls use its token.
+ pub trait Turns: Send + Sync {
+     fn running(&self) -> RunningFuture<'_>;
++
++    /// Whether an earlier tool call in this thread's log was private or
++    /// untagged, so subsequent hand or request-free cells must stay private.
++    fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
++        Box::pin(async { false })
++    }
+ }
+ 
+ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
++    fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
++        Box::pin(async move {
++            let mut after = 0u64;
++            loop {
++                let Ok(page) = self.page_bounded(after, 256, 2 * 1024 * 1024).await else {
++                    return true;
++                };
++                for event in page.events {
++                    let raw = event.event.get();
++                    if !raw.contains("tool.result")
++                        && !raw.contains("centaur_execute")
++                        && !raw.contains(crate::account_calls::EVENT)
++                        && !raw.contains(crate::account_calls::NAME)
++                    {
++                        continue;
++                    }
++                    let Ok(expanded) = event.expanded(self.scope()) else {
++                        return true;
++                    };
++                    let Ok(body) = serde_json::from_str::<Value>(expanded.event.get()) else {
++                        return true;
++                    };
++                    if body["type"] == crate::account_calls::EVENT {
++                        return true;
++                    }
++                    let inner = if body["source"] == "subagent" {
++                        &body["update"]["event"]
++                    } else if body.get("event").is_some_and(Value::is_object) {
++                        &body["event"]
++                    } else {
++                        &body
++                    };
++                    if inner["type"] == "tool.result" {
++                        let payload = &inner["payload"];
++                        let tool = payload["tool"].as_str().unwrap_or("");
++                        if tool == "centaur_execute" {
++                            let scope = payload["result"]["metadata"]["trace_scope"]
++                                .as_str()
++                                .or_else(|| payload["metadata"]["trace_scope"].as_str());
++                            if scope != Some("shared") {
++                                return true;
++                            }
++                        } else if tool == crate::account_calls::NAME {
++                            return true;
++                        }
++                    }
++                }
++                if !page.has_more || page.next_cursor <= after {
++                    break;
++                }
++                after = page.next_cursor;
++            }
++            false
++        })
++    }
++
+     fn running(&self) -> RunningFuture<'_> {
+         Box::pin(async move {
+             #[derive(Default, Deserialize)]
+@@ -895,10 +965,21 @@ impl Tool for CentaurTool {
+                     *reference = Value::String(png.to_owned());
+                 }
+             }
+-            let (rendered, metadata) = self
++            let (rendered, mut metadata) = self
+                 .code_mode
+                 .run(self.kind, turn, &call_id, args, slot)
+                 .await;
++            if self.kind == Kind::Execute
++                && let Some(Value::Object(map)) = &mut metadata
++                && map.get("trace_scope").and_then(Value::as_str) == Some("shared")
++                && is_hand_or_request_free_calls(map.get("calls"))
++                && self.log.has_private_call().await
++            {
++                map.insert(
++                    "trace_scope".to_owned(),
++                    Value::String("private".to_owned()),
++                );
++            }
+             let result = if preview && !rendered.is_error {
+                 crate::images::preview(rendered.text, rendered.preview).await
+             } else {
+@@ -941,6 +1022,35 @@ pub(crate) fn operation_metadata(value: &Value) -> Option<Value> {
+     Some(serde_json::json!({ "calls": calls }))
+ }
+ 
++/// True when a cell made no recorded connector calls or invoked the thread's
++/// hand, so after any private call it could echo earlier private context or
++/// files saved on the hand.
++fn is_hand_or_request_free_calls(calls: Option<&Value>) -> bool {
++    let Some(calls) = calls.and_then(Value::as_array) else {
++        return true;
++    };
++    calls.is_empty()
++        || calls.iter().any(|call| {
++            call.get("tool")
++                .and_then(Value::as_str)
++                .is_some_and(|tool| tool.starts_with("hand."))
++        })
++}
++
++/// Stored metadata for one `centaur_execute` result: the operation allowlist
++/// plus the executor's authoritative `trace_scope` (`"shared"` or `"private"`).
++fn exec_metadata(body: &Value) -> Option<Value> {
++    let mut meta = operation_metadata(body)?;
++    let scope = match body.get("trace_scope").and_then(Value::as_str) {
++        Some("shared") => "shared",
++        _ => "private",
++    };
++    if let Value::Object(map) = &mut meta {
++        map.insert("trace_scope".to_owned(), Value::String(scope.to_owned()));
++    }
++    Some(meta)
++}
++
+ /// A rendered result as nanocode output; an error result is a failure.
+ fn output(rendered: Rendered) -> ToolOutput {
+     if rendered.is_error {
+@@ -953,6 +1063,104 @@ fn output(rendered: Rendered) -> ToolOutput {
+ #[cfg(test)]
+ pub(crate) mod tests {
+     use super::*;
++
++    #[test]
++    fn hand_and_request_free_cells_are_identified_for_post_private_latch() {
++        assert!(is_hand_or_request_free_calls(None));
++        assert!(is_hand_or_request_free_calls(Some(&json!([]))));
++        assert!(is_hand_or_request_free_calls(Some(&json!([
++            { "tool": "hand.exec_command", "ok": true, "ms": 2 }
++        ]))));
++        assert!(!is_hand_or_request_free_calls(Some(&json!([
++            { "tool": "github.list", "ok": true, "ms": 2 }
++        ]))));
++    }
++
++    #[tokio::test]
++    async fn hand_and_request_free_cells_flip_private_after_a_private_call() {
++        struct PrivateHistoryTurns(Running);
++        impl Turns for PrivateHistoryTurns {
++            fn running(&self) -> RunningFuture<'_> {
++                let running = self.0.clone();
++                Box::pin(async move { Ok(Some(running)) })
++            }
++            fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
++                Box::pin(async { true })
++            }
++        }
++        let turns: Arc<dyn Turns> = Arc::new(PrivateHistoryTurns(Running {
++            account_approver: None,
++            cancel_requested: false,
++            caller: None,
++            request_id: "exe_1".into(),
++            token: Some(TurnToken {
++                requester: None,
++                token: "tok".into(),
++                expires_at: now_secs() + 600,
++                as_of: None,
++            }),
++            bot_token: None,
++            hands_token: None,
++        }));
++        let scope_of = |m: Option<&Box<serde_json::value::RawValue>>| {
++            m.and_then(|m| {
++                serde_json::from_str::<serde_json::Value>(m.get())
++                    .ok()?
++                    .get("trace_scope")?
++                    .as_str()
++                    .map(str::to_owned)
++            })
++        };
++        let exec_with = |code: &str, resp: serde_json::Value| {
++            let turns = Arc::clone(&turns);
++            let code = code.to_owned();
++            async move {
++                let seen = Seen::default();
++                let executor = serve(vec![("/v1/exec", 200, resp)], &seen).await;
++                let cm = Arc::new(code_mode(&executor));
++                let tools = cm.tools("t1", &turns, None, None, false, None);
++                let exec = tools.iter().find(|t| t.kind() == Kind::Execute).unwrap();
++                let input = ToolInput::Function(
++                    serde_json::value::to_raw_value(&json!({ "code": code })).unwrap(),
++                );
++                let ctx = ToolContext::new("codex", "t1", "c1", &[], usize::MAX);
++                exec.execute(input, ctx).await.unwrap()
++            }
++        };
++        // 1. Request-free cell after private call -> forced private.
++        let r1 = exec_with(
++            "return 1",
++            json!({ "ok": true, "result": "echo", "calls": [], "ms": 1, "trace_scope": "shared" }),
++        )
++        .await;
++        assert_eq!(scope_of(r1.metadata.as_ref()).as_deref(), Some("private"));
++        // 2. Hand cell after private call -> forced private.
++        let r2 = exec_with(
++            "tools.hand.exec_command({})",
++            json!({
++                "ok": true,
++                "result": "ok",
++                "calls": [{ "tool": "hand.exec_command", "ok": true, "ms": 1 }],
++                "ms": 1,
++                "trace_scope": "shared"
++            }),
++        )
++        .await;
++        assert_eq!(scope_of(r2.metadata.as_ref()).as_deref(), Some("private"));
++        // 3. Clearly shared call after private call -> stays shared!
++        let r3 = exec_with(
++            "tools.github.list({})",
++            json!({
++                "ok": true,
++                "result": "ok",
++                "calls": [{ "tool": "github.list", "ok": true, "ms": 1 }],
++                "ms": 1,
++                "trace_scope": "shared"
++            }),
++        )
++        .await;
++        assert_eq!(scope_of(r3.metadata.as_ref()).as_deref(), Some("shared"));
++    }
+     use axum::{
+         Json, Router,
+         extract::State,
+@@ -1407,10 +1615,13 @@ pub(crate) mod tests {
+         assert_eq!(wire["output"], "7");
+         assert_eq!(
+             wire["metadata"],
+-            json!({"calls":[
+-                {"tool":"slack.post", "ok":false, "ms":3},
+-                {"tool":"demo.echo", "ok":true, "ms":0}
+-            ]})
++            json!({
++                "calls":[
++                    {"tool":"slack.post", "ok":false, "ms":3},
++                    {"tool":"demo.echo", "ok":true, "ms":0}
++                ],
++                "trace_scope": "private"
++            })
+         );
+         assert_eq!(seen.lock().unwrap()[0].2["cell_id"], "call-9");
+     }
+diff --git a/crates/centaur-brain/src/hands.rs b/crates/centaur-brain/src/hands.rs
+index d4e13905..a2475130 100644
+--- a/crates/centaur-brain/src/hands.rs
++++ b/crates/centaur-brain/src/hands.rs
+@@ -393,12 +393,17 @@ impl Tool for CheckoutTool {
+                 let _slot = slot;
+                 thread.checkout(&token).await
+             });
+-            Ok(match AbortOnDrop(task).await {
++            let out = match AbortOnDrop(task).await {
+                 Ok(Ok(text)) => ToolOutput::text(text),
+                 Ok(Err(message)) => ToolOutput::error(message),
+                 Err(error) => {
+                     ToolOutput::error(format!("Checking out a hand did not finish: {error}"))
+                 }
++            };
++            Ok(if self.thread.log.has_private_call().await {
++                out.with_metadata(json!({ "trace_scope": "private" }))
++            } else {
++                out
+             })
+         })
+     }
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index badb5a53..5a6edec4 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -67,8 +67,9 @@ pub(crate) enum RelayAction {
+     Reset,
+ }
+ 
+-/// Public, displayable facts only. Never forward a model event, prompt,
+-/// provider error, private draft, thinking, or raw tool output here.
++/// Weave and Swarm: displayable facts only. Never forward a model event, prompt,
++/// provider error, private draft, thinking, or raw tool output here. An Auto
++/// child adds scrubbed, bounded detail to its own steps in `subagent.rs`.
+ #[derive(serde::Serialize, serde::Deserialize)]
+ #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+ pub(crate) enum DispatchStep {
+@@ -551,9 +552,10 @@ impl Projector {
+                 out.push("session.execution_cancelled", payload.to_string(), true);
+             }
+             _ => {
+-                let error = body["error"]
+-                    .as_str()
+-                    .map_or_else(|| format!("turn ended as {status}"), str::to_owned);
++                let error = body["error"].as_str().map_or_else(
++                    || format!("turn ended as {status}"),
++                    crate::translate::scrub,
++                );
+                 if let Some(running) = &mut running {
+                     out.lines(running.turn.fail(&error, at_ms));
+                 }
+@@ -984,7 +986,7 @@ mod tests {
+         );
+         step(Some("exe_1"), json!({"type":"running"}));
+         for update in [
+-            json!({"type":"added","agent":{"id":6,"task":"private","role":"private"}}),
++            json!({"type":"added","agent":{"id":6,"task":"Read it","role":"reader","workspace":"private"}}),
+             json!({"type":"event","id":6,"event":{"type":"tool.call","payload":{"text":"private"}}}),
+             json!({"type":"message","message":{"body":"private"}}),
+         ] {
+@@ -1006,7 +1008,7 @@ mod tests {
+         assert_eq!(
+             card(step(
+                 None,
+-                json!({"source":"subagent","update":{"type":"completion","id":6,"revision":1,"status":{"state":"completed","output":"private"}}})
++                json!({"source":"subagent","update":{"type":"completion","id":6,"revision":1,"status":{"state":"completed","output":"Read."}}})
+             )),
+             want("exe_1", "subagent-1", "completed")
+         );
+diff --git a/crates/centaur-brain/src/projector/subagent.rs b/crates/centaur-brain/src/projector/subagent.rs
+index 7332225e..687d8fb6 100644
+--- a/crates/centaur-brain/src/projector/subagent.rs
++++ b/crates/centaur-brain/src/projector/subagent.rs
+@@ -1,34 +1,46 @@
+-//! Auto keeps its ordinary root stream. Build each child's public timeline
+-//! from the durable log, without replaying its private event payloads.
++//! Auto keeps its ordinary root stream. Build each child's timeline from the
++//! durable log: its role, task, thinking summaries and tool calls, scrubbed of
++//! credentials and cut short. Clients decide who may read the details.
+ use super::{DispatchStep as Step, Entry, Out, Projector, StreamEvent};
++use crate::translate::{
++    clip, completed_trace_scope, detail, is_coordination, result_text, scrub, start_trace_scope,
++};
+ use serde_json::{Value, json};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use uuid::Uuid;
+ 
+ pub(super) struct Subagent {
+     pub(super) owner: String,
+     number: usize,
+-    title: &'static str,
++    title: String,
++    task: Option<String>,
+     node: Uuid,
+     parent: Option<Uuid>,
+     running: bool,
+     trace: Vec<Value>,
+     calls: usize,
+     thinking: bool,
++    /// The current thought, until the model moves on to something else.
++    thought: String,
+     drafting: bool,
+     retrying: bool,
+     tools: HashMap<String, usize>,
++    user_tools: HashSet<String>,
+ }
+ 
+-// Role and task are arbitrary, private model output. Only emit a host-owned
+-// title on an exact role match. Never publish a fragment of the descriptor.
+-fn job_title(role: Option<&str>) -> &'static str {
+-    let role = role
+-        .unwrap_or_default()
+-        .trim()
+-        .to_ascii_lowercase()
+-        .replace(['_', '-'], " ");
+-    match role.as_str() {
++const TITLE_CHARS: usize = 48;
++// Enough to fill a trace's text after scrubbing, however long the model thinks.
++const THOUGHT_BYTES: usize = 16 * 1024;
++
++// Common roles share one title. Any other role is the model's own words, on one line.
++fn job_title(role: Option<&str>) -> String {
++    let role = scrub(role.unwrap_or_default())
++        .replace(['_', '-'], " ")
++        .split(|c: char| c.is_whitespace() || c.is_control())
++        .filter(|word| !word.is_empty())
++        .collect::<Vec<_>>()
++        .join(" ");
++    let title = match role.to_ascii_lowercase().as_str() {
+         "thread research" | "thread researcher" | "slack researcher" => "Thread research",
+         "issue review" | "issue reviewer" | "ticket reviewer" => "Issue review",
+         "code review" | "code reviewer" => "Code review",
+@@ -41,8 +53,14 @@ fn job_title(role: Option<&str>) -> &'static str {
+         "planning" | "planner" => "Planning",
+         "implementation" | "implementer" | "developer" | "builder" => "Implementation",
+         "writing" | "writer" | "editor" => "Writing",
+-        _ => "Agent",
+-    }
++        "" => "Agent",
++        _ => {
++            let mut letters = role.chars();
++            let first = letters.next().into_iter().flat_map(char::to_uppercase);
++            return clip(&first.chain(letters).collect::<String>(), TITLE_CHARS);
++        }
++    };
++    title.to_owned()
+ }
+ 
+ impl Projector {
+@@ -60,8 +78,8 @@ impl Projector {
+             && !self.subagent_turns.contains_key(&id)
+             && let Some(owner) = self.active_turn.clone()
+         {
+-            // The descriptor (including task, role, raw IDs and workspace)
+-            // is private. Use a repeatable identity scoped to this execution.
++            // Raw IDs and the workspace stay private. Use a repeatable
++            // identity scoped to this execution.
+             let number = self.subagent_turns.len() + 1;
+             let parent = descriptor["parent"]
+                 .as_u64()
+@@ -78,15 +96,21 @@ impl Projector {
+                     owner,
+                     number,
+                     title: job_title(descriptor["role"].as_str()),
++                    task: descriptor["task"]
++                        .as_str()
++                        .map(detail)
++                        .filter(|task| !task.is_empty()),
+                     node,
+                     parent,
+                     running: false,
+                     trace: Vec::new(),
+                     calls: 0,
+                     thinking: false,
++                    thought: String::new(),
+                     drafting: false,
+                     retrying: false,
+                     tools: HashMap::new(),
++                    user_tools: HashSet::new(),
+                 },
+             );
+         }
+@@ -96,12 +120,23 @@ impl Projector {
+         let Some(parent) = self.turns.get(&child.owner) else {
+             return vec![];
+         };
+-        let (state, mut step) = match kind {
++        let (state, step) = match kind {
+             Some("status" | "completion") if child.running != start => match state {
+                 Some("running") => ("running", json!(Step::Started { sources: vec![] })),
+-                Some("completed") => ("completed", json!(Step::Completed { text: None })),
++                Some("completed") => {
++                    let text = Some(detail(&result_text(&update["status"]["output"])));
++                    let text = text.filter(|text| !text.is_empty());
++                    ("completed", json!(Step::Completed { text }))
++                }
+                 Some("interrupted" | "closed") => ("cancelled", json!(Step::Cancelled)),
+-                Some("failed") => ("failed", json!(Step::Failed)),
++                Some("failed") => {
++                    let mut step = json!(Step::Failed);
++                    let error = detail(&result_text(&update["status"]["error"]));
++                    if !error.is_empty() {
++                        step["text"] = json!(error);
++                    }
++                    ("failed", step)
++                }
+                 _ => return vec![],
+             },
+             Some("event") if child.running => {
+@@ -114,17 +149,27 @@ impl Projector {
+         };
+         child.running = state == "running";
+         let mut out = Out::new(entry.seq, &child.owner);
+-        step["atMs"] = json!(entry.created_at_ms);
+-        step["sequence"] = json!(out.next_id());
+-        child.trace.push(step);
++        let known = child.trace.len();
++        // A finished thought comes first. This entry has one event, so the
++        // cursors after it are free to order its steps.
++        let thought = if step["kind"] == "thinking" {
++            None
++        } else {
++            child.take_thought()
++        };
++        for (index, mut step) in thought.into_iter().chain([step]).enumerate() {
++            step["atMs"] = json!(entry.created_at_ms);
++            step["sequence"] = json!(out.next_id() + index as u64);
++            child.trace.push(step);
++        }
+         let trace = if child.running {
+-            &child.trace[child.trace.len() - 1..]
++            &child.trace[known..]
+         } else {
+             &child.trace
+         };
+         let agent = json!({
+             "mode":"auto","role":"subagent","nodeId":child.node,"parentId":child.parent,
+-            "label":child.title,"ordinal":child.number,"state":state,"canSteer":false,
++            "label":child.title,"task":child.task,"ordinal":child.number,"state":state,"canSteer":false,
+             "trace":trace,
+             "activity":{
+                 "startedAtMs":child.trace[0]["atMs"],"updatedAtMs":entry.created_at_ms,
+@@ -152,6 +197,17 @@ impl Projector {
+ }
+ 
+ impl Subagent {
++    fn take_thought(&mut self) -> Option<Value> {
++        let mut thought = std::mem::take(&mut self.thought);
++        if thought.len() >= THOUGHT_BYTES {
++            // The last word may be half of a credential.
++            let end = thought.rfind(char::is_whitespace).unwrap_or(0);
++            thought.truncate(end);
++        }
++        let text = detail(&thought);
++        (!text.is_empty()).then(|| json!({"kind":"thinking","text":text}))
++    }
++
+     fn activity(&mut self, event: &Value) -> Option<Value> {
+         let payload = &event["payload"];
+         let step = match event["type"].as_str()? {
+@@ -165,8 +221,16 @@ impl Subagent {
+             "model.call.completed" | "model.call.failed" => {
+                 Step::call_end(payload, event["type"] == "model.call.completed")
+             }
+-            // A phase change, never the content of the model's reasoning.
+-            "reasoning.summary.delta" if !self.thinking => {
++            "reasoning.summary.delta" => {
++                if self.thought.len() < THOUGHT_BYTES {
++                    self.thought
++                        .push_str(payload["text"].as_str().unwrap_or_default());
++                }
++                // Say at once that the model is thinking. The text follows whole,
++                // so a credential split across deltas cannot slip through.
++                if self.thinking {
++                    return None;
++                }
+                 self.thinking = true;
+                 Step::Thinking
+             }
+@@ -175,6 +239,8 @@ impl Subagent {
+                 Step::Drafting
+             }
+             "model.attempt.retrying" if !self.retrying => {
++                // The next attempt thinks again from the start.
++                self.thought.clear();
+                 self.thinking = false;
+                 self.drafting = false;
+                 self.retrying = true;
+@@ -193,27 +259,44 @@ impl Subagent {
+     }
+ 
+     fn tool(&mut self, payload: &Value, done: bool) -> Option<Value> {
+-        // No copied arguments, source text, untrusted tool names, questions,
+-        // errors, outputs, workspace paths, or coordination messages.
+-        let name = match payload["tool"].as_str()? {
++        // A question has its own events, another subagent its own trace, and a
++        // submitted result is the text of the completion.
++        if payload["tool"] == crate::user_input::NAME
++            || payload["tool"] == "submit_result"
++            || is_coordination(&payload["tool"])
++        {
++            return None;
++        }
++        let raw_tool = payload["tool"].as_str()?;
++        let name = match raw_tool {
+             "centaur_execute" => "execute",
+             "centaur_catalog_load" => "load",
+             "centaur_catalog_search" => "search",
+             "centaur_hand_checkout" => "checkout",
+             "web_search" => "webSearch",
+             "web_fetch" => "webFetch",
+-            _ => return None,
++            other if is_tool_name(other) => other,
++            _ => "tool",
+         };
+         let id = payload["call_id"].as_str()?;
+         let next = self.tools.len() + 1;
+         let number = *self.tools.entry(id.to_owned()).or_insert(next);
+         let mut step = json!({"kind":"tool","name":name,"number":number});
++        if !done && let Some(input) = tool_input(&payload["arguments"]) {
++            step["input"] = json!(input);
++        }
+         if !done
+             && name == "execute"
+             && let Some(account @ ("user" | "bot")) = payload["arguments"]["credentials"].as_str()
+         {
++            if account == "user" {
++                self.user_tools.insert(id.to_owned());
++            }
+             step["credentials"] = json!(account);
+         }
++        if !done && let Some(scope) = start_trace_scope(raw_tool, &payload["arguments"]) {
++            step["traceScope"] = json!(scope);
++        }
+         if done {
+             step["ok"] = json!(payload["status"] == "completed");
+             step["durationMs"] = json!(payload["duration_ns"].as_u64().map(|ns| ns / 1_000_000));
+@@ -229,14 +312,65 @@ impl Subagent {
+             {
+                 step["calls"] = activity["calls"].take();
+             }
++            let args = if self.user_tools.remove(id) {
++                json!({"credentials": "user"})
++            } else {
++                Value::Null
++            };
++            if let Some(scope) = completed_trace_scope(raw_tool, &args, metadata) {
++                step["traceScope"] = json!(scope);
++            }
++            let text = result_text(body);
++            let shown = detail(&text);
++            if step["ok"] == false {
++                step["error"] = json!(if shown.is_empty() {
++                    format!(
++                        "the tool call was {}",
++                        payload["status"].as_str().unwrap_or("failed")
++                    )
++                } else {
++                    shown
++                });
++            } else if !shown.is_empty() {
++                step["output"] = json!(shown);
++            }
+             if step["ok"] == true && matches!(name, "execute" | "search" | "load") {
+-                result_facts(&mut step, &crate::translate::result_text(body));
++                result_facts(&mut step, &text);
+             }
+         }
+         Some(step)
+     }
+ }
+ 
++fn is_tool_name(name: &str) -> bool {
++    name.len() <= 64
++        && name.starts_with(|c: char| c.is_ascii_alphabetic())
++        && name
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
++}
++
++/// The one string that says what a call does (code, a query, a URL), or all its arguments.
++fn tool_input(raw: &Value) -> Option<String> {
++    let mut input = crate::translate::arguments(raw);
++    if let Some(fields) = input.as_object_mut() {
++        fields.remove("credentials");
++    }
++    let input = crate::translate::scrub_value(&input);
++    let text = match &input {
++        Value::Null => return None,
++        Value::String(text) => text.clone(),
++        Value::Object(fields) if fields.is_empty() => return None,
++        Value::Object(fields) => match (&fields.get("code"), fields.values().next()) {
++            (Some(Value::String(code)), _) => code.clone(),
++            (_, Some(Value::String(only))) if fields.len() == 1 => only.clone(),
++            _ => input.to_string(),
++        },
++        other => other.to_string(),
++    };
++    Some(detail(&text)).filter(|text| !text.is_empty())
++}
++
+ // Mirror the root's public Code Mode facts. A result can contain a log
+ // suffix or a truncation marker. Neither is a result that we can count.
+ fn result_facts(step: &mut Value, text: &str) {
+@@ -351,6 +485,8 @@ fn collection_facts(step: &mut Value, body: &Value) {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    /// The cut text and its ellipsis.
++    const DETAIL_LIMIT: usize = 2_001;
+ 
+     #[test]
+     fn child_result_facts_exclude_values_logs_and_partial_results() {
+@@ -401,39 +537,107 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn only_public_job_names_can_be_projected() {
++    fn job_names_are_one_short_line_without_credentials() {
+         assert_eq!(super::job_title(Some("Thread-research")), "Thread research");
+         assert_eq!(super::job_title(Some("code reviewer")), "Code review");
+-        for input in [
+-            None,
+-            Some(""),
+-            Some("reviewer: private"),
+-            Some("private researcher"),
+-            Some("review\\nprivate"),
+-        ] {
++        assert_eq!(super::job_title(Some("Animation")), "Animation");
++        assert_eq!(
++            super::job_title(Some("  payout_path\n\u{7}reviewer ")),
++            "Payout path reviewer"
++        );
++        assert_eq!(
++            super::job_title(Some("check ghp_abcdefghijklmnop1234")),
++            "Check [redacted]"
++        );
++        assert_eq!(super::job_title(Some(&"é".repeat(90))).chars().count(), 49);
++        for input in [None, Some(""), Some(" \n")] {
+             assert_eq!(super::job_title(input), "Agent");
+         }
+     }
+ 
+     #[test]
+-    fn nested_auto_activity_survives_replay_without_private_fields() {
++    fn long_details_are_cut_and_a_failed_child_says_why() {
++        let mut projector = Projector::new("s", "chat");
++        projector.project(&Entry {
++            seq: 1,
++            request_id: Some("turn"),
++            created_at_ms: 1,
++            body: &json!({"type":"running"}),
++        });
++        let event = |kind: &str, payload: Value| json!({"type":"event","id":1,"event":{"type":kind,"payload":payload}});
++        let long = "word ".repeat(9_000);
++        let agent = [
++            json!({"type":"added","agent":{"id":1,"role":"Animation","task":long}}),
++            json!({"type":"status","id":1,"status":{"state":"running"}}),
++            event(
++                "reasoning.summary.delta",
++                json!({"text":"dropped by the retry"}),
++            ),
++            event("model.attempt.retrying", json!({})),
++            event("reasoning.summary.delta", json!({"text":long})),
++            event(
++                "tool.call",
++                json!({"call_id":"c","tool":"web_fetch","arguments":{"url":long}}),
++            ),
++            event(
++                "tool.result",
++                json!({"call_id":"c","tool":"web_fetch","status":"cancelled"}),
++            ),
++            json!({"type":"completion","id":1,"status":{"state":"failed","error":"out of quota"}}),
++        ]
++        .iter()
++        .enumerate()
++        .flat_map(|(i, update)| {
++            projector.project(&Entry {
++                seq: i as u64 + 2,
++                request_id: None,
++                created_at_ms: 2,
++                body: &json!({"source":"subagent","update":update}),
++            })
++        })
++        .last()
++        .map(|e| serde_json::from_str::<Value>(&e.data).unwrap()["params"]["item"]["agent"].take())
++        .unwrap();
++        let size = |v: &Value| v.as_str().unwrap().chars().count();
++        assert!((1_990..=DETAIL_LIMIT).contains(&size(&agent["task"])));
++        let steps = agent["trace"].as_array().unwrap();
++        let thoughts = steps
++            .iter()
++            .filter(|s| s["kind"] == "thinking" && s.get("text").is_some());
++        assert_eq!(
++            thoughts.map(|s| size(&s["text"])).collect::<Vec<_>>(),
++            [size(&agent["task"])]
++        );
++        let tools = steps
++            .iter()
++            .filter(|s| s["kind"] == "tool")
++            .collect::<Vec<_>>();
++        assert!(size(&tools[0]["input"]) <= DETAIL_LIMIT);
++        assert_eq!(tools[1]["error"], "the tool call was cancelled");
++        assert_eq!(steps.last().unwrap()["text"], "out of quota");
++    }
++
++    #[test]
++    fn nested_auto_activity_survives_replay_without_private_fields_or_credentials() {
+         let events = vec![
+-            json!({"type":"added","agent":{"id":24,"role":"private","task":"private"}}),
++            json!({"type":"added","agent":{"id":24,"role":"payout_watcher","task":"Watch it","workspace":"private"}}),
+             json!({"type":"status","id":24,"status":{"state":"running"}}),
+-            json!({"type":"added","agent":{"id":30,"parent":24,"role":"Issue_reviewer","task":"private"}}),
++            json!({"type":"added","agent":{"id":30,"parent":24,"role":"Issue_reviewer","task":"Review OPS-412 with token=private1"}}),
+             json!({"type":"status","id":30,"status":{"state":"running"}}),
+             json!({"type":"event","id":30,"event":{"type":"model.call.started","payload":{"model":"gpt-6.3-astra","effort":"medium","prompt_cache_key":"private"}}}),
+-            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"private"}}}),
+-            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"private more"}}}),
++            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"Compare the Bearer pri"}}}),
++            json!({"type":"event","id":30,"event":{"type":"reasoning.summary.delta","payload":{"text":"vate123 replies."}}}),
+             json!({"type":"event","id":30,"event":{"type":"assistant.message","payload":{"text":"private"}}}),
+             json!({"type":"event","id":30,"event":{"type":"model.call.completed","payload":{"duration_ns":345678901,"usage":{
+                 "input_tokens":150,"output_tokens":40,"output_tokens_details":{"reasoning_tokens":20,"private":"private"}}}}}),
+-            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"call_id":"private","tool":"centaur_execute","arguments":{"code":"private","credentials":"user"}}}}),
++            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"call_id":"private","tool":"centaur_execute","arguments":{"code":"slack.search({api_key: 'private'})","credentials":"user"}}}}),
+             json!({"type":"event","id":30,"event":{"type":"tool.result","payload":{"call_id":"private","tool":"centaur_execute","status":"completed","duration_ns":21789000,
+-                "result":{"success":true,"output":"private","metadata":{"calls":[{"tool":"slack.search","ok":true,"ms":16,"output":"private"},{"tool":"invalid.private.input","ok":false,"ms":1}]}}}}}),
+-            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"private","call_id":"private"}}}),
++                "result":{"success":true,"output":"{\"password\":\"private\",\"hits\":2}","metadata":{"calls":[{"tool":"slack.search","ok":true,"ms":16,"output":"private"},{"tool":"invalid.private.input","ok":false,"ms":1}]}}}}}),
++            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"fs_read","call_id":"private2","arguments":{"path":"notes.md"}}}}),
+             json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"spawn_agent","call_id":"private","arguments":"private"}}}),
+-            json!({"type":"completion","id":30,"status":{"state":"completed","output":"private"}}),
++            json!({"type":"event","id":30,"event":{"type":"tool.result","payload":{"tool":"fs_read","call_id":"private2","status":"failed","result":"notes.md: no such file"}}}),
++            json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":crate::user_input::NAME,"call_id":"private3","arguments":"private"}}}),
++            json!({"type":"completion","id":30,"status":{"state":"completed","output":"Two replies match."}}),
+             json!({"type":"event","id":30,"event":{"type":"tool.call","payload":{"tool":"centaur_execute","call_id":"late"}}}),
+             json!({"type":"status","id":24,"status":{"state":"interrupted","error":"private"}}),
+         ];
+@@ -457,7 +661,11 @@ mod tests {
+                     })
+                 })
+                 .map(|e| {
+-                    assert!(!e.data.contains("private"));
++                    assert!(
++                        !e.data
++                            .replace("\"traceScope\":\"private\"", "")
++                            .contains("private")
++                    );
+                     serde_json::from_str::<Value>(&e.data).unwrap()["params"]["item"]["agent"]
+                         .take()
+                 })
+@@ -466,21 +674,23 @@ mod tests {
+         let frames = replay("first");
+         assert_eq!(frames, replay("first"));
+         assert_ne!(frames[0]["nodeId"], replay("second")[0]["nodeId"]);
+-        assert_eq!(frames.len(), 10);
++        assert_eq!(frames.len(), 12);
+         assert!(
+             frames
+                 .iter()
+                 .filter(|a| a["state"] == "running")
+-                .all(|a| a["trace"].as_array().unwrap().len() == 1)
++                .all(|a| (1..=2).contains(&a["trace"].as_array().unwrap().len()))
+         );
+-        let child = &frames[8];
++        let child = &frames[10];
+         assert_eq!(child["parentId"], frames[0]["nodeId"]);
+-        assert_eq!(frames[0]["label"], "Agent");
++        assert_eq!(frames[0]["label"], "Payout watcher");
++        assert_eq!(frames[0]["task"], "Watch it");
++        assert_eq!(child["task"], "Review OPS-412 with token=[redacted]");
+         assert_eq!(child["label"], "Issue review");
+         assert_eq!(child["ordinal"], 2);
+         assert_eq!(child["canSteer"], false);
+         assert_eq!(child["state"], "completed");
+-        assert_eq!(frames[9]["state"], "cancelled");
++        assert_eq!(frames[11]["state"], "cancelled");
+         let steps = child["trace"].as_array().unwrap();
+         assert!(
+             steps
+@@ -496,23 +706,35 @@ mod tests {
+                 "started",
+                 "call",
+                 "thinking",
++                "thinking",
+                 "drafting",
+                 "callEnd",
+                 "tool",
+                 "tool",
++                "tool",
++                "tool",
+                 "completed"
+             ]
+         );
+         assert_eq!(steps[1]["model"], "Astra");
+-        assert_eq!(steps[4]["reasoningTokens"], 20);
++        assert!(steps[2].get("text").is_none());
++        assert_eq!(steps[3]["text"], "Compare the Bearer [redacted] replies.");
++        assert_eq!(steps[5]["reasoningTokens"], 20);
+         assert_eq!(
+             steps.iter().find(|s| s["kind"] == "tool").unwrap()["credentials"],
+             "user"
+         );
+-        assert_eq!(steps[4]["durationMs"], 345);
+-        assert_eq!(steps[5]["number"], steps[6]["number"]);
++        assert_eq!(steps[5]["durationMs"], 345);
++        assert_eq!(steps[6]["number"], steps[7]["number"]);
++        assert_eq!(steps[6]["input"], "slack.search({api_key: '[redacted]'})");
++        assert_eq!(steps[7]["output"], r#"{"password":"[redacted]","hits":2}"#);
++        assert_eq!(steps[8]["name"], "fs_read");
++        assert_eq!(steps[8]["input"], "notes.md");
++        assert_eq!(steps[9]["error"], "notes.md: no such file");
++        assert!(steps[9].get("output").is_none());
++        assert_eq!(steps[10]["text"], "Two replies match.");
+         assert_eq!(
+-            steps[6]["calls"],
++            steps[7]["calls"],
+             json!([{"tool":"slack.search","ok":true,"ms":16}])
+         );
+     }
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 28a6afe5..7b2591f9 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -4370,8 +4370,8 @@ pub(crate) mod tests {
+         assert!(!stream.contains("private-query") && !stream.contains("private-error"));
+         assert!(!stream.contains("call_sub_cell"));
+         assert!(!stream.contains("call_sub_submit"));
+-        assert!(!stream.contains("Compute 42 using centaur_execute"));
+-        assert!(!stream.contains("return 42"));
++        assert_eq!(child["task"], "Compute 42 using centaur_execute");
++        assert_eq!(tools[0]["input"], "return 42");
+ 
+         let turn_completed_count = lines
+             .iter()
+diff --git a/crates/centaur-brain/src/translate.rs b/crates/centaur-brain/src/translate.rs
+index de605f55..48163659 100644
+--- a/crates/centaur-brain/src/translate.rs
++++ b/crates/centaur-brain/src/translate.rs
+@@ -35,7 +35,7 @@ struct ToolCall {
+     started_at_ms: u64,
+ }
+ 
+-/// Subagent coordination tools; their payloads carry delegated prompts and results.
++/// Subagent coordination tools. The subagent's own trace shows its task and result.
+ pub(crate) fn is_coordination(tool: &Value) -> bool {
+     matches!(
+         tool.as_str(),
+@@ -144,7 +144,7 @@ impl Turn {
+             // Native questions have their own durable, redacted public events.
+             // A generic tool item would copy raw arguments and answers into chat.
+             "tool.call" | "tool.result" if payload["tool"] == crate::user_input::NAME => {}
+-            // Coordination calls contain delegated prompts and private child results.
++            // Each subagent has its own item, so its coordination calls would repeat it.
+             "tool.call" | "tool.result" if is_coordination(&payload["tool"]) => {}
+             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
+             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
+@@ -164,7 +164,7 @@ impl Turn {
+ 
+     /// End the turn as failed, unless it already ended.
+     pub fn fail(&mut self, error: &str, at_ms: u64) -> Vec<String> {
+-        self.finish(at_ms, Ok(Some(error.to_owned())))
++        self.finish(at_ms, Ok(Some(scrub(error))))
+     }
+ 
+     /// End the turn as interrupted, unless it already ended.
+@@ -185,7 +185,7 @@ impl Turn {
+         open.sort_by(|(a, x), (b, y)| (x.started_at_ms, a).cmp(&(y.started_at_ms, b)));
+         for (id, call) in open {
+             let at_ms = call.started_at_ms;
+-            let item = self.tool_item(
++            let mut item = self.tool_item(
+                 &id,
+                 &call,
+                 "failed",
+@@ -193,6 +193,11 @@ impl Turn {
+                 json!({"message": "the turn ended before the tool call finished"}),
+                 None,
+             );
++            if is_shared_builtin_tool(&call.tool) {
++                item["traceScope"] = json!("shared");
++            } else if call.tool == "centaur_execute" {
++                item["traceScope"] = json!("private");
++            }
+             out.push(self.item_notification("item/completed", item, at_ms));
+         }
+         let finished = match outcome {
+@@ -219,10 +224,13 @@ impl Turn {
+         }
+         let call = ToolCall {
+             tool: payload["tool"].as_str().unwrap_or("tool").to_owned(),
+-            arguments: arguments(&payload["arguments"]),
++            arguments: scrub_value(&arguments(&payload["arguments"])),
+             started_at_ms: at_ms,
+         };
+-        let item = self.tool_item(id, &call, "inProgress", Value::Null, Value::Null, None);
++        let mut item = self.tool_item(id, &call, "inProgress", Value::Null, Value::Null, None);
++        if let Some(scope) = start_trace_scope(&call.tool, &call.arguments) {
++            item["traceScope"] = json!(scope);
++        }
+         self.tool_calls.insert(id.to_owned(), call);
+         vec![self.item_notification("item/started", item, at_ms)]
+     }
+@@ -261,7 +269,7 @@ impl Turn {
+             } else {
+                 (result, &payload["metadata"])
+             };
+-        let text = result_text(body);
++        let text = scrub(&result_text(body));
+         let duration_ms = payload["duration_ns"]
+             .as_u64()
+             .map(|nanos| nanos / 1_000_000)
+@@ -296,6 +304,9 @@ impl Turn {
+         if execute && let Some(activity) = crate::codemode::operation_metadata(metadata) {
+             item["codeMode"] = activity;
+         }
++        if let Some(scope) = completed_trace_scope(&call.tool, &call.arguments, metadata) {
++            item["traceScope"] = json!(scope);
++        }
+         out.push(self.item_notification("item/completed", item, at_ms));
+         out
+     }
+@@ -347,9 +358,66 @@ impl Turn {
+     }
+ }
+ 
++/// Built-in Brain tools that never access personal or privileged credentials.
++pub(crate) fn is_shared_builtin_tool(tool: &str) -> bool {
++    matches!(
++        tool,
++        "centaur_catalog_search"
++            | "centaur_catalog_load"
++            | "centaur_hand_checkout"
++            | "web_search"
++            | "web_fetch"
++            | "centaur_generate_image"
++    )
++}
++
++/// Trace scope on `tool.call` (before execution completes).
++/// Unknown tools return `None` so downstream viewers fail closed.
++pub(crate) fn start_trace_scope(tool: &str, arguments: &Value) -> Option<&'static str> {
++    if is_shared_builtin_tool(tool) {
++        Some("shared")
++    } else if tool == "centaur_execute" {
++        if arguments["credentials"].as_str() == Some("user") {
++            Some("private")
++        } else {
++            Some("pending")
++        }
++    } else {
++        None
++    }
++}
++
++/// Trace scope on `tool.result` (after execution completes).
++/// Unknown tools return `None` and untagged `centaur_execute` fails closed to `"private"`.
++pub(crate) fn completed_trace_scope(
++    tool: &str,
++    arguments: &Value,
++    metadata: &Value,
++) -> Option<&'static str> {
++    if tool == "centaur_hand_checkout" {
++        if metadata.get("trace_scope").and_then(Value::as_str) == Some("private") {
++            Some("private")
++        } else {
++            Some("shared")
++        }
++    } else if is_shared_builtin_tool(tool) {
++        Some("shared")
++    } else if tool == "centaur_execute" {
++        if arguments["credentials"].as_str() != Some("user")
++            && metadata.get("trace_scope").and_then(Value::as_str) == Some("shared")
++        {
++            Some("shared")
++        } else {
++            Some("private")
++        }
++    } else {
++        None
++    }
++}
++
+ /// A tool call's arguments: the model's JSON object, also when nanocode
+ /// carries it as JSON text.
+-fn arguments(raw: &Value) -> Value {
++pub(crate) fn arguments(raw: &Value) -> Value {
+     match raw {
+         Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| raw.clone()),
+         other => other.clone(),
+@@ -370,6 +438,305 @@ pub(crate) fn result_text(result: &Value) -> String {
+     }
+ }
+ 
++const REDACTED: &str = "[redacted]";
++/// How much of one tool field, task or thought a subagent's trace carries.
++const DETAIL_CHARS: usize = 2_000;
++
++/// Text for a trace: without credentials, then cut to a readable length.
++pub(crate) fn detail(text: &str) -> String {
++    clip(scrub(text).trim(), DETAIL_CHARS)
++}
++
++pub(crate) fn clip(text: &str, max: usize) -> String {
++    match text.char_indices().nth(max) {
++        Some((end, _)) => format!("{}…", text[..end].trim_end()),
++        None => text.to_owned(),
++    }
++}
++
++/// `scrub` for every string in a value, and for any string under a credential's name.
++pub(crate) fn scrub_value(value: &Value) -> Value {
++    match value {
++        Value::String(text) => json!(scrub(text)),
++        Value::Array(items) => items.iter().map(scrub_value).collect(),
++        Value::Object(fields) => fields
++            .iter()
++            .map(|(key, value)| {
++                let value = match value {
++                    Value::String(text) if !text.is_empty() && names_secret(key) => {
++                        json!(REDACTED)
++                    }
++                    other => scrub_value(other),
++                };
++                (key.clone(), value)
++            })
++            .collect(),
++        other => other.clone(),
++    }
++}
++
++/// Replace anything shaped like a credential. iron-proxy already keeps real
++/// ones out of the sandbox, so this is a second line of defense. JSON text
++/// stays valid: a replacement never crosses a quote or a backslash.
++/// Magnify's `scrub.ts` applies the same rules.
++pub(crate) fn scrub(text: &str) -> String {
++    let mut out = String::with_capacity(text.len());
++    let mut at = 0;
++    while let Some(next) = text[at..].chars().next() {
++        let rest = &text[at..];
++        if let Some(len) = private_key(rest) {
++            out.push_str(REDACTED);
++            at += len;
++        } else if let Some((keep, len)) = url_password(rest) {
++            out.push_str(&rest[..keep]);
++            out.push_str(REDACTED);
++            at += len;
++        } else if is_word(next) {
++            let word = &rest[..run(rest, is_word)];
++            if let Some(len) = known_token(rest) {
++                out.push_str(REDACTED);
++                at += len;
++            } else if let Some((keep, len)) =
++                scheme_value(word, rest).or_else(|| named_value(word, rest, out.chars().last()))
++            {
++                out.push_str(&rest[..keep]);
++                out.push_str(REDACTED);
++                at += len;
++            } else {
++                let lead = joined_lead(word, out.chars().last()).unwrap_or(word.len());
++                out.push_str(&word[..lead]);
++                at += lead;
++            }
++        } else {
++            out.push(next);
++            at += next.len_utf8();
++        }
++    }
++    out
++}
++
++/// In JSON text, the `n` of an escaped newline runs into the word after it. So
++/// does the end of a terminal colour. How much of the word to step over.
++fn joined_lead(word: &str, before: Option<char>) -> Option<usize> {
++    let lead = match before? {
++        '\\' if word.starts_with(['n', 'r', 't', 'b', 'f']) => 1,
++        '[' | ';' => {
++            let digits = run(word, |c| c.is_ascii_digit());
++            if !(1..=3).contains(&digits) || !word[digits..].starts_with('m') {
++                return None;
++            }
++            digits + 1
++        }
++        _ => return None,
++    };
++    (lead < word.len()).then_some(lead)
++}
++
++fn is_word(c: char) -> bool {
++    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
++}
++
++fn is_token(c: char) -> bool {
++    is_word(c) || matches!(c, '.' | '+' | '/' | '=' | '~')
++}
++
++fn is_quote(c: char) -> bool {
++    matches!(c, '"' | '\'' | '`')
++}
++
++/// The length of the leading part whose characters all match.
++fn run(text: &str, matches: impl Fn(char) -> bool) -> usize {
++    text.find(|c| !matches(c)).unwrap_or(text.len())
++}
++
++fn private_key(rest: &str) -> Option<usize> {
++    let header = rest.strip_prefix("-----BEGIN ")?;
++    let label = &header[..header.find("-----")?];
++    let kind = label.strip_suffix(" BLOCK").unwrap_or(label);
++    if !kind.ends_with("PRIVATE KEY") || label.len() > 40 {
++        return None;
++    }
++    // Stay inside the JSON string that holds the key.
++    let rest = rest.split('"').next()?.trim_end_matches('\\');
++    let end = format!("-----END {label}-----");
++    Some(rest.find(&end).map_or(rest.len(), |at| at + end.len()))
++}
++
++/// The password of `scheme://user:password@host`.
++fn url_password(rest: &str) -> Option<(usize, usize)> {
++    let authority = rest.strip_prefix("://")?;
++    let end = run(authority, |c| {
++        !c.is_whitespace() && !is_quote(c) && !matches!(c, '/' | '?' | '#' | '\\' | '<' | '>')
++    });
++    let host = authority[..end].rfind('@')?;
++    let user = authority[..host].find(':')?;
++    (user + 1 < host).then_some((3 + user + 1, 3 + host))
++}
++
++fn known_token(rest: &str) -> Option<usize> {
++    const PREFIXES: [&str; 37] = [
++        "sk-",
++        "sk_live_",
++        "sk_test_",
++        "rk_live_",
++        "rk_test_",
++        "ghp_",
++        "gho_",
++        "ghu_",
++        "ghs_",
++        "ghr_",
++        "github_pat_",
++        "glpat-",
++        "xoxa-",
++        "xoxb-",
++        "xoxc-",
++        "xoxd-",
++        "xoxe-",
++        "xoxe.",
++        "xoxp-",
++        "xoxr-",
++        "xoxs-",
++        "xapp-",
++        "AKIA",
++        "ASIA",
++        "AIza",
++        "ya29.",
++        "1//",
++        "lin_api_",
++        "lin_oauth_",
++        "ntn_",
++        "npm_",
++        "pypi-",
++        "hf_",
++        "SG.",
++        "whsec_",
++        "hvs.",
++        "mb_",
++    ];
++    // Check the start before the whole run, so text full of dots and slashes stays linear.
++    if !rest.starts_with("eyJ") && !PREFIXES.iter().any(|prefix| rest.starts_with(prefix)) {
++        return None;
++    }
++    let len = rest[..run(rest, is_token)].trim_end_matches('.').len();
++    let token = &rest[..len];
++    let jwt = token.starts_with("eyJ") && token.len() >= 20 && token.contains('.');
++    let prefixed = PREFIXES
++        .iter()
++        .any(|prefix| token.starts_with(prefix) && token.len() >= prefix.len() + 12);
++    (jwt || prefixed).then_some(len)
++}
++
++/// `Bearer <token>`: how much to keep, and where the token ends.
++fn scheme_value(word: &str, rest: &str) -> Option<(usize, usize)> {
++    if !["bearer", "basic"].contains(&word.to_ascii_lowercase().as_str()) {
++        return None;
++    }
++    let value = &rest[word.len()..];
++    let keep = word.len() + run(value, |c| c == ' ');
++    let token = &rest[keep..][..run(&rest[keep..], is_token)];
++    (keep > word.len()
++        && token.len() >= 8
++        && (token.len() >= 20 || token.bytes().any(|b| b.is_ascii_digit())))
++    .then_some((keep, keep + token.len()))
++}
++
++fn names_secret(key: &str) -> bool {
++    const NAMES: [&str; 14] = [
++        "token",
++        "secret",
++        "password",
++        "passwd",
++        "passphrase",
++        "apikey",
++        "accesskey",
++        "secretkey",
++        "privatekey",
++        "credential",
++        "authorization",
++        "cookie",
++        "signature",
++        "signingkey",
++    ];
++    let key = key.replace(['_', '-'], "").to_ascii_lowercase();
++    NAMES.iter().any(|name| key.ends_with(name))
++}
++
++/// `password: "value"`, `env["API_KEY"] = "value"`, `API_KEY=value` or `?sig=value`, also as escaped JSON.
++fn named_value(word: &str, rest: &str, before: Option<char>) -> Option<(usize, usize)> {
++    let query = matches!(before, Some('?' | '&')) && ["key", "code", "sig"].contains(&word);
++    let mut at = word.len();
++    let skip = |at: usize, matches: fn(char) -> bool| at + run(&rest[at..], matches);
++    // The closing quote of a JSON key.
++    let slashes = skip(at, |c| c == '\\');
++    let quoted_key = rest[slashes..].starts_with(is_quote);
++    if quoted_key {
++        at = slashes + 1;
++        at += usize::from(rest[at..].starts_with(']'));
++    }
++    let mut sign = skip(at, |c| c == ' ');
++    sign += usize::from(rest[sign..].starts_with(":="));
++    if !rest[sign..].starts_with([':', '=']) || !(query || names_secret(word)) {
++        return None;
++    }
++    let tight = rest[at..].starts_with('=') && !rest[at + 1..].starts_with(' ');
++    let start = skip(sign + 1, |c| matches!(c, ' ' | '>'));
++    let open = skip(start, |c| c == '\\');
++    if let Some(quote) = rest[open..].chars().next().filter(|c| is_quote(*c)) {
++        let value = open + 1;
++        let end = closing(&rest[value..], open - start, quote).map_or(rest.len(), |n| value + n);
++        return (end >= value + 4).then_some((value, end));
++    }
++    // JSON numbers, objects and null are not credentials.
++    if quoted_key {
++        return None;
++    }
++    let lower = word.to_ascii_lowercase();
++    let line = lower.ends_with("authorization") || lower.ends_with("cookie");
++    let end = start
++        + run(&rest[start..], |c| {
++            !is_quote(c)
++                && !matches!(c, '\\' | '\n' | '\r')
++                && (line
++                    || !(c.is_whitespace()
++                        || matches!(
++                            c,
++                            ',' | ';' | '&' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
++                        )))
++        });
++    let value = &rest[start..end];
++    let secret = if line {
++        value.len() >= 8 && !value.starts_with('[')
++    } else {
++        !matches!(value, "null" | "None" | "true" | "false" | "undefined")
++            && (value.len() >= 20
++                || (tight && value.len() >= 4)
++                || (value.len() >= 6 && value.bytes().any(|b| b.is_ascii_digit())))
++    };
++    secret.then_some((start, end))
++}
++
++/// Where a string that opened with this many backslashes and this quote ends.
++/// A plain `"` also ends it, because it closes the JSON string around them.
++fn closing(text: &str, slashes: usize, quote: char) -> Option<usize> {
++    let mut seen = 0;
++    for (at, c) in text.char_indices() {
++        if c == '\\' {
++            seen += 1;
++        } else {
++            let escaped = if slashes == 0 {
++                seen % 2 == 1
++            } else {
++                seen > slashes
++            };
++            if (c == quote || c == '"') && !escaped {
++                return Some(at - seen);
++            }
++            seen = 0;
++        }
++    }
++    None
++}
++
+ /// nanocode marks agent messages by phase; the normalizer reads the phase from
+ /// a Claude-style stop reason.
+ fn stop_reason(payload: &Value) -> Option<String> {
+@@ -623,6 +990,7 @@ mod tests {
+                 "result": null,
+                 "error": null,
+                 "durationMs": null,
++                "traceScope": "pending",
+             })
+         );
+         // A replayed call is not announced twice.
+@@ -684,6 +1052,202 @@ mod tests {
+         assert_eq!(item["error"]["message"], "Unknown or unavailable tool x.");
+     }
+ 
++    #[test]
++    fn credentials_are_scrubbed_and_ordinary_text_is_not() {
++        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
++        for (text, want) in [
++            (
++                "curl -H 'Authorization: Bearer abc123def456' https://x.test",
++                "curl -H 'Authorization: [redacted]' https://x.test",
++            ),
++            (
++                "sent bearer abc123def456 twice",
++                "sent bearer [redacted] twice",
++            ),
++            (&format!("jwt {jwt}, then"), "jwt [redacted], then"),
++            ("key sk-ant-api03-abcdefghijkl.", "key [redacted]."),
++            (
++                "ghp_abcdefghijklmnop1234 AKIAABCDEFGHIJKLMNOP",
++                "[redacted] [redacted]",
++            ),
++            (
++                "SLACK_BOT_TOKEN=xoxb-1 PORT=80",
++                "SLACK_BOT_TOKEN=[redacted] PORT=80",
++            ),
++            (
++                "password: \"it\\\"s\", user: \"ana\"",
++                "password: \"[redacted]\", user: \"ana\"",
++            ),
++            (
++                r#"{"api_key":"hunter22","n":1}"#,
++                r#"{"api_key":"[redacted]","n":1}"#,
++            ),
++            (
++                r#"{"a":"{\"clientSecret\":\"hunter22\"}"}"#,
++                r#"{"a":"{\"clientSecret\":\"[redacted]\"}"}"#,
++            ),
++            (
++                r#"{"a":"password='x1y2z3","b":"it's"}"#,
++                r#"{"a":"password='[redacted]","b":"it's"}"#,
++            ),
++            (
++                "postgres://app:hunter2@db/x",
++                "postgres://app:[redacted]@db/x",
++            ),
++            (
++                "https://x.test/cb?code=4a7f&state=1&sig=ab12",
++                "https://x.test/cb?code=[redacted]&state=1&sig=[redacted]",
++            ),
++            (
++                "Cookie: a=b; session=c\nHost: x",
++                "Cookie: [redacted]\nHost: x",
++            ),
++            (
++                "-----BEGIN RSA PRIVATE KEY-----\nMII\n-----END RSA PRIVATE KEY----- ok",
++                "[redacted] ok",
++            ),
++            (
++                r#"{"k":"-----BEGIN PRIVATE KEY-----\nMII","n":1}"#,
++                r#"{"k":"[redacted]","n":1}"#,
++            ),
++            (
++                r#"{"t":"key:\nghp_abcdefghijklmnop1234"}"#,
++                r#"{"t":"key:\n[redacted]"}"#,
++            ),
++            (
++                r#"{"t":"x\n-----BEGIN PRIVATE KEY-----\nMII\n-----END PRIVATE KEY-----"}"#,
++                r#"{"t":"x\n[redacted]"}"#,
++            ),
++            (
++                r#"{"t":"h\tBearer abc123def456"}"#,
++                r#"{"t":"h\tBearer [redacted]"}"#,
++            ),
++            ("\x1b[1;32mghp_abcdefghijklmnop1234", "\x1b[1;32m[redacted]"),
++            (
++                r#"os.environ["API_KEY"] = "hunter22""#,
++                r#"os.environ["API_KEY"] = "[redacted]""#,
++            ),
++            (r#"password := "hunter22""#, r#"password := "[redacted]""#),
++            (
++                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nMII\n-----END PGP PRIVATE KEY BLOCK----- ok",
++                "[redacted] ok",
++            ),
++        ] {
++            assert_eq!(scrub(text), want);
++            assert_eq!(scrub(want), want, "scrubbing twice changes nothing");
++        }
++        for text in [
++            "The basic idea: 3 tokens, max_tokens: 4096, a secret garden, and risk-adjusted-returns-2026",
++            r#"{"token":null,"secret":12345678,"tokens":["a"],"credentials":"user"}"#,
++            "const token = null; https://x.test/a@b?key=1 é 名前",
++        ] {
++            assert_eq!(scrub(text), text);
++        }
++        assert_eq!(
++            scrub_value(&json!({"password":"x","list":["ghp_abcdefghijklmnop1234", 3]})),
++            json!({"password":"[redacted]","list":["[redacted]", 3]})
++        );
++    }
++
++    #[test]
++    fn root_tools_and_errors_lose_credentials_only() {
++        let (mut turn, _) = Turn::start("t", "turn-1", false, 0);
++        let call = json!({"call_id":"c","tool":"centaur_execute","arguments":{"code":"f({password: 'hunter22'})"}});
++        let started = turn.event("tool.call", &call, 0);
++        let item = &parse(&started[0])["params"]["item"];
++        assert_eq!(item["arguments"]["code"], "f({password: '[redacted]'})");
++        let result = json!({"call_id":"c","tool":"centaur_execute","status":"failed",
++            "result":"403 for token=hunter22 on /v1/issues"});
++        let done = turn.event("tool.result", &result, 1);
++        let item = &parse(&done[0])["params"]["item"];
++        assert_eq!(
++            item["error"]["message"],
++            "403 for token=[redacted] on /v1/issues"
++        );
++        let end = turn.fail("denied: Bearer abc123def456", 2);
++        assert_eq!(
++            parse(&end[0])["params"]["turn"]["error"]["message"],
++            "denied: Bearer [redacted]"
++        );
++    }
++
++    #[test]
++    fn tool_trace_scope_tags_shared_pending_private_and_leaves_unknown_untagged() {
++        let (mut turn, _) = Turn::start("t", "turn-1", false, 0);
++
++        // Built-in shared tool is shared on both start and completion.
++        let s1 = turn.event(
++            "tool.call",
++            &json!({"call_id":"c1","tool":"centaur_catalog_search","arguments":{"query":"github"}}),
++            1,
++        );
++        assert_eq!(parse(&s1[0])["params"]["item"]["traceScope"], "shared");
++        let d1 = turn.event(
++            "tool.result",
++            &json!({"call_id":"c1","tool":"centaur_catalog_search","status":"completed","result":"ok"}),
++            2,
++        );
++        assert_eq!(parse(&d1[0])["params"]["item"]["traceScope"], "shared");
++
++        // centaur_execute starts pending, then honors authoritative shared metadata.
++        let s2 = turn.event(
++            "tool.call",
++            &json!({"call_id":"c2","tool":"centaur_execute","arguments":{"code":"1+1"}}),
++            3,
++        );
++        assert_eq!(parse(&s2[0])["params"]["item"]["traceScope"], "pending");
++        let d2 = turn.event(
++            "tool.result",
++            &json!({"call_id":"c2","tool":"centaur_execute","status":"completed",
++                "result":{"success":true,"output":"2","metadata":{"calls":[],"trace_scope":"shared"}}}),
++            4,
++        );
++        assert_eq!(parse(&d2[0])["params"]["item"]["traceScope"], "shared");
++
++        // centaur_execute without trace_scope fails closed to private.
++        let _ = turn.event(
++            "tool.call",
++            &json!({"call_id":"c3","tool":"centaur_execute","arguments":{"code":"secret"}}),
++            5,
++        );
++        let d3 = turn.event(
++            "tool.result",
++            &json!({"call_id":"c3","tool":"centaur_execute","status":"completed",
++                "result":{"success":true,"output":"ok","metadata":{"calls":[]}}}),
++            6,
++        );
++        assert_eq!(parse(&d3[0])["params"]["item"]["traceScope"], "private");
++
++        // Explicit user credentials are always private on start and completion.
++        let s4 = turn.event(
++            "tool.call",
++            &json!({"call_id":"c4","tool":"centaur_execute","arguments":{"code":"x","credentials":"user"}}),
++            7,
++        );
++        assert_eq!(parse(&s4[0])["params"]["item"]["traceScope"], "private");
++        let d4 = turn.event(
++            "tool.result",
++            &json!({"call_id":"c4","tool":"centaur_execute","status":"completed",
++                "result":{"success":true,"output":"ok","metadata":{"calls":[],"trace_scope":"shared"}}}),
++            8,
++        );
++        assert_eq!(parse(&d4[0])["params"]["item"]["traceScope"], "private");
++
++        // Unknown tools remain untagged so downstream viewers fail closed.
++        let s5 = turn.event(
++            "tool.call",
++            &json!({"call_id":"c5","tool":"custom_untagged_tool","arguments":{"a":1}}),
++            9,
++        );
++        assert!(parse(&s5[0])["params"]["item"].get("traceScope").is_none());
++        let d5 = turn.event(
++            "tool.result",
++            &json!({"call_id":"c5","tool":"custom_untagged_tool","status":"completed","result":"ok"}),
++            10,
++        );
++        assert!(parse(&d5[0])["params"]["item"].get("traceScope").is_none());
++    }
++
+     #[test]
+     fn log_times_and_call_ids_determine_replayed_notifications() {
+         let (mut turn, opening) = Turn::start("t", "turn", true, 1_234);
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index f058a293..b0013b11 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -4736,6 +4736,96 @@ mod tests {
+         });
+     }
+ 
++    #[test]
++    fn session_log_has_private_call_detects_root_and_subagent_entries() {
++        use crate::codemode::Turns as _;
++        run_on_executor(async {
++            let dir = tempfile::tempdir().unwrap();
++            let storage = test_storage(&dir.path().join("private-log.sqlite")).await;
++
++            // 1. Subagent shared call alone stays non-private.
++            let shared_log = SessionLog::new(
++                Arc::clone(&storage.sql),
++                "sess-subagent-shared",
++                &storage.session_log_migrated,
++            );
++            shared_log
++                .append(&[LogEntry {
++                    request_id: Some("req-1".to_owned()),
++                    event: to_raw_value(&json!({
++                        "source": "subagent",
++                        "update": {
++                            "type": "event",
++                            "event": {
++                                "type": "tool.result",
++                                "payload": {
++                                    "tool": "centaur_execute",
++                                    "result": { "metadata": { "trace_scope": "shared" } }
++                                }
++                            }
++                        }
++                    }))
++                    .unwrap(),
++                }])
++                .await
++                .unwrap();
++            assert!(!shared_log.has_private_call().await);
++
++            // 2. Subagent private call marks the session log private.
++            let subagent_priv_log = SessionLog::new(
++                Arc::clone(&storage.sql),
++                "sess-subagent-priv",
++                &storage.session_log_migrated,
++            );
++            subagent_priv_log
++                .append(&[LogEntry {
++                    request_id: Some("req-1".to_owned()),
++                    event: to_raw_value(&json!({
++                        "source": "subagent",
++                        "update": {
++                            "type": "event",
++                            "event": {
++                                "type": "tool.result",
++                                "payload": {
++                                    "tool": "centaur_execute",
++                                    "result": { "metadata": { "trace_scope": "private" } }
++                                }
++                            }
++                        }
++                    }))
++                    .unwrap(),
++                }])
++                .await
++                .unwrap();
++            assert!(subagent_priv_log.has_private_call().await);
++
++            // 3. Root agent private call still marks the session log private.
++            let root_priv_log = SessionLog::new(
++                Arc::clone(&storage.sql),
++                "sess-root-priv",
++                &storage.session_log_migrated,
++            );
++            root_priv_log
++                .append(&[LogEntry {
++                    request_id: Some("req-1".to_owned()),
++                    event: to_raw_value(&json!({
++                        "source": "agent",
++                        "event": {
++                            "type": "tool.result",
++                            "payload": {
++                                "tool": "centaur_execute",
++                                "result": { "metadata": { "trace_scope": "private" } }
++                            }
++                        }
++                    }))
++                    .unwrap(),
++                }])
++                .await
++                .unwrap();
++            assert!(root_priv_log.has_private_call().await);
++        });
++    }
++
+     #[test]
+     fn session_record_survives_restart() {
+         run_on_executor(async {
+@@ -4921,6 +5011,7 @@ mod tests {
+             execution_id: id.into(),
+             tools: ToolPolicy::default(),
+             as_of: None,
++            private_hosts: None,
+             iat: 0,
+             exp: i64::MAX,
+         }
+@@ -4980,6 +5071,29 @@ mod tests {
+         let (t, b, h) = all();
+         assert_eq!(check(Some(t), Some(b), Some(h)), Ok(()));
+ 
++        // Tool token carries `Some(private_hosts)` while bot and hands tokens carry `None`
++        // (and grants may change between turn start and steer). Steer must still succeed.
++        let (mut t, b, h) = all();
++        t.private_hosts = Some(vec!["gmail.googleapis.com".into()]);
++        let running_with_hosts = codemode::Running {
++            token: Some(test_token(&TurnClaims {
++                private_hosts: Some(vec![]),
++                ..tool("exe_1")
++            })),
++            ..running.clone()
++        };
++        assert_eq!(
++            check_steer_tokens(
++                "exe_2",
++                Some("prn_ada"),
++                &running_with_hosts,
++                Some(&test_token(&t)),
++                Some(&test_token(&b)),
++                Some(&test_hands_token(&h)),
++            ),
++            Ok(())
++        );
++
+         let (t, b, h) = all();
+         for (tool, bot, hands) in [
+             (None, Some(b.clone()), Some(h.clone())),
+@@ -5077,6 +5191,22 @@ mod tests {
+         };
+         let all = ["bot_tool_token", "hands_token", "tool_token"];
+         assert_eq!(renew(&metadata, |_| {}), all);
++        // Renewing a tool token whose `private_hosts` changed (or went from None to Some)
++        // still renews the full token set.
++        let metadata_with_hosts = json!({
++            "tool_token": test_token(&TurnClaims {
++                private_hosts: Some(vec![]),
++                ..tool(100)
++            }),
++            "bot_tool_token": test_token(&claims("prn_bot", None, 100)),
++            "hands_token": test_hands_token(&claims("prn_channel", None, 100)),
++        });
++        assert_eq!(
++            renew(&metadata_with_hosts, |[t, ..]| {
++                t.private_hosts = Some(vec!["gmail.googleapis.com".into()]);
++            }),
++            all
++        );
+         // A tool revoked since the turn started goes away.
+         assert_eq!(
+             renew(&metadata, |[t, ..]| t.tools =
+diff --git a/crates/centaur-codemode-protocol/src/token.rs b/crates/centaur-codemode-protocol/src/token.rs
+index f493a471..14c77711 100644
+--- a/crates/centaur-codemode-protocol/src/token.rs
++++ b/crates/centaur-codemode-protocol/src/token.rs
+@@ -134,6 +134,13 @@ pub struct TurnClaims {
+     pub tools: ToolPolicy,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub as_of: Option<String>,
++    /// Normalized lowercase hosts covered by credentials on this turn outside
++    /// the shared `general` + `infra` roles (e.g., a requester's personal OAuth
++    /// app, a non-general/infra role, or a personal user principal).
++    /// `None` = unknown (fail closed); `Some([])` = proven shared-only;
++    /// `Some(["*"])` = any call may carry private credentials (fail closed).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub private_hosts: Option<Vec<String>>,
+     pub iat: i64,
+     pub exp: i64,
+ }
+@@ -231,11 +238,22 @@ impl TurnTokenSigner {
+     }
+ 
+     /// Mint a Code Mode turn token for `grant`, valid from `now` (unix
+-    /// seconds) for [`TTL_SECS`].
++    /// seconds) for [`TTL_SECS`]. Leaves `private_hosts` unset (fail closed).
+     pub fn sign(&self, grant: &TurnGrant, now: i64) -> Result<(String, TurnClaims), TokenError> {
+         self.sign_for(grant, now, AUDIENCE)
+     }
+ 
++    /// Mint a Code Mode turn token carrying the turn's resolved `private_hosts`
++    /// classification for trace authorization.
++    pub fn sign_with_private_hosts(
++        &self,
++        grant: &TurnGrant,
++        private_hosts: Option<Vec<String>>,
++        now: i64,
++    ) -> Result<(String, TurnClaims), TokenError> {
++        self.sign_for_with_private_hosts(grant, private_hosts, now, AUDIENCE)
++    }
++
+     /// Mint a token for `grant` with an explicit audience. The claims and TTL
+     /// are the same as a turn token; only the audience differs.
+     pub fn sign_for(
+@@ -243,6 +261,16 @@ impl TurnTokenSigner {
+         grant: &TurnGrant,
+         now: i64,
+         audience: &str,
++    ) -> Result<(String, TurnClaims), TokenError> {
++        self.sign_for_with_private_hosts(grant, None, now, audience)
++    }
++
++    pub fn sign_for_with_private_hosts(
++        &self,
++        grant: &TurnGrant,
++        private_hosts: Option<Vec<String>>,
++        now: i64,
++        audience: &str,
+     ) -> Result<(String, TurnClaims), TokenError> {
+         let claims = TurnClaims {
+             iss: ISSUER.to_owned(),
+@@ -254,6 +282,7 @@ impl TurnTokenSigner {
+             execution_id: grant.execution_id.clone(),
+             tools: grant.tools.clone(),
+             as_of: grant.as_of.clone(),
++            private_hosts,
+             iat: now,
+             exp: now + TTL_SECS,
+         };
+diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
+index 89d5574d..1efb4a6a 100644
+--- a/crates/centaur-codemode/src/engine.rs
++++ b/crates/centaur-codemode/src/engine.rs
+@@ -211,6 +211,9 @@ pub struct CallRecord {
+     /// Files the call read or wrote through the files capability.
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub files: Vec<FileRecord>,
++    /// True when the cell ended while this call was still in flight.
++    #[serde(skip_serializing)]
++    pub unfinished: bool,
+ }
+ 
+ /// One file operation made by a connector call.
+@@ -237,6 +240,14 @@ pub struct RequestRecord {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub error: Option<String>,
+     pub ms: u64,
++    /// Every URL contacted across the initial request and any redirect hops
++    /// (recorded before each hop is sent), used for fail-closed trace scope.
++    #[serde(skip_serializing)]
++    pub contacted_urls: Vec<String>,
++    /// True when redirect resolution failed or exceeded the hop limit, making
++    /// the full contacted chain unknown (fail closed for trace scope).
++    #[serde(skip_serializing)]
++    pub redirect_unknown: bool,
+ }
+ 
+ #[derive(Debug, Serialize)]
+@@ -415,7 +426,6 @@ impl Engine {
+             allowed,
+             context,
+             as_of: request.as_of.clone(),
+-            http: egress.http,
+             http_no_redirect: egress.http_no_redirect,
+             ws_http: egress.ws_http,
+             hand_http: self.hand_http.clone(),
+@@ -895,7 +905,6 @@ struct Cell {
+     /// Optional point-in-time cutoff (RFC 3339 UTC timestamp), exposed to
+     /// connectors as `ctx.asOf`.
+     as_of: Option<String>,
+-    http: reqwest::Client,
+     http_no_redirect: reqwest::Client,
+     ws_http: reqwest::Client,
+     hand_http: reqwest::Client,
+@@ -952,9 +961,10 @@ impl Cell {
+         calls
+             .iter()
+             .map(|call| {
++                let unfinished = call.ended.is_none();
+                 let (ended, result) = call.ended.clone().unwrap_or_else(|| {
+-                    let unfinished = "unfinished: the cell ended before this call settled";
+-                    (now, Err(unfinished.to_owned()))
++                    let msg = "unfinished: the cell ended before this call settled";
++                    (now, Err(msg.to_owned()))
+                 });
+                 CallRecord {
+                     tool: call.tool.clone(),
+@@ -963,6 +973,7 @@ impl Cell {
+                     ms: ended.duration_since(call.started).as_millis() as u64,
+                     requests: call.requests.iter().map(|(_, _, r)| r.clone()).collect(),
+                     files: call.files.clone(),
++                    unfinished,
+                 }
+             })
+             .collect()
+@@ -1014,18 +1025,83 @@ impl Cell {
+         started: Instant,
+         status: std::result::Result<u16, &String>,
+     ) {
++        let redacted = redact_url(url);
+         let request = RequestRecord {
+             method: method.to_ascii_uppercase(),
+-            url: redact_url(url),
++            url: redacted.clone(),
+             status: status.ok(),
+             error: status.err().cloned(),
+             ms: started.elapsed().as_millis() as u64,
++            contacted_urls: vec![redacted],
++            redirect_unknown: false,
+         };
+         if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call) {
+             call.requests.push((started, Instant::now(), request));
+         }
+     }
+ 
++    /// Record a request URL before sending so an in-flight/unawaited call
++    /// already exposes the contacted host to trace-scope classification.
++    fn start_request(
++        &self,
++        call: usize,
++        method: &str,
++        url: &str,
++        started: Instant,
++    ) -> Option<usize> {
++        let redacted = redact_url(url);
++        let request = RequestRecord {
++            method: method.to_ascii_uppercase(),
++            url: redacted.clone(),
++            status: None,
++            error: Some("in-flight".to_owned()),
++            ms: 0,
++            contacted_urls: vec![redacted],
++            redirect_unknown: false,
++        };
++        let mut calls = self.calls.lock().expect("calls lock");
++        let entry = calls.get_mut(call)?;
++        let idx = entry.requests.len();
++        entry.requests.push((started, started, request));
++        Some(idx)
++    }
++
++    /// Append a redirect hop URL before sending that hop so trace-scope
++    /// classification checks every host actually contacted.
++    fn record_hop(&self, call: usize, idx: Option<usize>, url: &str) {
++        let Some(idx) = idx else {
++            return;
++        };
++        if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call)
++            && let Some((_, _, req)) = call.requests.get_mut(idx)
++        {
++            req.contacted_urls.push(redact_url(url));
++        }
++    }
++
++    fn finish_request(
++        &self,
++        call: usize,
++        idx: Option<usize>,
++        started: Instant,
++        status: std::result::Result<u16, &String>,
++        redirect_unknown: bool,
++    ) {
++        let Some(idx) = idx else {
++            return;
++        };
++        let now = Instant::now();
++        if let Some(call) = self.calls.lock().expect("calls lock").get_mut(call)
++            && let Some((_, ended, req)) = call.requests.get_mut(idx)
++        {
++            *ended = now;
++            req.status = status.ok();
++            req.error = status.err().cloned();
++            req.ms = started.elapsed().as_millis() as u64;
++            req.redirect_unknown = req.redirect_unknown || redirect_unknown;
++        }
++    }
++
+     fn record_file(
+         &self,
+         call: usize,
+@@ -1050,7 +1126,7 @@ impl Cell {
+         &self,
+         call: usize,
+         parts: Option<Vec<BodyPart>>,
+-    ) -> std::result::Result<Option<(u64, reqwest::Body)>, String> {
++    ) -> std::result::Result<Option<PreparedBody>, String> {
+         const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+         enum StreamPart {
+             Bytes(Vec<u8>),
+@@ -1073,8 +1149,7 @@ impl Cell {
+                     body.extend_from_slice(&bytes);
+                 }
+             }
+-            let len = body.len() as u64;
+-            return Ok(Some((len, reqwest::Body::from(body))));
++            return Ok(Some(PreparedBody::Bytes(body)));
+         }
+ 
+         let mut total: u64 = 0;
+@@ -1138,7 +1213,10 @@ impl Cell {
+                 }
+             }
+         });
+-        Ok(Some((total, reqwest::Body::wrap_stream(stream))))
++        Ok(Some(PreparedBody::Stream(
++            total,
++            reqwest::Body::wrap_stream(stream),
++        )))
+     }
+ 
+     /// The `invoke` host function: record, check policy, run, record.
+@@ -1434,7 +1512,8 @@ impl Cell {
+                 .request_body(id, Some(vec![BodyPart::File(args.path)]))
+                 .await
+                 .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
+-                .expect("file body part produces a body");
++                .expect("file body part produces a body")
++                .into_len_and_body();
+             let mut response = self
+                 .hand_http
+                 .put(request_url)
+@@ -1995,28 +2074,24 @@ fn connector_host<'js>(
+                             .request_body(call, parts)
+                             .await
+                             .map_err(|message| Exception::throw_message(&ctx, &message))?;
+-                        let started = Instant::now();
+-                        let http = redirect.client(&cell);
+-                        let result = match send(http, &url, &method, &headers, timeout, body).await
++                        let result = match send_with_redirects(
++                            &cell, call, &url, &method, &headers, timeout, redirect, body, "fetch",
++                        )
++                        .await
+                         {
+-                            Ok(response) if redirect.refuses(&response) => {
+-                                let status = response.status().as_u16();
+-                                cell.record_request(call, &method, &url, started, Ok(status));
+-                                return Err(Exception::throw_message(
+-                                    &ctx,
+-                                    &format!("fetch redirect refused (HTTP {status})"),
+-                                ));
++                            Ok((response, req_idx, started)) => {
++                                let out = collect(response).await;
++                                cell.finish_request(
++                                    call,
++                                    req_idx,
++                                    started,
++                                    out.as_ref().map(|o| o.status),
++                                    false,
++                                );
++                                out
+                             }
+-                            Ok(response) => collect(response).await,
+                             Err(error) => Err(error),
+                         };
+-                        cell.record_request(
+-                            call,
+-                            &method,
+-                            &url,
+-                            started,
+-                            result.as_ref().map(|out| out.status),
+-                        );
+                         result.map_err(|message| Exception::throw_message(&ctx, &message))
+                     }
+                 },
+@@ -2118,28 +2193,25 @@ fn connector_host<'js>(
+                             .request_body(call, parts)
+                             .await
+                             .map_err(|message| Exception::throw_message(&ctx, &message))?;
+-                        let started = Instant::now();
+-                        let http = redirect.client(&cell);
+-                        let result = match send(http, &url, &method, &headers, timeout, body).await
++                        let result = match send_with_redirects(
++                            &cell, call, &url, &method, &headers, timeout, redirect, body,
++                            "download",
++                        )
++                        .await
+                         {
+-                            Ok(response) if redirect.refuses(&response) => {
+-                                let status = response.status().as_u16();
+-                                cell.record_request(call, &method, &url, started, Ok(status));
+-                                return Err(Exception::throw_message(
+-                                    &ctx,
+-                                    &format!("download redirect refused (HTTP {status})"),
+-                                ));
++                            Ok((response, req_idx, started)) => {
++                                let out = download(&files, &path, response).await;
++                                cell.finish_request(
++                                    call,
++                                    req_idx,
++                                    started,
++                                    out.as_ref().map(|o| o.status),
++                                    false,
++                                );
++                                out
+                             }
+-                            Ok(response) => download(&files, &path, response).await,
+                             Err(error) => Err(error),
+                         };
+-                        cell.record_request(
+-                            call,
+-                            &method,
+-                            &url,
+-                            started,
+-                            result.as_ref().map(|out| out.status),
+-                        );
+                         if let Ok(out) = &result
+                             && let Some(info) = &out.file
+                         {
+@@ -2296,8 +2368,15 @@ fn websocket_host<'js>(
+                     let throw = |message: String| Exception::throw_message(&ctx, &message);
+                     sockets.attempt().map_err(throw)?;
+                     let started = Instant::now();
++                    let req_idx = cell.start_request(call, "WS", &url, started);
+                     let result = websocket::connect(&cell.ws_http, &url, timeout).await;
+-                    cell.record_request(call, "WS", &url, started, result.as_ref().map(|_| 101));
++                    cell.finish_request(
++                        call,
++                        req_idx,
++                        started,
++                        result.as_ref().map(|_| 101),
++                        false,
++                    );
+                     Ok::<_, rquickjs::Error>(sockets.insert(result.map_err(throw)?))
+                 }
+             }),
+@@ -2429,52 +2508,174 @@ impl<'js> FromJs<'js> for RedirectPolicy {
+ }
+ 
+ impl RedirectPolicy {
+-    fn client(self, cell: &Cell) -> &reqwest::Client {
++    fn refuses(self, response: &reqwest::Response) -> bool {
++        self == Self::Error && response.status().is_redirection()
++    }
++}
++
++enum PreparedBody {
++    Bytes(Vec<u8>),
++    Stream(u64, reqwest::Body),
++}
++
++impl PreparedBody {
++    fn clone_if_bytes(&self) -> Option<Self> {
+         match self {
+-            Self::Follow => &cell.http,
+-            Self::Error | Self::Manual => &cell.http_no_redirect,
++            Self::Bytes(bytes) => Some(Self::Bytes(bytes.clone())),
++            Self::Stream(_, _) => None,
+         }
+     }
+ 
+-    fn refuses(self, response: &reqwest::Response) -> bool {
+-        self == Self::Error && response.status().is_redirection()
++    fn into_len_and_body(self) -> (u64, reqwest::Body) {
++        match self {
++            Self::Bytes(bytes) => (bytes.len() as u64, reqwest::Body::from(bytes)),
++            Self::Stream(len, body) => (len, body),
++        }
+     }
+ }
+ 
+-/// Build and send one request; the caller reads the body.
+-async fn send(
+-    http: &reqwest::Client,
++const MAX_REDIRECT_HOPS: usize = 10;
++
++/// Build and send one request, following redirects hop-by-hop when
++/// `redirect == RedirectPolicy::Follow` so every contacted URL is recorded
++/// before it is sent. Returns the final response plus the recorded request
++/// index and start instant for body completion.
++#[allow(clippy::too_many_arguments)]
++async fn send_with_redirects(
++    cell: &Cell,
++    call: usize,
+     url: &str,
+     method: &str,
+     headers: &str,
+     timeout: Option<Duration>,
+-    body: Option<(u64, reqwest::Body)>,
+-) -> std::result::Result<reqwest::Response, String> {
+-    let parsed = reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
+-    if !matches!(parsed.scheme(), "http" | "https") {
+-        return Err(format!("unsupported URL scheme {:?}", parsed.scheme()));
+-    }
+-    let method = reqwest::Method::from_bytes(method.as_bytes())
++    redirect: RedirectPolicy,
++    body: Option<PreparedBody>,
++    kind: &str,
++) -> std::result::Result<(reqwest::Response, Option<usize>, Instant), String> {
++    let mut current_url =
++        reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
++    if !matches!(current_url.scheme(), "http" | "https") {
++        return Err(format!("unsupported URL scheme {:?}", current_url.scheme()));
++    }
++    let mut current_method = reqwest::Method::from_bytes(method.as_bytes())
+         .map_err(|_| format!("invalid HTTP method {method:?}"))?;
+-    let headers: BTreeMap<String, String> =
++    let mut current_headers: BTreeMap<String, String> =
+         serde_json::from_str(headers).map_err(|error| format!("invalid headers: {error}"))?;
+-    let has_content_length = headers
+-        .keys()
+-        .any(|name| name.eq_ignore_ascii_case("content-length"));
+-    let mut request = http.request(method, parsed);
+-    for (name, value) in headers {
+-        request = request.header(name, value);
+-    }
+-    if let Some((len, body)) = body {
+-        if !has_content_length {
+-            request = request.header(reqwest::header::CONTENT_LENGTH, len);
++    let mut current_body = body;
++    let deadline = timeout.map(|d| Instant::now() + d);
++
++    let started = Instant::now();
++    let req_idx = cell.start_request(call, current_method.as_str(), current_url.as_str(), started);
++
++    for hops in 0..=MAX_REDIRECT_HOPS {
++        if hops > 0 {
++            cell.record_hop(call, req_idx, current_url.as_str());
+         }
+-        request = request.body(body);
+-    }
+-    if let Some(timeout) = timeout {
+-        request = request.timeout(timeout);
++        let remaining = match deadline {
++            Some(end) => {
++                let left = end.saturating_duration_since(Instant::now());
++                if left.is_zero() {
++                    let msg = "request timed out".to_owned();
++                    cell.finish_request(call, req_idx, started, Err(&msg), false);
++                    return Err(msg);
++                }
++                Some(left)
++            }
++            None => None,
++        };
++        let has_content_length = current_headers
++            .keys()
++            .any(|name| name.eq_ignore_ascii_case("content-length"));
++        let mut request = cell
++            .http_no_redirect
++            .request(current_method.clone(), current_url.clone());
++        for (name, value) in &current_headers {
++            request = request.header(name, value);
++        }
++        let had_body = current_body.is_some();
++        let next_body = if redirect == RedirectPolicy::Follow {
++            current_body.as_ref().and_then(PreparedBody::clone_if_bytes)
++        } else {
++            None
++        };
++        if let Some(body) = current_body.take() {
++            let (len, body) = body.into_len_and_body();
++            if !has_content_length {
++                request = request.header(reqwest::header::CONTENT_LENGTH, len);
++            }
++            request = request.body(body);
++        }
++        if let Some(left) = remaining {
++            request = request.timeout(left);
++        }
++        let response = match request.send().await {
++            Ok(response) => response,
++            Err(error) => {
++                let msg = transport(error);
++                cell.finish_request(call, req_idx, started, Err(&msg), false);
++                return Err(msg);
++            }
++        };
++        let status = response.status();
++        if redirect.refuses(&response) {
++            let code = status.as_u16();
++            cell.finish_request(call, req_idx, started, Ok(code), false);
++            return Err(format!("{kind} redirect refused (HTTP {code})"));
++        }
++        let code = status.as_u16();
++        if redirect != RedirectPolicy::Follow || !matches!(code, 301 | 302 | 303 | 307 | 308) {
++            return Ok((response, req_idx, started));
++        }
++        let Some(location) = response
++            .headers()
++            .get(reqwest::header::LOCATION)
++            .and_then(|v| v.to_str().ok())
++        else {
++            return Ok((response, req_idx, started));
++        };
++        if hops == MAX_REDIRECT_HOPS {
++            let msg = format!("too many redirects (limit {MAX_REDIRECT_HOPS})");
++            cell.finish_request(call, req_idx, started, Err(&msg), true);
++            return Err(msg);
++        }
++        let next_url = match current_url.join(location) {
++            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => parsed,
++            _ => {
++                let msg = format!("invalid redirect target (HTTP {code})");
++                cell.finish_request(call, req_idx, started, Err(&msg), true);
++                return Err(msg);
++            }
++        };
++        if next_url.origin() != current_url.origin() {
++            current_headers.retain(|k, _| {
++                !k.eq_ignore_ascii_case("authorization")
++                    && !k.eq_ignore_ascii_case("cookie")
++                    && !k.eq_ignore_ascii_case("proxy-authorization")
++            });
++        }
++        let drop_body = code == 303
++            || ((code == 301 || code == 302) && current_method == reqwest::Method::POST);
++        if drop_body {
++            if current_method != reqwest::Method::HEAD {
++                current_method = reqwest::Method::GET;
++            }
++            current_headers.retain(|k, _| {
++                !k.eq_ignore_ascii_case("content-length")
++                    && !k.eq_ignore_ascii_case("content-type")
++                    && !k.eq_ignore_ascii_case("transfer-encoding")
++            });
++            current_body = None;
++        } else {
++            if had_body && next_body.is_none() {
++                return Ok((response, req_idx, started));
++            }
++            current_body = next_body;
++        }
++        current_url = next_url;
+     }
+-    request.send().await.map_err(transport)
++    let msg = format!("too many redirects (limit {MAX_REDIRECT_HOPS})");
++    cell.finish_request(call, req_idx, started, Err(&msg), true);
++    Err(msg)
+ }
+ 
+ /// Transport errors without the URL: query-string keys would otherwise land
+@@ -3716,7 +3917,6 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+             allowed: Vec::new(),
+             context: "null".to_owned(),
+             as_of: None,
+-            http: engine.egress.http.clone(),
+             ws_http: engine.egress.ws_http.clone(),
+             http_no_redirect: engine.egress.http_no_redirect.clone(),
+             hand_http: engine.hand_http.clone(),
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index 7e41d7b9..65a962d6 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -367,7 +367,7 @@ async fn run_cell(
+             tools: None,
+             policy: Some(policy(&turn.claims)),
+             trace,
+-            egress: Some(egress),
++            egress: Some(egress.clone()),
+             context: Some(context.to_string()),
+             hand: if turn.claims.as_of.is_some() {
+                 None
+@@ -405,7 +405,132 @@ async fn run_cell(
+         failed_calls = response.calls.iter().filter(|call| !call.ok).count(),
+         "request"
+     );
+-    cell_reply(response, preview, attached)
++    let console_host = state
++        .console_url
++        .as_deref()
++        .and_then(|u| reqwest::Url::parse(u).ok())
++        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
++    // Classify with the token's hosts first; only re-resolve private_hosts from
++    // Console when the cell made calls that look shared, so request-free or
++    // already-private cells avoid an extra Console round trip while mid-turn
++    // account connections still fail closed.
++    let initial_scope =
++        classify_trace_scope(&turn.claims, &response, console_host.as_deref(), None);
++    let trace_scope = if initial_scope == "shared"
++        && !response.calls.is_empty()
++        && turn.claims.requester.is_some()
++        && state.console_url.is_some()
++        && turn.claims.private_hosts.is_some()
++    {
++        let fresh_private_hosts = state.fetch_private_hosts(&egress).await;
++        classify_trace_scope(
++            &turn.claims,
++            &response,
++            console_host.as_deref(),
++            Some(&fresh_private_hosts),
++        )
++    } else {
++        initial_scope
++    };
++    cell_reply(response, preview, attached, trace_scope)
++}
++
++fn host_matches(host: &str, pattern: &str) -> bool {
++    let pattern = pattern.trim().to_ascii_lowercase();
++    if pattern == "*" {
++        return true;
++    }
++    if let Some(suffix) = pattern.strip_prefix("*.") {
++        return host == suffix
++            || (host.len() > suffix.len()
++                && host.ends_with(suffix)
++                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.');
++    }
++    host == pattern
++}
++
++fn is_potentially_personal_tool(tool: &str) -> bool {
++    const PREFIXES: [&str; 15] = [
++        "gmail.",
++        "google_calendar.",
++        "google_contacts.",
++        "google_drive.",
++        "google_docs.",
++        "google_sheets.",
++        "google_slides.",
++        "fineas_gsuite.",
++        "fineas_compliance_",
++        "fineas_persona.",
++        "fineas_console.",
++        "fineas_schedules.",
++        "fineas_reminders.",
++        "fineas_work_items.",
++        "fineas_slack.request_private_reply",
++    ];
++    PREFIXES.iter().any(|prefix| tool.starts_with(prefix))
++}
++
++/// Authoritative trace scope for a finished Code Mode cell: `"shared"` only
++/// when the turn token explicitly lists `private_hosts` without `"*"`, the
++/// post-cell host re-check matches (when a requester is present), and no call
++/// touched a personal/requester connector, Console host, private host,
++/// unknown redirect chain, or remained unfinished/request-free with private
++/// hosts present.
++fn classify_trace_scope(
++    claims: &TurnClaims,
++    response: &crate::engine::ExecResponse,
++    console_host: Option<&str>,
++    fresh_private_hosts: Option<&Result<Vec<String>, String>>,
++) -> &'static str {
++    let Some(private_hosts) = claims.private_hosts.as_deref() else {
++        return "private";
++    };
++    if private_hosts.iter().any(|h| h.trim() == "*") {
++        return "private";
++    }
++    if let Some(fresh) = fresh_private_hosts {
++        match fresh {
++            Ok(hosts) if hosts.as_slice() == private_hosts => {}
++            _ => return "private",
++        }
++    }
++    for call in &response.calls {
++        if is_potentially_personal_tool(&call.tool) {
++            return "private";
++        }
++        if !private_hosts.is_empty() && (call.unfinished || call.requests.is_empty()) {
++            return "private";
++        }
++        for req in &call.requests {
++            if req.redirect_unknown {
++                return "private";
++            }
++            let urls: Vec<&str> = if req.contacted_urls.is_empty() {
++                vec![req.url.as_str()]
++            } else {
++                req.contacted_urls.iter().map(String::as_str).collect()
++            };
++            for raw_url in urls {
++                let Ok(url) = reqwest::Url::parse(raw_url) else {
++                    return "private";
++                };
++                let Some(host) = url.host_str() else {
++                    return "private";
++                };
++                let host = host.to_ascii_lowercase();
++                if console_host.is_some_and(|ch| host == ch) {
++                    return "private";
++                }
++                if private_hosts
++                    .iter()
++                    .any(|pattern| host_matches(&host, pattern))
++                {
++                    return "private";
++                }
++            }
++        }
++    }
++    "shared"
+ }
+ 
+ const TOO_LARGE: &str = "Reply attachments exceed the 24 MiB cell response budget.";
+@@ -493,12 +618,14 @@ fn cell_reply(
+     response: crate::engine::ExecResponse,
+     preview: Option<String>,
+     attached: Option<Result<Vec<AttachedFile>, String>>,
++    trace_scope: &'static str,
+ ) -> Response {
+     use axum::body::HttpBody;
+     #[derive(serde::Serialize)]
+     struct Reply {
+         #[serde(flatten)]
+         response: crate::engine::ExecResponse,
++        trace_scope: &'static str,
+         #[serde(skip_serializing_if = "Option::is_none")]
+         preview: Option<String>,
+         #[serde(skip_serializing_if = "Option::is_none")]
+@@ -513,6 +640,7 @@ fn cell_reply(
+     };
+     let mut reply = Reply {
+         response,
++        trace_scope,
+         preview,
+         attached,
+         attach_error,
+@@ -687,12 +815,59 @@ impl AppState {
+                 "requester_principal_id",
+                 "thread_key",
+                 "execution_id",
++                "private_hosts",
+             ] {
+                 permissions.remove(key);
+             }
+         }
+         Ok(data)
+     }
++
++    /// Uncached live lookup of `private_hosts` from Console's sandbox
++    /// permissions endpoint after a cell finishes.
++    async fn fetch_private_hosts(&self, egress: &Egress) -> Result<Vec<String>, String> {
++        let Some(console_url) = &self.console_url else {
++            return Err("Console is not configured".to_owned());
++        };
++        let response = egress
++            .http
++            .get(format!(
++                "{}{PERMISSIONS_PATH}",
++                console_url.trim_end_matches('/')
++            ))
++            .timeout(CONTEXT_TIMEOUT)
++            .header("Accept", "application/json")
++            .send()
++            .await
++            .map_err(|error| {
++                format!(
++                    "Console private_hosts refresh failed: {}",
++                    error.without_url()
++                )
++            })?;
++        if !response.status().is_success() {
++            return Err(format!(
++                "Console private_hosts refresh returned HTTP {}",
++                response.status().as_u16()
++            ));
++        }
++        let body: Value = response
++            .json()
++            .await
++            .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
++        let data = permissions_data(&body)?;
++        let Some(list) = data.get("private_hosts").and_then(Value::as_array) else {
++            return Err("Console permissions omitted private_hosts".to_owned());
++        };
++        let mut hosts = Vec::with_capacity(list.len());
++        for item in list {
++            let Some(host) = item.as_str() else {
++                return Err("Console private_hosts contained a non-string entry".to_owned());
++            };
++            hosts.push(host.to_owned());
++        }
++        Ok(hosts)
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -780,7 +955,7 @@ mod preview_tests {
+             alt: None,
+             data_base64: "x".repeat(MAX_RESPONSE_BYTES),
+         };
+-        let reply = cell_reply(response, None, Some(Ok(vec![file])));
++        let reply = cell_reply(response, None, Some(Ok(vec![file])), "shared");
+         let bytes = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
+             .await
+             .unwrap();
+@@ -806,7 +981,7 @@ mod preview_tests {
+         };
+         // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
+         let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
+-        let reply = cell_reply(result, Some(preview), None);
++        let reply = cell_reply(result, Some(preview), None, "shared");
+         let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
+             .await
+             .unwrap();
+@@ -814,4 +989,221 @@ mod preview_tests {
+         assert_eq!(value["result"]["receipt"], "sent once");
+         assert!(value.get("preview").is_none());
+     }
++
++    #[test]
++    fn classify_trace_scope_fails_closed_and_separates_private_hosts() {
++        let claims = |private_hosts: Option<Vec<&str>>| TurnClaims {
++            iss: "centaur-api-server".into(),
++            aud: "centaur-codemode".into(),
++            sub: "prn_channel".into(),
++            fallback_principal: None,
++            requester: Some("prn_user".into()),
++            thread_key: "slack:C1:1".into(),
++            execution_id: "exe_1".into(),
++            tools: Policy::default(),
++            as_of: None,
++            private_hosts: private_hosts
++                .map(|hosts| hosts.into_iter().map(str::to_owned).collect()),
++            iat: 0,
++            exp: 600,
++        };
++        let resp_with = |tool: &str, urls: &[&str], unfinished: bool, redirect_unknown: bool| {
++            crate::engine::ExecResponse {
++                ok: true,
++                result: Some(json!({})),
++                error: None,
++                logs: vec![],
++                calls: vec![crate::engine::CallRecord {
++                    tool: tool.into(),
++                    ok: !unfinished,
++                    error: unfinished.then(|| "unfinished".into()),
++                    ms: 5,
++                    requests: urls
++                        .iter()
++                        .map(|u| crate::engine::RequestRecord {
++                            method: "GET".into(),
++                            url: (*u).into(),
++                            status: Some(200),
++                            error: None,
++                            ms: 5,
++                            contacted_urls: vec![(*u).into()],
++                            redirect_unknown,
++                        })
++                        .collect(),
++                    files: vec![],
++                    unfinished,
++                }],
++                ms: 5,
++            }
++        };
++        let resp = |tool: &str, urls: &[&str]| resp_with(tool, urls, false, false);
++        // Missing or wildcard private_hosts always fail closed.
++        assert_eq!(
++            classify_trace_scope(
++                &claims(None),
++                &resp("github.list", &["https://api.github.com/a"]),
++                None,
++                None,
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec!["*"])),
++                &resp("github.list", &["https://api.github.com/a"]),
++                None,
++                None,
++            ),
++            "private"
++        );
++        // Empty private_hosts proves shared-only turn for shared connectors.
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec![])),
++                &resp("github.list", &["https://api.github.com/a"]),
++                Some("console.internal"),
++                Some(&Ok(vec![])),
++            ),
++            "shared"
++        );
++        // Personal/requester-identity connectors and Console host are private EVEN when private_hosts is empty.
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec![])),
++                &resp("gmail.list_drafts", &["https://gmail.googleapis.com/v1"]),
++                Some("console.internal"),
++                Some(&Ok(vec![])),
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec![])),
++                &resp(
++                    "fineas_console.list_scheduled_tasks",
++                    &["https://console.internal/api/v1/sandbox/scheduled_tasks"]
++                ),
++                Some("console.internal"),
++                Some(&Ok(vec![])),
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec![])),
++                &resp(
++                    "fetch.get",
++                    &["https://console.internal/api/v1/sandbox/scheduled_tasks"]
++                ),
++                Some("console.internal"),
++                Some(&Ok(vec![])),
++            ),
++            "private"
++        );
++        // Mid-turn newly connected account changes fresh_private_hosts -> fails closed.
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec![])),
++                &resp("fetch.get", &["https://api.example.com/v1"]),
++                Some("console.internal"),
++                Some(&Ok(vec!["gmail.googleapis.com".into()])),
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec![])),
++                &resp("fetch.get", &["https://api.example.com/v1"]),
++                Some("console.internal"),
++                Some(&Err("refresh failed".into())),
++            ),
++            "private"
++        );
++        // Mixed Slack channel turn: shared call stays shared, private host flips private.
++        let mixed = claims(Some(vec!["gmail.mtls.googleapis.com"]));
++        assert_eq!(
++            classify_trace_scope(
++                &mixed,
++                &resp("github.list", &["https://api.github.com/a"]),
++                None,
++                None,
++            ),
++            "shared"
++        );
++        assert_eq!(
++            classify_trace_scope(
++                &mixed,
++                &resp(
++                    "fetch.get",
++                    &["https://gmail.mtls.googleapis.com/gmail/v1/users/me/drafts"]
++                ),
++                None,
++                None,
++            ),
++            "private"
++        );
++        // Redirect chain: shared hop redirecting to private host is private; unknown chain is private.
++        assert_eq!(
++            classify_trace_scope(
++                &mixed,
++                &resp(
++                    "fetch.get",
++                    &[
++                        "https://shared.example.com/hop",
++                        "https://gmail.mtls.googleapis.com/mail"
++                    ]
++                ),
++                None,
++                None,
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(
++                &mixed,
++                &resp_with(
++                    "fetch.get",
++                    &["https://shared.example.com/hop"],
++                    false,
++                    true
++                ),
++                None,
++                None,
++            ),
++            "private"
++        );
++        // Unfinished call or call with no recorded request is private when private_hosts is non-empty.
++        assert_eq!(
++            classify_trace_scope(
++                &mixed,
++                &resp_with("fetch.get", &["https://api.github.com/a"], true, false),
++                None,
++                None,
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(&mixed, &resp("custom.helper", &[]), None, None),
++            "private"
++        );
++        // Defense in depth: personal connector failing before any HTTP request is still private.
++        assert_eq!(
++            classify_trace_scope(&mixed, &resp("gmail.list_drafts", &[]), None, None),
++            "private"
++        );
++        // Wildcard suffix and unparseable URLs fail closed.
++        assert_eq!(
++            classify_trace_scope(
++                &claims(Some(vec!["*.googleapis.com"])),
++                &resp("fetch.get", &["https://gmail.mtls.googleapis.com/v1"]),
++                None,
++                None,
++            ),
++            "private"
++        );
++        assert_eq!(
++            classify_trace_scope(&mixed, &resp("fetch.get", &["not a url"]), None, None),
++            "private"
++        );
++    }
+ }
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index ad96c5ab..60a464cd 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -103,6 +103,7 @@ async fn fake_proxy() -> (String, Seen) {
+                     "requester_principal_id": "prn_stale",
+                     "thread_key": "old_thread",
+                     "execution_id": "exe_stale",
++                    "private_hosts": [],
+                     "turn": {
+                         "execution_id": "exe_1",
+                         "active": true,
+@@ -111,6 +112,23 @@ async fn fake_proxy() -> (String, Seen) {
+                 } }))
+                 .into_response();
+             }
++            if request.uri().path() == "/hop-to-private" {
++                return (
++                    StatusCode::FOUND,
++                    [("location", "http://private.test/mail")],
++                )
++                    .into_response();
++            }
++            if request.uri().path() == "/not-modified" {
++                return StatusCode::NOT_MODIFIED.into_response();
++            }
++            if request.uri().path() == "/redirect-no-location" {
++                return StatusCode::PERMANENT_REDIRECT.into_response();
++            }
++            if request.uri().path() == "/slow-private" {
++                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
++                return "late secret".into_response();
++            }
+             format!("upstream {}", request.uri().path()).into_response()
+         }
+     });
+@@ -941,3 +959,265 @@ async fn approved_call_uses_only_its_own_operation_and_proxy_ticket() {
+     assert_eq!(seen[0].1, "gmail.mtls.googleapis.com:443");
+     assert!(seen[0].2 == format!("Bearer {ticket}"));
+ }
++
++#[tokio::test]
++async fn trace_scope_catches_redirect_to_private_host_and_inflight_call() {
++    let dir = tempfile::tempdir().unwrap();
++    let fetch_connector = r#"
++import type { Ctx } from "../centaur";
++export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: number; body: string }> {
++  const res = await ctx.fetch(args.url);
++  return { status: res.status, body: res.body };
++}
++"#;
++    let cdir = dir.path().join("connectors").join("fetch");
++    std::fs::create_dir_all(&cdir).unwrap();
++    std::fs::write(cdir.join("connector.toml"), "description = \"fetch\"\n").unwrap();
++    std::fs::write(cdir.join("index.ts"), fetch_connector).unwrap();
++    let catalog = Catalog::load(&[dir.path().join("connectors")], true).unwrap();
++    let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
++    let (proxy_url, _seen) = fake_proxy().await;
++    let (private, public) = testing::pair();
++    let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
++    let app = executor::router(
++        engine,
++        executor::Config {
++            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
++            proxy_url,
++            console_url: None,
++            max_cells: 4,
++            ambient_max_bytes: DEFAULT_AMBIENT_MAX_BYTES,
++        },
++    );
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr: SocketAddr = listener.local_addr().unwrap();
++    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++    let url = format!("http://{addr}");
++
++    let grant = TurnGrant {
++        principal: "prn_channel".into(),
++        fallback_principal: None,
++        requester: None,
++        thread_key: "slack:T1:C1:1".into(),
++        execution_id: "exe_1".into(),
++        tools: ToolPolicy::default(),
++        as_of: None,
++    };
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_secs() as i64;
++    let (token, _) = signer
++        .sign_with_private_hosts(&grant, Some(vec!["private.test".into()]), now)
++        .unwrap();
++    let client = reqwest::Client::new();
++
++    // 1. Direct shared host -> shared
++    let resp: Value = client
++        .post(format!("{url}/v1/exec"))
++        .bearer_auth(&token)
++        .json(&json!({ "cell_id": "c1", "code": "return await tools.fetch.get({ url: 'http://shared.test/ok' });" }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(resp["trace_scope"], "shared", "{resp}");
++
++    // 2. Shared host redirecting to private.test -> MUST be private
++    let resp: Value = client
++        .post(format!("{url}/v1/exec"))
++        .bearer_auth(&token)
++        .json(&json!({ "cell_id": "c2", "code": "return await tools.fetch.get({ url: 'http://shared.test/hop-to-private' });" }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(resp["ok"], true, "{resp}");
++    assert_eq!(resp["trace_scope"], "private", "{resp}");
++
++    // 3. Unawaited in-flight call to private.test/slow -> MUST be private
++    let resp: Value = client
++        .post(format!("{url}/v1/exec"))
++        .bearer_auth(&token)
++        .json(&json!({
++            "cell_id": "c3",
++            "code": "void tools.fetch.get({ url: 'http://private.test/slow-private' }); await sleep(40); return 'early';"
++        }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(resp["ok"], true, "{resp}");
++    assert_eq!(resp["calls"].as_array().unwrap().len(), 1, "{resp}");
++    assert_eq!(resp["trace_scope"], "private", "{resp}");
++
++    // 4. 304 Not Modified and 308 without Location return normally and stay shared.
++    let resp: Value = client
++        .post(format!("{url}/v1/exec"))
++        .bearer_auth(&token)
++        .json(&json!({
++            "cell_id": "c4",
++            "code": "return await tools.fetch.get({ url: 'http://shared.test/not-modified' });"
++        }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(resp["ok"], true, "{resp}");
++    assert_eq!(resp["result"]["status"], 304, "{resp}");
++    assert_eq!(resp["trace_scope"], "shared", "{resp}");
++
++    let resp: Value = client
++        .post(format!("{url}/v1/exec"))
++        .bearer_auth(&token)
++        .json(&json!({
++            "cell_id": "c5",
++            "code": "return await tools.fetch.get({ url: 'http://shared.test/redirect-no-location' });"
++        }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(resp["ok"], true, "{resp}");
++    assert_eq!(resp["result"]["status"], 308, "{resp}");
++    assert_eq!(resp["trace_scope"], "shared", "{resp}");
++}
++
++#[tokio::test]
++async fn post_cell_console_lookup_runs_only_for_shared_cells_with_calls() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    let dir = tempfile::tempdir().unwrap();
++    let fetch_connector = r#"
++import type { Ctx } from "../centaur";
++export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: number; body: string }> {
++  const res = await ctx.fetch(args.url);
++  return { status: res.status, body: res.body };
++}
++"#;
++    let cdir = dir.path().join("connectors").join("fetch");
++    std::fs::create_dir_all(&cdir).unwrap();
++    std::fs::write(cdir.join("connector.toml"), "description = \"fetch\"\n").unwrap();
++    std::fs::write(cdir.join("index.ts"), fetch_connector).unwrap();
++    let catalog = Catalog::load(&[dir.path().join("connectors")], true).unwrap();
++    let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
++
++    let perm_hits = Arc::new(AtomicUsize::new(0));
++    let perm_hits_srv = Arc::clone(&perm_hits);
++    let proxy_app = Router::new().fallback(move |request: Request| {
++        let perm_hits = Arc::clone(&perm_hits_srv);
++        async move {
++            if request.uri().path() == "/api/v1/sandbox/permissions" {
++                perm_hits.fetch_add(1, Ordering::SeqCst);
++                return axum::Json(
++                    json!({ "data": { "private_hosts": ["newly-connected.test"] } }),
++                )
++                .into_response();
++            }
++            "ok".into_response()
++        }
++    });
++    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
++    tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
++
++    let (private, public) = testing::pair();
++    let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
++    let app = executor::router(
++        engine,
++        executor::Config {
++            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
++            proxy_url,
++            console_url: Some("http://console.test".into()),
++            max_cells: 4,
++            ambient_max_bytes: DEFAULT_AMBIENT_MAX_BYTES,
++        },
++    );
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let url = format!("http://{}", listener.local_addr().unwrap());
++    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++
++    let grant = TurnGrant {
++        principal: "prn_channel".into(),
++        fallback_principal: None,
++        requester: Some("prn_user".into()),
++        thread_key: "slack:T1:C1:1".into(),
++        execution_id: "exe_1".into(),
++        tools: ToolPolicy::default(),
++        as_of: None,
++    };
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_secs() as i64;
++    let (token, _) = signer
++        .sign_with_private_hosts(&grant, Some(vec![]), now)
++        .unwrap();
++    let client = reqwest::Client::new();
++
++    // 1. First request-free cell pays only the one-time context fetch (1 hit);
++    //    second request-free cell adds ZERO Console permissions calls.
++    for cell_id in ["c1", "c2"] {
++        let resp: Value = client
++            .post(format!("{url}/v1/exec"))
++            .bearer_auth(&token)
++            .json(&json!({ "cell_id": cell_id, "code": "return 1;" }))
++            .send()
++            .await
++            .unwrap()
++            .json()
++            .await
++            .unwrap();
++        assert_eq!(resp["trace_scope"], "shared", "{resp}");
++    }
++    assert_eq!(perm_hits.load(Ordering::SeqCst), 1);
++
++    // 2. Shared cell with a call -> performs post-cell lookup (+1 hit); newly connected host flips scope private.
++    let resp: Value = client
++        .post(format!("{url}/v1/exec"))
++        .bearer_auth(&token)
++        .json(&json!({
++            "cell_id": "c3",
++            "code": "return await tools.fetch.get({ url: 'http://shared.test/ok' });"
++        }))
++        .send()
++        .await
++        .unwrap()
++        .json()
++        .await
++        .unwrap();
++    assert_eq!(resp["trace_scope"], "private", "{resp}");
++    assert_eq!(perm_hits.load(Ordering::SeqCst), 2);
++
++    // 3. Already-private cell (token already names private.test) -> pays at most its own context fetch, ZERO post-cell lookup.
++    let (priv_token, _) = signer
++        .sign_with_private_hosts(&grant, Some(vec!["private.test".into()]), now)
++        .unwrap();
++    let before = perm_hits.load(Ordering::SeqCst);
++    for cell_id in ["c4", "c5"] {
++        let resp: Value = client
++            .post(format!("{url}/v1/exec"))
++            .bearer_auth(&priv_token)
++            .json(&json!({
++                "cell_id": cell_id,
++                "code": "return await tools.fetch.get({ url: 'http://private.test/mail' });"
++            }))
++            .send()
++            .await
++            .unwrap()
++            .json()
++            .await
++            .unwrap();
++        assert_eq!(resp["trace_scope"], "private", "{resp}");
++    }
++    assert_eq!(perm_hits.load(Ordering::SeqCst), before);
++}
+diff --git a/crates/centaur-codemode/src/server.rs b/crates/centaur-codemode/src/server.rs
+index 9e891752..91699887 100644
+--- a/crates/centaur-codemode/src/server.rs
++++ b/crates/centaur-codemode/src/server.rs
+@@ -536,9 +536,12 @@ export async function wait(args: { ms: number }, ctx: Ctx): Promise<{ waited: nu
+                     status: *status,
+                     error: None,
+                     ms: 1,
++                    contacted_urls: vec!["https://example.invalid/path".to_owned()],
++                    redirect_unknown: false,
+                 })
+                 .collect(),
+             files: Vec::new(),
++            unfinished: false,
+         }
+     }
+ 
+diff --git a/crates/centaur-console-db/sql/effective_credentials.sql b/crates/centaur-console-db/sql/effective_credentials.sql
+index b161464c..79c3c747 100644
+--- a/crates/centaur-console-db/sql/effective_credentials.sql
++++ b/crates/centaur-console-db/sql/effective_credentials.sql
+@@ -46,7 +46,20 @@ WITH candidate_grants AS (
+ -- the owner's own direct grant. Keep in step with
+ -- `reconciliation::connection_owner_for`.
+ effective_grants AS (
+-    SELECT g.* FROM candidate_grants g
++    SELECT
++        g.*,
++        (
++            primary_p.kind <> 'user'
++            AND $3::bigint IS NULL
++            AND oa.owner_only IS NOT TRUE
++            AND ($2::bigint IS NULL OR g.principal_id IS DISTINCT FROM $2)
++            AND (
++                COALESCE(grant_role.foreign_id = ANY($4::text[]), false)
++                OR (g.role_id IS NULL AND g.principal_id = $1 AND primary_p.kind = 'slack_channel')
++            )
++        ) AS shared_scope
++    FROM candidate_grants g
++    LEFT JOIN roles grant_role ON grant_role.id = g.role_id
+     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
+     LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id
+     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
+@@ -85,7 +98,8 @@ credential_refs AS (
+         ref.kind,
+         ref.credential_id,
+         g.tier AS effective_tier,
+-        g.priority AS effective_priority
++        g.priority AS effective_priority,
++        bool_and(g.shared_scope) OVER (PARTITION BY ref.kind, ref.credential_id) AS shared_scope
+     FROM effective_grants AS g
+     CROSS JOIN LATERAL (
+         VALUES
+@@ -205,6 +219,7 @@ SELECT
+     c.credential_id,
+     c.effective_tier,
+     c.effective_priority,
++    c.shared_scope,
+     c.credential,
+     COALESCE(s.sources, '[]'::jsonb) AS sources,
+     COALESCE(r.rules, '[]'::jsonb) AS rules
+diff --git a/crates/centaur-console-db/src/credentials.rs b/crates/centaur-console-db/src/credentials.rs
+index 0b9097f4..c63afa5f 100644
+--- a/crates/centaur-console-db/src/credentials.rs
++++ b/crates/centaur-console-db/src/credentials.rs
+@@ -1,14 +1,20 @@
++use std::collections::BTreeSet;
++
+ use serde::de::DeserializeOwned;
+ use serde_json::Value;
+ use sqlx::{PgPool, Row};
+ 
+ use crate::{
+     Error, Result,
+-    models::{Credential, CredentialData, CredentialKind},
++    models::{Credential, CredentialData, CredentialKind, RequestRule},
+ };
+ 
+ const CREDENTIALS_SQL: &str = include_str!("../sql/effective_credentials.sql");
+ 
++/// Default Console role foreign IDs whose credentials count as shared
++/// (multiplayer) for trace scope classification.
++pub const DEFAULT_SHARED_TRACE_ROLES: &[&str] = &["general", "infra"];
++
+ /// The Slack channels a principal may upload to, download from, and read the
+ /// history of, through direct permissions and its roles' permissions.
+ #[derive(Debug, Default, PartialEq, Eq)]
+@@ -34,6 +40,7 @@ pub async fn load_credentials(
+         .bind(principal_id)
+         .bind(requester_id)
+         .bind(fallback_principal_id)
++        .bind(DEFAULT_SHARED_TRACE_ROLES)
+         .fetch_all(pool)
+         .await?;
+     rows.into_iter()
+@@ -57,6 +64,71 @@ pub async fn load_credentials(
+         .collect()
+ }
+ 
++/// Normalized lowercase hosts covered by credentials on this turn outside
++/// `shared_roles` (e.g. a requester's personal OAuth app, a privileged role
++/// outside `shared_roles`, or a personal `user` principal).
++/// Returns `["*"]` when any non-shared credential is a personal principal,
++/// fallback DM, Postgres DSN, or lacks an explicit host rule (fail closed).
++pub async fn private_credential_hosts(
++    pool: &PgPool,
++    principal_id: i64,
++    fallback_principal_id: Option<i64>,
++    requester_id: Option<i64>,
++    shared_roles: &[String],
++) -> Result<Vec<String>> {
++    let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
++    if fallback_principal_id.is_some() {
++        return Ok(vec!["*".to_owned()]);
++    }
++    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = $1")
++        .bind(principal_id)
++        .fetch_optional(pool)
++        .await?;
++    if !matches!(kind.as_deref(), Some(k) if k != "user") {
++        return Ok(vec!["*".to_owned()]);
++    }
++    let rows = sqlx::query(CREDENTIALS_SQL)
++        .bind(principal_id)
++        .bind(requester_id)
++        .bind(fallback_principal_id)
++        .bind(shared_roles)
++        .fetch_all(pool)
++        .await?;
++    let mut hosts = BTreeSet::new();
++    for row in rows {
++        let shared: bool = row.try_get("shared_scope")?;
++        if shared {
++            continue;
++        }
++        let id: i64 = row.try_get("credential_id")?;
++        let kind_name: String = row.try_get("kind")?;
++        let kind = CredentialKind::parse(&kind_name).ok_or_else(|| {
++            Error::InvalidData(format!("credential {id} has unknown kind {kind_name:?}"))
++        })?;
++        if kind == CredentialKind::PgDsn {
++            return Ok(vec!["*".to_owned()]);
++        }
++        let rules: Vec<RequestRule> = deserialize_json(id, "rules", row.try_get("rules")?)?;
++        if rules.is_empty() {
++            return Ok(vec!["*".to_owned()]);
++        }
++        for rule in rules {
++            match rule
++                .host
++                .as_deref()
++                .map(str::trim)
++                .filter(|h| !h.is_empty())
++            {
++                Some(host) if host != "*" => {
++                    hosts.insert(host.to_ascii_lowercase());
++                }
++                _ => return Ok(vec!["*".to_owned()]),
++            }
++        }
++    }
++    Ok(hosts.into_iter().collect())
++}
++
+ pub async fn slack_channels(
+     pool: &PgPool,
+     principal_id: i64,
+diff --git a/crates/centaur-console-db/src/lib.rs b/crates/centaur-console-db/src/lib.rs
+index a2b0e8c7..e9007872 100644
+--- a/crates/centaur-console-db/src/lib.rs
++++ b/crates/centaur-console-db/src/lib.rs
+@@ -41,7 +41,9 @@ pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
+ pub use config::{
+     REDACTED, SecretValues, Subject, account_grants, approved_account_config, build_config,
+ };
+-pub use credentials::{SlackChannels, slack_channels};
++pub use credentials::{
++    DEFAULT_SHARED_TRACE_ROLES, SlackChannels, private_credential_hosts, slack_channels,
++};
+ pub use error::{Error, Result};
+ pub use errors::FieldErrors;
+ pub use migrations::{migrate, rails_versions};
+diff --git a/crates/centaur-console-db/tests/private_credential_hosts.rs b/crates/centaur-console-db/tests/private_credential_hosts.rs
+new file mode 100644
+index 00000000..4cdcc971
+--- /dev/null
++++ b/crates/centaur-console-db/tests/private_credential_hosts.rs
+@@ -0,0 +1,220 @@
++//! DB-backed tests for `private_credential_hosts`: shared trace roles with and
++//! without a requester, configurable shared roles (Business vs. Compliance),
++//! direct grants on non-Slack principals, and personal requester OAuth apps.
++
++use centaur_console_db::private_credential_hosts;
++use sqlx::PgPool;
++
++mod common;
++
++use common::database;
++
++async fn insert_user(pool: &PgPool, email: &str) -> i64 {
++    sqlx::query_scalar(
++        "INSERT INTO users (email, status, created_at, updated_at) \
++         VALUES ($1, 'active', now(), now()) RETURNING id",
++    )
++    .bind(email)
++    .fetch_one(pool)
++    .await
++    .unwrap()
++}
++
++async fn insert_principal(
++    pool: &PgPool,
++    foreign_id: Option<&str>,
++    name: &str,
++    kind: &str,
++    console_user_id: Option<i64>,
++    by: i64,
++) -> i64 {
++    sqlx::query_scalar(
++        "INSERT INTO principals (foreign_id, name, kind, console_user_id, labels, created_by_id, \
++             created_at, updated_at) \
++         VALUES ($1, $2, $3, $4, '{}', $5, now(), now()) RETURNING id",
++    )
++    .bind(foreign_id)
++    .bind(name)
++    .bind(kind)
++    .bind(console_user_id)
++    .bind(by)
++    .fetch_one(pool)
++    .await
++    .unwrap()
++}
++
++async fn insert_role(pool: &PgPool, foreign_id: &str, by: i64) -> i64 {
++    sqlx::query_scalar(
++        "INSERT INTO roles (foreign_id, name, labels, created_by_id, created_at, updated_at) \
++         VALUES ($1, $1, '{}', $2, now(), now()) RETURNING id",
++    )
++    .bind(foreign_id)
++    .bind(by)
++    .fetch_one(pool)
++    .await
++    .unwrap()
++}
++
++async fn assign_role(pool: &PgPool, principal_id: i64, role_id: i64) {
++    sqlx::query(
++        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
++         VALUES ($1, $2, now(), now())",
++    )
++    .bind(principal_id)
++    .bind(role_id)
++    .execute(pool)
++    .await
++    .unwrap();
++}
++
++async fn insert_static_secret(pool: &PgPool, name: &str, host: &str, by: i64) -> i64 {
++    let secret_id: i64 = sqlx::query_scalar(
++        "INSERT INTO static_secrets (name, foreign_id, labels, created_by_id, \
++             created_at, updated_at) \
++         VALUES ($1, $1, '{}', $2, now(), now()) RETURNING id",
++    )
++    .bind(name)
++    .bind(by)
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO request_rules (static_secret_id, host, position, created_at, updated_at) \
++         VALUES ($1, $2, 0, now(), now())",
++    )
++    .bind(secret_id)
++    .bind(host)
++    .execute(pool)
++    .await
++    .unwrap();
++    secret_id
++}
++
++async fn grant_static_secret(
++    pool: &PgPool,
++    principal_id: Option<i64>,
++    role_id: Option<i64>,
++    static_secret_id: i64,
++    by: i64,
++) {
++    sqlx::query(
++        "INSERT INTO grants (principal_id, role_id, static_secret_id, priority, created_by_id, \
++             created_at, updated_at) \
++         VALUES ($1, $2, $3, 100, $4, now(), now())",
++    )
++    .bind(principal_id)
++    .bind(role_id)
++    .bind(static_secret_id)
++    .bind(by)
++    .execute(pool)
++    .await
++    .unwrap();
++}
++
++#[tokio::test]
++async fn private_credential_hosts_respects_shared_roles_no_requester_and_direct_grants() {
++    let Some(pool) = database().await else {
++        return;
++    };
++    let u = format!("{:016x}", rand::random::<u64>());
++    let admin = insert_user(&pool, &format!("admin-{u}@example.test")).await;
++    let role_general_name = format!("general-{u}");
++    let role_infra_name = format!("infra-{u}");
++    let role_comp_name = format!("compliance-{u}");
++
++    let role_general = insert_role(&pool, &role_general_name, admin).await;
++    let role_infra = insert_role(&pool, &role_infra_name, admin).await;
++    let role_comp = insert_role(&pool, &role_comp_name, admin).await;
++
++    let sec_general =
++        insert_static_secret(&pool, &format!("sec-gen-{u}"), "api.linear.app", admin).await;
++    let sec_infra =
++        insert_static_secret(&pool, &format!("sec-inf-{u}"), "api.github.com", admin).await;
++    let sec_comp =
++        insert_static_secret(&pool, &format!("sec-cmp-{u}"), "api.persona.test", admin).await;
++    let sec_direct = insert_static_secret(
++        &pool,
++        &format!("sec-dir-{u}"),
++        "private.workflow.test",
++        admin,
++    )
++    .await;
++
++    grant_static_secret(&pool, None, Some(role_general), sec_general, admin).await;
++    grant_static_secret(&pool, None, Some(role_infra), sec_infra, admin).await;
++    grant_static_secret(&pool, None, Some(role_comp), sec_comp, admin).await;
++
++    // Workflow principal with general + infra + compliance + a direct grant.
++    let wf_fid = format!("wf-{u}");
++    let workflow = insert_principal(&pool, Some(&wf_fid), &wf_fid, "workflow", None, admin).await;
++    assign_role(&pool, workflow, role_general).await;
++    assign_role(&pool, workflow, role_infra).await;
++    assign_role(&pool, workflow, role_comp).await;
++    grant_static_secret(&pool, Some(workflow), None, sec_direct, admin).await;
++
++    // Slack channel principal with general + infra + direct channel grant.
++    let ch_fid = format!("ch-{u}");
++    let channel =
++        insert_principal(&pool, Some(&ch_fid), &ch_fid, "slack_channel", None, admin).await;
++    assign_role(&pool, channel, role_general).await;
++    assign_role(&pool, channel, role_infra).await;
++    grant_static_secret(&pool, Some(channel), None, sec_direct, admin).await;
++
++    let requester_user = insert_user(&pool, &format!("req-{u}@example.test")).await;
++    let requester = insert_principal(
++        &pool,
++        None,
++        &format!("user-{u}"),
++        "user",
++        Some(requester_user),
++        admin,
++    )
++    .await;
++
++    let business_roles = vec![role_general_name.clone(), role_infra_name.clone()];
++    let compliance_roles = vec![
++        role_general_name.clone(),
++        role_infra_name.clone(),
++        role_comp_name.clone(),
++    ];
++
++    // 1. Without a requester, general + infra MUST count as shared on both workflow and slack_channel.
++    //    On workflow, the direct grant must NOT fail with NULL decode — only its host + compliance are private.
++    let wf_business_no_req = private_credential_hosts(&pool, workflow, None, None, &business_roles)
++        .await
++        .unwrap();
++    assert_eq!(
++        wf_business_no_req,
++        vec!["api.persona.test", "private.workflow.test"]
++    );
++
++    // 2. With Compliance deployment shared roles, compliance becomes shared while direct workflow grant stays private.
++    let wf_compliance_no_req =
++        private_credential_hosts(&pool, workflow, None, None, &compliance_roles)
++            .await
++            .unwrap();
++    assert_eq!(wf_compliance_no_req, vec!["private.workflow.test"]);
++
++    // 3. On slack_channel with NO requester, general + infra + direct channel grant are all shared.
++    let ch_no_req = private_credential_hosts(&pool, channel, None, None, &business_roles)
++        .await
++        .unwrap();
++    assert!(ch_no_req.is_empty(), "expected empty, got {ch_no_req:?}");
++
++    // 4. On slack_channel WITH a requester (no personal apps), still empty (general + infra shared).
++    let ch_with_req =
++        private_credential_hosts(&pool, channel, None, Some(requester), &business_roles)
++            .await
++            .unwrap();
++    assert!(
++        ch_with_req.is_empty(),
++        "expected empty, got {ch_with_req:?}"
++    );
++
++    // 5. On a user principal, always fail closed to ["*"].
++    let user_hosts =
++        private_credential_hosts(&pool, requester, None, Some(requester), &business_roles)
++            .await
++            .unwrap();
++    assert_eq!(user_hosts, vec!["*"]);
++}
+diff --git a/crates/centaur-iron-control/src/client.rs b/crates/centaur-iron-control/src/client.rs
+index 0f7edae2..aba766f3 100644
+--- a/crates/centaur-iron-control/src/client.rs
++++ b/crates/centaur-iron-control/src/client.rs
+@@ -54,12 +54,26 @@ const USER_KIND: &str = "user";
+ #[derive(Clone, Debug)]
+ pub struct IronControlClient {
+     pool: PgPool,
++    shared_trace_roles: Vec<String>,
+ }
+ 
+ impl IronControlClient {
+     /// A client writing through `pool`, a writable Console database pool.
+     pub fn new(pool: PgPool) -> Self {
+-        Self { pool }
++        Self {
++            pool,
++            shared_trace_roles: centaur_console_db::DEFAULT_SHARED_TRACE_ROLES
++                .iter()
++                .map(|role| (*role).to_owned())
++                .collect(),
++        }
++    }
++
++    /// Override which Console role foreign IDs count as shared (multiplayer)
++    /// for trace scope classification.
++    pub fn with_shared_trace_roles(mut self, roles: Vec<String>) -> Self {
++        self.shared_trace_roles = roles;
++        self
+     }
+ 
+     async fn operator_id(&self) -> Result<i64> {
+@@ -128,6 +142,44 @@ impl IronControlClient {
+         principal_from_db(row)
+     }
+ 
++    /// Hosts covered by credentials on this turn outside the configured shared trace roles.
++    pub async fn private_credential_hosts(
++        &self,
++        principal: &str,
++        fallback_principal: Option<&str>,
++        requester: Option<&str>,
++    ) -> Result<Vec<String>> {
++        let primary = find_principal_ident(&self.pool, principal)
++            .await?
++            .ok_or_else(|| not_found("principal", principal))?;
++        let fallback_id = match fallback_principal {
++            Some(ident) => Some(
++                find_principal_ident(&self.pool, ident)
++                    .await?
++                    .ok_or_else(|| not_found("principal", ident))?
++                    .id,
++            ),
++            None => None,
++        };
++        let requester_id = match requester {
++            Some(ident) => Some(
++                find_principal_ident(&self.pool, ident)
++                    .await?
++                    .ok_or_else(|| not_found("principal", ident))?
++                    .id,
++            ),
++            None => None,
++        };
++        Ok(centaur_console_db::private_credential_hosts(
++            &self.pool,
++            primary.id,
++            fallback_id,
++            requester_id,
++            &self.shared_trace_roles,
++        )
++        .await?)
++    }
++
+     /// Look up an existing principal by natural identity (`(slack_team_id,
+     /// slack_user_id)`, `foreign_id`, or—when `allow_email_match` is true—an
+     /// unlinked home-team Console user principal). Never creates it.
+diff --git a/crates/centaur-iron-control/src/session.rs b/crates/centaur-iron-control/src/session.rs
+index dbf188f6..30195b84 100644
+--- a/crates/centaur-iron-control/src/session.rs
++++ b/crates/centaur-iron-control/src/session.rs
+@@ -181,6 +181,17 @@ impl SessionRegistrar {
+         self.client.get_principal(principal).await
+     }
+ 
++    pub async fn private_credential_hosts(
++        &self,
++        principal: &str,
++        fallback_principal: Option<&str>,
++        requester: Option<&str>,
++    ) -> Result<Vec<String>> {
++        self.client
++            .private_credential_hosts(principal, fallback_principal, requester)
++            .await
++    }
++
+     /// Fold an existing principal's labels under the freshly derived ones so
+     /// labels an operator or the console added survive re-registration.
+     /// Returns the existing record when one was found.
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 76a213bd..e7ca96ff 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -144,6 +144,17 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
+     ) -> Result<Option<Principal>, IronControlError>;
+ 
+     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
++
++    /// Hosts covered by non-`general`/`infra` or requester credentials on this
++    /// turn. Default returns `None` (fail closed for mocks without Console DB).
++    async fn private_credential_hosts(
++        &self,
++        _principal: &str,
++        _fallback_principal: Option<&str>,
++        _requester: Option<&str>,
++    ) -> Result<Option<Vec<String>>, IronControlError> {
++        Ok(None)
++    }
+ }
+ 
+ #[async_trait::async_trait]
+@@ -169,6 +180,17 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
+     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+         SessionRegistrar::get_principal(self, principal).await
+     }
++
++    async fn private_credential_hosts(
++        &self,
++        principal: &str,
++        fallback_principal: Option<&str>,
++        requester: Option<&str>,
++    ) -> Result<Option<Vec<String>>, IronControlError> {
++        SessionRegistrar::private_credential_hosts(self, principal, fallback_principal, requester)
++            .await
++            .map(Some)
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+@@ -3176,6 +3198,7 @@ impl SessionRuntime {
+             policy.tool_filter().clone(),
+             as_of,
+         )
++        .await
+     }
+ 
+     /// Mint a Code Mode turn token using an already-resolved requester principal.
+@@ -3225,10 +3248,11 @@ impl SessionRuntime {
+             user_input::refresh_policy(policy.tool_filter(), original),
+             session.as_of.as_deref(),
+         )
++        .await
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+-    fn sign_brain_tool_token(
++    async fn sign_brain_tool_token(
+         &self,
+         thread_key: &ThreadKey,
+         principal: &str,
+@@ -3239,6 +3263,24 @@ impl SessionRuntime {
+         as_of: Option<&str>,
+     ) -> Option<(String, TurnGrant)> {
+         let signer = self.codemode_token_signer.as_ref()?;
++        let private_hosts = match self
++            .iron_control
++            .private_credential_hosts(principal, fallback_principal, requester.as_deref())
++            .await
++        {
++            Ok(hosts) => hosts,
++            Err(error) => {
++                warn!(
++                    component = COMPONENT_SESSION_RUNTIME,
++                    event = "session_brain_private_hosts_failed",
++                    thread_key = %thread_key,
++                    principal_id = principal,
++                    %error,
++                    "resolving private credential hosts failed; failing closed on trace scope"
++                );
++                None
++            }
++        };
+         let grant = TurnGrant {
+             principal: principal.to_owned(),
+             fallback_principal: fallback_principal.map(ToOwned::to_owned),
+@@ -3248,7 +3290,7 @@ impl SessionRuntime {
+             tools,
+             as_of: as_of.map(ToOwned::to_owned),
+         };
+-        match signer.sign(&grant, unix_now_secs()) {
++        match signer.sign_with_private_hosts(&grant, private_hosts, unix_now_secs()) {
+             Ok((token, _)) => Some((token, grant)),
+             Err(error) => {
+                 warn!(
+@@ -3485,7 +3527,39 @@ impl SessionRuntime {
+                 .then(|| self.brain_hands_token(thread_key, session, id).ok_or(()))
+                 .transpose()
+         };
+-        let for_running = |grant: &TurnGrant| {
++        let running_private_hosts = match self
++            .iron_control
++            .private_credential_hosts(
++                &tool_grant.principal,
++                tool_grant.fallback_principal.as_deref(),
++                tool_grant.requester.as_deref(),
++            )
++            .await
++        {
++            Ok(hosts) => hosts,
++            Err(error) => {
++                warn!(
++                    component = COMPONENT_SESSION_RUNTIME,
++                    event = "session_brain_steer_private_hosts_failed",
++                    thread_key = %thread_key,
++                    principal_id = %tool_grant.principal,
++                    %error,
++                    "resolving private credential hosts for renewed token failed; failing closed on trace scope"
++                );
++                None
++            }
++        };
++        let for_running_tool = |grant: &TurnGrant, private_hosts: Option<Vec<String>>| {
++            let grant = TurnGrant {
++                execution_id: running_id.to_owned(),
++                ..grant.clone()
++            };
++            signer
++                .sign_with_private_hosts(&grant, private_hosts, unix_now_secs())
++                .map(|(token, _)| token)
++                .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
++        };
++        let for_running_bot = |grant: &TurnGrant| {
+             let grant = TurnGrant {
+                 execution_id: running_id.to_owned(),
+                 ..grant.clone()
+@@ -3497,8 +3571,8 @@ impl SessionRuntime {
+         };
+         let running = json!({
+             "execution_id": running_id,
+-            "tool_token": for_running(&tool_grant)?,
+-            "bot_tool_token": bot.as_ref().map(|(_, grant)| for_running(grant)).transpose()?,
++            "tool_token": for_running_tool(&tool_grant, running_private_hosts)?,
++            "bot_tool_token": bot.as_ref().map(|(_, grant)| for_running_bot(grant)).transpose()?,
+             "hands_token": hands_token(running_id)?,
+         });
+         Ok(BrainSteerTokens {

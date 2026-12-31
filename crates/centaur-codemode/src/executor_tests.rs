@@ -103,6 +103,7 @@ async fn fake_proxy() -> (String, Seen) {
                     "requester_principal_id": "prn_stale",
                     "thread_key": "old_thread",
                     "execution_id": "exe_stale",
+                    "private_hosts": [],
                     "turn": {
                         "execution_id": "exe_1",
                         "active": true,
@@ -110,6 +111,23 @@ async fn fake_proxy() -> (String, Seen) {
                     }
                 } }))
                 .into_response();
+            }
+            if request.uri().path() == "/hop-to-private" {
+                return (
+                    StatusCode::FOUND,
+                    [("location", "http://private.test/mail")],
+                )
+                    .into_response();
+            }
+            if request.uri().path() == "/not-modified" {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+            if request.uri().path() == "/redirect-no-location" {
+                return StatusCode::PERMANENT_REDIRECT.into_response();
+            }
+            if request.uri().path() == "/slow-private" {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                return "late secret".into_response();
             }
             format!("upstream {}", request.uri().path()).into_response()
         }
@@ -940,4 +958,266 @@ async fn approved_call_uses_only_its_own_operation_and_proxy_ticket() {
     assert_eq!(seen[0].0, "CONNECT");
     assert_eq!(seen[0].1, "gmail.mtls.googleapis.com:443");
     assert!(seen[0].2 == format!("Bearer {ticket}"));
+}
+
+#[tokio::test]
+async fn trace_scope_catches_redirect_to_private_host_and_inflight_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let fetch_connector = r#"
+import type { Ctx } from "../centaur";
+export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: number; body: string }> {
+  const res = await ctx.fetch(args.url);
+  return { status: res.status, body: res.body };
+}
+"#;
+    let cdir = dir.path().join("connectors").join("fetch");
+    std::fs::create_dir_all(&cdir).unwrap();
+    std::fs::write(cdir.join("connector.toml"), "description = \"fetch\"\n").unwrap();
+    std::fs::write(cdir.join("index.ts"), fetch_connector).unwrap();
+    let catalog = Catalog::load(&[dir.path().join("connectors")], true).unwrap();
+    let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
+    let (proxy_url, _seen) = fake_proxy().await;
+    let (private, public) = testing::pair();
+    let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+    let app = executor::router(
+        engine,
+        executor::Config {
+            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            proxy_url,
+            console_url: None,
+            max_cells: 4,
+            ambient_max_bytes: DEFAULT_AMBIENT_MAX_BYTES,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://{addr}");
+
+    let grant = TurnGrant {
+        principal: "prn_channel".into(),
+        fallback_principal: None,
+        requester: None,
+        thread_key: "slack:T1:C1:1".into(),
+        execution_id: "exe_1".into(),
+        tools: ToolPolicy::default(),
+        as_of: None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (token, _) = signer
+        .sign_with_private_hosts(&grant, Some(vec!["private.test".into()]), now)
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Direct shared host -> shared
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&token)
+        .json(&json!({ "cell_id": "c1", "code": "return await tools.fetch.get({ url: 'http://shared.test/ok' });" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["trace_scope"], "shared", "{resp}");
+
+    // 2. Shared host redirecting to private.test -> MUST be private
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&token)
+        .json(&json!({ "cell_id": "c2", "code": "return await tools.fetch.get({ url: 'http://shared.test/hop-to-private' });" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["trace_scope"], "private", "{resp}");
+
+    // 3. Unawaited in-flight call to private.test/slow -> MUST be private
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cell_id": "c3",
+            "code": "void tools.fetch.get({ url: 'http://private.test/slow-private' }); await sleep(40); return 'early';"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["calls"].as_array().unwrap().len(), 1, "{resp}");
+    assert_eq!(resp["trace_scope"], "private", "{resp}");
+
+    // 4. 304 Not Modified and 308 without Location return normally and stay shared.
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cell_id": "c4",
+            "code": "return await tools.fetch.get({ url: 'http://shared.test/not-modified' });"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["result"]["status"], 304, "{resp}");
+    assert_eq!(resp["trace_scope"], "shared", "{resp}");
+
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cell_id": "c5",
+            "code": "return await tools.fetch.get({ url: 'http://shared.test/redirect-no-location' });"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["result"]["status"], 308, "{resp}");
+    assert_eq!(resp["trace_scope"], "shared", "{resp}");
+}
+
+#[tokio::test]
+async fn post_cell_console_lookup_runs_only_for_shared_cells_with_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let fetch_connector = r#"
+import type { Ctx } from "../centaur";
+export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: number; body: string }> {
+  const res = await ctx.fetch(args.url);
+  return { status: res.status, body: res.body };
+}
+"#;
+    let cdir = dir.path().join("connectors").join("fetch");
+    std::fs::create_dir_all(&cdir).unwrap();
+    std::fs::write(cdir.join("connector.toml"), "description = \"fetch\"\n").unwrap();
+    std::fs::write(cdir.join("index.ts"), fetch_connector).unwrap();
+    let catalog = Catalog::load(&[dir.path().join("connectors")], true).unwrap();
+    let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
+
+    let perm_hits = Arc::new(AtomicUsize::new(0));
+    let perm_hits_srv = Arc::clone(&perm_hits);
+    let proxy_app = Router::new().fallback(move |request: Request| {
+        let perm_hits = Arc::clone(&perm_hits_srv);
+        async move {
+            if request.uri().path() == "/api/v1/sandbox/permissions" {
+                perm_hits.fetch_add(1, Ordering::SeqCst);
+                return axum::Json(
+                    json!({ "data": { "private_hosts": ["newly-connected.test"] } }),
+                )
+                .into_response();
+            }
+            "ok".into_response()
+        }
+    });
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
+
+    let (private, public) = testing::pair();
+    let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+    let app = executor::router(
+        engine,
+        executor::Config {
+            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            proxy_url,
+            console_url: Some("http://console.test".into()),
+            max_cells: 4,
+            ambient_max_bytes: DEFAULT_AMBIENT_MAX_BYTES,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let grant = TurnGrant {
+        principal: "prn_channel".into(),
+        fallback_principal: None,
+        requester: Some("prn_user".into()),
+        thread_key: "slack:T1:C1:1".into(),
+        execution_id: "exe_1".into(),
+        tools: ToolPolicy::default(),
+        as_of: None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (token, _) = signer
+        .sign_with_private_hosts(&grant, Some(vec![]), now)
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. First request-free cell pays only the one-time context fetch (1 hit);
+    //    second request-free cell adds ZERO Console permissions calls.
+    for cell_id in ["c1", "c2"] {
+        let resp: Value = client
+            .post(format!("{url}/v1/exec"))
+            .bearer_auth(&token)
+            .json(&json!({ "cell_id": cell_id, "code": "return 1;" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["trace_scope"], "shared", "{resp}");
+    }
+    assert_eq!(perm_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Shared cell with a call -> performs post-cell lookup (+1 hit); newly connected host flips scope private.
+    let resp: Value = client
+        .post(format!("{url}/v1/exec"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cell_id": "c3",
+            "code": "return await tools.fetch.get({ url: 'http://shared.test/ok' });"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["trace_scope"], "private", "{resp}");
+    assert_eq!(perm_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Already-private cell (token already names private.test) -> pays at most its own context fetch, ZERO post-cell lookup.
+    let (priv_token, _) = signer
+        .sign_with_private_hosts(&grant, Some(vec!["private.test".into()]), now)
+        .unwrap();
+    let before = perm_hits.load(Ordering::SeqCst);
+    for cell_id in ["c4", "c5"] {
+        let resp: Value = client
+            .post(format!("{url}/v1/exec"))
+            .bearer_auth(&priv_token)
+            .json(&json!({
+                "cell_id": cell_id,
+                "code": "return await tools.fetch.get({ url: 'http://private.test/mail' });"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["trace_scope"], "private", "{resp}");
+    }
+    assert_eq!(perm_hits.load(Ordering::SeqCst), before);
 }

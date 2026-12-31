@@ -144,6 +144,17 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
     ) -> Result<Option<Principal>, IronControlError>;
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
+
+    /// Hosts covered by non-`general`/`infra` or requester credentials on this
+    /// turn. Default returns `None` (fail closed for mocks without Console DB).
+    async fn private_credential_hosts(
+        &self,
+        _principal: &str,
+        _fallback_principal: Option<&str>,
+        _requester: Option<&str>,
+    ) -> Result<Option<Vec<String>>, IronControlError> {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -168,6 +179,17 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
         SessionRegistrar::get_principal(self, principal).await
+    }
+
+    async fn private_credential_hosts(
+        &self,
+        principal: &str,
+        fallback_principal: Option<&str>,
+        requester: Option<&str>,
+    ) -> Result<Option<Vec<String>>, IronControlError> {
+        SessionRegistrar::private_credential_hosts(self, principal, fallback_principal, requester)
+            .await
+            .map(Some)
     }
 }
 
@@ -593,6 +615,16 @@ pub enum SteeringStatus {
     DeliveryUnknown,
 }
 
+/// Why a steer did not join the running turn, when the sender can be told.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteeringReason {
+    /// The turn ended first, so `execution_id` is the message's own turn.
+    MissedTurn,
+    /// The turn can use access that is not the sender's.
+    PrivateTurn,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SteeringOutcome {
     pub status: SteeringStatus,
@@ -602,6 +634,8 @@ pub struct SteeringOutcome {
     /// client. Slack must not adopt the render.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started_by_api_client: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SteeringReason>,
 }
 
 #[derive(Clone, Debug)]
@@ -3129,9 +3163,8 @@ impl SessionRuntime {
     ///
     /// The token names the session's principal, the requesting user's
     /// principal (whose always-available OAuth credentials iron-proxy layers
-    /// on top), and the principal's tool filter. Steers do not mint one: a
-    /// steer folds into a turn that already has its own, and re-minting would
-    /// let a second user's credentials into someone else's turn.
+    /// on top), and the principal's tool filter. Steers mint their own in
+    /// [`Self::brain_steer_tokens`].
     async fn brain_tool_token(
         &self,
         thread_key: &ThreadKey,
@@ -3177,6 +3210,7 @@ impl SessionRuntime {
             policy.tool_filter().clone(),
             as_of,
         )
+        .await
     }
 
     /// Mint a Code Mode turn token using an already-resolved requester principal.
@@ -3226,10 +3260,11 @@ impl SessionRuntime {
             user_input::refresh_policy(policy.tool_filter(), original),
             session.as_of.as_deref(),
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sign_brain_tool_token(
+    async fn sign_brain_tool_token(
         &self,
         thread_key: &ThreadKey,
         principal: &str,
@@ -3240,6 +3275,24 @@ impl SessionRuntime {
         as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
+        let private_hosts = match self
+            .iron_control
+            .private_credential_hosts(principal, fallback_principal, requester.as_deref())
+            .await
+        {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_private_hosts_failed",
+                    thread_key = %thread_key,
+                    principal_id = principal,
+                    %error,
+                    "resolving private credential hosts failed; failing closed on trace scope"
+                );
+                None
+            }
+        };
         let grant = TurnGrant {
             principal: principal.to_owned(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
@@ -3249,7 +3302,7 @@ impl SessionRuntime {
             tools,
             as_of: as_of.map(ToOwned::to_owned),
         };
-        match signer.sign(&grant, unix_now_secs()) {
+        match signer.sign_with_private_hosts(&grant, private_hosts, unix_now_secs()) {
             Ok((token, _)) => Some((token, grant)),
             Err(error) => {
                 warn!(
@@ -3423,6 +3476,125 @@ impl SessionRuntime {
             .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
     }
 
+    /// The tokens a steer needs as a turn of its own, bound to its request id
+    /// and already-resolved requester, and the same access signed again for
+    /// `running_id`, the turn it is meant to join. `Err` means that some access
+    /// a new turn would get could not be minted. Without a signer or a session
+    /// principal no turn gets any, so the steer needs none.
+    async fn brain_steer_tokens(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        request_id: &str,
+        running_id: &str,
+        requester: Option<String>,
+        delegated: bool,
+    ) -> Result<BrainSteerTokens, ()> {
+        // A verified person's turn never runs without that person.
+        if delegated && requester.is_none() {
+            return Err(());
+        }
+        let has_principal = session
+            .iron_control_principal
+            .as_deref()
+            .is_some_and(|principal| !principal.trim().is_empty());
+        let Some(signer) = self
+            .codemode_token_signer
+            .as_ref()
+            .filter(|_| has_principal)
+        else {
+            return Ok(BrainSteerTokens::default());
+        };
+        let resolved_bot = self
+            .brain_bot_config(thread_key, session)
+            .await
+            .map_err(|error| warn!(%thread_key, %error, "steer bot lookup failed"))?;
+        let fallback_principal =
+            brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
+        // From here on every token is one a new turn would get, so a missing one
+        // is a failure and never a reason to submit the steer with less.
+        let (tool, tool_grant) = self
+            .brain_tool_token_with_requester(
+                thread_key,
+                session,
+                request_id,
+                requester,
+                fallback_principal,
+                None,
+            )
+            .await
+            .ok_or(())?;
+        let as_of = session.as_of.as_deref();
+        let bot = match fallback_principal {
+            Some(bot) => Some(
+                self.brain_bot_tool_token(thread_key, bot, request_id, as_of, None)
+                    .await
+                    .ok_or(())?,
+            ),
+            None => None,
+        };
+        // Time-bounded sessions do not lease hands.
+        let hands_token = |id: &str| {
+            (self.hands_tokens && as_of.is_none())
+                .then(|| self.brain_hands_token(thread_key, session, id).ok_or(()))
+                .transpose()
+        };
+        let running_private_hosts = match self
+            .iron_control
+            .private_credential_hosts(
+                &tool_grant.principal,
+                tool_grant.fallback_principal.as_deref(),
+                tool_grant.requester.as_deref(),
+            )
+            .await
+        {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_steer_private_hosts_failed",
+                    thread_key = %thread_key,
+                    principal_id = %tool_grant.principal,
+                    %error,
+                    "resolving private credential hosts for renewed token failed; failing closed on trace scope"
+                );
+                None
+            }
+        };
+        let for_running_tool = |grant: &TurnGrant, private_hosts: Option<Vec<String>>| {
+            let grant = TurnGrant {
+                execution_id: running_id.to_owned(),
+                ..grant.clone()
+            };
+            signer
+                .sign_with_private_hosts(&grant, private_hosts, unix_now_secs())
+                .map(|(token, _)| token)
+                .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
+        };
+        let for_running_bot = |grant: &TurnGrant| {
+            let grant = TurnGrant {
+                execution_id: running_id.to_owned(),
+                ..grant.clone()
+            };
+            signer
+                .sign(&grant, unix_now_secs())
+                .map(|(token, _)| token)
+                .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
+        };
+        let running = json!({
+            "execution_id": running_id,
+            "tool_token": for_running_tool(&tool_grant, running_private_hosts)?,
+            "bot_tool_token": bot.as_ref().map(|(_, grant)| for_running_bot(grant)).transpose()?,
+            "hands_token": hands_token(running_id)?,
+        });
+        Ok(BrainSteerTokens {
+            tool: Some(tool),
+            bot: bot.map(|(token, _)| token),
+            hands: hands_token(request_id)?,
+            running: Some(running),
+        })
+    }
+
     /// Fold appended user messages into the thread's running brain turn.
     async fn submit_brain_steer<'a>(
         &self,
@@ -3448,6 +3620,7 @@ impl SessionRuntime {
                     status: SteeringStatus::NotDelivered,
                     execution_id: None,
                     started_by_api_client: false,
+                    reason: None,
                 };
             }
         };
@@ -3465,13 +3638,17 @@ impl SessionRuntime {
                 status: SteeringStatus::NoActiveExecution,
                 execution_id: None,
                 started_by_api_client: false,
+                reason: None,
             };
         };
+        let mut metadata = metadata.peekable();
+        let delegated = is_delegated(metadata.peek().copied());
         let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
             return SteeringOutcome {
                 status: SteeringStatus::NotDelivered,
                 execution_id: Some(active_request_id),
                 started_by_api_client,
+                reason: None,
             };
         };
         let input_lines = fold_brain_input_lines(input_lines);
@@ -3481,6 +3658,7 @@ impl SessionRuntime {
         };
         let trace = SessionTraceContext::for_execution(None, None, Some(&active_request_id));
         let mut execution_id = active_request_id;
+        let mut reason = None;
         for line in input_lines {
             let line = input_line_with_session_context(thread_key, &trace, &line);
             let mut input_line = match brain_input_line(&line) {
@@ -3497,6 +3675,7 @@ impl SessionRuntime {
                         status: SteeringStatus::NotDelivered,
                         execution_id: Some(execution_id),
                         started_by_api_client,
+                        reason: None,
                     };
                 }
             };
@@ -3518,19 +3697,49 @@ impl SessionRuntime {
             if let Some(id) = account_principal {
                 public.insert("account_approver".into(), json!({"principal": id}));
             }
-            // A steer folds into the running turn and uses its tokens. It
-            // mints none: a steer that becomes a turn of its own runs without
-            // Code Mode, so a hand would be no use to it.
+            // The running turn can end or restart before it reads the steer,
+            // which then runs as a turn of its own and needs its own tokens. If
+            // the steer does join it, that turn needs its access renewed.
+            let request_id = brain::new_request_id();
+            let Ok(tokens) = self
+                .brain_steer_tokens(
+                    thread_key,
+                    session,
+                    &request_id,
+                    &execution_id,
+                    requester.clone(),
+                    delegated,
+                )
+                .await
+            else {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_steer_tokens_failed",
+                    thread_key = %thread_key,
+                    execution_id = %execution_id,
+                    "could not mint the steer's own access; it was not submitted"
+                );
+                return SteeringOutcome {
+                    status: SteeringStatus::NotDelivered,
+                    execution_id: Some(execution_id),
+                    started_by_api_client,
+                    reason: None,
+                };
+            };
+            // The Brain takes these out before it stores or replays anything.
+            if let Some(running) = tokens.running {
+                public.insert("running_turn_tokens".into(), running);
+            }
             match brain
                 .submit_turn(
                     thread_key,
-                    &brain::new_request_id(),
+                    &request_id,
                     input_line,
                     true,
                     requester.as_deref(),
-                    None,
-                    None,
-                    None,
+                    tokens.tool.as_deref(),
+                    tokens.bot.as_deref(),
+                    tokens.hands.as_deref(),
                     None,
                     Some(&Value::Object(public)),
                     None,
@@ -3549,6 +3758,7 @@ impl SessionRuntime {
                         "brain queued a steer as a new turn"
                     );
                     execution_id = submitted.request_id;
+                    reason = Some(SteeringReason::MissedTurn);
                     started_by_api_client =
                         matches!(caller, Some(centaur_session_core::TurnCaller::ApiClient(_)));
                 }
@@ -3558,6 +3768,7 @@ impl SessionRuntime {
                             status: SteeringStatus::NoActiveExecution,
                             execution_id: None,
                             started_by_api_client: false,
+                            reason: None,
                         };
                     }
                     let status = if error.is_rejected() {
@@ -3577,6 +3788,7 @@ impl SessionRuntime {
                         status,
                         execution_id: Some(execution_id),
                         started_by_api_client,
+                        reason: error.private_turn().then_some(SteeringReason::PrivateTurn),
                     };
                 }
             }
@@ -3585,6 +3797,7 @@ impl SessionRuntime {
             status: SteeringStatus::Delivered,
             execution_id: Some(execution_id),
             started_by_api_client,
+            reason,
         }
     }
 
@@ -3764,6 +3977,7 @@ impl SessionRuntime {
                     status: SteeringStatus::NotDelivered,
                     execution_id: None,
                     started_by_api_client: false,
+                    reason: None,
                 });
             }
         }) else {
@@ -3778,6 +3992,7 @@ impl SessionRuntime {
                 status: SteeringStatus::NoActiveExecution,
                 execution_id: None,
                 started_by_api_client: false,
+                reason: None,
             });
         };
         let started_by_api_client = execution.metadata["api_client_id"].is_string();
@@ -3786,6 +4001,7 @@ impl SessionRuntime {
                 status,
                 execution_id: Some(execution_id.to_owned()),
                 started_by_api_client,
+                reason: None,
             })
         };
 
@@ -3876,6 +4092,7 @@ impl SessionRuntime {
             status: SteeringStatus::Delivered,
             execution_id: Some(execution.execution_id),
             started_by_api_client,
+            reason: None,
         })
     }
 
@@ -8259,6 +8476,16 @@ const SPEAKER_FIELDS: [&str; 4] = [
     "user_id",
 ];
 
+/// What a steer needs if it runs as a turn of its own.
+#[derive(Default)]
+struct BrainSteerTokens {
+    tool: Option<String>,
+    bot: Option<String>,
+    hands: Option<String>,
+    /// The same access for the turn the steer joins.
+    running: Option<Value>,
+}
+
 /// Whether an API client runs this turn for a verified person.
 fn is_delegated(metadata: Option<&Value>) -> bool {
     metadata.is_some_and(|metadata| {
@@ -10061,6 +10288,180 @@ mod tests {
         );
     }
 
+    /// The running turn can end or restart before it reads a steer, so each
+    /// steer carries tokens bound to its own request and its own requester.
+    #[tokio::test]
+    async fn nanocode_steer_carries_its_own_scoped_tokens() {
+        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        fake_brain.set_thread_status(json!({"running": "exe_running", "queued": []}));
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let (private, public) = testing::pair();
+        let runtime = nanocode_test_runtime(&brain)
+            .with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )))
+            .with_hands_tokens(true);
+        let thread_key = nanocode_test_thread_key();
+        let mut session = nanocode_test_session(&thread_key);
+        let steer = async |session: &Session, metadata: Value| {
+            runtime
+                .submit_brain_steer(
+                    &brain,
+                    &thread_key,
+                    session,
+                    vec![nanocode_steer_line(&thread_key)],
+                    std::iter::once(&metadata),
+                    None,
+                )
+                .await
+                .status
+        };
+        assert_eq!(steer(&session, json!({})).await, SteeringStatus::Delivered);
+        session.as_of = Some("2026-12-01T00:00:00Z".to_owned());
+        assert_eq!(steer(&session, json!({})).await, SteeringStatus::Delivered);
+
+        let turns = fake_brain.recorded_turns();
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        for (turn, as_of) in turns.iter().zip([None, session.as_of.as_deref()]) {
+            let claims = verifier
+                .verify(turn.body["tool_token"].as_str().expect("steer tool token"))
+                .unwrap();
+            assert_eq!(claims.sub, "prn_test");
+            assert_eq!(claims.thread_key, thread_key.as_str());
+            assert_eq!(turn.body["request_id"], claims.execution_id.as_str());
+            assert_eq!(json!(claims.requester), turn.body["requester"]);
+            assert_eq!(claims.as_of.as_deref(), as_of);
+            assert!(turn.body.get("bot_tool_token").is_none());
+            // The turn it joins is renewed with the same access under its own id.
+            let renewed = &turn.body["metadata"]["running_turn_tokens"];
+            assert_eq!(renewed["execution_id"], "exe_running");
+            let running = verifier
+                .verify(renewed["tool_token"].as_str().expect("renewed tool token"))
+                .unwrap();
+            assert_eq!(running.execution_id, "exe_running");
+            assert_eq!(
+                (running.sub, running.requester, running.as_of, running.tools),
+                (claims.sub, claims.requester, claims.as_of, claims.tools)
+            );
+            assert_eq!(renewed["hands_token"].is_string(), as_of.is_none());
+        }
+        let hands = TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+            .unwrap()
+            .verify(turns[0].body["hands_token"].as_str().expect("hands token"))
+            .unwrap();
+        assert_eq!(hands.sub, "prn_test");
+        assert_eq!(hands.requester, None);
+        assert_eq!(turns[0].body["request_id"], hands.execution_id.as_str());
+        assert!(
+            turns[1].body.get("hands_token").is_none(),
+            "a time-bounded session leases no hand"
+        );
+
+        // A verified person who cannot be resolved is never submitted.
+        let person = json!({
+            "api_client_id": "acl_a", "requester_principal_foreign_id": "console-user-1"
+        });
+        assert_eq!(steer(&session, person).await, SteeringStatus::NotDelivered);
+        assert_eq!(fake_brain.recorded_turns().len(), 2);
+    }
+
+    /// A named bot's DM turn also gets the bot's own token. A steer that cannot
+    /// get one is refused, not submitted with less than a new turn would have.
+    #[tokio::test]
+    async fn nanocode_steer_is_not_delivered_when_expected_access_cannot_be_minted() {
+        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
+
+        struct Bot;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for Bot {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn bot_config(&self, _: &str) -> Result<Option<BotBrainConfig>, String> {
+                Ok(Some(BotBrainConfig {
+                    principal_id: Some("prn_bot_ea".to_owned()),
+                    system_prompt: None,
+                    model: None,
+                    thinking_level: None,
+                }))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        fake_brain.set_thread_status(json!({"running": "exe_running", "queued": []}));
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
+        let session = nanocode_test_session(&thread_key);
+        let (private, public) = testing::pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        // The bot's policy cannot be read, then the user's, then neither fails.
+        for (unreadable, signed, expected) in [
+            (Some("prn_bot_ea"), true, SteeringStatus::NotDelivered),
+            (Some("prn_test"), true, SteeringStatus::NotDelivered),
+            (None, true, SteeringStatus::Delivered),
+            // No turn of this deployment gets tokens, so none is missing.
+            (Some("prn_bot_ea"), false, SteeringStatus::Delivered),
+        ] {
+            let pool =
+                sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
+                    .expect("create lazy pool");
+            let runtime = SessionRuntime::new(
+                PgSessionStore::new(pool),
+                SandboxRuntime::backend(
+                    Arc::new(crate::adoption_tests::MockBackend::new(
+                        SandboxStatus::Running,
+                        Vec::new(),
+                    )),
+                    SandboxSpec::new("test"),
+                ),
+                crate::adoption_tests::UnreadablePrincipal(unreadable),
+            )
+            .with_brain(Some(Arc::new(brain.clone())))
+            .with_codemode_token_signer(signed.then(|| Arc::clone(&signer)))
+            .with_hands_tokens(true)
+            .with_system_prompt_source(Some(Arc::new(Bot)));
+            let before = fake_brain.recorded_turns().len();
+            let outcome = runtime
+                .submit_brain_steer(
+                    &brain,
+                    &thread_key,
+                    &session,
+                    vec![nanocode_steer_line(&thread_key)],
+                    std::iter::once(&json!({})),
+                    None,
+                )
+                .await;
+            assert_eq!(outcome.status, expected, "{unreadable:?} {signed}");
+            let submitted = fake_brain.recorded_turns().len() - before;
+            assert_eq!(
+                submitted,
+                usize::from(expected == SteeringStatus::Delivered)
+            );
+        }
+
+        let turns = fake_brain.recorded_turns();
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        let bot = |token: &Value| verifier.verify(token.as_str().expect("bot token")).unwrap();
+        let own = bot(&turns[0].body["bot_tool_token"]);
+        let renewed = bot(&turns[0].body["metadata"]["running_turn_tokens"]["bot_tool_token"]);
+        assert_eq!(turns[0].body["request_id"], own.execution_id.as_str());
+        assert_eq!(renewed.execution_id, "exe_running");
+        assert_eq!(
+            (own.sub.as_str(), renewed.sub.as_str()),
+            ("prn_bot_ea", "prn_bot_ea")
+        );
+        assert!(turns[1].body.get("tool_token").is_none());
+        assert!(
+            turns[1].body["metadata"]
+                .get("running_turn_tokens")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn security_only_idle_conflicts_allow_a_new_turn() {
         let fake = crate::fake_brain::FakeBrain::start().await;
@@ -10068,14 +10469,27 @@ mod tests {
         let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let key = nanocode_test_thread_key();
-        for (reason, status) in [
+        let private = Some(SteeringReason::PrivateTurn);
+        for (reason, status, why) in [
             (
                 "steer requester differs from running turn",
                 SteeringStatus::NotDelivered,
+                private,
+            ),
+            (
+                "account turns require a separate input",
+                SteeringStatus::NotDelivered,
+                private,
+            ),
+            (
+                "steer has no access of its own",
+                SteeringStatus::NotDelivered,
+                None,
             ),
             (
                 "no running turn to steer",
                 SteeringStatus::NoActiveExecution,
+                None,
             ),
         ] {
             fake.reject_turns(409, json!({"error":reason}).to_string());
@@ -10089,7 +10503,7 @@ mod tests {
                     None,
                 )
                 .await;
-            assert_eq!(result.status, status);
+            assert_eq!((result.status, result.reason), (status, why));
             assert_eq!(
                 result.execution_id.is_none(),
                 status == SteeringStatus::NoActiveExecution
@@ -10160,6 +10574,7 @@ mod tests {
             .await;
         assert_eq!(outcome.status, SteeringStatus::Delivered);
         assert_eq!(outcome.execution_id.as_deref(), Some("exe_new_turn"));
+        assert_eq!(outcome.reason, Some(SteeringReason::MissedTurn));
     }
 
     fn nanocode_test_signer() -> Arc<centaur_codemode_protocol::token::TurnTokenSigner> {
@@ -12064,6 +12479,38 @@ mod adoption_tests {
         }
     }
 
+    /// Fails the lookup of one principal.
+    #[derive(Clone, Copy)]
+    pub(crate) struct UnreadablePrincipal(pub(crate) Option<&'static str>);
+
+    #[async_trait::async_trait]
+    impl SessionPrincipalRegistrar for UnreadablePrincipal {
+        async fn register_session(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Principal, IronControlError> {
+            Ok(test_principal("prn_test"))
+        }
+
+        async fn register_requester(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Option<Principal>, IronControlError> {
+            Ok(None)
+        }
+
+        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+            if self.0 == Some(principal) {
+                return UnreachablePolicyRegistrar.get_principal(principal).await;
+            }
+            Ok(test_principal(principal))
+        }
+    }
+
     #[async_trait::async_trait]
     impl SessionPrincipalRegistrar for AdmissionProbeRegistrar {
         async fn register_session(
@@ -13641,6 +14088,7 @@ mod adoption_tests {
                 status: SteeringStatus::NoActiveExecution,
                 execution_id: None,
                 started_by_api_client: false,
+                reason: None,
             })
         );
 
@@ -14725,6 +15173,7 @@ mod adoption_tests {
             status: SteeringStatus::NotDelivered,
             execution_id: Some(id.to_owned()),
             started_by_api_client: false,
+            reason: None,
         };
         // Neither author has a principal. Comparing only resolved ids would fold them together.
         let mixed = [grace.clone(), message("U98765432")];

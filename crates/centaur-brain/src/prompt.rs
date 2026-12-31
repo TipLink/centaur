@@ -23,15 +23,28 @@ pub fn base(hands: bool) -> String {
     capability_prompt(hands, Delivery::new("slack:C:1", None))
 }
 
+/// Continues the `[Subagents]` section, which ends the base prompt.
+const DELEGATION: &str = "
+|Subagents cannot see this conversation's images either. Give each one the exact specs, the look you want and the files it owns. Ask it to check its own work, and never tell it to skip testing.
+|For photos, artwork or raster backgrounds, tell subagents to use `centaur_generate_image` and inspect the result with `preview_image` when you have those tools, not to approximate the art in Canvas or SVG code. Leave their model unset, since other models cannot save generated images.";
+
+const HAND_DELEGATION: &str = "
+|Say in the task whether the hand is already checked out. Save any reference files and images you can to the hand first, and pass their paths.";
+
 fn capability_prompt(hands: bool, files: Delivery) -> String {
-    BASE.trim().replace(
+    let mut prompt = BASE.trim().replace(
         "{workspace}",
         if hands { HAND_WORKSPACE } else { NO_WORKSPACE },
     ).replace("{reply_files}", match files {
         Delivery::Automatic => "Attach charts, images and files with `centaur_execute` using `attach: [{path, alt}]`. Inspect images with `preview_image` in the same call when available. Each list replaces the previous draft, [] clears it, and omission preserves it. Delivery to this conversation is automatic on completion. Never upload the same reply manually to this thread.",
         Delivery::Manual => "Files are not delivered automatically from this run. When the task needs a file sent, upload it explicitly with a connector, in the same cell that creates or downloads it.",
         Delivery::Unavailable => "This conversation cannot receive file attachments. Answer inline with text or Markdown tables. Do not render files to send.",
-    })
+    });
+    prompt.push_str(DELEGATION);
+    if hands {
+        prompt.push_str(HAND_DELEGATION);
+    }
+    prompt
 }
 
 const SEPARATOR: &str = "\n\n---\n\n";
@@ -223,6 +236,17 @@ mod tests {
         let with = compose(None, true, None, false);
         assert!(with.contains(HAND_WORKSPACE) && with.contains("[Hands]"));
         assert!(!with.contains("{workspace}") && !with.contains(NO_WORKSPACE));
+    }
+
+    #[test]
+    fn delegation_guidance_continues_the_subagents_section() {
+        let last = BASE.trim().rfind("\n[").unwrap();
+        assert!(BASE.trim()[last..].starts_with("\n[Subagents]"));
+        for hands in [false, true] {
+            let prompt = base(hands);
+            assert!(prompt.contains(DELEGATION));
+            assert_eq!(prompt.contains(HAND_DELEGATION), hands);
+        }
     }
 
     #[test]

@@ -41,7 +41,9 @@ pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
 pub use config::{
     REDACTED, SecretValues, Subject, account_grants, approved_account_config, build_config,
 };
-pub use credentials::{SlackChannels, slack_channels};
+pub use credentials::{
+    DEFAULT_SHARED_TRACE_ROLES, SlackChannels, private_credential_hosts, slack_channels,
+};
 pub use error::{Error, Result};
 pub use errors::FieldErrors;
 pub use migrations::{migrate, rails_versions};
