@@ -1055,22 +1055,31 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
     .await;
     let other = insert_user(&pool, "admin@example.test", true).await;
     let owner = insert_user(&pool, "person@example.test", false).await;
-    let pid: i64 = sqlx::query_scalar(
-        "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
-        VALUES ('user',$1,$1,now(),now()) RETURNING id",
-    )
-    .bind(owner)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO user_identities(user_id,provider,subject,team_id,created_at,updated_at)
-       VALUES ($1,'slack','U12345','T12345',now(),now())",
-    )
-    .bind(owner)
-    .execute(&pool)
-    .await
-    .unwrap();
+    let colleague = insert_user(&pool, "colleague@example.test", false).await;
+    // `other` could connect Slack as well, but is not listed.
+    let mut principals = Vec::new();
+    for (user, member) in [(owner, "U12345"), (colleague, "U67890"), (other, "U24680")] {
+        principals.push(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
+                VALUES ('user',$1,$1,now(),now()) RETURNING id",
+            )
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        );
+        sqlx::query(
+            "INSERT INTO user_identities(user_id,provider,subject,team_id,created_at,updated_at)
+           VALUES ($1,'slack',$2,'T12345',now(),now())",
+        )
+        .bind(user)
+        .bind(member)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let pid = principals[0];
     let app_id = insert_app(
         &pool,
         "slack",
@@ -1093,9 +1102,15 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
         .with_console_session(config());
     let unconfigured = build_router_with_app_state(state.clone());
     let issuer = TestIssuer::new("test", Algorithm::ES256);
-    let router = build_router_with_app_state(state.with_user_assertions(
-        issuer.assertions_with_settings("test-client", &format!("test-client:{}", oid("prn", pid))),
-    ));
+    let router =
+        build_router_with_app_state(state.with_user_assertions(issuer.assertions_with_settings(
+            "test-client",
+            &format!(
+                "test-client:{},test-client:{}",
+                oid("prn", pid),
+                oid("prn", principals[1])
+            ),
+        )));
     let get = async |r: &Router, uid, path: &str| {
         send(r, request(Method::GET, path, &console_headers(uid), None)).await
     };
@@ -1194,6 +1209,16 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
                 .await
             };
             assert_eq!(connect(other, begin).await.status(), StatusCode::NOT_FOUND);
+            // Another listed person has a connection of their own, and never finishes somebody else's.
+            assert_eq!(
+                get(&router, colleague, start).await.status(),
+                StatusCode::FOUND
+            );
+            let begin = get(&router, owner, start).await;
+            assert_eq!(
+                connect(colleague, begin).await.status(),
+                StatusCode::BAD_REQUEST
+            );
             // App substitution and browser-session mix-ups are rejected before exchanging a code.
             let start_for_original = get(&router, owner, start).await;
             sqlx::query("update oauth_apps set client_id='other-client' where id=$1")
@@ -1276,6 +1301,12 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
             assert_eq!(accounts.len(), 1);
             assert_eq!(accounts[0]["history"], true);
             assert_eq!(accounts[0]["send"], true);
+            assert!(
+                account_grants(&pool, principals[1])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             let binding = accounts[0]["binding"].as_str().unwrap();
             let config = approved_account_config(&pool, SecretValues::Redacted, pid, binding)
                 .await

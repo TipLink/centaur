@@ -185,6 +185,44 @@ test('disabled, confirmed and ambiguous uploads never issue a duplicate completi
   expect(notices).toEqual(['I could not confirm the upload of a&lt;!here&gt;.txt. If it is missing here, ask me to send it again.'])
 })
 
+test('reply file uploads send alt_txt only for images and log sanitized failure reasons', async () => {
+  const tickets: string[] = []
+  const warnings: Array<{ message: string; fields?: Record<string, unknown> }> = []
+  const thread = 'slack:T1:C1:123.456'
+  const settings: SlackbotV2Options = {
+    ...options(async (input, init) => {
+      const path = new URL(String(input)).pathname
+      if (path.includes('/session/') && init?.method !== 'POST') return new Response('abc')
+      if (path.endsWith('files.getUploadURLExternal')) {
+        const body = String(init?.body)
+        tickets.push(body)
+        if (body.includes('fail.pdf')) return Response.json({ ok: false, error: 'alt_txt_not_allowed' })
+        return Response.json({ ok: true, file_id: 'F12345678', upload_url: 'https://files.slack.com/upload' })
+      }
+      if (path.endsWith('files.completeUploadExternal')) return Response.json({ ok: true, files: [{ id: 'F12345678' }] })
+      return Response.json({ ok: true })
+    }),
+    logger: {
+      debug() {}, info() {}, error() {},
+      warn(message: string, fields?: Record<string, unknown>) { warnings.push({ message, fields }) }
+    } as never
+  }
+  await deliverReplyFiles(settings, thread, [
+    { id: 'att_' + '1'.repeat(32), name: 'chart.png', mimetype: 'image/png', size: 3, alt: 'Revenue chart' },
+    { id: 'att_' + '2'.repeat(32), name: 'audit.pdf', mimetype: 'application/pdf', size: 3, alt: 'Audit PDF' },
+    { id: 'att_' + '3'.repeat(32), name: 'fail.pdf', mimetype: 'application/pdf', size: 3, alt: 'Fail PDF' }
+  ])
+  expect(tickets).toEqual([
+    'filename=chart.png&length=3&alt_txt=Revenue+chart',
+    'filename=audit.pdf&length=3',
+    'filename=fail.pdf&length=3'
+  ])
+  expect(warnings).toContainEqual({
+    message: 'slackbotv2_reply_file_unconfirmed',
+    fields: { file_id: 'att_' + '3'.repeat(32), reason: 'Invalid Slack upload ticket (alt_txt_not_allowed)' }
+  })
+})
+
 describe('scheduled task cancellation', () => {
   const payload: SlackbotV2BlockActionPayload = {
     type: 'block_actions', action_id: 'centaur.schedule.cancel', value: 'tsk_A123',

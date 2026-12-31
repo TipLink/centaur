@@ -91,7 +91,7 @@ pub(super) async fn eligible(
     Ok(binding(pool, app, user).await?.filter(|b| {
         state
             .user_assertions()
-            .sole_settings_owner(&oid("prn", b.principal))
+            .settings_owner(&oid("prn", b.principal))
     }))
 }
 

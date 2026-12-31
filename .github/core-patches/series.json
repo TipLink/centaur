@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "1a50a57d4371ae6e6120206eb57366275af03d3b",
+  "result_tree": "899133b62d964b411fd8792ac6dcd9f72cea3b70",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -567,6 +567,14 @@
     {
       "file": "0142-approved-gmail-group-replies-and-formatting.patch",
       "sha256": "63bdd3bf67b1128aa05f4b779196af6ee3b28ff49fde6d34c6a275e2b0e58985"
+    },
+    {
+      "file": "0143-slack-reply-files-alt-txt.patch",
+      "sha256": "b53c07f99d09e73895c4b09e2621278d33a102c282b28429ee6f173d7a3550aa"
+    },
+    {
+      "file": "0144-slack-connect-for-listed-people.patch",
+      "sha256": "a99d15a4b478fe57f9c4132115413ac288c9978234779e375b82c2fd2d204a73"
     }
   ]
 }
