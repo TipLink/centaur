@@ -3043,6 +3043,7 @@ struct PermissionsData<'a> {
     oauth_credentials: &'a [db::OauthCredentialPayload],
     connected_tools: &'a [String],
     permissions: &'a db::PermissionsPayload,
+    private_hosts: Vec<String>,
 }
 
 async fn sandbox_permissions_show(
@@ -3082,6 +3083,16 @@ async fn sandbox_permissions_show(
     } else {
         None
     };
+    let requester_id = context.requester(&pool).await?.map(|r| r.id);
+    let private_hosts = centaur_console_db::private_credential_hosts(
+        &pool,
+        record.id,
+        None,
+        requester_id,
+        state.shared_trace_roles(),
+    )
+    .await
+    .map_err(internal)?;
     let data = PermissionsData {
         turn,
         sandbox_id: &context.claims.sandbox_id,
@@ -3105,6 +3116,7 @@ async fn sandbox_permissions_show(
         oauth_credentials: &permissions.oauth_credentials,
         connected_tools: &permissions.connected_tools,
         permissions: &permissions.permissions,
+        private_hosts,
     };
     Ok(no_store(json_data(data)))
 }

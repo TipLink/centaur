@@ -60,7 +60,8 @@ const TRANSIENT_FAILURE: &str =
 /// The `[Hands]` section of a thread's instructions when hands are on.
 pub const INSTRUCTIONS: &str = r#"[Hands]
 |For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
-|Do not check out a hand for small JSON/CSV/table joins or math that JS can compute directly in `centaur_execute` (a hand is fine for large or fuzzy joins); for multi-line scripts on a hand, use a `<<'EOF'` heredoc with `String.raw` to avoid JS template-literal escaping errors.
+|Do not check out a hand for small JSON/CSV/table joins or math that JS can compute directly in `centaur_execute` (a hand is fine for large or fuzzy joins); for multi-line scripts on a hand, use a `<<'EOF'` heredoc with `String.raw` to avoid JS template-literal escaping errors. To create or replace a file, use `tools.hand.write_file` instead of a shell command.
+|Subagents share this hand. If your task says one is checked out, use `tools.hand` directly without checking out again.
 |Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
 |- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
@@ -68,6 +69,7 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
 |- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) for use in the same cell.
 |- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory into the hand's workspace (returns `{ path, bytes }`).
+|- `tools.hand.write_file({ hand_path, content })` creates or replaces a text file in the hand's workspace, including parent directories (returns `{ path, bytes }`, throws on failure). `content` is a plain JS string that no shell parses: use `String.raw` for code, or a quoted string if the file itself contains backticks or `${`.
 |Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
 |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
 |Environment: `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, python3-pil (no ImageMagick/convert), `ffmpeg`, and common headless libs are available. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
@@ -329,7 +331,7 @@ fn checkout_text(lease: &Lease) -> String {
         .map(|expires_at| format!(" (expires: {expires_at})"))
         .unwrap_or_default();
     format!(
-        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`, `pull_file`, `push_file`. `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, python3-pil (no ImageMagick/convert), `ffmpeg`, and common headless libs are available.",
+        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`, `pull_file`, `push_file`, `write_file`. `/home/agent/github` is a read-only `repoCache` (put temp files/venvs under `/home/agent/workspace`); `node`/`pnpm`, `python`/`python3`/`uv`, python3-pil (no ImageMagick/convert), `ffmpeg`, and common headless libs are available.",
         lease.hand_id
     )
 }
@@ -393,12 +395,17 @@ impl Tool for CheckoutTool {
                 let _slot = slot;
                 thread.checkout(&token).await
             });
-            Ok(match AbortOnDrop(task).await {
+            let out = match AbortOnDrop(task).await {
                 Ok(Ok(text)) => ToolOutput::text(text),
                 Ok(Err(message)) => ToolOutput::error(message),
                 Err(error) => {
                     ToolOutput::error(format!("Checking out a hand did not finish: {error}"))
                 }
+            };
+            Ok(if self.thread.log.has_private_call().await {
+                out.with_metadata(json!({ "trace_scope": "private" }))
+            } else {
+                out
             })
         })
     }
@@ -736,6 +743,10 @@ pub(crate) mod tests {
         );
         assert!(
             !INSTRUCTIONS.contains("same or later cells"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(
+            INSTRUCTIONS.contains("tools.hand.write_file({ hand_path, content })"),
             "{INSTRUCTIONS}"
         );
         assert!(

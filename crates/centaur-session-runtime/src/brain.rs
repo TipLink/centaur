@@ -66,6 +66,18 @@ pub enum BrainError {
 
 impl BrainError {
     pub(super) fn no_running_turn(&self) -> bool {
+        self.conflicts_with(&["no running turn to steer"])
+    }
+
+    /// The turn belongs to someone whose access the sender does not have.
+    pub(super) fn private_turn(&self) -> bool {
+        self.conflicts_with(&[
+            "account turns require a separate input",
+            "steer requester differs from running turn",
+        ])
+    }
+
+    fn conflicts_with(&self, reasons: &[&str]) -> bool {
         let Self::Status {
             status: reqwest::StatusCode::CONFLICT,
             body,
@@ -75,7 +87,7 @@ impl BrainError {
             return false;
         };
         serde_json::from_str::<Value>(body)
-            .is_ok_and(|body| body["error"] == "no running turn to steer")
+            .is_ok_and(|body| body["error"].as_str().is_some_and(|e| reasons.contains(&e)))
     }
 
     /// Whether the brain definitively rejected the request (or signing failed

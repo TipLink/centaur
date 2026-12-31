@@ -54,12 +54,26 @@ const USER_KIND: &str = "user";
 #[derive(Clone, Debug)]
 pub struct IronControlClient {
     pool: PgPool,
+    shared_trace_roles: Vec<String>,
 }
 
 impl IronControlClient {
     /// A client writing through `pool`, a writable Console database pool.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            shared_trace_roles: centaur_console_db::DEFAULT_SHARED_TRACE_ROLES
+                .iter()
+                .map(|role| (*role).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Override which Console role foreign IDs count as shared (multiplayer)
+    /// for trace scope classification.
+    pub fn with_shared_trace_roles(mut self, roles: Vec<String>) -> Self {
+        self.shared_trace_roles = roles;
+        self
     }
 
     async fn operator_id(&self) -> Result<i64> {
@@ -126,6 +140,44 @@ impl IronControlClient {
             .ok_or_else(|| not_found("principal", ident))?;
         (row.slack_user_id, row.slack_team_id) = row.slack_identity(&self.pool).await?;
         principal_from_db(row)
+    }
+
+    /// Hosts covered by credentials on this turn outside the configured shared trace roles.
+    pub async fn private_credential_hosts(
+        &self,
+        principal: &str,
+        fallback_principal: Option<&str>,
+        requester: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let primary = find_principal_ident(&self.pool, principal)
+            .await?
+            .ok_or_else(|| not_found("principal", principal))?;
+        let fallback_id = match fallback_principal {
+            Some(ident) => Some(
+                find_principal_ident(&self.pool, ident)
+                    .await?
+                    .ok_or_else(|| not_found("principal", ident))?
+                    .id,
+            ),
+            None => None,
+        };
+        let requester_id = match requester {
+            Some(ident) => Some(
+                find_principal_ident(&self.pool, ident)
+                    .await?
+                    .ok_or_else(|| not_found("principal", ident))?
+                    .id,
+            ),
+            None => None,
+        };
+        Ok(centaur_console_db::private_credential_hosts(
+            &self.pool,
+            primary.id,
+            fallback_id,
+            requester_id,
+            &self.shared_trace_roles,
+        )
+        .await?)
     }
 
     /// Look up an existing principal by natural identity (`(slack_team_id,

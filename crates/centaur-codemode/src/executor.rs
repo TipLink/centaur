@@ -367,7 +367,7 @@ async fn run_cell(
             tools: None,
             policy: Some(policy(&turn.claims)),
             trace,
-            egress: Some(egress),
+            egress: Some(egress.clone()),
             context: Some(context.to_string()),
             hand: if turn.claims.as_of.is_some() {
                 None
@@ -405,7 +405,132 @@ async fn run_cell(
         failed_calls = response.calls.iter().filter(|call| !call.ok).count(),
         "request"
     );
-    cell_reply(response, preview, attached)
+    let console_host = state
+        .console_url
+        .as_deref()
+        .and_then(|u| reqwest::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+    // Classify with the token's hosts first; only re-resolve private_hosts from
+    // Console when the cell made calls that look shared, so request-free or
+    // already-private cells avoid an extra Console round trip while mid-turn
+    // account connections still fail closed.
+    let initial_scope =
+        classify_trace_scope(&turn.claims, &response, console_host.as_deref(), None);
+    let trace_scope = if initial_scope == "shared"
+        && !response.calls.is_empty()
+        && turn.claims.requester.is_some()
+        && state.console_url.is_some()
+        && turn.claims.private_hosts.is_some()
+    {
+        let fresh_private_hosts = state.fetch_private_hosts(&egress).await;
+        classify_trace_scope(
+            &turn.claims,
+            &response,
+            console_host.as_deref(),
+            Some(&fresh_private_hosts),
+        )
+    } else {
+        initial_scope
+    };
+    cell_reply(response, preview, attached, trace_scope)
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return host == suffix
+            || (host.len() > suffix.len()
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.');
+    }
+    host == pattern
+}
+
+fn is_potentially_personal_tool(tool: &str) -> bool {
+    const PREFIXES: [&str; 15] = [
+        "gmail.",
+        "google_calendar.",
+        "google_contacts.",
+        "google_drive.",
+        "google_docs.",
+        "google_sheets.",
+        "google_slides.",
+        "fineas_gsuite.",
+        "fineas_compliance_",
+        "fineas_persona.",
+        "fineas_console.",
+        "fineas_schedules.",
+        "fineas_reminders.",
+        "fineas_work_items.",
+        "fineas_slack.request_private_reply",
+    ];
+    PREFIXES.iter().any(|prefix| tool.starts_with(prefix))
+}
+
+/// Authoritative trace scope for a finished Code Mode cell: `"shared"` only
+/// when the turn token explicitly lists `private_hosts` without `"*"`, the
+/// post-cell host re-check matches (when a requester is present), and no call
+/// touched a personal/requester connector, Console host, private host,
+/// unknown redirect chain, or remained unfinished/request-free with private
+/// hosts present.
+fn classify_trace_scope(
+    claims: &TurnClaims,
+    response: &crate::engine::ExecResponse,
+    console_host: Option<&str>,
+    fresh_private_hosts: Option<&Result<Vec<String>, String>>,
+) -> &'static str {
+    let Some(private_hosts) = claims.private_hosts.as_deref() else {
+        return "private";
+    };
+    if private_hosts.iter().any(|h| h.trim() == "*") {
+        return "private";
+    }
+    if let Some(fresh) = fresh_private_hosts {
+        match fresh {
+            Ok(hosts) if hosts.as_slice() == private_hosts => {}
+            _ => return "private",
+        }
+    }
+    for call in &response.calls {
+        if is_potentially_personal_tool(&call.tool) {
+            return "private";
+        }
+        if !private_hosts.is_empty() && (call.unfinished || call.requests.is_empty()) {
+            return "private";
+        }
+        for req in &call.requests {
+            if req.redirect_unknown {
+                return "private";
+            }
+            let urls: Vec<&str> = if req.contacted_urls.is_empty() {
+                vec![req.url.as_str()]
+            } else {
+                req.contacted_urls.iter().map(String::as_str).collect()
+            };
+            for raw_url in urls {
+                let Ok(url) = reqwest::Url::parse(raw_url) else {
+                    return "private";
+                };
+                let Some(host) = url.host_str() else {
+                    return "private";
+                };
+                let host = host.to_ascii_lowercase();
+                if console_host.is_some_and(|ch| host == ch) {
+                    return "private";
+                }
+                if private_hosts
+                    .iter()
+                    .any(|pattern| host_matches(&host, pattern))
+                {
+                    return "private";
+                }
+            }
+        }
+    }
+    "shared"
 }
 
 const TOO_LARGE: &str = "Reply attachments exceed the 24 MiB cell response budget.";
@@ -493,12 +618,14 @@ fn cell_reply(
     response: crate::engine::ExecResponse,
     preview: Option<String>,
     attached: Option<Result<Vec<AttachedFile>, String>>,
+    trace_scope: &'static str,
 ) -> Response {
     use axum::body::HttpBody;
     #[derive(serde::Serialize)]
     struct Reply {
         #[serde(flatten)]
         response: crate::engine::ExecResponse,
+        trace_scope: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -513,6 +640,7 @@ fn cell_reply(
     };
     let mut reply = Reply {
         response,
+        trace_scope,
         preview,
         attached,
         attach_error,
@@ -687,11 +815,58 @@ impl AppState {
                 "requester_principal_id",
                 "thread_key",
                 "execution_id",
+                "private_hosts",
             ] {
                 permissions.remove(key);
             }
         }
         Ok(data)
+    }
+
+    /// Uncached live lookup of `private_hosts` from Console's sandbox
+    /// permissions endpoint after a cell finishes.
+    async fn fetch_private_hosts(&self, egress: &Egress) -> Result<Vec<String>, String> {
+        let Some(console_url) = &self.console_url else {
+            return Err("Console is not configured".to_owned());
+        };
+        let response = egress
+            .http
+            .get(format!(
+                "{}{PERMISSIONS_PATH}",
+                console_url.trim_end_matches('/')
+            ))
+            .timeout(CONTEXT_TIMEOUT)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "Console private_hosts refresh failed: {}",
+                    error.without_url()
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Console private_hosts refresh returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("decoding Console permissions: {}", error.without_url()))?;
+        let data = permissions_data(&body)?;
+        let Some(list) = data.get("private_hosts").and_then(Value::as_array) else {
+            return Err("Console permissions omitted private_hosts".to_owned());
+        };
+        let mut hosts = Vec::with_capacity(list.len());
+        for item in list {
+            let Some(host) = item.as_str() else {
+                return Err("Console private_hosts contained a non-string entry".to_owned());
+            };
+            hosts.push(host.to_owned());
+        }
+        Ok(hosts)
     }
 }
 
@@ -780,7 +955,7 @@ mod preview_tests {
             alt: None,
             data_base64: "x".repeat(MAX_RESPONSE_BYTES),
         };
-        let reply = cell_reply(response, None, Some(Ok(vec![file])));
+        let reply = cell_reply(response, None, Some(Ok(vec![file])), "shared");
         let bytes = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
             .await
             .unwrap();
@@ -806,12 +981,229 @@ mod preview_tests {
         };
         // Each field fits its individual budget, but base64 expansion puts the reply over the wire limit.
         let preview = STANDARD.encode(vec![0; crate::files::MAX_REALM_READ_BYTES]);
-        let reply = cell_reply(result, Some(preview), None);
+        let reply = cell_reply(result, Some(preview), None, "shared");
         let body = axum::body::to_bytes(reply.into_body(), MAX_RESPONSE_BYTES)
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["result"]["receipt"], "sent once");
         assert!(value.get("preview").is_none());
+    }
+
+    #[test]
+    fn classify_trace_scope_fails_closed_and_separates_private_hosts() {
+        let claims = |private_hosts: Option<Vec<&str>>| TurnClaims {
+            iss: "centaur-api-server".into(),
+            aud: "centaur-codemode".into(),
+            sub: "prn_channel".into(),
+            fallback_principal: None,
+            requester: Some("prn_user".into()),
+            thread_key: "slack:C1:1".into(),
+            execution_id: "exe_1".into(),
+            tools: Policy::default(),
+            as_of: None,
+            private_hosts: private_hosts
+                .map(|hosts| hosts.into_iter().map(str::to_owned).collect()),
+            iat: 0,
+            exp: 600,
+        };
+        let resp_with = |tool: &str, urls: &[&str], unfinished: bool, redirect_unknown: bool| {
+            crate::engine::ExecResponse {
+                ok: true,
+                result: Some(json!({})),
+                error: None,
+                logs: vec![],
+                calls: vec![crate::engine::CallRecord {
+                    tool: tool.into(),
+                    ok: !unfinished,
+                    error: unfinished.then(|| "unfinished".into()),
+                    ms: 5,
+                    requests: urls
+                        .iter()
+                        .map(|u| crate::engine::RequestRecord {
+                            method: "GET".into(),
+                            url: (*u).into(),
+                            status: Some(200),
+                            error: None,
+                            ms: 5,
+                            contacted_urls: vec![(*u).into()],
+                            redirect_unknown,
+                        })
+                        .collect(),
+                    files: vec![],
+                    unfinished,
+                }],
+                ms: 5,
+            }
+        };
+        let resp = |tool: &str, urls: &[&str]| resp_with(tool, urls, false, false);
+        // Missing or wildcard private_hosts always fail closed.
+        assert_eq!(
+            classify_trace_scope(
+                &claims(None),
+                &resp("github.list", &["https://api.github.com/a"]),
+                None,
+                None,
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec!["*"])),
+                &resp("github.list", &["https://api.github.com/a"]),
+                None,
+                None,
+            ),
+            "private"
+        );
+        // Empty private_hosts proves shared-only turn for shared connectors.
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec![])),
+                &resp("github.list", &["https://api.github.com/a"]),
+                Some("console.internal"),
+                Some(&Ok(vec![])),
+            ),
+            "shared"
+        );
+        // Personal/requester-identity connectors and Console host are private EVEN when private_hosts is empty.
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec![])),
+                &resp("gmail.list_drafts", &["https://gmail.googleapis.com/v1"]),
+                Some("console.internal"),
+                Some(&Ok(vec![])),
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec![])),
+                &resp(
+                    "fineas_console.list_scheduled_tasks",
+                    &["https://console.internal/api/v1/sandbox/scheduled_tasks"]
+                ),
+                Some("console.internal"),
+                Some(&Ok(vec![])),
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec![])),
+                &resp(
+                    "fetch.get",
+                    &["https://console.internal/api/v1/sandbox/scheduled_tasks"]
+                ),
+                Some("console.internal"),
+                Some(&Ok(vec![])),
+            ),
+            "private"
+        );
+        // Mid-turn newly connected account changes fresh_private_hosts -> fails closed.
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec![])),
+                &resp("fetch.get", &["https://api.example.com/v1"]),
+                Some("console.internal"),
+                Some(&Ok(vec!["gmail.googleapis.com".into()])),
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec![])),
+                &resp("fetch.get", &["https://api.example.com/v1"]),
+                Some("console.internal"),
+                Some(&Err("refresh failed".into())),
+            ),
+            "private"
+        );
+        // Mixed Slack channel turn: shared call stays shared, private host flips private.
+        let mixed = claims(Some(vec!["gmail.mtls.googleapis.com"]));
+        assert_eq!(
+            classify_trace_scope(
+                &mixed,
+                &resp("github.list", &["https://api.github.com/a"]),
+                None,
+                None,
+            ),
+            "shared"
+        );
+        assert_eq!(
+            classify_trace_scope(
+                &mixed,
+                &resp(
+                    "fetch.get",
+                    &["https://gmail.mtls.googleapis.com/gmail/v1/users/me/drafts"]
+                ),
+                None,
+                None,
+            ),
+            "private"
+        );
+        // Redirect chain: shared hop redirecting to private host is private; unknown chain is private.
+        assert_eq!(
+            classify_trace_scope(
+                &mixed,
+                &resp(
+                    "fetch.get",
+                    &[
+                        "https://shared.example.com/hop",
+                        "https://gmail.mtls.googleapis.com/mail"
+                    ]
+                ),
+                None,
+                None,
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(
+                &mixed,
+                &resp_with(
+                    "fetch.get",
+                    &["https://shared.example.com/hop"],
+                    false,
+                    true
+                ),
+                None,
+                None,
+            ),
+            "private"
+        );
+        // Unfinished call or call with no recorded request is private when private_hosts is non-empty.
+        assert_eq!(
+            classify_trace_scope(
+                &mixed,
+                &resp_with("fetch.get", &["https://api.github.com/a"], true, false),
+                None,
+                None,
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(&mixed, &resp("custom.helper", &[]), None, None),
+            "private"
+        );
+        // Defense in depth: personal connector failing before any HTTP request is still private.
+        assert_eq!(
+            classify_trace_scope(&mixed, &resp("gmail.list_drafts", &[]), None, None),
+            "private"
+        );
+        // Wildcard suffix and unparseable URLs fail closed.
+        assert_eq!(
+            classify_trace_scope(
+                &claims(Some(vec!["*.googleapis.com"])),
+                &resp("fetch.get", &["https://gmail.mtls.googleapis.com/v1"]),
+                None,
+                None,
+            ),
+            "private"
+        );
+        assert_eq!(
+            classify_trace_scope(&mixed, &resp("fetch.get", &["not a url"]), None, None),
+            "private"
+        );
     }
 }

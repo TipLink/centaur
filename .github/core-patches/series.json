@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "899133b62d964b411fd8792ac6dcd9f72cea3b70",
+  "result_tree": "630633cecee4c28d6ed545c09de24e7cad2172ed",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -575,6 +575,22 @@
     {
       "file": "0144-slack-connect-for-listed-people.patch",
       "sha256": "a99d15a4b478fe57f9c4132115413ac288c9978234779e375b82c2fd2d204a73"
+    },
+    {
+      "file": "0145-steer-tokens-and-sse-idle-timeout.patch",
+      "sha256": "341b244ac3fc67f9b4a4eaf12b1f1406e7ac1248e02e13856052f33fc74dc505"
+    },
+    {
+      "file": "0146-authorized-tool-thinking-subagent-traces.patch",
+      "sha256": "76f47dab1897a937a203320dc3cbd8126cc5f6e70ccb320724166d558801bc97"
+    },
+    {
+      "file": "0148-subagent-concurrency-and-hand-write-file.patch",
+      "sha256": "dc2937c67d3f8185af0e4786955dd12a7394c1b0b16e0a7290275ce105a70b19"
+    },
+    {
+      "file": "0150-teammates-steer-shared-turns.patch",
+      "sha256": "2689525102331cadefa2a69737747f328ec72f3884c9168bcb8967b10dca94a0"
     }
   ]
 }

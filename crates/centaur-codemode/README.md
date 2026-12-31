@@ -114,7 +114,8 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   and returns the hand's `{success, output}`. `tools.hand.pull_file({hand_path, path})`
   and `tools.hand.push_file({path, hand_path})` stream files directly between
   the hand's `/files` endpoint and the cell's ephemeral `ctx.files` directory
-  without entering QuickJS. Without `hand`, `tools.hand` does not exist.
+  without entering QuickJS. `tools.hand.write_file({hand_path, content})` puts a
+  string from the cell at the same endpoint. Without `hand`, `tools.hand` does not exist.
 
 ## Packaging
 

@@ -67,8 +67,9 @@ pub(crate) enum RelayAction {
     Reset,
 }
 
-/// Public, displayable facts only. Never forward a model event, prompt,
-/// provider error, private draft, thinking, or raw tool output here.
+/// Weave and Swarm: displayable facts only. Never forward a model event, prompt,
+/// provider error, private draft, thinking, or raw tool output here. An Auto
+/// child adds scrubbed, bounded detail to its own steps in `subagent.rs`.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum DispatchStep {
@@ -551,9 +552,10 @@ impl Projector {
                 out.push("session.execution_cancelled", payload.to_string(), true);
             }
             _ => {
-                let error = body["error"]
-                    .as_str()
-                    .map_or_else(|| format!("turn ended as {status}"), str::to_owned);
+                let error = body["error"].as_str().map_or_else(
+                    || format!("turn ended as {status}"),
+                    crate::translate::scrub,
+                );
                 if let Some(running) = &mut running {
                     out.lines(running.turn.fail(&error, at_ms));
                 }
@@ -984,7 +986,7 @@ mod tests {
         );
         step(Some("exe_1"), json!({"type":"running"}));
         for update in [
-            json!({"type":"added","agent":{"id":6,"task":"private","role":"private"}}),
+            json!({"type":"added","agent":{"id":6,"task":"Read it","role":"reader","workspace":"private"}}),
             json!({"type":"event","id":6,"event":{"type":"tool.call","payload":{"text":"private"}}}),
             json!({"type":"message","message":{"body":"private"}}),
         ] {
@@ -1006,7 +1008,7 @@ mod tests {
         assert_eq!(
             card(step(
                 None,
-                json!({"source":"subagent","update":{"type":"completion","id":6,"revision":1,"status":{"state":"completed","output":"private"}}})
+                json!({"source":"subagent","update":{"type":"completion","id":6,"revision":1,"status":{"state":"completed","output":"Read."}}})
             )),
             want("exe_1", "subagent-1", "completed")
         );

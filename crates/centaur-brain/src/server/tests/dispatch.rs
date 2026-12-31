@@ -597,6 +597,41 @@ async fn partial_and_failed_dispatches_never_fabricate_a_judgment() {
     }
 }
 
+/// A team run has no root turn to join, so an ordinary message queues.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_message_during_a_team_run_is_not_submitted() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (brain, mut seen) = providers(Some(gate.clone()), &[]).await;
+    assert_eq!(send(&brain, "run", start("compare")).await.0, 200);
+    tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // The run holds nobody's access, so a linked person hears the same reason.
+    for (id, metadata) in [
+        ("note", json!({"api_client_id":"client"})),
+        (
+            "linked",
+            json!({"api_client_id":"client","account_approver":{"principal":"prn_grace"}}),
+        ),
+    ] {
+        let message = json!({
+            "request_id":id,"steer":true,"metadata":metadata,
+            "input_line":{"type":"user","message":{"content":[{"type":"text","text":"Avoid launch week"}]}}
+        });
+        let (status, body) = brain.submit_body(KEY, message).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "no running turn to steer");
+    }
+    gate.add_permits(32);
+    assert!(events(&brain, KEY, "run").await.contains("One synthesis"));
+    let sent = captured(&mut seen);
+    assert!(
+        sent.iter()
+            .all(|(_, body)| !body.to_string().contains("Avoid launch week"))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn dispatch_and_auto_share_only_visible_history_and_keep_the_ordinary_model() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));

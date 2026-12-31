@@ -89,19 +89,25 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         };
         plain("before").await;
         let owner = "prn_ada";
+        // Only here does the token say that nothing in the turn is private.
+        let shared = !slack && !sending;
         // A Slack channel's token names its speaker. A shared room's never does.
-        let sign = |requester: Option<&str>| {
+        let sign_for = |id: &str, requester: Option<&str>| {
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
                 fallback_principal: None,
                 requester: requester.map(str::to_owned),
                 thread_key: thread.into(),
-                execution_id: "exe_1".into(),
+                execution_id: id.into(),
                 tools: ToolPolicy::default(),
                 as_of: None,
             };
-            brain.signer.sign(&grant, now()).unwrap()
+            brain
+                .signer
+                .sign_with_private_hosts(&grant, shared.then(Vec::new), now())
+                .unwrap()
         };
+        let sign = |requester: Option<&str>| sign_for("exe_1", requester);
         let (token, claims) = sign(slack.then_some(owner));
         let valid = claims.exp;
         let mut metadata = json!({"account_approver":{"principal":owner,"expires_at":valid,
@@ -164,25 +170,53 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         .expect("pending approval during live turn");
         assert_eq!(seen.lock().unwrap().len(), prior);
         // While a decision is pending, only the turn's verified person can add
-        // to it. Their steer leaves the exact approval waiting.
+        // to it, unless the turn is shared. No steer decides or changes the
+        // exact approval, which still waits for its owner.
+        // Newer than the turn's own, so the turn takes it.
+        let renewed = {
+            let grant = TurnGrant {
+                principal: "prn_channel".into(),
+                fallback_principal: None,
+                requester: slack.then(|| owner.to_owned()),
+                thread_key: thread.into(),
+                execution_id: "exe_1".into(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            };
+            brain
+                .signer
+                .sign_with_private_hosts(&grant, shared.then(Vec::new), now() + 5)
+                .unwrap()
+                .0
+        };
+        let running = json!({"execution_id":"exe_1","tool_token":renewed});
         let steer = async |id: &str, approver: Value| {
+            let mut metadata = json!({"api_client_id":"acl_test","running_turn_tokens":running});
+            if !approver.is_null() {
+                metadata["account_approver"] = approver;
+            }
             brain
                 .submit_body(thread, json!({
-                    "request_id":id,"steer":true,
+                    "request_id":id,"steer":true,"tool_token":sign_for(id, None).0,
                     "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
-                    "metadata":{"api_client_id":"acl_test","account_approver":approver}
+                    "metadata":metadata
                 }))
                 .await
         };
-        for approver in [Value::Null, json!({"principal":"prn_other"})] {
-            assert_eq!(steer("steer-other", approver).await.0, 409);
+        for (id, approver) in [
+            ("steer-unlinked", Value::Null),
+            ("steer-other", json!({"principal":"prn_other"})),
+        ] {
+            let expected = if shared { 200 } else { 409 };
+            assert_eq!(steer(id, approver).await.0, expected);
         }
         let slack_steer = async |id: &str, requester: &str| {
             brain
                 .submit_body(thread, json!({
                     "request_id":id,"steer":true,"requester":requester,
+                    "tool_token":sign_for(id, Some(requester)).0,
                     "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
-                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1"}
+                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1","running_turn_tokens":running}
                 }))
                 .await
         };
@@ -194,6 +228,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
         };
         assert_eq!(status, 200, "{outcome}");
         assert_eq!(outcome["steered"], true);
+        // Only the token changed; the turn keeps its account binding.
+        let session = brain.sessions.resolve(thread).await.unwrap().session_id;
+        let (token, principal): (String, String) = sqlx::query_as(
+            "SELECT metadata::jsonb #>> '{tool_token,token}',
+                    metadata::jsonb #>> '{account_approver,principal}'
+             FROM nanocode.log_turns WHERE scope=$1 AND request_id='exe_1'",
+        )
+        .bind(session)
+        .fetch_one(brain.sessions.store.as_ref().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(
+            (token.as_str(), principal.as_str()),
+            (renewed.as_str(), owner)
+        );
         let (status, list) = request(json!({"viewer":owner})).await;
         assert_eq!(status, 200);
         let row = &list[0];

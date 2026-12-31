@@ -651,7 +651,7 @@ impl Journal {
     }
 }
 
-fn decode_jwt_claims(token: &str) -> Result<TurnClaims, String> {
+pub(crate) fn decode_jwt_claims(token: &str) -> Result<TurnClaims, String> {
     let mut parts = token.split('.');
     let (_header, Some(payload), Some(_sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())

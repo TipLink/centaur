@@ -841,6 +841,12 @@ apiRs:
   # incompatible with preapproved mode. Internal workflow/MCP sessions use
   # separate principal-provisioning paths.
   sessionPrincipalAdmission: automatic
+  # Console role foreign IDs whose credentials count as shared (multiplayer)
+  # for trace scope classification. Business uses general + infra; Compliance
+  # adds compliance.
+  sharedTraceRoles:
+    - general
+    - infra
   # Serve /mcp through Code Mode: a centaur-codemode sandbox per principal,
   # with api-rs forwarding catalog search/load and centaur_execute over HTTP.
   # A principal normally has one sandbox; with several api-rs replicas (or

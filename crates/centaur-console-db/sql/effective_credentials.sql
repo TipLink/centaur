@@ -46,7 +46,20 @@ WITH candidate_grants AS (
 -- the owner's own direct grant. Keep in step with
 -- `reconciliation::connection_owner_for`.
 effective_grants AS (
-    SELECT g.* FROM candidate_grants g
+    SELECT
+        g.*,
+        (
+            primary_p.kind <> 'user'
+            AND $3::bigint IS NULL
+            AND oa.owner_only IS NOT TRUE
+            AND ($2::bigint IS NULL OR g.principal_id IS DISTINCT FROM $2)
+            AND (
+                COALESCE(grant_role.foreign_id = ANY($4::text[]), false)
+                OR (g.role_id IS NULL AND g.principal_id = $1 AND primary_p.kind = 'slack_channel')
+            )
+        ) AS shared_scope
+    FROM candidate_grants g
+    LEFT JOIN roles grant_role ON grant_role.id = g.role_id
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
     LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id
     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
@@ -85,7 +98,8 @@ credential_refs AS (
         ref.kind,
         ref.credential_id,
         g.tier AS effective_tier,
-        g.priority AS effective_priority
+        g.priority AS effective_priority,
+        bool_and(g.shared_scope) OVER (PARTITION BY ref.kind, ref.credential_id) AS shared_scope
     FROM effective_grants AS g
     CROSS JOIN LATERAL (
         VALUES
@@ -205,6 +219,7 @@ SELECT
     c.credential_id,
     c.effective_tier,
     c.effective_priority,
+    c.shared_scope,
     c.credential,
     COALESCE(s.sources, '[]'::jsonb) AS sources,
     COALESCE(r.rules, '[]'::jsonb) AS rules

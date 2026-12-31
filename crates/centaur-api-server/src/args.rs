@@ -163,6 +163,10 @@ impl Args {
         self.hands.enabled
     }
 
+    pub(crate) fn shared_trace_roles(&self) -> Vec<String> {
+        self.sandbox.iron_control.shared_trace_roles()
+    }
+
     /// Build the hand pool and its hands-token verifier when hands are enabled.
     /// The verifier comes from api-rs's own token signing key and accepts only
     /// the `centaur-hands` audience, so a Code Mode turn token cannot lease a
@@ -863,6 +867,15 @@ struct IronControlArgs {
         value_parser = clap::value_parser!(u32).range(2..)
     )]
     console_database_max_connections: u32,
+    /// Console role foreign IDs whose credentials count as shared (multiplayer)
+    /// for trace scope classification. Business uses `general,infra`;
+    /// Compliance adds `compliance`.
+    #[arg(
+        long = "shared-trace-roles",
+        env = "CENTAUR_SHARED_TRACE_ROLES",
+        default_value = "general,infra"
+    )]
+    shared_trace_roles: String,
     /// The read-only Console database pool shared by every client built from
     /// these args.
     #[arg(skip)]
@@ -873,10 +886,21 @@ struct IronControlArgs {
 }
 
 impl IronControlArgs {
+    /// Console role foreign IDs configured as shared (multiplayer) trace roles.
+    pub(crate) fn shared_trace_roles(&self) -> Vec<String> {
+        self.shared_trace_roles
+            .split(',')
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
     /// The client api-rs registers its Console model with, on the writable
     /// Console pool.
     fn required_client(&self) -> Result<IronControlClient, ServerError> {
-        Ok(IronControlClient::new(self.console_write_db()?))
+        Ok(IronControlClient::new(self.console_write_db()?)
+            .with_shared_trace_roles(self.shared_trace_roles()))
     }
 
     /// The shared Console database pool. Call it within a Tokio runtime: the
@@ -5829,6 +5853,38 @@ mod tests {
             Some(HandRepoCacheSource::PersistentVolumeClaim(
                 "centaur-repo-cache".to_owned()
             ))
+        );
+    }
+
+    #[test]
+    fn shared_trace_roles_defaults_and_allows_empty_override() {
+        let default_args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+        assert_eq!(default_args.shared_trace_roles(), vec!["general", "infra"]);
+
+        let empty_args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--shared-trace-roles=",
+        ])
+        .unwrap();
+        assert!(empty_args.shared_trace_roles().is_empty());
+
+        let custom_args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--shared-trace-roles=general, compliance , ",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom_args.shared_trace_roles(),
+            vec!["general", "compliance"]
         );
     }
 }

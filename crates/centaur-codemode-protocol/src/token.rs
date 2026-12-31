@@ -134,6 +134,13 @@ pub struct TurnClaims {
     pub tools: ToolPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
+    /// Normalized lowercase hosts covered by credentials on this turn outside
+    /// the shared `general` + `infra` roles (e.g., a requester's personal OAuth
+    /// app, a non-general/infra role, or a personal user principal).
+    /// `None` = unknown (fail closed); `Some([])` = proven shared-only;
+    /// `Some(["*"])` = any call may carry private credentials (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_hosts: Option<Vec<String>>,
     pub iat: i64,
     pub exp: i64,
 }
@@ -231,9 +238,20 @@ impl TurnTokenSigner {
     }
 
     /// Mint a Code Mode turn token for `grant`, valid from `now` (unix
-    /// seconds) for [`TTL_SECS`].
+    /// seconds) for [`TTL_SECS`]. Leaves `private_hosts` unset (fail closed).
     pub fn sign(&self, grant: &TurnGrant, now: i64) -> Result<(String, TurnClaims), TokenError> {
         self.sign_for(grant, now, AUDIENCE)
+    }
+
+    /// Mint a Code Mode turn token carrying the turn's resolved `private_hosts`
+    /// classification for trace authorization.
+    pub fn sign_with_private_hosts(
+        &self,
+        grant: &TurnGrant,
+        private_hosts: Option<Vec<String>>,
+        now: i64,
+    ) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_for_with_private_hosts(grant, private_hosts, now, AUDIENCE)
     }
 
     /// Mint a token for `grant` with an explicit audience. The claims and TTL
@@ -241,6 +259,16 @@ impl TurnTokenSigner {
     pub fn sign_for(
         &self,
         grant: &TurnGrant,
+        now: i64,
+        audience: &str,
+    ) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_for_with_private_hosts(grant, None, now, audience)
+    }
+
+    pub fn sign_for_with_private_hosts(
+        &self,
+        grant: &TurnGrant,
+        private_hosts: Option<Vec<String>>,
         now: i64,
         audience: &str,
     ) -> Result<(String, TurnClaims), TokenError> {
@@ -254,6 +282,7 @@ impl TurnTokenSigner {
             execution_id: grant.execution_id.clone(),
             tools: grant.tools.clone(),
             as_of: grant.as_of.clone(),
+            private_hosts,
             iat: now,
             exp: now + TTL_SECS,
         };

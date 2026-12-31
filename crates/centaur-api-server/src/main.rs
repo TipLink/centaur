@@ -48,7 +48,8 @@ async fn main() -> Result<(), ServerError> {
     let mut app_state = AppState::unready(api_auth)
         .with_hands_enabled(args.hands_enabled())
         .with_user_assertions(UserAssertions::from_env().map_err(ServerError::Config)?)
-        .with_session_admission(SessionAdmission::from_env().map_err(ServerError::Config)?);
+        .with_session_admission(SessionAdmission::from_env().map_err(ServerError::Config)?)
+        .with_shared_trace_roles(args.shared_trace_roles());
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }

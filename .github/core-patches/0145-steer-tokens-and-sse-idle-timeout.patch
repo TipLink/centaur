@@ -1,0 +1,2081 @@
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index a3f41c50..28a6afe5 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -285,7 +285,7 @@ async fn submit(
+     State(state): State<AppState>,
+     Path(thread_key): Path<String>,
+     headers: HeaderMap,
+-    Json(request): Json<SubmitRequest>,
++    Json(mut request): Json<SubmitRequest>,
+ ) -> Response {
+     if request.request_id.trim().is_empty() {
+         return error(StatusCode::BAD_REQUEST, "request_id is required");
+@@ -325,6 +325,39 @@ async fn submit(
+     } else {
+         verified_hands_token(&state, &thread_key, request.hands_token.as_deref())
+     };
++    // A new turn runs without a token that does not verify. A steer is refused,
++    // because it would silently lose access if it had to run on its own.
++    let dropped = [
++        (&request.tool_token, tool_token.is_none()),
++        (&request.bot_tool_token, bot_tool_token.is_none()),
++        (&request.hands_token, hands_token.is_none()),
++    ]
++    .into_iter()
++    .any(|(raw, missing)| missing && raw.as_deref().is_some_and(|raw| !raw.trim().is_empty()));
++    if request.steer && dropped {
++        return error(StatusCode::CONFLICT, "steer token is not valid");
++    }
++    // Taken out of the metadata here, so nothing stores or replays them.
++    let running_tokens = request
++        .metadata
++        .as_mut()
++        .and_then(Value::as_object_mut)
++        .and_then(|metadata| metadata.remove("running_turn_tokens"))
++        .filter(|_| request.steer)
++        .and_then(|tokens| {
++            serde_json::from_value::<RunningTurnTokens>(tokens)
++                .map_err(|failure| failure.to_string())
++                .and_then(|running| {
++                    let tokens = [
++                        running.tool_token.as_deref(),
++                        running.bot_tool_token.as_deref(),
++                        running.hands_token.as_deref(),
++                    ];
++                    verify_refreshed_tokens(&state, &thread_key, &running.execution_id, tokens)
++                })
++                .map_err(|failure| warn!(thread_key, %failure, "ignoring a steer's renewed tokens"))
++                .ok()
++        });
+     // The thread's first non-steer turn pins its ambient catalog and custom
+     // system prompt for life.
+     let pin = (!request.steer).then_some((
+@@ -345,6 +378,7 @@ async fn submit(
+         tool_token: tool_token.map(Box::new),
+         bot_tool_token: bot_tool_token.map(Box::new),
+         hands_token,
++        running_tokens: running_tokens.map(Box::new),
+         metadata: request.metadata,
+         requester_user_id: request
+             .requester_user_id
+@@ -487,31 +521,31 @@ fn verified_refreshed_hands_token(
+     Ok(Some((hands_token, claims)))
+ }
+ 
++/// The access a steer brings for the turn it joins.
++#[derive(Deserialize)]
++struct RunningTurnTokens {
++    execution_id: String,
++    tool_token: Option<String>,
++    bot_tool_token: Option<String>,
++    hands_token: Option<String>,
++}
++
+ fn verify_refreshed_tokens(
+     state: &AppState,
+     thread_key: &str,
+-    answer: &crate::user_input::Answer,
++    execution_id: &str,
++    [tool_token, bot_tool_token, hands_token]: [Option<&str>; 3],
+ ) -> Result<crate::user_input::RefreshedTokens, String> {
+-    let tool_token = verified_refreshed_token(
+-        state,
+-        "Code Mode",
+-        thread_key,
+-        &answer.execution_id,
+-        answer.tool_token.as_deref(),
+-    )?;
++    let tool_token =
++        verified_refreshed_token(state, "Code Mode", thread_key, execution_id, tool_token)?;
+     let bot_tool_token = verified_refreshed_token(
+         state,
+         "bot Code Mode",
+         thread_key,
+-        &answer.execution_id,
+-        answer.bot_tool_token.as_deref(),
+-    )?;
+-    let hands_token = verified_refreshed_hands_token(
+-        state,
+-        thread_key,
+-        &answer.execution_id,
+-        answer.hands_token.as_deref(),
++        execution_id,
++        bot_tool_token,
+     )?;
++    let hands_token = verified_refreshed_hands_token(state, thread_key, execution_id, hands_token)?;
+     if tool_token
+         .as_ref()
+         .is_some_and(|(token, _)| token.as_of.is_some())
+@@ -695,7 +729,13 @@ async fn answer_question(
+     let Ok(Json(answer)) = body else {
+         return error(StatusCode::BAD_REQUEST, "invalid answer");
+     };
+-    let refreshed_tokens = verify_refreshed_tokens(&state, &key, &answer).map(Box::new);
++    let tokens = [
++        answer.tool_token.as_deref(),
++        answer.bot_tool_token.as_deref(),
++        answer.hands_token.as_deref(),
++    ];
++    let refreshed_tokens =
++        verify_refreshed_tokens(&state, &key, &answer.execution_id, tokens).map(Box::new);
+     questions(
+         state,
+         key,
+@@ -956,6 +996,9 @@ pub(crate) mod tests {
+         HANDS_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
+     };
+ 
++    /// Long enough for a busy machine, short enough to wait out.
++    const STALL_LIMIT: Duration = Duration::from_secs(3);
++
+     struct Brain {
+         url: String,
+         signer: TurnTokenSigner,
+@@ -1019,8 +1062,12 @@ pub(crate) mod tests {
+                 default_model: "luna".into(),
+                 thinking: "low".into(),
+                 codex_fast_models: Vec::new(),
+-                openai: worker::openai_client(Some(model_url), worker::CodexAuthMode::ApiKey)
+-                    .unwrap(),
++                openai: worker::openai_client_with(
++                    Some(model_url),
++                    worker::CodexAuthMode::ApiKey,
++                    STALL_LIMIT,
++                )
++                .unwrap(),
+                 anthropic_base_url: Some(model_url.into()),
+                 anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                 gemini_base_url: Some(model_url.into()),
+@@ -1577,6 +1624,507 @@ pub(crate) mod tests {
+         );
+     }
+ 
++    /// A steer the running turn never reads runs on its own with its own
++    /// access, whether the turn restarted first or ended first.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn an_unread_steer_runs_with_its_own_token() {
++        use crate::codemode::tests::{Seen, serve};
++        for (steer_id, steered) in [("exe_steer", true), ("exe_late_steer", false)] {
++            let seen = Seen::default();
++            let cell = json!({"ok": true, "result": 1, "logs": []});
++            let executor = serve(vec![("/v1/exec", 200, cell)], &seen).await;
++            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++            // Cutting the first response restarts the running turn.
++            let cut: fn(usize) -> bool = if steered { |n| n == 1 } else { |_| false };
++            let (url, bodies) = scripted_model(Some(gate.clone()), cut).await;
++            let brain = brain_with(&url, &executor, None).await;
++            let thread = "slack:T:C:1";
++            let sign = |id: &str| {
++                let grant = TurnGrant {
++                    principal: "prn_channel".into(),
++                    fallback_principal: None,
++                    requester: Some("prn_ada".into()),
++                    thread_key: thread.into(),
++                    execution_id: id.into(),
++                    tools: ToolPolicy::default(),
++                    as_of: None,
++                };
++                brain.signer.sign(&grant, now()).unwrap().0
++            };
++            let (first, second) = (sign("exe_1"), sign(steer_id));
++            let turn = |id: &str, steer: bool, token: Option<&str>| {
++                json!({
++                    "request_id": id, "steer": steer, "tool_token": token,
++                    "requester": "prn_ada",
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
++                })
++            };
++            let submit = brain.submit_body(thread, turn("exe_1", false, Some(&first)));
++            assert_eq!(submit.await.0, 200);
++            tokio::time::timeout(Duration::from_secs(30), async {
++                while bodies.lock().unwrap().is_empty() {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++            })
++            .await
++            .expect("the first turn reaches the model");
++
++            let bare = brain.submit_body(thread, turn(steer_id, true, None));
++            assert_eq!(bare.await.0, 409, "a steer without access is never queued");
++            let steer = brain.submit_body(thread, turn(steer_id, true, Some(&second)));
++            let (status, body) = if steered {
++                let outcome = steer.await;
++                gate.add_permits(10);
++                outcome
++            } else {
++                let release = async {
++                    let queued = async || -> bool {
++                        let status: Value = brain
++                            .client
++                            .get(format!("{}/v1/threads/{thread}", brain.url))
++                            .header(AUTHORIZATION, brain.auth_header(thread))
++                            .send()
++                            .await
++                            .unwrap()
++                            .json()
++                            .await
++                            .unwrap();
++                        status["queued"] == json!([steer_id])
++                    };
++                    while !queued().await {
++                        tokio::time::sleep(Duration::from_millis(20)).await;
++                    }
++                    gate.add_permits(10);
++                };
++                tokio::time::timeout(Duration::from_secs(30), async {
++                    tokio::join!(steer, release).0
++                })
++                .await
++                .expect("the steer is answered")
++            };
++            assert_eq!(status, 200, "{body}");
++            assert_eq!(body["steered"], steered, "{body}");
++            for execution in ["exe_1", steer_id] {
++                let stream = events(&brain, thread, execution).await;
++                assert!(stream.contains("The answer is 42."), "{stream}");
++            }
++            let seen = seen.lock().unwrap();
++            let tokens = seen.iter().map(|entry| entry.1.clone()).collect::<Vec<_>>();
++            assert_eq!(
++                tokens,
++                [format!("Bearer {first}"), format!("Bearer {second}")],
++                "{steer_id}: each turn used its own token"
++            );
++        }
++    }
++
++    /// One Responses stream that ends with `item`, or breaks off before it.
++    fn sse_item(item: &Value, cut: bool) -> impl axum::response::IntoResponse + use<> {
++        let response = |status: &str, output: Value| {
++            json!({
++                "id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output,
++                "usage": {"input_tokens": 0, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0,
++                    "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0}
++            })
++        };
++        let events = [
++            json!({"type": "response.created", "response": response("in_progress", json!([]))}),
++            json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
++            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
++            json!({"type": "response.completed", "response": response("completed", json!([item]))}),
++        ];
++        let stream = events
++            .iter()
++            .take(if cut { 2 } else { 4 })
++            .map(|event| format!("data: {event}\n\n"))
++            .collect::<String>();
++        ([("content-type", "text/event-stream")], stream)
++    }
++
++    /// A model that works with a hand: it checks one out, runs a cell on it and
++    /// answers. If a result was lost or the cell found no hand, it checks out
++    /// again. Its first response waits for `gate`, and breaks off if `restart`
++    /// is set. The first response after `reopen`'s checkout always breaks off.
++    /// Each break reopens the session.
++    async fn hand_model(
++        gate: std::sync::Arc<tokio::sync::Semaphore>,
++        restart: bool,
++        reopen: &'static str,
++    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
++        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
++        let requests = std::sync::Arc::new(AtomicUsize::new(0));
++        let count = std::sync::Arc::clone(&requests);
++        let reopened = std::sync::Arc::new(AtomicBool::new(false));
++        let responses = async move |Json(body): Json<Value>| {
++            let first = count.fetch_add(1, SeqCst) == 0;
++            if first {
++                gate.acquire().await.unwrap().forget();
++            }
++            let input = body["input"].as_array().cloned().unwrap_or_default();
++            let user = input
++                .iter()
++                .rposition(|item| item["role"] == "user")
++                .unwrap_or(0);
++            let output = input[user..]
++                .iter()
++                .rfind(|item| item["type"] == "function_call_output")
++                .map(|item| item["output"].to_string());
++            let call = |name: &str, arguments: Value| {
++                let id = input.len();
++                json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": format!("call_{id}"),
++                    "status": "completed", "name": name, "arguments": arguments.to_string()})
++            };
++            let ready = output
++                .as_deref()
++                .is_some_and(|out| out.contains("is ready"));
++            let item = match output.as_deref() {
++                Some(_) if ready => call(
++                    "centaur_execute",
++                    json!({"code": "return await tools.hand.exec_command({ cmd: 'make test' })"}),
++                ),
++                Some(out) if out.contains("tests passed") || out.contains("not available") => {
++                    let text = format!("Result: {out}");
++                    json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
++                        "content": [{"type": "output_text", "text": text, "annotations": []}]})
++                }
++                _ => call(crate::hands::CHECKOUT, json!({})),
++            };
++            let cut = (first && restart)
++                || (ready
++                    && input[user].to_string().contains(reopen)
++                    && !reopened.swap(true, SeqCst));
++            sse_item(&item, cut)
++        };
++        let router = Router::new().route("/v1/responses", post(responses));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}/v1", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, router).await });
++        (url, requests)
++    }
++
++    /// A steer that becomes its own turn can check out the thread's hand and
++    /// run commands on it, and can do so again after its session is reopened
++    /// and has forgotten the lease. Checkout and the lease are the Brain's own.
++    /// The executor here only does what a `tools.hand` call does: it calls the
++    /// hand that the Brain attached to the cell.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn an_unread_steer_checks_out_a_hand_and_runs_commands_on_it() {
++        use crate::hands::tests::{Seen, fake_api, lease_json};
++        for (steer_id, steered) in [("exe_steer", true), ("exe_late_steer", false)] {
++            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++            let seen = std::sync::Arc::clone(&calls);
++            let hand = async move |headers: HeaderMap, Json(args): Json<Value>| {
++                seen.lock()
++                    .unwrap()
++                    .push((headers[AUTHORIZATION].clone(), args));
++                Json(json!({"success": true, "output": "42 tests passed", "exit_code": 0}))
++            };
++            let cells = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++            let seen = std::sync::Arc::clone(&cells);
++            let execute = async move |headers: HeaderMap, Json(cell): Json<Value>| {
++                let attached = cell.get("hand").cloned();
++                seen.lock().unwrap().push((
++                    headers[AUTHORIZATION].to_str().unwrap().to_owned(),
++                    attached.is_some(),
++                ));
++                let Some(hand) = attached else {
++                    return Json(
++                        json!({"ok": false, "error": "No hand is attached to this cell", "logs": []}),
++                    );
++                };
++                let result: Value = reqwest::Client::builder()
++                    .no_proxy()
++                    .build()
++                    .unwrap()
++                    .post(format!(
++                        "{}/tools/exec_command",
++                        hand["url"].as_str().unwrap()
++                    ))
++                    .bearer_auth(hand["token"].as_str().unwrap())
++                    .json(&json!({"cmd": "make test"}))
++                    .send()
++                    .await
++                    .unwrap()
++                    .json()
++                    .await
++                    .unwrap();
++                Json(json!({"ok": true, "result": result, "logs": []}))
++            };
++            let router = Router::new()
++                .route("/tools/exec_command", post(hand))
++                .route("/v1/exec", post(execute));
++            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            let machine = format!("http://{}", listener.local_addr().unwrap());
++            tokio::spawn(async move { axum::serve(listener, router).await });
++
++            let leases = Seen::default();
++            let mut lease = lease_json("prn_channel");
++            lease["url"] = json!(machine);
++            let api = fake_api(Some(lease), 200, leases.clone()).await;
++            let hands = crate::hands::Hands::new(
++                &format!("http://{api}"),
++                tokio::runtime::Handle::current(),
++            )
++            .unwrap();
++            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++            let (url, requests) = hand_model(gate.clone(), steered, steer_id).await;
++            let brain = brain_with(&url, &machine, Some(std::sync::Arc::new(hands))).await;
++            let thread = "slack:T:C:1";
++            let sign = |id: &str| {
++                let grant = TurnGrant {
++                    principal: "prn_channel".into(),
++                    fallback_principal: None,
++                    requester: Some("prn_ada".into()),
++                    thread_key: thread.into(),
++                    execution_id: id.into(),
++                    tools: ToolPolicy::default(),
++                    as_of: None,
++                };
++                let tool = brain.signer.sign(&grant, now()).unwrap().0;
++                let grant = TurnGrant {
++                    requester: None,
++                    ..grant
++                };
++                let hands = brain.signer.sign_for(&grant, now(), HANDS_AUDIENCE);
++                (tool, hands.unwrap().0)
++            };
++            let turn = |id: &str, steer: bool, (tool, hands): &(String, String)| {
++                json!({
++                    "request_id": id, "steer": steer, "requester": "prn_ada",
++                    "tool_token": tool, "hands_token": hands,
++                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
++                })
++            };
++            let (first, second) = (sign("exe_1"), sign(steer_id));
++            let started = brain.submit_body(thread, turn("exe_1", false, &first));
++            assert_eq!(started.await.0, 200);
++            tokio::time::timeout(Duration::from_secs(30), async {
++                while requests.load(std::sync::atomic::Ordering::SeqCst) == 0 {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++            })
++            .await
++            .expect("the first turn reaches the model");
++            let steer = brain.submit_body(thread, turn(steer_id, true, &second));
++            let (status, body) = if steered {
++                let outcome = steer.await;
++                gate.add_permits(1);
++                outcome
++            } else {
++                let release = async {
++                    // Admitted, and held until the running turn has ended.
++                    loop {
++                        let status = brain
++                            .client
++                            .get(format!("{}/v1/threads/{thread}", brain.url))
++                            .header(AUTHORIZATION, brain.auth_header(thread));
++                        let status: Value = status.send().await.unwrap().json().await.unwrap();
++                        if status["queued"] == json!([steer_id]) {
++                            break;
++                        }
++                        tokio::time::sleep(Duration::from_millis(20)).await;
++                    }
++                    gate.add_permits(1);
++                };
++                tokio::time::timeout(Duration::from_secs(30), async {
++                    tokio::join!(steer, release).0
++                })
++                .await
++                .expect("the steer is answered")
++            };
++            assert_eq!(status, 200, "{body}");
++            assert_eq!(body["steered"], steered, "{body}");
++            for execution in ["exe_1", steer_id] {
++                let stream = events(&brain, thread, execution).await;
++                assert!(
++                    stream.contains("42 tests passed")
++                        && stream.contains("event: session.execution_completed"),
++                    "{steer_id} {execution}: {stream}"
++                );
++            }
++
++            // The steer leased only with its own hands token. Its command ran
++            // after the reopen, since the model asks for no cell before it.
++            let leases = leases.lock().unwrap();
++            let bearers = leases
++                .iter()
++                .filter(|(call, _)| call == "lease")
++                .map(|(_, bearer)| bearer.clone().unwrap())
++                .collect::<Vec<_>>();
++            let [own, other] = [&second.1, &first.1].map(|token| format!("Bearer {token}"));
++            assert_eq!(bearers[0], other);
++            assert!(bearers[1..].iter().all(|bearer| bearer == &own));
++            assert!(bearers.len() >= 2, "{}", bearers.len());
++            // Each turn ran one command on the hand, with its own tool token.
++            let ran = cells
++                .lock()
++                .unwrap()
++                .iter()
++                .filter(|(_, attached)| *attached)
++                .map(|(bearer, _)| bearer.clone())
++                .collect::<Vec<_>>();
++            assert_eq!(
++                ran,
++                [&first.0, &second.0].map(|token| format!("Bearer {token}"))
++            );
++            let calls = calls.lock().unwrap();
++            assert_eq!(calls.len(), 2);
++            for (bearer, args) in calls.iter() {
++                assert_eq!(bearer, "Bearer hand-secret");
++                assert_eq!(args["cmd"], "make test");
++            }
++        }
++    }
++
++    /// Joining a turn renews its access, so steering keeps it alive past the
++    /// tokens it started with. Its next cell runs with the renewed token.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn a_folded_steer_renews_the_running_turns_tokens() {
++        use centaur_codemode_protocol::token::TTL_SECS;
++        // Who the renewed token names, and whether the turn may take it.
++        for (requester, execution, renewed) in [
++            ("prn_ada", "exe_1", true),
++            ("prn_grace", "exe_1", false),
++            ("prn_ada", "exe_other", false),
++        ] {
++            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++            let (brain, seen, bodies) = brain_with_cells(Some(gate.clone())).await;
++            let thread = "slack:T:C:1";
++            let sign = |id: &str, requester: &str, issued_at: i64| {
++                let grant = TurnGrant {
++                    principal: "prn_channel".into(),
++                    fallback_principal: None,
++                    requester: Some(requester.into()),
++                    thread_key: thread.into(),
++                    execution_id: id.into(),
++                    tools: ToolPolicy::default(),
++                    as_of: None,
++                };
++                brain.signer.sign(&grant, issued_at).unwrap().0
++            };
++            // Within the verifier's leeway, but too old for a cell to use.
++            let expired = sign("exe_1", "prn_ada", now() - TTL_SECS - 5);
++            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
++            let body = json!({"request_id":"exe_1","tool_token":expired,"input_line":input});
++            assert_eq!(brain.submit_body(thread, body).await.0, 200);
++            tokio::time::timeout(Duration::from_secs(30), async {
++                while bodies.lock().unwrap().is_empty() {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++            })
++            .await
++            .expect("the turn reaches the model");
++            let fresh = sign(execution, requester, now());
++            let steer = json!({
++                "request_id":"exe_2","steer":true,"requester":"prn_ada",
++                "tool_token":sign("exe_2","prn_ada",now()),"input_line":input,
++                "metadata":{"running_turn_tokens":{"execution_id":execution,"tool_token":fresh}}
++            });
++            let (status, body) = brain.submit_body(thread, steer).await;
++            assert_eq!(status, 200, "{body}");
++            assert_eq!(body["steered"], true, "{body}");
++            gate.add_permits(10);
++            let stream = events(&brain, thread, "exe_1").await;
++            assert!(stream.contains("The answer is 42."), "{stream}");
++            assert!(!stream.contains(&fresh) && !stream.contains("running_turn_tokens"));
++            assert_eq!(stream.contains("access expired"), !renewed, "{stream}");
++            // The turn runs a cell for each message, both after the steer.
++            let seen = seen.lock().unwrap();
++            assert_eq!(seen.is_empty(), !renewed);
++            let fresh = format!("Bearer {fresh}");
++            assert!(seen.iter().all(|(_, bearer, _)| *bearer == fresh));
++        }
++    }
++
++    /// Answers "The answer is 42.", but the first `stalls` responses stop after
++    /// part of the text and send only keepalives.
++    async fn stalling_model(
++        stalls: usize,
++    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
++        use axum::{body::Body, http::header::CONTENT_TYPE};
++        use futures_util::StreamExt as _;
++        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let count = std::sync::Arc::clone(&requests);
++        let responses = async move || {
++            let request = 1 + count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            let part =
++                json!({"type": "output_text", "text": "The answer is 42.", "annotations": []});
++            let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
++            let response = |status: &str, output: Value| {
++                json!({
++                    "id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output,
++                    "usage": {"input_tokens": 0, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 0,
++                        "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0}
++                })
++            };
++            let done = message("completed", json!([part]));
++            let mut events = vec![
++                json!({"type": "response.created", "response": response("in_progress", json!([]))}),
++                json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
++                json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "The answer"}),
++                json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": " is 42."}),
++                json!({"type": "response.output_item.done", "output_index": 0, "item": done}),
++                json!({"type": "response.completed", "response": response("completed", json!([done]))}),
++            ];
++            let stalled = request <= stalls;
++            if stalled {
++                events.truncate(3);
++            }
++            let sent = events
++                .into_iter()
++                .map(|event| format!("data: {event}\n\n"))
++                .collect::<String>();
++            let beats = futures_util::stream::unfold((), |()| async {
++                tokio::time::sleep(Duration::from_millis(200)).await;
++                Some((
++                    ": keepalive\n\ndata: {\"type\":\"keepalive\"}\n\n".to_owned(),
++                    (),
++                ))
++            });
++            let body = futures_util::stream::iter([sent])
++                .chain(beats.take(if stalled { usize::MAX } else { 0 }))
++                .map(Ok::<_, Infallible>);
++            (
++                [(CONTENT_TYPE, "text/event-stream")],
++                Body::from_stream(body),
++            )
++        };
++        let router = Router::new().route("/v1/responses", post(responses));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("http://{}/v1", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, router).await });
++        (url, requests)
++    }
++
++    /// One stalled response costs one model call, not the turn. A second in a
++    /// row restarts the turn, which still answers.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn a_stalled_codex_stream_is_retried_despite_keepalives() {
++        let run = async |stalls: usize| {
++            let (url, requests) = stalling_model(stalls).await;
++            let brain = brain_with(&url, "http://127.0.0.1:1", None).await;
++            let thread = "slack:T:C:1";
++            assert_eq!(brain.submit(thread, "exe_stall", None).await.0, 200);
++            let started = std::time::Instant::now();
++            let stream = events(&brain, thread, "exe_stall").await;
++            assert!(started.elapsed() >= STALL_LIMIT * stalls as u32);
++            assert!(
++                !stream.contains("event: session.execution_failed"),
++                "{stream}"
++            );
++            assert_eq!(
++                stream.matches("event: session.execution_completed").count(),
++                1,
++                "{stream}"
++            );
++            assert_eq!(
++                requests.load(std::sync::atomic::Ordering::SeqCst),
++                stalls + 1
++            );
++        };
++        tokio::join!(run(1), run(2));
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+     async fn premature_codex_eof_exhausts_the_turn_restart_budget() {
+         let (url, bodies) = scripted_model(None, |_| true).await;
+@@ -2552,8 +3100,14 @@ pub(crate) mod tests {
+             .await
+             .unwrap();
+             let steer = async |id: &str, requester: &str| {
++                let grant = TurnGrant {
++                    requester: Some(requester.into()),
++                    execution_id: id.into(),
++                    ..grant.clone()
++                };
++                let (token, _) = brain.signer.sign(&grant, now()).unwrap();
+                 let body = json!({"request_id":id,"steer":true,"requester":requester,
+-                    "metadata":other,"input_line":input});
++                    "tool_token":token,"metadata":other,"input_line":input});
+                 brain.submit_body(thread, body).await.0
+             };
+             assert_eq!(steer("exe_2", "prn_grace").await, 409);
+@@ -2626,8 +3180,15 @@ pub(crate) mod tests {
+                     .contains("prn_ada")
+             );
+             let steer = |speaker: Option<&str>| {
++                let grant = TurnGrant {
++                    requester: speaker.map(str::to_owned),
++                    execution_id: "exe_2".into(),
++                    ..grant.clone()
++                };
++                let (token, _) = brain.signer.sign(&grant, now()).unwrap();
+                 json!({
+                     "request_id": "exe_2", "steer": true, "requester": speaker,
++                    "tool_token": token,
+                     "metadata": {"principal_id":speaker,"slack_user_id":"U1","slack_team_id":"T1",
+                         "slack_display_name":"Ada","slack_user_email":"private",
+                         "requester_principal_foreign_id":"private","unknown":"private"},
+@@ -2653,6 +3214,23 @@ pub(crate) mod tests {
+                     assert_eq!(brain.submit_body(thread, other).await.0, 409);
+                 }
+             }
++            // A steer may have to run on its own, so it needs its own access,
++            // signed for the person who sent it.
++            let mut bare = steer(requester);
++            bare["tool_token"] = Value::Null;
++            assert_eq!(brain.submit_body(thread, bare).await.0, 409);
++            let mut borrowed = steer(requester);
++            borrowed["tool_token"] = steer(Some("prn_grace"))["tool_token"].clone();
++            assert_eq!(brain.submit_body(thread, borrowed).await.0, 409);
++            // Nor may any token it brings be another turn's or unverifiable.
++            let mut reused = steer(requester);
++            reused["tool_token"] = json!(token);
++            assert_eq!(brain.submit_body(thread, reused).await.0, 409);
++            for field in ["bot_tool_token", "hands_token"] {
++                let mut unverifiable = steer(requester);
++                unverifiable[field] = json!("junk");
++                assert_eq!(brain.submit_body(thread, unverifiable).await.0, 409);
++            }
+             // Reusing the refused request id proves it never reached the log.
+             let (status, body) = brain.submit_body(thread, steer(requester)).await;
+             assert_eq!(status, 200, "{body}");
+diff --git a/crates/centaur-brain/src/server/tests/account.rs b/crates/centaur-brain/src/server/tests/account.rs
+index f3aad959..1f7e170f 100644
+--- a/crates/centaur-brain/src/server/tests/account.rs
++++ b/crates/centaur-brain/src/server/tests/account.rs
+@@ -90,18 +90,19 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+         plain("before").await;
+         let owner = "prn_ada";
+         // A Slack channel's token names its speaker. A shared room's never does.
+-        let sign = |requester: Option<&str>| {
++        let sign_for = |id: &str, requester: Option<&str>| {
+             let grant = TurnGrant {
+                 principal: "prn_channel".into(),
+                 fallback_principal: None,
+                 requester: requester.map(str::to_owned),
+                 thread_key: thread.into(),
+-                execution_id: "exe_1".into(),
++                execution_id: id.into(),
+                 tools: ToolPolicy::default(),
+                 as_of: None,
+             };
+             brain.signer.sign(&grant, now()).unwrap()
+         };
++        let sign = |requester: Option<&str>| sign_for("exe_1", requester);
+         let (token, claims) = sign(slack.then_some(owner));
+         let valid = claims.exp;
+         let mut metadata = json!({"account_approver":{"principal":owner,"expires_at":valid,
+@@ -165,12 +166,26 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+         assert_eq!(seen.lock().unwrap().len(), prior);
+         // While a decision is pending, only the turn's verified person can add
+         // to it. Their steer leaves the exact approval waiting.
++        // Newer than the turn's own, so the turn takes it.
++        let renewed = {
++            let grant = TurnGrant {
++                principal: "prn_channel".into(),
++                fallback_principal: None,
++                requester: slack.then(|| owner.to_owned()),
++                thread_key: thread.into(),
++                execution_id: "exe_1".into(),
++                tools: ToolPolicy::default(),
++                as_of: None,
++            };
++            brain.signer.sign(&grant, now() + 5).unwrap().0
++        };
++        let running = json!({"execution_id":"exe_1","tool_token":renewed});
+         let steer = async |id: &str, approver: Value| {
+             brain
+                 .submit_body(thread, json!({
+-                    "request_id":id,"steer":true,
++                    "request_id":id,"steer":true,"tool_token":sign_for(id, None).0,
+                     "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
+-                    "metadata":{"api_client_id":"acl_test","account_approver":approver}
++                    "metadata":{"api_client_id":"acl_test","account_approver":approver,"running_turn_tokens":running}
+                 }))
+                 .await
+         };
+@@ -181,8 +196,9 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+             brain
+                 .submit_body(thread, json!({
+                     "request_id":id,"steer":true,"requester":requester,
++                    "tool_token":sign_for(id, Some(requester)).0,
+                     "input_line":{"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"keep it short"}]}},
+-                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1"}
++                    "metadata":{"slack_team_id":"T1","slack_user_id":"U1","running_turn_tokens":running}
+                 }))
+                 .await
+         };
+@@ -194,6 +210,21 @@ async fn shared_account_call_parks_and_resumes_only_once() {
+         };
+         assert_eq!(status, 200, "{outcome}");
+         assert_eq!(outcome["steered"], true);
++        // Only the token changed; the turn keeps its account binding.
++        let session = brain.sessions.resolve(thread).await.unwrap().session_id;
++        let (token, principal): (String, String) = sqlx::query_as(
++            "SELECT metadata::jsonb #>> '{tool_token,token}',
++                    metadata::jsonb #>> '{account_approver,principal}'
++             FROM nanocode.log_turns WHERE scope=$1 AND request_id='exe_1'",
++        )
++        .bind(session)
++        .fetch_one(brain.sessions.store.as_ref().unwrap())
++        .await
++        .unwrap();
++        assert_eq!(
++            (token.as_str(), principal.as_str()),
++            (renewed.as_str(), owner)
++        );
+         let (status, list) = request(json!({"viewer":owner})).await;
+         assert_eq!(status, 200);
+         let row = &list[0];
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 8ff4e579..f058a293 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -5,7 +5,10 @@
+ //! executor-agnostic channels.
+ 
+ mod dispatch;
++pub(crate) mod stall;
+ 
++use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
++use centaur_codemode_protocol::token::{ToolPolicy, TurnClaims};
+ use centaur_session_core::dispatch::{Dispatch, Receipt};
+ use std::{
+     collections::HashMap,
+@@ -217,6 +220,9 @@ pub enum Command {
+         /// The turn's verified hands token, kept next to the Code Mode token.
+         /// It carries the immutable identity a hand is bound to.
+         hands_token: Option<codemode::HandsToken>,
++        /// Only for steers: the same access, verified and bound to the running
++        /// turn, which takes it once the steer has joined it.
++        running_tokens: Option<Box<user_input::RefreshedTokens>>,
+         /// Optional caller-supplied execution metadata for telemetry attribution.
+         metadata: Option<Value>,
+         requester_user_id: Option<String>,
+@@ -684,6 +690,7 @@ impl Brain {
+                 tool_token,
+                 bot_tool_token,
+                 hands_token,
++                running_tokens,
+                 metadata,
+                 requester_user_id,
+                 traceparent,
+@@ -704,6 +711,15 @@ impl Brain {
+                         traceparent.as_deref(),
+                     )
+                     .await;
++                // The steer is already part of the turn, so failing to renew
++                // the turn's access does not undo it.
++                if outcome.as_ref().is_ok_and(|outcome| outcome.steered)
++                    && let Some(fresh) = &running_tokens
++                    && let Some(joined) = self.open_thread(&thread.session_id)
++                    && let Err(error) = joined.renew_running_tokens(fresh).await
++                {
++                    warn!(session_id = %thread.session_id, %error, "could not renew the steered turn's tokens");
++                }
+                 let _ = reply.send(outcome);
+             }
+             Command::Questions { thread, op, reply } => {
+@@ -1565,6 +1581,141 @@ impl Brain {
+     }
+ }
+ 
++/// The claims of a token that was verified before it was stored.
++fn token_claims(token: &str) -> Option<TurnClaims> {
++    let payload = token.split('.').nth(1)?;
++    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
++}
++
++/// Whether two tokens act for the same principals and person, at the same cutoff.
++fn same_identity(a: &TurnClaims, b: &TurnClaims) -> bool {
++    a.thread_key == b.thread_key
++        && a.sub == b.sub
++        && a.fallback_principal == b.fallback_principal
++        && a.requester == b.requester
++        && a.as_of == b.as_of
++}
++
++/// Whether `new` allows nothing that `ceiling` does not.
++fn within_policy(new: &ToolPolicy, ceiling: &ToolPolicy) -> bool {
++    match (&new.allowlist, &ceiling.allowlist) {
++        (Some(names), _) => names
++            .iter()
++            .all(|name| !new.allows(name) || ceiling.allows(name)),
++        (None, Some(_)) => false,
++        (None, None) => ceiling
++            .blocklist
++            .iter()
++            .flatten()
++            .all(|name| !new.allows(name)),
++    }
++}
++
++/// Refuse a steer that would run on its own with less access than the turn it
++/// was meant for, with someone else's, or with another turn's. Its tokens must
++/// all name its own request, and the principals of the running turn.
++fn check_steer_tokens(
++    request_id: &str,
++    requester: Option<&str>,
++    running: &codemode::Running,
++    tool: Option<&codemode::TurnToken>,
++    bot: Option<&codemode::TurnToken>,
++    hands: Option<&codemode::HandsToken>,
++) -> Result<(), &'static str> {
++    if (running.token.is_some() && tool.is_none())
++        || (running.bot_token.is_some() && bot.is_none())
++        || (running.hands_token.is_some() && hands.is_none())
++    {
++        return Err("steer has no access of its own");
++    }
++    let Some(tool) = tool else {
++        return if bot.is_none() && hands.is_none() {
++            Ok(())
++        } else {
++            Err("steer tokens do not belong together")
++        };
++    };
++    if tool.requester.as_deref() != requester {
++        return Err("steer token names another requester");
++    }
++    let own = |token: &str| token_claims(token).filter(|claims| claims.execution_id == request_id);
++    let Some(claims) = own(&tool.token) else {
++        return Err("steer token names another execution");
++    };
++    // The bot and hands tokens name one principal and nobody else.
++    let bound = |token: &str, principal: &str| {
++        own(token).is_some_and(|other| {
++            same_identity(
++                &other,
++                &TurnClaims {
++                    sub: principal.to_owned(),
++                    fallback_principal: None,
++                    requester: None,
++                    ..claims.clone()
++                },
++            )
++        })
++    };
++    let bot_matches = match (bot, &claims.fallback_principal) {
++        (None, None) => true,
++        (Some(bot), Some(principal)) => bound(&bot.token, principal),
++        _ => false,
++    };
++    if !bot_matches || !hands.is_none_or(|hands| bound(&hands.token, &claims.sub)) {
++        return Err("steer tokens do not belong together");
++    }
++    let same_principals = running.token.as_ref().is_none_or(|token| {
++        token_claims(&token.token).is_some_and(|running| same_identity(&running, &claims))
++    }) && running
++        .hands_token
++        .as_ref()
++        .is_none_or(|hands| hands.principal == claims.sub);
++    if !same_principals {
++        return Err("steer token names another principal");
++    }
++    Ok(())
++}
++
++/// The token fields of a running turn that `fresh` may replace: those the turn
++/// already has, for the same identity, with no tool it could not already call.
++fn renewed_tokens(metadata: &Value, fresh: &user_input::RefreshedTokens) -> Map<String, Value> {
++    let mut renewed = Map::new();
++    let held = |key: &str| metadata[key]["token"].as_str().and_then(token_claims);
++    let same_turn = |old: &TurnClaims, new: &TurnClaims| {
++        old.execution_id == new.execution_id && same_identity(old, new)
++    };
++    // The bot and hands tokens name no requester, so the tool token vouches for
++    // the whole set.
++    let Some((_, tool)) = &fresh.tool_token else {
++        return renewed;
++    };
++    if !held("tool_token").is_some_and(|old| same_turn(&old, tool)) {
++        return renewed;
++    }
++    let tokens = [
++        fresh
++            .tool_token
++            .as_ref()
++            .map(|(token, claims)| ("tool_token", json!(token), claims)),
++        fresh
++            .bot_tool_token
++            .as_ref()
++            .map(|(token, claims)| ("bot_tool_token", json!(token), claims)),
++        fresh
++            .hands_token
++            .as_ref()
++            .map(|(token, claims)| ("hands_token", json!(token), claims)),
++    ];
++    for (key, token, new) in tokens.into_iter().flatten() {
++        if held(key).is_some_and(|old| {
++            same_turn(&old, new) && new.exp > old.exp && within_policy(&new.tools, &old.tools)
++        }) {
++            renewed.insert(key.into(), token);
++        }
++    }
++    renewed
++}
++
+ impl Thread {
+     #[allow(clippy::too_many_arguments)]
+     async fn submit(
+@@ -1665,6 +1816,17 @@ impl Thread {
+                     "steer requester differs from running turn".into(),
+                 ));
+             }
++            // The running turn can end or restart before it reads the steer,
++            // which then runs on its own.
++            check_steer_tokens(
++                request_id,
++                requester.as_deref(),
++                &running,
++                tool_token.as_ref(),
++                bot_tool_token.as_ref(),
++                hands_token.as_ref(),
++            )
++            .map_err(|reason| ThreadError::Conflict(reason.into()))?;
+             // Waiting for children keeps the log running even when the root
+             // has no control. Nanocode cannot steer that turn or a cancelled
+             // one. Reject before persisting a tokenless standalone request.
+@@ -1682,7 +1844,8 @@ impl Thread {
+         } else {
+             None
+         };
+-        // The turn's Code Mode token lives in its own record, and only there:
++        // The turn's Code Mode token lives in its own record, and only there.
++        // A steer's stays unused unless it runs as a turn of its own:
+         // nanocode stores, resumes, and retires it with this turn. A retry of
+         // the same request keeps the first submission's metadata.
+         let mut metadata = json!({
+@@ -1826,6 +1989,13 @@ impl Thread {
+         };
+         let mut steered = false;
+         if let Some(running) = running {
++            // Lets a test end the running turn exactly here.
++            #[cfg(test)]
++            while request_id == "exe_late_steer"
++                && self.running().await.ok().flatten().as_ref() == Some(&running)
++            {
++                nanocode_executor::sleep(DRIVE_POLL).await;
++            }
+             steered = matches!(
+                 self.active_session()
+                     .inbox
+@@ -1870,6 +2040,53 @@ impl Thread {
+         })
+     }
+ 
++    /// Give the running turn the access a steer brought for it, so a turn that
++    /// people keep steering outlives the tokens it started with.
++    async fn renew_running_tokens(
++        &self,
++        fresh: &user_input::RefreshedTokens,
++    ) -> Result<(), String> {
++        let Some((_, claims)) = &fresh.tool_token else {
++            return Ok(());
++        };
++        let turn = self
++            .log
++            .turn(&claims.execution_id)
++            .await
++            .map_err(|error| error.to_string())?;
++        let Some(turn) =
++            turn.filter(|turn| turn.state == TurnState::Running && !turn.cancel_requested)
++        else {
++            return Ok(());
++        };
++        let metadata =
++            serde_json::from_str(turn.metadata.get()).map_err(|error| error.to_string())?;
++        let renewed = renewed_tokens(&metadata, fresh);
++        if renewed.is_empty() {
++            return Ok(());
++        }
++        let renewed = Value::Object(renewed).to_string();
++        // One statement writes every token, and only while the turn still runs.
++        // It merges, because the turn's other metadata can change meanwhile.
++        let update = SqlStatement {
++            sql: self.log.host().dialect().pick(&[
++                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
++                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
++                 RETURNING request_id",
++                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
++                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
++                 RETURNING request_id",
++            ]),
++            params: vec![self.log.scope(), &turn.request_id, &renewed],
++        };
++        self.log
++            .host()
++            .run(SqlAccess::Write, "renew steered turn tokens", &[update])
++            .await
++            .map_err(|error| error.to_string())?;
++        Ok(())
++    }
++
+     async fn running(&self) -> Result<Option<String>, String> {
+         let pending = self
+             .log
+@@ -3060,6 +3277,8 @@ pub(super) fn astra_body(
+ struct CodexHost {
+     client: nanocode_http::Client,
+     proxy: Option<CodexProxy>,
++    stall_limit: Duration,
++    stalled: stall::Stalled,
+ }
+ 
+ impl http::Sender for CodexHost {
+@@ -3105,7 +3324,18 @@ impl HostTransport for CodexHost {
+         request: HostConnectRequest<'a>,
+         body: nanocode_http::layer::RequestBody,
+     ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+-        Box::pin(host::send_http_body(self, request, body))
++        Box::pin(async move {
++            let mut response = host::send_http_body(self, request, body).await?;
++            if request.endpoint().ends_with("/responses") {
++                response.body = Box::new(stall::Watched::new(
++                    response.body,
++                    self.stall_limit,
++                    request.thread_id(),
++                    &self.stalled,
++                ));
++            }
++            Ok(response)
++        })
+     }
+ 
+     fn interrupt_on_premature_generation_end(&self, _: &str) -> bool {
+@@ -3133,6 +3363,8 @@ fn subscription_model(
+             .host_transport(CodexHost {
+                 client,
+                 proxy: Some(CodexProxy { image_view }),
++                stall_limit: stall::LIMIT,
++                stalled: stall::Stalled::default(),
+             })
+             .transport(nanocode::oai::transport::ResponsesTransport::Https)
+             .websocket_warmup(false)
+@@ -3148,6 +3380,15 @@ fn subscription_client() -> Result<nanocode_http::Client, Error> {
+ }
+ 
+ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<CodexClients, Error> {
++    openai_client_with(base_url, mode, stall::LIMIT)
++}
++
++/// `stall_limit` applies to API-key clients; tests shorten it.
++pub(crate) fn openai_client_with(
++    base_url: Option<&str>,
++    mode: CodexAuthMode,
++    stall_limit: Duration,
++) -> Result<CodexClients, Error> {
+     let builder = match mode {
+         CodexAuthMode::ApiKey => {
+             let key =
+@@ -3175,6 +3416,8 @@ pub fn openai_client(base_url: Option<&str>, mode: CodexAuthMode) -> Result<Code
+             .host_transport(CodexHost {
+                 client: nanocode_http::client(),
+                 proxy: None,
++                stall_limit,
++                stalled: stall::Stalled::default(),
+             })
+             .transport(nanocode::oai::transport::ResponsesTransport::Https)
+             .websocket_warmup(false)
+@@ -4041,6 +4284,8 @@ mod tests {
+                     CodexHost {
+                         client: nanocode_http::client(),
+                         proxy: None,
++                        stall_limit: stall::LIMIT,
++                        stalled: stall::Stalled::default(),
+                     },
+                     Arc::clone(&requests),
+                 ))
+@@ -4665,18 +4910,221 @@ mod tests {
+         });
+     }
+ 
++    fn test_claims(id: &str, requester: Option<&str>) -> TurnClaims {
++        TurnClaims {
++            iss: String::new(),
++            aud: String::new(),
++            sub: "prn_channel".into(),
++            fallback_principal: None,
++            requester: requester.map(str::to_owned),
++            thread_key: "slack:T:C:1".into(),
++            execution_id: id.into(),
++            tools: ToolPolicy::default(),
++            as_of: None,
++            iat: 0,
++            exp: i64::MAX,
++        }
++    }
++
++    /// A stored token. The server verified it, so nothing here reads the signature.
++    fn test_token(claims: &TurnClaims) -> codemode::TurnToken {
++        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
++        codemode::TurnToken {
++            requester: claims.requester.clone(),
++            token: format!("e30.{payload}.sig"),
++            expires_at: claims.exp,
++            as_of: claims.as_of.clone(),
++        }
++    }
++
++    fn test_hands_token(claims: &TurnClaims) -> codemode::HandsToken {
++        codemode::HandsToken {
++            token: test_token(claims).token,
++            expires_at: claims.exp,
++            principal: claims.sub.clone(),
++        }
++    }
++
++    #[test]
++    fn a_steer_needs_a_whole_token_set_of_its_own() {
++        let bot = |id: &str| TurnClaims {
++            sub: "prn_bot".into(),
++            ..test_claims(id, None)
++        };
++        let tool = |id: &str| TurnClaims {
++            fallback_principal: Some("prn_bot".into()),
++            ..test_claims(id, Some("prn_ada"))
++        };
++        let running = codemode::Running {
++            account_approver: None,
++            cancel_requested: false,
++            caller: None,
++            request_id: "exe_1".into(),
++            token: Some(test_token(&tool("exe_1"))),
++            bot_token: Some(test_token(&bot("exe_1"))),
++            hands_token: Some(test_hands_token(&test_claims("exe_1", None))),
++        };
++        let check =
++            |tool: Option<TurnClaims>, bot: Option<TurnClaims>, hands: Option<TurnClaims>| {
++                check_steer_tokens(
++                    "exe_2",
++                    Some("prn_ada"),
++                    &running,
++                    tool.as_ref().map(test_token).as_ref(),
++                    bot.as_ref().map(test_token).as_ref(),
++                    hands.as_ref().map(test_hands_token).as_ref(),
++                )
++            };
++        let hands = |id: &str| test_claims(id, None);
++        let all = || (tool("exe_2"), bot("exe_2"), hands("exe_2"));
++        let (t, b, h) = all();
++        assert_eq!(check(Some(t), Some(b), Some(h)), Ok(()));
++
++        let (t, b, h) = all();
++        for (tool, bot, hands) in [
++            (None, Some(b.clone()), Some(h.clone())),
++            (Some(t.clone()), None, Some(h.clone())),
++            (Some(t), Some(b), None),
++        ] {
++            assert_eq!(
++                check(tool, bot, hands),
++                Err("steer has no access of its own")
++            );
++        }
++
++        type Change = fn(&mut TurnClaims, &mut TurnClaims, &mut TurnClaims);
++        let mixed = "steer tokens do not belong together";
++        let changes: [(Change, &str); 12] = [
++            (
++                |t, _, _| t.requester = Some("prn_grace".into()),
++                "steer token names another requester",
++            ),
++            (
++                |t, _, _| t.execution_id = "exe_1".into(),
++                "steer token names another execution",
++            ),
++            (|_, b, _| b.execution_id = "exe_1".into(), mixed),
++            (|_, _, h| h.execution_id = "exe_1".into(), mixed),
++            (|_, b, _| b.sub = "prn_other".into(), mixed),
++            (|_, b, _| b.requester = Some("prn_ada".into()), mixed),
++            (|_, _, h| h.sub = "prn_other".into(), mixed),
++            (|_, _, h| h.requester = Some("prn_ada".into()), mixed),
++            (
++                |t, b, _| {
++                    (t.as_of, b.as_of) = (
++                        Some("2026-01-01T00:00:00Z".into()),
++                        Some("2026-01-01T00:00:00Z".into()),
++                    )
++                },
++                mixed,
++            ),
++            (|t, _, _| t.fallback_principal = None, mixed),
++            (
++                |t, _, h| (t.sub, h.sub) = ("prn_other".into(), "prn_other".into()),
++                "steer token names another principal",
++            ),
++            (
++                |t, b, _| {
++                    (t.fallback_principal, b.sub) = (Some("prn_new".into()), "prn_new".into())
++                },
++                "steer token names another principal",
++            ),
++        ];
++        for (index, (change, reason)) in changes.into_iter().enumerate() {
++            let (mut t, mut b, mut h) = all();
++            change(&mut t, &mut b, &mut h);
++            assert_eq!(check(Some(t), Some(b), Some(h)), Err(reason), "{index}");
++        }
++    }
++
++    #[test]
++    fn a_turn_takes_only_newer_tokens_for_the_same_access() {
++        let policy = |names: &[&str]| {
++            ToolPolicy::from_allowlist(names.iter().map(|name| (*name).to_owned()).collect())
++        };
++        let claims = |sub: &str, requester: Option<&str>, exp: i64| TurnClaims {
++            sub: sub.into(),
++            exp,
++            tools: policy(&["linear", "slack"]),
++            ..test_claims("exe_1", requester)
++        };
++        let tool = |exp: i64| TurnClaims {
++            fallback_principal: Some("prn_bot".into()),
++            ..claims("prn_channel", Some("prn_ada"), exp)
++        };
++        let metadata = json!({
++            "tool_token": test_token(&tool(100)),
++            "bot_tool_token": test_token(&claims("prn_bot", None, 100)),
++            "hands_token": test_hands_token(&claims("prn_channel", None, 100)),
++        });
++        let renew = |metadata: &Value, change: fn(&mut [TurnClaims; 3])| {
++            let mut new = [
++                tool(200),
++                claims("prn_bot", None, 200),
++                claims("prn_channel", None, 200),
++            ];
++            change(&mut new);
++            let [tool, bot, hands] = new;
++            let fresh = user_input::RefreshedTokens {
++                tool_token: Some((test_token(&tool), tool)),
++                bot_tool_token: Some((test_token(&bot), bot)),
++                hands_token: Some((test_hands_token(&hands), hands)),
++            };
++            renewed_tokens(metadata, &fresh)
++                .keys()
++                .cloned()
++                .collect::<Vec<_>>()
++        };
++        let all = ["bot_tool_token", "hands_token", "tool_token"];
++        assert_eq!(renew(&metadata, |_| {}), all);
++        // A tool revoked since the turn started goes away.
++        assert_eq!(
++            renew(&metadata, |[t, ..]| t.tools =
++                ToolPolicy::from_allowlist(vec!["slack".into()])),
++            all
++        );
++        // Any other identity renews nothing, hands included.
++        let others: [fn(&mut [TurnClaims; 3]); 5] = [
++            |[t, ..]| t.sub = "prn_other".into(),
++            |[t, ..]| t.fallback_principal = None,
++            |[t, ..]| t.requester = Some("prn_grace".into()),
++            |[t, ..]| t.as_of = Some("2026-01-01T00:00:00Z".into()),
++            |[t, ..]| t.execution_id = "exe_2".into(),
++        ];
++        for change in others {
++            assert!(renew(&metadata, change).is_empty());
++        }
++        // A token that could call more, or expires sooner, is left alone.
++        let wider: [fn(&mut [TurnClaims; 3]); 3] = [
++            |[t, ..]| t.tools.allowlist = None,
++            |[t, ..]| t.tools = ToolPolicy::from_allowlist(vec!["slack".into(), "new".into()]),
++            |[t, ..]| t.exp = 50,
++        ];
++        for change in wider {
++            assert_eq!(renew(&metadata, change), ["bot_tool_token", "hands_token"]);
++        }
++        // A turn never gains a kind of access it did not start with.
++        let bare = json!({"tool_token": metadata["tool_token"]});
++        assert_eq!(renew(&bare, |_| {}), ["tool_token"]);
++        assert!(renew(&json!({"hands_token": metadata["hands_token"]}), |_| {}).is_empty());
++
++        let blocked = |name: &str| ToolPolicy {
++            allowlist: None,
++            blocklist: Some(vec![name.into()]),
++        };
++        assert!(within_policy(&blocked("a"), &ToolPolicy::default()));
++        assert!(within_policy(&policy(&["b"]), &blocked("a")));
++        assert!(!within_policy(&policy(&["a"]), &blocked("a")));
++        assert!(!within_policy(&blocked("b"), &blocked("a")));
++    }
++
+     #[test]
+     fn only_the_verified_person_can_steer_their_account_turn() {
+         with_steer_brain(async |brain, mut root| {
+             root.key = "api:acl_test:s:room".into();
+             let input =
+                 json!({"type":"user","message":{"content":[{"type":"text","text":"draft"}]}});
+-            let token = codemode::TurnToken {
+-                requester: None,
+-                token: "test".into(),
+-                expires_at: i64::MAX,
+-                as_of: None,
+-            };
++            let token = test_token(&test_claims("bound", None));
+             let mut metadata = json!({"api_client_id":"acl_other","account_approver":{
+                 "principal":"prn_ada","email":"test@example.com","expires_at":i64::MAX
+             }});
+@@ -4712,7 +5160,7 @@ mod tests {
+                     &root.key,
+                     false,
+                     None,
+-                    Some(token),
++                    Some(token.clone()),
+                     None,
+                     None,
+                     None,
+@@ -4736,7 +5184,17 @@ mod tests {
+             let steer = async |fields: Option<&Value>| {
+                 brain
+                     .submit(
+-                        &root, "follow", &input, true, None, None, None, None, None, fields, None,
++                        &root,
++                        "follow",
++                        &input,
++                        true,
++                        None,
++                        Some(test_token(&test_claims("follow", None))),
++                        None,
++                        None,
++                        None,
++                        fields,
++                        None,
+                     )
+                     .await
+             };
+@@ -4856,9 +5314,9 @@ mod tests {
+                     request_id: "parent".into(),
+                     prompt: Prompt::new("delegate"),
+                     hand: None,
+-                    metadata: to_raw_value(&json!({"tool_token": {
+-                        "requester":"prn_ada", "token":"test", "expires_at":i64::MAX
+-                    }}))
++                    metadata: to_raw_value(&json!({
++                        "tool_token": test_token(&test_claims("parent", Some("prn_ada")))
++                    }))
+                     .unwrap(),
+                 })
+                 .await
+@@ -4871,7 +5329,7 @@ mod tests {
+                     &json!({"type":"user","message":{"content":[{"type":"text","text":"follow"}]}}),
+                     true,
+                     Some("prn_ada".into()),
+-                    None,
++                    Some(test_token(&test_claims("follow", Some("prn_ada")))),
+                     None,
+                     None,
+                     None,
+@@ -4892,12 +5350,7 @@ mod tests {
+             let submit = async |id: &str, text: &str, steer: bool| {
+                 let input =
+                     json!({"type":"user","message":{"content":[{"type":"text","text":text}]}});
+-                let token = (!steer).then(|| codemode::TurnToken {
+-                    requester: Some("prn_ada".into()),
+-                    token: "test".into(),
+-                    expires_at: i64::MAX,
+-                    as_of: None,
+-                });
++                let token = Some(test_token(&test_claims(id, Some("prn_ada"))));
+                 brain
+                     .submit(
+                         &root,
+diff --git a/crates/centaur-brain/src/worker/stall.rs b/crates/centaur-brain/src/worker/stall.rs
+new file mode 100644
+index 00000000..bc3f0ba5
+--- /dev/null
++++ b/crates/centaur-brain/src/worker/stall.rs
+@@ -0,0 +1,211 @@
++//! Ends a Responses stream that stops making progress.
++//!
++//! Nanocode's own idle timer restarts on every byte, so a dead generation that
++//! still receives keepalives hung until the provider closed it at 900 s. This
++//! one restarts only on events that advance the response.
++
++use std::{
++    borrow::Cow,
++    collections::HashSet,
++    sync::{Arc, Mutex, PoisonError},
++    time::{Duration, Instant},
++};
++
++use nanocode::codex::transport::host::{HostError, HostFuture, HostHttpBody};
++
++/// Healthy production calls were silent for up to 103 s (30 d max; Astra high up
++/// to 67 s), and Swarm runs Astra at ultra without reasoning summaries, so 360 s
++/// leaves wide room for slow reasoning while still catching 900 s hung streams.
++pub const LIMIT: Duration = Duration::from_secs(360);
++
++/// Nanocode threads whose last generation stalled.
++pub type Stalled = Arc<Mutex<HashSet<String>>>;
++
++pub struct Watched {
++    body: Box<dyn HostHttpBody>,
++    limit: Duration,
++    deadline: Instant,
++    /// The unfinished SSE line.
++    line: Vec<u8>,
++    thread: String,
++    stalled: Stalled,
++    /// The thread's previous generation also stalled.
++    again: bool,
++}
++
++impl Watched {
++    pub fn new(
++        body: Box<dyn HostHttpBody>,
++        limit: Duration,
++        thread: &str,
++        stalled: &Stalled,
++    ) -> Self {
++        let again = stalled
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .remove(thread);
++        Self {
++            body,
++            limit,
++            deadline: Instant::now() + limit,
++            line: Vec::new(),
++            thread: thread.to_owned(),
++            stalled: Arc::clone(stalled),
++            again,
++        }
++    }
++
++    /// Whether `chunk` completes a line that advances the response.
++    fn advances(&mut self, chunk: &[u8]) -> bool {
++        let mut advanced = false;
++        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
++            self.line.extend_from_slice(part);
++            if part.ends_with(b"\n") {
++                advanced = advanced || is_progress(&self.line);
++                self.line.clear();
++            }
++        }
++        advanced
++    }
++
++    /// One stall retries the model call. A second in a row restarts the turn
++    /// under its restart budget, because Nanocode would otherwise allow a call
++    /// dozens of attempts.
++    fn stall(&self) -> HostError {
++        let detail = format!(
++            "the Responses stream made no progress for {} s",
++            self.limit.as_secs()
++        );
++        if self.again {
++            return HostError::Interrupted { detail };
++        }
++        self.stalled
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .insert(self.thread.clone());
++        HostError::new(detail).with_reconnectable(true)
++    }
++}
++
++impl HostHttpBody for Watched {
++    fn next(&mut self) -> HostFuture<'_, Result<Option<Vec<u8>>, HostError>> {
++        Box::pin(async move {
++            let Ok(read) = nanocode_executor::timeout_at(self.deadline, self.body.next()).await
++            else {
++                return Err(self.stall());
++            };
++            if let Ok(Some(chunk)) = &read
++                && self.advances(chunk)
++            {
++                self.deadline = Instant::now() + self.limit;
++            }
++            read
++        })
++    }
++}
++
++/// Comments, `keepalive`, and repeated status events arrive while a response
++/// is dead as well as while it is slow, so they prove nothing.
++fn is_progress(line: &[u8]) -> bool {
++    #[derive(serde::Deserialize)]
++    struct Event<'a> {
++        #[serde(rename = "type", borrow)]
++        kind: Cow<'a, str>,
++    }
++    let Some(data) = line.strip_prefix(b"data:") else {
++        return false;
++    };
++    serde_json::from_slice::<Event<'_>>(data).is_ok_and(|event| {
++        event.kind == "error"
++            || event.kind.starts_with("response.")
++                && !matches!(&*event.kind, "response.in_progress" | "response.queued")
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const LIMIT: Duration = Duration::from_millis(400);
++
++    /// Sends each chunk after its delay, then keeps the connection open.
++    struct Script(std::vec::IntoIter<(u64, &'static str)>);
++
++    impl HostHttpBody for Script {
++        fn next(&mut self) -> HostFuture<'_, Result<Option<Vec<u8>>, HostError>> {
++            Box::pin(async move {
++                match self.0.next() {
++                    Some((delay, chunk)) => {
++                        nanocode_executor::sleep(Duration::from_millis(delay)).await;
++                        Ok(Some(chunk.as_bytes().to_vec()))
++                    }
++                    None => std::future::pending().await,
++                }
++            })
++        }
++    }
++
++    /// Chunks read before the stream failed, how long it took, and the error.
++    fn read(chunks: Vec<(u64, &'static str)>, stalled: &Stalled) -> (usize, Duration, HostError) {
++        nanocode_executor::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap()
++            .block_on(async {
++                let body = Box::new(Script(chunks.into_iter()));
++                let mut body = Watched::new(body, LIMIT, "thread", stalled);
++                let started = Instant::now();
++                let mut count = 0;
++                loop {
++                    match body.next().await {
++                        Ok(chunk) => count += usize::from(chunk.is_some()),
++                        Err(error) => return (count, started.elapsed(), error),
++                    }
++                }
++            })
++    }
++
++    #[test]
++    fn keepalives_do_not_hide_a_stalled_response() {
++        for beat in [
++            ": keepalive\n\n",
++            "event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n",
++            "data: {\"type\":\"response.in_progress\",\"response\":{}}\n\n",
++        ] {
++            let (count, elapsed, error) = read(vec![(50, beat); 200], &Stalled::default());
++            assert!(count > 0 && count < 200, "{beat}: {count}");
++            assert!(elapsed >= LIMIT, "{elapsed:?}");
++            assert!(error.is_reconnectable(), "{error}");
++        }
++    }
++
++    #[test]
++    fn a_silent_response_retries_once_and_then_restarts_the_turn() {
++        let stalled = Stalled::default();
++        assert!(read(vec![], &stalled).2.is_reconnectable());
++        assert!(matches!(
++            read(vec![], &stalled).2,
++            HostError::Interrupted { .. }
++        ));
++        // The restarted turn starts over with its own retry.
++        assert!(read(vec![], &stalled).2.is_reconnectable());
++        assert_eq!(stalled.lock().unwrap().len(), 1);
++    }
++
++    #[test]
++    fn slow_events_keep_a_response_alive_past_the_limit() {
++        // The second event is split across chunks and only counts once whole.
++        let event =
++            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"a\"}\n\n";
++        let chunks = vec![
++            (250, event),
++            (150, "data: {\"type\":\"response.output"),
++            (100, "_text.delta\",\"delta\":\"b\"}\r\n\r\n"),
++            (250, event),
++            (250, event),
++        ];
++        let (count, elapsed, _) = read(chunks, &Stalled::default());
++        assert_eq!(count, 5);
++        assert!(elapsed >= 2 * LIMIT, "{elapsed:?}");
++    }
++}
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index de4228b4..76a213bd 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -3129,9 +3129,8 @@ impl SessionRuntime {
+     ///
+     /// The token names the session's principal, the requesting user's
+     /// principal (whose always-available OAuth credentials iron-proxy layers
+-    /// on top), and the principal's tool filter. Steers do not mint one: a
+-    /// steer folds into a turn that already has its own, and re-minting would
+-    /// let a second user's credentials into someone else's turn.
++    /// on top), and the principal's tool filter. Steers mint their own in
++    /// [`Self::brain_steer_tokens`].
+     async fn brain_tool_token(
+         &self,
+         thread_key: &ThreadKey,
+@@ -3423,6 +3422,93 @@ impl SessionRuntime {
+             .map_err(|error| warn!(%thread_key, %error, "steer requester lookup failed"))
+     }
+ 
++    /// The tokens a steer needs as a turn of its own, bound to its request id
++    /// and already-resolved requester, and the same access signed again for
++    /// `running_id`, the turn it is meant to join. `Err` means that some access
++    /// a new turn would get could not be minted. Without a signer or a session
++    /// principal no turn gets any, so the steer needs none.
++    async fn brain_steer_tokens(
++        &self,
++        thread_key: &ThreadKey,
++        session: &Session,
++        request_id: &str,
++        running_id: &str,
++        requester: Option<String>,
++        delegated: bool,
++    ) -> Result<BrainSteerTokens, ()> {
++        // A verified person's turn never runs without that person.
++        if delegated && requester.is_none() {
++            return Err(());
++        }
++        let has_principal = session
++            .iron_control_principal
++            .as_deref()
++            .is_some_and(|principal| !principal.trim().is_empty());
++        let Some(signer) = self
++            .codemode_token_signer
++            .as_ref()
++            .filter(|_| has_principal)
++        else {
++            return Ok(BrainSteerTokens::default());
++        };
++        let resolved_bot = self
++            .brain_bot_config(thread_key, session)
++            .await
++            .map_err(|error| warn!(%thread_key, %error, "steer bot lookup failed"))?;
++        let fallback_principal =
++            brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
++        // From here on every token is one a new turn would get, so a missing one
++        // is a failure and never a reason to submit the steer with less.
++        let (tool, tool_grant) = self
++            .brain_tool_token_with_requester(
++                thread_key,
++                session,
++                request_id,
++                requester,
++                fallback_principal,
++                None,
++            )
++            .await
++            .ok_or(())?;
++        let as_of = session.as_of.as_deref();
++        let bot = match fallback_principal {
++            Some(bot) => Some(
++                self.brain_bot_tool_token(thread_key, bot, request_id, as_of, None)
++                    .await
++                    .ok_or(())?,
++            ),
++            None => None,
++        };
++        // Time-bounded sessions do not lease hands.
++        let hands_token = |id: &str| {
++            (self.hands_tokens && as_of.is_none())
++                .then(|| self.brain_hands_token(thread_key, session, id).ok_or(()))
++                .transpose()
++        };
++        let for_running = |grant: &TurnGrant| {
++            let grant = TurnGrant {
++                execution_id: running_id.to_owned(),
++                ..grant.clone()
++            };
++            signer
++                .sign(&grant, unix_now_secs())
++                .map(|(token, _)| token)
++                .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
++        };
++        let running = json!({
++            "execution_id": running_id,
++            "tool_token": for_running(&tool_grant)?,
++            "bot_tool_token": bot.as_ref().map(|(_, grant)| for_running(grant)).transpose()?,
++            "hands_token": hands_token(running_id)?,
++        });
++        Ok(BrainSteerTokens {
++            tool: Some(tool),
++            bot: bot.map(|(token, _)| token),
++            hands: hands_token(request_id)?,
++            running: Some(running),
++        })
++    }
++
+     /// Fold appended user messages into the thread's running brain turn.
+     async fn submit_brain_steer<'a>(
+         &self,
+@@ -3467,6 +3553,8 @@ impl SessionRuntime {
+                 started_by_api_client: false,
+             };
+         };
++        let mut metadata = metadata.peekable();
++        let delegated = is_delegated(metadata.peek().copied());
+         let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
+             return SteeringOutcome {
+                 status: SteeringStatus::NotDelivered,
+@@ -3518,19 +3606,48 @@ impl SessionRuntime {
+             if let Some(id) = account_principal {
+                 public.insert("account_approver".into(), json!({"principal": id}));
+             }
+-            // A steer folds into the running turn and uses its tokens. It
+-            // mints none: a steer that becomes a turn of its own runs without
+-            // Code Mode, so a hand would be no use to it.
++            // The running turn can end or restart before it reads the steer,
++            // which then runs as a turn of its own and needs its own tokens. If
++            // the steer does join it, that turn needs its access renewed.
++            let request_id = brain::new_request_id();
++            let Ok(tokens) = self
++                .brain_steer_tokens(
++                    thread_key,
++                    session,
++                    &request_id,
++                    &execution_id,
++                    requester.clone(),
++                    delegated,
++                )
++                .await
++            else {
++                warn!(
++                    component = COMPONENT_SESSION_RUNTIME,
++                    event = "session_brain_steer_tokens_failed",
++                    thread_key = %thread_key,
++                    execution_id = %execution_id,
++                    "could not mint the steer's own access; it was not submitted"
++                );
++                return SteeringOutcome {
++                    status: SteeringStatus::NotDelivered,
++                    execution_id: Some(execution_id),
++                    started_by_api_client,
++                };
++            };
++            // The Brain takes these out before it stores or replays anything.
++            if let Some(running) = tokens.running {
++                public.insert("running_turn_tokens".into(), running);
++            }
+             match brain
+                 .submit_turn(
+                     thread_key,
+-                    &brain::new_request_id(),
++                    &request_id,
+                     input_line,
+                     true,
+                     requester.as_deref(),
+-                    None,
+-                    None,
+-                    None,
++                    tokens.tool.as_deref(),
++                    tokens.bot.as_deref(),
++                    tokens.hands.as_deref(),
+                     None,
+                     Some(&Value::Object(public)),
+                     None,
+@@ -8259,6 +8376,16 @@ const SPEAKER_FIELDS: [&str; 4] = [
+     "user_id",
+ ];
+ 
++/// What a steer needs if it runs as a turn of its own.
++#[derive(Default)]
++struct BrainSteerTokens {
++    tool: Option<String>,
++    bot: Option<String>,
++    hands: Option<String>,
++    /// The same access for the turn the steer joins.
++    running: Option<Value>,
++}
++
+ /// Whether an API client runs this turn for a verified person.
+ fn is_delegated(metadata: Option<&Value>) -> bool {
+     metadata.is_some_and(|metadata| {
+@@ -10061,6 +10188,180 @@ mod tests {
+         );
+     }
+ 
++    /// The running turn can end or restart before it reads a steer, so each
++    /// steer carries tokens bound to its own request and its own requester.
++    #[tokio::test]
++    async fn nanocode_steer_carries_its_own_scoped_tokens() {
++        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
++
++        let fake_brain = crate::fake_brain::FakeBrain::start().await;
++        fake_brain.set_thread_status(json!({"running": "exe_running", "queued": []}));
++        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
++        let (private, public) = testing::pair();
++        let runtime = nanocode_test_runtime(&brain)
++            .with_codemode_token_signer(Some(Arc::new(
++                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
++            )))
++            .with_hands_tokens(true);
++        let thread_key = nanocode_test_thread_key();
++        let mut session = nanocode_test_session(&thread_key);
++        let steer = async |session: &Session, metadata: Value| {
++            runtime
++                .submit_brain_steer(
++                    &brain,
++                    &thread_key,
++                    session,
++                    vec![nanocode_steer_line(&thread_key)],
++                    std::iter::once(&metadata),
++                    None,
++                )
++                .await
++                .status
++        };
++        assert_eq!(steer(&session, json!({})).await, SteeringStatus::Delivered);
++        session.as_of = Some("2026-12-01T00:00:00Z".to_owned());
++        assert_eq!(steer(&session, json!({})).await, SteeringStatus::Delivered);
++
++        let turns = fake_brain.recorded_turns();
++        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
++        for (turn, as_of) in turns.iter().zip([None, session.as_of.as_deref()]) {
++            let claims = verifier
++                .verify(turn.body["tool_token"].as_str().expect("steer tool token"))
++                .unwrap();
++            assert_eq!(claims.sub, "prn_test");
++            assert_eq!(claims.thread_key, thread_key.as_str());
++            assert_eq!(turn.body["request_id"], claims.execution_id.as_str());
++            assert_eq!(json!(claims.requester), turn.body["requester"]);
++            assert_eq!(claims.as_of.as_deref(), as_of);
++            assert!(turn.body.get("bot_tool_token").is_none());
++            // The turn it joins is renewed with the same access under its own id.
++            let renewed = &turn.body["metadata"]["running_turn_tokens"];
++            assert_eq!(renewed["execution_id"], "exe_running");
++            let running = verifier
++                .verify(renewed["tool_token"].as_str().expect("renewed tool token"))
++                .unwrap();
++            assert_eq!(running.execution_id, "exe_running");
++            assert_eq!(
++                (running.sub, running.requester, running.as_of, running.tools),
++                (claims.sub, claims.requester, claims.as_of, claims.tools)
++            );
++            assert_eq!(renewed["hands_token"].is_string(), as_of.is_none());
++        }
++        let hands = TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
++            .unwrap()
++            .verify(turns[0].body["hands_token"].as_str().expect("hands token"))
++            .unwrap();
++        assert_eq!(hands.sub, "prn_test");
++        assert_eq!(hands.requester, None);
++        assert_eq!(turns[0].body["request_id"], hands.execution_id.as_str());
++        assert!(
++            turns[1].body.get("hands_token").is_none(),
++            "a time-bounded session leases no hand"
++        );
++
++        // A verified person who cannot be resolved is never submitted.
++        let person = json!({
++            "api_client_id": "acl_a", "requester_principal_foreign_id": "console-user-1"
++        });
++        assert_eq!(steer(&session, person).await, SteeringStatus::NotDelivered);
++        assert_eq!(fake_brain.recorded_turns().len(), 2);
++    }
++
++    /// A named bot's DM turn also gets the bot's own token. A steer that cannot
++    /// get one is refused, not submitted with less than a new turn would have.
++    #[tokio::test]
++    async fn nanocode_steer_is_not_delivered_when_expected_access_cannot_be_minted() {
++        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
++
++        struct Bot;
++
++        #[async_trait::async_trait]
++        impl SystemPromptSource for Bot {
++            async fn system_prompt(&self) -> Result<Option<String>, String> {
++                Ok(None)
++            }
++
++            async fn bot_config(&self, _: &str) -> Result<Option<BotBrainConfig>, String> {
++                Ok(Some(BotBrainConfig {
++                    principal_id: Some("prn_bot_ea".to_owned()),
++                    system_prompt: None,
++                    model: None,
++                    thinking_level: None,
++                }))
++            }
++        }
++
++        let fake_brain = crate::fake_brain::FakeBrain::start().await;
++        fake_brain.set_thread_status(json!({"running": "exe_running", "queued": []}));
++        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
++        let thread_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
++        let session = nanocode_test_session(&thread_key);
++        let (private, public) = testing::pair();
++        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
++        // The bot's policy cannot be read, then the user's, then neither fails.
++        for (unreadable, signed, expected) in [
++            (Some("prn_bot_ea"), true, SteeringStatus::NotDelivered),
++            (Some("prn_test"), true, SteeringStatus::NotDelivered),
++            (None, true, SteeringStatus::Delivered),
++            // No turn of this deployment gets tokens, so none is missing.
++            (Some("prn_bot_ea"), false, SteeringStatus::Delivered),
++        ] {
++            let pool =
++                sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
++                    .expect("create lazy pool");
++            let runtime = SessionRuntime::new(
++                PgSessionStore::new(pool),
++                SandboxRuntime::backend(
++                    Arc::new(crate::adoption_tests::MockBackend::new(
++                        SandboxStatus::Running,
++                        Vec::new(),
++                    )),
++                    SandboxSpec::new("test"),
++                ),
++                crate::adoption_tests::UnreadablePrincipal(unreadable),
++            )
++            .with_brain(Some(Arc::new(brain.clone())))
++            .with_codemode_token_signer(signed.then(|| Arc::clone(&signer)))
++            .with_hands_tokens(true)
++            .with_system_prompt_source(Some(Arc::new(Bot)));
++            let before = fake_brain.recorded_turns().len();
++            let outcome = runtime
++                .submit_brain_steer(
++                    &brain,
++                    &thread_key,
++                    &session,
++                    vec![nanocode_steer_line(&thread_key)],
++                    std::iter::once(&json!({})),
++                    None,
++                )
++                .await;
++            assert_eq!(outcome.status, expected, "{unreadable:?} {signed}");
++            let submitted = fake_brain.recorded_turns().len() - before;
++            assert_eq!(
++                submitted,
++                usize::from(expected == SteeringStatus::Delivered)
++            );
++        }
++
++        let turns = fake_brain.recorded_turns();
++        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
++        let bot = |token: &Value| verifier.verify(token.as_str().expect("bot token")).unwrap();
++        let own = bot(&turns[0].body["bot_tool_token"]);
++        let renewed = bot(&turns[0].body["metadata"]["running_turn_tokens"]["bot_tool_token"]);
++        assert_eq!(turns[0].body["request_id"], own.execution_id.as_str());
++        assert_eq!(renewed.execution_id, "exe_running");
++        assert_eq!(
++            (own.sub.as_str(), renewed.sub.as_str()),
++            ("prn_bot_ea", "prn_bot_ea")
++        );
++        assert!(turns[1].body.get("tool_token").is_none());
++        assert!(
++            turns[1].body["metadata"]
++                .get("running_turn_tokens")
++                .is_none()
++        );
++    }
++
+     #[tokio::test]
+     async fn security_only_idle_conflicts_allow_a_new_turn() {
+         let fake = crate::fake_brain::FakeBrain::start().await;
+@@ -12064,6 +12365,38 @@ mod adoption_tests {
+         }
+     }
+ 
++    /// Fails the lookup of one principal.
++    #[derive(Clone, Copy)]
++    pub(crate) struct UnreadablePrincipal(pub(crate) Option<&'static str>);
++
++    #[async_trait::async_trait]
++    impl SessionPrincipalRegistrar for UnreadablePrincipal {
++        async fn register_session(
++            &self,
++            _thread_key: &str,
++            _metadata: Option<&Value>,
++            _create_if_missing: bool,
++        ) -> Result<Principal, IronControlError> {
++            Ok(test_principal("prn_test"))
++        }
++
++        async fn register_requester(
++            &self,
++            _thread_key: &str,
++            _metadata: Option<&Value>,
++            _create_if_missing: bool,
++        ) -> Result<Option<Principal>, IronControlError> {
++            Ok(None)
++        }
++
++        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
++            if self.0 == Some(principal) {
++                return UnreachablePolicyRegistrar.get_principal(principal).await;
++            }
++            Ok(test_principal(principal))
++        }
++    }
++
+     #[async_trait::async_trait]
+     impl SessionPrincipalRegistrar for AdmissionProbeRegistrar {
+         async fn register_session(
