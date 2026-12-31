@@ -1147,6 +1147,11 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
         ),
         (
             "scope",
+            "channels:read,channels:history,groups:read,groups:history,chat:write,search:read.public,im:history",
+            format!("{not_allowed}im:history."),
+        ),
+        (
+            "scope",
             "channels:read,channels:history,groups:read,groups:history,im:history",
             format!("{not_granted}chat:write. {not_allowed}im:history."),
         ),
@@ -1170,11 +1175,12 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
     replies
         .push(json!({"ok":true,"team":{"id":"T12345"},"authed_user":{"id":"U12345"}}).to_string());
     replies.push(valid.to_string());
-    // Slack can add `identify` to what was asked for.
-    let mut identify = valid.clone();
-    identify["authed_user"]["scope"] =
-        json!("identify,channels:history,channels:read,groups:read,groups:history,chat:write");
-    replies.push(identify.to_string());
+    // Slack can add these two to what was asked for.
+    let mut extras = valid.clone();
+    extras["authed_user"]["scope"] = json!(
+        "identify,channels:history,channels:read,groups:read,groups:history,chat:write,search:read.public"
+    );
+    replies.push(extras.to_string());
     let (base, handle) = spawn_mock(replies).await;
     super::SLACK_API_BASE
         .scope(base, async {
@@ -1306,6 +1312,7 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
                     "code=mock",
                     "state=",
                     "identify",
+                    "search:read.public",
                     "U12345",
                     "U99999",
                     "T12345",
@@ -1323,7 +1330,7 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
             assert!(!page.contains("Try again") && !page.contains("(parse)"));
             assert!(!page.contains("U12345") && !page.contains("T12345"));
             assert_eq!(count().await, 0);
-            // Exactly the five, and then again with `identify`, which is not saved.
+            // Exactly the five, and then again with Slack's two extras, which are not saved.
             for _ in 0..2 {
                 assert_eq!(
                     connect(owner, get(&router, owner, start).await)

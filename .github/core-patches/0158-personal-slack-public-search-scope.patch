@@ -1,0 +1,93 @@
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/flow.rs b/crates/centaur-api-server/src/console/areas/oauth/flow.rs
+index 79e5926a..9ff4e2bc 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/flow.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/flow.rs
+@@ -555,7 +555,7 @@ async fn upsert_credential(
+     let now = centaur_console_db::timestamp::now();
+     let refreshable = provider.refreshable_result(result);
+     let scopes = match result.scope.as_ref() {
+-        // Checked already. Without Slack's own `identify`, which every later comparison would refuse.
++        // Checked already. Without the extras Slack adds, which every later comparison would refuse.
+         _ if payload.slack.is_some() => payload.scopes.clone(),
+         Some(scope) if !scope_blank(scope) => provider.parse_granted_scopes(scope),
+         _ => payload.scopes.clone(),
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs b/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs
+index 0141c5fc..6b304bb1 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/personal_slack.rs
+@@ -19,6 +19,10 @@ pub(super) fn exact_scopes(scopes: &[String]) -> bool {
+     scopes.len() == SCOPES.len() && SCOPES.iter().all(|s| scopes.iter().any(|g| g == s))
+ }
+ 
++/// Slack can grant these without being asked. They are never saved, and `rules` reaches nothing that
++/// needs them: `identify` only tells whose token this is, and `search:read.public` searches public channels.
++const IGNORED: [&str; 2] = ["identify", "search:read.public"];
++
+ /// Why Slack's answer cannot be used. Holds no code, token or ID, so it can be shown and logged.
+ pub(super) struct Refusal {
+     pub reason: &'static str,
+@@ -78,12 +82,11 @@ impl Binding {
+                 "Slack did not return personal access. Try again.",
+             ));
+         }
+-        // Slack can add `identify` by itself. It only tells whose token this is.
+         let granted = provider.parse_granted_scopes(&user["scope"]);
+         let extra: Vec<_> = granted
+             .iter()
+             .map(String::as_str)
+-            .filter(|scope| *scope != "identify" && !SCOPES.contains(scope))
++            .filter(|scope| !IGNORED.contains(scope) && !SCOPES.contains(scope))
+             .collect();
+         let missing: Vec<_> = SCOPES
+             .into_iter()
+diff --git a/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs b/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
+index 2b30b916..9d3ac21e 100644
+--- a/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
++++ b/crates/centaur-api-server/src/console/areas/oauth/tests_db.rs
+@@ -1145,6 +1145,11 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+             "identify,channels:read,channels:history,groups:read,groups:history,chat:write,search:read",
+             format!("{not_allowed}search:read."),
+         ),
++        (
++            "scope",
++            "channels:read,channels:history,groups:read,groups:history,chat:write,search:read.public,im:history",
++            format!("{not_allowed}im:history."),
++        ),
+         (
+             "scope",
+             "channels:read,channels:history,groups:read,groups:history,im:history",
+@@ -1170,11 +1175,12 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+     replies
+         .push(json!({"ok":true,"team":{"id":"T12345"},"authed_user":{"id":"U12345"}}).to_string());
+     replies.push(valid.to_string());
+-    // Slack can add `identify` to what was asked for.
+-    let mut identify = valid.clone();
+-    identify["authed_user"]["scope"] =
+-        json!("identify,channels:history,channels:read,groups:read,groups:history,chat:write");
+-    replies.push(identify.to_string());
++    // Slack can add these two to what was asked for.
++    let mut extras = valid.clone();
++    extras["authed_user"]["scope"] = json!(
++        "identify,channels:history,channels:read,groups:read,groups:history,chat:write,search:read.public"
++    );
++    replies.push(extras.to_string());
+     let (base, handle) = spawn_mock(replies).await;
+     super::SLACK_API_BASE
+         .scope(base, async {
+@@ -1306,6 +1312,7 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+                     "code=mock",
+                     "state=",
+                     "identify",
++                    "search:read.public",
+                     "U12345",
+                     "U99999",
+                     "T12345",
+@@ -1323,7 +1330,7 @@ async fn personal_slack_consent_requires_the_bound_account_and_only_approved_cal
+             assert!(!page.contains("Try again") && !page.contains("(parse)"));
+             assert!(!page.contains("U12345") && !page.contains("T12345"));
+             assert_eq!(count().await, 0);
+-            // Exactly the five, and then again with `identify`, which is not saved.
++            // Exactly the five, and then again with Slack's two extras, which are not saved.
+             for _ in 0..2 {
+                 assert_eq!(
+                     connect(owner, get(&router, owner, start).await)
