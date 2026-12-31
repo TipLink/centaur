@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
-index 8dcf58e9..e8812d18 100644
+index c775c846..0a269e45 100644
 --- a/crates/centaur-api-server/src/delegation_tests.rs
 +++ b/crates/centaur-api-server/src/delegation_tests.rs
 @@ -67,6 +67,7 @@ struct Fixture {
@@ -38,7 +38,7 @@ index 8dcf58e9..e8812d18 100644
              status,
              grants: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
              suffix,
-@@ -2368,8 +2375,11 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+@@ -2367,8 +2374,11 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
      )
      .await;
      let turn = f.last_brain_call("turns");
@@ -52,7 +52,7 @@ index 8dcf58e9..e8812d18 100644
      assert!(turn["metadata"]["api_client_id"].is_string());
      let grant = f
          .grants
-@@ -2544,8 +2554,8 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+@@ -2543,8 +2553,8 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
          turn["metadata"]["account_approver"]["accounts"],
          json!(accounts)
      );
@@ -63,7 +63,7 @@ index 8dcf58e9..e8812d18 100644
      let approver = turn["metadata"]["account_approver"].clone();
      let mut asks = execute();
      asks["metadata"] = json!({"supports_user_input":true});
-@@ -2553,20 +2563,32 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+@@ -2552,20 +2562,32 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
      let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
      f.send(&personal, &f.machine.1, &[], Some(&create), OK)
          .await;
@@ -99,7 +99,7 @@ index 8dcf58e9..e8812d18 100644
          let decision = json!({"id":"a","choice":choice,"payload_hash":hash});
          let result = f
              .send(&path, &f.machine.1, &headers, Some(&decision), OK)
-@@ -2646,6 +2668,170 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
+@@ -2645,6 +2667,170 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
      );
  }
  

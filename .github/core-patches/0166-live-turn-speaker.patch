@@ -326,7 +326,7 @@ index 20404760..4d56db84 100644
  
      let mut other = claims.clone();
 diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
-index 5159cd99..8dcf58e9 100644
+index 5159cd99..c775c846 100644
 --- a/crates/centaur-api-server/src/delegation_tests.rs
 +++ b/crates/centaur-api-server/src/delegation_tests.rs
 @@ -1100,7 +1100,7 @@ async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
@@ -400,7 +400,7 @@ index 5159cd99..8dcf58e9 100644
          // Being asked adds nothing to what the turn may do.
          let [with, without] = [&asked, &unproved].map(|turn| {
              for field in [
-@@ -1561,6 +1589,153 @@ async fn published_reply_files_are_scoped_to_the_authorized_thread() {
+@@ -1561,6 +1589,152 @@ async fn published_reply_files_are_scoped_to_the_authorized_thread() {
      f.send(&url, bot, &[], None, FORBIDDEN).await;
  }
  
@@ -492,10 +492,9 @@ index 5159cd99..8dcf58e9 100644
 +    .await
 +    .unwrap();
 +    sqlx::query(
-+        "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
-+         VALUES ('user',$1,$2,$2,now(),now())",
++        "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
++         VALUES ('user',$1,$1,now(),now())",
 +    )
-+    .bind(format!("user:outsider:{outsider_id}"))
 +    .bind(outsider_id)
 +    .execute(&f.console)
 +    .await
@@ -554,7 +553,7 @@ index 5159cd99..8dcf58e9 100644
  #[tokio::test]
  async fn channel_policy_and_zdr_apply_to_api_clients() {
      let Some(f) = Fixture::new().await else {
-@@ -2176,9 +2351,10 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+@@ -2176,9 +2350,10 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
          &f.machine.1,
          &other,
          Some(&execute()),
@@ -566,7 +565,7 @@ index 5159cd99..8dcf58e9 100644
      let response = f.send(&path, &f.machine.1, &headers, None, OK).await;
      assert_eq!(response["viewer"], f.ada.principal);
      let mut input = execute();
-@@ -2224,14 +2400,12 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+@@ -2224,14 +2399,12 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
      let steer = f.last_brain_call("turns");
      assert_eq!(steer["steer"], true);
      assert!(steer["metadata"].get("account_approver").is_none());
@@ -587,7 +586,7 @@ index 5159cd99..8dcf58e9 100644
      f.send(
          &messages,
          &f.machine.1,
-@@ -2477,7 +2651,7 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
+@@ -2477,7 +2650,7 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
      let ingress = "test-slackbot-key";
      let who = |person: &Person| {
          json!({"slack_user_id":person.slack,"slack_team_id":TEAM,"slack_home_team_id":TEAM,
@@ -596,7 +595,7 @@ index 5159cd99..8dcf58e9 100644
      };
      let turn = async |metadata: Value| {
          let mut body = execute();
-@@ -2488,6 +2662,27 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
+@@ -2488,6 +2661,27 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
      };
      let bound = turn(who(&f.ada)).await;
      assert_eq!(bound["principal"], f.ada.principal);
