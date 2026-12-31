@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "fd580e3f7c2aa2715d5d324ecb0eb293d170be64",
+  "result_tree": "030cb70e8cbcea3852248c3dd65c34de782b1d17",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -630,11 +630,11 @@
     },
     {
       "file": "0166-live-turn-speaker.patch",
-      "sha256": "44658f9ee3fe87c3086faa0fc38046a967e6342387c9f9c7fb8dd175899ceec0"
+      "sha256": "1bcfd90bd1c80ff93a5212b3a33d6e11b44af5f555dd9d67531a5651e9e7a252"
     },
     {
       "file": "0167-continue-privately.patch",
-      "sha256": "27f942d90c50afa0d341fdd238f853ee70e27167f4e9cf574bbfbe6905a0a124"
+      "sha256": "b03d163fb7cc58cf413612fefd8cc000f8e2791d046be3fab2f497543a0bc35e"
     }
   ]
 }

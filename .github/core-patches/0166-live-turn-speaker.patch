@@ -326,7 +326,7 @@ index 20404760..4d56db84 100644
  
      let mut other = claims.clone();
 diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
-index 5159cd99..6df99e3b 100644
+index 5159cd99..8dcf58e9 100644
 --- a/crates/centaur-api-server/src/delegation_tests.rs
 +++ b/crates/centaur-api-server/src/delegation_tests.rs
 @@ -1100,7 +1100,7 @@ async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
@@ -492,8 +492,8 @@ index 5159cd99..6df99e3b 100644
 +    .await
 +    .unwrap();
 +    sqlx::query(
-+        "INSERT INTO principals(kind,foreign_id,console_user_id,created_at,updated_at)
-+         VALUES ('user',$1,$2,now(),now())",
++        "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
++         VALUES ('user',$1,$2,$2,now(),now())",
 +    )
 +    .bind(format!("user:outsider:{outsider_id}"))
 +    .bind(outsider_id)

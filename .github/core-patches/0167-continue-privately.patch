@@ -1,5 +1,5 @@
 diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
-index 6df99e3b..4edb7082 100644
+index 8dcf58e9..e8812d18 100644
 --- a/crates/centaur-api-server/src/delegation_tests.rs
 +++ b/crates/centaur-api-server/src/delegation_tests.rs
 @@ -67,6 +67,7 @@ struct Fixture {

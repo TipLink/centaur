@@ -1684,8 +1684,8 @@ async fn foreign_workspace_paired_speaker_is_refused_on_unlisted_slack_channel()
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO principals(kind,foreign_id,console_user_id,created_at,updated_at)
-         VALUES ('user',$1,$2,now(),now())",
+        "INSERT INTO principals(kind,foreign_id,console_user_id,created_by_id,created_at,updated_at)
+         VALUES ('user',$1,$2,$2,now(),now())",
     )
     .bind(format!("user:outsider:{outsider_id}"))
     .bind(outsider_id)
