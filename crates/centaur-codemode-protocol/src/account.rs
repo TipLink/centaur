@@ -48,10 +48,13 @@ pub enum Action {
         cursor: Option<String>,
     },
     SlackSend {
-        channel: String,
+        /// Without an ID, the executor finds the channel by its exact name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
         channel_name: String,
+        /// The channel includes people outside the company.
+        #[serde(default)]
         external: bool,
-        private: bool,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_ts: Option<String>,
@@ -287,24 +290,24 @@ impl Operation {
         if !slack_id(team, 'T') || !slack_id(user, 'U') {
             return None;
         }
-        let mut details = vec![detail("Workspace ID", team), detail("Member ID", user)];
         if let Action::SlackSend {
             channel,
             channel_name,
             external,
-            private,
             text,
             thread_ts,
         } = action
         {
-            if !(slack_id(&channel, 'C') || (private && slack_id(&channel, 'G')))
-                || (private && !external)
+            if !channel
+                .iter()
+                .all(|id| slack_id(id, 'C') || slack_id(id, 'G'))
                 || channel_name.trim().is_empty()
                 || channel_name.chars().any(|c| {
                     c.is_whitespace()
                         || c.is_control()
                         || matches!(c, '#' | '<' | '>' | '|' | '@')
                         || directional(c)
+                        || invisible(c)
                 })
                 || text.trim().is_empty()
                 || text
@@ -321,37 +324,39 @@ impl Operation {
             if literal.chars().count() > 40_000 {
                 return None;
             }
-            let mut payload = json!({"channel":channel,"text":literal,"parse":"none","mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
-            details.push(detail("Channel", &format!("#{channel_name} ({channel})")));
-            details.push(detail(
-                "Audience",
-                if private {
-                    "Private Slack Connect · includes external members"
-                } else if external {
-                    "Public Slack Connect · includes external members"
-                } else {
-                    "Public channel · internal"
-                },
-            ));
+            let mut payload = json!({"text":literal,"parse":"none","mrkdwn":false,"unfurl_links":false,"unfurl_media":false});
+            // The IDs stay in the approved operation, not on the card.
+            let mut details = vec![detail("Channel", &format!("#{channel_name}"))];
+            if external {
+                details.push(detail("Audience", "Includes people outside your company"));
+            }
             if let Some(ts) = thread_ts {
-                if !slack_timestamp(&ts) {
+                // A timestamp only means something in a known channel.
+                if channel.is_none() || !slack_timestamp(&ts) {
                     return None;
                 }
-                details.push(detail("Reply to Slack timestamp", &ts));
+                details.push(detail("Reply", "In a thread"));
                 payload["thread_ts"] = json!(ts);
+            }
+            if let Some(id) = channel {
+                payload["channel"] = json!(id);
             }
             details.push(detail("Message", &text));
             return Some(Self(
                 json!({"account":{"team":team,"user":user},"method":"POST",
                 "url":"https://slack.com/api/chat.postMessage","payload":payload,
-                "channel_name":channel_name,"external":external,"private":private,
+                "channel_name":channel_name,"external":external,
                 "display":{"service":"Slack","action":"Send as you in Slack","effect":"write","details":details}}),
             ));
         }
-        details.push(detail(
-            "Scope",
-            "Joined public channels and Slack Connect, including private Slack Connect only",
-        ));
+        let mut details = vec![
+            detail("Workspace ID", team),
+            detail("Member ID", user),
+            detail(
+                "Scope",
+                "Joined public channels and Slack Connect, including private Slack Connect only",
+            ),
+        ];
         let (label, path, mut params, cursor) = match action {
             Action::SlackChannels { cursor } => (
                 "Preview joined Slack channels privately",
@@ -760,24 +765,32 @@ mod tests {
     #[test]
     fn slack_send_is_a_single_confirmed_message_and_audience() {
         let grant = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true,"send":true});
-        let post = json!({"action":"slack_send","channel":"C123","channel_name":"release-partners","external":true,"private":false,
+        let post = json!({"action":"slack_send","channel":"C123","channel_name":"release-partners","external":true,
             "text":"Schedule <tomorrow> & confirm\n<!here>","thread_ts":"1234567890.111222"});
         let propose = |grant: &Value, v: Value| {
             serde_json::from_value(v)
                 .ok()
                 .and_then(|action| Operation::propose(grant, action))
         };
-        let mut direct = post.clone();
-        direct["private"] = json!(true);
-        direct["external"] = json!(false);
-        assert!(propose(&grant, direct.clone()).is_none());
-        direct["external"] = json!(true);
-        direct["channel"] = json!("G123");
-        assert!(
-            propose(&grant, direct).unwrap().value()["display"]
-                .to_string()
-                .contains("Private Slack Connect")
+        // A name and a text are enough for one card.
+        let plain = json!({"action":"slack_send","channel_name":"general","text":"Hello <b>\nAda"});
+        let request = propose(&grant, plain.clone()).unwrap();
+        let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
+        assert_eq!(
+            approved.value()["display"]["details"],
+            json!([
+                detail("Channel", "#general"),
+                detail("Message", "Hello <b>\nAda")
+            ])
         );
+        assert!(approved.value()["payload"].get("channel").is_none());
+        assert_eq!(approved.value()["external"], false);
+        let mut unknown_channel = plain;
+        unknown_channel["thread_ts"] = json!("1234567890.111222");
+        assert!(propose(&grant, unknown_channel).is_none());
+        let mut legacy = post.clone();
+        legacy["channel"] = json!("G123");
+        assert!(propose(&grant, legacy).is_some());
         let mut no_send = grant.clone();
         no_send["send"] = json!(false);
         assert!(propose(&no_send, post.clone()).is_none());
@@ -794,29 +807,30 @@ mod tests {
         );
         let display = &op["display"];
         assert_eq!(display["effect"], "write");
-        for part in [
-            "Slack Connect",
-            "#release-partners",
-            "C123",
-            "1234567890.111222",
-            "U1",
-            "T1",
-        ] {
-            assert!(display.to_string().contains(part));
-        }
-        assert!(
-            display["details"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["value"] == post["text"])
+        assert_eq!(
+            display["details"],
+            json!([
+                detail("Channel", "#release-partners"),
+                detail("Audience", "Includes people outside your company"),
+                detail("Reply", "In a thread"),
+                detail("Message", post["text"].as_str().unwrap()),
+            ])
         );
+        // The card leaves these out, but the approved operation still holds them.
+        for part in ["C123", "1234567890.111222", "U1", "T1"] {
+            assert!(!display.to_string().contains(part));
+            assert!(raw.contains(part));
+        }
+        // The payload hash covers the whole operation, so another channel is another approval.
+        let mut elsewhere = post.clone();
+        elsewhere["channel"] = json!("C9");
+        let elsewhere = propose(&grant, elsewhere).unwrap();
+        assert_eq!(elsewhere.value()["display"], request.value()["display"]);
+        assert_ne!(elsewhere.value(), request.value());
         for (key, value) in [
-            ("channel", json!("C9")),
             ("channel_name", json!("other")),
             ("external", json!(false)),
-            ("private", json!(true)),
-            ("thread_ts", json!("123.1")),
+            ("thread_ts", Value::Null),
             ("text", json!("different")),
         ] {
             let mut edited = request.value().clone();
@@ -825,12 +839,12 @@ mod tests {
         }
         for (key, value) in [
             ("channel", json!("D1")),
-            ("channel", json!("G1")),
             ("channel", json!("U1")),
             ("channel", json!("C1&other")),
             ("channel_name", json!("")),
+            ("channel_name", json!("release\u{200b}")),
             ("external", Value::Null),
-            ("private", Value::Null),
+            ("private", json!(true)),
             ("text", json!("  ")),
             ("text", json!("unsafe\u{202e}")),
             ("thread_ts", json!("12.3&broadcast=true")),

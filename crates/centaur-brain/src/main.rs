@@ -2,6 +2,7 @@
 
 mod account_calls;
 mod activity_summary;
+mod admission;
 mod astra;
 mod blocks;
 mod codemode;

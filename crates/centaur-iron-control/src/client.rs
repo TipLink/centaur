@@ -177,7 +177,8 @@ impl IronControlClient {
             requester_id,
             &self.shared_trace_roles,
         )
-        .await?)
+        .await?
+        .all)
     }
 
     /// Look up an existing principal by natural identity (`(slack_team_id,

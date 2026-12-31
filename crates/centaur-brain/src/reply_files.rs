@@ -4,6 +4,25 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use centaur_codemode_protocol::wire::AttachedFile;
 use sqlx::PgPool;
 
+fn env_flag_enabled(key: &str) -> bool {
+    !matches!(
+        std::env::var(key)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
+pub fn compliance_zdr_enclave() -> bool {
+    env_flag_enabled("COMPLIANCE_ZDR_ENCLAVE")
+}
+
+pub fn claude_preview_allowed(zdr: bool, thread_key: &str) -> bool {
+    !zdr || thread_key.starts_with("wf:")
+}
+
 pub fn enabled() -> bool {
     [
         "COMPLIANCE_ZDR_ENCLAVE",
@@ -11,16 +30,7 @@ pub fn enabled() -> bool {
         "BRAIN_DISABLE_FILES",
     ]
     .iter()
-    .all(|key| {
-        matches!(
-            std::env::var(key)
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    })
+    .all(|key| !env_flag_enabled(key))
 }
 
 /// How a thread's files reach its reader. The execute schema and the prompt
@@ -149,4 +159,41 @@ pub async fn finish_completed(
         finish(pool, thread, &execution, true).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_preview_allowed;
+
+    #[test]
+    fn claude_preview_allowed_gates_non_workflow_threads_in_zdr_enclave() {
+        for thread in [
+            "wf:task-1:agent:compliance_document_review:case1",
+            "api:magnify-compliance:case:case_1",
+            "api:magnify:s:1",
+            "slack:C123:1700000000.000100",
+        ] {
+            assert!(
+                claude_preview_allowed(false, thread),
+                "non-ZDR should allow {thread}"
+            );
+        }
+
+        assert!(claude_preview_allowed(
+            true,
+            "wf:task-1:agent:compliance_document_review:case1"
+        ));
+        for refused in [
+            "api:magnify-compliance:case:case_1",
+            "api:magnify:s:1",
+            "slack:C123:1700000000.000100",
+            "xwf:task-1",
+            "",
+        ] {
+            assert!(
+                !claude_preview_allowed(true, refused),
+                "ZDR enclave must refuse {refused}"
+            );
+        }
+    }
 }

@@ -15,6 +15,37 @@ pub enum UserInputError {
     Conflict(String),
 }
 
+/// The name of someone who may join a turn or answer a question of a teammate in
+/// this chat. This is the only place that decides who that is: one of our own
+/// people in a Slack channel, or whoever a client lets into its shared chat.
+/// `metadata` holds the fields that authentication or Slack ingress vouched for.
+pub fn teammate<'a>(thread_key: &ThreadKey, metadata: &'a Value) -> Option<&'a str> {
+    let ours = match thread_key.chat_destination() {
+        Some(ChatDestination::Slack { channel_id, .. }) => {
+            !channel_id.starts_with('D')
+                && (is_delegated(Some(metadata))
+                    || (speaker_field(metadata, "slack_user_id").is_some()
+                        && centaur_iron_control::eligible_slack_requester_team(metadata).is_some()))
+        }
+        _ => speaker_field(metadata, "api_client_id")
+            .is_some_and(|id| thread_key.as_str().starts_with(&format!("api:{id}:s:"))),
+    };
+    ours.then(|| {
+        ["slack_display_name", "user_name"]
+            .into_iter()
+            .find_map(|key| speaker_field(metadata, key))
+            .unwrap_or("A teammate")
+    })
+}
+
+/// Whoever answers. Brain decides whether they may.
+#[derive(Clone, Copy, Debug)]
+pub struct Responder<'a> {
+    pub user_id: &'a str,
+    /// Who they are, when they answer in place of the requester. See [`teammate`].
+    pub teammate: Option<&'a Value>,
+}
+
 pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
     let metadata = metadata?;
     if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
@@ -125,15 +156,22 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         execution_id: &str,
         request_id: &str,
-        responder_user_id: &str,
+        responder: Responder<'_>,
         answers: &UserInputAnswers,
     ) -> Result<SessionUserInputRequest, SessionRuntimeError> {
+        let responder_user_id = responder.user_id;
+        let teammate = match responder.teammate {
+            Some(fields) => Some(teammate(thread_key, fields).ok_or(UserInputError::Forbidden)?),
+            None => None,
+        };
         let session = match self.store.get_session(thread_key).await {
             Ok(session) => session,
             Err(SessionStoreError::NotFound { .. }) => return Err(UserInputError::NotFound.into()),
             Err(error) => return Err(error.into()),
         };
         self.admit_harness(&session.harness_type)?;
+        self.check_personal_owner(&session, responder.teammate.into_iter())
+            .await?;
         if let Some(brain) = self.nanocode_brain(&session) {
             if request_id.trim().is_empty() {
                 return Err(UserInputError::NotFound.into());
@@ -146,6 +184,7 @@ impl SessionRuntime {
                     execution_id,
                     request_id,
                     responder_user_id,
+                    teammate.is_some(),
                 )
                 .await;
             return brain
@@ -154,6 +193,7 @@ impl SessionRuntime {
                     request_id,
                     execution_id,
                     responder_user_id,
+                    teammate,
                     answers,
                     brain::RefreshedAnswerTokens {
                         tool_token: tool_token.as_deref(),
@@ -236,6 +276,7 @@ impl SessionRuntime {
     /// `request_user_input` prompt on a running `nanocode` turn. Fails safe on
     /// any lookup/policy error by omitting the affected token so any still-valid
     /// token on the running turn is preserved untouched.
+    #[allow(clippy::too_many_arguments)]
     async fn mint_refreshed_brain_answer_tokens(
         &self,
         brain: &BrainClient,
@@ -244,6 +285,7 @@ impl SessionRuntime {
         execution_id: &str,
         request_id: &str,
         responder_user_id: &str,
+        teammate: bool,
     ) -> (Option<String>, Option<String>, Option<String>) {
         if self.codemode_token_signer.is_none()
             || session
@@ -279,7 +321,7 @@ impl SessionRuntime {
         };
         if state.request.status != "pending"
             || state.request.execution_id != execution_id
-            || state.request.requester_user_id.as_deref() != Some(responder_user_id)
+            || (!teammate && state.request.requester_user_id.as_deref() != Some(responder_user_id))
         {
             return (None, None, None);
         }
@@ -316,7 +358,8 @@ impl SessionRuntime {
                 thread_key,
                 session,
                 execution_id,
-                ctx.requester,
+                // A teammate's answer takes the asker's access from the turn.
+                ctx.requester.filter(|_| !teammate),
                 fallback_principal,
                 ctx.tool_policy.as_ref(),
             )
@@ -438,6 +481,8 @@ pub(super) async fn persist_user_input_output(
                 questions,
                 status: "pending".to_owned(),
                 answers: None,
+                open_to_teammates: false,
+                answered_by: None,
             };
             ctx.store
                 .record_user_input_request(thread_key, &request, &ctx.stdout_owner_id)
@@ -465,6 +510,71 @@ pub(super) async fn persist_user_input_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_teammate_is_one_of_our_own_people_in_a_chat_they_share() {
+        let slack = json!({"slack_user_id":"U2","slack_team_id":"T1","slack_home_team_id":"T1",
+            "slack_display_name":"Ben"});
+        let app = json!({"api_client_id":"acl_a","requester_principal_foreign_id":"console-user-2",
+            "user_name":"Ben"});
+        let without = |fields: &Value, key: &str| {
+            let mut fields = fields.clone();
+            fields.as_object_mut().unwrap().remove(key);
+            fields
+        };
+        let ben = Some("Ben");
+        let channel = "slack:T1:C1:1.1";
+        for (key, fields, expected) in [
+            // Channels, private channels and group messages, also a named bot's.
+            (channel, slack.clone(), ben),
+            ("slack:C1:1.1", slack.clone(), ben),
+            ("slack:T1:G1:1.1", slack.clone(), ben),
+            ("slack:bot:ea:T1:C1:1.1", slack.clone(), ben),
+            // Someone who has no principal yet, or whose name is missing.
+            (
+                channel,
+                without(&slack, "slack_display_name"),
+                Some("A teammate"),
+            ),
+            // Someone verified by the app that Slack threads are read in.
+            (channel, app.clone(), ben),
+            ("slack:T1:D1:1.1", slack.clone(), None),
+            ("slack:bot:ea:T1:D1:1.1", slack.clone(), None),
+            ("slack:T1:D1:1.1", app.clone(), None),
+            // Another company, a failed profile lookup, a bot, a GitHub comment.
+            (
+                channel,
+                json!({"slack_user_id":"U9","slack_team_id":"T9","slack_home_team_id":"T1"}),
+                None,
+            ),
+            (channel, without(&slack, "slack_home_team_id"), None),
+            (channel, without(&slack, "slack_team_id"), None),
+            (channel, without(&slack, "slack_user_id"), None),
+            (
+                channel,
+                without(&app, "requester_principal_foreign_id"),
+                None,
+            ),
+            (channel, json!({}), None),
+            ("github:acme/app:7", slack.clone(), None),
+            ("github:acme/app:7", json!({"github_login":"ben"}), None),
+            // An app's own chats: shared, then personal, a case, another app's.
+            ("api:acl_a:s:room", app.clone(), ben),
+            (
+                "api:acl_a:s:room",
+                json!({"api_client_id":"acl_a"}),
+                Some("A teammate"),
+            ),
+            ("api:acl_a:p:room", app.clone(), None),
+            ("api:acl_a:case:1:inq_1", app.clone(), None),
+            ("api:acl_a:room", app.clone(), None),
+            ("api:acl_b:s:room", app.clone(), None),
+            ("api:acl_a:s:room", slack.clone(), None),
+        ] {
+            let key = ThreadKey::parse(key).unwrap();
+            assert_eq!(teammate(&key, &fields), expected, "{key} {fields}");
+        }
+    }
 
     #[test]
     fn refresh_intersects_original_and_current_tools() {
@@ -589,6 +699,7 @@ mod tests {
                 "exe_1",
                 "req-1",
                 "U1",
+                false,
             )
             .await;
         let claims = verifier
@@ -618,6 +729,7 @@ mod tests {
                     "exe_1",
                     "req-1",
                     "U2",
+                    false,
                 )
                 .await,
             (None, None, None)
@@ -631,10 +743,31 @@ mod tests {
                     "exe_other",
                     "req-1",
                     "U1",
+                    false,
                 )
                 .await,
             (None, None, None)
         );
+
+        // A teammate's answer brings the room's access, which names nobody.
+        let (tool, bot_tool, hands) = runtime
+            .mint_refreshed_brain_answer_tokens(
+                &brain,
+                &ch_key,
+                &ch_session,
+                "exe_1",
+                "req-1",
+                "U2",
+                true,
+            )
+            .await;
+        let room = verifier.verify(tool.as_deref().unwrap()).unwrap();
+        assert_eq!((room.requester, room.sub), (None, claims.sub));
+        assert_eq!(
+            (room.execution_id, room.tools),
+            (claims.execution_id, claims.tools)
+        );
+        assert!(bot_tool.is_none() && hands.is_some());
 
         // 2. Named-bot 1:1 DM: refreshes tool_token (with fallback), bot_tool_token, and hands_token.
         let dm_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
@@ -662,6 +795,7 @@ mod tests {
                 "exe_dm",
                 "req-dm",
                 "U1",
+                false,
             )
             .await;
         let dm_claims = verifier.verify(tool.as_deref().expect("dm tool")).unwrap();
@@ -699,6 +833,7 @@ mod tests {
                 "exe_asof",
                 "req-asof",
                 "U1",
+                false,
             )
             .await;
         let as_of_claims = verifier
@@ -729,6 +864,7 @@ mod tests {
                     "exe_legacy",
                     "req-legacy",
                     "U1",
+                    false,
                 )
                 .await,
             (None, None, None)
@@ -739,6 +875,7 @@ mod tests {
                 "req-legacy",
                 "exe_legacy",
                 "U1",
+                None,
                 &answers,
                 brain::RefreshedAnswerTokens::default(),
             )

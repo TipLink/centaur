@@ -1478,6 +1478,7 @@ async fn sandbox_permissions_check_turn_claims_before_attesting() {
     let (status, body) = sandbox_permissions(&app, &legacy).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["data"].get("turn").is_none());
+    assert_eq!(body["data"]["requester_hosts"], json!(["*"]));
 
     let key = "slack:C123:10.5";
     let execution = "request-42";

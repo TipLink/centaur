@@ -20,7 +20,6 @@ use centaur_session_core::user_input::{
     validate_user_input_questions,
 };
 use nanocode::{
-    durability::{SqlAccess, SqlStatement},
     session_host::{LogEntry, TurnRecord, TurnState},
     tool_contract::{
         Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
@@ -31,7 +30,8 @@ use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::{
-    codemode::{HandsToken, TurnToken},
+    admission::{self, Admission, Sender},
+    codemode::{HandsToken, TurnToken, Turns as _},
     worker::{PAGE_LIMIT, ThreadError, ThreadLog},
 };
 
@@ -121,6 +121,9 @@ pub struct Answer {
     pub execution_id: String,
     pub responder_user_id: String,
     pub answers: UserInputAnswers,
+    /// The name of a teammate who answers in place of the requester.
+    #[serde(default)]
+    pub teammate: Option<String>,
     #[serde(default)]
     pub tool_token: Option<String>,
     #[serde(default)]
@@ -134,6 +137,8 @@ pub struct RefreshedTokens {
     pub tool_token: Option<(TurnToken, TurnClaims)>,
     pub bot_tool_token: Option<(TurnToken, TurnClaims)>,
     pub hands_token: Option<(HandsToken, TurnClaims)>,
+    /// The tool token again, without the person whom the first one names.
+    pub room_tool_token: Option<(TurnToken, TurnClaims)>,
 }
 
 impl RefreshedTokens {
@@ -146,6 +151,7 @@ pub struct AnswerSubmission {
     pub id: String,
     pub execution_id: String,
     pub responder_user_id: String,
+    pub teammate: Option<String>,
     pub answers: UserInputAnswers,
     pub refreshed_tokens: Result<Box<RefreshedTokens>, String>,
 }
@@ -254,6 +260,8 @@ impl History {
                                 body.get("answers").cloned().unwrap_or(Value::Null),
                             )
                             .map_err(|e| e.to_string())?;
+                            request.answered_by =
+                                body["payload"]["answered_by"].as_str().map(Into::into);
                         }
                     }
                     _ => {}
@@ -289,7 +297,7 @@ impl Journal {
                 "payload": request,
             })
         } else {
-            json!({
+            let mut body = json!({
                 "type": SESSION_USER_INPUT_RESOLVED_EVENT,
                 "request_id": execution,
                 "answers": request.answers,
@@ -299,7 +307,11 @@ impl Journal {
                     "status": request.status,
                     "reason": if request.answers.is_some() { "answered" } else { "cancelled" },
                 }
-            })
+            });
+            if let Some(name) = &request.answered_by {
+                body["payload"]["answered_by"] = json!(name);
+            }
+            body
         };
         let entry = LogEntry {
             request_id: Some(execution.clone()),
@@ -347,6 +359,8 @@ impl Journal {
             questions,
             status: "pending".into(),
             answers: None,
+            open_to_teammates: false,
+            answered_by: None,
         };
         let seq = match self.append(&request).await {
             Ok(seq) => seq,
@@ -404,6 +418,20 @@ impl Journal {
         Ok(())
     }
 
+    /// Whether a teammate may read and answer this question now. Read afresh
+    /// each time, because what the turn does next can close it.
+    async fn open_to_teammates(&self, request: &Request) -> bool {
+        self.admit(request, false, true).await.is_some()
+    }
+
+    async fn admit(&self, request: &Request, asked: bool, teammate: bool) -> Option<Admission> {
+        let running = self.log.running().await.ok()??;
+        if running.request_id != request.execution_id || running.cancel_requested {
+            return None;
+        }
+        admission::admit(&self.log, &running, Sender::Answer { asked, teammate }).await
+    }
+
     async fn api(&mut self, op: Operation) -> Result<Value, ThreadError> {
         let get = |id: &str| {
             self.history
@@ -432,7 +460,7 @@ impl Journal {
                 Ok(Value::Null)
             }
             Operation::List => {
-                let pending: Vec<&Request> = self
+                let mut pending: Vec<Request> = self
                     .history
                     .order
                     .iter()
@@ -444,14 +472,19 @@ impl Journal {
                                 .get(&r.request_id)
                                 .is_some_and(|w| !w.is_closed())
                     })
+                    .cloned()
                     .collect();
+                for request in &mut pending {
+                    request.open_to_teammates = self.open_to_teammates(request).await;
+                }
                 Ok(json!({ "requests": pending }))
             }
             Operation::Get {
                 id,
                 include_turn_tokens,
             } => {
-                let request = get(&id)?;
+                let mut request = get(&id)?;
+                request.open_to_teammates = self.open_to_teammates(&request).await;
                 if !include_turn_tokens {
                     return Ok(json!(request));
                 }
@@ -459,13 +492,9 @@ impl Journal {
                     .map_err(|e| ThreadError::Internal(e.to_string()))?;
                 if request.status == "pending"
                     && self.waiters.get(&id).is_some_and(|w| !w.is_closed())
-                    && let Some(turn) = self
-                        .log
-                        .turn(&request.execution_id)
+                    && let Some(turn) = admission::running_turn(&self.log, &request.execution_id)
                         .await
-                        .map_err(|e| ThreadError::Internal(e.to_string()))?
-                    && turn.state == TurnState::Running
-                    && !turn.cancel_requested
+                        .map_err(ThreadError::Internal)?
                 {
                     #[derive(Default, Deserialize)]
                     struct MetadataTokens {
@@ -501,13 +530,13 @@ impl Journal {
                     id,
                     execution_id,
                     responder_user_id,
+                    teammate,
                     answers,
                     refreshed_tokens,
                 } = *submission;
-                let request = get(&id)?;
-                if request.requester_user_id.as_deref() != Some(&responder_user_id)
-                    || responder_user_id.trim().is_empty()
-                {
+                let mut request = get(&id)?;
+                let asked = request.requester_user_id.as_deref() == Some(&responder_user_id);
+                if responder_user_id.trim().is_empty() || !(asked || teammate.is_some()) {
                     return Err(ThreadError::Forbidden);
                 }
                 if request.execution_id != execution_id {
@@ -539,14 +568,10 @@ impl Journal {
                     }
                     return Err(ThreadError::Conflict("question is no longer active".into()));
                 }
-                let turn = self
-                    .log
-                    .turn(&execution_id)
+                let turn = admission::running_turn(&self.log, &execution_id)
                     .await
-                    .map_err(|e| ThreadError::Internal(e.to_string()))?;
-                let Some(turn) =
-                    turn.filter(|r| r.state == TurnState::Running && !r.cancel_requested)
-                else {
+                    .map_err(ThreadError::Internal)?;
+                let Some(turn) = turn else {
                     let _ = self
                         .finish(request, None, "execution is no longer active")
                         .await;
@@ -555,7 +580,18 @@ impl Journal {
                     ));
                 };
                 let refreshed = refreshed_tokens.map_err(ThreadError::BadRequest)?;
-                if !refreshed.is_empty()
+                let admission = self
+                    .admit(&request, asked, teammate.is_some())
+                    .await
+                    .ok_or(ThreadError::Forbidden)?;
+                if admission == Admission::GiveUpAccessThenJoin {
+                    let given_up = admission::renew(&self.log, &execution_id, &refreshed, true)
+                        .await
+                        .map_err(ThreadError::Internal)?;
+                    if !given_up {
+                        return Err(ThreadError::Conflict(admission::REFUSED.into()));
+                    }
+                } else if !refreshed.is_empty()
                     && let Err(error) = self.refresh_turn_tokens(&turn, &refreshed).await
                 {
                     if let ThreadError::Conflict(ref reason) = error {
@@ -563,6 +599,7 @@ impl Journal {
                     }
                     return Err(error);
                 }
+                request.answered_by = teammate.filter(|_| !asked);
                 Ok(json!(
                     self.finish(request, Some(answers), "")
                         .await
@@ -579,75 +616,63 @@ impl Journal {
         turn: &TurnRecord,
         refreshed: &RefreshedTokens,
     ) -> Result<(), ThreadError> {
-        let mut obj: Map<String, Value> = serde_json::from_str(turn.metadata.get())
+        let read: Value = serde_json::from_str(turn.metadata.get())
             .map_err(|e| ThreadError::Internal(format!("invalid running turn metadata: {e}")))?;
-        let mut changed = false;
+        // A teammate joined after these were minted, so the turn stays without them.
+        if let Some((new, _)) = &refreshed.tool_token
+            && new.requester.is_some()
+            && read["tool_token"].is_object()
+            && read["tool_token"]["requester"].is_null()
+        {
+            return Ok(());
+        }
+        let mut tokens = Map::new();
 
         if let Some((new_token, new_claims)) = &refreshed.tool_token
             && validate_turn_token_refresh(
                 "tool_token",
-                obj.get("tool_token"),
+                read.get("tool_token"),
                 new_token,
                 new_claims,
                 self.as_of.as_deref(),
             )?
         {
-            obj.insert("tool_token".into(), json!(new_token));
-            changed = true;
+            tokens.insert("tool_token".into(), json!(new_token));
         }
         if let Some((new_token, new_claims)) = &refreshed.bot_tool_token
             && validate_turn_token_refresh(
                 "bot_tool_token",
-                obj.get("bot_tool_token"),
+                read.get("bot_tool_token"),
                 new_token,
                 new_claims,
                 self.as_of.as_deref(),
             )?
         {
-            obj.insert("bot_tool_token".into(), json!(new_token));
-            changed = true;
+            tokens.insert("bot_tool_token".into(), json!(new_token));
         }
         if let Some((new_token, new_claims)) = &refreshed.hands_token
             && validate_hands_token_refresh(
-                obj.get("hands_token"),
+                read.get("hands_token"),
                 new_token,
                 new_claims,
                 self.as_of.as_deref(),
             )?
         {
-            obj.insert("hands_token".into(), json!(new_token));
-            changed = true;
+            tokens.insert("hands_token".into(), json!(new_token));
         }
 
-        if !changed {
+        if tokens.is_empty()
+            || admission::write_tokens(&self.log, &turn.request_id, &read, tokens)
+                .await
+                .map_err(ThreadError::Internal)?
+        {
             return Ok(());
         }
-
-        let updated = serde_json::to_string(&Value::Object(obj))
-            .map_err(|e| ThreadError::Internal(e.to_string()))?;
-        let update = SqlStatement {
-            sql: self.log.host().dialect().pick(&[
-                "UPDATE log_turns SET metadata = ?3 \
-                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
-                 RETURNING request_id",
-                "UPDATE log_turns SET metadata = (metadata::jsonb || ($3::text::jsonb - 'reply_files'))::text \
-                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
-                 RETURNING request_id",
-            ]),
-            params: vec![self.log.scope(), &turn.request_id, &updated],
-        };
-        let rows = self
-            .log
-            .host()
-            .run(SqlAccess::Write, "refresh running turn tokens", &[update])
-            .await
-            .map_err(|e| ThreadError::Internal(e.to_string()))?;
-        if rows.first().is_none_or(Vec::is_empty) {
-            return Err(ThreadError::Conflict(
-                "execution is no longer active".into(),
-            ));
-        }
-        Ok(())
+        // Nothing was written. The turn has newer tokens, or it has ended.
+        let turn = admission::running_turn(&self.log, &turn.request_id).await;
+        turn.map_err(ThreadError::Internal)?
+            .map(drop)
+            .ok_or_else(|| ThreadError::Conflict("execution is no longer active".into()))
     }
 }
 
@@ -992,10 +1017,15 @@ impl Tool for QuestionTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use centaur_codemode_protocol::token::{TurnGrant, TurnTokenSigner};
     use centaur_session_core::user_input::UserInputAnswer;
-    use nanocode::{backend::Prompt, durability::Sql, session_host::Submission};
+    use nanocode::{
+        backend::Prompt,
+        durability::{Sql, SqlAccess, SqlStatement},
+        session_host::Submission,
+    };
     use nanocode_store_sqlite::{Sqlite, Synchronous};
 
     fn sample_questions() -> Vec<UserInputQuestion> {
@@ -1011,6 +1041,12 @@ mod tests {
     }
 
     async fn setup_questions(enabled: bool) -> (tempfile::TempDir, Arc<ThreadLog>, Questions) {
+        setup_turn(json!({"requester_user_id": enabled.then_some("U1")})).await
+    }
+
+    pub(crate) async fn setup_turn(
+        metadata: Value,
+    ) -> (tempfile::TempDir, Arc<ThreadLog>, Questions) {
         let dir = tempfile::tempdir().unwrap();
         let sql: Arc<dyn Sql> = Arc::new(
             Sqlite::open(&dir.path().join("questions.sqlite"), Synchronous::Normal).unwrap(),
@@ -1021,7 +1057,7 @@ mod tests {
             request_id: "exe".into(),
             prompt: Prompt::new("pick"),
             hand: None,
-            metadata: to_raw_value(&json!({"requester_user_id": enabled.then_some("U1")})).unwrap(),
+            metadata: to_raw_value(&metadata).unwrap(),
         })
         .await
         .unwrap();
@@ -1059,6 +1095,7 @@ mod tests {
                                 id,
                                 execution_id: "exe".into(),
                                 responder_user_id: "U1".into(),
+                                teammate: None,
                                 answers: answers.clone(),
                                 refreshed_tokens: Ok(Box::default()),
                             })))
@@ -1082,6 +1119,265 @@ mod tests {
                 assert!(rx.await.unwrap().is_err());
                 assert_eq!(History::load(&log).await.unwrap().1, before);
             }
+        });
+    }
+
+    const CHAT: &str = "api:acl_a:s:room";
+    pub(crate) type TokenChange = fn(&mut TurnGrant, &mut Option<Vec<String>>);
+
+    pub(crate) fn turn_token(thread: &str, change: TokenChange) -> Value {
+        let mut hosts = Some(vec![]);
+        let mut grant = TurnGrant {
+            principal: "prn_room".into(),
+            fallback_principal: None,
+            requester: None,
+            thread_key: thread.into(),
+            execution_id: "exe".into(),
+            tools: ToolPolicy::default(),
+            as_of: None,
+        };
+        change(&mut grant, &mut hosts);
+        let signer =
+            TurnTokenSigner::from_pem(crate::codemode::tests::keys::pair().0.as_bytes()).unwrap();
+        let now = crate::codemode::now_secs();
+        let (token, claims) = signer.sign_with_private_hosts(&grant, hosts, now).unwrap();
+        json!({"token": token, "expires_at": claims.exp, "requester": claims.requester})
+    }
+
+    async fn write(log: &ThreadLog, sql: &'static str, params: Vec<&str>) {
+        let statement = SqlStatement { sql, params };
+        let done = log.host().run(SqlAccess::Write, "test", &[statement]).await;
+        done.unwrap();
+    }
+
+    /// The approvals of a chat, as `(execution, status)`.
+    pub(crate) async fn approvals(log: &ThreadLog, thread: &str, rows: &[(&str, &str)]) {
+        write(
+            log,
+            "CREATE TABLE IF NOT EXISTS account_call_approvals \
+             (approval_id TEXT, thread_key TEXT, execution_id TEXT, status TEXT)",
+            vec![],
+        )
+        .await;
+        for (execution, status) in rows {
+            write(
+                log,
+                "INSERT INTO account_call_approvals VALUES ('a', ?1, ?2, ?3)",
+                vec![thread, execution, status],
+            )
+            .await;
+        }
+    }
+
+    fn ask(questions: &Questions) -> (String, oneshot::Receiver<Result<UserInputAnswers, String>>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        let open = Message::Open(id.clone(), sample_questions(), tx);
+        questions.tx.send(open).unwrap();
+        (id, rx)
+    }
+
+    async fn is_open(questions: &Questions, id: &str) -> bool {
+        let list = questions.api(Operation::List).await.unwrap();
+        let get = Operation::Get {
+            id: id.into(),
+            include_turn_tokens: false,
+        };
+        let one = questions.api(get).await.unwrap();
+        let listed = &list["requests"][0];
+        assert_eq!(listed["request_id"], id);
+        assert_eq!(listed["open_to_teammates"], one["open_to_teammates"]);
+        one["open_to_teammates"] == true
+    }
+
+    async fn answer(
+        questions: &Questions,
+        id: &str,
+        who: &str,
+        text: &str,
+    ) -> Result<Value, ThreadError> {
+        questions
+            .api(Operation::Answer(Box::new(AnswerSubmission {
+                id: id.into(),
+                execution_id: "exe".into(),
+                responder_user_id: who.into(),
+                teammate: (who != "U1").then(|| format!("Name of {who}")),
+                answers: serde_json::from_value(json!({"q": {"answers": [text]}})).unwrap(),
+                refreshed_tokens: Ok(Box::default()),
+            })))
+            .await
+    }
+
+    #[test]
+    fn any_teammate_may_answer_a_turn_that_used_only_shared_access() {
+        run_on_executor(async {
+            let token = turn_token(CHAT, |_, _| {});
+            let turn = json!({"requester_user_id": "U1", "tool_token": token});
+            let (_dir, log, questions) = setup_turn(turn).await;
+            // None of these is an approval in this turn.
+            let others = [("exe", "declined"), ("exe", "pending"), ("old", "allowed")];
+            approvals(&log, CHAT, &others).await;
+            let (id, asked) = ask(&questions);
+            assert!(is_open(&questions, &id).await);
+            // Two at once: the first one counts, and the other learns that.
+            let (first, second) = tokio::join!(
+                answer(&questions, &id, "U2", "crimson"),
+                answer(&questions, &id, "U3", "blue")
+            );
+            assert_eq!(first.unwrap()["answered_by"], "Name of U2");
+            assert!(matches!(second, Err(ThreadError::Conflict(_))));
+            let late = answer(&questions, &id, "U1", "blue").await;
+            assert!(matches!(late, Err(ThreadError::Conflict(_))));
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["crimson"]);
+            // Everyone learns the name, and never the answer.
+            let page = log.page(0, PAGE_LIMIT).await.unwrap();
+            let events = page.events.iter().map(|event| event.event.get());
+            let resolved = events.filter(|raw| raw.contains(SESSION_USER_INPUT_RESOLVED_EVENT));
+            let resolved: Vec<Value> = resolved
+                .map(|raw| serde_json::from_str(raw).unwrap())
+                .collect();
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0]["payload"]["answered_by"], "Name of U2");
+            assert!(!resolved[0]["payload"].to_string().contains("crimson"));
+            let (history, _) = History::load(&log).await.unwrap();
+            assert_eq!(
+                history.requests[&id].answered_by.as_deref(),
+                Some("Name of U2")
+            );
+
+            // Whoever was asked is not named as a teammate.
+            let (id, _asked) = ask(&questions);
+            let own = answer(&questions, &id, "U1", "crimson").await.unwrap();
+            assert!(own.get("answered_by").is_none());
+        });
+    }
+
+    #[test]
+    fn an_approved_account_call_closes_the_open_question_to_teammates() {
+        run_on_executor(async {
+            let token = turn_token(CHAT, |_, _| {});
+            let turn = json!({"requester_user_id": "U1", "tool_token": token});
+            let (_dir, log, questions) = setup_turn(turn).await;
+            let (id, asked) = ask(&questions);
+            // Without the table nobody knows whether a call was approved.
+            assert!(!is_open(&questions, &id).await);
+            let refused = answer(&questions, &id, "U2", "crimson").await;
+            assert!(matches!(refused, Err(ThreadError::Forbidden)));
+            approvals(&log, CHAT, &[]).await;
+            assert!(is_open(&questions, &id).await);
+            // The question is open, then the approval comes, then a teammate answers.
+            approvals(&log, CHAT, &[("exe", "allowed")]).await;
+            let refused = answer(&questions, &id, "U2", "crimson").await;
+            assert!(matches!(refused, Err(ThreadError::Forbidden)));
+            assert!(!is_open(&questions, &id).await);
+            // It still waits for whoever was asked.
+            answer(&questions, &id, "U1", "blue").await.unwrap();
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+            // So does a question that the same turn asks after the approval.
+            let (id, _asked) = ask(&questions);
+            assert!(!is_open(&questions, &id).await);
+        });
+    }
+
+    /// Ada's Slack turn asks. Whoever answers for her takes her access from it.
+    #[test]
+    fn a_teammates_answer_ends_the_askers_access_and_hers_does_not() {
+        const SLACK: &str = "slack:T1:C1:1.1";
+        fn pair(token: &Value) -> (TurnToken, TurnClaims) {
+            let token: TurnToken = serde_json::from_value(token.clone()).unwrap();
+            let claims = decode_jwt_claims(&token.token).unwrap();
+            (token, claims)
+        }
+        run_on_executor(async {
+            let as_ada: TokenChange = |grant, hosts| {
+                grant.requester = Some("prn_ada".into());
+                *hosts = Some(vec!["gmail.googleapis.com".into()]);
+            };
+            let named = turn_token(SLACK, as_ada);
+            let room = turn_token(SLACK, |_, _| {});
+            let submit =
+                async |questions: &Questions, id: &str, who: &str, token: Option<&Value>| {
+                    let submission = AnswerSubmission {
+                        id: id.into(),
+                        execution_id: "exe".into(),
+                        responder_user_id: who.into(),
+                        teammate: (who != "U1").then(|| "Ben".into()),
+                        answers: serde_json::from_value(json!({"q": {"answers": ["blue"]}}))
+                            .unwrap(),
+                        refreshed_tokens: Ok(Box::new(RefreshedTokens {
+                            tool_token: token.map(pair),
+                            ..Default::default()
+                        })),
+                    };
+                    questions.api(Operation::Answer(Box::new(submission))).await
+                };
+            let requester = async |log: &ThreadLog| {
+                log.running()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .token
+                    .unwrap()
+                    .requester
+            };
+            let turn = json!({"requester_user_id": "U1", "tool_token": named, "kept": 1});
+            let (_dir, log, questions) = setup_turn(turn.clone()).await;
+            approvals(&log, SLACK, &[]).await;
+
+            // Her own answer keeps her access.
+            let (id, _asked) = ask(&questions);
+            submit(&questions, &id, "U1", Some(&named)).await.unwrap();
+            assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
+
+            // Ben's is refused without a room token, and with one that still names her.
+            let (id, asked) = ask(&questions);
+            assert!(is_open(&questions, &id).await);
+            for bad in [None, Some(&named)] {
+                let refused = submit(&questions, &id, "U2", bad).await;
+                assert!(matches!(refused, Err(ThreadError::Conflict(_))));
+                assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
+                assert!(is_open(&questions, &id).await);
+            }
+            let done = submit(&questions, &id, "U2", Some(&room)).await.unwrap();
+            assert_eq!(done["answered_by"], "Ben");
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+            assert_eq!(requester(&log).await, None);
+            let stored = log.turn("exe").await.unwrap().unwrap().metadata;
+            assert!(!stored.get().contains("prn_ada"));
+            let stored: Value = serde_json::from_str(stored.get()).unwrap();
+            assert_eq!(stored["kept"], 1);
+
+            // Her next answer was minted before that. It is delivered, and her
+            // access stays gone.
+            let (id, asked) = ask(&questions);
+            submit(&questions, &id, "U1", Some(&named)).await.unwrap();
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+            assert_eq!(requester(&log).await, None);
+
+            // The same when the turn changes between her answer's read and write.
+            let (_dir, log, _questions) = setup_turn(turn).await;
+            let before = log.turn("exe").await.unwrap().unwrap();
+            let fresh = |token: &Value| RefreshedTokens {
+                tool_token: Some(pair(token)),
+                ..Default::default()
+            };
+            assert_eq!(
+                admission::renew(&log, "exe", &fresh(&room), true).await,
+                Ok(true)
+            );
+            let journal = Journal {
+                log: log.clone(),
+                wake: watch::channel(0).0,
+                as_of: None,
+                history: History::default(),
+                waiters: HashMap::new(),
+                approval: None,
+            };
+            journal
+                .refresh_turn_tokens(&before, &fresh(&named))
+                .await
+                .unwrap();
+            assert_eq!(requester(&log).await, None);
         });
     }
 
@@ -1205,6 +1501,7 @@ mod tests {
                     id: second_id,
                     execution_id: "exe".into(),
                     responder_user_id: "U1".into(),
+                    teammate: None,
                     answers: answer,
                     refreshed_tokens: Ok(Box::default()),
                 })))

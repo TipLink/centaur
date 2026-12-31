@@ -230,6 +230,9 @@ struct SubmitRequest {
     /// Caller-supplied execution metadata for telemetry attribution.
     #[serde(default)]
     metadata: Option<Value>,
+    /// Optional wall-clock duration budget for this turn, in milliseconds.
+    #[serde(default)]
+    max_duration_ms: Option<u64>,
 }
 
 async fn dispatch_modes(State(state): State<AppState>) -> Json<Vec<Mode>> {
@@ -352,6 +355,7 @@ async fn submit(
                         running.tool_token.as_deref(),
                         running.bot_tool_token.as_deref(),
                         running.hands_token.as_deref(),
+                        running.room_tool_token.as_deref(),
                     ];
                     verify_refreshed_tokens(&state, &thread_key, &running.execution_id, tokens)
                 })
@@ -365,6 +369,12 @@ async fn submit(
         tool_token.as_ref(),
         traceparent.as_deref(),
     ));
+    if !request.steer && matches!(request.max_duration_ms, Some(0)) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "max_duration_ms must be greater than 0",
+        );
+    }
     let thread = match state.thread(thread_key, pin).await {
         Ok(thread) => thread,
         Err(response) => return *response,
@@ -380,6 +390,9 @@ async fn submit(
         hands_token,
         running_tokens: running_tokens.map(Box::new),
         metadata: request.metadata,
+        max_duration_ms: (!request.steer)
+            .then_some(request.max_duration_ms)
+            .flatten(),
         requester_user_id: request
             .requester_user_id
             .map(|id| id.trim().to_owned())
@@ -528,13 +541,14 @@ struct RunningTurnTokens {
     tool_token: Option<String>,
     bot_tool_token: Option<String>,
     hands_token: Option<String>,
+    room_tool_token: Option<String>,
 }
 
 fn verify_refreshed_tokens(
     state: &AppState,
     thread_key: &str,
     execution_id: &str,
-    [tool_token, bot_tool_token, hands_token]: [Option<&str>; 3],
+    [tool_token, bot_tool_token, hands_token, room_tool_token]: [Option<&str>; 4],
 ) -> Result<crate::user_input::RefreshedTokens, String> {
     let tool_token =
         verified_refreshed_token(state, "Code Mode", thread_key, execution_id, tool_token)?;
@@ -544,6 +558,13 @@ fn verify_refreshed_tokens(
         thread_key,
         execution_id,
         bot_tool_token,
+    )?;
+    let room_tool_token = verified_refreshed_token(
+        state,
+        "room Code Mode",
+        thread_key,
+        execution_id,
+        room_tool_token,
     )?;
     let hands_token = verified_refreshed_hands_token(state, thread_key, execution_id, hands_token)?;
     if tool_token
@@ -557,6 +578,7 @@ fn verify_refreshed_tokens(
         tool_token,
         bot_tool_token,
         hands_token,
+        room_tool_token,
     })
 }
 
@@ -733,6 +755,7 @@ async fn answer_question(
         answer.tool_token.as_deref(),
         answer.bot_tool_token.as_deref(),
         answer.hands_token.as_deref(),
+        None,
     ];
     let refreshed_tokens =
         verify_refreshed_tokens(&state, &key, &answer.execution_id, tokens).map(Box::new);
@@ -743,6 +766,7 @@ async fn answer_question(
             id,
             execution_id: answer.execution_id,
             responder_user_id: answer.responder_user_id,
+            teammate: answer.teammate,
             answers: answer.answers,
             refreshed_tokens,
         })),
@@ -1540,7 +1564,7 @@ pub(crate) mod tests {
                     "arguments": if input.get(last_user).is_some_and(|v|v.to_string().contains("attach test file")) {
                         json!({"code":"return 42","attach":[{"path":"a.txt"}]}).to_string()
                     } else if send_slack {
-                        json!({"action":"slack_send","channel":"C123","channel_name":"partners","private":true,"external":true,"text":"private outbound text"}).to_string()
+                        json!({"action":"slack_send","channel_name":"partners","text":"private outbound text"}).to_string()
                     } else if preview {
                         json!({"action":"slack_history","channel":"C123"}).to_string()
                     } else if send_email {
@@ -3143,6 +3167,158 @@ pub(crate) mod tests {
         }
     }
 
+    /// A teammate joins while a call runs. The turn first gives up the access of
+    /// whoever started it, so that call keeps its token and the next has the room's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_teammate_joins_a_turn_by_the_same_rule_in_every_chat() {
+        for (thread, ada, metadata, bens) in [
+            (
+                "slack:T1:C1:8",
+                Some("prn_ada"),
+                json!({"slack_team_id":"T1","slack_user_id":"U1"}),
+                json!({"slack_team_id":"T1","slack_user_id":"U2"}),
+            ),
+            // A private channel.
+            (
+                "slack:T1:G1:8",
+                Some("prn_ada"),
+                json!({"slack_team_id":"T1","slack_user_id":"U1"}),
+                json!({"slack_team_id":"T1","slack_user_id":"U2"}),
+            ),
+            // Magnify's own chats never name the person.
+            (
+                "api:acl_a:s:room",
+                None,
+                json!({"api_client_id":"acl_a","account_approver":{"principal":"prn_ada"}}),
+                json!({"api_client_id":"acl_a","account_approver":{"principal":"prn_ben"}}),
+            ),
+        ] {
+            let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let cell = {
+                let gate = gate.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let (gate, called) = (gate.clone(), called.clone());
+                    async move {
+                        let token = headers[AUTHORIZATION].to_str().unwrap();
+                        let token = token.strip_prefix("Bearer ").unwrap();
+                        called
+                            .send(crate::user_input::decode_jwt_claims(token))
+                            .unwrap();
+                        gate.acquire().await.unwrap().forget();
+                        Json(json!({"ok":true,"result":1,"logs":[],
+                            "trace_scope":"private","personal_access":false}))
+                    }
+                }
+            };
+            let router = axum::Router::new().route("/v1/exec", axum::routing::post(cell));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let executor = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let (model, _) = model_server(None).await;
+            let brain = brain_with(&model, &executor, None).await;
+
+            let sign = |id: &str, requester: Option<&str>, issued: i64| {
+                let grant = TurnGrant {
+                    principal: "prn_channel".into(),
+                    fallback_principal: None,
+                    requester: requester.map(str::to_owned),
+                    thread_key: thread.into(),
+                    execution_id: id.into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                };
+                let hosts = requester.map(|_| "gmail.googleapis.com".to_owned());
+                let hosts = Some(hosts.into_iter().collect());
+                let signer = &brain.signer;
+                signer
+                    .sign_with_private_hosts(&grant, hosts, issued)
+                    .unwrap()
+                    .0
+            };
+            let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
+            let turn = json!({"request_id":"exe_1","requester":ada,"input_line":input,
+                "tool_token":sign("exe_1", ada, now()),"metadata":metadata});
+            assert_eq!(brain.submit_body(thread, turn).await.0, 200);
+            let mut next_call = async || {
+                let call = tokio::time::timeout(Duration::from_secs(30), calls.recv()).await;
+                call.expect("a cell runs").unwrap().unwrap()
+            };
+            assert_eq!(next_call().await.requester.as_deref(), ada, "{thread}");
+
+            let ben = ada.map(|_| "prn_ben");
+            let message = |id: &str, steer: bool, teammate: bool, room: bool| {
+                let mut metadata = bens.clone();
+                if teammate {
+                    metadata["teammate"] = json!(true);
+                }
+                let later = now() + 5;
+                if steer {
+                    let mut tokens =
+                        json!({"execution_id":"exe_1","tool_token":sign("exe_1", ben, later)});
+                    if room && ben.is_some() {
+                        tokens["room_tool_token"] = json!(sign("exe_1", None, later));
+                    }
+                    metadata["running_turn_tokens"] = tokens;
+                }
+                json!({"request_id":id,"steer":steer,"requester":ben,"input_line":input,
+                    "tool_token":sign(id, ben, now()),"metadata":metadata})
+            };
+            // An outsider, or an api-rs that does not say who is a teammate.
+            assert_eq!(
+                brain
+                    .submit_body(thread, message("exe_2", true, false, true))
+                    .await
+                    .0,
+                409
+            );
+            // Without the room's own token, the turn would keep hers.
+            if ada.is_some() {
+                let bare = message("exe_2", true, true, false);
+                let (status, body) = brain.submit_body(thread, bare).await;
+                assert_eq!(
+                    (status, &body["error"]),
+                    (409, &json!(crate::admission::REFUSED))
+                );
+            }
+            // The refused id was never stored, so it can still join, or run on its own.
+            let (status, body) = brain
+                .submit_body(thread, message("exe_2", true, true, true))
+                .await;
+            assert_eq!(
+                (status, &body["steered"]),
+                (200, &json!(true)),
+                "{thread} {body}"
+            );
+            gate.add_permits(10);
+            let next = next_call().await;
+            assert_eq!(
+                (next.requester, next.private_hosts),
+                (None, Some(vec![])),
+                "{thread}"
+            );
+            assert_eq!(next.execution_id, "exe_1");
+            let stream = events(&brain, thread, "exe_1").await;
+            assert!(stream.contains("The answer is 42."), "{stream}");
+
+            // The turn is over, so nothing takes another message.
+            assert_eq!(
+                brain
+                    .submit_body(thread, message("exe_3", true, true, true))
+                    .await
+                    .0,
+                409
+            );
+            let (status, body) = brain
+                .submit_body(thread, message("exe_3", false, true, true))
+                .await;
+            assert_eq!((status, &body["created"]), (200, &json!(true)), "{body}");
+            assert_eq!(next_call().await.requester.as_deref(), ben, "{thread}");
+            let stream = events(&brain, thread, "exe_3").await;
+            assert!(stream.contains("The answer is 42."), "{stream}");
+        }
+    }
+
     /// A shared turn holds nothing of the person who started it, so a teammate
     /// can add to it whoever has linked accounts. Unknown or private access waits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3157,7 +3333,8 @@ pub(crate) mod tests {
         ] {
             let unlinked = owner.is_null() && sender.is_null();
             for hosts in [None, Some(vec!["gmail.googleapis.com"]), Some(vec![])] {
-                let joins = unlinked || hosts.as_ref().is_some_and(Vec::is_empty);
+                // The turn names nobody, so it uses no one's private hosts.
+                let joins = unlinked || hosts.is_some();
                 let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
                 let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
                 let thread = "api:acl_a:s:room";
@@ -3200,8 +3377,11 @@ pub(crate) mod tests {
                 })
                 .await
                 .unwrap();
-                let steer = async |id: &str, client: &str, approver: &Value| {
+                let steer = async |id: &str, client: &str, approver: &Value, teammate: bool| {
                     let mut fields = metadata(client, approver);
+                    if teammate {
+                        fields["teammate"] = json!(true);
+                    }
                     fields["running_turn_tokens"] =
                         json!({"execution_id":"exe_1","tool_token":sign("exe_1", now() + 5)});
                     brain
@@ -3214,15 +3394,17 @@ pub(crate) mod tests {
                 };
                 // Another client is refused even on a shared turn, and so is an
                 // identity that is not a principal.
-                assert_eq!(steer("exe_2", "acl_b", &sender).await.0, 409);
-                assert_eq!(steer("exe_2", "acl_a", &json!({})).await.0, 409);
+                assert_eq!(steer("exe_2", "acl_b", &sender, false).await.0, 409);
+                assert_eq!(steer("exe_2", "acl_a", &json!({}), false).await.0, 409);
                 assert_eq!(
-                    steer("exe_2", "acl_a", &json!({"principal":7})).await.0,
+                    steer("exe_2", "acl_a", &json!({"principal":7}), false)
+                        .await
+                        .0,
                     409
                 );
                 // The first steer renews the turn's token. The second still joins.
                 for id in ["exe_2", "exe_3"] {
-                    let (status, body) = steer(id, "acl_a", &sender).await;
+                    let (status, body) = steer(id, "acl_a", &sender, true).await;
                     if joins {
                         assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
                     } else {
@@ -3288,7 +3470,7 @@ pub(crate) mod tests {
 
         let steer = json!({"request_id":"exe_2","steer":true,"tool_token":sign("exe_2", now()),
             "input_line":{"type":"user","message":{"content":[{"type":"text","text":"decision withdrawn"}]}},
-            "metadata":{"api_client_id":"acl_a","account_approver":{"principal":"prn_grace"},
+            "metadata":{"api_client_id":"acl_a","teammate":true,"account_approver":{"principal":"prn_grace"},
                 "running_turn_tokens":{"execution_id":"exe_1","tool_token":sign("exe_1", now() + 5)}}});
         let (status, body) = brain.submit_body(thread, steer).await;
         assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
@@ -3345,7 +3527,8 @@ pub(crate) mod tests {
                 json!({
                     "request_id": "exe_2", "steer": true, "requester": speaker,
                     "tool_token": token,
-                    "metadata": {"principal_id":speaker,"slack_user_id":"U1","slack_team_id":"T1",
+                    "metadata": {"principal_id":speaker,"slack_team_id":"T1",
+                        "slack_user_id":if speaker == Some("prn_grace") {"U2"} else {"U1"},
                         "slack_display_name":"Ada","slack_user_email":"private",
                         "requester_principal_foreign_id":"private","unknown":"private"},
                     "input_line": input
@@ -4098,6 +4281,616 @@ pub(crate) mod tests {
                 .contains("upgraded to Code Mode"),
             "{request}"
         );
+    }
+
+    /// A single Claude Brain session can preview 25 realistic 150-dpi-sized
+    /// JPEG pages via `centaur_execute`'s `preview_image` while staying under
+    /// Compliance Bedrock gateway's per-image (3,932,160 B) and per-request
+    /// (20 MiB) caps, without exposing `generated_image` or `centaur_generate_image`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn claude_preview_image_handles_25_pages_in_one_session() {
+        use axum::{body::Bytes, extract::State as Shared, response::IntoResponse};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PAGES: usize = 25;
+        const GATEWAY_IMAGE_MAX_BYTES: usize = 3_932_160;
+        const GATEWAY_REQUEST_MAX_BYTES: usize = 20 * 1024 * 1024;
+        // Minimal valid 1x1 PNG converted to JPEG via nanocode_image, then padded
+        // with valid JPEG COM segments to ~160 KB (typical 150-dpi JPEG scan).
+        const SAMPLE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+        fn make_page_jpeg(page: usize) -> String {
+            let mut png = STANDARD
+                .decode(SAMPLE_PNG.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap();
+            // Trigger JPEG transcoding via fit_data_url on an in-memory PNG.
+            png.resize(5 * 1024 * 1024 + 1, 0);
+            let url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+            let fitted = nanocode_image::fit_data_url(&url, 1024 * 1024).unwrap();
+            let mut jpeg = STANDARD
+                .decode(fitted.strip_prefix("data:image/jpeg;base64,").unwrap())
+                .unwrap();
+            // Insert valid JPEG COM (0xFF 0xFE) segments right after SOI (0xFF 0xD8)
+            // to reach ~160 KB with distinct bytes per page.
+            let mut padded = Vec::with_capacity(170 * 1024);
+            padded.extend_from_slice(&jpeg[..2]);
+            let chunk = vec![u8::try_from(page).unwrap_or(1); 40_000];
+            for _ in 0..4 {
+                let seg_len = u16::try_from(chunk.len() + 2).unwrap();
+                padded.extend_from_slice(&[0xFF, 0xFE]);
+                padded.extend_from_slice(&seg_len.to_be_bytes());
+                padded.extend_from_slice(&chunk);
+            }
+            padded.extend_from_slice(&jpeg.split_off(2));
+            assert!(padded.len() >= 150 * 1024 && padded.len() <= 250 * 1024);
+            assert_eq!(
+                nanocode_image::guess_format(&padded),
+                Some(nanocode_image::Format::Jpeg)
+            );
+            STANDARD.encode(&padded)
+        }
+
+        let pages: std::sync::Arc<Vec<String>> =
+            std::sync::Arc::new((1..=PAGES).map(make_page_jpeg).collect());
+        let exec_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let exec_state = (
+            std::sync::Arc::clone(&pages),
+            std::sync::Arc::clone(&exec_calls),
+        );
+        let exec_router = Router::new()
+            .route(
+                centaur_codemode_protocol::wire::IMAGE_EXEC_PATH,
+                post(
+                    async move |Shared((pages, calls)): Shared<(
+                        std::sync::Arc<Vec<String>>,
+                        std::sync::Arc<AtomicUsize>,
+                    )>,
+                                Json(body): Json<Value>| {
+                        let idx = calls.fetch_add(1, Ordering::SeqCst);
+                        let preview_path = body["preview_image"].as_str().unwrap_or("");
+                        let expected = format!("page-{:02}.jpg", idx + 1);
+                        assert_eq!(preview_path, expected);
+                        Json(json!({
+                            "ok": true,
+                            "result": format!("rendered page {}", idx + 1),
+                            "logs": [],
+                            "preview": pages[idx],
+                        }))
+                    },
+                ),
+            )
+            .with_state(exec_state);
+        let exec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let exec_url = format!("http://{}", exec_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(exec_listener, exec_router).await });
+
+        #[derive(Default)]
+        struct ModelStats {
+            calls: AtomicUsize,
+            max_request_bytes: AtomicUsize,
+            max_image_bytes: AtomicUsize,
+            final_image_blocks: AtomicUsize,
+            checked_schema: std::sync::atomic::AtomicBool,
+        }
+        let stats = std::sync::Arc::new(ModelStats::default());
+
+        async fn messages(
+            Shared(stats): Shared<std::sync::Arc<ModelStats>>,
+            raw: Bytes,
+        ) -> impl IntoResponse {
+            assert!(
+                raw.len() <= GATEWAY_REQUEST_MAX_BYTES,
+                "request body {} exceeded 20 MiB Bedrock gateway cap",
+                raw.len()
+            );
+            stats
+                .max_request_bytes
+                .fetch_max(raw.len(), Ordering::SeqCst);
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+
+            if !stats.checked_schema.swap(true, Ordering::SeqCst) {
+                let tools = body["tools"].as_array().expect("tools list");
+                assert!(
+                    !tools
+                        .iter()
+                        .any(|t| t["name"].as_str() == Some("centaur_generate_image")),
+                    "Claude must not receive centaur_generate_image"
+                );
+                let execute = tools
+                    .iter()
+                    .find(|t| t["name"].as_str() == Some("centaur_execute"))
+                    .expect("centaur_execute tool");
+                let props = &execute["input_schema"]["properties"];
+                assert!(props.get("preview_image").is_some());
+                assert!(
+                    props["preview_image"]["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("Preview one image per response; wait for it before the next.")
+                );
+                assert!(props.get("generated_image").is_none());
+            }
+
+            let mut image_blocks = 0usize;
+            if let Some(msgs) = body["messages"].as_array() {
+                for msg in msgs {
+                    if let Some(blocks) = msg["content"].as_array() {
+                        for block in blocks {
+                            if block["type"].as_str() == Some("tool_result")
+                                && let Some(items) = block["content"].as_array()
+                            {
+                                for item in items {
+                                    if item["type"].as_str() == Some("image") {
+                                        let data =
+                                            item["source"]["data"].as_str().unwrap_or_default();
+                                        let decoded = STANDARD.decode(data).unwrap();
+                                        assert!(
+                                            decoded.len() <= GATEWAY_IMAGE_MAX_BYTES,
+                                            "image block {} exceeded 3,932,160 B Bedrock cap",
+                                            decoded.len()
+                                        );
+                                        stats
+                                            .max_image_bytes
+                                            .fetch_max(decoded.len(), Ordering::SeqCst);
+                                        image_blocks += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let step = stats.calls.fetch_add(1, Ordering::SeqCst);
+            let events: Vec<(&str, Value)> = if step < PAGES {
+                let page = step + 1;
+                let tool_input = json!({
+                    "code": format!("return 'page {page}';"),
+                    "preview_image": format!("page-{page:02}.jpg"),
+                })
+                .to_string();
+                let mut ev = vec![(
+                    "message_start",
+                    json!({"type": "message_start", "message": {"id": format!("msg_{page}"), "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+                )];
+                let mut idx = 0;
+                if page == 16 {
+                    ev.push((
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}}),
+                    ));
+                    ev.push((
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": "Batch 1 (pages 1-15) recorded."}}),
+                    ));
+                    ev.push((
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": idx}),
+                    ));
+                    idx += 1;
+                }
+                ev.push((
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": format!("toolu_{page:02}"), "name": "centaur_execute", "input": {}}}),
+                ));
+                ev.push((
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": tool_input}}),
+                ));
+                ev.push((
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": idx}),
+                ));
+                ev.push((
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 10}}),
+                ));
+                ev.push(("message_stop", json!({"type": "message_stop"})));
+                ev
+            } else {
+                stats
+                    .final_image_blocks
+                    .store(image_blocks, Ordering::SeqCst);
+                vec![
+                    (
+                        "message_start",
+                        json!({"type": "message_start", "message": {"id": "msg_final", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 20, "output_tokens": 5}}}),
+                    ),
+                    (
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ),
+                    (
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Reviewed all 25 pages."}}),
+                    ),
+                    (
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": 0}),
+                    ),
+                    (
+                        "message_delta",
+                        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+                    ),
+                    ("message_stop", json!({"type": "message_stop"})),
+                ]
+            };
+            let stream = events
+                .into_iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let model = Router::new()
+            .route("/v1/messages", post(messages))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                GATEWAY_REQUEST_MAX_BYTES + 1024 * 1024,
+            ))
+            .with_state(std::sync::Arc::clone(&stats));
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(model_listener, model).await });
+
+        let allowed =
+            worker::AllowedBackends::parse(Some("claude"), Some("https://proxy.example")).unwrap();
+        let brain = brain_with_tracer(&model_url, &exec_url, None, None, allowed).await;
+        let thread = "wf:task123:agent:compliance_document_review:case1";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_25pages",
+                    "input_line": {"type": "user", "model": "claude-opus-4-6", "message": {"content": [{"type": "text", "text": "Review all 25 pages."}]}},
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let log = tokio::time::timeout(
+            Duration::from_secs(60),
+            events(&brain, thread, "exe_25pages"),
+        )
+        .await
+        .expect("25-page Claude turn finishes");
+        assert!(
+            log.contains("Reviewed all 25 pages."),
+            "missing final review text: {log}"
+        );
+        assert_eq!(exec_calls.load(Ordering::SeqCst), PAGES);
+        assert_eq!(stats.calls.load(Ordering::SeqCst), PAGES + 1);
+        assert_eq!(stats.final_image_blocks.load(Ordering::SeqCst), PAGES);
+        assert!(stats.max_image_bytes.load(Ordering::SeqCst) > 0);
+        assert!(stats.max_image_bytes.load(Ordering::SeqCst) <= GATEWAY_IMAGE_MAX_BYTES);
+        assert!(stats.max_request_bytes.load(Ordering::SeqCst) <= GATEWAY_REQUEST_MAX_BYTES);
+    }
+
+    /// Both a large (>1 MiB) PNG and a small (<300 KiB) 1-bit high-resolution
+    /// scan PNG that expands inside `nanocode_image::prepare_base64_images` are
+    /// prepared and fitted in `images::preview`, so Nanocode's base64 token
+    /// estimator does not trigger mid-turn compaction or drop earlier images.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn claude_preview_image_reencodes_large_and_expanding_pngs_without_compaction() {
+        use axum::{extract::State as Shared, response::IntoResponse};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Build a valid, incompressible >1.2 MiB RGB PNG (900x900 pseudo-random
+        // texture) using nanocode_image so no external encoder crate is needed.
+        fn make_large_png_b64() -> String {
+            let (w, h) = (900u32, 900u32);
+            let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+            for _ in 0..(w * h) {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                pixels.push((state >> 56) as u8);
+                pixels.push((state >> 48) as u8);
+                pixels.push((state >> 40) as u8);
+            }
+            let image =
+                nanocode_image::Image::new(w, h, nanocode_image::Pixels::Rgb8(pixels)).unwrap();
+            let png = nanocode_image::encode(nanocode_image::Encoding {
+                exif: None,
+                format: nanocode_image::Format::Png,
+                icc_profile: None,
+                image: &image,
+                quality: 85,
+            })
+            .unwrap();
+            assert!(
+                png.len() > 1024 * 1024,
+                "expected synthetic PNG > 1 MiB, got {} bytes",
+                png.len()
+            );
+            STANDARD.encode(&png)
+        }
+
+        // Build a small (<250 KiB data URL) 1-bit 1800x800 grayscale PNG scan.
+        // Because 1800 > 1568, Nanocode resizes and re-encodes it as RGB PNG
+        // (>1 MiB), which would trigger compaction if checked before prepare.
+        fn make_small_1bit_scan_png_b64() -> String {
+            fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &byte in kind.iter().chain(data.iter()) {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+            fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&crc32(kind, data).to_be_bytes());
+            }
+
+            let (w, h) = (1800u32, 800u32);
+            let row_bytes = (w / 8) as usize;
+            let mut raw = vec![0u8; (1 + row_bytes) * h as usize];
+            let mut state: u64 = 0xd1b5_4a32_d192_ed03;
+            for row in raw.chunks_exact_mut(1 + row_bytes) {
+                // row[0] = 0 (PNG filter: None)
+                for byte in &mut row[1..] {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    *byte = (state >> 56) as u8;
+                }
+            }
+
+            // Stored-block zlib wrapper around raw scanlines.
+            let mut zlib = Vec::with_capacity(raw.len() + 64);
+            zlib.extend_from_slice(&[0x78, 0x01]);
+            let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let bfinal = u8::from(i + 1 == chunks.len());
+                let len = u16::try_from(chunk.len()).unwrap();
+                zlib.push(bfinal);
+                zlib.extend_from_slice(&len.to_le_bytes());
+                zlib.extend_from_slice(&(!len).to_le_bytes());
+                zlib.extend_from_slice(chunk);
+            }
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in &raw {
+                s1 = (s1 + u32::from(b)) % 65_521;
+                s2 = (s2 + s1) % 65_521;
+            }
+            zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // 1-bit grayscale
+
+            let mut png = Vec::with_capacity(zlib.len() + 64);
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            push_chunk(&mut png, b"IHDR", &ihdr);
+            push_chunk(&mut png, b"IDAT", &zlib);
+            push_chunk(&mut png, b"IEND", &[]);
+
+            let b64 = STANDARD.encode(&png);
+            let input_data_url_len = "data:image/png;base64,".len() + b64.len();
+            assert!(
+                input_data_url_len < crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES,
+                "expected 1-bit scan input data URL < 300 KiB, got {input_data_url_len} bytes"
+            );
+            b64
+        }
+
+        let large_png_b64 = make_large_png_b64();
+        let small_1bit_png_b64 = make_small_1bit_scan_png_b64();
+        // Verify the 1-bit PNG actually expands past 1 MiB when Nanocode prepares it.
+        let (expanded_b64, expanded_mime) =
+            nanocode_image::prepare_base64_images(vec![small_1bit_png_b64.clone()], 1568)
+                .await
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+        assert_eq!(expanded_mime, "image/png");
+        assert!(
+            expanded_b64.len() > 1024 * 1024,
+            "expected prepared 1-bit scan to expand past 1 MiB, got {} base64 bytes",
+            expanded_b64.len()
+        );
+
+        let previews = std::sync::Arc::new(vec![large_png_b64, small_1bit_png_b64]);
+        let exec_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let exec_router = Router::new()
+            .route(
+                centaur_codemode_protocol::wire::IMAGE_EXEC_PATH,
+                post(
+                    async move |Shared((previews, calls)): Shared<(
+                        std::sync::Arc<Vec<String>>,
+                        std::sync::Arc<AtomicUsize>,
+                    )>,
+                                Json(_body): Json<Value>| {
+                        let idx = calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "ok": true,
+                            "result": format!("id photo {}", idx + 1),
+                            "logs": [],
+                            "preview": previews[idx].as_str(),
+                        }))
+                    },
+                ),
+            )
+            .with_state((
+                std::sync::Arc::clone(&previews),
+                std::sync::Arc::clone(&exec_calls),
+            ));
+        let exec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let exec_url = format!("http://{}", exec_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(exec_listener, exec_router).await });
+
+        let seen_requests: std::sync::Arc<Mutex<Vec<Value>>> = Default::default();
+        async fn messages(
+            Shared(seen): Shared<std::sync::Arc<Mutex<Vec<Value>>>>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            // Detect any compaction request (no tools or compaction prompt).
+            assert!(
+                body["tools"].as_array().is_some_and(|t| !t.is_empty()),
+                "unexpected compaction/toolless model call: {body}"
+            );
+            let mut guard = seen.lock().unwrap();
+            let step = guard.len();
+            guard.push(body);
+            drop(guard);
+
+            let events: Vec<(&str, Value)> = if step < 2 {
+                let n = step + 1;
+                let tool_input = json!({
+                    "code": format!("return 'id-{n}';"),
+                    "preview_image": format!("id-{n}.png"),
+                })
+                .to_string();
+                vec![
+                    (
+                        "message_start",
+                        json!({"type": "message_start", "message": {"id": format!("msg_{n}"), "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 45_000, "output_tokens": 200}}}),
+                    ),
+                    (
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": format!("toolu_big_{n}"), "name": "centaur_execute", "input": {}}}),
+                    ),
+                    (
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": tool_input}}),
+                    ),
+                    (
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": 0}),
+                    ),
+                    (
+                        "message_delta",
+                        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 200}}),
+                    ),
+                    ("message_stop", json!({"type": "message_stop"})),
+                ]
+            } else {
+                vec![
+                    (
+                        "message_start",
+                        json!({"type": "message_start", "message": {"id": "msg_done", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 48_000, "output_tokens": 50}}}),
+                    ),
+                    (
+                        "content_block_start",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ),
+                    (
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Both ID sides checked without compaction."}}),
+                    ),
+                    (
+                        "content_block_stop",
+                        json!({"type": "content_block_stop", "index": 0}),
+                    ),
+                    (
+                        "message_delta",
+                        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 50}}),
+                    ),
+                    ("message_stop", json!({"type": "message_stop"})),
+                ]
+            };
+            let stream = events
+                .into_iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let model = Router::new()
+            .route("/v1/messages", post(messages))
+            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+            .with_state(std::sync::Arc::clone(&seen_requests));
+        let model_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(model_listener, model).await });
+
+        let allowed =
+            worker::AllowedBackends::parse(Some("claude"), Some("https://proxy.example")).unwrap();
+        let brain = brain_with_tracer(&model_url, &exec_url, None, None, allowed).await;
+        let thread = "wf:task-large-png:agent:compliance_document_review:case1";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_large_png",
+                    "input_line": {"type": "user", "model": "claude-opus-4-6", "message": {"content": [{"type": "text", "text": "Inspect both sides of the ID."}]}},
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let log = tokio::time::timeout(
+            Duration::from_secs(30),
+            events(&brain, thread, "exe_large_png"),
+        )
+        .await
+        .expect("large and expanding PNG turn finishes");
+        assert!(
+            log.contains("Both ID sides checked without compaction."),
+            "{log}"
+        );
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
+
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected exactly 3 model calls (2 tool steps + final answer, zero compaction)"
+        );
+        // Final request must still carry BOTH images (earlier front image and
+        // expanded-then-fitted 1-bit back scan), re-encoded as compact JPEGs.
+        let mut final_images = Vec::new();
+        for msg in reqs[2]["messages"].as_array().unwrap() {
+            if let Some(blocks) = msg["content"].as_array() {
+                for block in blocks {
+                    if block["type"].as_str() == Some("tool_result")
+                        && let Some(items) = block["content"].as_array()
+                    {
+                        for item in items {
+                            if item["type"].as_str() == Some("image") {
+                                final_images.push((
+                                    item["source"]["media_type"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    item["source"]["data"].as_str().unwrap_or_default().len(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            final_images.len(),
+            2,
+            "both images must remain in context without compaction: {final_images:?}"
+        );
+        for (media_type, b64_len) in final_images {
+            assert_eq!(media_type, "image/jpeg");
+            assert!(
+                b64_len <= crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES,
+                "re-encoded base64 length {b64_len} exceeded budget"
+            );
+        }
     }
 
     /// A Claude turn with an `as_of` cutoff omits nanocode's built-in
@@ -7027,5 +7820,984 @@ pub(crate) mod tests {
         let exec_calls = seen.lock().unwrap();
         assert_eq!(exec_calls.len(), 2);
         assert_eq!(exec_calls[1].1, format!("Bearer {as_of_fresh}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_duration_ms_completes_when_turn_finishes_in_time_and_rejects_zero() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 42, "logs": []}),
+            )],
+            &executor_seen,
+        )
+        .await;
+        let (model, _) = model_server(None).await;
+        let brain = brain_with(&model, &executor, None).await;
+        let thread = "slack:C123:timeout-ok.1";
+        let (token, _) = brain.token(thread, now());
+
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_zero",
+                    "tool_token": token,
+                    "max_duration_ms": 0,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Hi"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_in_time",
+                    "tool_token": token,
+                    "max_duration_ms": 15_000,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Hi"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        let seen = events(&brain, thread, "exe_in_time").await;
+        assert!(
+            seen.contains("event: session.execution_completed"),
+            "expected completed event, got {seen}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_duration_ms_cuts_slow_turn_and_leaves_thread_usable() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 42, "logs": []}),
+            )],
+            &executor_seen,
+        )
+        .await;
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (model, _) = model_server(Some(gate.clone())).await;
+        let brain = brain_with(&model, &executor, None).await;
+        let thread = "slack:C123:timeout-cut.1";
+        let (token, _) = brain.token(thread, now());
+
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_slow",
+                    "tool_token": token,
+                    "max_duration_ms": 250,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Slow turn"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        let seen =
+            tokio::time::timeout(Duration::from_secs(10), events(&brain, thread, "exe_slow"))
+                .await
+                .expect("timed-out turn should terminate promptly");
+        assert!(
+            seen.contains("event: session.execution_failed"),
+            "expected execution_failed, got {seen}"
+        );
+        assert!(
+            seen.contains("execution exceeded max_duration_ms=250"),
+            "expected max_duration_ms error, got {seen}"
+        );
+
+        // Release the stalled first request and allow a follow-up turn to finish.
+        gate.add_permits(4);
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_after_timeout",
+                    "tool_token": token,
+                    "max_duration_ms": 15_000,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Follow-up"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let followup = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain, thread, "exe_after_timeout"),
+        )
+        .await
+        .expect("follow-up turn should complete");
+        assert!(
+            followup.contains("event: session.execution_completed"),
+            "expected completed follow-up, got {followup}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_duration_ms_persists_deadline_across_brain_restart() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(vec![], &executor_seen).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("timeout-restart.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (model, requests) = model_server(Some(gate.clone())).await;
+        let keypair = keys::pair();
+        let sessions = SessionIds::new(None).unwrap();
+
+        let spawn = |sessions: SessionIds, keypair: (String, String)| {
+            let db_url = db_url.clone();
+            let model = model.clone();
+            let executor = executor.clone();
+            async move {
+                let (private, public) = keypair;
+                let (commands, receiver) = mpsc::unbounded_channel();
+                let code_mode = crate::codemode::tests::code_mode(&executor);
+                worker::spawn(
+                    worker::Config {
+                        allowed: worker::AllowedBackends::ALL,
+                        hands: None,
+                        database_url: Some(db_url),
+                        default_model: "luna".into(),
+                        thinking: "low".into(),
+                        codex_fast_models: Vec::new(),
+                        openai: worker::openai_client(Some(&model), worker::CodexAuthMode::ApiKey)
+                            .unwrap(),
+                        anthropic_base_url: Some(model.clone()),
+                        anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                        gemini_base_url: Some(model),
+                        code_mode: code_mode.clone(),
+                        activity_events: None,
+                        tracer: None,
+                        capture_transcripts: false,
+                        capture_tool_traces: false,
+                    },
+                    receiver,
+                )
+                .unwrap();
+                let state = AppState {
+                    allowed: worker::AllowedBackends::ALL,
+                    allowed_slack_channels: None,
+                    code_mode,
+                    commands,
+                    sessions: sessions.clone(),
+                    verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+                    hands_verifier: TurnTokenVerifier::from_pem_for(
+                        public.as_bytes(),
+                        HANDS_AUDIENCE,
+                    )
+                    .unwrap(),
+                };
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                let server = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router(state))
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                let brain = Brain {
+                    url,
+                    signer: TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                    sessions,
+                };
+                (brain, shutdown_tx, server)
+            }
+        };
+
+        // Case A: Brain restarts while a limited turn is running; remaining
+        // budget is honored and cuts the turn without resetting the clock.
+        let thread_a = "slack:C123:timeout-restart-a.1";
+        let (brain1, shutdown1, server1) = spawn(sessions.clone(), keypair.clone()).await;
+        let started_a = std::time::Instant::now();
+        assert_eq!(
+            brain1
+                .submit_body(
+                    thread_a,
+                    json!({
+                        "request_id": "exe_restart_rem",
+                        "max_duration_ms": 800,
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Slow across restart"}]}}
+                    }),
+                )
+                .await
+                .0,
+            200
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !requests.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("turn should reach model before restart");
+        let _ = shutdown1.send(());
+        let _ = server1.await;
+        drop(brain1);
+
+        let (brain2, shutdown2, server2) = spawn(sessions.clone(), keypair.clone()).await;
+        let seen_a = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain2, thread_a, "exe_restart_rem"),
+        )
+        .await
+        .expect("restarted brain should cut turn at persisted deadline");
+        assert!(
+            seen_a.contains("event: session.execution_failed"),
+            "expected execution_failed after restart, got {seen_a}"
+        );
+        assert!(
+            seen_a.contains("execution exceeded max_duration_ms=800"),
+            "expected max_duration_ms=800 error after restart, got {seen_a}"
+        );
+        assert!(
+            started_a.elapsed() < Duration::from_secs(4),
+            "persisted deadline should not reset to a fresh long window"
+        );
+
+        // Case B: Deadline expires while Brain is down; restarted Brain fails
+        // the turn immediately without issuing a second model request.
+        let thread_b = "slack:C123:timeout-restart-b.1";
+        let before_b = requests.lock().unwrap().len();
+        assert_eq!(
+            brain2
+                .submit_body(
+                    thread_b,
+                    json!({
+                        "request_id": "exe_restart_past",
+                        "max_duration_ms": 250,
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Expires during downtime"}]}}
+                    }),
+                )
+                .await
+                .0,
+            200
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if requests.lock().unwrap().len() > before_b {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("turn B should start before restart");
+        let count_at_shutdown = requests.lock().unwrap().len();
+        let _ = shutdown2.send(());
+        let _ = server2.await;
+        drop(brain2);
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let (brain3, shutdown3, server3) = spawn(sessions, keypair).await;
+        let seen_b = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain3, thread_b, "exe_restart_past"),
+        )
+        .await
+        .expect("restarted brain should fail already-expired turn");
+        assert!(
+            seen_b.contains("event: session.execution_failed"),
+            "expected execution_failed for expired turn, got {seen_b}"
+        );
+        assert!(
+            seen_b.contains("execution exceeded max_duration_ms=250"),
+            "expected max_duration_ms=250 error for expired turn, got {seen_b}"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            count_at_shutdown,
+            "expired turn must not dispatch another model request after restart"
+        );
+        gate.add_permits(8);
+        let _ = shutdown3.send(());
+        let _ = server3.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_max_duration_ms_leaves_turn_behavior_unchanged() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 42, "logs": []}),
+            )],
+            &executor_seen,
+        )
+        .await;
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (model, requests) = model_server(Some(gate.clone())).await;
+        let brain = brain_with(&model, &executor, None).await;
+        let thread = "slack:C123:timeout-none.1";
+        let (token, _) = brain.token(thread, now());
+
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_unlimited",
+                    "tool_token": token,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "No limit"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !requests.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("unlimited turn should reach model");
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let status_body: Value = brain
+            .client
+            .get(format!("{}/v1/threads/{thread}", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status_body["running"],
+            json!("exe_unlimited"),
+            "turn without max_duration_ms must stay running"
+        );
+
+        gate.add_permits(2);
+        let seen = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain, thread, "exe_unlimited"),
+        )
+        .await
+        .expect("unlimited turn should complete once unblocked");
+        assert!(
+            seen.contains("event: session.execution_completed"),
+            "expected completed event, got {seen}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_duration_ms_closes_running_subagent_and_unblocks_follow_up_turn() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        use axum::extract::State;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        type SubState = (
+            Bodies,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<AtomicBool>,
+        );
+
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(vec![], &executor_seen).await;
+
+        async fn responses(
+            State((bodies, subagent_gate, subagent_started)): State<SubState>,
+            Json(body): Json<Value>,
+        ) -> ([(&'static str, &'static str); 1], String) {
+            bodies.lock().unwrap().push(body.clone());
+            let input_str = body["input"].to_string();
+            let is_subagent = input_str.contains("Act as a specialist subagent.");
+            let outputs: Vec<&Value> = body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "function_call_output")
+                .collect();
+            let usage = json!({
+                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15
+            });
+            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let msg_events = |id: &str, text: &str| {
+                let part = json!({"type": "output_text", "text": text, "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            };
+            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
+                let call = json!({
+                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
+                    "name": name, "arguments": args.to_string()
+                });
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
+                ]
+            };
+
+            let events = if is_subagent {
+                subagent_started.store(true, Ordering::Release);
+                // Hold the subagent open past the parent turn's deadline.
+                let _ = subagent_gate.acquire().await;
+                msg_events("msg_sub_late", "Late subagent answer.")
+            } else if input_str.contains("Follow-up after subagent timeout") {
+                msg_events("msg_followup", "Follow-up succeeded.")
+            } else if outputs.is_empty() {
+                call_events(
+                    "fc_root_1",
+                    "call_root_spawn",
+                    "spawn_agent",
+                    json!({
+                        "role": "researcher",
+                        "task": "Slow subagent work"
+                    }),
+                )
+            } else {
+                // Root finishes its first pass while the subagent is still
+                // blocked, so `TurnInbox::children` is what owns the wait.
+                msg_events("msg_root_wait", "Waiting for researcher.")
+            };
+
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let bodies = Bodies::default();
+        let subagent_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let subagent_started = std::sync::Arc::new(AtomicBool::new(false));
+        let model_router = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state((
+                std::sync::Arc::clone(&bodies),
+                std::sync::Arc::clone(&subagent_gate),
+                std::sync::Arc::clone(&subagent_started),
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model_router).await });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:C123:timeout-subagent.1";
+        let (token, _) = brain.token(thread, now());
+
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_sub_timeout",
+                    "tool_token": token,
+                    "max_duration_ms": 450,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Spawn slow researcher"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        // Confirm the subagent actually reached the model before the timeout.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if subagent_started.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("subagent should have started");
+
+        let seen = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain, thread, "exe_sub_timeout"),
+        )
+        .await
+        .expect("timed-out turn waiting on subagent should terminate promptly");
+        assert!(
+            seen.contains("event: session.execution_failed"),
+            "expected execution_failed, got {seen}"
+        );
+        assert!(
+            seen.contains("execution exceeded max_duration_ms=450"),
+            "expected max_duration_ms=450 error, got {seen}"
+        );
+
+        // Even while the subagent's held model HTTP handler has NOT been
+        // released yet, closing the subagent must unblock the thread so a
+        // follow-up turn runs and completes promptly.
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_after_sub_timeout",
+                    "tool_token": token,
+                    "max_duration_ms": 15_000,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Follow-up after subagent timeout"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let followup = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain, thread, "exe_after_sub_timeout"),
+        )
+        .await
+        .expect("follow-up turn must not stay blocked on closed subagent");
+        assert!(
+            followup.contains("event: session.execution_completed"),
+            "expected completed follow-up, got {followup}"
+        );
+        assert!(
+            followup.contains("Follow-up succeeded."),
+            "expected follow-up reply, got {followup}"
+        );
+
+        // Release the held handler and confirm no stray completion pass ran.
+        subagent_gate.add_permits(4);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let recorded = bodies.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|b| b["input"].to_string().contains("Late subagent answer.")),
+            "closed subagent must not trigger a post-timeout completion pass"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_duration_ms_closes_restored_subagent_after_restart_expiry() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        use axum::extract::State;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        type SubState = (
+            Bodies,
+            std::sync::Arc<tokio::sync::Semaphore>,
+            std::sync::Arc<AtomicBool>,
+        );
+
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(vec![], &executor_seen).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("timeout-subagent-restart.sqlite");
+        let db_url = format!("sqlite:{}", db_path.display());
+
+        async fn responses(
+            State((bodies, subagent_gate, subagent_started)): State<SubState>,
+            Json(body): Json<Value>,
+        ) -> ([(&'static str, &'static str); 1], String) {
+            bodies.lock().unwrap().push(body.clone());
+            let input_str = body["input"].to_string();
+            let is_subagent = input_str.contains("Act as a specialist subagent.");
+            let outputs: Vec<&Value> = body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "function_call_output")
+                .collect();
+            let usage = json!({
+                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15
+            });
+            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let msg_events = |id: &str, text: &str| {
+                let part = json!({"type": "output_text", "text": text, "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            };
+            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
+                let call = json!({
+                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
+                    "name": name, "arguments": args.to_string()
+                });
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
+                ]
+            };
+
+            let events = if is_subagent {
+                subagent_started.store(true, Ordering::Release);
+                let _ = subagent_gate.acquire().await;
+                msg_events("msg_sub_late", "Late subagent answer.")
+            } else if input_str.contains("Follow-up after restart subagent timeout") {
+                msg_events("msg_followup", "Post-restart follow-up succeeded.")
+            } else if outputs.is_empty() {
+                call_events(
+                    "fc_root_1",
+                    "call_root_spawn",
+                    "spawn_agent",
+                    json!({
+                        "role": "researcher",
+                        "task": "Slow subagent across restart"
+                    }),
+                )
+            } else {
+                msg_events("msg_root_wait", "Waiting for researcher.")
+            };
+
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let bodies = Bodies::default();
+        let subagent_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let subagent_started = std::sync::Arc::new(AtomicBool::new(false));
+        let model_router = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state((
+                std::sync::Arc::clone(&bodies),
+                std::sync::Arc::clone(&subagent_gate),
+                std::sync::Arc::clone(&subagent_started),
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model_router).await });
+
+        let keypair = keys::pair();
+        let sessions = SessionIds::new(None).unwrap();
+        let spawn = |sessions: SessionIds, keypair: (String, String)| {
+            let db_url = db_url.clone();
+            let model_url = model_url.clone();
+            let executor = executor.clone();
+            async move {
+                let (private, public) = keypair;
+                let (commands, receiver) = mpsc::unbounded_channel();
+                let code_mode = crate::codemode::tests::code_mode(&executor);
+                worker::spawn(
+                    worker::Config {
+                        allowed: worker::AllowedBackends::ALL,
+                        hands: None,
+                        database_url: Some(db_url),
+                        default_model: "luna".into(),
+                        thinking: "low".into(),
+                        codex_fast_models: Vec::new(),
+                        openai: worker::openai_client(
+                            Some(&model_url),
+                            worker::CodexAuthMode::ApiKey,
+                        )
+                        .unwrap(),
+                        anthropic_base_url: Some(model_url.clone()),
+                        anthropic_auth_mode: worker::AnthropicAuthMode::ApiKey,
+                        gemini_base_url: Some(model_url),
+                        code_mode: code_mode.clone(),
+                        activity_events: None,
+                        tracer: None,
+                        capture_transcripts: false,
+                        capture_tool_traces: false,
+                    },
+                    receiver,
+                )
+                .unwrap();
+                let state = AppState {
+                    allowed: worker::AllowedBackends::ALL,
+                    allowed_slack_channels: None,
+                    code_mode,
+                    commands,
+                    sessions: sessions.clone(),
+                    verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+                    hands_verifier: TurnTokenVerifier::from_pem_for(
+                        public.as_bytes(),
+                        HANDS_AUDIENCE,
+                    )
+                    .unwrap(),
+                };
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                let server = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router(state))
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await;
+                });
+                let brain = Brain {
+                    url,
+                    signer: TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+                    client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                    sessions,
+                };
+                (brain, shutdown_tx, server)
+            }
+        };
+
+        let thread = "slack:C123:timeout-subagent-restart.1";
+        let (brain1, shutdown1, server1) = spawn(sessions.clone(), keypair.clone()).await;
+        let (token, _) = brain1.token(thread, now());
+        assert_eq!(
+            brain1
+                .submit_body(
+                    thread,
+                    json!({
+                        "request_id": "exe_sub_restart",
+                        "tool_token": token,
+                        "max_duration_ms": 400,
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Spawn slow researcher across restart"}]}}
+                    }),
+                )
+                .await
+                .0,
+            200
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if subagent_started.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("subagent should start before restart");
+
+        let _ = shutdown1.send(());
+        let _ = server1.await;
+        drop(brain1);
+
+        // Let the persisted deadline elapse while Brain is down.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let (brain2, shutdown2, server2) = spawn(sessions, keypair).await;
+        let seen = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain2, thread, "exe_sub_restart"),
+        )
+        .await
+        .expect("restarted brain should fail expired subagent turn");
+        assert!(
+            seen.contains("event: session.execution_failed"),
+            "expected execution_failed, got {seen}"
+        );
+        assert!(
+            seen.contains("execution exceeded max_duration_ms=400"),
+            "expected max_duration_ms=400 error, got {seen}"
+        );
+
+        let (status, body) = brain2
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_sub_restart_followup",
+                    "tool_token": token,
+                    "max_duration_ms": 15_000,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Follow-up after restart subagent timeout"}]}}
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let followup = tokio::time::timeout(
+            Duration::from_secs(10),
+            events(&brain2, thread, "exe_sub_restart_followup"),
+        )
+        .await
+        .expect("follow-up turn after restart expiry must complete promptly");
+        assert!(
+            followup.contains("event: session.execution_completed"),
+            "expected completed follow-up, got {followup}"
+        );
+        assert!(
+            followup.contains("Post-restart follow-up succeeded."),
+            "expected follow-up reply, got {followup}"
+        );
+
+        subagent_gate.add_permits(4);
+        let _ = shutdown2.send(());
+        let _ = server2.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_duration_ms_closes_otlp_span_while_model_is_streaming() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        use axum::{body::Body, http::header::CONTENT_TYPE};
+        use futures_util::StreamExt as _;
+        use opentelemetry::trace::{Status, TracerProvider as _};
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("centaur-brain");
+
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(vec![], &executor_seen).await;
+
+        let responses = || async move {
+            let resp = json!({
+                "id": "resp_stream_timeout",
+                "object": "response",
+                "model": "luna",
+                "status": "in_progress",
+                "output": [],
+            });
+            let msg = json!({
+                "type": "message",
+                "id": "msg_stream_timeout",
+                "role": "assistant",
+                "status": "in_progress",
+                "content": [],
+            });
+            let head = [
+                json!({"type": "response.created", "sequence_number": 0, "response": resp}),
+                json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": msg}),
+            ]
+            .into_iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect::<String>();
+            let deltas = futures_util::stream::unfold(2u64, |seq| async move {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let event = json!({
+                    "type": "response.output_text.delta",
+                    "sequence_number": seq,
+                    "item_id": "msg_stream_timeout",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": format!("chunk-{seq} "),
+                });
+                let frame = format!("event: response.output_text.delta\ndata: {event}\n\n");
+                Some((frame, seq + 1))
+            });
+            let body = futures_util::stream::iter([head])
+                .chain(deltas)
+                .map(Ok::<_, Infallible>);
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(body),
+            )
+        };
+        let model_router = Router::new().route("/v1/responses", post(responses));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model_router).await });
+
+        let brain = brain_with_tracer(
+            &model_url,
+            &executor,
+            None,
+            Some(tracer),
+            worker::AllowedBackends::ALL,
+        )
+        .await;
+
+        for round in 0..5 {
+            exporter.reset();
+            let thread = format!("slack:C123:timeout-stream-otel.{round}");
+            let request_id = format!("exe_stream_otel_{round}");
+            let (token, _) = brain.token(&thread, now());
+            let (status, body) = brain
+                .submit_body(
+                    &thread,
+                    json!({
+                        "request_id": request_id,
+                        "tool_token": token,
+                        "max_duration_ms": 120,
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "Stream until timeout"}]}}
+                    }),
+                )
+                .await;
+            assert_eq!(status, 200, "round {round}: {body}");
+
+            let seen = tokio::time::timeout(
+                Duration::from_secs(10),
+                events(&brain, &thread, &request_id),
+            )
+            .await
+            .expect("streaming timed-out turn should terminate promptly");
+            assert!(
+                seen.contains("event: session.execution_failed"),
+                "round {round}: expected execution_failed, got {seen}"
+            );
+            assert!(
+                seen.contains("execution exceeded max_duration_ms=120"),
+                "round {round}: expected max_duration_ms=120 error, got {seen}"
+            );
+
+            // Wait briefly for the async publish forwarding to export the span.
+            let turn_span = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let spans = exporter.get_finished_spans().unwrap();
+                    if let Some(span) = spans.into_iter().find(|s| s.name == "centaur.brain.turn") {
+                        break span;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: expected finished centaur.brain.turn span"));
+
+            match &turn_span.status {
+                Status::Error { description } => {
+                    assert!(
+                        description.contains("execution exceeded max_duration_ms=120"),
+                        "round {round}: unexpected span error status: {description}"
+                    );
+                }
+                other => {
+                    panic!("round {round}: expected Error status on turn span, got {other:?}")
+                }
+            }
+        }
     }
 }

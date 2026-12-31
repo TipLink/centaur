@@ -215,6 +215,7 @@ impl BrainClient {
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
         metadata: Option<&Value>,
+        max_duration_ms: Option<u64>,
         traceparent: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
         let requester_user_id = (!steer)
@@ -237,6 +238,7 @@ impl BrainClient {
                 hands_token,
                 system_prompt,
                 metadata,
+                max_duration_ms: if steer { None } else { max_duration_ms },
                 supports_user_input: requester_user_id.is_some(),
                 requester_user_id,
             });
@@ -387,12 +389,14 @@ impl BrainClient {
         self.user_input_request(key, self.control.get(url)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn answer_user_input(
         &self,
         key: &ThreadKey,
         id: &str,
         execution_id: &str,
         responder_user_id: &str,
+        teammate: Option<&str>,
         answers: &UserInputAnswers,
         tokens: RefreshedAnswerTokens<'_>,
     ) -> Result<SessionUserInputRequest, BrainError> {
@@ -403,6 +407,7 @@ impl BrainClient {
         let request = self.control.post(url).json(&AnswerUserInputBody {
             execution_id,
             responder_user_id,
+            teammate,
             answers,
             tool_token: tokens.tool_token,
             bot_tool_token: tokens.bot_tool_token,
@@ -566,6 +571,8 @@ pub(super) struct RefreshedAnswerTokens<'a> {
 struct AnswerUserInputBody<'a> {
     execution_id: &'a str,
     responder_user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teammate: Option<&'a str>,
     answers: &'a UserInputAnswers,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_token: Option<&'a str>,
@@ -597,6 +604,8 @@ struct SubmitTurn<'a> {
     /// `centaur-hands` audience. Absent when hands are disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     hands_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_duration_ms: Option<u64>,
     /// The deployment's custom system prompt; absent when there is none. The
     /// brain applies the one the thread's first turn brought.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1012,6 +1021,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1040,6 +1050,7 @@ mod tests {
                 None,
                 Some("Answer in French."),
                 Some(&json!({"supports_user_input": true, "user_id": "U1"})),
+                Some(45_000),
                 None,
             )
             .await
@@ -1054,8 +1065,10 @@ mod tests {
         // No token is sent as no field, not as null.
         assert!(turns[0].body.get("tool_token").is_none());
         assert!(turns[0].body.get("bot_tool_token").is_none());
+        assert!(turns[0].body.get("max_duration_ms").is_none());
         assert_eq!(turns[1].body["tool_token"], "token");
         assert_eq!(turns[1].body["bot_tool_token"], "bot-token");
+        assert_eq!(turns[1].body["max_duration_ms"], 45_000);
         assert_eq!(turns[0].body["supports_user_input"], false);
         assert!(turns[0].body.get("requester_user_id").is_none());
         assert_eq!(turns[1].body["supports_user_input"], true);
@@ -1082,6 +1095,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,

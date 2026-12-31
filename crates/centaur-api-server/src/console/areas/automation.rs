@@ -3047,6 +3047,8 @@ struct PermissionsData<'a> {
     connected_tools: &'a [String],
     permissions: &'a db::PermissionsPayload,
     private_hosts: Vec<String>,
+    /// The private hosts that the requester's own credentials reach.
+    requester_hosts: Vec<String>,
 }
 
 async fn sandbox_permissions_show(
@@ -3119,7 +3121,8 @@ async fn sandbox_permissions_show(
         oauth_credentials: &permissions.oauth_credentials,
         connected_tools: &permissions.connected_tools,
         permissions: &permissions.permissions,
-        private_hosts,
+        private_hosts: private_hosts.all,
+        requester_hosts: private_hosts.requester,
     };
     Ok(no_store(json_data(data)))
 }

@@ -33,6 +33,8 @@ impl From<RequestRow> for SessionUserInputRequest {
             questions: row.questions.0,
             status: row.status,
             answers: row.answers.map(|answers| answers.0),
+            open_to_teammates: false,
+            answered_by: None,
         }
     }
 }
@@ -273,6 +275,8 @@ mod tests {
             .unwrap(),
             status: "pending".to_owned(),
             answers: None,
+            open_to_teammates: false,
+            answered_by: None,
         };
         Some((store, thread, request))
     }

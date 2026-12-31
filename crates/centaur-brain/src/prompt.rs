@@ -260,7 +260,7 @@ mod tests {
             assert_eq!(Delivery::new(thread, as_of), delivery);
             let files = delivery == Delivery::Automatic;
             let mut spec = centaur_codemode_protocol::tools::specs().pop().unwrap();
-            crate::images::extend(&mut spec, true, files);
+            crate::images::extend(&mut spec, true, true, false, files);
             let props = &spec.input_schema["properties"];
             assert_eq!(props.get("attach").is_some(), files);
             assert!(props.get("preview_image").is_some());

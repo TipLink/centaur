@@ -832,6 +832,108 @@ async fn questions_are_answered_only_by_the_person_who_was_asked() {
     .await;
 }
 
+/// Brain decides whether a question is open. Here it is decided who may be named
+/// as a teammate, by the same rule for a click in Slack and for an app.
+#[tokio::test]
+async fn a_slack_teammate_answers_as_the_person_ingress_vouched_for() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let ingress = "test-slackbot-key";
+    let person = |id: &str| {
+        json!({"slack_user_id":id,"slack_team_id":TEAM,"slack_home_team_id":TEAM,
+            "slack_display_name":"Grace","api_client_id":"acl_forged",
+            "requester_principal_foreign_id":f.ada.principal})
+    };
+    let grace = person(&f.grace.slack);
+    let answer = |id: &str, fields: Value| json!({"execution_id":"exe_1","answers":{},"responder_user_id":id,"metadata":fields});
+    let with = |key: &str, value: Value| {
+        let mut fields = grace.clone();
+        fields[key] = value;
+        answer(&f.grace.slack, fields)
+    };
+    *f.questions.lock().unwrap() = vec![json!({"request_id":"q","execution_id":"exe_1",
+        "requester_user_id":f.ada.slack,"questions":[],"status":"pending","open_to_teammates":true})];
+    let create = json!({"harness_type":"nanocode"});
+    f.send(&f.slack(""), ingress, &[], Some(&create), OK).await;
+    let path = f.slack("/user-input/q");
+    let sent = async |token: &str, body: &Value| {
+        f.send(&path, token, &[], Some(body), OK).await;
+        let sent = f.last_brain_call("answers");
+        (sent["responder_user_id"].clone(), sent["teammate"].clone())
+    };
+    let id = json!(f.grace.slack);
+    let own = json!(f.ada.slack);
+    let named = answer(&f.grace.slack, grace.clone());
+    assert_eq!(sent(ingress, &named).await, (id.clone(), json!("Grace")));
+    // Someone whom Console has never seen.
+    let new = answer("UNEW12345", person("UNEW12345"));
+    assert_eq!(
+        sent(ingress, &new).await,
+        (json!("UNEW12345"), json!("Grace"))
+    );
+    // Whoever was asked is no teammate.
+    let asked = answer(&f.ada.slack, person(&f.ada.slack));
+    assert_eq!(sent(ingress, &asked).await, (own, Value::Null));
+    // Only Slack ingress can vouch for someone, and only for who it says clicked.
+    let other = answer(&f.grace.slack, person(&f.ada.slack));
+    assert_eq!(sent(ingress, &other).await, (id.clone(), Value::Null));
+    assert_eq!(sent("test-admin-key", &named).await, (id, Value::Null));
+    // Another company, or a failed profile lookup.
+    let guest = with("slack_team_id", json!("T_OTHER"));
+    let unknown = with("slack_home_team_id", Value::Null);
+    for body in [&guest, &unknown] {
+        f.send(&path, ingress, &[], Some(body), FORBIDDEN).await;
+    }
+
+    // Someone who reads the same thread in an app.
+    f.as_person(&f.grace, &path, None, OK).await;
+    f.as_person(&f.grace, &path, Some(&named), OK).await;
+    let answered = f.last_brain_call("answers");
+    assert_eq!(answered["responder_user_id"], json!(f.grace.principal));
+    assert_eq!(answered["teammate"], json!("Grace"));
+
+    // Brain has closed it, or is too old to say.
+    f.questions.lock().unwrap()[0]["open_to_teammates"] = json!(false);
+    f.send(&path, ingress, &[], Some(&named), FORBIDDEN).await;
+    f.as_person(&f.grace, &path, Some(&named), FORBIDDEN).await;
+    f.send(&path, ingress, &[], Some(&asked), OK).await;
+    f.questions.lock().unwrap()[0]["open_to_teammates"] = json!(true);
+
+    // A direct message belongs to one person.
+    let dm = format!("/api/session/slack:{TEAM}:D{}:1.2", &f.suffix[..10]);
+    let mut create = json!({"harness_type":"nanocode"});
+    create["metadata"] = person(&f.ada.slack);
+    f.send(&dm, ingress, &[], Some(&create), OK).await;
+    let dm = format!("{dm}/user-input/q");
+    f.send(&dm, ingress, &[], Some(&named), FORBIDDEN).await;
+    f.as_person(&f.grace, &dm, Some(&named), FORBIDDEN).await;
+
+    // A named bot answers only those who may call it, though the chat is open.
+    sqlx::query(
+        "WITH owner AS (INSERT INTO principals(kind,foreign_id,created_by_id,created_at,updated_at)
+             SELECT 'workflow','bot-ea',min(id),now(),now() FROM users RETURNING id)
+         INSERT INTO bots(slug,name,access_mode,principal_id,slack_app_id,slack_bot_user_id,
+             slack_bot_token,slack_signing_secret)
+         SELECT 'ea','EA','everyone',id,'A1','UEA','test','test' FROM owner",
+    )
+    .execute(&f.console)
+    .await
+    .unwrap();
+    let channel = f.slack_key.strip_prefix("slack:").unwrap();
+    let bot = format!("/api/session/slack:bot:ea:{channel}");
+    create["metadata"] = grace.clone();
+    f.send(&bot, ingress, &[], Some(&create), OK).await;
+    let bot = format!("{bot}/user-input/q");
+    f.send(&bot, ingress, &[], Some(&named), OK).await;
+    assert_eq!(f.last_brain_call("answers")["teammate"], json!("Grace"));
+    sqlx::query("UPDATE bots SET access_mode='roles'")
+        .execute(&f.console)
+        .await
+        .unwrap();
+    f.send(&bot, ingress, &[], Some(&named), FORBIDDEN).await;
+}
+
 #[tokio::test]
 async fn a_room_client_reaches_questions_only_beside_the_person_who_was_asked() {
     let Some(f) = Fixture::new().await else {
@@ -1074,10 +1176,47 @@ async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
         let mut forged = answer.clone();
         forged["responder_user_id"] = json!(f.ada.principal);
         f.send(&one, room, &as_grace, Some(&forged), OK).await;
-        assert_eq!(
-            f.last_brain_call("answers")["responder_user_id"],
-            json!(f.grace.principal)
-        );
+        let sent = f.last_brain_call("answers");
+        assert_eq!(sent["responder_user_id"], json!(f.grace.principal));
+        assert!(sent.get("teammate").is_none());
+
+        // Brain leaves it open to teammates, but a personal chat has none.
+        f.questions.lock().unwrap()[0]["open_to_teammates"] = json!(true);
+        if kind == "p" {
+            let listed = f.send(&list, room, &as_ada, None, OK).await;
+            assert_eq!(listed["requests"], json!([]));
+            f.send(&one, room, &as_ada, Some(&answer), FORBIDDEN).await;
+            continue;
+        }
+        // Ada answers as herself, by name.
+        let listed = f.send(&list, room, &as_ada, None, OK).await;
+        assert_eq!(listed["requests"][0]["open_to_teammates"], true);
+        // She may read what was asked, never what Grace answered.
+        f.questions.lock().unwrap()[0]["answers"] = json!({"a":{"answers":["Mine"]}});
+        let read = f.send(&one, room, &as_ada, None, OK).await;
+        assert!(read.get("answers").is_none());
+        let read = f.send(&one, room, &as_grace, None, OK).await;
+        assert_eq!(read["answers"]["a"]["answers"][0], "Mine");
+        // Her own question is never marked as open to teammates.
+        let listed = f.send(&list, room, &as_grace, None, OK).await;
+        for own in [&read, &listed["requests"][0]] {
+            assert_eq!(own["request_id"], "q");
+            assert!(own.get("open_to_teammates").is_none());
+        }
+        f.send(&one, room, &as_ada, Some(&answer), OK).await;
+        let sent = f.last_brain_call("answers");
+        assert_eq!(sent["responder_user_id"], json!(f.ada.principal));
+        assert_eq!(sent["teammate"], json!("Ada"));
+        // It takes a person all the same, and one whom Console knows.
+        for (token, who) in [(room, &[][..]), ("test-admin-key", &[]), (room, &unknown)] {
+            f.send(&list, token, who, None, FORBIDDEN).await;
+            f.send(&one, token, who, Some(&answer), FORBIDDEN).await;
+        }
+        // An approval closes it again.
+        f.questions.lock().unwrap()[0]["open_to_teammates"] = json!(false);
+        let listed = f.send(&list, room, &as_ada, None, OK).await;
+        assert_eq!(listed["requests"], json!([]));
+        f.send(&one, room, &as_ada, Some(&answer), FORBIDDEN).await;
     }
 }
 

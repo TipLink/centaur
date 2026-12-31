@@ -8,7 +8,7 @@ mod dispatch;
 pub(crate) mod stall;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use centaur_codemode_protocol::token::{ToolPolicy, TurnClaims};
+use centaur_codemode_protocol::token::TurnClaims;
 use centaur_session_core::dispatch::{Dispatch, Receipt};
 use std::{
     collections::HashMap,
@@ -59,6 +59,7 @@ use tracing::{info, warn};
 
 use crate::{
     activity_summary::ActivityInput,
+    admission::{self, Admission, Sender, same_principals},
     blocks::{self, Input},
     codemode::{self, CodeMode, Turns},
     hands, otel, prompt, user_input,
@@ -225,6 +226,8 @@ pub enum Command {
         running_tokens: Option<Box<user_input::RefreshedTokens>>,
         /// Optional caller-supplied execution metadata for telemetry attribution.
         metadata: Option<Value>,
+        /// Optional wall-clock duration budget for this turn, in milliseconds.
+        max_duration_ms: Option<u64>,
         requester_user_id: Option<String>,
         /// Optional W3C `traceparent` header from the caller.
         traceparent: Option<String>,
@@ -581,6 +584,7 @@ struct ActiveSession {
     initial: Mutex<InitialSettings>,
     store: SessionStore,
     inbox: TurnInbox<ThreadLog>,
+    host: Arc<Host>,
     execution: Option<codemode::ExecutionLock>,
     tracer: Option<Arc<otel::ThreadTracer>>,
     /// Kept alive for the inbox's lifetime.
@@ -692,6 +696,7 @@ impl Brain {
                 hands_token,
                 running_tokens,
                 metadata,
+                max_duration_ms,
                 requester_user_id,
                 traceparent,
                 reply,
@@ -708,7 +713,9 @@ impl Brain {
                         hands_token,
                         requester_user_id.as_deref(),
                         metadata.as_ref(),
+                        max_duration_ms,
                         traceparent.as_deref(),
+                        running_tokens.as_deref(),
                     )
                     .await;
                 // The steer is already part of the turn, so failing to renew
@@ -716,7 +723,9 @@ impl Brain {
                 if outcome.as_ref().is_ok_and(|outcome| outcome.steered)
                     && let Some(fresh) = &running_tokens
                     && let Some(joined) = self.open_thread(&thread.session_id)
-                    && let Err(error) = joined.renew_running_tokens(fresh).await
+                    && let Some((_, claims)) = &fresh.tool_token
+                    && let Err(error) =
+                        admission::renew(&joined.log, &claims.execution_id, fresh, false).await
                 {
                     warn!(session_id = %thread.session_id, %error, "could not renew the steered turn's tokens");
                 }
@@ -814,7 +823,9 @@ impl Brain {
         hands_token: Option<codemode::HandsToken>,
         requester_user_id: Option<&str>,
         caller_metadata: Option<&Value>,
+        max_duration_ms: Option<u64>,
         traceparent: Option<&str>,
+        running_tokens: Option<&user_input::RefreshedTokens>,
     ) -> Result<SubmitOutcome, ThreadError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| ThreadError::BadRequest(error.to_string()))?;
@@ -879,6 +890,7 @@ impl Brain {
                 hands_token,
                 requester_user_id,
                 caller_metadata,
+                max_duration_ms,
                 turn.model.as_deref(),
                 model,
                 thinking,
@@ -887,6 +899,7 @@ impl Brain {
                 traceparent,
                 &turn.goal_text,
                 turn.client_user_message_id.as_deref(),
+                running_tokens,
             )
             .await?;
         if outcome.created
@@ -1180,6 +1193,14 @@ impl Brain {
             .subscription
             .as_ref()
             .filter(|_| as_of.is_none() && session_model.as_str() == "gpt-6.3-astra");
+        let claude_preview = session_model.backend.as_str() == "claude"
+            && crate::reply_files::claude_preview_allowed(
+                crate::reply_files::compliance_zdr_enclave(),
+                thread_key,
+            );
+        let preview_images = as_of.is_none() && (images.is_some() || claude_preview);
+        let preview_max_data_url_bytes = (claude_preview && images.is_none())
+            .then_some(crate::images::CLAUDE_PREVIEW_MAX_DATA_URL_BYTES);
         let delivery = crate::reply_files::Delivery::new(thread_key, as_of);
         for mut tool in self.code_mode.tools(
             thread_key,
@@ -1192,6 +1213,8 @@ impl Brain {
             tool.enable_files(
                 nanocode_session_id,
                 images.is_some(),
+                preview_images,
+                preview_max_data_url_bytes,
                 delivery == crate::reply_files::Delivery::Automatic,
             );
             tools = tools.tool(tool);
@@ -1327,8 +1350,16 @@ impl Brain {
         if existing.is_none() || needs_overwrite {
             save_record(self.storage.sql.as_ref(), &record, existing.is_some()).await?;
         }
-        let (inbox, pump) =
-            TurnInbox::open((*runtime).clone(), &store, record, log, host, LOG_WINDOW).await?;
+        let inbox_host: Arc<dyn InboxHost> = host.clone();
+        let (inbox, pump) = TurnInbox::open(
+            (*runtime).clone(),
+            &store,
+            record,
+            log,
+            inbox_host,
+            LOG_WINDOW,
+        )
+        .await?;
         nanocode_executor::spawn(pump);
         Ok(ActiveSession {
             interactive,
@@ -1337,6 +1368,7 @@ impl Brain {
             initial: Mutex::new(initial),
             store,
             inbox,
+            host,
             execution,
             tracer,
             _runtime: runtime,
@@ -1587,30 +1619,6 @@ fn token_claims(token: &str) -> Option<TurnClaims> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
 }
 
-/// Whether two tokens act for the same principals and person, at the same cutoff.
-fn same_identity(a: &TurnClaims, b: &TurnClaims) -> bool {
-    a.thread_key == b.thread_key
-        && a.sub == b.sub
-        && a.fallback_principal == b.fallback_principal
-        && a.requester == b.requester
-        && a.as_of == b.as_of
-}
-
-/// Whether `new` allows nothing that `ceiling` does not.
-fn within_policy(new: &ToolPolicy, ceiling: &ToolPolicy) -> bool {
-    match (&new.allowlist, &ceiling.allowlist) {
-        (Some(names), _) => names
-            .iter()
-            .all(|name| !new.allows(name) || ceiling.allows(name)),
-        (None, Some(_)) => false,
-        (None, None) => ceiling
-            .blocklist
-            .iter()
-            .flatten()
-            .all(|name| !new.allows(name)),
-    }
-}
-
 /// Refuse a steer that would run on its own with less access than the turn it
 /// was meant for, with someone else's, or with another turn's. Its tokens must
 /// all name its own request, and the principals of the running turn.
@@ -1645,15 +1653,15 @@ fn check_steer_tokens(
     // The bot and hands tokens name one principal and nobody else.
     let bound = |token: &str, principal: &str| {
         own(token).is_some_and(|other| {
-            same_identity(
-                &other,
-                &TurnClaims {
-                    sub: principal.to_owned(),
-                    fallback_principal: None,
-                    requester: None,
-                    ..claims.clone()
-                },
-            )
+            other.requester.is_none()
+                && same_principals(
+                    &other,
+                    &TurnClaims {
+                        sub: principal.to_owned(),
+                        fallback_principal: None,
+                        ..claims.clone()
+                    },
+                )
         })
     };
     let bot_matches = match (bot, &claims.fallback_principal) {
@@ -1665,7 +1673,8 @@ fn check_steer_tokens(
         return Err("steer tokens do not belong together");
     }
     let same_principals = running.token.as_ref().is_none_or(|token| {
-        token_claims(&token.token).is_some_and(|running| same_identity(&running, &claims))
+        // Another person may join, so `admit` decides about the requester.
+        token_claims(&token.token).is_some_and(|running| same_principals(&running, &claims))
     }) && running
         .hands_token
         .as_ref()
@@ -1674,46 +1683,6 @@ fn check_steer_tokens(
         return Err("steer token names another principal");
     }
     Ok(())
-}
-
-/// The token fields of a running turn that `fresh` may replace: those the turn
-/// already has, for the same identity, with no tool it could not already call.
-fn renewed_tokens(metadata: &Value, fresh: &user_input::RefreshedTokens) -> Map<String, Value> {
-    let mut renewed = Map::new();
-    let held = |key: &str| metadata[key]["token"].as_str().and_then(token_claims);
-    let same_turn = |old: &TurnClaims, new: &TurnClaims| {
-        old.execution_id == new.execution_id && same_identity(old, new)
-    };
-    // The bot and hands tokens name no requester, so the tool token vouches for
-    // the whole set.
-    let Some((_, tool)) = &fresh.tool_token else {
-        return renewed;
-    };
-    if !held("tool_token").is_some_and(|old| same_turn(&old, tool)) {
-        return renewed;
-    }
-    let tokens = [
-        fresh
-            .tool_token
-            .as_ref()
-            .map(|(token, claims)| ("tool_token", json!(token), claims)),
-        fresh
-            .bot_tool_token
-            .as_ref()
-            .map(|(token, claims)| ("bot_tool_token", json!(token), claims)),
-        fresh
-            .hands_token
-            .as_ref()
-            .map(|(token, claims)| ("hands_token", json!(token), claims)),
-    ];
-    for (key, token, new) in tokens.into_iter().flatten() {
-        if held(key).is_some_and(|old| {
-            same_turn(&old, new) && new.exp > old.exp && within_policy(&new.tools, &old.tools)
-        }) {
-            renewed.insert(key.into(), token);
-        }
-    }
-    renewed
 }
 
 impl Thread {
@@ -1731,6 +1700,7 @@ impl Thread {
         hands_token: Option<codemode::HandsToken>,
         requester_user_id: Option<&str>,
         caller_metadata: Option<&Value>,
+        max_duration_ms: Option<u64>,
         requested_model_raw: Option<&str>,
         requested_model: Option<ModelSelection>,
         requested_thinking: Option<Thinking>,
@@ -1739,6 +1709,7 @@ impl Thread {
         traceparent: Option<&str>,
         goal_text: &str,
         client_user_message_id: Option<&str>,
+        running_tokens: Option<&user_input::RefreshedTokens>,
     ) -> Result<SubmitOutcome, ThreadError> {
         if self.as_of.as_deref() != tool_token.as_ref().and_then(|t| t.as_of.as_deref()) {
             return Err(ThreadError::BadRequest(
@@ -1789,28 +1760,14 @@ impl Thread {
                 .await
                 .map_err(|error| internal(&error))?
                 .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
-            // A shared room has one API client for everyone. If either side has a
-            // verified person, both must have the same one, unless the turn holds
-            // only shared access. Then its owner still approves each account call,
-            // and `check_steer_tokens` below proves the sender has the same access.
-            // If neither side has one, the turn has no accounts to call, and that
-            // check alone decides.
-            let owner = running.account_approver.as_ref().map(|a| &a["principal"]);
-            let sender = caller_metadata
-                .and_then(|m| m.get("account_approver"))
-                .map(|a| &a["principal"]);
-            // Slack names its speaker on every message, so `same_speaker` below
-            // already proves it.
-            let named = thread_key.starts_with("slack:") && sender.is_none();
-            let malformed = [owner, sender]
-                .into_iter()
-                .flatten()
-                .any(|id| !id.is_string());
-            let shared = running
-                .token
-                .as_ref()
-                .is_some_and(codemode::TurnToken::shared);
-            if !named && (malformed || (owner != sender && !shared)) {
+            let fields = caller_metadata.unwrap_or(&Value::Null);
+            let sender = Sender::Message {
+                requester: requester.as_deref(),
+                caller: caller.as_ref(),
+                approver: fields.get("account_approver"),
+                teammate: fields["teammate"] == true,
+            };
+            let Some(admission) = admission::admit(&self.log, &running, sender).await else {
                 // A team run records no access and takes no steers from anyone,
                 // so it must not be reported as someone's private turn.
                 let team = self
@@ -1821,23 +1778,10 @@ impl Thread {
                 let reason = if team {
                     "no running turn to steer"
                 } else {
-                    "account turns require a separate input"
+                    admission::REFUSED
                 };
                 return Err(ThreadError::Conflict(reason.into()));
-            }
-            if !centaur_session_core::TurnCaller::same_speaker(
-                running
-                    .token
-                    .as_ref()
-                    .and_then(|token| token.requester.as_deref()),
-                requester.as_deref(),
-                running.caller.as_ref(),
-                caller.as_ref(),
-            ) {
-                return Err(ThreadError::Conflict(
-                    "steer requester differs from running turn".into(),
-                ));
-            }
+            };
             // The running turn can end or restart before it reads the steer,
             // which then runs on its own.
             check_steer_tokens(
@@ -1861,6 +1805,17 @@ impl Thread {
                     .any(|(id, _)| id == &running.request_id)
             {
                 return Err(ThreadError::Conflict("no running turn to steer".into()));
+            }
+            if admission == Admission::GiveUpAccessThenJoin {
+                let given_up = match running_tokens {
+                    Some(fresh) => {
+                        admission::renew(&self.log, &running.request_id, fresh, true).await
+                    }
+                    None => Ok(false),
+                };
+                if given_up != Ok(true) {
+                    return Err(ThreadError::Conflict(admission::REFUSED.into()));
+                }
             }
             Some(running.request_id)
         } else {
@@ -1929,6 +1884,9 @@ impl Thread {
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);
+        }
+        if !steer && let Some(max_duration_ms) = max_duration_ms.filter(|ms| *ms > 0) {
+            metadata["max_duration_ms"] = json!(max_duration_ms);
         }
         if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
             metadata["turn_metadata"] = Value::Object(turn_metadata);
@@ -2062,53 +2020,6 @@ impl Thread {
         })
     }
 
-    /// Give the running turn the access a steer brought for it, so a turn that
-    /// people keep steering outlives the tokens it started with.
-    async fn renew_running_tokens(
-        &self,
-        fresh: &user_input::RefreshedTokens,
-    ) -> Result<(), String> {
-        let Some((_, claims)) = &fresh.tool_token else {
-            return Ok(());
-        };
-        let turn = self
-            .log
-            .turn(&claims.execution_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let Some(turn) =
-            turn.filter(|turn| turn.state == TurnState::Running && !turn.cancel_requested)
-        else {
-            return Ok(());
-        };
-        let metadata =
-            serde_json::from_str(turn.metadata.get()).map_err(|error| error.to_string())?;
-        let renewed = renewed_tokens(&metadata, fresh);
-        if renewed.is_empty() {
-            return Ok(());
-        }
-        let renewed = Value::Object(renewed).to_string();
-        // One statement writes every token, and only while the turn still runs.
-        // It merges, because the turn's other metadata can change meanwhile.
-        let update = SqlStatement {
-            sql: self.log.host().dialect().pick(&[
-                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
-                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
-                 RETURNING request_id",
-                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
-                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
-                 RETURNING request_id",
-            ]),
-            params: vec![self.log.scope(), &turn.request_id, &renewed],
-        };
-        self.log
-            .host()
-            .run(SqlAccess::Write, "renew steered turn tokens", &[update])
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
     async fn running(&self) -> Result<Option<String>, String> {
         let pending = self
             .log
@@ -2164,7 +2075,7 @@ impl Thread {
                 running,
                 turn.caller.as_ref(),
                 &requester,
-                api_client_id.is_some(),
+                api_client_id.as_deref(),
             ) {
                 return Err(ThreadError::Forbidden);
             }
@@ -2278,6 +2189,127 @@ impl Thread {
         });
     }
 
+    /// Return `(max_duration_ms, deadline_epoch_ms)` for a turn that carries a
+    /// duration budget, persisting `deadline_epoch_ms` into `log_turns.metadata`
+    /// the first time the turn is driven so Brain restarts keep the original
+    /// deadline instead of resetting the clock.
+    async fn ensure_turn_deadline(&self, request_id: &str) -> Result<Option<(u64, u64)>, String> {
+        let Some(turn) = self
+            .log
+            .turn(request_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        if turn.state.is_terminal() {
+            return Ok(None);
+        }
+        let Some((max_duration_ms, existing_deadline)) = turn_duration_limit(turn.metadata.get())
+        else {
+            return Ok(None);
+        };
+        if let Some(deadline_epoch_ms) = existing_deadline {
+            return Ok(Some((max_duration_ms, deadline_epoch_ms)));
+        }
+        let deadline_epoch_ms = now_epoch_ms().saturating_add(max_duration_ms);
+        let patch = json!({ "deadline_epoch_ms": deadline_epoch_ms }).to_string();
+        let update = SqlStatement {
+            sql: self.log.host().dialect().pick(&[
+                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
+                 WHERE scope = ?1 AND request_id = ?2 AND status IN ('queued', 'running') \
+                 RETURNING request_id",
+                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
+                 WHERE scope = $1::text AND request_id = $2::text AND status IN ('queued', 'running') \
+                 RETURNING request_id",
+            ]),
+            params: vec![self.log.scope(), request_id, &patch],
+        };
+        self.log
+            .host()
+            .run(SqlAccess::Write, "persist turn deadline", &[update])
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Some((max_duration_ms, deadline_epoch_ms)))
+    }
+
+    /// Fail a turn whose `max_duration_ms` budget has elapsed and cancel any
+    /// live in-flight execution in the nanocode agent. Returns `true` only if
+    /// this call transitioned the turn to `Failed`.
+    async fn fail_timed_out_turn(
+        &self,
+        active: &ActiveSession,
+        request_id: &str,
+        max_duration_ms: u64,
+    ) -> Result<bool, String> {
+        let error = format!("execution exceeded max_duration_ms={max_duration_ms}");
+        let fields = Map::from_iter([("error".to_owned(), json!(error))]);
+        let Some((_, event)) = self
+            .log
+            .finish(request_id, TurnState::Failed, &fields)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        let seq = event.seq;
+        if let Err(publish_error) = active.host.publish(vec![event]).await {
+            self.wake(seq);
+            warn!(
+                session_id = %self.session_id,
+                execution_id = %request_id,
+                %publish_error,
+                "could not publish timed-out turn event"
+            );
+        }
+        match active.inbox.agent().cancel_request(request_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // The main agent pass is no longer active (e.g., waiting on
+                // subagents or a subagent completion pass, or expired across a
+                // restart). Close active subagents and cancel any remaining
+                // completion passes for this turn; never run this branch when
+                // `cancel_request` returned `true` so we cannot touch a next
+                // queued turn.
+                if let Some(subagents) = active._runtime.subagents()
+                    && let Err(close_error) = subagents.close_all(&active.session_id).await
+                {
+                    warn!(
+                        session_id = %self.session_id,
+                        execution_id = %request_id,
+                        %close_error,
+                        "could not close subagents on timed-out turn"
+                    );
+                }
+                for (live_id, _) in active.inbox.agent().turn_controls() {
+                    if (live_id == request_id
+                        || live_id
+                            .starts_with(nanocode::durability::facts::COMPLETION_REQUEST_PREFIX))
+                        && let Err(cancel_error) =
+                            active.inbox.agent().cancel_request(&live_id).await
+                    {
+                        warn!(
+                            session_id = %self.session_id,
+                            execution_id = %request_id,
+                            live_request_id = %live_id,
+                            %cancel_error,
+                            "could not cancel timed-out completion request"
+                        );
+                    }
+                }
+            }
+            Err(cancel_error) => {
+                warn!(
+                    session_id = %self.session_id,
+                    execution_id = %request_id,
+                    %cancel_error,
+                    "could not cancel timed-out nanocode request"
+                );
+            }
+        }
+        Ok(true)
+    }
+
     /// Run queued turns until the inbox is idle. One driver per thread.
     fn drive(self: &Arc<Self>, brain: &Arc<Brain>, thread_ref: &ThreadRef) {
         if self.driving.swap(true, Ordering::AcqRel) {
@@ -2301,7 +2333,72 @@ impl Thread {
                     NextTurn::Run(id) => Some(id),
                 };
                 let active = thread.active_session();
-                match active.inbox.drive(target.as_deref()).await {
+                let tracked_turn = match &target {
+                    Some(id) => Some(id.clone()),
+                    None => thread.running().await.ok().flatten(),
+                };
+                let mut deadline_guard = None;
+                if let Some(turn_id) = tracked_turn {
+                    match thread.ensure_turn_deadline(&turn_id).await {
+                        Ok(Some((max_duration_ms, deadline_epoch_ms))) => {
+                            let remaining_ms = deadline_epoch_ms.saturating_sub(now_epoch_ms());
+                            if remaining_ms == 0 {
+                                if let Err(error) = thread
+                                    .fail_timed_out_turn(&active, &turn_id, max_duration_ms)
+                                    .await
+                                {
+                                    warn!(
+                                        session_id = %thread.session_id,
+                                        request_id = %turn_id,
+                                        %error,
+                                        "failed to expire timed-out turn"
+                                    );
+                                }
+                                continue;
+                            }
+                            let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                            let watch_thread = Arc::clone(&thread);
+                            let watch_active = Arc::clone(&active);
+                            nanocode_executor::spawn(async move {
+                                let wait =
+                                    nanocode_executor::sleep(Duration::from_millis(remaining_ms));
+                                tokio::select! {
+                                    _ = wait => {
+                                        if let Err(error) = watch_thread
+                                            .fail_timed_out_turn(
+                                                &watch_active,
+                                                &turn_id,
+                                                max_duration_ms,
+                                            )
+                                            .await
+                                        {
+                                            warn!(
+                                                session_id = %watch_thread.session_id,
+                                                request_id = %turn_id,
+                                                %error,
+                                                "failed to enforce turn max_duration_ms"
+                                            );
+                                        }
+                                    }
+                                    _ = cancel_rx => {}
+                                }
+                            });
+                            deadline_guard = Some(cancel_tx);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!(
+                                session_id = %thread.session_id,
+                                request_id = %turn_id,
+                                %error,
+                                "could not read or persist turn deadline"
+                            );
+                        }
+                    }
+                }
+                let driven = active.inbox.drive(target.as_deref()).await;
+                drop(deadline_guard);
+                match driven {
                     Ok(Driven::Idle) => {
                         let pending = thread.log.pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
@@ -2395,66 +2492,82 @@ struct Host {
     tracer: Option<Arc<otel::ThreadTracer>>,
 }
 
+/// Returns `(request_id, completed)` when `body` is a turn's own non-steered
+/// terminal `result` event (excluding subagent events and steered cancellations).
+fn root_terminal_result<'a>(
+    request_id: Option<&'a str>,
+    body: &'a Value,
+) -> Option<(&'a str, bool)> {
+    if body["type"] == "result"
+        && body["source"] != "subagent"
+        && !(body["status"] == "cancelled" && body["steered"] == true)
+    {
+        let request_id = request_id.or_else(|| body["request_id"].as_str())?;
+        Some((request_id, body["status"] == "completed"))
+    } else {
+        None
+    }
+}
+
 impl InboxHost for Host {
     fn publish(&self, events: Vec<LoggedEvent>) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let Some(seq) = events.iter().map(|event| event.seq).max() else {
                 return Ok(());
             };
-            if seq > *self.wake.borrow() {
+            let terminal_results: Vec<(u64, String, bool)> = events
+                .iter()
+                .filter_map(|event| {
+                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
+                        return None;
+                    }
+                    let expanded = event.expanded(&self.session_id).ok()?;
+                    let body = serde_json::from_str::<Value>(expanded.event.get()).ok()?;
+                    let (request_id, completed) =
+                        root_terminal_result(expanded.request_id.as_deref(), &body)?;
+                    Some((event.seq, request_id.to_owned(), completed))
+                })
+                .collect();
+            let has_terminal_result = !terminal_results.is_empty();
+            if seq > *self.wake.borrow() || has_terminal_result {
                 self.log.flush().await.map_err(|error| error.to_string())?;
                 // Cancel any still-pending questions for a terminal turn before
                 // waking SSE streams so an immediate `GET /user-input/{id}`
                 // sees `status: "cancelled"` and dismisses the Slack card.
-                for event in &events {
-                    if event.seq == 0 || !event.event.get().contains("\"result\"") {
-                        continue;
-                    }
-                    if let Ok(expanded) = event.expanded(&self.session_id)
-                        && let Ok(body) = serde_json::from_str::<Value>(expanded.event.get())
-                        && body["type"] == "result"
-                        && body["source"] != "subagent"
-                        && !(body["status"] == "cancelled" && body["steered"] == true)
-                        && let Some(request_id) = expanded
-                            .request_id
-                            .as_deref()
-                            .or_else(|| body["request_id"].as_str())
-                    {
-                        if let Some(pool) = self.code_mode.reply_pool.clone() {
-                            let thread = self.thread_key.clone();
-                            let execution = request_id.to_owned();
-                            let success =
-                                body["status"] == "completed" && crate::reply_files::enabled();
-                            self.code_mode
-                                .runtime
-                                .spawn(async move {
-                                    crate::reply_files::finish(&pool, &thread, &execution, success)
-                                        .await
-                                })
-                                .await
-                                .map_err(|e| e.to_string())?
-                                .map_err(|e| e.to_string())?;
-                        }
-                        if let Err(error) = self
-                            .questions
-                            .cancel_turn(
-                                request_id,
-                                "the turn ended before the question was answered",
-                            )
+                for (_, request_id, completed) in &terminal_results {
+                    if let Some(pool) = self.code_mode.reply_pool.clone() {
+                        let thread = self.thread_key.clone();
+                        let execution = request_id.clone();
+                        let success = *completed && crate::reply_files::enabled();
+                        self.code_mode
+                            .runtime
+                            .spawn(async move {
+                                crate::reply_files::finish(&pool, &thread, &execution, success)
+                                    .await
+                            })
                             .await
-                        {
-                            warn!(
-                                %error,
-                                execution_id = request_id,
-                                "could not close terminal turn's questions"
-                            );
-                        }
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Err(error) = self
+                        .questions
+                        .cancel_turn(
+                            request_id,
+                            "the turn ended before the question was answered",
+                        )
+                        .await
+                    {
+                        warn!(
+                            %error,
+                            execution_id = request_id,
+                            "could not close terminal turn's questions"
+                        );
                     }
                 }
                 self.wake.send_if_modified(|latest| {
                     let newer = seq > *latest;
                     *latest = (*latest).max(seq);
-                    newer
+                    newer || has_terminal_result
                 });
             }
             let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
@@ -2462,12 +2575,20 @@ impl InboxHost for Host {
                 // Live-only telemetry events (`model.call.completed`,
                 // `model.attempt.*`) arrive with `seq == 0`; durable events
                 // (including `model.call.failed`) arrive with `seq > 0`.
+                // Always forward a turn's own terminal `result` event even if a
+                // concurrent streaming event advanced `last_forwarded_seq`
+                // while `publish` awaited log/question/reply-file cleanup.
                 let is_live_telemetry = event.seq == 0;
                 let is_new_durable = event.seq > prev_forwarded;
-                if !is_live_telemetry && !is_new_durable {
+                let is_terminal_result = event.seq > 0
+                    && terminal_results
+                        .iter()
+                        .any(|(term_seq, _, _)| *term_seq == event.seq);
+                if !is_live_telemetry && !is_new_durable && !is_terminal_result {
                     continue;
                 }
-                let needs_activity = is_new_durable && self.activity_events.is_some();
+                let needs_activity =
+                    (is_new_durable || is_terminal_result) && self.activity_events.is_some();
                 let raw = event.event.get();
                 let maybe_model_telemetry = has_model_telemetry(raw);
                 let needs_otel = self
@@ -3795,6 +3916,24 @@ async fn fail_exhausted_restarts(
     Ok(max_seq)
 }
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn turn_duration_limit(metadata: &str) -> Option<(u64, Option<u64>)> {
+    let value: Value = serde_json::from_str(metadata).ok()?;
+    let max_duration_ms = value
+        .get("max_duration_ms")?
+        .as_u64()
+        .filter(|ms| *ms > 0)?;
+    let deadline_epoch_ms = value.get("deadline_epoch_ms").and_then(Value::as_u64);
+    Some((max_duration_ms, deadline_epoch_ms))
+}
+
 async fn has_legacy_nanocode_log(sql: &dyn Sql) -> Result<bool, Error> {
     let val = sql_scalar(
         sql,
@@ -3836,8 +3975,10 @@ async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Err
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::admission::{renewed_tokens, within_policy};
+    use centaur_codemode_protocol::token::ToolPolicy;
 
     #[test]
     fn fast_matches_only_the_selected_codex_model() {
@@ -4224,7 +4365,7 @@ mod tests {
         assert_eq!(parse_model_telemetry(&delta), None);
     }
 
-    fn run_on_executor<F: Future<Output = ()>>(fut: F) {
+    pub(crate) fn run_on_executor<F: Future<Output = ()>>(fut: F) {
         nanocode_executor::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -5059,34 +5200,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_signed_shared_token_is_shared() {
-        let shared = |change: fn(&mut TurnClaims)| {
-            let mut claims = TurnClaims {
-                private_hosts: Some(vec![]),
-                ..test_claims("exe_1", None)
-            };
-            change(&mut claims);
-            test_token(&claims).shared()
-        };
-        assert!(shared(|_| {}));
-        let private: [fn(&mut TurnClaims); 5] = [
-            |c| c.private_hosts = None,
-            |c| c.private_hosts = Some(vec!["gmail.googleapis.com".into()]),
-            |c| c.private_hosts = Some(vec!["*".into()]),
-            |c| c.requester = Some("prn_ada".into()),
-            |c| c.fallback_principal = Some("prn_bot".into()),
-        ];
-        for change in private {
-            assert!(!shared(change));
-        }
-        let unreadable = codemode::TurnToken {
-            token: "junk".into(),
-            ..test_token(&test_claims("exe_1", None))
-        };
-        assert!(!unreadable.shared());
-    }
-
-    #[test]
     fn a_steer_needs_a_whole_token_set_of_its_own() {
         let bot = |id: &str| TurnClaims {
             sub: "prn_bot".into(),
@@ -5233,8 +5346,9 @@ mod tests {
                 tool_token: Some((test_token(&tool), tool)),
                 bot_tool_token: Some((test_token(&bot), bot)),
                 hands_token: Some((test_hands_token(&hands), hands)),
+                room_tool_token: None,
             };
-            renewed_tokens(metadata, &fresh)
+            renewed_tokens(metadata, &fresh, false)
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -5322,6 +5436,8 @@ mod tests {
                         None,
                         Some(fields),
                         None,
+                        None,
+                        None,
                     )
                     .await
             };
@@ -5348,10 +5464,12 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     brain.thinking,
                     &brain.codex_fast_models,
                     None,
                     "draft",
+                    None,
                     None,
                 )
                 .await
@@ -5374,6 +5492,8 @@ mod tests {
                         None,
                         None,
                         fields,
+                        None,
+                        None,
                         None,
                     )
                     .await
@@ -5431,10 +5551,12 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     brain.thinking,
                     &brain.codex_fast_models,
                     None,
                     "draft",
+                    None,
                     None,
                 )
                 .await
@@ -5452,6 +5574,8 @@ mod tests {
                     None,
                     None,
                     Some(&own),
+                    None,
+                    None,
                     None,
                 )
                 .await;
@@ -5515,6 +5639,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await;
             assert!(
@@ -5522,6 +5648,38 @@ mod tests {
                 "{result:?}"
             );
             assert!(thread.log.turn("follow").await.unwrap().is_none());
+
+            // A teammate's message does not cost that turn its access either.
+            let pair = |claims: TurnClaims| Some((test_token(&claims), claims));
+            let mut room = test_claims("parent", None);
+            room.private_hosts = Some(vec![]);
+            let fresh = crate::user_input::RefreshedTokens {
+                room_tool_token: pair(room),
+                ..Default::default()
+            };
+            let result = brain
+                .submit(
+                    &root,
+                    "follow",
+                    &json!({"type":"user","message":{"content":[{"type":"text","text":"follow"}]}}),
+                    true,
+                    Some("prn_ben".into()),
+                    Some(test_token(&test_claims("follow", Some("prn_ben")))),
+                    None,
+                    None,
+                    None,
+                    Some(&json!({"teammate": true})),
+                    None,
+                    None,
+                    Some(&fresh),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ThreadError::Conflict(ref message)) if message == "no running turn to steer"),
+                "{result:?}"
+            );
+            let running = thread.log.running().await.unwrap().unwrap();
+            assert_eq!(running.token.unwrap().requester.as_deref(), Some("prn_ada"));
         });
     }
 
@@ -5542,6 +5700,8 @@ mod tests {
                         None,
                         None,
                         (!steer && id != "queued").then_some("U1"),
+                        None,
+                        None,
                         None,
                         None,
                     )

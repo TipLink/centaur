@@ -184,6 +184,9 @@ pub struct AnswerUserInputRequest {
     /// Required from trusted ingress. Ignored for a verified API client user.
     #[serde(default)]
     pub responder_user_id: Option<String>,
+    /// Slack ingress names whoever clicked, with the same fields as a message.
+    #[serde(default)]
+    pub metadata: Option<Value>,
     pub answers: centaur_session_core::user_input::UserInputAnswers,
 }
 

@@ -25,7 +25,8 @@ use centaur_session_core::{
 };
 use centaur_session_runtime::{
     CreateOrGetSessionOutcome, ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection,
-    SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError, UserInputError,
+    Responder, SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
+    UserInputError,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -1883,6 +1884,27 @@ async fn question_viewer(
     Ok(Some(viewer))
 }
 
+/// The question as `user` may see it: whole for the person asked, without any
+/// answers for a teammate while Brain leaves it open to them.
+fn as_seen_by(
+    key: &ThreadKey,
+    client: Option<&ApiClientContext>,
+    user: &crate::api_clients::DelegatedUser,
+    channel: Option<&ChannelPrincipal>,
+    mut request: centaur_session_core::user_input::SessionUserInputRequest,
+) -> Option<centaur_session_core::user_input::SessionUserInputRequest> {
+    let asked = request.requester_user_id.as_deref();
+    if user.responder(channel, asked).is_some() {
+        // It is their own, so an older client must not take it for a teammate's.
+        request.open_to_teammates = false;
+        return Some(request);
+    }
+    request.answers = None;
+    let fields = client?.metadata_of(user, channel);
+    let teammate = centaur_session_runtime::teammate(key, &fields).is_some();
+    (request.open_to_teammates && teammate).then_some(request)
+}
+
 async fn list_user_input_requests(
     State(state): State<AppState>,
     api_client: Option<Extension<ApiClientContext>>,
@@ -1901,14 +1923,15 @@ async fn list_user_input_requests(
     )
     .await?;
     let runtime = state.runtime()?;
-    let mut requests = runtime.list_user_input_requests(&thread_key).await?;
+    let requests = runtime.list_user_input_requests(&thread_key).await?;
     let Some(user) = viewer else {
         return Ok(Json(json!({"requests": requests})));
     };
-    requests.retain(|request| {
-        user.responder(channel.as_deref(), request.requester_user_id.as_deref())
-            .is_some()
-    });
+    let (client, channel) = (api_client.as_deref(), channel.as_deref());
+    let requests: Vec<_> = requests
+        .into_iter()
+        .filter_map(|request| as_seen_by(&thread_key, client, &user, channel, request))
+        .collect();
     // Tells the client that this list is one person's, and whose.
     Ok(Json(
         json!({"requests": requests, "viewer": user.principal}),
@@ -1932,16 +1955,14 @@ async fn get_user_input_request(
         Method::GET,
     )
     .await?;
-    let request = state
+    let mut request = state
         .runtime()?
         .get_user_input_request(&thread_key, &request_id)
         .await?;
-    if let Some(user) = viewer
-        && user
-            .responder(channel.as_deref(), request.requester_user_id.as_deref())
-            .is_none()
-    {
-        return Err(SessionRuntimeError::from(UserInputError::Forbidden).into());
+    if let Some(user) = viewer {
+        let (client, channel) = (api_client.as_deref(), channel.as_deref());
+        request = as_seen_by(&thread_key, client, &user, channel, request)
+            .ok_or(SessionRuntimeError::from(UserInputError::Forbidden))?;
     }
     Ok(Json(request))
 }
@@ -1975,25 +1996,57 @@ async fn answer_user_input(
     .await?;
     let runtime = state.runtime()?;
     // A verified person answers as themselves, whatever the body says.
-    let responder = match viewer {
-        Some(user) => {
+    let (responder, fields) = match (&viewer, api_client.as_deref()) {
+        (Some(user), Some(client)) => {
             let asked = runtime
                 .get_user_input_request(&thread_key, &request_id)
                 .await?;
-            user.responder(channel.as_deref(), asked.requester_user_id.as_deref())
-                .map(str::to_owned)
-                .ok_or(SessionRuntimeError::from(UserInputError::Forbidden))?
+            match user.responder(channel.as_deref(), asked.requester_user_id.as_deref()) {
+                Some(id) => (id.to_owned(), None),
+                None if !asked.open_to_teammates => {
+                    return Err(SessionRuntimeError::from(UserInputError::Forbidden).into());
+                }
+                None => (
+                    user.principal.clone(),
+                    Some(client.metadata_of(user, channel.as_deref())),
+                ),
+            }
         }
-        None => request
-            .responder_user_id
-            .ok_or_else(|| ApiError::BadRequest("responder_user_id is required".to_owned()))?,
+        _ => {
+            let id = request
+                .responder_user_id
+                .ok_or_else(|| ApiError::BadRequest("responder_user_id is required".to_owned()))?;
+            let mut fields = request.metadata.filter(|fields| {
+                is_slackbot(&caller, &thread_key) && fields["slack_user_id"] == id
+            });
+            if let Some(clicked) = &mut fields {
+                sanitize_requester_metadata(caller.class(), clicked);
+                let asked = runtime
+                    .get_user_input_request(&thread_key, &request_id)
+                    .await?;
+                if asked.requester_user_id.as_ref() == Some(&id) {
+                    fields = None;
+                } else if !asked.open_to_teammates {
+                    return Err(SessionRuntimeError::from(UserInputError::Forbidden).into());
+                }
+            }
+            (id, fields)
+        }
     };
+    if fields.is_some() {
+        SessionTarget::from_thread_key(&thread_key)
+            .admit(&state, &caller, &thread_key, fields.as_ref())
+            .await?;
+    }
     let response = runtime
         .answer_user_input(
             &thread_key,
             &request.execution_id,
             &request_id,
-            &responder,
+            Responder {
+                user_id: &responder,
+                teammate: fields.as_ref(),
+            },
             &request.answers,
         )
         .await?;
