@@ -555,6 +555,8 @@ async fn upsert_credential(
     let now = centaur_console_db::timestamp::now();
     let refreshable = provider.refreshable_result(result);
     let scopes = match result.scope.as_ref() {
+        // Checked already. Without Slack's own `identify`, which every later comparison would refuse.
+        _ if payload.slack.is_some() => payload.scopes.clone(),
         Some(scope) if !scope_blank(scope) => provider.parse_granted_scopes(scope),
         _ => payload.scopes.clone(),
     };
@@ -956,13 +958,19 @@ async fn callback_inner(
     })?;
 
     if let Some(binding) = slack
-        && !binding.accepts(&provider, &result)
+        && let Err(refusal) = binding.check(&provider, &result)
     {
+        tracing::warn!(
+            reason = refusal.reason,
+            missing = %refusal.missing,
+            extra = %refusal.extra,
+            "personal Slack sign-in refused"
+        );
         return Err(result_page(
             Some(&app),
             "error",
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Choose your linked Slack account and grant access to channels and sending. Only public channels and Slack Connect are supported.",
+            &refusal.message,
         ));
     }
 

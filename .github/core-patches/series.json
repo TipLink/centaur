@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "630633cecee4c28d6ed545c09de24e7cad2172ed",
+  "result_tree": "d108f63a04f9b16a007c2ba0959156b67f55ba12",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -591,6 +591,10 @@
     {
       "file": "0150-teammates-steer-shared-turns.patch",
       "sha256": "2689525102331cadefa2a69737747f328ec72f3884c9168bcb8967b10dca94a0"
+    },
+    {
+      "file": "0157-personal-slack-sign-in.patch",
+      "sha256": "7da794f19d8900d71c7f8c15578fb0dd2f209f059c6ccaa38c1842f63a088a02"
     }
   ]
 }

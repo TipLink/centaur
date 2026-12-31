@@ -7,13 +7,35 @@ use centaur_console_db::{
 };
 use serde::{Deserialize, Serialize};
 
+const SCOPES: [&str; 5] = [
+    "channels:read",
+    "channels:history",
+    "groups:read",
+    "groups:history",
+    "chat:write",
+];
+
 pub(super) fn exact_scopes(scopes: &[String]) -> bool {
-    scopes.len() == 5
-        && scopes.iter().any(|s| s == "groups:read")
-        && scopes.iter().any(|s| s == "groups:history")
-        && scopes.iter().any(|s| s == "chat:write")
-        && scopes.iter().any(|s| s == "channels:read")
-        && scopes.iter().any(|s| s == "channels:history")
+    scopes.len() == SCOPES.len() && SCOPES.iter().all(|s| scopes.iter().any(|g| g == s))
+}
+
+/// Why Slack's answer cannot be used. Holds no code, token or ID, so it can be shown and logged.
+pub(super) struct Refusal {
+    pub reason: &'static str,
+    pub message: String,
+    pub missing: String,
+    pub extra: String,
+}
+
+impl Refusal {
+    fn new(reason: &'static str, message: &str) -> Self {
+        Self {
+            reason,
+            message: message.to_owned(),
+            missing: String::new(),
+            extra: String::new(),
+        }
+    }
 }
 
 // This travels inside the encrypted flow state. A change of user, principal,
@@ -27,16 +49,69 @@ pub(super) struct Binding {
 }
 
 impl Binding {
-    pub(super) fn accepts(&self, provider: &Provider, result: &CodeExchangeResult) -> bool {
+    pub(super) fn check(
+        &self,
+        provider: &Provider,
+        result: &CodeExchangeResult,
+    ) -> Result<(), Refusal> {
         let user = &result.response["authed_user"];
-        result.response["ok"] == true
-            && result.response["team"]["id"] == self.team
-            && user["id"] == self.member
-            && user["token_type"] == "user"
-            && user["access_token"]
+        if result.response["team"]["id"] != self.team {
+            return Err(Refusal::new(
+                "wrong_workspace",
+                "You signed in to a different Slack workspace. Choose your linked workspace and try again.",
+            ));
+        }
+        if user["id"] != self.member {
+            return Err(Refusal::new(
+                "wrong_account",
+                "You signed in with a different Slack account. Choose your linked Slack account and try again.",
+            ));
+        }
+        if result.response["ok"] != true
+            || user["token_type"] != "user"
+            || user["access_token"]
                 .as_str()
-                .is_some_and(|token| !token.trim().is_empty() && token == result.access_token)
-            && exact_scopes(&provider.parse_granted_scopes(&user["scope"]))
+                .is_none_or(|token| token.trim().is_empty() || token != result.access_token)
+        {
+            return Err(Refusal::new(
+                "no_personal_token",
+                "Slack did not return personal access. Try again.",
+            ));
+        }
+        // Slack can add `identify` by itself. It only tells whose token this is.
+        let granted = provider.parse_granted_scopes(&user["scope"]);
+        let extra: Vec<_> = granted
+            .iter()
+            .map(String::as_str)
+            .filter(|scope| *scope != "identify" && !SCOPES.contains(scope))
+            .collect();
+        let missing: Vec<_> = SCOPES
+            .into_iter()
+            .filter(|scope| !granted.iter().any(|g| g == scope))
+            .collect();
+        let (missing, extra) = (missing.join(", "), extra.join(", "));
+        let mut message = Vec::new();
+        if !missing.is_empty() {
+            message.push(format!("Slack did not grant these permissions: {missing}."));
+        }
+        if !extra.is_empty() {
+            message.push(format!(
+                "Slack granted permissions that are not allowed here: {extra}. Slack keeps permissions from earlier connections, so trying again will not help. Ask an admin for help. Do not remove the app in Slack, because that can disconnect it for everyone."
+            ));
+        }
+        if message.is_empty() {
+            return Ok(());
+        }
+        Err(Refusal {
+            reason: if extra.is_empty() {
+                "missing_permissions"
+            } else {
+                "extra_permissions"
+            },
+            message: message.join(" "),
+            missing,
+            extra,
+        })
     }
 
     pub(super) fn team(&self) -> &str {
