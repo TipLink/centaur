@@ -1655,7 +1655,7 @@ async fn paired_slack_writes_check_the_speaker_without_delegating_credentials() 
             Some("Only <!here> over $10".to_owned()),
         ),
         ("[Claimed · cu_1]", Some(String::new())),
-        (&long, Some("é".repeat(300) + "…")),
+        (&long, Some("é".repeat(299) + "…")),
         ("[Ada · cu_2] Not in Magnify's form", None),
     ] {
         f.send(&path, &f.machine.1, &allowed, Some(&typed(text)), OK)

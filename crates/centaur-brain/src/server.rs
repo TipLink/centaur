@@ -1717,7 +1717,8 @@ pub(crate) mod tests {
                 json!({
                     "request_id": id, "steer": steer, "tool_token": token,
                     "requester": "prn_ada",
-                    "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada")},
+                    "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada"),
+                        "magnify_note":{"name":"Ada"}},
                     "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
                 })
             };
@@ -1777,6 +1778,8 @@ pub(crate) mod tests {
             for execution in ["exe_1", steer_id] {
                 let stream = events(&brain, thread, execution).await;
                 assert!(stream.contains("The answer is 42."), "{stream}");
+                // It joined nothing, so Slack is told nothing.
+                assert!(!stream.contains("magnify_note"), "{stream}");
             }
             let seen = seen.lock().unwrap();
             let tokens = seen.iter().map(|entry| entry.1.clone()).collect::<Vec<_>>();
@@ -3347,7 +3350,7 @@ pub(crate) mod tests {
             assert_eq!(next.execution_id, "exe_1");
             let stream = events(&brain, thread, "exe_1").await;
             assert!(stream.contains("The answer is 42."), "{stream}");
-            // Stored with the message, and told to whoever follows this turn.
+            // Stored with the message, and told to this turn's followers once read.
             assert_eq!(
                 stream.matches("session.steering_delivered").count(),
                 1,

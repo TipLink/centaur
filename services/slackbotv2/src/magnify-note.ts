@@ -10,13 +10,12 @@ const joined = z.object({
   steer_id: z.string().min(1),
   magnify_note: z.object({ name: z.string().min(1), text: z.string(), url: z.url({ protocol: /^https$/ }) })
 })
-// Longer than any turn that a restart may still replay.
-const RECEIPT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
-/** Tells the thread about a message that joined the running turn from Magnify, which Slack does not show. */
+/** Tells the thread about a message that joined the running turn from Magnify, which Slack does not show.
+ * Resolves to whether it did. */
 export function postMagnifyNote(
   thread: Thread, event: SlackbotV2RendererSource, options: SlackbotV2Options
-): Promise<void> | undefined {
+): Promise<boolean> | undefined {
   const note = joined.safeParse('data' in event ? event.data : undefined)
   const place = /^slack:(C[^:]+):([^:]+)$/.exec(thread.id)
   if (!note.success || !place || !options.state || options.complianceZdrEnclave) return
@@ -25,10 +24,10 @@ export function postMagnifyNote(
 
 async function post(
   { steer_id, magnify_note: { name, text, url } }: z.infer<typeof joined>, place: JsonObject, options: SlackbotV2Options
-): Promise<void> {
+): Promise<boolean> {
   try {
-    // A replayed stream must never repeat it, even after a Slack timeout.
-    if (!await options.state!.setIfNotExists(`slackbotv2:magnify-note:${steer_id}`, true, RECEIPT_TTL_MS)) return
+    // A replayed stream must never repeat it, however late and even after a Slack timeout.
+    if (!await options.state!.setIfNotExists(`slackbotv2:magnify-note:${steer_id}`, true)) return false
     const said = text ? `${name} added from Magnify: “${text}”` : `${name} added an image from Magnify.`
     const link = `<${url}|Open in Magnify>`
     assertSlackOk('chat.postMessage', await slackCall(options, 'chat.postMessage', {
@@ -39,8 +38,10 @@ async function post(
         { type: 'plain_text', text: said, emoji: false }, { type: 'mrkdwn', text: link }
       ] }]
     }))
+    return true
   } catch {
     // The answer matters more than the note.
     traceWarn(options, 'slackbotv2_magnify_note_failed', undefined, { steer_id })
+    return false
   }
 }

@@ -1229,9 +1229,8 @@ fn magnify_note(
         .as_str()?
         .strip_prefix(&prefix)?;
     let mut text = typed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = text.char_indices().nth(MAX_CHARS) {
-        text.truncate(end);
-        text.push('…');
+    if text.chars().count() > MAX_CHARS {
+        text = text.chars().take(MAX_CHARS - 1).chain(['…']).collect();
     }
     Some(json!({
         "name": name.unwrap_or("Someone"),

@@ -48,11 +48,11 @@ test('names an image without text', async () => {
 
 test('posts once per message, even after Slack refused', async () => {
   const { posts, post, fail } = await harness()
-  await post(event({}))
-  await post(event({}))
+  expect(await post(event({}))).toBe(true)
+  expect(await post(event({}))).toBe(false)
   expect(posts).toHaveLength(1)
   fail()
-  await post(event({}, 'exe_c'))
+  expect(await post(event({}, 'exe_c'))).toBe(false)
   await post(event({}, 'exe_c'))
   expect(posts).toHaveLength(2)
 })

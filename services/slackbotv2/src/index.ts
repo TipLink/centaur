@@ -6040,8 +6040,11 @@ async function* restoreAssistantStatusAfterSteering(
     const steeringEvent = steeringEventKind(event)
     const note = steeringEvent === SESSION_STEERING_DELIVERED_EVENT && postMagnifyNote(thread, event, options)
     if (note) {
-      // The answer never waits for the note, which hides the status when it appears.
-      backgroundWaitUntil(note.then(() => setTrackedAssistantStatus(thread, tracker, tracker.current, options, trace)))
+      // The answer never waits for the note. It hides the status of whichever turn runs by then.
+      backgroundWaitUntil(note.then(async posted => {
+        const owner = openAssistantStatusTrackers.get(thread.id)
+        if (posted && owner) await setTrackedAssistantStatus(thread, owner, owner.current, options, trace)
+      }))
       continue
     }
     if (steeringEvent) {
