@@ -5,6 +5,8 @@
 //! executor-agnostic channels.
 
 mod dispatch;
+#[cfg(test)]
+pub(crate) use dispatch::LAST_AGENT_FINISHED;
 pub(crate) mod stall;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

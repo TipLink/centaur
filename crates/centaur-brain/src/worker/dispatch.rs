@@ -73,6 +73,10 @@ enum Direction {
     Stop(oneshot::Sender<()>),
 }
 
+/// Tells a test that the last agent of `exe_late_direction` has finished.
+#[cfg(test)]
+pub(crate) static LAST_AGENT_FINISHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 fn closed() -> ThreadError {
     ThreadError::Conflict("dispatch is no longer active".into())
 }
@@ -272,6 +276,14 @@ impl Brain {
                 let mut run = Run::new(thread, id, owner.mode, question, history);
                 let answer = run.execute(&runtime, &mut receive, &mut stop_ack).await;
                 let _ = runtime.shutdown().await;
+                // Lets a test send a direction and a stop exactly here.
+                #[cfg(test)]
+                if id == "exe_late_direction" {
+                    LAST_AGENT_FINISHED.notify_one();
+                    while receive.len() < 2 {
+                        nanocode_executor::sleep(DRIVE_POLL).await;
+                    }
+                }
                 // Only directions addressed to everyone belong in the shared
                 // history. Never replay a note meant for a single worker.
                 Ok(answer?.map(|message| {
@@ -285,6 +297,14 @@ impl Brain {
         }
         .await;
         thread.live().dispatch = None;
+        // These arrived after the last agent finished, so nobody read them.
+        // A stop learns the same from its dropped reply.
+        receive.close();
+        while let Some(direction) = receive.recv().await {
+            if let Direction::Note(_, reply) = direction {
+                let _ = reply.send(Err(closed()));
+            }
+        }
         if result.is_ok()
             && let Some(reply) = stop_ack
         {

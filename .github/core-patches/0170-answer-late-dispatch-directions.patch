@@ -1,0 +1,105 @@
+diff --git a/crates/centaur-brain/src/server/tests/dispatch.rs b/crates/centaur-brain/src/server/tests/dispatch.rs
+index 174e43d1..60fab742 100644
+--- a/crates/centaur-brain/src/server/tests/dispatch.rs
++++ b/crates/centaur-brain/src/server/tests/dispatch.rs
+@@ -519,6 +519,42 @@ async fn stopping_closes_every_worker_and_never_launches_the_judge() {
+     assert!(captured(&mut seen).len() <= 3);
+ }
+ 
++#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
++async fn a_direction_or_stop_after_the_last_agent_finished_is_a_conflict() {
++    let (brain, _seen) = providers(None, &[]).await;
++    let run = "exe_late_direction";
++    assert_eq!(send(&brain, run, start("compare")).await.0, 200);
++    tokio::time::timeout(
++        Duration::from_secs(30),
++        crate::worker::LAST_AGENT_FINISHED.notified(),
++    )
++    .await
++    .unwrap();
++    let mut command = direction("all", "late", "late direction");
++    command["execution_id"] = json!(run);
++    let stop = async {
++        brain
++            .client
++            .post(format!("{}/v1/threads/{KEY}/interrupt", brain.url))
++            .header(AUTHORIZATION, brain.auth_header(KEY))
++            .json(&json!({"api_client_id":"client"}))
++            .send()
++            .await
++            .unwrap()
++            .status()
++    };
++    let ((direction, _), stop) = tokio::time::timeout(Duration::from_secs(30), async {
++        tokio::join!(send(&brain, run, command), stop)
++    })
++    .await
++    .unwrap();
++    assert_eq!(direction, 409);
++    assert_eq!(stop, 409);
++    let stream = events(&brain, KEY, run).await;
++    assert!(stream.contains("One synthesis"));
++    assert!(stream.contains("event: session.execution_completed"));
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+ async fn partial_and_failed_dispatches_never_fabricate_a_judgment() {
+     for (mode, broken, expected, count) in [
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index a20350df..8724e172 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -5,6 +5,8 @@
+ //! executor-agnostic channels.
+ 
+ mod dispatch;
++#[cfg(test)]
++pub(crate) use dispatch::LAST_AGENT_FINISHED;
+ pub(crate) mod stall;
+ 
+ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+diff --git a/crates/centaur-brain/src/worker/dispatch.rs b/crates/centaur-brain/src/worker/dispatch.rs
+index 90b1386e..fef048fc 100644
+--- a/crates/centaur-brain/src/worker/dispatch.rs
++++ b/crates/centaur-brain/src/worker/dispatch.rs
+@@ -73,6 +73,10 @@ enum Direction {
+     Stop(oneshot::Sender<()>),
+ }
+ 
++/// Tells a test that the last agent of `exe_late_direction` has finished.
++#[cfg(test)]
++pub(crate) static LAST_AGENT_FINISHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
++
+ fn closed() -> ThreadError {
+     ThreadError::Conflict("dispatch is no longer active".into())
+ }
+@@ -272,6 +276,14 @@ impl Brain {
+                 let mut run = Run::new(thread, id, owner.mode, question, history);
+                 let answer = run.execute(&runtime, &mut receive, &mut stop_ack).await;
+                 let _ = runtime.shutdown().await;
++                // Lets a test send a direction and a stop exactly here.
++                #[cfg(test)]
++                if id == "exe_late_direction" {
++                    LAST_AGENT_FINISHED.notify_one();
++                    while receive.len() < 2 {
++                        nanocode_executor::sleep(DRIVE_POLL).await;
++                    }
++                }
+                 // Only directions addressed to everyone belong in the shared
+                 // history. Never replay a note meant for a single worker.
+                 Ok(answer?.map(|message| {
+@@ -285,6 +297,14 @@ impl Brain {
+         }
+         .await;
+         thread.live().dispatch = None;
++        // These arrived after the last agent finished, so nobody read them.
++        // A stop learns the same from its dropped reply.
++        receive.close();
++        while let Some(direction) = receive.recv().await {
++            if let Direction::Note(_, reply) = direction {
++                let _ = reply.send(Err(closed()));
++            }
++        }
+         if result.is_ok()
+             && let Some(reply) = stop_ack
+         {

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "be45cea1f7a8424d28e96c137f1afb29ae0e624c",
+  "result_tree": "887e636994497ff80825a59e261157ef15ab4c89",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -643,6 +643,10 @@
     {
       "file": "0169-name-the-turn-of-an-unread-steer.patch",
       "sha256": "3fc56651dd78345eb47a8dd4957394a6123ee8e57fd553672a47e861448e0b80"
+    },
+    {
+      "file": "0170-answer-late-dispatch-directions.patch",
+      "sha256": "762cfa64dd517ca2cf8341061432cbe3d96cb2da65e4a71ec8039f69569829db"
     }
   ]
 }

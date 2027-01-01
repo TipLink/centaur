@@ -520,6 +520,42 @@ async fn stopping_closes_every_worker_and_never_launches_the_judge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_direction_or_stop_after_the_last_agent_finished_is_a_conflict() {
+    let (brain, _seen) = providers(None, &[]).await;
+    let run = "exe_late_direction";
+    assert_eq!(send(&brain, run, start("compare")).await.0, 200);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::worker::LAST_AGENT_FINISHED.notified(),
+    )
+    .await
+    .unwrap();
+    let mut command = direction("all", "late", "late direction");
+    command["execution_id"] = json!(run);
+    let stop = async {
+        brain
+            .client
+            .post(format!("{}/v1/threads/{KEY}/interrupt", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(KEY))
+            .json(&json!({"api_client_id":"client"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let ((direction, _), stop) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(send(&brain, run, command), stop)
+    })
+    .await
+    .unwrap();
+    assert_eq!(direction, 409);
+    assert_eq!(stop, 409);
+    let stream = events(&brain, KEY, run).await;
+    assert!(stream.contains("One synthesis"));
+    assert!(stream.contains("event: session.execution_completed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn partial_and_failed_dispatches_never_fabricate_a_judgment() {
     for (mode, broken, expected, count) in [
         (
