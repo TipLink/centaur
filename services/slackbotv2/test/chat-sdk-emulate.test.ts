@@ -5423,8 +5423,13 @@ describe('slackbotv2', () => {
     expect(await threadText(parent.ts)).toContain('Deploy is fine.')
   })
 
-  it('notes a message that joined from Magnify once, and still answers', async () => {
-    bot = createProductionDefaultTestBot()
+  it('notes a message that joined from Magnify once, and never holds up the answer', async () => {
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    bot = createProductionDefaultTestBot({ fetch: async (input, init) => {
+      if (String(input).endsWith('chat.postMessage') && String(init?.body).includes('Magnify')) await held
+      return fetch(input, init)
+    } })
     codexApi.autoRespond = false
     const parent = await postUserMessage('Context before a message from Magnify.')
     const mention = await sendMessage(`<@${BOT_USER_ID}> which payouts wait?`, { threadTs: parent.ts })
@@ -5434,6 +5439,9 @@ describe('slackbotv2', () => {
       name: 'Alpha', text: 'Only the ones over $10,000.', url: 'https://magnify.example.test/share#/threads/1' } }
     for (let i = 0; i < 2; i++) codexApi.emitSessionEvent(key, 'session.steering_delivered', joined)
     codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Two payouts wait.' }))
+    await waitFor(async () => (await threadText(parent.ts)).includes('Two payouts wait.'))
+    expect(await threadText(parent.ts)).not.toContain('added from Magnify')
+    release()
     await mention.finished()
     const texts = await threadTexts(parent.ts)
     expect(texts.filter(text => text.includes('added from Magnify: “Only the ones over $10,000.”'))).toHaveLength(1)
