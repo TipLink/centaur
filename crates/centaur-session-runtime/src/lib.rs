@@ -644,6 +644,8 @@ pub struct SteeringOutcome {
 pub struct SteerProof<'a> {
     pub speaker: Option<&'a str>,
     pub account_approver: Option<&'a str>,
+    /// What to tell the Slack thread if the message joins its running turn.
+    pub magnify_note: Option<&'a Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -3776,6 +3778,9 @@ impl SessionRuntime {
             }
             if teammate {
                 public.insert("teammate".into(), json!(true));
+                if let Some(note) = proof.and_then(|p| p.magnify_note) {
+                    public.insert("magnify_note".into(), note.clone());
+                }
             }
             if let Some(id) = proof.and_then(|p| p.speaker) {
                 public.insert("turn_speaker".into(), json!(id));

@@ -5423,6 +5423,23 @@ describe('slackbotv2', () => {
     expect(await threadText(parent.ts)).toContain('Deploy is fine.')
   })
 
+  it('notes a message that joined from Magnify once, and still answers', async () => {
+    bot = createProductionDefaultTestBot()
+    codexApi.autoRespond = false
+    const parent = await postUserMessage('Context before a message from Magnify.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> which payouts wait?`, { threadTs: parent.ts })
+    await waitFor(() => codexApi.streamCount === 1)
+    const key = threadKey(parent.ts)
+    const joined = { execution_id: 'exe-note', steer_id: 'exe-joined', magnify_note: {
+      name: 'Alpha', text: 'Only the ones over $10,000.', url: 'https://magnify.example.test/share#/threads/1' } }
+    for (let i = 0; i < 2; i++) codexApi.emitSessionEvent(key, 'session.steering_delivered', joined)
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Two payouts wait.' }))
+    await mention.finished()
+    const texts = await threadTexts(parent.ts)
+    expect(texts.filter(text => text.includes('added from Magnify: “Only the ones over $10,000.”'))).toHaveLength(1)
+    expect(texts.join('\n')).toContain('Two payouts wait.')
+  })
+
   it('does not post session progress updates as standalone thread messages', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false

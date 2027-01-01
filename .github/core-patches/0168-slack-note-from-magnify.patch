@@ -1,0 +1,501 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 19acbda6..3ca08f44 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -54,7 +54,7 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
+ #[derive(Clone, Debug)]
+ pub(crate) struct ApiClientContext {
+     id: i64,
+-    client_id: String,
++    pub(crate) client_id: String,
+     /// The verified person this request acts for.
+     user: Option<DelegatedUser>,
+     /// Paired proof on a chat write. Never used for delegation or session ownership.
+@@ -94,6 +94,10 @@ impl DelegatedUser {
+         })
+     }
+ 
++    pub(crate) fn name(&self) -> Option<&str> {
++        self.name.as_deref()
++    }
++
+     pub(crate) fn owns(&self, principal: &str) -> bool {
+         principal == self.principal || self.foreign_id.as_deref() == Some(principal)
+     }
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 0a269e45..564b1922 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -1634,6 +1634,44 @@ async fn paired_slack_writes_check_the_speaker_without_delegating_credentials()
+             .verify(sent["tool_token"].as_str().unwrap())
+             .unwrap();
+         assert_eq!((&grant.sub, grant.requester), (&f.channel_principal, None));
++        assert!(sent["metadata"].get("magnify_note").is_none());
++    }
++    // Magnify's own client also says what to tell the thread.
++    unsafe {
++        std::env::set_var("API_MAGNIFY_CLIENT_ID", &f.machine.0);
++        std::env::set_var("MAGNIFY_PUBLIC_ORIGIN", "https://magnify.example.test");
++    }
++    let path = f.slack("/messages");
++    let typed = |text: &str| {
++        let mut body = message(json!({"speaker":{"name":"Claimed","principal_id":"cu_1"},
++            "magnify_note":{"name":"Forged"}}));
++        body["messages"][0]["parts"] = json!([{"type":"text","text":text}]);
++        body
++    };
++    let long = format!("[Claimed · cu_1] {}", "é".repeat(400));
++    for (text, expected) in [
++        (
++            "[Claimed · cu_1] Only  <!here>\nover $10",
++            Some("Only <!here> over $10".to_owned()),
++        ),
++        ("[Claimed · cu_1]", Some(String::new())),
++        (&long, Some("é".repeat(300) + "…")),
++        ("[Ada · cu_2] Not in Magnify's form", None),
++    ] {
++        f.send(&path, &f.machine.1, &allowed, Some(&typed(text)), OK)
++            .await;
++        let sent = f.last_brain_call("turns");
++        let note = &sent["metadata"]["magnify_note"];
++        assert_eq!(note["text"].as_str().map(str::to_owned), expected);
++        if expected.is_some() {
++            assert_eq!(note["name"], "Grace");
++            let key = path.split('/').nth(3).unwrap();
++            let url = format!(
++                "https://magnify.example.test/share#/threads/{}",
++                key.replace(':', "%3A")
++            );
++            assert_eq!(note["url"], url);
++        }
+     }
+     // Question routes verify the same paired speaker on a listed channel.
+     *f.questions.lock().unwrap() = vec![json!({
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 47948230..ccc906ab 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1209,6 +1209,41 @@ pub(crate) async fn verify_turn_speaker(
+     Ok(())
+ }
+ 
++/// What a Slack thread is told about a message that joins its turn from
++/// Magnify. Only the person's own words, without the `[name · id]` that Magnify
++/// puts first for the model. `None` when that is missing.
++fn magnify_note(
++    thread_key: &ThreadKey,
++    message: &centaur_session_core::SessionMessageInput,
++    name: Option<&str>,
++    origin: &str,
++) -> Option<Value> {
++    const MAX_CHARS: usize = 300;
++    let speaker = &message.metadata["client_metadata"]["speaker"];
++    let prefix = format!(
++        "[{} · {}]",
++        speaker["name"].as_str()?,
++        speaker["principal_id"].as_str()?
++    );
++    let typed = message.parts.first()?["text"]
++        .as_str()?
++        .strip_prefix(&prefix)?;
++    let mut text = typed.split_whitespace().collect::<Vec<_>>().join(" ");
++    if let Some((end, _)) = text.char_indices().nth(MAX_CHARS) {
++        text.truncate(end);
++        text.push('…');
++    }
++    Some(json!({
++        "name": name.unwrap_or("Someone"),
++        "text": text,
++        "url": format!(
++            "{}/share#/threads/{}",
++            origin.trim_end_matches('/'),
++            urlencoding::encode(thread_key.as_str())
++        ),
++    }))
++}
++
+ async fn append_messages(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+@@ -1248,11 +1283,23 @@ async fn append_messages(
+     }
+     // Prove the person exactly as /execute does, so they can steer their own turn.
+     let case_owner;
++    let note = api_client.as_deref().and_then(|client| {
++        let (viewer, _) = client.speaker.as_ref()?;
++        let magnify = non_empty_env("API_MAGNIFY_CLIENT_ID")?;
++        let origin = non_empty_env("MAGNIFY_PUBLIC_ORIGIN")?;
++        match request.messages.as_slice() {
++            [message] if client.client_id == magnify => {
++                magnify_note(&thread_key, message, viewer.name(), &origin)
++            }
++            _ => None,
++        }
++    });
+     let proof =
+         if let Some((viewer, approves)) = api_client.as_deref().and_then(|c| c.speaker.as_ref()) {
+             Some(centaur_session_runtime::SteerProof {
+                 speaker: Some(&viewer.principal),
+                 account_approver: approves.then_some(viewer.principal.as_str()),
++                magnify_note: note.as_ref(),
+             })
+         } else if has_pair(&headers) {
+             (case_owner, _) = account_viewer(
+@@ -1266,6 +1313,7 @@ async fn append_messages(
+             Some(centaur_session_runtime::SteerProof {
+                 speaker: None,
+                 account_approver: Some(&case_owner.principal),
++                magnify_note: None,
+             })
+         } else {
+             None
+diff --git a/crates/centaur-brain/src/projector.rs b/crates/centaur-brain/src/projector.rs
+index 5a6edec4..7a1850a8 100644
+--- a/crates/centaur-brain/src/projector.rs
++++ b/crates/centaur-brain/src/projector.rs
+@@ -45,7 +45,8 @@ pub struct Projector {
+     turns: HashMap<String, Running>,
+     active_turn: Option<String>,
+     subagent_turns: HashMap<u64, Subagent>,
+-    pending_steers: HashMap<String, Value>,
++    /// Each message that waits for its outcome, and its note for Slack.
++    pending_steers: HashMap<String, (Value, Value)>,
+     open_user_inputs: HashMap<String, Vec<String>>,
+     resolved_user_inputs: HashSet<String>,
+ }
+@@ -282,15 +283,37 @@ impl Projector {
+         // The outcome marker and the lifecycle can arrive in either order.
+         // Emit once, at the resolving entry's cursor, even across pages.
+         if matches!(kind, Some("session.steer_outcome" | "running" | "result"))
+-            && let Some(mut message) = self.pending_steers.remove(request_id)
++            && let Some((mut message, note)) = self.pending_steers.remove(request_id)
+         {
+-            message["steered"] = json!(match kind {
++            let steered = match kind {
+                 Some("session.steer_outcome") => entry.body["payload"]["steered"] == true,
+-                Some("result") =>
+-                    entry.body["status"] == "cancelled" && entry.body["steered"] == true,
++                Some("result") => {
++                    entry.body["status"] == "cancelled" && entry.body["steered"] == true
++                }
+                 _ => false,
+-            });
++            };
++            message["steered"] = json!(steered);
+             out.push("session.user_message", message.to_string(), false);
++            // Slackbot follows the running turn alone, so its note goes there.
++            if steered
++                && note.is_object()
++                && let Some(running) = &self.active_turn
++            {
++                out.push(
++                    "session.steering_delivered",
++                    json!({
++                        "execution_id": running,
++                        "thread_key": self.thread_key,
++                        "steer_id": request_id,
++                        "magnify_note": note,
++                    })
++                    .to_string(),
++                    false,
++                );
++                if let Some(event) = out.events.last_mut() {
++                    event.execution_id.clone_from(running);
++                }
++            }
+         }
+         match kind {
+             Some("session.user_message") => {
+@@ -298,8 +321,10 @@ impl Projector {
+                 if let Some(mut payload) = entry.body["payload"].as_object().cloned() {
+                     payload.insert("created_at_ms".into(), json!(entry.created_at_ms));
+                     if entry.body["await_steer"] == true {
+-                        self.pending_steers
+-                            .insert(request_id.to_owned(), Value::Object(payload));
++                        self.pending_steers.insert(
++                            request_id.to_owned(),
++                            (Value::Object(payload), entry.body["magnify_note"].clone()),
++                        );
+                     } else {
+                         out.push(
+                             "session.user_message",
+@@ -693,6 +718,41 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_note_from_magnify_reaches_the_running_turn_once_and_only_if_it_joined() {
++        let note = json!({"name":"Alpha","text":"hello","url":"https://magnify.example.test"});
++        let mut input =
++            json!({"type":"session.user_message","await_steer":true,"payload":{"text":"hello"}});
++        input["magnify_note"] = note.clone();
++        let running = json!({"type":"running"});
++        let moved = json!({"type":"session.steer_outcome","payload":{"steered":true}});
++        let refused = json!({"type":"session.steer_outcome","payload":{"steered":false}});
++        let folded = json!({"type":"result","status":"cancelled","steered":true});
++        for (outcome, joined) in [(&moved, true), (&folded, true), (&refused, false)] {
++            let mut projector = Projector::new("session", "thread");
++            projector.project(&entry(1, "a", 0, &running));
++            assert!(projector.project(&entry(2, "b", 1, &input)).is_empty());
++            let events = projector.project(&entry(3, "b", 2, outcome));
++            assert!(events[0].data.contains("hello") && !events[0].data.contains("Alpha"));
++            assert_eq!(events[0].execution_id, "b");
++            assert_eq!(events.len(), if joined { 2 } else { 1 });
++            if joined {
++                assert_eq!(events[1].event_type, "session.steering_delivered");
++                assert_eq!(events[1].execution_id, "a");
++                assert!(events[1].id > events[0].id && !events[1].terminal);
++                assert_eq!(
++                    serde_json::from_str::<Value>(&events[1].data).unwrap(),
++                    json!({"execution_id":"a","thread_key":"thread","steer_id":"b","magnify_note":note})
++                );
++            }
++            assert!(projector.project(&entry(4, "b", 3, &moved)).is_empty());
++        }
++        // Nothing runs any more, so there is no Slack reply to put it in.
++        let mut projector = Projector::new("session", "thread");
++        projector.project(&entry(1, "b", 0, &input));
++        assert_eq!(projector.project(&entry(2, "b", 1, &moved)).len(), 1);
++    }
++
+     fn agent(kind: &str, payload: Value) -> Value {
+         json!({"source": "agent", "event": {"seq": 1, "type": kind, "payload": payload}})
+     }
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index 172727e9..a6e52d68 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -3306,6 +3306,7 @@ pub(crate) mod tests {
+                         tokens["room_tool_token"] = json!(sign("exe_1", None, later));
+                     }
+                     metadata["running_turn_tokens"] = tokens;
++                    metadata["magnify_note"] = json!({"name":format!("Ben {id}")});
+                 }
+                 json!({"request_id":id,"steer":steer,"requester":ben,"input_line":input,
+                     "tool_token":sign(id, ben, now()),"metadata":metadata})
+@@ -3346,6 +3347,19 @@ pub(crate) mod tests {
+             assert_eq!(next.execution_id, "exe_1");
+             let stream = events(&brain, thread, "exe_1").await;
+             assert!(stream.contains("The answer is 42."), "{stream}");
++            // Stored with the message, and told to whoever follows this turn.
++            assert_eq!(
++                stream.matches("session.steering_delivered").count(),
++                1,
++                "{stream}"
++            );
++            assert_eq!(
++                stream
++                    .matches(r#""magnify_note":{"name":"Ben exe_2"}"#)
++                    .count(),
++                1,
++                "{stream}"
++            );
+ 
+             // The turn is over, so nothing takes another message.
+             assert_eq!(
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 6130c0f6..a20350df 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -1954,6 +1954,9 @@ impl Thread {
+         metadata["public_input"] = json!({
+             "type": "session.user_message", "payload": payload, "await_steer": steer
+         });
++        if steer && let Some(note) = caller_metadata.and_then(|m| m.get("magnify_note")) {
++            metadata["public_input"]["magnify_note"] = note.clone();
++        }
+         let submission = Submission {
+             request_id: request_id.to_owned(),
+             prompt,
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index a116e81b..75e56367 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -644,6 +644,8 @@ pub struct SteeringOutcome {
+ pub struct SteerProof<'a> {
+     pub speaker: Option<&'a str>,
+     pub account_approver: Option<&'a str>,
++    /// What to tell the Slack thread if the message joins its running turn.
++    pub magnify_note: Option<&'a Value>,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -3776,6 +3778,9 @@ impl SessionRuntime {
+             }
+             if teammate {
+                 public.insert("teammate".into(), json!(true));
++                if let Some(note) = proof.and_then(|p| p.magnify_note) {
++                    public.insert("magnify_note".into(), note.clone());
++                }
+             }
+             if let Some(id) = proof.and_then(|p| p.speaker) {
+                 public.insert("turn_speaker".into(), json!(id));
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index bb7acb4c..0da13aa6 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -137,6 +137,7 @@ import {
+   cancelNudges, handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError
+ } from './user-input'
+ import { handleAccountApprovalInteraction, renderAccountApprovals } from './account-approval'
++import { postMagnifyNote } from './magnify-note'
+ import {
+   beginPromptSuggestionMessage,
+   bindPromptSuggestionExecution,
+@@ -6038,6 +6039,7 @@ async function* restoreAssistantStatusAfterSteering(
+     }
+     const steeringEvent = steeringEventKind(event)
+     if (steeringEvent) {
++      if (steeringEvent === SESSION_STEERING_DELIVERED_EVENT) await postMagnifyNote(thread, event, options)
+       traceLog(
+         options,
+         tracker.closed
+diff --git a/services/slackbotv2/src/magnify-note.ts b/services/slackbotv2/src/magnify-note.ts
+new file mode 100644
+index 00000000..d0c23cd8
+--- /dev/null
++++ b/services/slackbotv2/src/magnify-note.ts
+@@ -0,0 +1,40 @@
++import { assertSlackOk } from '@chat-adapter/slack/api'
++import type { Thread } from 'chat'
++import { z } from 'zod'
++import { escapeSlackMrkdwn } from './response-context'
++import type { SlackbotV2Options, SlackbotV2RendererSource } from './types'
++import { slackCall } from './user-input'
++import { traceWarn } from './utils'
++
++const joined = z.object({
++  steer_id: z.string().min(1),
++  magnify_note: z.object({ name: z.string().min(1), text: z.string(), url: z.url({ protocol: /^https$/ }) })
++})
++const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000
++
++/** Tells the thread about a message that joined the running turn from Magnify. Slack does not show that message. */
++export async function postMagnifyNote(
++  thread: Thread, event: SlackbotV2RendererSource, options: SlackbotV2Options
++): Promise<void> {
++  const note = joined.safeParse('data' in event ? event.data : undefined)
++  const place = /^slack:(C[^:]+):([^:]+)$/.exec(thread.id)
++  if (!note.success || !place || !options.state || options.complianceZdrEnclave) return
++  const { steer_id, magnify_note: { name, text, url } } = note.data
++  try {
++    // A replayed stream must never repeat it, even after a Slack timeout.
++    if (!await options.state.setIfNotExists(`slackbotv2:magnify-note:${steer_id}`, true, RECEIPT_TTL_MS)) return
++    const said = text ? `${name} added from Magnify: “${text}”` : `${name} added an image from Magnify.`
++    const link = `<${url}|Open in Magnify>`
++    assertSlackOk('chat.postMessage', await slackCall(options, 'chat.postMessage', {
++      channel: place[1]!, thread_ts: place[2]!, unfurl_links: false, unfurl_media: false,
++      text: `${escapeSlackMrkdwn(said)} ${link}`,
++      // Plain text, so nothing in it can mention, format or link.
++      blocks: [{ type: 'context', elements: [
++        { type: 'plain_text', text: said, emoji: false }, { type: 'mrkdwn', text: link }
++      ] }]
++    }))
++  } catch {
++    // The answer matters more than the note.
++    traceWarn(options, 'slackbotv2_magnify_note_failed', undefined, { steer_id })
++  }
++}
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 6ec51913..77396e7c 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -5423,6 +5423,23 @@ describe('slackbotv2', () => {
+     expect(await threadText(parent.ts)).toContain('Deploy is fine.')
+   })
+ 
++  it('notes a message that joined from Magnify once, and still answers', async () => {
++    bot = createProductionDefaultTestBot()
++    codexApi.autoRespond = false
++    const parent = await postUserMessage('Context before a message from Magnify.')
++    const mention = await sendMessage(`<@${BOT_USER_ID}> which payouts wait?`, { threadTs: parent.ts })
++    await waitFor(() => codexApi.streamCount === 1)
++    const key = threadKey(parent.ts)
++    const joined = { execution_id: 'exe-note', steer_id: 'exe-joined', magnify_note: {
++      name: 'Alpha', text: 'Only the ones over $10,000.', url: 'https://magnify.example.test/share#/threads/1' } }
++    for (let i = 0; i < 2; i++) codexApi.emitSessionEvent(key, 'session.steering_delivered', joined)
++    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Two payouts wait.' }))
++    await mention.finished()
++    const texts = await threadTexts(parent.ts)
++    expect(texts.filter(text => text.includes('added from Magnify: “Only the ones over $10,000.”'))).toHaveLength(1)
++    expect(texts.join('\n')).toContain('Two payouts wait.')
++  })
++
+   it('does not post session progress updates as standalone thread messages', async () => {
+     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
+     codexApi.autoRespond = false
+diff --git a/services/slackbotv2/test/magnify-note.test.ts b/services/slackbotv2/test/magnify-note.test.ts
+new file mode 100644
+index 00000000..f3c113d4
+--- /dev/null
++++ b/services/slackbotv2/test/magnify-note.test.ts
+@@ -0,0 +1,69 @@
++import { expect, test } from 'bun:test'
++import { createMemoryState } from '@chat-adapter/state-memory'
++import type { Thread } from 'chat'
++import { postMagnifyNote } from '../src/magnify-note'
++import type { SlackbotV2Options } from '../src/types'
++
++const THREAD = 'slack:C1:1700000000.000001'
++const url = 'https://magnify.example.test/share#/threads/slack%3AC1%3A1700000000.000001'
++const event = (note: object, steer_id = 'exe_b') => ({
++  event: 'session.steering_delivered', eventKind: 'session.steering_delivered', eventId: 1,
++  data: { execution_id: 'exe_a', steer_id, magnify_note: { name: 'Alpha', text: 'Only these.', url, ...note } }
++})
++
++async function harness(change: Partial<SlackbotV2Options> = {}) {
++  const state = createMemoryState()
++  await state.connect()
++  const posts: Record<string, string>[] = []
++  let ok = true
++  const options = {
++    apiUrl: 'http://session.test', slackApiUrl: 'http://slack.test/api/', botToken: 'xoxb-test-only', state,
++    fetch: async (_: unknown, init?: RequestInit) => {
++      posts.push(Object.fromEntries(new URLSearchParams(String(init?.body))))
++      return Response.json(ok ? { ok, ts: '1' } : { ok, error: 'ratelimited' })
++    },
++    ...change
++  } as SlackbotV2Options
++  return { posts, fail: () => { ok = false },
++    post: (data: ReturnType<typeof event>, id = THREAD) => postMagnifyNote({ id } as Thread, data, options) }
++}
++
++test('shows the exact words as plain text, with one link and no mention', async () => {
++  const { posts, post } = await harness()
++  await post(event({ text: '<!channel> *5* & <@U1>' }))
++  expect(posts).toHaveLength(1)
++  expect(posts[0]).toMatchObject({ channel: 'C1', thread_ts: '1700000000.000001', unfurl_links: 'false',
++    text: `Alpha added from Magnify: “&lt;!channel&gt; *5* &amp; &lt;@U1&gt;” <${url}|Open in Magnify>` })
++  expect(JSON.parse(posts[0]!.blocks!)).toEqual([{ type: 'context', elements: [
++    { type: 'plain_text', text: 'Alpha added from Magnify: “<!channel> *5* & <@U1>”', emoji: false },
++    { type: 'mrkdwn', text: `<${url}|Open in Magnify>` }
++  ] }])
++})
++
++test('names an image without text', async () => {
++  const { posts, post } = await harness()
++  await post(event({ text: '' }))
++  expect(posts[0]!.text).toBe(`Alpha added an image from Magnify. <${url}|Open in Magnify>`)
++})
++
++test('posts once per message, even after Slack refused', async () => {
++  const { posts, post, fail } = await harness()
++  await post(event({}))
++  await post(event({}))
++  expect(posts).toHaveLength(1)
++  fail()
++  await post(event({}, 'exe_c'))
++  await post(event({}, 'exe_c'))
++  expect(posts).toHaveLength(2)
++})
++
++test('says nothing for an event without a note, in a DM or in Compliance', async () => {
++  const { posts, post } = await harness()
++  await post({ ...event({}), data: { execution_id: 'exe_a' } } as never)
++  await post(event({ url: 'javascript:alert(1)' }))
++  await post(event({}), 'slack:D1:1700000000.000001')
++  expect(posts).toHaveLength(0)
++  const enclave = await harness({ complianceZdrEnclave: true })
++  await enclave.post(event({}))
++  expect(enclave.posts).toHaveLength(0)
++})

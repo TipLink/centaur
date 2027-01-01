@@ -3306,6 +3306,7 @@ pub(crate) mod tests {
                         tokens["room_tool_token"] = json!(sign("exe_1", None, later));
                     }
                     metadata["running_turn_tokens"] = tokens;
+                    metadata["magnify_note"] = json!({"name":format!("Ben {id}")});
                 }
                 json!({"request_id":id,"steer":steer,"requester":ben,"input_line":input,
                     "tool_token":sign(id, ben, now()),"metadata":metadata})
@@ -3346,6 +3347,19 @@ pub(crate) mod tests {
             assert_eq!(next.execution_id, "exe_1");
             let stream = events(&brain, thread, "exe_1").await;
             assert!(stream.contains("The answer is 42."), "{stream}");
+            // Stored with the message, and told to whoever follows this turn.
+            assert_eq!(
+                stream.matches("session.steering_delivered").count(),
+                1,
+                "{stream}"
+            );
+            assert_eq!(
+                stream
+                    .matches(r#""magnify_note":{"name":"Ben exe_2"}"#)
+                    .count(),
+                1,
+                "{stream}"
+            );
 
             // The turn is over, so nothing takes another message.
             assert_eq!(

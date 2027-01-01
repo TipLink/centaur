@@ -137,6 +137,7 @@ import {
   cancelNudges, handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError
 } from './user-input'
 import { handleAccountApprovalInteraction, renderAccountApprovals } from './account-approval'
+import { postMagnifyNote } from './magnify-note'
 import {
   beginPromptSuggestionMessage,
   bindPromptSuggestionExecution,
@@ -6038,6 +6039,7 @@ async function* restoreAssistantStatusAfterSteering(
     }
     const steeringEvent = steeringEventKind(event)
     if (steeringEvent) {
+      if (steeringEvent === SESSION_STEERING_DELIVERED_EVENT) await postMagnifyNote(thread, event, options)
       traceLog(
         options,
         tracker.closed

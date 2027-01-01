@@ -45,7 +45,8 @@ pub struct Projector {
     turns: HashMap<String, Running>,
     active_turn: Option<String>,
     subagent_turns: HashMap<u64, Subagent>,
-    pending_steers: HashMap<String, Value>,
+    /// Each message that waits for its outcome, and its note for Slack.
+    pending_steers: HashMap<String, (Value, Value)>,
     open_user_inputs: HashMap<String, Vec<String>>,
     resolved_user_inputs: HashSet<String>,
 }
@@ -282,15 +283,37 @@ impl Projector {
         // The outcome marker and the lifecycle can arrive in either order.
         // Emit once, at the resolving entry's cursor, even across pages.
         if matches!(kind, Some("session.steer_outcome" | "running" | "result"))
-            && let Some(mut message) = self.pending_steers.remove(request_id)
+            && let Some((mut message, note)) = self.pending_steers.remove(request_id)
         {
-            message["steered"] = json!(match kind {
+            let steered = match kind {
                 Some("session.steer_outcome") => entry.body["payload"]["steered"] == true,
-                Some("result") =>
-                    entry.body["status"] == "cancelled" && entry.body["steered"] == true,
+                Some("result") => {
+                    entry.body["status"] == "cancelled" && entry.body["steered"] == true
+                }
                 _ => false,
-            });
+            };
+            message["steered"] = json!(steered);
             out.push("session.user_message", message.to_string(), false);
+            // Slackbot follows the running turn alone, so its note goes there.
+            if steered
+                && note.is_object()
+                && let Some(running) = &self.active_turn
+            {
+                out.push(
+                    "session.steering_delivered",
+                    json!({
+                        "execution_id": running,
+                        "thread_key": self.thread_key,
+                        "steer_id": request_id,
+                        "magnify_note": note,
+                    })
+                    .to_string(),
+                    false,
+                );
+                if let Some(event) = out.events.last_mut() {
+                    event.execution_id.clone_from(running);
+                }
+            }
         }
         match kind {
             Some("session.user_message") => {
@@ -298,8 +321,10 @@ impl Projector {
                 if let Some(mut payload) = entry.body["payload"].as_object().cloned() {
                     payload.insert("created_at_ms".into(), json!(entry.created_at_ms));
                     if entry.body["await_steer"] == true {
-                        self.pending_steers
-                            .insert(request_id.to_owned(), Value::Object(payload));
+                        self.pending_steers.insert(
+                            request_id.to_owned(),
+                            (Value::Object(payload), entry.body["magnify_note"].clone()),
+                        );
                     } else {
                         out.push(
                             "session.user_message",
@@ -691,6 +716,41 @@ mod tests {
             );
             assert!(projector.project(&entry(6, "b", 300, &moved)).is_empty());
         }
+    }
+
+    #[test]
+    fn a_note_from_magnify_reaches_the_running_turn_once_and_only_if_it_joined() {
+        let note = json!({"name":"Alpha","text":"hello","url":"https://magnify.example.test"});
+        let mut input =
+            json!({"type":"session.user_message","await_steer":true,"payload":{"text":"hello"}});
+        input["magnify_note"] = note.clone();
+        let running = json!({"type":"running"});
+        let moved = json!({"type":"session.steer_outcome","payload":{"steered":true}});
+        let refused = json!({"type":"session.steer_outcome","payload":{"steered":false}});
+        let folded = json!({"type":"result","status":"cancelled","steered":true});
+        for (outcome, joined) in [(&moved, true), (&folded, true), (&refused, false)] {
+            let mut projector = Projector::new("session", "thread");
+            projector.project(&entry(1, "a", 0, &running));
+            assert!(projector.project(&entry(2, "b", 1, &input)).is_empty());
+            let events = projector.project(&entry(3, "b", 2, outcome));
+            assert!(events[0].data.contains("hello") && !events[0].data.contains("Alpha"));
+            assert_eq!(events[0].execution_id, "b");
+            assert_eq!(events.len(), if joined { 2 } else { 1 });
+            if joined {
+                assert_eq!(events[1].event_type, "session.steering_delivered");
+                assert_eq!(events[1].execution_id, "a");
+                assert!(events[1].id > events[0].id && !events[1].terminal);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&events[1].data).unwrap(),
+                    json!({"execution_id":"a","thread_key":"thread","steer_id":"b","magnify_note":note})
+                );
+            }
+            assert!(projector.project(&entry(4, "b", 3, &moved)).is_empty());
+        }
+        // Nothing runs any more, so there is no Slack reply to put it in.
+        let mut projector = Projector::new("session", "thread");
+        projector.project(&entry(1, "b", 0, &input));
+        assert_eq!(projector.project(&entry(2, "b", 1, &moved)).len(), 1);
     }
 
     fn agent(kind: &str, payload: Value) -> Value {

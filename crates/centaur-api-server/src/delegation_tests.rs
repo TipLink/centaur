@@ -1634,6 +1634,44 @@ async fn paired_slack_writes_check_the_speaker_without_delegating_credentials() 
             .verify(sent["tool_token"].as_str().unwrap())
             .unwrap();
         assert_eq!((&grant.sub, grant.requester), (&f.channel_principal, None));
+        assert!(sent["metadata"].get("magnify_note").is_none());
+    }
+    // Magnify's own client also says what to tell the thread.
+    unsafe {
+        std::env::set_var("API_MAGNIFY_CLIENT_ID", &f.machine.0);
+        std::env::set_var("MAGNIFY_PUBLIC_ORIGIN", "https://magnify.example.test");
+    }
+    let path = f.slack("/messages");
+    let typed = |text: &str| {
+        let mut body = message(json!({"speaker":{"name":"Claimed","principal_id":"cu_1"},
+            "magnify_note":{"name":"Forged"}}));
+        body["messages"][0]["parts"] = json!([{"type":"text","text":text}]);
+        body
+    };
+    let long = format!("[Claimed · cu_1] {}", "é".repeat(400));
+    for (text, expected) in [
+        (
+            "[Claimed · cu_1] Only  <!here>\nover $10",
+            Some("Only <!here> over $10".to_owned()),
+        ),
+        ("[Claimed · cu_1]", Some(String::new())),
+        (&long, Some("é".repeat(300) + "…")),
+        ("[Ada · cu_2] Not in Magnify's form", None),
+    ] {
+        f.send(&path, &f.machine.1, &allowed, Some(&typed(text)), OK)
+            .await;
+        let sent = f.last_brain_call("turns");
+        let note = &sent["metadata"]["magnify_note"];
+        assert_eq!(note["text"].as_str().map(str::to_owned), expected);
+        if expected.is_some() {
+            assert_eq!(note["name"], "Grace");
+            let key = path.split('/').nth(3).unwrap();
+            let url = format!(
+                "https://magnify.example.test/share#/threads/{}",
+                key.replace(':', "%3A")
+            );
+            assert_eq!(note["url"], url);
+        }
     }
     // Question routes verify the same paired speaker on a listed channel.
     *f.questions.lock().unwrap() = vec![json!({
