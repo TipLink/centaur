@@ -777,7 +777,7 @@ index cf6b69cb..c960484b 100644
          assert!(rows.iter().all(|r| r.request.is_none()));
          let timeout_id = timeout_id.unwrap();
 diff --git a/crates/centaur-brain/src/account_calls/tool.rs b/crates/centaur-brain/src/account_calls/tool.rs
-index b2b96e2b..60346a6e 100644
+index b2b96e2b..dfa41d69 100644
 --- a/crates/centaur-brain/src/account_calls/tool.rs
 +++ b/crates/centaur-brain/src/account_calls/tool.rs
 @@ -5,28 +5,30 @@ use super::{
@@ -1071,7 +1071,7 @@ index b2b96e2b..60346a6e 100644
 +        });
 +        Some(if codemode::AbortOnDrop(task).await.ok()?.ok()? {
 +            format!(
-+                "Nothing was read. Below your reply, only the person who asked can now choose to continue in a private chat or to share #{channel} here. Say that in one sentence and end your turn now. Do not wait, guess what the channel says or try another tool."
++                "Nothing was read. Below your reply, only the person who asked can now choose to continue in a private chat or to share #{channel} here. Reply with one short sentence that names the person and says you need their Slack for this. Leave the card to explain the choices, and end your turn now. Do not wait, guess what the channel says or try another tool."
 +            )
 +        } else {
 +            "Nothing was read. This turn already has its one choice, for the first channel you asked for, below your reply. Say that in one sentence and end your turn now. The person can ask for another channel next.".into()

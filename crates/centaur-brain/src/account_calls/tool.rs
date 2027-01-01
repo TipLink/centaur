@@ -203,7 +203,7 @@ impl AccountTool {
         });
         Some(if codemode::AbortOnDrop(task).await.ok()?.ok()? {
             format!(
-                "Nothing was read. Below your reply, only the person who asked can now choose to continue in a private chat or to share #{channel} here. Say that in one sentence and end your turn now. Do not wait, guess what the channel says or try another tool."
+                "Nothing was read. Below your reply, only the person who asked can now choose to continue in a private chat or to share #{channel} here. Reply with one short sentence that names the person and says you need their Slack for this. Leave the card to explain the choices, and end your turn now. Do not wait, guess what the channel says or try another tool."
             )
         } else {
             "Nothing was read. This turn already has its one choice, for the first channel you asked for, below your reply. Say that in one sentence and end your turn now. The person can ask for another channel next.".into()
