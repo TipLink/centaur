@@ -15,6 +15,9 @@
 //! too and applies that principal's credentials. Only api-rs can mint one.
 
 pub const ACCOUNT_CALL_PATH: &str = "/v1/approved-account-call";
+/// How the ID of a saved Slack read choice starts. A turn whose idempotency key
+/// starts with it runs with the choice's read pass or not at all.
+pub const ACCOUNT_CHOICE_PREFIX: &str = "choice_";
 
 pub mod account;
 mod email_html;

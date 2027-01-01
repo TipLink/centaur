@@ -36,8 +36,8 @@ pub(crate) enum Sender<'a> {
 pub(crate) enum Admission {
     /// The turn is already theirs, or acts for nobody.
     Join,
-    /// A teammate joins a turn that acts for someone else. The turn must first
-    /// give up that person's access.
+    /// A teammate joins a turn that acts for someone else, or that can read its
+    /// owner's Slack. The turn must first give up that person's access.
     GiveUpAccessThenJoin,
 }
 
@@ -55,7 +55,7 @@ pub(crate) async fn admit(
             approver,
             teammate,
         } => (
-            same_person(running, requester, caller, approver),
+            same_person(running, requester, caller, approver, teammate),
             teammate,
             false,
         ),
@@ -72,7 +72,15 @@ pub(crate) async fn admit(
         return None;
     }
     if claims.requester.is_none() {
-        return room_only(&claims).then_some(Admission::Join);
+        let pass = running
+            .account_approver
+            .as_ref()
+            .is_some_and(|approver| !approver["read_pass"].is_null());
+        return room_only(&claims).then_some(if pass {
+            Admission::GiveUpAccessThenJoin
+        } else {
+            Admission::Join
+        });
     }
     let personal = used_personal_access(log, &running.request_id).await;
     (claims.fallback_principal.is_none() && !personal).then_some(Admission::GiveUpAccessThenJoin)
@@ -83,6 +91,7 @@ fn same_person(
     requester: Option<&str>,
     caller: Option<&TurnCaller>,
     approver: Option<&Value>,
+    teammate: bool,
 ) -> bool {
     let holder = running.token.as_ref().and_then(|t| t.requester.as_deref());
     if holder.is_some() {
@@ -93,13 +102,17 @@ fn same_person(
     }
     match caller {
         Some(TurnCaller::Slack { .. }) => true,
-        // An API client names only an app. Its verified people must match too.
+        // An API client names only an app. A turn with an approver takes only that
+        // person. One without has no account to use, so where there are no teammates
+        // the client's word is enough.
         _ => {
-            let owner = running.account_approver.as_ref();
-            let malformed = owner.is_some_and(|owner| !owner["principal"].is_string());
-            requester.is_none()
-                && !malformed
-                && owner.map(|a| &a["principal"]) == approver.map(|a| &a["principal"])
+            let owner = running.account_approver.as_ref().map(|a| &a["principal"]);
+            let approver = approver.map(|a| &a["principal"]);
+            let malformed = [owner, approver]
+                .into_iter()
+                .flatten()
+                .any(|id| !id.is_string());
+            requester.is_none() && !malformed && (owner == approver || owner.is_none() && !teammate)
         }
     }
 }
@@ -158,11 +171,14 @@ pub(crate) fn within_policy(new: &ToolPolicy, ceiling: &ToolPolicy) -> bool {
 
 /// The token fields of a running turn that `fresh` may replace: those the turn
 /// already has, for the same identity, with no tool it could not already call.
-/// With `give_up_access`, its tool token becomes one that names nobody.
+/// With `give_up_access`, its tool token becomes one that names nobody, and it
+/// loses its read pass. `clear_speaker` clears `speaker` in the same write
+/// without ever restoring one that is already gone.
 pub(crate) fn renewed_tokens(
     metadata: &Value,
     fresh: &RefreshedTokens,
     give_up_access: bool,
+    clear_speaker: bool,
 ) -> Map<String, Value> {
     let mut renewed = Map::new();
     let held = |key: &str| decode_jwt_claims(metadata[key]["token"].as_str()?).ok();
@@ -187,9 +203,17 @@ pub(crate) fn renewed_tokens(
         if !room_only(tool) || !within_policy(&tool.tools, &old.tools) {
             return renewed;
         }
-        // Writing merges, so a field that must go is named.
+        // Writing merges, so fields that must go are named.
         token["requester"] = Value::Null;
         renewed.insert("tool_token".into(), token.clone());
+        if clear_speaker {
+            renewed.insert("speaker".into(), Value::Null);
+        }
+        let mut approver = metadata["account_approver"].clone();
+        if !approver["read_pass"].is_null() {
+            approver["read_pass"] = Value::Null;
+            renewed.insert("account_approver".into(), approver);
+        }
     }
     let bot = fresh.bot_tool_token.as_ref();
     let hands = fresh.hands_token.as_ref();
@@ -226,16 +250,61 @@ pub(crate) async fn renew(
     execution: &str,
     fresh: &RefreshedTokens,
     give_up_access: bool,
+    clear_speaker: bool,
 ) -> Result<bool, String> {
     let Some(turn) = running_turn(log, execution).await? else {
         return Ok(false);
     };
     let metadata = serde_json::from_str(turn.metadata.get()).map_err(|e| e.to_string())?;
-    let renewed = renewed_tokens(&metadata, fresh, give_up_access);
+    let renewed = renewed_tokens(&metadata, fresh, give_up_access, clear_speaker);
     if renewed.is_empty() {
         return Ok(false);
     }
     write_tokens(log, execution, &metadata, renewed).await
+}
+
+/// Merge `fields` into a running turn's metadata. When `held_token` is given,
+/// the update runs only while `tool_token.token` still matches it, so a
+/// person's access never comes back once the turn gave it up.
+pub(crate) async fn merge_running_metadata(
+    log: &ThreadLog,
+    execution: &str,
+    fields: Value,
+    held_token: Option<&str>,
+) -> Result<bool, String> {
+    let patch = fields.to_string();
+    let update = match held_token {
+        Some(held) => SqlStatement {
+            sql: log.host().dialect().pick(&[
+                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
+                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
+                 AND COALESCE(json_extract(metadata, '$.tool_token.token'), '') = ?4 \
+                 RETURNING request_id",
+                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
+                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
+                 AND COALESCE(metadata::jsonb #>> '{tool_token,token}', '') = $4::text \
+                 RETURNING request_id",
+            ]),
+            params: vec![log.scope(), execution, &patch, held],
+        },
+        None => SqlStatement {
+            sql: log.host().dialect().pick(&[
+                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
+                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
+                 RETURNING request_id",
+                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
+                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
+                 RETURNING request_id",
+            ]),
+            params: vec![log.scope(), execution, &patch],
+        },
+    };
+    let rows = log
+        .host()
+        .run(SqlAccess::Write, "update running turn metadata", &[update])
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows.first().is_some_and(|rows| !rows.is_empty()))
 }
 
 /// Write `tokens` over a running turn's own, unless its tool token changed after
@@ -248,26 +317,7 @@ pub(crate) async fn write_tokens(
     tokens: Map<String, Value>,
 ) -> Result<bool, String> {
     let held = read["tool_token"]["token"].as_str().unwrap_or_default();
-    let tokens = Value::Object(tokens).to_string();
-    let update = SqlStatement {
-        sql: log.host().dialect().pick(&[
-            "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
-             WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
-             AND COALESCE(json_extract(metadata, '$.tool_token.token'), '') = ?4 \
-             RETURNING request_id",
-            "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
-             WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
-             AND COALESCE(metadata::jsonb #>> '{tool_token,token}', '') = $4::text \
-             RETURNING request_id",
-        ]),
-        params: vec![log.scope(), execution, &tokens, held],
-    };
-    let rows = log
-        .host()
-        .run(SqlAccess::Write, "write running turn tokens", &[update])
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(rows.first().is_some_and(|rows| !rows.is_empty()))
+    merge_running_metadata(log, execution, Value::Object(tokens), Some(held)).await
 }
 
 #[cfg(test)]
@@ -504,6 +554,7 @@ mod tests {
             let app = |id: &str| json!({"ApiClient": id});
             let ada = json!({"principal": "prn_ada"});
             let ben = json!({"principal": "prn_ben"});
+            let malformed = json!({"principal": 7});
             let none = Value::Null;
             // The turn's token, caller and approver, then the sender's requester,
             // caller and approver.
@@ -565,7 +616,17 @@ mod tests {
                 (ROOM, app("acl_a"), &ada, None, app("acl_a"), &ada, true),
                 (ROOM, app("acl_a"), &ada, None, app("acl_a"), &ben, false),
                 (ROOM, app("acl_a"), &ada, None, app("acl_a"), &none, false),
-                (ROOM, app("acl_a"), &none, None, app("acl_a"), &ben, false),
+                // Without an approver there is no account to protect.
+                (ROOM, app("acl_a"), &none, None, app("acl_a"), &ben, true),
+                (
+                    ROOM,
+                    app("acl_a"),
+                    &none,
+                    None,
+                    app("acl_a"),
+                    &malformed,
+                    false,
+                ),
                 (
                     ROOM,
                     app("acl_a"),
@@ -665,10 +726,13 @@ mod tests {
             ];
             for change in wrong {
                 let token = fresh(&turn_token(key, change));
-                assert_eq!(renew(&log, "exe", &token, true).await, Ok(false));
+                assert_eq!(renew(&log, "exe", &token, true, true).await, Ok(false));
             }
             // A renewal never gives up access by itself.
-            assert_eq!(renew(&log, "exe", &fresh(&room), false).await, Ok(false));
+            assert_eq!(
+                renew(&log, "exe", &fresh(&room), false, false).await,
+                Ok(false)
+            );
             assert_eq!(
                 running(&log).await.token.unwrap().requester.as_deref(),
                 Some("prn_ada")
@@ -692,10 +756,10 @@ mod tests {
                 })["token"]
             );
             assert_eq!(
-                renew(&log, "exe", &later(&named, 60), false).await,
+                renew(&log, "exe", &later(&named, 60), false, false).await,
                 Ok(true)
             );
-            let give_up = renewed_tokens(&before, &fresh(&room), true);
+            let give_up = renewed_tokens(&before, &fresh(&room), true, true);
             assert_eq!(give_up["tool_token"]["requester"], Value::Null);
             assert_eq!(write_tokens(&log, "exe", &before, give_up).await, Ok(false));
             assert_eq!(
@@ -709,24 +773,24 @@ mod tests {
             });
             let read_before = read().await;
             assert_eq!(
-                renew(&log, "exe", &fresh(&slack_only), true).await,
+                renew(&log, "exe", &fresh(&slack_only), true, true).await,
                 Ok(true)
             );
-            let renewal = renewed_tokens(&read_before, &later(&named, 120), false);
+            let renewal = renewed_tokens(&read_before, &later(&named, 120), false, false);
             assert!(!renewal.is_empty());
             assert_eq!(
                 write_tokens(&log, "exe", &read_before, renewal).await,
                 Ok(false)
             );
             assert_eq!(
-                renew(&log, "exe", &later(&named, 120), false).await,
+                renew(&log, "exe", &later(&named, 120), false, false).await,
                 Ok(false)
             );
 
             // From here on, everyone's room token renews the turn, Ada's included.
             let mut hers = later(&named, 120);
             hers.room_tool_token = later(&slack_only, 60).room_tool_token;
-            assert_eq!(renew(&log, "exe", &hers, false).await, Ok(true));
+            assert_eq!(renew(&log, "exe", &hers, false, false).await, Ok(true));
             let after = running(&log).await;
             let claims = decode_jwt_claims(&after.token.unwrap().token).unwrap();
             assert!(room_only(&claims) && claims.private_hosts == Some(vec![]));
@@ -741,7 +805,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                renew(&log, "exe", &later(&slack_only, 600), false).await,
+                renew(&log, "exe", &later(&slack_only, 600), false, false).await,
                 Ok(false)
             );
         });

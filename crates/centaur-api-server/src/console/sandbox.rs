@@ -214,6 +214,30 @@ impl SandboxBinding {
         let Some(principal) = self.requester.as_ref() else {
             return Ok(None);
         };
+        Self::identity(pool, principal).await
+    }
+
+    pub(crate) async fn attested_speaker(
+        pool: &sqlx::PgPool,
+        speaker: Option<&str>,
+    ) -> Result<Option<TurnRequester>, ApiError> {
+        let Some(id) = speaker.and_then(|oid| decode_oid("prn", oid)) else {
+            return Ok(None);
+        };
+        let Some(principal) = find_principal(pool, id)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?
+            .filter(|p| p.kind == "user")
+        else {
+            return Ok(None);
+        };
+        Self::identity(pool, &principal).await
+    }
+
+    async fn identity(
+        pool: &sqlx::PgPool,
+        principal: &Principal,
+    ) -> Result<Option<TurnRequester>, ApiError> {
         let (slack_user_id, slack_team_id) = principal
             .slack_identity(pool)
             .await
@@ -225,16 +249,19 @@ impl SandboxBinding {
         }))
     }
 
-    pub(crate) async fn turn_active(&self, state: &crate::AppState) -> bool {
+    pub(crate) async fn active_turn(
+        &self,
+        state: &crate::AppState,
+    ) -> Option<centaur_session_runtime::brain::ThreadStatus> {
         let (Some(runtime), Some(thread), Some(execution)) = (
             state.session_runtime(),
             &self.claims.thread_key,
             &self.claims.execution_id,
         ) else {
-            return false;
+            return None;
         };
         runtime
-            .brain_turn_active(thread, execution, &self.claims.sub)
+            .active_brain_turn(thread, execution, &self.claims.sub)
             .await
     }
 

@@ -20,7 +20,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{
-    ChatDestination, MessageRole, ThreadKey,
+    AppChat, ChatDestination, MessageRole, ThreadKey,
     dispatch::{Dispatch, Mode},
 };
 use centaur_session_runtime::{
@@ -1169,6 +1169,46 @@ async fn get_session_context(
     }))
 }
 
+fn has_pair(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-centaur-account-authorization")
+        || headers.contains_key("x-centaur-account-assertion")
+}
+
+/// Verify once, before channel admission. Keep the machine as the session
+/// client, even for a person who has personal accounts enrolled.
+pub(crate) async fn verify_turn_speaker(
+    state: &AppState,
+    client: &mut ApiClientContext,
+    method: &Method,
+    route: &str,
+    key: Option<ThreadKey>,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    let write = method == Method::POST
+        && matches!(
+            route,
+            "/api/session/{thread_key}/messages" | "/api/session/{thread_key}/execute"
+        );
+    let question = matches!(
+        (method, route),
+        (&Method::GET, "/api/session/{thread_key}/user-input")
+            | (
+                &Method::GET | &Method::POST,
+                "/api/session/{thread_key}/user-input/{request_id}"
+            )
+    );
+    if (write || question)
+        && has_pair(headers)
+        && let Some(key) = key
+        && (is_native_chat(&key) || key.as_str().starts_with("slack:"))
+    {
+        let (viewer, enrolled) = paired_viewer(state, client, headers, method.clone()).await?;
+        let approves = write && enrolled && own_chat(client, &key).is_some();
+        client.speaker = Some((viewer, approves));
+    }
+    Ok(())
+}
+
 async fn append_messages(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1194,6 +1234,11 @@ async fn append_messages(
             message.metadata = client.metadata(channel.as_deref(), Some(message.metadata.take()));
         } else {
             sanitize_requester_metadata(caller.class(), &mut message.metadata);
+            if is_slackbot(&caller, &thread_key)
+                && metadata_str(Some(&message.metadata), "slack_user_id").is_some()
+            {
+                message.metadata["slackbot_human"] = json!(true);
+            }
             if caller.class() == CallerClass::ApiClient
                 && let Some(fields) = message.metadata.as_object_mut()
             {
@@ -1202,24 +1247,32 @@ async fn append_messages(
         }
     }
     // Prove the person exactly as /execute does, so they can steer their own turn.
-    let person = if headers.contains_key("x-centaur-account-authorization")
-        || headers.contains_key("x-centaur-account-assertion")
-    {
-        let (viewer, _) = account_viewer(
-            &state,
-            api_client.as_deref(),
-            &thread_key,
-            &headers,
-            Method::POST,
-        )
-        .await?;
-        Some(viewer.principal)
-    } else {
-        None
-    };
+    let case_owner;
+    let proof =
+        if let Some((viewer, approves)) = api_client.as_deref().and_then(|c| c.speaker.as_ref()) {
+            Some(centaur_session_runtime::SteerProof {
+                speaker: Some(&viewer.principal),
+                account_approver: approves.then_some(viewer.principal.as_str()),
+            })
+        } else if has_pair(&headers) {
+            (case_owner, _) = account_viewer(
+                &state,
+                api_client.as_deref(),
+                &thread_key,
+                &headers,
+                Method::POST,
+            )
+            .await?;
+            Some(centaur_session_runtime::SteerProof {
+                speaker: None,
+                account_approver: Some(&case_owner.principal),
+            })
+        } else {
+            None
+        };
     let outcome = state
         .runtime()?
-        .append_messages_with_steering(&thread_key, &request.messages, person.as_deref())
+        .append_messages_with_steering(&thread_key, &request.messages, proof)
         .await?;
     Ok(Json(AppendMessagesResponse {
         ok: true,
@@ -1292,24 +1345,26 @@ async fn execute_session(
     if let Some(client) = api_client.as_deref() {
         metadata = Some(client.metadata(channel.as_deref(), metadata));
     }
-    if headers.contains_key("x-centaur-account-authorization")
-        || headers.contains_key("x-centaur-account-assertion")
-    {
-        // A chat whose client shows questions may ask anyone the pair proves.
-        // Accounts still need an enrolled person in a shared chat.
-        let asks = api_client.as_deref().filter(|_| {
-            is_native_chat(&thread_key)
-                && metadata
-                    .as_ref()
-                    .is_some_and(|fields| fields["client_metadata"]["supports_user_input"] == true)
-        });
-        let (viewer, approves) = if let Some(client) = asks {
-            let (viewer, enrolled) = paired_viewer(&state, client, &headers, Method::POST).await?;
-            let shared = format!("{}s:", client.thread_key_prefix());
-            (viewer, enrolled && thread_key.as_str().starts_with(&shared))
+    // The person pressed "Share here" on this saved choice.
+    let choice = request
+        .idempotency_key
+        .as_deref()
+        .filter(|key| key.starts_with(centaur_codemode_protocol::ACCOUNT_CHOICE_PREFIX));
+    let mut read_pass = None;
+    if has_pair(&headers) {
+        let speaker = api_client.as_deref().and_then(|c| c.speaker.as_ref());
+        let (viewer, approves) = if let Some(proof) = speaker {
+            proof.clone()
         } else {
-            let client = api_client.as_deref();
-            account_viewer(&state, client, &thread_key, &headers, Method::POST).await?
+            // Case rooms keep their existing account approval rules.
+            account_viewer(
+                &state,
+                api_client.as_deref(),
+                &thread_key,
+                &headers,
+                Method::POST,
+            )
+            .await?
         };
         let accounts = if approves {
             current_account_grants(&state, &viewer.principal).await?
@@ -1319,19 +1374,40 @@ async fn execute_session(
         let fields = metadata
             .as_mut()
             .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?;
-        // Keep the asker and the approver separate from requester_principal_foreign_id.
-        // The latter would grant an entire shared turn access to personal credentials.
-        if asks.is_some() {
-            fields["supports_user_input"] = json!(true);
-            fields["question_asker"] = json!(viewer.principal);
+        // Never set requester_principal_foreign_id or Slack requester fields
+        // for a paired speaker. They would give the room personal credentials.
+        if speaker.is_some() {
+            fields["turn_speaker"] = json!(viewer.principal);
+            if fields["client_metadata"]["supports_user_input"] == true {
+                fields["supports_user_input"] = json!(true);
+            }
         }
-        if !accounts.is_empty() {
+        // Also without any account in a chat, so that the turn can say to
+        // connect one. A case turn without accounts stays bound to nobody.
+        if approves && (is_native_chat(&thread_key) || !accounts.is_empty()) {
+            if let Some(client) = api_client.as_deref() {
+                read_pass =
+                    sign_read_pass(&state, client, &thread_key, &viewer, &accounts, choice).await?;
+            }
             fields["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
+            if let Some(pass) = &read_pass {
+                fields["account_approver"]["read_pass"] = json!(pass);
+            }
         }
+    }
+    // Sharing without its access would post the question and read nothing.
+    if choice.is_some() && !thread_key.is_private() && read_pass.is_none() {
+        return Err(ApiError::Forbidden("this Slack read is unavailable".into()));
     }
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
+    if is_slackbot(&caller, &thread_key)
+        && let Some(fields) = &mut metadata
+        && metadata_str(Some(fields), "slack_user_id").is_some()
+    {
+        fields["slackbot_human"] = json!(true);
+    }
     if is_slackbot(&caller, &thread_key)
         && let Some(fields) = &mut metadata
         && fields["supports_account_approval"] == true
@@ -1568,6 +1644,8 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) 
         fields.remove("api_client_id");
         fields.remove("account_approver");
         fields.remove("question_asker");
+        fields.remove("turn_speaker");
+        fields.remove("slackbot_human");
         if caller_class != CallerClass::Console {
             fields.remove("requester_principal_foreign_id");
         }
@@ -1656,6 +1734,60 @@ async fn slack_account_owner(
     Ok(Some((owner, accounts)))
 }
 
+/// The kind of this client's own chat that `key` names.
+fn own_chat(client: &ApiClientContext, key: &ThreadKey) -> Option<AppChat> {
+    client
+        .owns_thread_key(key)
+        .then(|| key.app_chat())
+        .flatten()
+}
+
+/// The pass that lets this turn read Slack as `viewer` without an approval. A
+/// personal chat gets one on every turn its owner starts. A shared chat gets one
+/// only for a choice the viewer saved there, and only for that channel.
+async fn sign_read_pass(
+    state: &AppState,
+    client: &ApiClientContext,
+    key: &ThreadKey,
+    viewer: &crate::api_clients::DelegatedUser,
+    accounts: &[Value],
+    choice: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let account = accounts
+        .iter()
+        .find(|account| account["app"] == "slack" && account["history"] == true);
+    let Some(binding) = account.and_then(|account| account["binding"].as_str()) else {
+        return Ok(None);
+    };
+    // Business only, so never in the Compliance deployment or a case chat.
+    if !state.session_admission().native_sessions_allowed() {
+        return Ok(None);
+    }
+    let runtime = state.runtime()?;
+    let saved;
+    let chat = own_chat(client, key);
+    let channel = if chat.is_some() && key.is_private() {
+        None
+    } else if chat == Some(AppChat::Shared)
+        && let Some(id) = choice
+    {
+        saved = runtime.account_choices(key, &viewer.principal).await?;
+        let name = saved
+            .iter()
+            .find(|saved| saved["choice_id"] == id)
+            .and_then(|saved| saved["channel_name"].as_str());
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        Some(name)
+    } else {
+        return Ok(None);
+    };
+    let pass =
+        runtime.sign_read_pass(key, &viewer.principal, binding, channel, viewer.expires_at)?;
+    Ok(Some(pass))
+}
+
 async fn account_viewer(
     state: &AppState,
     shared: Option<&ApiClientContext>,
@@ -1664,11 +1796,7 @@ async fn account_viewer(
     method: Method,
 ) -> Result<(crate::api_clients::DelegatedUser, bool), ApiError> {
     let shared = shared.ok_or_else(|| ApiError::Forbidden("shared client required".into()))?;
-    let prefix = shared.thread_key_prefix();
-    if !["s:", "case:"]
-        .iter()
-        .any(|kind| key.as_str().starts_with(&format!("{prefix}{kind}")))
-    {
+    if own_chat(shared, key).is_none() {
         return Err(ApiError::Forbidden("account approval unavailable".into()));
     }
     let (viewer, enrolled) = paired_viewer(state, shared, headers, method.clone()).await?;
@@ -1749,7 +1877,7 @@ async fn account_approvals(
     if is_slackbot(&caller, &key) {
         // Without a person, ingress learns only that a decision is waiting.
         let Some(mut posted) = posted else {
-            return decide_account_calls(&state, &key, "prn_", false, None, &[]).await;
+            return decide_account_calls(&state, &key, "prn_", false, None, &[], None).await;
         };
         // Slack signed the click, and ingress names who made it. Their own
         // principal and accounts are looked up here, never taken from the body.
@@ -1758,20 +1886,43 @@ async fn account_approvals(
         let (owner, accounts) = slack_account_owner(&state, &key, &posted)
             .await?
             .ok_or_else(|| ApiError::Forbidden("account approval unavailable".into()))?;
-        return decide_account_calls(&state, &key, &owner, true, decision, &accounts).await;
+        return decide_account_calls(&state, &key, &owner, true, decision, &accounts, None).await;
     }
     let (viewer, enrolled) =
         account_viewer(&state, shared.as_deref(), &key, &headers, method).await?;
     let accounts = if enrolled
         && posted
             .as_ref()
-            .is_none_or(|d| matches!(d["choice"].as_str(), Some("allow" | "send" | "share")))
+            .is_none_or(|d| matches!(d["choice"].as_str(), Some("allow" | "send")))
     {
         current_account_grants(&state, &viewer.principal).await?
     } else {
         Vec::new()
     };
-    decide_account_calls(&state, &key, &viewer.principal, enrolled, posted, &accounts).await
+    // Read before the decision, so a failure here never hides one that was made.
+    let choices = if !is_native_chat(&key) {
+        None
+    } else if enrolled && key.app_chat() == Some(AppChat::Shared) {
+        Some(
+            state
+                .runtime()?
+                .account_choices(&key, &viewer.principal)
+                .await
+                .map_err(|_| ApiError::ServiceUnavailable("account approval unavailable".into()))?,
+        )
+    } else {
+        Some(Vec::new())
+    };
+    decide_account_calls(
+        &state,
+        &key,
+        &viewer.principal,
+        enrolled,
+        posted,
+        &accounts,
+        choices,
+    )
+    .await
 }
 
 /// Record `viewer`'s decision, if any, and list what they may see. Every client
@@ -1783,6 +1934,7 @@ async fn decide_account_calls(
     enrolled: bool,
     decision: Option<Value>,
     accounts: &[Value],
+    choices: Option<Vec<Value>>,
 ) -> Result<Response, ApiError> {
     match state
         .runtime()?
@@ -1816,9 +1968,14 @@ async fn decide_account_calls(
                     });
                 }
             }
+            let mut listed =
+                json!({"viewer":viewer,"can_request":!accounts.is_empty(),"approvals":rows});
+            if let Some(choices) = choices {
+                listed["account_choices"] = json!(choices);
+            }
             Ok((
                 [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-                Json(json!({"viewer":viewer,"can_request":!accounts.is_empty(),"approvals":rows})),
+                Json(listed),
             )
                 .into_response())
         }
@@ -1841,10 +1998,9 @@ async fn decide_account_calls(
     }
 }
 
-/// A chat people have in an API client's own app: `s:` is shared, `p:` personal.
+/// A chat people have in an API client's own app, other than about a case.
 fn is_native_chat(key: &ThreadKey) -> bool {
-    let mut parts = key.as_str().splitn(4, ':');
-    parts.next() == Some("api") && matches!(parts.nth(1), Some("s" | "p")) && parts.next().is_some()
+    matches!(key.app_chat(), Some(AppChat::Shared | AppChat::Personal))
 }
 
 /// Whose questions a caller may reach. In a channel thread or a native chat an
@@ -1870,14 +2026,17 @@ async fn question_viewer(
     if channel.is_none() && !native {
         return Ok(client.user().cloned());
     }
-    let paired = headers.contains_key("x-centaur-account-authorization")
-        || headers.contains_key("x-centaur-account-assertion");
+    let paired = has_pair(headers);
     if let Some(user) = client.user()
         && !paired
     {
         return Ok(Some(user.clone()));
     }
-    let (mut viewer, _) = paired_viewer(state, client, headers, method).await?;
+    let mut viewer = if let Some((viewer, _)) = client.speaker.as_ref() {
+        viewer.clone()
+    } else {
+        paired_viewer(state, client, headers, method).await?.0
+    };
     if let Some(channel) = channel {
         viewer.find_slack_in(channel).await;
     }
@@ -1996,6 +2155,7 @@ async fn answer_user_input(
     .await?;
     let runtime = state.runtime()?;
     // A verified person answers as themselves, whatever the body says.
+    let verified_responder = viewer.is_some() || is_slackbot(&caller, &thread_key);
     let (responder, fields) = match (&viewer, api_client.as_deref()) {
         (Some(user), Some(client)) => {
             let asked = runtime
@@ -2046,6 +2206,7 @@ async fn answer_user_input(
             Responder {
                 user_id: &responder,
                 teammate: fields.as_ref(),
+                verified: verified_responder,
             },
             &request.answers,
         )

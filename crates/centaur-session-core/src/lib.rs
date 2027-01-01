@@ -379,6 +379,41 @@ impl ThreadKey {
                 if channel_id.starts_with('D')
         )
     }
+
+    /// The kind of chat an API client's own app has here, as in
+    /// `api:<client>:<kind>:<id>`.
+    pub fn app_chat(&self) -> Option<AppChat> {
+        let mut parts = self.as_str().splitn(4, ':');
+        let (Some("api"), Some(client), Some(kind), Some(id)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if client.is_empty() || id.is_empty() {
+            return None;
+        }
+        match kind {
+            "s" => Some(AppChat::Shared),
+            "p" => Some(AppChat::Personal),
+            "case" => Some(AppChat::Case),
+            _ => None,
+        }
+    }
+
+    /// Whether one person has this chat to themselves: a Slack 1:1 direct
+    /// message or a personal app chat. It says who is in the room and grants
+    /// nothing.
+    pub fn is_private(&self) -> bool {
+        self.is_slack_dm() || self.app_chat() == Some(AppChat::Personal)
+    }
+}
+
+/// See [`ThreadKey::app_chat`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppChat {
+    Shared,
+    Personal,
+    Case,
 }
 
 /// Slack conversation ids start with `C` (channel), `D` (DM), or `G` (group).
@@ -667,7 +702,7 @@ pub fn empty_object() -> Value {
 mod tests {
     use std::str::FromStr;
 
-    use super::{ChatDestination, GithubThreadKind, HarnessType, ThreadKey, TurnCaller};
+    use super::{AppChat, ChatDestination, GithubThreadKind, HarnessType, ThreadKey, TurnCaller};
 
     #[test]
     fn a_turn_is_stopped_by_its_person_its_client_or_anyone_in_slack() {
@@ -953,6 +988,26 @@ mod tests {
         assert!(slack_dm.contains("D123"));
         assert!(slack_dm.contains("use direct (`*-direct`) methods"));
 
+        for (key, app, private) in [
+            ("slack:D123:1.2", None, true),
+            ("slack:bot:ea:T1:D123:1.2", None, true),
+            ("slack:C123:1.2", None, false),
+            ("api:acl_1:p:one", Some(AppChat::Personal), true),
+            ("api:acl_1:s:one", Some(AppChat::Shared), false),
+            ("api:acl_1:case:one:inq_1", Some(AppChat::Case), false),
+            ("api:acl_1:s:p:one", Some(AppChat::Shared), false),
+            ("api:acl_1:p:", None, false),
+            ("api::p:one", None, false),
+            ("api:acl_1:other:one", None, false),
+            ("wf:acl_1:p:one", None, false),
+        ] {
+            let thread = ThreadKey::parse(key).unwrap();
+            assert_eq!(
+                (thread.app_chat(), thread.is_private()),
+                (app, private),
+                "{key}"
+            );
+        }
         assert!(
             ThreadKey::parse("slack:D123:123.456")
                 .unwrap()

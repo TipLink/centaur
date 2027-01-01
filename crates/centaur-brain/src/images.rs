@@ -535,6 +535,7 @@ mod tests {
         };
         let turns = |token| {
             Arc::new(Fixed(Some(Running {
+                speaker: None,
                 account_approver: None,
                 cancel_requested: false,
                 caller: None,

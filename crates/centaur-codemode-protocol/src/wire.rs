@@ -90,6 +90,9 @@ pub struct ExecRequest {
     pub code: String,
     /// Identifies the cell in logs; the brain uses the model's tool call id.
     pub cell_id: String,
+    /// True only for the owning session, never a direct subagent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_session: bool,
     /// Optional leased hand exposed as `tools.hand.*` inside the cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand: Option<HandTarget>,
@@ -144,6 +147,7 @@ mod tests {
         let without = ExecRequest {
             code: "return 1".to_owned(),
             cell_id: "c1".to_owned(),
+            root_session: false,
             hand: None,
         };
         let json = serde_json::to_string(&without).unwrap();
@@ -152,6 +156,7 @@ mod tests {
         let with = ExecRequest {
             code: "return 1".to_owned(),
             cell_id: "c1".to_owned(),
+            root_session: false,
             hand: Some(target.clone()),
         };
         let encoded = serde_json::to_string(&with).unwrap();

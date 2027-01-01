@@ -1,0 +1,2566 @@
+diff --git a/crates/centaur-api-server/src/api_clients.rs b/crates/centaur-api-server/src/api_clients.rs
+index 9185b239..19acbda6 100644
+--- a/crates/centaur-api-server/src/api_clients.rs
++++ b/crates/centaur-api-server/src/api_clients.rs
+@@ -57,6 +57,8 @@ pub(crate) struct ApiClientContext {
+     client_id: String,
+     /// The verified person this request acts for.
+     user: Option<DelegatedUser>,
++    /// Paired proof on a chat write. Never used for delegation or session ownership.
++    pub(crate) speaker: Option<(DelegatedUser, bool)>,
+ }
+ 
+ /// A person whose identity Cloudflare Access proved and Console knows.
+@@ -237,10 +239,13 @@ impl ApiClientContext {
+         only: Option<(Option<&str>, &str)>,
+     ) -> Result<Vec<ChannelPrincipal>, ApiError> {
+         let rows = centaur_console_db::api_client_channels(pool, self.id, only).await?;
+-        let slack = self.user().and_then(DelegatedUser::slack);
++        let slack = self
++            .user()
++            .or_else(|| self.speaker.as_ref().map(|(viewer, _)| viewer))
++            .and_then(DelegatedUser::slack);
+         Ok(rows
+             .into_iter()
+-            .filter(|row| admission.channel_allowed(&row.channel_id, slack))
++            .filter(|row| channel_row_allowed(admission, &row.channel_id, &row.team_id, slack))
+             .filter_map(|row| {
+                 let prefix = format!("slack:{}:{}:", row.team_id, row.channel_id);
+                 centaur_console_db::validate_thread_prefixes(std::slice::from_ref(&prefix)).ok()?;
+@@ -442,6 +447,7 @@ pub(crate) async fn refresh_api_client(
+         id: client.id,
+         client_id: caller.identity().to_owned(),
+         user: None,
++        speaker: None,
+     })
+ }
+ 
+@@ -814,6 +820,21 @@ impl IntoResponse for OAuthError {
+     }
+ }
+ 
++/// A person whose linked Slack workspace differs from the channel's workspace
++/// is refused even on an unlisted channel, so they never become a speaker or
++/// teammate there.
++fn channel_row_allowed(
++    admission: &SessionAdmission,
++    channel_id: &str,
++    row_team_id: &str,
++    slack: Option<(&str, &str)>,
++) -> bool {
++    if slack.is_some_and(|(team, _)| team != row_team_id) {
++        return false;
++    }
++    admission.channel_allowed(channel_id, slack)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -893,6 +914,7 @@ mod tests {
+             id: 1,
+             client_id: "acl_abc".to_owned(),
+             user: None,
++            speaker: None,
+         };
+         let owns = |key: &str| client.owns_thread_key(&ThreadKey::parse(key).unwrap());
+ 
+@@ -914,6 +936,7 @@ mod tests {
+             id: 1,
+             client_id: "acl_abc".to_owned(),
+             user: None,
++            speaker: None,
+         };
+         let state = AppState::unready(crate::ApiAuthConfig::testing("test-secret"));
+         let check = async |key: &str| {
+@@ -1056,6 +1079,53 @@ mod tests {
+         assert!(!secret_matches("", "acs_secret"));
+     }
+ 
++    #[test]
++    fn foreign_slack_workspace_is_refused_even_on_unlisted_channel() {
++        let policy =
++            json!({"C12345678": {"team_id": "T12345678", "allowed_user_ids": ["U12345678"]}})
++                .to_string();
++        let admission = SessionAdmission::from_settings(|name| {
++            (name == "API_RS_CHANNEL_USER_POLICY").then(|| policy.clone())
++        })
++        .unwrap();
++        assert!(!channel_row_allowed(
++            &admission,
++            "C87654321",
++            "T12345678",
++            Some(("T99999999", "U99999999"))
++        ));
++        assert!(channel_row_allowed(
++            &admission,
++            "C87654321",
++            "T12345678",
++            Some(("T12345678", "U23456789"))
++        ));
++        assert!(channel_row_allowed(
++            &admission,
++            "C87654321",
++            "T12345678",
++            None
++        ));
++        assert!(!channel_row_allowed(
++            &admission,
++            "C12345678",
++            "T12345678",
++            Some(("T99999999", "U12345678"))
++        ));
++        assert!(channel_row_allowed(
++            &admission,
++            "C12345678",
++            "T12345678",
++            Some(("T12345678", "U12345678"))
++        ));
++        assert!(!channel_row_allowed(
++            &admission,
++            "C12345678",
++            "T12345678",
++            None
++        ));
++    }
++
+     #[test]
+     fn granted_scopes_must_belong_to_the_client() {
+         let client = vec!["sessions:read".to_owned(), "sessions:write".to_owned()];
+diff --git a/crates/centaur-api-server/src/console/areas/automation.rs b/crates/centaur-api-server/src/console/areas/automation.rs
+index 31260f9d..75764a85 100644
+--- a/crates/centaur-api-server/src/console/areas/automation.rs
++++ b/crates/centaur-api-server/src/console/areas/automation.rs
+@@ -3031,6 +3031,7 @@ struct TurnAttestation<'a> {
+     execution_id: &'a str,
+     active: bool,
+     requester: Option<TurnRequester>,
++    speaker: Option<TurnRequester>,
+ }
+ 
+ #[derive(serde::Serialize)]
+@@ -3054,6 +3055,7 @@ struct PermissionsData<'a> {
+ async fn sandbox_permissions_show(
+     State(state): State<AppState>,
+     context: SandboxContext,
++    headers: axum::http::HeaderMap,
+ ) -> Result<Response, ApiError> {
+     let pool = pool(&state)?;
+     let permissions = match context.principal_id() {
+@@ -3079,10 +3081,18 @@ async fn sandbox_permissions_show(
+     let turn = if let (Some(thread_key), Some(execution_id)) =
+         (&claims.thread_key, &claims.execution_id)
+     {
++        let active = context.active_turn(&state).await;
++        // Direct subagents share the execution token. Only the executor's
++        // root session may use its live speaker. Older executors omit this.
++        let speaker = active
++            .as_ref()
++            .filter(|_| headers.get("x-centaur-root-cell").is_some_and(|h| h == "1"))
++            .and_then(|turn| turn.speaker.as_deref());
+         Some(TurnAttestation {
+             thread_key,
+             execution_id,
+-            active: context.turn_active(&state).await,
++            active: active.is_some(),
++            speaker: SandboxContext::attested_speaker(&pool, speaker).await?,
+             requester: context.attested_requester(&pool).await?,
+         })
+     } else {
+diff --git a/crates/centaur-api-server/src/console/guard.rs b/crates/centaur-api-server/src/console/guard.rs
+index 8df3d50d..da3ec7d7 100644
+--- a/crates/centaur-api-server/src/console/guard.rs
++++ b/crates/centaur-api-server/src/console/guard.rs
+@@ -280,7 +280,7 @@ async fn authorize_bearer(
+                 && caller.has_capability(required)
+                 && let Some(binding) = caller.sandbox()
+                 && binding.proxy.is_none()
+-                && !binding.turn_active(&guard.state).await
++                && binding.active_turn(&guard.state).await.is_none()
+             {
+                 record_outcome(caller.class().as_str(), "forbidden");
+                 return ConsoleError::new(StatusCode::FORBIDDEN, "Code Mode turn is not active")
+@@ -361,6 +361,20 @@ async fn authorize_bearer(
+                             record_outcome(caller.class().as_str(), "forbidden");
+                             return error.into_response();
+                         }
++                        // A room's bearer grants the channel. Its speaker must also
++                        // pass the channel-user rule before the write is admitted.
++                        if let Err(error) = crate::routes::verify_turn_speaker(
++                            &guard.state,
++                            &mut client,
++                            request.method(),
++                            &matched_route(&request),
++                            crate::routes::session_thread_key_from_request(&request),
++                            request.headers(),
++                        )
++                        .await
++                        {
++                            return error.into_response();
++                        }
+                         request.extensions_mut().insert(client);
+                     }
+                     Err(error) => {
+diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
+index 217baa7d..5abc13ef 100644
+--- a/crates/centaur-api-server/src/console/sandbox.rs
++++ b/crates/centaur-api-server/src/console/sandbox.rs
+@@ -214,6 +214,30 @@ impl SandboxBinding {
+         let Some(principal) = self.requester.as_ref() else {
+             return Ok(None);
+         };
++        Self::identity(pool, principal).await
++    }
++
++    pub(crate) async fn attested_speaker(
++        pool: &sqlx::PgPool,
++        speaker: Option<&str>,
++    ) -> Result<Option<TurnRequester>, ApiError> {
++        let Some(id) = speaker.and_then(|oid| decode_oid("prn", oid)) else {
++            return Ok(None);
++        };
++        let Some(principal) = find_principal(pool, id)
++            .await
++            .map_err(|error| ApiError::Internal(error.to_string()))?
++            .filter(|p| p.kind == "user")
++        else {
++            return Ok(None);
++        };
++        Self::identity(pool, &principal).await
++    }
++
++    async fn identity(
++        pool: &sqlx::PgPool,
++        principal: &Principal,
++    ) -> Result<Option<TurnRequester>, ApiError> {
+         let (slack_user_id, slack_team_id) = principal
+             .slack_identity(pool)
+             .await
+@@ -225,16 +249,19 @@ impl SandboxBinding {
+         }))
+     }
+ 
+-    pub(crate) async fn turn_active(&self, state: &crate::AppState) -> bool {
++    pub(crate) async fn active_turn(
++        &self,
++        state: &crate::AppState,
++    ) -> Option<centaur_session_runtime::brain::ThreadStatus> {
+         let (Some(runtime), Some(thread), Some(execution)) = (
+             state.session_runtime(),
+             &self.claims.thread_key,
+             &self.claims.execution_id,
+         ) else {
+-            return false;
++            return None;
+         };
+         runtime
+-            .brain_turn_active(thread, execution, &self.claims.sub)
++            .active_brain_turn(thread, execution, &self.claims.sub)
+             .await
+     }
+ 
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index 20404760..4d56db84 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -1537,7 +1537,7 @@ async fn sandbox_permissions_check_turn_claims_before_attesting() {
+     assert_eq!(status, StatusCode::OK);
+     assert_eq!(
+         body["data"]["turn"],
+-        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null})
++        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null, "speaker": null})
+     );
+ 
+     claims["requester"] = json!(subject_oid);
+@@ -1622,8 +1622,9 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     );
+     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+     let brain_url = format!("http://{}", listener.local_addr().unwrap());
+-    let (running, status_rx) =
+-        tokio::sync::watch::channel(json!({"running": execution, "queued": []}));
++    let (running, status_rx) = tokio::sync::watch::channel(
++        json!({"running": execution, "queued": [], "speaker":requester}),
++    );
+     let expected_thread = key.to_string();
+     let brain_app = Router::new().route(
+         "/v1/threads/{key}",
+@@ -1669,11 +1670,39 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     assert_eq!(
+         body["data"]["turn"],
+         json!({
+-            "thread_key": key, "execution_id": execution, "active": true,
++            "thread_key": key, "execution_id": execution, "active": true, "speaker":null,
+             "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T98765432"}
+         })
+     );
+ 
++    // A shared token never acquires a requester. Same signed token, fresh
++    // Brain snapshot each time, root cell only.
++    let mut shared = claims.clone();
++    shared.as_object_mut().unwrap().remove("requester");
++    let auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &shared));
++    let live = async || {
++        let response = send(
++            &app,
++            request(
++                Method::GET,
++                "/api/v1/sandbox/permissions",
++                &[("authorization", &auth), ("x-centaur-root-cell", "1")],
++                Body::empty(),
++            ),
++        )
++        .await;
++        assert_eq!(response.status(), StatusCode::OK);
++        json_body(response).await["data"]["turn"].clone()
++    };
++    let turn = live().await;
++    assert_eq!(turn["speaker"], body["data"]["turn"]["requester"]);
++    assert!(turn["requester"].is_null());
++    running.send_replace(json!({"running":"exe_other","speaker":requester}));
++    assert!(live().await["speaker"].is_null());
++    running.send_replace(json!({"running":execution}));
++    assert!(live().await["speaker"].is_null());
++    assert_eq!(live().await["active"], true);
++
+     check_brain_automation(&f, &app, &claims, &running).await;
+ 
+     let mut other = claims.clone();
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 5159cd99..c775c846 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -1100,7 +1100,7 @@ async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
+     // A caller can claim anything here. Only the opt-in counts.
+     let claim = |opts_in: bool| {
+         let mut body = execute();
+-        body["metadata"] = json!({"supports_user_input":opts_in,"question_asker":f.ada.principal,
++        body["metadata"] = json!({"supports_user_input":opts_in,"question_asker":f.ada.principal,"turn_speaker":f.ada.principal,
+             "user_id":f.ada.slack,"requester_principal_foreign_id":f.ada.principal,
+             "client_metadata":{"supports_user_input":true,"question_asker":f.ada.principal}});
+         body
+@@ -1111,15 +1111,40 @@ async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
+         let chat = format!("/api/session/api:{}:{kind}:{id}", f.machine.0);
+         let path = format!("{chat}/execute");
+         f.send(&chat, room, &[], Some(&create), OK).await;
+-        // Without the opt-in the pair keeps its older meaning, and so it does
+-        // outside the two kinds of chat that show questions.
+-        f.send(&path, room, &as_grace, Some(&claim(false)), FORBIDDEN)
+-            .await;
+         if kind == "case" {
+-            f.send(&path, room, &as_grace, Some(&claim(true)), FORBIDDEN)
+-                .await;
++            for asks in [true, false] {
++                f.send(&path, room, &as_grace, Some(&claim(asks)), FORBIDDEN)
++                    .await;
++            }
+             continue;
+         }
++        // Even without questions or accounts, both writes prove the speaker.
++        f.send(&path, room, &as_grace, Some(&claim(false)), OK)
++            .await;
++        let turn = f.last_brain_call("turns");
++        assert_eq!(turn["metadata"]["turn_speaker"], f.grace.principal);
++        assert_eq!(turn["supports_user_input"], false);
++        *f.status.lock().unwrap() = json!({"running":"exe_1"});
++        let messages = format!("{chat}/messages");
++        f.send(
++            &messages,
++            room,
++            &as_grace,
++            Some(&message(json!({"turn_speaker":f.ada.principal}))),
++            OK,
++        )
++        .await;
++        let steer = f.last_brain_call("turns");
++        assert_eq!(steer["steer"], true);
++        assert_eq!(steer["metadata"]["turn_speaker"], f.grace.principal);
++        assert!(
++            f.grants
++                .verify(steer["tool_token"].as_str().unwrap())
++                .unwrap()
++                .requester
++                .is_none()
++        );
++        *f.status.lock().unwrap() = json!({"running":null});
+         let unknown = proof(stranger.as_str());
+         for bad in [&unknown[..], &as_grace[..1], &as_grace[1..]] {
+             f.send(&path, room, bad, Some(&claim(true)), FORBIDDEN)
+@@ -1129,11 +1154,14 @@ async fn a_native_chat_asks_only_whoever_proved_they_started_the_turn() {
+         f.send(&path, room, &as_grace, Some(&claim(true)), OK).await;
+         let asked = f.last_brain_call("turns");
+         assert_eq!(asked["supports_user_input"], true);
++        assert_eq!(asked["metadata"]["turn_speaker"], f.grace.principal);
++        assert!(asked["metadata"].get("question_asker").is_none());
+         assert_eq!(asked["requester_user_id"], json!(f.grace.principal));
+         f.send(&path, room, &[], Some(&claim(true)), OK).await;
+         let unproved = f.last_brain_call("turns");
+         assert_eq!(unproved["supports_user_input"], false);
+         assert!(unproved["requester_user_id"].is_null());
++        assert!(unproved["metadata"].get("turn_speaker").is_none());
+         // Being asked adds nothing to what the turn may do.
+         let [with, without] = [&asked, &unproved].map(|turn| {
+             for field in [
+@@ -1561,6 +1589,152 @@ async fn published_reply_files_are_scoped_to_the_authorized_thread() {
+     f.send(&url, bot, &[], None, FORBIDDEN).await;
+ }
+ 
++#[tokio::test]
++async fn paired_slack_writes_check_the_speaker_without_delegating_credentials() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let policy =
++        json!({&f.channel:{"team_id":TEAM,"allowed_user_ids":[f.grace.slack]}}).to_string();
++    let f = f.with_admission(&[("API_RS_CHANNEL_USER_POLICY", &policy)]);
++    let bearer = format!("Bearer {}", f.client.1);
++    let [ada, grace] = [&f.ada, &f.grace].map(|p| f.issuer.token(&p.email));
++    let pair = |jwt| {
++        [
++            (ACCOUNT_AUTHORIZATION, bearer.as_str()),
++            (ACCOUNT_ASSERTION, jwt),
++        ]
++    };
++    let allowed = pair(grace.as_str());
++    let forged = json!({"turn_speaker":f.ada.principal,"slack_user_id":f.ada.slack,
++        "slack_team_id":TEAM,"requester_principal_foreign_id":f.ada.principal});
++    let mut start = execute();
++    start["metadata"] = forged.clone();
++    *f.status.lock().unwrap() = json!({"running":"exe_1"});
++    for (suffix, body) in [("/execute", start), ("/messages", message(forged))] {
++        let path = f.slack(suffix);
++        for invalid in [&pair(ada.as_str())[..], &allowed[..1], &allowed[1..], &[]] {
++            f.send(&path, &f.machine.1, invalid, Some(&body), FORBIDDEN)
++                .await;
++        }
++        f.send(&path, &f.machine.1, &allowed, Some(&body), OK).await;
++        let sent = f.last_brain_call("turns");
++        assert_eq!(sent["steer"] == true, suffix == "/messages");
++        assert_eq!(sent["metadata"]["turn_speaker"], f.grace.principal);
++        assert!(sent["metadata"]["account_approver"].is_null());
++        let grant = f
++            .grants
++            .verify(sent["tool_token"].as_str().unwrap())
++            .unwrap();
++        assert_eq!((&grant.sub, grant.requester), (&f.channel_principal, None));
++    }
++    // Question routes verify the same paired speaker on a listed channel.
++    *f.questions.lock().unwrap() = vec![json!({
++        "request_id": "q1",
++        "execution_id": "exe_1",
++        "requester_user_id": f.grace.slack,
++        "questions": [],
++        "status": "pending"
++    })];
++    let answer = json!({"execution_id":"exe_1","answers":{},"responder_user_id":f.grace.slack});
++    let list = f.slack("/user-input");
++    let one = f.slack("/user-input/q1");
++    for invalid in [&pair(ada.as_str())[..], &allowed[..1], &allowed[1..], &[]] {
++        f.send(&list, &f.machine.1, invalid, None, FORBIDDEN).await;
++        f.send(&one, &f.machine.1, invalid, None, FORBIDDEN).await;
++        f.send(&one, &f.machine.1, invalid, Some(&answer), FORBIDDEN)
++            .await;
++    }
++    let listed = f.send(&list, &f.machine.1, &allowed, None, OK).await;
++    assert_eq!(listed["requests"].as_array().unwrap().len(), 1);
++    f.send(&one, &f.machine.1, &allowed, None, OK).await;
++    f.send(&one, &f.machine.1, &allowed, Some(&answer), OK)
++        .await;
++
++    // This proof adds no machine read access.
++    f.send(
++        &f.slack("/transcript"),
++        &f.machine.1,
++        &allowed,
++        None,
++        FORBIDDEN,
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn foreign_workspace_paired_speaker_is_refused_on_unlisted_slack_channel() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let outsider_email = format!("outsider-{}@example.test", uuid::Uuid::new_v4());
++    let outsider_id: i64 = sqlx::query_scalar(
++        "INSERT INTO users(email,name,status,created_at,updated_at)
++         VALUES ($1,'Outsider','active',now(),now()) RETURNING id",
++    )
++    .bind(&outsider_email)
++    .fetch_one(&f.console)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO principals(kind,console_user_id,created_by_id,created_at,updated_at)
++         VALUES ('user',$1,$1,now(),now())",
++    )
++    .bind(outsider_id)
++    .execute(&f.console)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO user_identities(user_id,provider,team_id,subject,created_at,updated_at)
++         VALUES ($1,'slack','T99999999','U99999999',now(),now())",
++    )
++    .bind(outsider_id)
++    .execute(&f.console)
++    .await
++    .unwrap();
++
++    let bearer = format!("Bearer {}", f.client.1);
++    let outsider_jwt = f.issuer.token(&outsider_email);
++    let outsider = [
++        (ACCOUNT_AUTHORIZATION, bearer.as_str()),
++        (ACCOUNT_ASSERTION, outsider_jwt.as_str()),
++    ];
++    let answer = json!({"execution_id":"exe_1","answers":{}});
++    // Even on an unlisted channel, a user linked to another Slack workspace is refused.
++    f.send(
++        &f.slack("/execute"),
++        &f.machine.1,
++        &outsider,
++        Some(&execute()),
++        FORBIDDEN,
++    )
++    .await;
++    f.send(
++        &f.slack("/messages"),
++        &f.machine.1,
++        &outsider,
++        Some(&message(json!({}))),
++        FORBIDDEN,
++    )
++    .await;
++    f.send(
++        &f.slack("/user-input"),
++        &f.machine.1,
++        &outsider,
++        None,
++        FORBIDDEN,
++    )
++    .await;
++    f.send(
++        &f.slack("/user-input/q1"),
++        &f.machine.1,
++        &outsider,
++        Some(&answer),
++        FORBIDDEN,
++    )
++    .await;
++}
++
+ #[tokio::test]
+ async fn channel_policy_and_zdr_apply_to_api_clients() {
+     let Some(f) = Fixture::new().await else {
+@@ -2176,9 +2350,10 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+         &f.machine.1,
+         &other,
+         Some(&execute()),
+-        FORBIDDEN,
++        OK,
+     )
+     .await;
++    assert!(f.last_brain_call("turns")["metadata"]["account_approver"].is_null());
+     let response = f.send(&path, &f.machine.1, &headers, None, OK).await;
+     assert_eq!(response["viewer"], f.ada.principal);
+     let mut input = execute();
+@@ -2224,14 +2399,12 @@ async fn account_decisions_need_both_room_authority_and_verified_person() {
+     let steer = f.last_brain_call("turns");
+     assert_eq!(steer["steer"], true);
+     assert!(steer["metadata"].get("account_approver").is_none());
+-    f.send(
+-        &messages,
+-        &f.machine.1,
+-        &other,
+-        Some(&follow("other")),
+-        FORBIDDEN,
+-    )
+-    .await;
++    f.send(&messages, &f.machine.1, &other, Some(&follow("other")), OK)
++        .await;
++    assert_eq!(
++        f.last_brain_call("turns")["metadata"]["turn_speaker"],
++        f.grace.principal
++    );
+     f.send(
+         &messages,
+         &f.machine.1,
+@@ -2477,7 +2650,7 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
+     let ingress = "test-slackbot-key";
+     let who = |person: &Person| {
+         json!({"slack_user_id":person.slack,"slack_team_id":TEAM,"slack_home_team_id":TEAM,
+-            "supports_account_approval":true})
++            "user_id":person.slack,"supports_user_input":true,"supports_account_approval":true})
+     };
+     let turn = async |metadata: Value| {
+         let mut body = execute();
+@@ -2488,6 +2661,27 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
+     };
+     let bound = turn(who(&f.ada)).await;
+     assert_eq!(bound["principal"], f.ada.principal);
++    let sent = f.last_brain_call("turns");
++    assert_eq!(sent["metadata"]["turn_speaker"], f.ada.principal);
++    assert_eq!(sent["requester_user_id"], f.ada.slack);
++    assert_eq!(
++        f.grants
++            .verify(sent["tool_token"].as_str().unwrap())
++            .unwrap()
++            .requester
++            .as_deref(),
++        Some(f.ada.principal.as_str())
++    );
++    turn(json!({"user_id":"UALERT","turn_speaker":f.ada.principal,"slackbot_human":true})).await;
++    let alert = f.last_brain_call("turns");
++    assert!(alert["metadata"]["turn_speaker"].is_null());
++    assert!(
++        f.grants
++            .verify(alert["tool_token"].as_str().unwrap())
++            .unwrap()
++            .requester
++            .is_none()
++    );
+     // Her connected Slack account is not offered here.
+     assert_eq!(bound["accounts"], json!([gmail]));
+     assert!(turn(who(&f.grace)).await.is_null());
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 2de863d9..3e7fbf09 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -1640,7 +1640,9 @@ mod tests {
+         let one = request.clone();
+         let many = json!({"requests": [request]});
+         let answer = json!({"execution_id": "exe", "responder_user_id": "U1", "answers": {"x": {"answers": ["yes"]}}});
+-        let expected_answer = answer.clone();
++        // Slack proved who answered.
++        let mut expected_answer = answer.clone();
++        expected_answer["verified_responder"] = json!(true);
+         let resolved = {
+             let mut q = request.clone();
+             q["status"] = json!("resolved");
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 4c48a677..a52d9c7b 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -1169,6 +1169,50 @@ async fn get_session_context(
+     }))
+ }
+ 
++fn has_pair(headers: &HeaderMap) -> bool {
++    headers.contains_key("x-centaur-account-authorization")
++        || headers.contains_key("x-centaur-account-assertion")
++}
++
++/// Verify once, before channel admission. Keep the machine as the session
++/// client, even for a person who has personal accounts enrolled.
++pub(crate) async fn verify_turn_speaker(
++    state: &AppState,
++    client: &mut ApiClientContext,
++    method: &Method,
++    route: &str,
++    key: Option<ThreadKey>,
++    headers: &HeaderMap,
++) -> Result<(), ApiError> {
++    let write = method == Method::POST
++        && matches!(
++            route,
++            "/api/session/{thread_key}/messages" | "/api/session/{thread_key}/execute"
++        );
++    let question = matches!(
++        (method, route),
++        (&Method::GET, "/api/session/{thread_key}/user-input")
++            | (
++                &Method::GET | &Method::POST,
++                "/api/session/{thread_key}/user-input/{request_id}"
++            )
++    );
++    if (write || question)
++        && has_pair(headers)
++        && let Some(key) = key
++        && (is_native_chat(&key) || key.as_str().starts_with("slack:"))
++    {
++        let (viewer, enrolled) = paired_viewer(state, client, headers, method.clone()).await?;
++        let approves = write
++            && enrolled
++            && key
++                .as_str()
++                .starts_with(&format!("{}s:", client.thread_key_prefix()));
++        client.speaker = Some((viewer, approves));
++    }
++    Ok(())
++}
++
+ async fn append_messages(
+     State(state): State<AppState>,
+     Extension(caller): Extension<AuthenticatedCaller>,
+@@ -1194,6 +1238,11 @@ async fn append_messages(
+             message.metadata = client.metadata(channel.as_deref(), Some(message.metadata.take()));
+         } else {
+             sanitize_requester_metadata(caller.class(), &mut message.metadata);
++            if is_slackbot(&caller, &thread_key)
++                && metadata_str(Some(&message.metadata), "slack_user_id").is_some()
++            {
++                message.metadata["slackbot_human"] = json!(true);
++            }
+             if caller.class() == CallerClass::ApiClient
+                 && let Some(fields) = message.metadata.as_object_mut()
+             {
+@@ -1202,24 +1251,32 @@ async fn append_messages(
+         }
+     }
+     // Prove the person exactly as /execute does, so they can steer their own turn.
+-    let person = if headers.contains_key("x-centaur-account-authorization")
+-        || headers.contains_key("x-centaur-account-assertion")
+-    {
+-        let (viewer, _) = account_viewer(
+-            &state,
+-            api_client.as_deref(),
+-            &thread_key,
+-            &headers,
+-            Method::POST,
+-        )
+-        .await?;
+-        Some(viewer.principal)
+-    } else {
+-        None
+-    };
++    let case_owner;
++    let proof =
++        if let Some((viewer, approves)) = api_client.as_deref().and_then(|c| c.speaker.as_ref()) {
++            Some(centaur_session_runtime::SteerProof {
++                speaker: Some(&viewer.principal),
++                account_approver: approves.then_some(viewer.principal.as_str()),
++            })
++        } else if has_pair(&headers) {
++            (case_owner, _) = account_viewer(
++                &state,
++                api_client.as_deref(),
++                &thread_key,
++                &headers,
++                Method::POST,
++            )
++            .await?;
++            Some(centaur_session_runtime::SteerProof {
++                speaker: None,
++                account_approver: Some(&case_owner.principal),
++            })
++        } else {
++            None
++        };
+     let outcome = state
+         .runtime()?
+-        .append_messages_with_steering(&thread_key, &request.messages, person.as_deref())
++        .append_messages_with_steering(&thread_key, &request.messages, proof)
+         .await?;
+     Ok(Json(AppendMessagesResponse {
+         ok: true,
+@@ -1292,24 +1349,20 @@ async fn execute_session(
+     if let Some(client) = api_client.as_deref() {
+         metadata = Some(client.metadata(channel.as_deref(), metadata));
+     }
+-    if headers.contains_key("x-centaur-account-authorization")
+-        || headers.contains_key("x-centaur-account-assertion")
+-    {
+-        // A chat whose client shows questions may ask anyone the pair proves.
+-        // Accounts still need an enrolled person in a shared chat.
+-        let asks = api_client.as_deref().filter(|_| {
+-            is_native_chat(&thread_key)
+-                && metadata
+-                    .as_ref()
+-                    .is_some_and(|fields| fields["client_metadata"]["supports_user_input"] == true)
+-        });
+-        let (viewer, approves) = if let Some(client) = asks {
+-            let (viewer, enrolled) = paired_viewer(&state, client, &headers, Method::POST).await?;
+-            let shared = format!("{}s:", client.thread_key_prefix());
+-            (viewer, enrolled && thread_key.as_str().starts_with(&shared))
++    if has_pair(&headers) {
++        let speaker = api_client.as_deref().and_then(|c| c.speaker.as_ref());
++        let (viewer, approves) = if let Some(proof) = speaker {
++            proof.clone()
+         } else {
+-            let client = api_client.as_deref();
+-            account_viewer(&state, client, &thread_key, &headers, Method::POST).await?
++            // Case rooms keep their existing account approval rules.
++            account_viewer(
++                &state,
++                api_client.as_deref(),
++                &thread_key,
++                &headers,
++                Method::POST,
++            )
++            .await?
+         };
+         let accounts = if approves {
+             current_account_grants(&state, &viewer.principal).await?
+@@ -1319,11 +1372,13 @@ async fn execute_session(
+         let fields = metadata
+             .as_mut()
+             .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?;
+-        // Keep the asker and the approver separate from requester_principal_foreign_id.
+-        // The latter would grant an entire shared turn access to personal credentials.
+-        if asks.is_some() {
+-            fields["supports_user_input"] = json!(true);
+-            fields["question_asker"] = json!(viewer.principal);
++        // Never set requester_principal_foreign_id or Slack requester fields
++        // for a paired speaker. They would give the room personal credentials.
++        if speaker.is_some() {
++            fields["turn_speaker"] = json!(viewer.principal);
++            if fields["client_metadata"]["supports_user_input"] == true {
++                fields["supports_user_input"] = json!(true);
++            }
+         }
+         if !accounts.is_empty() {
+             fields["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
+@@ -1332,6 +1387,12 @@ async fn execute_session(
+     SessionTarget::from_thread_key(&thread_key)
+         .admit(&state, &caller, &thread_key, metadata.as_ref())
+         .await?;
++    if is_slackbot(&caller, &thread_key)
++        && let Some(fields) = &mut metadata
++        && metadata_str(Some(fields), "slack_user_id").is_some()
++    {
++        fields["slackbot_human"] = json!(true);
++    }
+     if is_slackbot(&caller, &thread_key)
+         && let Some(fields) = &mut metadata
+         && fields["supports_account_approval"] == true
+@@ -1568,6 +1629,8 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value)
+         fields.remove("api_client_id");
+         fields.remove("account_approver");
+         fields.remove("question_asker");
++        fields.remove("turn_speaker");
++        fields.remove("slackbot_human");
+         if caller_class != CallerClass::Console {
+             fields.remove("requester_principal_foreign_id");
+         }
+@@ -1870,14 +1933,17 @@ async fn question_viewer(
+     if channel.is_none() && !native {
+         return Ok(client.user().cloned());
+     }
+-    let paired = headers.contains_key("x-centaur-account-authorization")
+-        || headers.contains_key("x-centaur-account-assertion");
++    let paired = has_pair(headers);
+     if let Some(user) = client.user()
+         && !paired
+     {
+         return Ok(Some(user.clone()));
+     }
+-    let (mut viewer, _) = paired_viewer(state, client, headers, method).await?;
++    let mut viewer = if let Some((viewer, _)) = client.speaker.as_ref() {
++        viewer.clone()
++    } else {
++        paired_viewer(state, client, headers, method).await?.0
++    };
+     if let Some(channel) = channel {
+         viewer.find_slack_in(channel).await;
+     }
+@@ -1996,6 +2062,7 @@ async fn answer_user_input(
+     .await?;
+     let runtime = state.runtime()?;
+     // A verified person answers as themselves, whatever the body says.
++    let verified_responder = viewer.is_some() || is_slackbot(&caller, &thread_key);
+     let (responder, fields) = match (&viewer, api_client.as_deref()) {
+         (Some(user), Some(client)) => {
+             let asked = runtime
+@@ -2046,6 +2113,7 @@ async fn answer_user_input(
+             Responder {
+                 user_id: &responder,
+                 teammate: fields.as_ref(),
++                verified: verified_responder,
+             },
+             &request.answers,
+         )
+diff --git a/crates/centaur-brain/src/admission.rs b/crates/centaur-brain/src/admission.rs
+index e18b14cb..51e9e9d7 100644
+--- a/crates/centaur-brain/src/admission.rs
++++ b/crates/centaur-brain/src/admission.rs
+@@ -158,11 +158,14 @@ pub(crate) fn within_policy(new: &ToolPolicy, ceiling: &ToolPolicy) -> bool {
+ 
+ /// The token fields of a running turn that `fresh` may replace: those the turn
+ /// already has, for the same identity, with no tool it could not already call.
+-/// With `give_up_access`, its tool token becomes one that names nobody.
++/// With `give_up_access`, its tool token becomes one that names nobody, and
++/// `clear_speaker` clears `speaker` in the same write without ever restoring
++/// one that is already gone.
+ pub(crate) fn renewed_tokens(
+     metadata: &Value,
+     fresh: &RefreshedTokens,
+     give_up_access: bool,
++    clear_speaker: bool,
+ ) -> Map<String, Value> {
+     let mut renewed = Map::new();
+     let held = |key: &str| decode_jwt_claims(metadata[key]["token"].as_str()?).ok();
+@@ -187,9 +190,12 @@ pub(crate) fn renewed_tokens(
+         if !room_only(tool) || !within_policy(&tool.tools, &old.tools) {
+             return renewed;
+         }
+-        // Writing merges, so a field that must go is named.
++        // Writing merges, so fields that must go are named.
+         token["requester"] = Value::Null;
+         renewed.insert("tool_token".into(), token.clone());
++        if clear_speaker {
++            renewed.insert("speaker".into(), Value::Null);
++        }
+     }
+     let bot = fresh.bot_tool_token.as_ref();
+     let hands = fresh.hands_token.as_ref();
+@@ -226,18 +232,63 @@ pub(crate) async fn renew(
+     execution: &str,
+     fresh: &RefreshedTokens,
+     give_up_access: bool,
++    clear_speaker: bool,
+ ) -> Result<bool, String> {
+     let Some(turn) = running_turn(log, execution).await? else {
+         return Ok(false);
+     };
+     let metadata = serde_json::from_str(turn.metadata.get()).map_err(|e| e.to_string())?;
+-    let renewed = renewed_tokens(&metadata, fresh, give_up_access);
++    let renewed = renewed_tokens(&metadata, fresh, give_up_access, clear_speaker);
+     if renewed.is_empty() {
+         return Ok(false);
+     }
+     write_tokens(log, execution, &metadata, renewed).await
+ }
+ 
++/// Merge `fields` into a running turn's metadata. When `held_token` is given,
++/// the update runs only while `tool_token.token` still matches it, so a
++/// person's access never comes back once the turn gave it up.
++pub(crate) async fn merge_running_metadata(
++    log: &ThreadLog,
++    execution: &str,
++    fields: Value,
++    held_token: Option<&str>,
++) -> Result<bool, String> {
++    let patch = fields.to_string();
++    let update = match held_token {
++        Some(held) => SqlStatement {
++            sql: log.host().dialect().pick(&[
++                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
++                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
++                 AND COALESCE(json_extract(metadata, '$.tool_token.token'), '') = ?4 \
++                 RETURNING request_id",
++                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
++                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
++                 AND COALESCE(metadata::jsonb #>> '{tool_token,token}', '') = $4::text \
++                 RETURNING request_id",
++            ]),
++            params: vec![log.scope(), execution, &patch, held],
++        },
++        None => SqlStatement {
++            sql: log.host().dialect().pick(&[
++                "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
++                 WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
++                 RETURNING request_id",
++                "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
++                 WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
++                 RETURNING request_id",
++            ]),
++            params: vec![log.scope(), execution, &patch],
++        },
++    };
++    let rows = log
++        .host()
++        .run(SqlAccess::Write, "update running turn metadata", &[update])
++        .await
++        .map_err(|e| e.to_string())?;
++    Ok(rows.first().is_some_and(|rows| !rows.is_empty()))
++}
++
+ /// Write `tokens` over a running turn's own, unless its tool token changed after
+ /// `read` did. So a person's access never comes back once the turn gave it up.
+ /// The write merges, because the turn's other metadata can change meanwhile.
+@@ -248,26 +299,7 @@ pub(crate) async fn write_tokens(
+     tokens: Map<String, Value>,
+ ) -> Result<bool, String> {
+     let held = read["tool_token"]["token"].as_str().unwrap_or_default();
+-    let tokens = Value::Object(tokens).to_string();
+-    let update = SqlStatement {
+-        sql: log.host().dialect().pick(&[
+-            "UPDATE log_turns SET metadata = json_patch(metadata, ?3) \
+-             WHERE scope = ?1 AND request_id = ?2 AND status = 'running' AND cancel_requested = 0 \
+-             AND COALESCE(json_extract(metadata, '$.tool_token.token'), '') = ?4 \
+-             RETURNING request_id",
+-            "UPDATE log_turns SET metadata = (metadata::jsonb || $3::text::jsonb)::text \
+-             WHERE scope = $1::text AND request_id = $2::text AND status = 'running' AND cancel_requested = 0 \
+-             AND COALESCE(metadata::jsonb #>> '{tool_token,token}', '') = $4::text \
+-             RETURNING request_id",
+-        ]),
+-        params: vec![log.scope(), execution, &tokens, held],
+-    };
+-    let rows = log
+-        .host()
+-        .run(SqlAccess::Write, "write running turn tokens", &[update])
+-        .await
+-        .map_err(|e| e.to_string())?;
+-    Ok(rows.first().is_some_and(|rows| !rows.is_empty()))
++    merge_running_metadata(log, execution, Value::Object(tokens), Some(held)).await
+ }
+ 
+ #[cfg(test)]
+@@ -665,10 +697,13 @@ mod tests {
+             ];
+             for change in wrong {
+                 let token = fresh(&turn_token(key, change));
+-                assert_eq!(renew(&log, "exe", &token, true).await, Ok(false));
++                assert_eq!(renew(&log, "exe", &token, true, true).await, Ok(false));
+             }
+             // A renewal never gives up access by itself.
+-            assert_eq!(renew(&log, "exe", &fresh(&room), false).await, Ok(false));
++            assert_eq!(
++                renew(&log, "exe", &fresh(&room), false, false).await,
++                Ok(false)
++            );
+             assert_eq!(
+                 running(&log).await.token.unwrap().requester.as_deref(),
+                 Some("prn_ada")
+@@ -692,10 +727,10 @@ mod tests {
+                 })["token"]
+             );
+             assert_eq!(
+-                renew(&log, "exe", &later(&named, 60), false).await,
++                renew(&log, "exe", &later(&named, 60), false, false).await,
+                 Ok(true)
+             );
+-            let give_up = renewed_tokens(&before, &fresh(&room), true);
++            let give_up = renewed_tokens(&before, &fresh(&room), true, true);
+             assert_eq!(give_up["tool_token"]["requester"], Value::Null);
+             assert_eq!(write_tokens(&log, "exe", &before, give_up).await, Ok(false));
+             assert_eq!(
+@@ -709,24 +744,24 @@ mod tests {
+             });
+             let read_before = read().await;
+             assert_eq!(
+-                renew(&log, "exe", &fresh(&slack_only), true).await,
++                renew(&log, "exe", &fresh(&slack_only), true, true).await,
+                 Ok(true)
+             );
+-            let renewal = renewed_tokens(&read_before, &later(&named, 120), false);
++            let renewal = renewed_tokens(&read_before, &later(&named, 120), false, false);
+             assert!(!renewal.is_empty());
+             assert_eq!(
+                 write_tokens(&log, "exe", &read_before, renewal).await,
+                 Ok(false)
+             );
+             assert_eq!(
+-                renew(&log, "exe", &later(&named, 120), false).await,
++                renew(&log, "exe", &later(&named, 120), false, false).await,
+                 Ok(false)
+             );
+ 
+             // From here on, everyone's room token renews the turn, Ada's included.
+             let mut hers = later(&named, 120);
+             hers.room_tool_token = later(&slack_only, 60).room_tool_token;
+-            assert_eq!(renew(&log, "exe", &hers, false).await, Ok(true));
++            assert_eq!(renew(&log, "exe", &hers, false, false).await, Ok(true));
+             let after = running(&log).await;
+             let claims = decode_jwt_claims(&after.token.unwrap().token).unwrap();
+             assert!(room_only(&claims) && claims.private_hosts == Some(vec![]));
+@@ -741,7 +776,7 @@ mod tests {
+                 .await
+                 .unwrap();
+             assert_eq!(
+-                renew(&log, "exe", &later(&slack_only, 600), false).await,
++                renew(&log, "exe", &later(&slack_only, 600), false, false).await,
+                 Ok(false)
+             );
+         });
+diff --git a/crates/centaur-brain/src/codemode.rs b/crates/centaur-brain/src/codemode.rs
+index b9506649..1c0d25db 100644
+--- a/crates/centaur-brain/src/codemode.rs
++++ b/crates/centaur-brain/src/codemode.rs
+@@ -317,6 +317,7 @@ impl CodeMode {
+                 preview_images: false,
+                 preview_max_data_url_bytes: None,
+                 root_session: None,
++                reply_files: false,
+                 thread_key: thread_key.to_owned(),
+                 log: Arc::clone(log),
+                 hands: hands.clone(),
+@@ -518,6 +519,7 @@ impl CodeMode {
+                 let body = ExecRequest {
+                     code,
+                     cell_id: call_id.to_owned(),
++                    root_session: turn.root_session,
+                     hand,
+                 };
+                 let requested = attach.as_ref().map(Vec::len);
+@@ -654,6 +656,7 @@ pub struct CentaurTool {
+     preview_images: bool,
+     preview_max_data_url_bytes: Option<usize>,
+     root_session: Option<String>,
++    reply_files: bool,
+     thread_key: String,
+     log: Arc<dyn Turns>,
+     hands: Option<Arc<crate::hands::ThreadHands>>,
+@@ -721,6 +724,7 @@ fn parse_execute_credentials(args: &Value) -> Result<ExecuteCredentials, serde_j
+ #[derive(Clone, Debug)]
+ pub struct Turn {
+     pub thread_key: String,
++    pub root_session: bool,
+     pub request_id: String,
+     pub token: Option<TurnToken>,
+     pub bot_token: Option<TurnToken>,
+@@ -731,6 +735,7 @@ pub struct Turn {
+ /// The thread's running turn, as a tool call sees it.
+ #[derive(Clone, Debug)]
+ pub struct Running {
++    pub speaker: Option<String>,
+     pub account_approver: Option<Value>,
+     pub cancel_requested: bool,
+     pub caller: Option<centaur_session_core::TurnCaller>,
+@@ -862,6 +867,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+         Box::pin(async move {
+             #[derive(Default, Deserialize)]
+             struct Metadata {
++                speaker: Option<String>,
+                 account_approver: Option<serde_json::Value>,
+                 caller: Option<centaur_session_core::TurnCaller>,
+                 #[serde(default)]
+@@ -882,6 +888,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
+             let metadata =
+                 serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
+             Ok(Some(Running {
++                speaker: metadata.speaker,
+                 account_approver: metadata.account_approver,
+                 cancel_requested: record.cancel_requested,
+                 request_id: record.request_id,
+@@ -907,7 +914,8 @@ impl CentaurTool {
+             self.images = generated_images;
+             self.preview_images = preview_images;
+             self.preview_max_data_url_bytes = preview_max_data_url_bytes;
+-            self.root_session = files.then(|| session.to_owned());
++            self.root_session = Some(session.to_owned());
++            self.reply_files = files;
+             crate::images::extend(
+                 &mut self.spec,
+                 generated_images,
+@@ -974,6 +982,7 @@ impl Tool for CentaurTool {
+                 .as_deref()
+                 .and_then(|tracer| tracer.traceparent(&running.request_id));
+             let turn = Turn {
++                root_session: self.root_session.as_deref() == Some(context.session_id()),
+                 thread_key: self.thread_key.clone(),
+                 request_id: running.request_id,
+                 token: running.token,
+@@ -991,7 +1000,8 @@ impl Tool for CentaurTool {
+                 }
+             };
+             if args.get("attach").is_some()
+-                && (self.root_session.as_deref() != Some(context.session_id())
++                && (!self.reply_files
++                    || !turn.root_session
+                     || self.code_mode.reply_pool.is_none()
+                     || running.cancel_requested
+                     || turn.token.as_ref().is_none_or(|t| t.as_of.is_some()))
+@@ -1161,6 +1171,7 @@ pub(crate) mod tests {
+             }
+         }
+         let turns: Arc<dyn Turns> = Arc::new(PrivateHistoryTurns(Running {
++            speaker: None,
+             account_approver: None,
+             cancel_requested: false,
+             caller: None,
+@@ -1293,6 +1304,7 @@ pub(crate) mod tests {
+     /// A turn of `thread-1`, with a token when given one.
+     fn turn(token: Option<(&str, i64)>) -> Turn {
+         Turn {
++            root_session: false,
+             thread_key: "thread-1".into(),
+             request_id: "exe_1".into(),
+             token: token.map(|(token, expires_at)| TurnToken {
+@@ -1386,6 +1398,7 @@ pub(crate) mod tests {
+         async fn exec(State(state): State<Executor>, Json(body): Json<Value>) -> Json<Value> {
+             let field = |name: &str| body[name].as_str().unwrap().to_owned();
+             let session = field("code");
++            assert_ne!(body["root_session"], true);
+             {
+                 let mut active = state.active.lock().unwrap();
+                 assert!(!active.contains(&session), "one session ran two cells");
+@@ -1412,6 +1425,7 @@ pub(crate) mod tests {
+         tokio::spawn(async move { axum::serve(listener, router).await });
+ 
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            speaker: None,
+             account_approver: None,
+             cancel_requested: false,
+             caller: None,
+@@ -1765,6 +1779,7 @@ pub(crate) mod tests {
+         .await;
+         let code_mode = code_mode(&server);
+         let running: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            speaker: None,
+             account_approver: None,
+             cancel_requested: false,
+             caller: None,
+@@ -1836,6 +1851,7 @@ pub(crate) mod tests {
+         for turns in [
+             Fixed(None),
+             Fixed(Some(Running {
++                speaker: None,
+                 account_approver: None,
+                 cancel_requested: false,
+                 caller: None,
+@@ -1932,6 +1948,7 @@ pub(crate) mod tests {
+             Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
+         );
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            speaker: None,
+             account_approver: None,
+             cancel_requested: false,
+             caller: None,
+@@ -2122,6 +2139,7 @@ pub(crate) mod tests {
+         .await;
+         let cm = code_mode(&server);
+         let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
++            speaker: None,
+             account_approver: None,
+             cancel_requested: false,
+             caller: None,
+diff --git a/crates/centaur-brain/src/images.rs b/crates/centaur-brain/src/images.rs
+index decfc509..bae36fa9 100644
+--- a/crates/centaur-brain/src/images.rs
++++ b/crates/centaur-brain/src/images.rs
+@@ -535,6 +535,7 @@ mod tests {
+         };
+         let turns = |token| {
+             Arc::new(Fixed(Some(Running {
++                speaker: None,
+                 account_approver: None,
+                 cancel_requested: false,
+                 caller: None,
+diff --git a/crates/centaur-brain/src/server.rs b/crates/centaur-brain/src/server.rs
+index e110f1fd..e4c98bc0 100644
+--- a/crates/centaur-brain/src/server.rs
++++ b/crates/centaur-brain/src/server.rs
+@@ -767,6 +767,7 @@ async fn answer_question(
+             execution_id: answer.execution_id,
+             responder_user_id: answer.responder_user_id,
+             teammate: answer.teammate,
++            verified_responder: answer.verified_responder,
+             answers: answer.answers,
+             refreshed_tokens,
+         })),
+@@ -782,6 +783,9 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
+     match ask(&state, |reply| Command::Status { thread, reply }).await {
+         Some(Ok(status)) => {
+             let mut body = json!({"running": status.running, "queued": status.queued});
++            if let Some(speaker) = status.speaker {
++                body["speaker"] = json!(speaker);
++            }
+             if status.started_by_api_client {
+                 body["started_by_api_client"] = json!(true);
+             }
+@@ -1680,6 +1684,7 @@ pub(crate) mod tests {
+                 json!({
+                     "request_id": id, "steer": steer, "tool_token": token,
+                     "requester": "prn_ada",
++                    "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada")},
+                     "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
+                 })
+             };
+@@ -1702,8 +1707,8 @@ pub(crate) mod tests {
+                 outcome
+             } else {
+                 let release = async {
+-                    let queued = async || -> bool {
+-                        let status: Value = brain
++                    let status = async || -> Value {
++                        brain
+                             .client
+                             .get(format!("{}/v1/threads/{thread}", brain.url))
+                             .header(AUTHORIZATION, brain.auth_header(thread))
+@@ -1712,10 +1717,18 @@ pub(crate) mod tests {
+                             .unwrap()
+                             .json()
+                             .await
+-                            .unwrap();
+-                        status["queued"] == json!([steer_id])
++                            .unwrap()
+                     };
+-                    while !queued().await {
++                    while status().await["queued"] != json!([steer_id]) {
++                        tokio::time::sleep(Duration::from_millis(20)).await;
++                    }
++                    gate.add_permits(1);
++                    loop {
++                        let state = status().await;
++                        if state["running"] == steer_id {
++                            assert_eq!(state["speaker"], "prn_ada");
++                            break;
++                        }
+                         tokio::time::sleep(Duration::from_millis(20)).await;
+                     }
+                     gate.add_permits(10);
+@@ -3319,6 +3332,179 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn live_speaker_survives_only_its_own_proved_steers() {
++        for other in [Some("prn_grace"), None] {
++            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++            let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
++            let thread = "api:acl_a:s:room";
++            let submit = async |id: &str, speaker: Option<&str>| {
++                let grant = TurnGrant {
++                    principal: "prn_room".into(),
++                    fallback_principal: None,
++                    requester: None,
++                    thread_key: thread.into(),
++                    execution_id: id.into(),
++                    tools: ToolPolicy::default(),
++                    as_of: None,
++                };
++                let token = brain
++                    .signer
++                    .sign_with_private_hosts(&grant, Some(vec![]), now())
++                    .unwrap()
++                    .0;
++                brain.submit_body(thread,json!({"request_id":id,"steer":id!="exe_1","tool_token":token,
++                    "metadata":{"api_client_id":"acl_a","turn_speaker":speaker},
++                    "input_line":{"type":"user","message":{"content":[{"type":"text","text":id}]}}})).await
++            };
++            let speaker = async || {
++                let status: Value = brain
++                    .client
++                    .get(format!("{}/v1/threads/{thread}", brain.url))
++                    .header(AUTHORIZATION, brain.auth_header(thread))
++                    .send()
++                    .await
++                    .unwrap()
++                    .json()
++                    .await
++                    .unwrap();
++                assert_eq!(status["running"], "exe_1");
++                status["speaker"].clone()
++            };
++            assert_eq!(submit("exe_1", Some("prn_ada")).await.0, 200);
++            tokio::time::timeout(Duration::from_secs(30), async {
++                while bodies.lock().unwrap().is_empty() {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++            })
++            .await
++            .unwrap();
++            assert_eq!(speaker().await, "prn_ada");
++            for (id, from, expected) in [
++                ("exe_2", Some("prn_ada"), json!("prn_ada")),
++                ("exe_3", other, Value::Null),
++                ("exe_4", Some("prn_ada"), Value::Null),
++            ] {
++                let (status, body) = submit(id, from).await;
++                assert_eq!((status, &body["steered"]), (200, &json!(true)));
++                assert_eq!(speaker().await, expected);
++            }
++            gate.add_permits(10);
++        }
++    }
++
++    /// Ada starts a Slack turn and steers it from Magnify. The turn gives up
++    /// her Slack requester access, keeps her speaker in the same write, clears
++    /// it when Ben joins, and never restores it once gone.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn same_person_steering_slack_turn_from_magnify_drops_access_but_keeps_speaker() {
++        let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
++        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
++        let cell = {
++            let gate = gate.clone();
++            move |headers: axum::http::HeaderMap| {
++                let (gate, called) = (gate.clone(), called.clone());
++                async move {
++                    let token = headers[AUTHORIZATION].to_str().unwrap();
++                    let token = token.strip_prefix("Bearer ").unwrap();
++                    called
++                        .send(crate::user_input::decode_jwt_claims(token))
++                        .unwrap();
++                    gate.acquire().await.unwrap().forget();
++                    Json(json!({"ok":true,"result":1,"logs":[],
++                        "trace_scope":"private","personal_access":false}))
++                }
++            }
++        };
++        let router = axum::Router::new().route("/v1/exec", axum::routing::post(cell));
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let executor = format!("http://{}/", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, router).await });
++        let (model, _) = model_server(None).await;
++        let brain = brain_with(&model, &executor, None).await;
++        let thread = "slack:T1:C1:8";
++        let sign = |id: &str, requester: Option<&str>, issued: i64| {
++            let grant = TurnGrant {
++                principal: "prn_channel".into(),
++                fallback_principal: None,
++                requester: requester.map(str::to_owned),
++                thread_key: thread.into(),
++                execution_id: id.into(),
++                tools: ToolPolicy::default(),
++                as_of: None,
++            };
++            let hosts = requester.map(|_| "gmail.googleapis.com".to_owned());
++            let hosts = Some(hosts.into_iter().collect());
++            brain
++                .signer
++                .sign_with_private_hosts(&grant, hosts, issued)
++                .unwrap()
++                .0
++        };
++        let speaker = async || {
++            let status: Value = brain
++                .client
++                .get(format!("{}/v1/threads/{thread}", brain.url))
++                .header(AUTHORIZATION, brain.auth_header(thread))
++                .send()
++                .await
++                .unwrap()
++                .json()
++                .await
++                .unwrap();
++            assert_eq!(status["running"], "exe_1");
++            status["speaker"].clone()
++        };
++        let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
++        let start = json!({"request_id":"exe_1","requester":"prn_ada","input_line":input,
++            "tool_token":sign("exe_1", Some("prn_ada"), now()),
++            "metadata":{"slack_team_id":"T1","slack_user_id":"U1","turn_speaker":"prn_ada"}});
++        assert_eq!(brain.submit_body(thread, start).await.0, 200);
++        let first = tokio::time::timeout(Duration::from_secs(30), calls.recv())
++            .await
++            .expect("first cell runs")
++            .unwrap()
++            .unwrap();
++        assert_eq!(first.requester.as_deref(), Some("prn_ada"));
++        assert_eq!(speaker().await, "prn_ada");
++
++        let magnify_steer = |id: &str, who: &str, offset: i64| {
++            let room = sign("exe_1", None, now() + offset);
++            json!({"request_id":id,"steer":true,"input_line":input,
++                "tool_token":sign(id, None, now() + offset),
++                "metadata":{"api_client_id":"acl_a","turn_speaker":who,"teammate":true,
++                    "running_turn_tokens":{"execution_id":"exe_1","tool_token":room}}})
++        };
++        // Ada steers from Magnify: personal requester drops, speaker stays Ada.
++        let (status, body) = brain
++            .submit_body(thread, magnify_steer("exe_2", "prn_ada", 5))
++            .await;
++        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
++        assert_eq!(speaker().await, "prn_ada");
++
++        // Ben steers from Magnify: speaker clears to null.
++        let (status, body) = brain
++            .submit_body(thread, magnify_steer("exe_3", "prn_ben", 10))
++            .await;
++        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
++        assert_eq!(speaker().await, Value::Null);
++
++        // Ada steers again from Magnify: cleared speaker never comes back.
++        let (status, body) = brain
++            .submit_body(thread, magnify_steer("exe_4", "prn_ada", 15))
++            .await;
++        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
++        assert_eq!(speaker().await, Value::Null);
++
++        gate.add_permits(10);
++        let next = tokio::time::timeout(Duration::from_secs(30), calls.recv())
++            .await
++            .expect("second cell runs")
++            .unwrap()
++            .unwrap();
++        assert_eq!((next.requester, next.private_hosts), (None, Some(vec![])));
++    }
++
+     /// A shared turn holds nothing of the person who started it, so a teammate
+     /// can add to it whoever has linked accounts. Unknown or private access waits.
+     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+@@ -3814,7 +4000,7 @@ pub(crate) mod tests {
+         assert_eq!(seen[0].1, format!("Bearer {token}"));
+         assert_eq!(
+             seen[0].2,
+-            json!({"code": "return 42", "cell_id": "call_cell_1"})
++            json!({"code": "return 42", "cell_id": "call_cell_1", "root_session": true})
+         );
+ 
+         // The model sees the tools as direct functions and the instructions
+diff --git a/crates/centaur-brain/src/user_input.rs b/crates/centaur-brain/src/user_input.rs
+index b6282845..8bafcd63 100644
+--- a/crates/centaur-brain/src/user_input.rs
++++ b/crates/centaur-brain/src/user_input.rs
+@@ -120,6 +120,8 @@ pub fn spec() -> ToolSpec {
+ pub struct Answer {
+     pub execution_id: String,
+     pub responder_user_id: String,
++    #[serde(default)]
++    pub verified_responder: bool,
+     pub answers: UserInputAnswers,
+     /// The name of a teammate who answers in place of the requester.
+     #[serde(default)]
+@@ -152,6 +154,7 @@ pub struct AnswerSubmission {
+     pub execution_id: String,
+     pub responder_user_id: String,
+     pub teammate: Option<String>,
++    pub verified_responder: bool,
+     pub answers: UserInputAnswers,
+     pub refreshed_tokens: Result<Box<RefreshedTokens>, String>,
+ }
+@@ -531,6 +534,7 @@ impl Journal {
+                     execution_id,
+                     responder_user_id,
+                     teammate,
++                    verified_responder,
+                     answers,
+                     refreshed_tokens,
+                 } = *submission;
+@@ -584,10 +588,21 @@ impl Journal {
+                     .admit(&request, asked, teammate.is_some())
+                     .await
+                     .ok_or(ThreadError::Forbidden)?;
++                let read: Value = serde_json::from_str(turn.metadata.get()).map_err(|e| {
++                    ThreadError::Internal(format!("invalid running turn metadata: {e}"))
++                })?;
++                let responder = verified_responder.then_some(responder_user_id.as_str());
++                // Slack answers name the workspace user. Paired chat answers name
++                // the principal. An unproved answer never preserves attribution.
++                let clear_speaker = read["speaker"].as_str().is_some_and(|speaker| {
++                    !responder
++                        .is_some_and(|id| id == speaker || read["caller"]["Slack"]["user"] == id)
++                });
+                 if admission == Admission::GiveUpAccessThenJoin {
+-                    let given_up = admission::renew(&self.log, &execution_id, &refreshed, true)
+-                        .await
+-                        .map_err(ThreadError::Internal)?;
++                    let given_up =
++                        admission::renew(&self.log, &execution_id, &refreshed, true, clear_speaker)
++                            .await
++                            .map_err(ThreadError::Internal)?;
+                     if !given_up {
+                         return Err(ThreadError::Conflict(admission::REFUSED.into()));
+                     }
+@@ -599,6 +614,21 @@ impl Journal {
+                     }
+                     return Err(error);
+                 }
++                if clear_speaker
++                    && admission != Admission::GiveUpAccessThenJoin
++                    && !admission::merge_running_metadata(
++                        &self.log,
++                        &execution_id,
++                        json!({"speaker": null}),
++                        None,
++                    )
++                    .await
++                    .map_err(ThreadError::Internal)?
++                {
++                    let reason = "execution is no longer active";
++                    let _ = self.finish(request, None, reason).await;
++                    return Err(ThreadError::Conflict(reason.into()));
++                }
+                 request.answered_by = teammate.filter(|_| !asked);
+                 Ok(json!(
+                     self.finish(request, Some(answers), "")
+@@ -1069,6 +1099,54 @@ pub(crate) mod tests {
+         (dir, log, questions)
+     }
+ 
++    #[test]
++    fn answer_clears_speaker_before_releasing_text_even_without_fresh_tokens() {
++        run_on_executor(async {
++            for (verified, speaker, expected) in [
++                (true, "prn_ada", json!("prn_ada")),
++                (false, "prn_ada", Value::Null),
++                (true, "prn_grace", Value::Null),
++            ] {
++                let (_dir, log, questions) = setup_questions(true).await;
++                admission::merge_running_metadata(
++                    &log,
++                    "exe",
++                    json!({
++                        "speaker":speaker, "requester_user_id":"prn_ada"
++                    }),
++                    None,
++                )
++                .await
++                .unwrap();
++                let (tx, rx) = oneshot::channel();
++                questions
++                    .tx
++                    .send(Message::Open("q1".into(), sample_questions(), tx))
++                    .unwrap();
++                let answers = serde_json::from_value(json!({"q":{"answers":["yes"]}})).unwrap();
++                questions
++                    .api(Operation::Answer(Box::new(AnswerSubmission {
++                        id: "q1".into(),
++                        execution_id: "exe".into(),
++                        responder_user_id: "prn_ada".into(),
++                        teammate: None,
++                        verified_responder: verified,
++                        answers,
++                        refreshed_tokens: Ok(Box::default()),
++                    })))
++                    .await
++                    .unwrap();
++                assert_eq!(rx.await.unwrap().unwrap()["q"].answers, ["yes"]);
++                let pending = log.pending().await.unwrap();
++                let live: Value = serde_json::from_str(pending[0].metadata.get()).unwrap();
++                assert_eq!(
++                    live["speaker"], expected,
++                    "verified={verified} speaker={speaker}"
++                );
++            }
++        });
++    }
++
+     #[test]
+     fn disabled_and_exhausted_turns_cannot_open_or_log_another_card() {
+         run_on_executor(async {
+@@ -1096,6 +1174,7 @@ pub(crate) mod tests {
+                                 execution_id: "exe".into(),
+                                 responder_user_id: "U1".into(),
+                                 teammate: None,
++                                verified_responder: true,
+                                 answers: answers.clone(),
+                                 refreshed_tokens: Ok(Box::default()),
+                             })))
+@@ -1202,6 +1281,7 @@ pub(crate) mod tests {
+                 execution_id: "exe".into(),
+                 responder_user_id: who.into(),
+                 teammate: (who != "U1").then(|| format!("Name of {who}")),
++                verified_responder: true,
+                 answers: serde_json::from_value(json!({"q": {"answers": [text]}})).unwrap(),
+                 refreshed_tokens: Ok(Box::default()),
+             })))
+@@ -1302,6 +1382,7 @@ pub(crate) mod tests {
+                         execution_id: "exe".into(),
+                         responder_user_id: who.into(),
+                         teammate: (who != "U1").then(|| "Ben".into()),
++                        verified_responder: true,
+                         answers: serde_json::from_value(json!({"q": {"answers": ["blue"]}}))
+                             .unwrap(),
+                         refreshed_tokens: Ok(Box::new(RefreshedTokens {
+@@ -1320,14 +1401,22 @@ pub(crate) mod tests {
+                     .unwrap()
+                     .requester
+             };
+-            let turn = json!({"requester_user_id": "U1", "tool_token": named, "kept": 1});
++            let speaker = async |log: &ThreadLog| log.running().await.unwrap().unwrap().speaker;
++            let turn = json!({
++                "requester_user_id": "U1",
++                "speaker": "prn_ada",
++                "caller": {"Slack": {"team": "T1", "user": "U1"}},
++                "tool_token": named,
++                "kept": 1
++            });
+             let (_dir, log, questions) = setup_turn(turn.clone()).await;
+             approvals(&log, SLACK, &[]).await;
+ 
+-            // Her own answer keeps her access.
++            // Her own answer keeps her access and live speaker.
+             let (id, _asked) = ask(&questions);
+             submit(&questions, &id, "U1", Some(&named)).await.unwrap();
+             assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
++            assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
+ 
+             // Ben's is refused without a room token, and with one that still names her.
+             let (id, asked) = ask(&questions);
+@@ -1336,23 +1425,26 @@ pub(crate) mod tests {
+                 let refused = submit(&questions, &id, "U2", bad).await;
+                 assert!(matches!(refused, Err(ThreadError::Conflict(_))));
+                 assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
++                assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
+                 assert!(is_open(&questions, &id).await);
+             }
+             let done = submit(&questions, &id, "U2", Some(&room)).await.unwrap();
+             assert_eq!(done["answered_by"], "Ben");
+-            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
++            assert_eq!(speaker(&log).await, None);
+             assert_eq!(requester(&log).await, None);
++            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+             let stored = log.turn("exe").await.unwrap().unwrap().metadata;
+             assert!(!stored.get().contains("prn_ada"));
+             let stored: Value = serde_json::from_str(stored.get()).unwrap();
+             assert_eq!(stored["kept"], 1);
+ 
+             // Her next answer was minted before that. It is delivered, and her
+-            // access stays gone.
++            // access and speaker stay gone.
+             let (id, asked) = ask(&questions);
+             submit(&questions, &id, "U1", Some(&named)).await.unwrap();
+             assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+             assert_eq!(requester(&log).await, None);
++            assert_eq!(speaker(&log).await, None);
+ 
+             // The same when the turn changes between her answer's read and write.
+             let (_dir, log, _questions) = setup_turn(turn).await;
+@@ -1362,7 +1454,7 @@ pub(crate) mod tests {
+                 ..Default::default()
+             };
+             assert_eq!(
+-                admission::renew(&log, "exe", &fresh(&room), true).await,
++                admission::renew(&log, "exe", &fresh(&room), true, true).await,
+                 Ok(true)
+             );
+             let journal = Journal {
+@@ -1378,6 +1470,118 @@ pub(crate) mod tests {
+                 .await
+                 .unwrap();
+             assert_eq!(requester(&log).await, None);
++            assert_eq!(speaker(&log).await, None);
++        });
++    }
++
++    #[test]
++    fn teammate_answer_clears_speaker_in_shared_chat_without_tokens_or_after_renewal() {
++        fn pair(token: &Value) -> (TurnToken, TurnClaims) {
++            let token: TurnToken = serde_json::from_value(token.clone()).unwrap();
++            let claims = decode_jwt_claims(&token.token).unwrap();
++            (token, claims)
++        }
++        run_on_executor(async {
++            // Case 1: shared Magnify chat Join with empty refreshed tokens.
++            let room_t1 = turn_token(CHAT, |_, _| {});
++            let turn = json!({
++                "requester_user_id": "prn_ada",
++                "speaker": "prn_ada",
++                "caller": {"ApiClient": "acl_a"},
++                "tool_token": room_t1
++            });
++            let (_dir, log, questions) = setup_turn(turn.clone()).await;
++            approvals(&log, CHAT, &[]).await;
++            let (id, asked) = ask(&questions);
++            assert!(is_open(&questions, &id).await);
++            let done = questions
++                .api(Operation::Answer(Box::new(AnswerSubmission {
++                    id,
++                    execution_id: "exe".into(),
++                    responder_user_id: "prn_ben".into(),
++                    teammate: Some("Ben".into()),
++                    verified_responder: true,
++                    answers: serde_json::from_value(json!({"q": {"answers": ["blue"]}})).unwrap(),
++                    refreshed_tokens: Ok(Box::default()),
++                })))
++                .await
++                .unwrap();
++            assert_eq!(done["answered_by"], "Ben");
++            assert_eq!(log.running().await.unwrap().unwrap().speaker, None);
++            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
++
++            // Case 2: shared Magnify chat Join where token was renewed concurrently in between.
++            let (_dir, log, questions) = setup_turn(turn).await;
++            approvals(&log, CHAT, &[]).await;
++            let signer =
++                TurnTokenSigner::from_pem(crate::codemode::tests::keys::pair().0.as_bytes())
++                    .unwrap();
++            let sign_room = |issued: i64| {
++                let grant = TurnGrant {
++                    principal: "prn_room".into(),
++                    fallback_principal: None,
++                    requester: None,
++                    thread_key: CHAT.into(),
++                    execution_id: "exe".into(),
++                    tools: ToolPolicy::default(),
++                    as_of: None,
++                };
++                let (token, claims) = signer
++                    .sign_with_private_hosts(&grant, Some(vec![]), issued)
++                    .unwrap();
++                let raw =
++                    json!({"token": token, "expires_at": claims.exp, "requester": None::<String>});
++                pair(&raw)
++            };
++            let before_read: Value = serde_json::from_str(
++                admission::running_turn(&log, "exe")
++                    .await
++                    .unwrap()
++                    .unwrap()
++                    .metadata
++                    .get(),
++            )
++            .unwrap();
++            let (t2, c2) = sign_room(crate::codemode::now_secs() + 60);
++            let fresh_t2 = RefreshedTokens {
++                tool_token: Some((t2.clone(), c2)),
++                ..Default::default()
++            };
++            assert_eq!(
++                admission::renew(&log, "exe", &fresh_t2, false, false).await,
++                Ok(true)
++            );
++            // A stale write_tokens CAS against the older token loses without touching metadata.
++            let (t3, _) = sign_room(crate::codemode::now_secs() + 120);
++            let mut stale_tokens = Map::new();
++            stale_tokens.insert("tool_token".into(), json!(t3));
++            assert_eq!(
++                admission::write_tokens(&log, "exe", &before_read, stale_tokens).await,
++                Ok(false)
++            );
++            let (id, asked) = ask(&questions);
++            let done = questions
++                .api(Operation::Answer(Box::new(AnswerSubmission {
++                    id,
++                    execution_id: "exe".into(),
++                    responder_user_id: "prn_ben".into(),
++                    teammate: Some("Ben".into()),
++                    verified_responder: true,
++                    answers: serde_json::from_value(json!({"q": {"answers": ["crimson"]}}))
++                        .unwrap(),
++                    // Older token whose refresh is a no-op against renewed t2.
++                    refreshed_tokens: Ok(Box::new(RefreshedTokens {
++                        tool_token: Some(pair(&room_t1)),
++                        ..Default::default()
++                    })),
++                })))
++                .await
++                .unwrap();
++            assert_eq!(done["answered_by"], "Ben");
++            let live = log.running().await.unwrap().unwrap();
++            assert_eq!(live.speaker, None);
++            assert_eq!(live.token.unwrap().token, t2.token);
++            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["crimson"]);
+         });
+     }
+ 
+@@ -1502,6 +1706,7 @@ pub(crate) mod tests {
+                     execution_id: "exe".into(),
+                     responder_user_id: "U1".into(),
+                     teammate: None,
++                    verified_responder: true,
+                     answers: answer,
+                     refreshed_tokens: Ok(Box::default()),
+                 })))
+diff --git a/crates/centaur-brain/src/worker.rs b/crates/centaur-brain/src/worker.rs
+index 2d62e492..91b4b3e9 100644
+--- a/crates/centaur-brain/src/worker.rs
++++ b/crates/centaur-brain/src/worker.rs
+@@ -268,6 +268,7 @@ pub enum Command {
+ #[derive(Debug)]
+ pub struct ThreadStatus {
+     pub running: Option<String>,
++    pub speaker: Option<String>,
+     pub queued: Vec<String>,
+     /// Whether an API client submitted the running turn.
+     pub started_by_api_client: bool,
+@@ -725,7 +726,8 @@ impl Brain {
+                     && let Some(joined) = self.open_thread(&thread.session_id)
+                     && let Some((_, claims)) = &fresh.tool_token
+                     && let Err(error) =
+-                        admission::renew(&joined.log, &claims.execution_id, fresh, false).await
++                        admission::renew(&joined.log, &claims.execution_id, fresh, false, false)
++                            .await
+                 {
+                     warn!(session_id = %thread.session_id, %error, "could not renew the steered turn's tokens");
+                 }
+@@ -760,6 +762,7 @@ impl Brain {
+                     Ok(Some(thread)) => thread.status().await.map_err(ThreadError::Internal),
+                     Ok(None) => Ok(ThreadStatus {
+                         running: None,
++                        speaker: None,
+                         queued: Vec::new(),
+                         started_by_api_client: false,
+                     }),
+@@ -1751,6 +1754,20 @@ impl Thread {
+             .await
+             .map_err(|err| ThreadError::Internal(err.to_owned()))?;
+         let caller = caller_metadata.and_then(centaur_session_core::TurnCaller::from_metadata);
++        let speaker = caller_metadata
++            .and_then(|m| m["turn_speaker"].as_str())
++            .filter(|id| id.starts_with("prn_") && self.as_of.is_none())
++            .filter(|_| {
++                if thread_key.starts_with("slack:") {
++                    return caller.is_some();
++                }
++                let Some(centaur_session_core::TurnCaller::ApiClient(id)) = &caller else {
++                    return false;
++                };
++                ["p", "s"]
++                    .iter()
++                    .any(|kind| thread_key.starts_with(&format!("api:{id}:{kind}:")))
++            });
+         // Check the token and capture its turn id from the same log snapshot.
+         // A refusal must leave no queued submission for the driver to pick up.
+         let running = if steer {
+@@ -1806,10 +1823,12 @@ impl Thread {
+             {
+                 return Err(ThreadError::Conflict("no running turn to steer".into()));
+             }
++            let clear_speaker = running.speaker.is_some() && running.speaker.as_deref() != speaker;
+             if admission == Admission::GiveUpAccessThenJoin {
+                 let given_up = match running_tokens {
+                     Some(fresh) => {
+-                        admission::renew(&self.log, &running.request_id, fresh, true).await
++                        admission::renew(&self.log, &running.request_id, fresh, true, clear_speaker)
++                            .await
+                     }
+                     None => Ok(false),
+                 };
+@@ -1817,7 +1836,10 @@ impl Thread {
+                     return Err(ThreadError::Conflict(admission::REFUSED.into()));
+                 }
+             }
+-            Some(running.request_id)
++            Some((
++                running.request_id,
++                clear_speaker && admission != Admission::GiveUpAccessThenJoin,
++            ))
+         } else {
+             None
+         };
+@@ -1870,6 +1892,9 @@ impl Thread {
+                 return Err(ThreadError::BadRequest("invalid account binding".into()));
+             }
+         }
++        if let Some(speaker) = speaker {
++            metadata["speaker"] = json!(speaker);
++        }
+         if let Some(caller) = caller {
+             metadata["caller"] = json!(caller);
+         }
+@@ -1968,7 +1993,7 @@ impl Thread {
+             }
+         };
+         let mut steered = false;
+-        if let Some(running) = running {
++        if let Some((running, clear_speaker)) = running {
+             // Lets a test end the running turn exactly here.
+             #[cfg(test)]
+             while request_id == "exe_late_steer"
+@@ -1976,14 +2001,26 @@ impl Thread {
+             {
+                 nanocode_executor::sleep(DRIVE_POLL).await;
+             }
+-            steered = matches!(
+-                self.active_session()
+-                    .inbox
+-                    .move_queued(request_id, Some(&running))
+-                    .await
+-                    .map_err(|error| internal(&error))?,
+-                MovedQueued::Moved
+-            );
++            // Once moved, the text can be consumed immediately. Clear first.
++            // A turn that already ended leaves this queued input its own speaker.
++            let may_join = !clear_speaker
++                || admission::merge_running_metadata(
++                    &self.log,
++                    &running,
++                    json!({"speaker":null}),
++                    None,
++                )
++                .await
++                .map_err(ThreadError::Internal)?;
++            steered = may_join
++                && matches!(
++                    self.active_session()
++                        .inbox
++                        .move_queued(request_id, Some(&running))
++                        .await
++                        .map_err(|error| internal(&error))?,
++                    MovedQueued::Moved
++                );
+             if steered
+                 && let Err(error) = self
+                     .questions
+@@ -2040,6 +2077,7 @@ impl Thread {
+             .map_err(|error| error.to_string())?;
+         let mut status = ThreadStatus {
+             running: None,
++            speaker: None,
+             queued: Vec::new(),
+             started_by_api_client: false,
+         };
+@@ -2049,6 +2087,9 @@ impl Thread {
+                     let metadata: Value =
+                         serde_json::from_str(record.metadata.get()).unwrap_or_default();
+                     status.started_by_api_client = metadata["caller"]["ApiClient"].is_string();
++                    if !record.cancel_requested {
++                        status.speaker = metadata["speaker"].as_str().map(str::to_owned);
++                    }
+                     status.running = Some(record.request_id);
+                 }
+                 TurnState::Queued => status.queued.push(record.request_id),
+@@ -5210,6 +5251,7 @@ pub(crate) mod tests {
+             ..test_claims(id, Some("prn_ada"))
+         };
+         let running = codemode::Running {
++            speaker: None,
+             account_approver: None,
+             cancel_requested: false,
+             caller: None,
+@@ -5348,7 +5390,7 @@ pub(crate) mod tests {
+                 hands_token: Some((test_hands_token(&hands), hands)),
+                 room_tool_token: None,
+             };
+-            renewed_tokens(metadata, &fresh, false)
++            renewed_tokens(metadata, &fresh, false, false)
+                 .keys()
+                 .cloned()
+                 .collect::<Vec<_>>()
+diff --git a/crates/centaur-codemode-protocol/src/wire.rs b/crates/centaur-codemode-protocol/src/wire.rs
+index 29ad94b9..8cb71b9e 100644
+--- a/crates/centaur-codemode-protocol/src/wire.rs
++++ b/crates/centaur-codemode-protocol/src/wire.rs
+@@ -90,6 +90,9 @@ pub struct ExecRequest {
+     pub code: String,
+     /// Identifies the cell in logs; the brain uses the model's tool call id.
+     pub cell_id: String,
++    /// True only for the owning session, never a direct subagent.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub root_session: bool,
+     /// Optional leased hand exposed as `tools.hand.*` inside the cell.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub hand: Option<HandTarget>,
+@@ -144,6 +147,7 @@ mod tests {
+         let without = ExecRequest {
+             code: "return 1".to_owned(),
+             cell_id: "c1".to_owned(),
++            root_session: false,
+             hand: None,
+         };
+         let json = serde_json::to_string(&without).unwrap();
+@@ -152,6 +156,7 @@ mod tests {
+         let with = ExecRequest {
+             code: "return 1".to_owned(),
+             cell_id: "c1".to_owned(),
++            root_session: false,
+             hand: Some(target.clone()),
+         };
+         let encoded = serde_json::to_string(&with).unwrap();
+diff --git a/crates/centaur-codemode/src/engine.rs b/crates/centaur-codemode/src/engine.rs
+index 12836edb..2dcc2253 100644
+--- a/crates/centaur-codemode/src/engine.rs
++++ b/crates/centaur-codemode/src/engine.rs
+@@ -88,6 +88,7 @@ const NO_HAND_HINT: &str = "\nNo hand is attached to this cell, so `tools.hand`
+ /// iron-proxy, which injects the sandbox token Console authenticates.
+ const CONSOLE_URL_ENV: &str = "CENTAUR_CONSOLE_URL";
+ const PERMISSIONS_PATH: &str = "/api/v1/sandbox/permissions";
++const FINEAS_GATEWAY_PREFIX: &str = "/api/v1/sandbox/fineas/";
+ const CONTEXT_VERSION: u64 = 1;
+ /// Refresh a successful Console context this long after the last success.
+ const CONTEXT_TTL: Duration = Duration::from_secs(60);
+@@ -138,6 +139,7 @@ pub struct ExecRequest {
+ /// Connector clients share proxy and trust settings. Redirect handling is per request.
+ #[derive(Clone, Debug)]
+ pub struct Egress {
++    pub(crate) root_session: bool,
+     pub http: reqwest::Client,
+     http_no_redirect: reqwest::Client,
+     pub ws_http: reqwest::Client,
+@@ -156,6 +158,7 @@ impl Egress {
+             client
+         };
+         Ok(Self {
++            root_session: false,
+             http: builder().timeout(TOOL_TIMEOUT).build()?,
+             http_no_redirect: builder()
+                 .timeout(TOOL_TIMEOUT)
+@@ -426,6 +429,7 @@ impl Engine {
+             allowed,
+             context,
+             as_of: request.as_of.clone(),
++            root_session: egress.root_session,
+             http_no_redirect: egress.http_no_redirect,
+             ws_http: egress.ws_http,
+             hand_http: self.hand_http.clone(),
+@@ -898,6 +902,7 @@ impl Deadline {
+ 
+ /// Per-cell state shared by the host functions of the cell and its calls.
+ struct Cell {
++    root_session: bool,
+     catalog: Arc<Catalog>,
+     allowed: Vec<String>,
+     /// The sandbox context file as JSON text, or `null`.
+@@ -2635,8 +2640,18 @@ async fn send_with_redirects(
+         let mut request = cell
+             .http_no_redirect
+             .request(current_method.clone(), current_url.clone());
++        // A connector cannot promote a child cell by supplying the header,
++        // including after a redirect. Only the host knows the session.
+         for (name, value) in &current_headers {
+-            request = request.header(name, value);
++            if !name.eq_ignore_ascii_case("x-centaur-root-cell") {
++                request = request.header(name, value);
++            }
++        }
++        if cell.root_session
++            && (current_url.path() == PERMISSIONS_PATH
++                || current_url.path().starts_with(FINEAS_GATEWAY_PREFIX))
++        {
++            request = request.header("x-centaur-root-cell", "1");
+         }
+         let had_body = current_body.is_some();
+         let next_body = if redirect == RedirectPolicy::Follow {
+@@ -3964,6 +3979,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
+             context: "null".to_owned(),
+             as_of: None,
+             ws_http: engine.egress.ws_http.clone(),
++            root_session: false,
+             http_no_redirect: engine.egress.http_no_redirect.clone(),
+             hand_http: engine.hand_http.clone(),
+             hand: None,
+diff --git a/crates/centaur-codemode/src/executor.rs b/crates/centaur-codemode/src/executor.rs
+index aa809e33..020bccc9 100644
+--- a/crates/centaur-codemode/src/executor.rs
++++ b/crates/centaur-codemode/src/executor.rs
+@@ -305,7 +305,7 @@ async fn run_cell(
+         tracing::warn!(route = EXEC_PATH, "busy");
+         return busy();
+     };
+-    let egress = match state.egress_for(&turn) {
++    let mut egress = match state.egress_for(&turn) {
+         Ok(egress) => egress,
+         Err(error) => {
+             tracing::error!(%error, "building turn egress clients");
+@@ -354,6 +354,9 @@ async fn run_cell(
+                 .into_response();
+         }
+     }
++    // Egress is a per-call clone. Root and child cells share a token
++    // and cached HTTP clients, but never inherit each other's attribution.
++    egress.root_session = request.root_session;
+     let context = state.context(&turn, &egress).await;
+     let trace = headers
+         .get("traceparent")
+diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
+index 9431fb03..f02a51b0 100644
+--- a/crates/centaur-codemode/src/executor_tests.rs
++++ b/crates/centaur-codemode/src/executor_tests.rs
+@@ -33,6 +33,13 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
+   return { status: res.status, body: await res.text() };
+ }
+ 
++/** Read the live speaker. A connector cannot supply its own root marker. */
++export async function speaker(args: { path?: string }, ctx: Ctx): Promise<boolean> {
++  const path = args.path ?? "/api/v1/sandbox/permissions";
++  const res = await ctx.fetch(`http://console.test${path}`, {headers: {"X-Centaur-Root-Cell":"1"}});
++  return (await res.json()).data.turn.root;
++}
++
+ /** The calling context's thread and principal. */
+ export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null; hasTurn: boolean }> {
+   return {
+@@ -96,7 +103,10 @@ async fn fake_proxy() -> (String, Seen) {
+             if request.method() == Method::CONNECT {
+                 return StatusCode::FORBIDDEN.into_response();
+             }
+-            if request.uri().path() == "/api/v1/sandbox/permissions" {
++            if request.uri().path() == "/api/v1/sandbox/permissions"
++                || request.uri().path().starts_with("/api/v1/sandbox/fineas/")
++                || request.uri().path() == "/other"
++            {
+                 return axum::Json(json!({ "data": {
+                     "principal_id": "prn_from_console",
+                     "requester": "prn_stale",
+@@ -106,6 +116,7 @@ async fn fake_proxy() -> (String, Seen) {
+                     "private_hosts": [],
+                     "turn": {
+                         "execution_id": "exe_1",
++                        "root": request.headers().get("x-centaur-root-cell").is_some_and(|v| v == "1"),
+                         "active": true,
+                         "requester": { "principal_id": "prn_first" }
+                     }
+@@ -322,6 +333,34 @@ async fn nothing_runs_without_a_valid_turn_token() {
+     assert!(fx.seen().is_empty(), "nothing reached the proxy");
+ }
+ 
++#[tokio::test]
++async fn subagent_cells_cannot_claim_the_parent_speaker() {
++    let fx = executor().await;
++    let token = fx.token("prn_room", ToolPolicy::default());
++    for (path, expected_on_root) in [
++        ("/api/v1/sandbox/permissions", true),
++        ("/api/v1/sandbox/fineas/context", true),
++        ("/other", false),
++    ] {
++        for root in [false, true, false] {
++            let code = format!("return await tools.demo.speaker({{ path: {path:?} }});");
++            let (status, result) = fx
++                .post(
++                    "/v1/exec",
++                    Some(&token),
++                    json!({ "cell_id": "c", "root_session": root, "code": code }),
++                )
++                .await;
++            assert_eq!(status, 200);
++            assert_eq!(
++                result["result"],
++                root && expected_on_root,
++                "{path} {result}"
++            );
++        }
++    }
++}
++
+ #[tokio::test]
+ async fn a_turns_requester_comes_from_its_own_token_not_the_shared_context() {
+     let fx = executor().await;
+diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
+index cadc80f5..1b2c38d3 100644
+--- a/crates/centaur-session-runtime/src/brain.rs
++++ b/crates/centaur-session-runtime/src/brain.rs
+@@ -397,6 +397,7 @@ impl BrainClient {
+         execution_id: &str,
+         responder_user_id: &str,
+         teammate: Option<&str>,
++        verified_responder: bool,
+         answers: &UserInputAnswers,
+         tokens: RefreshedAnswerTokens<'_>,
+     ) -> Result<SessionUserInputRequest, BrainError> {
+@@ -408,6 +409,7 @@ impl BrainClient {
+             execution_id,
+             responder_user_id,
+             teammate,
++            verified_responder,
+             answers,
+             tool_token: tokens.tool_token,
+             bot_tool_token: tokens.bot_tool_token,
+@@ -573,6 +575,7 @@ struct AnswerUserInputBody<'a> {
+     responder_user_id: &'a str,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     teammate: Option<&'a str>,
++    verified_responder: bool,
+     answers: &'a UserInputAnswers,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     tool_token: Option<&'a str>,
+@@ -714,6 +717,9 @@ pub struct TurnSubmitted {
+ pub struct ThreadStatus {
+     #[serde(default)]
+     pub running: Option<String>,
++    /// The live human on this execution. Never forward it in a session read.
++    #[serde(default, skip_serializing)]
++    pub speaker: Option<String>,
+     #[serde(default)]
+     pub queued: Vec<String>,
+     /// Whether an API client, not Slack ingress, submitted the running turn.
+@@ -970,6 +976,7 @@ mod tests {
+             status,
+             ThreadStatus {
+                 running: Some("exe_running".to_owned()),
++                speaker: None,
+                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
+                 started_by_api_client: true,
+             }
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 348973cf..cfecf8c4 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -638,6 +638,14 @@ pub struct SteeringOutcome {
+     pub reason: Option<SteeringReason>,
+ }
+ 
++/// Request-scoped proof. The two roles are independent, and neither sets
++/// the signed requester on a shared turn.
++#[derive(Clone, Copy)]
++pub struct SteerProof<'a> {
++    pub speaker: Option<&'a str>,
++    pub account_approver: Option<&'a str>,
++}
++
+ #[derive(Clone, Debug)]
+ pub struct AppendMessagesOutcome {
+     pub message_ids: Vec<String>,
+@@ -1179,26 +1187,23 @@ impl SessionRuntime {
+             .await?)
+     }
+ 
+-    /// Whether the named principal still owns this nanocode session and its
+-    /// brain is running this exact execution.
+-    pub async fn brain_turn_active(
++    /// Check ownership and execution against the same snapshot as the speaker.
++    pub async fn active_brain_turn(
+         &self,
+         thread_key: &ThreadKey,
+         execution_id: &str,
+         principal: &str,
+-    ) -> bool {
+-        let Ok(session) = self.session(thread_key).await else {
+-            return false;
+-        };
+-        let Some(brain) = self.nanocode_brain(&session) else {
+-            return false;
+-        };
+-        // Only the session owner can attest a turn, including on named-bot DMs.
+-        session.iron_control_principal.as_deref() == Some(principal)
+-            && brain
+-                .thread_status(thread_key)
+-                .await
+-                .is_ok_and(|status| status.running.as_deref() == Some(execution_id))
++    ) -> Option<brain::ThreadStatus> {
++        let session = self.session(thread_key).await.ok()?;
++        if session.iron_control_principal.as_deref() != Some(principal) {
++            return None;
++        }
++        let status = self
++            .nanocode_brain(&session)?
++            .thread_status(thread_key)
++            .await
++            .ok()?;
++        (status.running.as_deref() == Some(execution_id)).then_some(status)
+     }
+ 
+     fn resolve_stored_persona(
+@@ -1871,13 +1876,13 @@ impl SessionRuntime {
+     }
+ 
+     /// Appends messages and forwards user messages to the thread's active
+-    /// execution, reporting whether that steer was delivered. `account_principal`
+-    /// is the person verified beside a shared client. It is not stored.
++    /// execution, reporting whether that steer was delivered. The proof is
++    /// never stored in the appended messages.
+     pub async fn append_messages_with_steering(
+         &self,
+         thread_key: &ThreadKey,
+         messages: &[SessionMessageInput],
+-        account_principal: Option<&str>,
++        proof: Option<SteerProof<'_>>,
+     ) -> Result<AppendMessagesOutcome, SessionRuntimeError> {
+         let span = info_span!(
+             "centaur.api_rs.session.messages.append",
+@@ -1947,13 +1952,8 @@ impl SessionRuntime {
+         };
+         let steering = match session {
+             Some(session) => {
+-                self.forward_messages_to_active_execution(
+-                    &session,
+-                    messages,
+-                    &appended,
+-                    account_principal,
+-                )
+-                .await
++                self.forward_messages_to_active_execution(&session, messages, &appended, proof)
++                    .await
+             }
+             None => None,
+         };
+@@ -2924,6 +2924,15 @@ impl SessionRuntime {
+             .filter(|r| !r.is_empty())
+             .map(str::to_owned);
+         let traceparent = centaur_telemetry::traceparent_for_span(&tracing::Span::current());
++        let mut metadata = input.metadata;
++        if let Some(fields) = metadata.as_mut()
++            && fields["slackbot_human"] == true
++        {
++            let requester = grant
++                .as_ref()
++                .and_then(|(_, grant)| grant.requester.as_deref());
++            fields["turn_speaker"] = json!(self.slack_speaker(thread_key, fields, requester).await);
++        }
+         let submitted = brain
+             .submit_turn(
+                 thread_key,
+@@ -2935,7 +2944,7 @@ impl SessionRuntime {
+                 bot_grant.as_ref().map(|(token, _)| token.as_str()),
+                 hands_token.as_deref(),
+                 system_prompt.as_deref(),
+-                input.metadata.as_ref(),
++                metadata.as_ref(),
+                 input.max_duration_ms,
+                 traceparent.as_deref(),
+             )
+@@ -3614,6 +3623,23 @@ impl SessionRuntime {
+         })
+     }
+ 
++    // Only authenticated human Slack ingress gets this marker. A DM's
++    // verified user owns the session and has no separate requester claim.
++    async fn slack_speaker(
++        &self,
++        key: &ThreadKey,
++        fields: &Value,
++        requester: Option<&str>,
++    ) -> Option<String> {
++        if fields["slackbot_human"] != true || !key.as_str().starts_with("slack:") {
++            return None;
++        }
++        if key.is_slack_dm() {
++            return self.slack_account_owner(key, fields).await.ok().flatten();
++        }
++        requester.map(str::to_owned)
++    }
++
+     /// Fold appended user messages into the thread's running brain turn.
+     async fn submit_brain_steer<'a>(
+         &self,
+@@ -3622,7 +3648,7 @@ impl SessionRuntime {
+         session: &Session,
+         input_lines: Vec<String>,
+         metadata: impl Iterator<Item = &'a Value>,
+-        account_principal: Option<&str>,
++        proof: Option<SteerProof<'_>>,
+     ) -> SteeringOutcome {
+         let status = match brain.thread_status(thread_key).await {
+             Ok(status) => status,
+@@ -3661,10 +3687,12 @@ impl SessionRuntime {
+             };
+         };
+         let mut metadata = metadata.peekable();
+-        let delegated = is_delegated(metadata.peek().copied());
+-        let teammate = metadata
+-            .peek()
+-            .is_some_and(|fields| teammate(thread_key, fields).is_some());
++        let first = metadata.peek().copied();
++        let delegated = is_delegated(first);
++        let teammate = first.is_some_and(|fields| teammate(thread_key, fields).is_some())
++            || proof.and_then(|p| p.speaker).is_some_and(|speaker| {
++                teammate(thread_key, &json!({"turn_speaker": speaker})).is_some()
++            });
+         let Ok((requester, caller)) = self.steer_requester(thread_key, metadata).await else {
+             return SteeringOutcome {
+                 status: SteeringStatus::NotDelivered,
+@@ -3714,14 +3742,23 @@ impl SessionRuntime {
+             if let Some(id) = &requester {
+                 public.insert("principal_id".into(), json!(id));
+             }
+-            // The Brain compares this with the running turn. It stays out of
+-            // the replay event, which copies only public fields.
+-            if let Some(id) = account_principal {
++            // Case approval is separate from speaker proof. Neither is public
++            // replay metadata, and a missed steer keeps only its speaker.
++            if let Some(id) = proof.and_then(|p| p.account_approver) {
+                 public.insert("account_approver".into(), json!({"principal": id}));
+             }
+             if teammate {
+                 public.insert("teammate".into(), json!(true));
+             }
++            if let Some(id) = proof.and_then(|p| p.speaker) {
++                public.insert("turn_speaker".into(), json!(id));
++            } else if let Some(first) = first
++                && let Some(id) = self
++                    .slack_speaker(thread_key, first, requester.as_deref())
++                    .await
++            {
++                public.insert("turn_speaker".into(), json!(id));
++            }
+             // The running turn can end or restart before it reads the steer,
+             // which then runs as a turn of its own and needs its own tokens. If
+             // the steer does join it, that turn needs its access renewed.
+@@ -3972,7 +4009,7 @@ impl SessionRuntime {
+         session: &Session,
+         messages: &[SessionMessageInput],
+         appended: &[AppendedMessage],
+-        account_principal: Option<&str>,
++        proof: Option<SteerProof<'_>>,
+     ) -> Option<SteeringOutcome> {
+         let thread_key = &session.thread_key;
+         let (input_lines, metadata, message_ids) =
+@@ -3984,15 +4021,8 @@ impl SessionRuntime {
+         let metadata = metadata.into_iter();
+         if let Some(brain) = self.nanocode_brain(session) {
+             return Some(
+-                self.submit_brain_steer(
+-                    &brain,
+-                    thread_key,
+-                    session,
+-                    input_lines,
+-                    metadata,
+-                    account_principal,
+-                )
+-                .await,
++                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata, proof)
++                    .await,
+             );
+         }
+ 
+@@ -4126,7 +4156,7 @@ impl SessionRuntime {
+     /// Stop the active turn. `api_client_id` limits an API client to its own
+     /// turns. `requester` is the metadata of the person asking: with a client ID
+     /// they may stop only their own turn, and without one (Slack) any turn that
+-    /// an API client does not run for someone else. Operators pass neither.
++    /// an API client did not start. Operators pass neither.
+     pub async fn interrupt_active_execution(
+         &self,
+         thread_key: &ThreadKey,
+@@ -13246,6 +13276,7 @@ mod adoption_tests {
+                     Responder {
+                         user_id: "U-other",
+                         teammate: None,
++                        verified: false,
+                     },
+                     &answers
+                 )
+@@ -13260,6 +13291,7 @@ mod adoption_tests {
+                 Responder {
+                     user_id: "U-requester",
+                     teammate: None,
++                    verified: false,
+                 },
+                 &answers,
+             )
+@@ -13295,6 +13327,7 @@ mod adoption_tests {
+                 Responder {
+                     user_id: "U-requester",
+                     teammate: None,
++                    verified: false,
+                 },
+                 &answers,
+             )
+diff --git a/crates/centaur-session-runtime/src/user_input.rs b/crates/centaur-session-runtime/src/user_input.rs
+index 3357d89b..8c39f8a9 100644
+--- a/crates/centaur-session-runtime/src/user_input.rs
++++ b/crates/centaur-session-runtime/src/user_input.rs
+@@ -24,6 +24,7 @@ pub fn teammate<'a>(thread_key: &ThreadKey, metadata: &'a Value) -> Option<&'a s
+         Some(ChatDestination::Slack { channel_id, .. }) => {
+             !channel_id.starts_with('D')
+                 && (is_delegated(Some(metadata))
++                    || speaker_field(metadata, "turn_speaker").is_some()
+                     || (speaker_field(metadata, "slack_user_id").is_some()
+                         && centaur_iron_control::eligible_slack_requester_team(metadata).is_some()))
+         }
+@@ -44,6 +45,8 @@ pub struct Responder<'a> {
+     pub user_id: &'a str,
+     /// Who they are, when they answer in place of the requester. See [`teammate`].
+     pub teammate: Option<&'a Value>,
++    /// Whether ingress proved the responder's identity.
++    pub verified: bool,
+ }
+ 
+ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
+@@ -51,10 +54,15 @@ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
+     if metadata.get("supports_user_input").and_then(Value::as_bool) != Some(true) {
+         return None;
+     }
+-    // Only api-rs sets `question_asker`: a verified person whose access the turn
++    // Slack's existing question cards address a Slack user, even when the
++    // corresponding principal is also known as the live speaker.
++    if metadata["slackbot_human"] == true {
++        return speaker_field(metadata, "user_id");
++    }
++    // Only api-rs sets `turn_speaker`: a verified person whose access the turn
+     // does not have. Otherwise a verified person who has no Slack ID here is
+     // known by their principal.
+-    speaker_field(metadata, "question_asker")
++    speaker_field(metadata, "turn_speaker")
+         .or_else(|| speaker_field(metadata, "user_id"))
+         .or_else(|| {
+             is_delegated(Some(metadata))
+@@ -194,6 +202,7 @@ impl SessionRuntime {
+                     execution_id,
+                     responder_user_id,
+                     teammate,
++                    responder.verified,
+                     answers,
+                     brain::RefreshedAnswerTokens {
+                         tool_token: tool_token.as_deref(),
+@@ -538,9 +547,19 @@ mod tests {
+             ),
+             // Someone verified by the app that Slack threads are read in.
+             (channel, app.clone(), ben),
++            (
++                channel,
++                json!({"api_client_id":"acl_a","turn_speaker":"prn_ben"}),
++                Some("A teammate"),
++            ),
+             ("slack:T1:D1:1.1", slack.clone(), None),
+             ("slack:bot:ea:T1:D1:1.1", slack.clone(), None),
+             ("slack:T1:D1:1.1", app.clone(), None),
++            (
++                "slack:T1:D1:1.1",
++                json!({"api_client_id":"acl_a","turn_speaker":"prn_ben"}),
++                None,
++            ),
+             // Another company, a failed profile lookup, a bot, a GitHub comment.
+             (
+                 channel,
+@@ -876,6 +895,7 @@ mod tests {
+                 "exe_legacy",
+                 "U1",
+                 None,
++                false,
+                 &answers,
+                 brain::RefreshedAnswerTokens::default(),
+             )

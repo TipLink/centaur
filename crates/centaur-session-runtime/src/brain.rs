@@ -310,7 +310,7 @@ impl BrainClient {
         // the observed private request to the caller's live grant by binding.
         if let Some(d) = decision
             .as_ref()
-            .filter(|v| matches!(v["choice"].as_str(), Some("allow" | "send" | "share")))
+            .filter(|v| matches!(v["choice"].as_str(), Some("allow" | "send")))
             && let (Some(id), Some(hash)) = (d["id"].as_str(), d["payload_hash"].as_str())
         {
             let rows: Vec<Value> = self
@@ -355,6 +355,45 @@ impl BrainClient {
         Ok(Value::Array(rows))
     }
 
+    /// The Slack reads `viewer` can still open privately or share, never
+    /// anyone else's.
+    pub(super) async fn account_choices(
+        &self,
+        key: &ThreadKey,
+        viewer: &str,
+    ) -> Result<Vec<Value>, BrainError> {
+        let request = self
+            .control
+            .post(self.thread_url(key, "account-approvals"))
+            .json(&serde_json::json!({"viewer":viewer,"choices":true}));
+        let mut choices: Vec<Value> = self.user_input_request(key, request).await?;
+        choices.retain(|choice| choice["owner_principal"] == viewer);
+        Ok(choices)
+    }
+
+    /// Attest that `owner`'s turn in this thread may read Slack history through
+    /// one account, and through one channel if named.
+    pub(super) fn sign_read_pass(
+        &self,
+        key: &ThreadKey,
+        owner: &str,
+        binding: &str,
+        channel: Option<&str>,
+        until: i64,
+    ) -> Result<String, BrainError> {
+        self.signer
+            .sign_read_pass(
+                key.as_str(),
+                owner,
+                &uuid::Uuid::new_v4().to_string(),
+                binding,
+                channel,
+                until,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )
+            .map_err(|_| BrainError::Auth("cannot attest read pass".into()))
+    }
+
     pub(super) async fn list_user_input_requests(
         &self,
         key: &ThreadKey,
@@ -397,6 +436,7 @@ impl BrainClient {
         execution_id: &str,
         responder_user_id: &str,
         teammate: Option<&str>,
+        verified_responder: bool,
         answers: &UserInputAnswers,
         tokens: RefreshedAnswerTokens<'_>,
     ) -> Result<SessionUserInputRequest, BrainError> {
@@ -408,6 +448,7 @@ impl BrainClient {
             execution_id,
             responder_user_id,
             teammate,
+            verified_responder,
             answers,
             tool_token: tokens.tool_token,
             bot_tool_token: tokens.bot_tool_token,
@@ -573,6 +614,7 @@ struct AnswerUserInputBody<'a> {
     responder_user_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     teammate: Option<&'a str>,
+    verified_responder: bool,
     answers: &'a UserInputAnswers,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_token: Option<&'a str>,
@@ -714,6 +756,9 @@ pub struct TurnSubmitted {
 pub struct ThreadStatus {
     #[serde(default)]
     pub running: Option<String>,
+    /// The live human on this execution. Never forward it in a session read.
+    #[serde(default, skip_serializing)]
+    pub speaker: Option<String>,
     #[serde(default)]
     pub queued: Vec<String>,
     /// Whether an API client, not Slack ingress, submitted the running turn.
@@ -937,7 +982,7 @@ mod tests {
         )
         .unwrap();
         tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-        for choice in ["allow", "send", "share"] {
+        for choice in ["allow", "send"] {
             for (owner, hash, binding, expected) in [
                 ("prn_a", "original", "matching", true),
                 ("prn_a", "edited", "matching", false),
@@ -970,6 +1015,7 @@ mod tests {
             status,
             ThreadStatus {
                 running: Some("exe_running".to_owned()),
+                speaker: None,
                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
                 started_by_api_client: true,
             }

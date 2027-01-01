@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "2b843f66c265ee34a82abc0f40549b5e9531905c",
+  "result_tree": "ec50c56dbbac91be5f0f06ba9622945737113346",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -627,6 +627,14 @@
     {
       "file": "0165-slack-one-send-card.patch",
       "sha256": "82883fdbdb33919df371b18ef0b1ba899fdb58a22950e1cf6ac60f3f41579ea3"
+    },
+    {
+      "file": "0166-live-turn-speaker.patch",
+      "sha256": "06600fc0750f8f0494410f841d0c8bf623fac92c886041009f6758e69eb12c77"
+    },
+    {
+      "file": "0167-continue-privately.patch",
+      "sha256": "da2b709654e54d5c47c93c54cb70e5d4ad20b6789ca2903388bafe5abdcbb6a7"
     }
   ]
 }

@@ -120,6 +120,8 @@ pub fn spec() -> ToolSpec {
 pub struct Answer {
     pub execution_id: String,
     pub responder_user_id: String,
+    #[serde(default)]
+    pub verified_responder: bool,
     pub answers: UserInputAnswers,
     /// The name of a teammate who answers in place of the requester.
     #[serde(default)]
@@ -152,6 +154,7 @@ pub struct AnswerSubmission {
     pub execution_id: String,
     pub responder_user_id: String,
     pub teammate: Option<String>,
+    pub verified_responder: bool,
     pub answers: UserInputAnswers,
     pub refreshed_tokens: Result<Box<RefreshedTokens>, String>,
 }
@@ -163,11 +166,6 @@ pub enum Operation {
         include_turn_tokens: bool,
     },
     Answer(Box<AnswerSubmission>),
-    // The owner check happens before the journal is queried. This operation
-    // never passes through the model-facing user-input routes.
-    AccountPreview {
-        id: String,
-    },
     // Delivered only by the authenticated Brain decision endpoint.
     AccountDecision {
         id: String,
@@ -180,8 +178,6 @@ type Waiter = oneshot::Sender<Result<UserInputAnswers, String>>;
 struct PendingApproval {
     id: String,
     reply: oneshot::Sender<Option<String>>,
-    // Only the live tool owns the data. Dropping it invalidates the preview.
-    preview: Option<std::sync::Weak<Value>>,
 }
 
 enum Message {
@@ -441,13 +437,6 @@ impl Journal {
                 .ok_or(ThreadError::NotFound)
         };
         match op {
-            Operation::AccountPreview { id } => Ok(self
-                .approval
-                .as_ref()
-                .filter(|p| p.id == id && !p.reply.is_closed())
-                .and_then(|p| p.preview.as_ref()?.upgrade())
-                .map(|v| v.as_ref().clone())
-                .unwrap_or(Value::Null)),
             Operation::AccountDecision { id, permit } => {
                 if self
                     .approval
@@ -531,6 +520,7 @@ impl Journal {
                     execution_id,
                     responder_user_id,
                     teammate,
+                    verified_responder,
                     answers,
                     refreshed_tokens,
                 } = *submission;
@@ -584,10 +574,21 @@ impl Journal {
                     .admit(&request, asked, teammate.is_some())
                     .await
                     .ok_or(ThreadError::Forbidden)?;
+                let read: Value = serde_json::from_str(turn.metadata.get()).map_err(|e| {
+                    ThreadError::Internal(format!("invalid running turn metadata: {e}"))
+                })?;
+                let responder = verified_responder.then_some(responder_user_id.as_str());
+                // Slack answers name the workspace user. Paired chat answers name
+                // the principal. An unproved answer never preserves attribution.
+                let clear_speaker = read["speaker"].as_str().is_some_and(|speaker| {
+                    !responder
+                        .is_some_and(|id| id == speaker || read["caller"]["Slack"]["user"] == id)
+                });
                 if admission == Admission::GiveUpAccessThenJoin {
-                    let given_up = admission::renew(&self.log, &execution_id, &refreshed, true)
-                        .await
-                        .map_err(ThreadError::Internal)?;
+                    let given_up =
+                        admission::renew(&self.log, &execution_id, &refreshed, true, clear_speaker)
+                            .await
+                            .map_err(ThreadError::Internal)?;
                     if !given_up {
                         return Err(ThreadError::Conflict(admission::REFUSED.into()));
                     }
@@ -598,6 +599,21 @@ impl Journal {
                         let _ = self.finish(request, None, reason).await;
                     }
                     return Err(error);
+                }
+                if clear_speaker
+                    && admission != Admission::GiveUpAccessThenJoin
+                    && !admission::merge_running_metadata(
+                        &self.log,
+                        &execution_id,
+                        json!({"speaker": null}),
+                        None,
+                    )
+                    .await
+                    .map_err(ThreadError::Internal)?
+                {
+                    let reason = "execution is no longer active";
+                    let _ = self.finish(request, None, reason).await;
+                    return Err(ThreadError::Conflict(reason.into()));
                 }
                 request.answered_by = teammate.filter(|_| !asked);
                 Ok(json!(
@@ -809,25 +825,14 @@ impl Questions {
         (),
     > {
         let gate = self.gate.clone().lock_owned().await;
-        let review = self.register_approval(&gate, None)?;
-        Ok((gate, review))
-    }
-
-    // A read and its disclosure are separate approvals under the same gate.
-    pub fn register_approval(
-        &self,
-        _gate: &tokio::sync::OwnedMutexGuard<()>,
-        preview: Option<&Arc<Value>>,
-    ) -> Result<crate::account_calls::Review, ()> {
         let (reply, review) = crate::account_calls::Review::channel();
         self.tx
             .send(Message::AwaitApproval(PendingApproval {
                 id: review.id.clone(),
                 reply,
-                preview: preview.map(Arc::downgrade),
             }))
             .map_err(|_| ())?;
-        Ok(review)
+        Ok((gate, review))
     }
 
     pub fn tool(&self, session_id: &str) -> impl Tool {
@@ -1070,6 +1075,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn answer_clears_speaker_before_releasing_text_even_without_fresh_tokens() {
+        run_on_executor(async {
+            for (verified, speaker, expected) in [
+                (true, "prn_ada", json!("prn_ada")),
+                (false, "prn_ada", Value::Null),
+                (true, "prn_grace", Value::Null),
+            ] {
+                let (_dir, log, questions) = setup_questions(true).await;
+                admission::merge_running_metadata(
+                    &log,
+                    "exe",
+                    json!({
+                        "speaker":speaker, "requester_user_id":"prn_ada"
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+                let (tx, rx) = oneshot::channel();
+                questions
+                    .tx
+                    .send(Message::Open("q1".into(), sample_questions(), tx))
+                    .unwrap();
+                let answers = serde_json::from_value(json!({"q":{"answers":["yes"]}})).unwrap();
+                questions
+                    .api(Operation::Answer(Box::new(AnswerSubmission {
+                        id: "q1".into(),
+                        execution_id: "exe".into(),
+                        responder_user_id: "prn_ada".into(),
+                        teammate: None,
+                        verified_responder: verified,
+                        answers,
+                        refreshed_tokens: Ok(Box::default()),
+                    })))
+                    .await
+                    .unwrap();
+                assert_eq!(rx.await.unwrap().unwrap()["q"].answers, ["yes"]);
+                let pending = log.pending().await.unwrap();
+                let live: Value = serde_json::from_str(pending[0].metadata.get()).unwrap();
+                assert_eq!(
+                    live["speaker"], expected,
+                    "verified={verified} speaker={speaker}"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn disabled_and_exhausted_turns_cannot_open_or_log_another_card() {
         run_on_executor(async {
             for enabled in [false, true] {
@@ -1096,6 +1149,7 @@ pub(crate) mod tests {
                                 execution_id: "exe".into(),
                                 responder_user_id: "U1".into(),
                                 teammate: None,
+                                verified_responder: true,
                                 answers: answers.clone(),
                                 refreshed_tokens: Ok(Box::default()),
                             })))
@@ -1202,6 +1256,7 @@ pub(crate) mod tests {
                 execution_id: "exe".into(),
                 responder_user_id: who.into(),
                 teammate: (who != "U1").then(|| format!("Name of {who}")),
+                verified_responder: true,
                 answers: serde_json::from_value(json!({"q": {"answers": [text]}})).unwrap(),
                 refreshed_tokens: Ok(Box::default()),
             })))
@@ -1302,6 +1357,7 @@ pub(crate) mod tests {
                         execution_id: "exe".into(),
                         responder_user_id: who.into(),
                         teammate: (who != "U1").then(|| "Ben".into()),
+                        verified_responder: true,
                         answers: serde_json::from_value(json!({"q": {"answers": ["blue"]}}))
                             .unwrap(),
                         refreshed_tokens: Ok(Box::new(RefreshedTokens {
@@ -1320,14 +1376,22 @@ pub(crate) mod tests {
                     .unwrap()
                     .requester
             };
-            let turn = json!({"requester_user_id": "U1", "tool_token": named, "kept": 1});
+            let speaker = async |log: &ThreadLog| log.running().await.unwrap().unwrap().speaker;
+            let turn = json!({
+                "requester_user_id": "U1",
+                "speaker": "prn_ada",
+                "caller": {"Slack": {"team": "T1", "user": "U1"}},
+                "tool_token": named,
+                "kept": 1
+            });
             let (_dir, log, questions) = setup_turn(turn.clone()).await;
             approvals(&log, SLACK, &[]).await;
 
-            // Her own answer keeps her access.
+            // Her own answer keeps her access and live speaker.
             let (id, _asked) = ask(&questions);
             submit(&questions, &id, "U1", Some(&named)).await.unwrap();
             assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
+            assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
 
             // Ben's is refused without a room token, and with one that still names her.
             let (id, asked) = ask(&questions);
@@ -1336,23 +1400,26 @@ pub(crate) mod tests {
                 let refused = submit(&questions, &id, "U2", bad).await;
                 assert!(matches!(refused, Err(ThreadError::Conflict(_))));
                 assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
+                assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
                 assert!(is_open(&questions, &id).await);
             }
             let done = submit(&questions, &id, "U2", Some(&room)).await.unwrap();
             assert_eq!(done["answered_by"], "Ben");
-            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+            assert_eq!(speaker(&log).await, None);
             assert_eq!(requester(&log).await, None);
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
             let stored = log.turn("exe").await.unwrap().unwrap().metadata;
             assert!(!stored.get().contains("prn_ada"));
             let stored: Value = serde_json::from_str(stored.get()).unwrap();
             assert_eq!(stored["kept"], 1);
 
             // Her next answer was minted before that. It is delivered, and her
-            // access stays gone.
+            // access and speaker stay gone.
             let (id, asked) = ask(&questions);
             submit(&questions, &id, "U1", Some(&named)).await.unwrap();
             assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
             assert_eq!(requester(&log).await, None);
+            assert_eq!(speaker(&log).await, None);
 
             // The same when the turn changes between her answer's read and write.
             let (_dir, log, _questions) = setup_turn(turn).await;
@@ -1362,7 +1429,7 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                admission::renew(&log, "exe", &fresh(&room), true).await,
+                admission::renew(&log, "exe", &fresh(&room), true, true).await,
                 Ok(true)
             );
             let journal = Journal {
@@ -1378,6 +1445,118 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(requester(&log).await, None);
+            assert_eq!(speaker(&log).await, None);
+        });
+    }
+
+    #[test]
+    fn teammate_answer_clears_speaker_in_shared_chat_without_tokens_or_after_renewal() {
+        fn pair(token: &Value) -> (TurnToken, TurnClaims) {
+            let token: TurnToken = serde_json::from_value(token.clone()).unwrap();
+            let claims = decode_jwt_claims(&token.token).unwrap();
+            (token, claims)
+        }
+        run_on_executor(async {
+            // Case 1: shared Magnify chat Join with empty refreshed tokens.
+            let room_t1 = turn_token(CHAT, |_, _| {});
+            let turn = json!({
+                "requester_user_id": "prn_ada",
+                "speaker": "prn_ada",
+                "caller": {"ApiClient": "acl_a"},
+                "tool_token": room_t1
+            });
+            let (_dir, log, questions) = setup_turn(turn.clone()).await;
+            approvals(&log, CHAT, &[]).await;
+            let (id, asked) = ask(&questions);
+            assert!(is_open(&questions, &id).await);
+            let done = questions
+                .api(Operation::Answer(Box::new(AnswerSubmission {
+                    id,
+                    execution_id: "exe".into(),
+                    responder_user_id: "prn_ben".into(),
+                    teammate: Some("Ben".into()),
+                    verified_responder: true,
+                    answers: serde_json::from_value(json!({"q": {"answers": ["blue"]}})).unwrap(),
+                    refreshed_tokens: Ok(Box::default()),
+                })))
+                .await
+                .unwrap();
+            assert_eq!(done["answered_by"], "Ben");
+            assert_eq!(log.running().await.unwrap().unwrap().speaker, None);
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
+
+            // Case 2: shared Magnify chat Join where token was renewed concurrently in between.
+            let (_dir, log, questions) = setup_turn(turn).await;
+            approvals(&log, CHAT, &[]).await;
+            let signer =
+                TurnTokenSigner::from_pem(crate::codemode::tests::keys::pair().0.as_bytes())
+                    .unwrap();
+            let sign_room = |issued: i64| {
+                let grant = TurnGrant {
+                    principal: "prn_room".into(),
+                    fallback_principal: None,
+                    requester: None,
+                    thread_key: CHAT.into(),
+                    execution_id: "exe".into(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                };
+                let (token, claims) = signer
+                    .sign_with_private_hosts(&grant, Some(vec![]), issued)
+                    .unwrap();
+                let raw =
+                    json!({"token": token, "expires_at": claims.exp, "requester": None::<String>});
+                pair(&raw)
+            };
+            let before_read: Value = serde_json::from_str(
+                admission::running_turn(&log, "exe")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .metadata
+                    .get(),
+            )
+            .unwrap();
+            let (t2, c2) = sign_room(crate::codemode::now_secs() + 60);
+            let fresh_t2 = RefreshedTokens {
+                tool_token: Some((t2.clone(), c2)),
+                ..Default::default()
+            };
+            assert_eq!(
+                admission::renew(&log, "exe", &fresh_t2, false, false).await,
+                Ok(true)
+            );
+            // A stale write_tokens CAS against the older token loses without touching metadata.
+            let (t3, _) = sign_room(crate::codemode::now_secs() + 120);
+            let mut stale_tokens = Map::new();
+            stale_tokens.insert("tool_token".into(), json!(t3));
+            assert_eq!(
+                admission::write_tokens(&log, "exe", &before_read, stale_tokens).await,
+                Ok(false)
+            );
+            let (id, asked) = ask(&questions);
+            let done = questions
+                .api(Operation::Answer(Box::new(AnswerSubmission {
+                    id,
+                    execution_id: "exe".into(),
+                    responder_user_id: "prn_ben".into(),
+                    teammate: Some("Ben".into()),
+                    verified_responder: true,
+                    answers: serde_json::from_value(json!({"q": {"answers": ["crimson"]}}))
+                        .unwrap(),
+                    // Older token whose refresh is a no-op against renewed t2.
+                    refreshed_tokens: Ok(Box::new(RefreshedTokens {
+                        tool_token: Some(pair(&room_t1)),
+                        ..Default::default()
+                    })),
+                })))
+                .await
+                .unwrap();
+            assert_eq!(done["answered_by"], "Ben");
+            let live = log.running().await.unwrap().unwrap();
+            assert_eq!(live.speaker, None);
+            assert_eq!(live.token.unwrap().token, t2.token);
+            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["crimson"]);
         });
     }
 
@@ -1502,6 +1681,7 @@ pub(crate) mod tests {
                     execution_id: "exe".into(),
                     responder_user_id: "U1".into(),
                     teammate: None,
+                    verified_responder: true,
                     answers: answer,
                     refreshed_tokens: Ok(Box::default()),
                 })))
