@@ -5971,7 +5971,7 @@ async function closeAssistantStatus(
   await setAssistantStatus(thread, '', options, trace)
 }
 
-/** A final-answer replay shows no progress, but a person must still be able to decide. */
+/** A final-answer replay shows no progress, but a person must still be able to decide and see who joined. */
 async function* withAccountApprovals(
   thread: Thread,
   stream: AsyncIterable<SlackbotV2RendererSource>,
@@ -5985,6 +5985,8 @@ async function* withAccountApprovals(
       traceWarn(options, 'slackbotv2_account_approval_render_failed', trace, { error: errorMessage(error) })
       continue
     }
+    const note = steeringEventKind(event) === SESSION_STEERING_DELIVERED_EVENT && postMagnifyNote(thread, event, options)
+    if (note) backgroundWaitUntil(note)
     yield event
   }
 }

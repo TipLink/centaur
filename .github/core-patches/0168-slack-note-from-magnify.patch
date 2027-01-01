@@ -348,7 +348,7 @@ index a116e81b..75e56367 100644
              if let Some(id) = proof.and_then(|p| p.speaker) {
                  public.insert("turn_speaker".into(), json!(id));
 diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
-index bb7acb4c..c1341055 100644
+index bb7acb4c..394cac72 100644
 --- a/services/slackbotv2/src/index.ts
 +++ b/services/slackbotv2/src/index.ts
 @@ -137,6 +137,7 @@ import {
@@ -359,7 +359,25 @@ index bb7acb4c..c1341055 100644
  import {
    beginPromptSuggestionMessage,
    bindPromptSuggestionExecution,
-@@ -6037,6 +6038,15 @@ async function* restoreAssistantStatusAfterSteering(
+@@ -5970,7 +5971,7 @@ async function closeAssistantStatus(
+   await setAssistantStatus(thread, '', options, trace)
+ }
+ 
+-/** A final-answer replay shows no progress, but a person must still be able to decide. */
++/** A final-answer replay shows no progress, but a person must still be able to decide and see who joined. */
+ async function* withAccountApprovals(
+   thread: Thread,
+   stream: AsyncIterable<SlackbotV2RendererSource>,
+@@ -5984,6 +5985,8 @@ async function* withAccountApprovals(
+       traceWarn(options, 'slackbotv2_account_approval_render_failed', trace, { error: errorMessage(error) })
+       continue
+     }
++    const note = steeringEventKind(event) === SESSION_STEERING_DELIVERED_EVENT && postMagnifyNote(thread, event, options)
++    if (note) backgroundWaitUntil(note)
+     yield event
+   }
+ }
+@@ -6037,6 +6040,15 @@ async function* restoreAssistantStatusAfterSteering(
        if (kind === SESSION_USER_INPUT_RESOLVED_EVENT || kind === SESSION_ACCOUNT_APPROVAL_EVENT) continue
      }
      const steeringEvent = steeringEventKind(event)
@@ -429,10 +447,10 @@ index 00000000..0b3078d8
 +  }
 +}
 diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-index 6ec51913..10db501e 100644
+index 6ec51913..3c043755 100644
 --- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
 +++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
-@@ -5423,6 +5423,42 @@ describe('slackbotv2', () => {
+@@ -5423,6 +5423,77 @@ describe('slackbotv2', () => {
      expect(await threadText(parent.ts)).toContain('Deploy is fine.')
    })
  
@@ -470,6 +488,41 @@ index 6ec51913..10db501e 100644
 +    const texts = await threadTexts(parent.ts)
 +    expect(texts.filter(text => text.includes('added from Magnify: “Only the ones over $10,000.”'))).toHaveLength(1)
 +    expect(texts.join('\n')).toContain('Two payouts wait.')
++  })
++
++  it('still notes a message from Magnify after the Slack stream broke, without holding up the answer', async () => {
++    let release = () => {}
++    const held = new Promise<void>(resolve => { release = resolve })
++    bot = createTestBot({ fetch: async (input, init) => {
++      if (String(input).endsWith('chat.postMessage') && String(init?.body).includes('Magnify')) await held
++      return fetch(input, init)
++    } })
++    codexApi.autoRespond = false
++    slackApi.failStreamAppendsAfter(1, 'message_not_in_streaming_state')
++    const parent = await postUserMessage('Context before a broken stream.')
++    const mention = await sendMessage(`<@${BOT_USER_ID}> which payouts wait?`, { threadTs: parent.ts })
++    await waitFor(() => codexApi.streamCount === 1)
++    const key = threadKey(parent.ts)
++    const work = (id: string) => codexApi.emitOutputLine(key, JSON.stringify({ type: 'item.completed',
++      item: { id, type: 'commandExecution', command: 'sleep 1', status: 'completed', aggregatedOutput: 'done' } }))
++    work('one')
++    work('two')
++    await waitFor(() => codexApi.eventRequests.length === 2)
++    // The broken render leaves its own stream at the next event. Only the replay still reads.
++    work('three')
++    await waitFor(() => codexApi.streamCount === 1)
++    const joined = { execution_id: 'exe-broken', steer_id: 'exe-joined', magnify_note: {
++      name: 'Alpha', text: 'Only these.', url: 'https://magnify.example.test/share#/threads/1' } }
++    for (let i = 0; i < 2; i++) codexApi.emitSessionEvent(key, 'session.steering_delivered', joined)
++    codexApi.emitSessionEvent(key, 'session.execution_completed', {
++      execution_id: 'exe-broken', status: 'completed', result_text: 'Two payouts wait.' })
++    await waitFor(async () => (await threadText(parent.ts)).includes('Two payouts wait.'))
++    expect(await threadText(parent.ts)).not.toContain('added from Magnify')
++    release()
++    await mention.finished()
++    const texts = await threadTexts(parent.ts)
++    expect(texts.filter(text => text.includes('Alpha added from Magnify: “Only these.”'))).toHaveLength(1)
++    expect(texts.filter(text => text.includes('Two payouts wait.'))).toHaveLength(1)
 +  })
 +
    it('does not post session progress updates as standalone thread messages', async () => {
