@@ -1209,6 +1209,40 @@ pub(crate) async fn verify_turn_speaker(
     Ok(())
 }
 
+/// What a Slack thread is told about a message that joins its turn from
+/// Magnify. Only the person's own words, without the `[name · id]` that Magnify
+/// puts first for the model. `None` when that is missing.
+fn magnify_note(
+    thread_key: &ThreadKey,
+    message: &centaur_session_core::SessionMessageInput,
+    name: Option<&str>,
+    origin: &str,
+) -> Option<Value> {
+    const MAX_CHARS: usize = 300;
+    let speaker = &message.metadata["client_metadata"]["speaker"];
+    let prefix = format!(
+        "[{} · {}]",
+        speaker["name"].as_str()?,
+        speaker["principal_id"].as_str()?
+    );
+    let typed = message.parts.first()?["text"]
+        .as_str()?
+        .strip_prefix(&prefix)?;
+    let mut text = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > MAX_CHARS {
+        text = text.chars().take(MAX_CHARS - 1).chain(['…']).collect();
+    }
+    Some(json!({
+        "name": name.unwrap_or("Someone"),
+        "text": text,
+        "url": format!(
+            "{}/share#/threads/{}",
+            origin.trim_end_matches('/'),
+            urlencoding::encode(thread_key.as_str())
+        ),
+    }))
+}
+
 async fn append_messages(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1248,11 +1282,23 @@ async fn append_messages(
     }
     // Prove the person exactly as /execute does, so they can steer their own turn.
     let case_owner;
+    let note = api_client.as_deref().and_then(|client| {
+        let (viewer, _) = client.speaker.as_ref()?;
+        let magnify = non_empty_env("API_MAGNIFY_CLIENT_ID")?;
+        let origin = non_empty_env("MAGNIFY_PUBLIC_ORIGIN")?;
+        match request.messages.as_slice() {
+            [message] if client.client_id == magnify => {
+                magnify_note(&thread_key, message, viewer.name(), &origin)
+            }
+            _ => None,
+        }
+    });
     let proof =
         if let Some((viewer, approves)) = api_client.as_deref().and_then(|c| c.speaker.as_ref()) {
             Some(centaur_session_runtime::SteerProof {
                 speaker: Some(&viewer.principal),
                 account_approver: approves.then_some(viewer.principal.as_str()),
+                magnify_note: note.as_ref(),
             })
         } else if has_pair(&headers) {
             (case_owner, _) = account_viewer(
@@ -1266,6 +1312,7 @@ async fn append_messages(
             Some(centaur_session_runtime::SteerProof {
                 speaker: None,
                 account_approver: Some(&case_owner.principal),
+                magnify_note: None,
             })
         } else {
             None

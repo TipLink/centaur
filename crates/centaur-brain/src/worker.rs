@@ -1954,6 +1954,9 @@ impl Thread {
         metadata["public_input"] = json!({
             "type": "session.user_message", "payload": payload, "await_steer": steer
         });
+        if steer && let Some(note) = caller_metadata.and_then(|m| m.get("magnify_note")) {
+            metadata["public_input"]["magnify_note"] = note.clone();
+        }
         let submission = Submission {
             request_id: request_id.to_owned(),
             prompt,

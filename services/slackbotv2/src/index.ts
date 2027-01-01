@@ -137,6 +137,7 @@ import {
   cancelNudges, handleSessionUserInputInteraction, renderSessionUserInput, UserInputRenderError
 } from './user-input'
 import { handleAccountApprovalInteraction, renderAccountApprovals } from './account-approval'
+import { postMagnifyNote } from './magnify-note'
 import {
   beginPromptSuggestionMessage,
   bindPromptSuggestionExecution,
@@ -5970,7 +5971,7 @@ async function closeAssistantStatus(
   await setAssistantStatus(thread, '', options, trace)
 }
 
-/** A final-answer replay shows no progress, but a person must still be able to decide. */
+/** A final-answer replay shows no progress, but a person must still be able to decide and see who joined. */
 async function* withAccountApprovals(
   thread: Thread,
   stream: AsyncIterable<SlackbotV2RendererSource>,
@@ -5984,6 +5985,8 @@ async function* withAccountApprovals(
       traceWarn(options, 'slackbotv2_account_approval_render_failed', trace, { error: errorMessage(error) })
       continue
     }
+    const note = steeringEventKind(event) === SESSION_STEERING_DELIVERED_EVENT && postMagnifyNote(thread, event, options)
+    if (note) backgroundWaitUntil(note)
     yield event
   }
 }
@@ -6037,6 +6040,15 @@ async function* restoreAssistantStatusAfterSteering(
       if (kind === SESSION_USER_INPUT_RESOLVED_EVENT || kind === SESSION_ACCOUNT_APPROVAL_EVENT) continue
     }
     const steeringEvent = steeringEventKind(event)
+    const note = steeringEvent === SESSION_STEERING_DELIVERED_EVENT && postMagnifyNote(thread, event, options)
+    if (note) {
+      // The answer never waits for the note. It hides the status of whichever turn runs by then.
+      backgroundWaitUntil(note.then(async posted => {
+        const owner = openAssistantStatusTrackers.get(thread.id)
+        if (posted && owner) await setTrackedAssistantStatus(thread, owner, owner.current, options, trace)
+      }))
+      continue
+    }
     if (steeringEvent) {
       traceLog(
         options,

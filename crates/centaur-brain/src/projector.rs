@@ -46,6 +46,8 @@ pub struct Projector {
     active_turn: Option<String>,
     subagent_turns: HashMap<u64, Subagent>,
     pending_steers: HashMap<String, Value>,
+    /// What to tell Slack about a message once the running turn reads it.
+    pending_notes: HashMap<String, Value>,
     open_user_inputs: HashMap<String, Vec<String>>,
     resolved_user_inputs: HashSet<String>,
 }
@@ -252,6 +254,7 @@ impl Projector {
             active_turn: None,
             subagent_turns: HashMap::new(),
             pending_steers: HashMap::new(),
+            pending_notes: HashMap::new(),
             open_user_inputs: HashMap::new(),
             resolved_user_inputs: HashSet::new(),
         }
@@ -300,6 +303,10 @@ impl Projector {
                     if entry.body["await_steer"] == true {
                         self.pending_steers
                             .insert(request_id.to_owned(), Value::Object(payload));
+                        if let Some(note) = entry.body.get("magnify_note") {
+                            self.pending_notes
+                                .insert(request_id.to_owned(), note.clone());
+                        }
                     } else {
                         out.push(
                             "session.user_message",
@@ -398,6 +405,8 @@ impl Projector {
         let (turn, opening) =
             Turn::start(&self.session_id, request_id, !self.thread_announced, at_ms);
         self.thread_announced = true;
+        // A message that runs on its own joined nothing.
+        self.pending_notes.remove(request_id);
         out.lines(opening);
         self.active_turn = Some(request_id.to_owned());
         self.turns.insert(
@@ -433,6 +442,23 @@ impl Projector {
             running.reasoning_effort = label("effort");
         }
         out.lines(running.turn.event(kind, payload, entry.created_at_ms));
+        // An accepted message can still miss the turn. This one was read.
+        if kind == "run.steered"
+            && let Some(steer_id) = payload["message_id"].as_str()
+            && let Some(note) = self.pending_notes.remove(steer_id)
+        {
+            out.push(
+                "session.steering_delivered",
+                json!({
+                    "execution_id": request_id,
+                    "thread_key": self.thread_key,
+                    "steer_id": steer_id,
+                    "magnify_note": note,
+                })
+                .to_string(),
+                false,
+            );
+        }
         if !running.first_token
             && kind == "assistant.delta"
             // Providers that do not mark phases stream only answer text.
@@ -691,6 +717,45 @@ mod tests {
             );
             assert!(projector.project(&entry(6, "b", 300, &moved)).is_empty());
         }
+    }
+
+    #[test]
+    fn a_note_from_magnify_appears_once_when_the_running_turn_reads_the_message() {
+        let note = json!({"name":"Alpha","text":"hello","url":"https://magnify.example.test"});
+        let mut input =
+            json!({"type":"session.user_message","await_steer":true,"payload":{"text":"hello"}});
+        input["magnify_note"] = note.clone();
+        let running = json!({"type":"running"});
+        let moved = json!({"type":"session.steer_outcome","payload":{"steered":true}});
+        let folded = json!({"type":"result","status":"cancelled","steered":true});
+        let read = agent("run.steered", json!({"steer_index":1,"message_id":"b"}));
+        let notes = |projector: &mut Projector, entries: &[(&str, &Value)]| {
+            projector.project(&entry(1, "a", 0, &running));
+            projector.project(&entry(2, "b", 1, &input));
+            (3..)
+                .zip(entries)
+                .flat_map(|(seq, (id, body))| projector.project(&entry(seq, id, seq, body)))
+                .filter(|event| event.event_type == "session.steering_delivered")
+                .collect::<Vec<_>>()
+        };
+        // The turn can read it before or after either marker, and a resumed turn repeats the read.
+        for order in [
+            [("b", &moved), ("a", &read), ("b", &folded), ("a", &read)],
+            [("a", &read), ("b", &moved), ("a", &read), ("b", &folded)],
+            [("b", &folded), ("a", &read), ("a", &read), ("b", &moved)],
+        ] {
+            let told = notes(&mut Projector::new("session", "thread"), &order);
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0].execution_id, "a");
+            assert_eq!(
+                serde_json::from_str::<Value>(&told[0].data).unwrap(),
+                json!({"execution_id":"a","thread_key":"thread","steer_id":"b","magnify_note":note})
+            );
+        }
+        // Accepted, but the turn ended first, so it ran on its own.
+        let done = json!({"type":"result","status":"completed"});
+        let alone = [("b", &moved), ("a", &done), ("b", &running), ("b", &read)];
+        assert!(notes(&mut Projector::new("session", "thread"), &alone).is_empty());
     }
 
     fn agent(kind: &str, payload: Value) -> Value {

@@ -5423,6 +5423,77 @@ describe('slackbotv2', () => {
     expect(await threadText(parent.ts)).toContain('Deploy is fine.')
   })
 
+  it('notes a message that joined from Magnify once, and never holds up the answer', async () => {
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    bot = createProductionDefaultTestBot({ fetch: async (input, init) => {
+      if (String(input).endsWith('chat.postMessage') && String(init?.body).includes('Magnify')) await held
+      return fetch(input, init)
+    } })
+    codexApi.autoRespond = false
+    const parent = await postUserMessage('Context before a message from Magnify.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> which payouts wait?`, { threadTs: parent.ts })
+    await waitFor(() => codexApi.streamCount === 1)
+    const key = threadKey(parent.ts)
+    const joined = { execution_id: 'exe-note', steer_id: 'exe-joined', magnify_note: {
+      name: 'Alpha', text: 'Only the ones over $10,000.', url: 'https://magnify.example.test/share#/threads/1' } }
+    for (let i = 0; i < 2; i++) codexApi.emitSessionEvent(key, 'session.steering_delivered', joined)
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Two payouts wait.' }))
+    await waitFor(async () => (await threadText(parent.ts)).includes('Two payouts wait.'))
+    expect(await threadText(parent.ts)).not.toContain('added from Magnify')
+
+    // By the time it appears, the next turn works, and its status must come back.
+    const next = await sendMessage(`<@${BOT_USER_ID}> and last week?`, { threadTs: parent.ts })
+    await waitFor(() => codexApi.executes.length === 2)
+    const statuses = () => slackApi.calls.filter(call => call.method === 'assistant.threads.setStatus')
+      .map(call => stringField(call.body.status))
+    await waitFor(() => statuses().length === 3)
+    release()
+    await waitFor(() => statuses().length === 4)
+    expect(statuses()).toEqual(['Thinking...', '', 'Thinking...', 'Thinking...'])
+    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'None last week.' }))
+    await mention.finished()
+    await next.finished()
+    const texts = await threadTexts(parent.ts)
+    expect(texts.filter(text => text.includes('added from Magnify: “Only the ones over $10,000.”'))).toHaveLength(1)
+    expect(texts.join('\n')).toContain('Two payouts wait.')
+  })
+
+  it('still notes a message from Magnify after the Slack stream broke, without holding up the answer', async () => {
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    bot = createTestBot({ fetch: async (input, init) => {
+      if (String(input).endsWith('chat.postMessage') && String(init?.body).includes('Magnify')) await held
+      return fetch(input, init)
+    } })
+    codexApi.autoRespond = false
+    slackApi.failStreamAppendsAfter(1, 'message_not_in_streaming_state')
+    const parent = await postUserMessage('Context before a broken stream.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> which payouts wait?`, { threadTs: parent.ts })
+    await waitFor(() => codexApi.streamCount === 1)
+    const key = threadKey(parent.ts)
+    const work = (id: string) => codexApi.emitOutputLine(key, JSON.stringify({ type: 'item.completed',
+      item: { id, type: 'commandExecution', command: 'sleep 1', status: 'completed', aggregatedOutput: 'done' } }))
+    work('one')
+    work('two')
+    await waitFor(() => codexApi.eventRequests.length === 2)
+    // The broken render leaves its own stream at the next event. Only the replay still reads.
+    work('three')
+    await waitFor(() => codexApi.streamCount === 1)
+    const joined = { execution_id: 'exe-broken', steer_id: 'exe-joined', magnify_note: {
+      name: 'Alpha', text: 'Only these.', url: 'https://magnify.example.test/share#/threads/1' } }
+    for (let i = 0; i < 2; i++) codexApi.emitSessionEvent(key, 'session.steering_delivered', joined)
+    codexApi.emitSessionEvent(key, 'session.execution_completed', {
+      execution_id: 'exe-broken', status: 'completed', result_text: 'Two payouts wait.' })
+    await waitFor(async () => (await threadText(parent.ts)).includes('Two payouts wait.'))
+    expect(await threadText(parent.ts)).not.toContain('added from Magnify')
+    release()
+    await mention.finished()
+    const texts = await threadTexts(parent.ts)
+    expect(texts.filter(text => text.includes('Alpha added from Magnify: “Only these.”'))).toHaveLength(1)
+    expect(texts.filter(text => text.includes('Two payouts wait.'))).toHaveLength(1)
+  })
+
   it('does not post session progress updates as standalone thread messages', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false

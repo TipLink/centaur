@@ -54,7 +54,7 @@ const PRINCIPAL_OID_PREFIX: &str = "prn";
 #[derive(Clone, Debug)]
 pub(crate) struct ApiClientContext {
     id: i64,
-    client_id: String,
+    pub(crate) client_id: String,
     /// The verified person this request acts for.
     user: Option<DelegatedUser>,
     /// Paired proof on a chat write. Never used for delegation or session ownership.
@@ -92,6 +92,10 @@ impl DelegatedUser {
             has_slack_identity: reader.has_slack_identity,
             expires_at: assertion.expires_at,
         })
+    }
+
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     pub(crate) fn owns(&self, principal: &str) -> bool {

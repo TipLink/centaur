@@ -1717,7 +1717,8 @@ pub(crate) mod tests {
                 json!({
                     "request_id": id, "steer": steer, "tool_token": token,
                     "requester": "prn_ada",
-                    "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada")},
+                    "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada"),
+                        "magnify_note":{"name":"Ada"}},
                     "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
                 })
             };
@@ -1777,6 +1778,8 @@ pub(crate) mod tests {
             for execution in ["exe_1", steer_id] {
                 let stream = events(&brain, thread, execution).await;
                 assert!(stream.contains("The answer is 42."), "{stream}");
+                // It joined nothing, so Slack is told nothing.
+                assert!(!stream.contains("magnify_note"), "{stream}");
             }
             let seen = seen.lock().unwrap();
             let tokens = seen.iter().map(|entry| entry.1.clone()).collect::<Vec<_>>();
@@ -3306,6 +3309,7 @@ pub(crate) mod tests {
                         tokens["room_tool_token"] = json!(sign("exe_1", None, later));
                     }
                     metadata["running_turn_tokens"] = tokens;
+                    metadata["magnify_note"] = json!({"name":format!("Ben {id}")});
                 }
                 json!({"request_id":id,"steer":steer,"requester":ben,"input_line":input,
                     "tool_token":sign(id, ben, now()),"metadata":metadata})
@@ -3346,6 +3350,19 @@ pub(crate) mod tests {
             assert_eq!(next.execution_id, "exe_1");
             let stream = events(&brain, thread, "exe_1").await;
             assert!(stream.contains("The answer is 42."), "{stream}");
+            // Stored with the message, and told to this turn's followers once read.
+            assert_eq!(
+                stream.matches("session.steering_delivered").count(),
+                1,
+                "{stream}"
+            );
+            assert_eq!(
+                stream
+                    .matches(r#""magnify_note":{"name":"Ben exe_2"}"#)
+                    .count(),
+                1,
+                "{stream}"
+            );
 
             // The turn is over, so nothing takes another message.
             assert_eq!(
