@@ -1,0 +1,191 @@
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 75e56367..b3af3194 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -636,6 +636,9 @@ pub struct SteeringOutcome {
+     pub started_by_api_client: bool,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub reason: Option<SteeringReason>,
++    /// The turn that this one message starts if the running turn never reads it.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub steer_id: Option<String>,
+ }
+ 
+ /// Request-scoped proof. The two roles are independent, and neither sets
+@@ -3695,6 +3698,7 @@ impl SessionRuntime {
+                     execution_id: None,
+                     started_by_api_client: false,
+                     reason: None,
++                    steer_id: None,
+                 };
+             }
+         };
+@@ -3713,6 +3717,7 @@ impl SessionRuntime {
+                 execution_id: None,
+                 started_by_api_client: false,
+                 reason: None,
++                steer_id: None,
+             };
+         };
+         let mut metadata = metadata.peekable();
+@@ -3728,8 +3733,10 @@ impl SessionRuntime {
+                 execution_id: Some(active_request_id),
+                 started_by_api_client,
+                 reason: None,
++                steer_id: None,
+             };
+         };
++        let single = input_lines.len() == 1;
+         let input_lines = fold_brain_input_lines(input_lines);
+         let input_lines = match self.persona_model(session) {
+             Some(model) => input_lines_with_persona_model(input_lines, model),
+@@ -3738,6 +3745,7 @@ impl SessionRuntime {
+         let trace = SessionTraceContext::for_execution(None, None, Some(&active_request_id));
+         let mut execution_id = active_request_id;
+         let mut reason = None;
++        let mut steer_id = None;
+         for line in input_lines {
+             let line = input_line_with_session_context(thread_key, &trace, &line);
+             let mut input_line = match brain_input_line(&line) {
+@@ -3755,6 +3763,7 @@ impl SessionRuntime {
+                         execution_id: Some(execution_id),
+                         started_by_api_client,
+                         reason: None,
++                        steer_id: None,
+                     };
+                 }
+             };
+@@ -3819,6 +3828,7 @@ impl SessionRuntime {
+                     execution_id: Some(execution_id),
+                     started_by_api_client,
+                     reason: None,
++                    steer_id: None,
+                 };
+             };
+             // The Brain takes these out before it stores or replays anything.
+@@ -3842,7 +3852,9 @@ impl SessionRuntime {
+                 )
+                 .await
+             {
+-                Ok(submitted) if submitted.steered => {}
++                Ok(submitted) if submitted.steered => {
++                    steer_id = single.then_some(submitted.request_id);
++                }
+                 Ok(submitted) => {
+                     // The turn ended before the steer landed, so the brain
+                     // queued this line as a turn of its own.
+@@ -3865,6 +3877,7 @@ impl SessionRuntime {
+                             execution_id: None,
+                             started_by_api_client: false,
+                             reason: None,
++                            steer_id: None,
+                         };
+                     }
+                     let status = if error.is_rejected() {
+@@ -3885,6 +3898,7 @@ impl SessionRuntime {
+                         execution_id: Some(execution_id),
+                         started_by_api_client,
+                         reason: error.private_turn().then_some(SteeringReason::PrivateTurn),
++                        steer_id: None,
+                     };
+                 }
+             }
+@@ -3894,6 +3908,7 @@ impl SessionRuntime {
+             execution_id: Some(execution_id),
+             started_by_api_client,
+             reason,
++            steer_id,
+         }
+     }
+ 
+@@ -4067,6 +4082,7 @@ impl SessionRuntime {
+                     execution_id: None,
+                     started_by_api_client: false,
+                     reason: None,
++                    steer_id: None,
+                 });
+             }
+         }) else {
+@@ -4082,6 +4098,7 @@ impl SessionRuntime {
+                 execution_id: None,
+                 started_by_api_client: false,
+                 reason: None,
++                steer_id: None,
+             });
+         };
+         let started_by_api_client = execution.metadata["api_client_id"].is_string();
+@@ -4091,6 +4108,7 @@ impl SessionRuntime {
+                 execution_id: Some(execution_id.to_owned()),
+                 started_by_api_client,
+                 reason: None,
++                steer_id: None,
+             })
+         };
+ 
+@@ -4182,6 +4200,7 @@ impl SessionRuntime {
+             execution_id: Some(execution.execution_id),
+             started_by_api_client,
+             reason: None,
++            steer_id: None,
+         })
+     }
+ 
+@@ -10372,6 +10391,11 @@ mod tests {
+                 .expect("steer request id")
+                 .starts_with("exe_")
+         );
++        // If the running turn never reads it, the message starts this turn.
++        assert_eq!(
++            steered.steer_id.as_deref(),
++            turns[0].body["request_id"].as_str()
++        );
+         assert_eq!(turns[0].body["input_line"]["type"], "user");
+         assert_eq!(
+             turns[0].body["input_line"]["client_user_message_id"],
+@@ -10381,6 +10405,22 @@ mod tests {
+             turns[0].body["input_line"]["trace_metadata"]["execution_id"],
+             "exe_running"
+         );
++
++        // Two messages have no single turn to name, and the field is then left out.
++        let several = runtime
++            .submit_brain_steer(
++                &brain,
++                &thread_key,
++                &session,
++                vec![nanocode_steer_line(&thread_key); 2],
++                [&json!({}), &json!({})].into_iter(),
++                None,
++            )
++            .await;
++        assert_eq!(
++            serde_json::to_value(several).unwrap(),
++            json!({"status":"delivered","execution_id":"exe_running"})
++        );
+     }
+ 
+     /// The running turn can end or restart before it reads a steer, so each
+@@ -10670,6 +10710,7 @@ mod tests {
+         assert_eq!(outcome.status, SteeringStatus::Delivered);
+         assert_eq!(outcome.execution_id.as_deref(), Some("exe_new_turn"));
+         assert_eq!(outcome.reason, Some(SteeringReason::MissedTurn));
++        assert_eq!(outcome.steer_id, None);
+     }
+ 
+     fn nanocode_test_signer() -> Arc<centaur_codemode_protocol::token::TurnTokenSigner> {
+@@ -14209,6 +14250,7 @@ mod adoption_tests {
+                 execution_id: None,
+                 started_by_api_client: false,
+                 reason: None,
++                steer_id: None,
+             })
+         );
+ 
+@@ -15298,6 +15340,7 @@ mod adoption_tests {
+             execution_id: Some(id.to_owned()),
+             started_by_api_client: false,
+             reason: None,
++            steer_id: None,
+         };
+         // Neither author has a principal. Comparing only resolved ids would fold them together.
+         let mixed = [grace.clone(), message("U98765432")];
