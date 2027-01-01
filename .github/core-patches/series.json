@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "0e6874fddc1bf532721753b214ecba6e68c6d648",
+  "result_tree": "be45cea1f7a8424d28e96c137f1afb29ae0e624c",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -639,6 +639,10 @@
     {
       "file": "0168-slack-note-from-magnify.patch",
       "sha256": "584b47ae5673dab5947ffc8f7c9a085c2753319cd6dc0fb13cac775c4214f0ea"
+    },
+    {
+      "file": "0169-name-the-turn-of-an-unread-steer.patch",
+      "sha256": "3fc56651dd78345eb47a8dd4957394a6123ee8e57fd553672a47e861448e0b80"
     }
   ]
 }
