@@ -1537,7 +1537,7 @@ async fn sandbox_permissions_check_turn_claims_before_attesting() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["data"]["turn"],
-        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null, "speaker": null})
+        json!({"thread_key": key, "execution_id": execution, "active": false, "requester": null, "speaker": null, "slack_origin": false})
     );
 
     claims["requester"] = json!(subject_oid);
@@ -1670,7 +1670,7 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
     assert_eq!(
         body["data"]["turn"],
         json!({
-            "thread_key": key, "execution_id": execution, "active": true, "speaker":null,
+            "thread_key": key, "execution_id": execution, "active": true, "speaker":null, "slack_origin":false,
             "requester": {"principal_id": requester, "slack_user_id": requester_user, "slack_team_id": "T98765432"}
         })
     );
@@ -1697,7 +1697,34 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
     let turn = live().await;
     assert_eq!(turn["speaker"], body["data"]["turn"]["requester"]);
     assert!(turn["requester"].is_null());
-    running.send_replace(json!({"running":"exe_other","speaker":requester}));
+    // Missing origin (including an older Brain) must never imply Slack.
+    assert_eq!(turn["slack_origin"], false);
+    let native = json!({"running":execution,"speaker":requester,
+        "slack_caller":{"Slack":{"team":team,"user":requester_user}}});
+    running.send_replace(native.clone());
+    let turn = live().await;
+    assert_eq!(turn["slack_origin"], true);
+    assert!(turn["requester"].is_null());
+    assert_eq!(turn["speaker"]["principal_id"], requester);
+    let (_, child) = sandbox_permissions(&app, &shared).await;
+    assert_eq!(child["data"]["turn"]["slack_origin"], false);
+    assert!(child["data"]["turn"]["speaker"].is_null());
+    for (field, value) in [
+        ("started_by_api_client", json!(true)),
+        ("slack_caller", json!({"ApiClient":"acl_paired"})),
+        (
+            "slack_caller",
+            json!({"Slack":{"team":"T2","user":requester_user}}),
+        ),
+        ("slack_caller", json!({"Slack":{"team":team,"user":"U2"}})),
+        ("speaker", Value::Null),
+        ("running", json!("exe_other")),
+    ] {
+        let mut status = native.clone();
+        status[field] = value;
+        running.send_replace(status);
+        assert_eq!(live().await["slack_origin"], false, "{field}");
+    }
     assert!(live().await["speaker"].is_null());
     running.send_replace(json!({"running":execution}));
     assert!(live().await["speaker"].is_null());

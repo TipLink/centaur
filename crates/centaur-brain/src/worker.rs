@@ -308,9 +308,9 @@ pub struct ThreadStatus {
     pub receipt: Option<centaur_session_core::SteerReceipt>,
     pub running: Option<String>,
     pub speaker: Option<String>,
+    /// The original ingress remains fixed even if a teammate clears the speaker.
+    pub caller: Option<centaur_session_core::TurnCaller>,
     pub queued: Vec<String>,
-    /// Whether an API client submitted the running turn.
-    pub started_by_api_client: bool,
 }
 
 #[derive(Debug)]
@@ -874,8 +874,8 @@ impl Brain {
                         receipt: None,
                         running: None,
                         speaker: None,
+                        caller: None,
                         queued: Vec::new(),
-                        started_by_api_client: false,
                     }),
                     Err(error) => Err(error.into()),
                 };
@@ -2261,14 +2261,14 @@ impl Thread {
             },
             running: None,
             speaker: None,
+            caller: None,
             queued: Vec::new(),
-            started_by_api_client: false,
         };
         for record in pending {
             match record.state {
                 TurnState::Running => {
                     let owner = TurnOrigin::parse(record.metadata.get())?;
-                    status.started_by_api_client = owner.is_api_client();
+                    status.caller = owner.caller;
                     if !record.cancel_requested {
                         status.speaker = owner.speaker;
                     }

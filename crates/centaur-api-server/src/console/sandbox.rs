@@ -181,6 +181,13 @@ pub(crate) struct TurnRequester {
     slack_team_id: Option<String>,
 }
 
+impl TurnRequester {
+    pub(super) fn matches_slack(&self, caller: &centaur_session_core::TurnCaller) -> bool {
+        matches!(caller, centaur_session_core::TurnCaller::Slack { team, user }
+            if self.slack_team_id.as_ref() == Some(team) && self.slack_user_id.as_ref() == Some(user))
+    }
+}
+
 /// What a successfully authenticated sandbox request carries to its handler.
 #[derive(Clone, Debug)]
 pub(crate) struct SandboxBinding {

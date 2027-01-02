@@ -1,5 +1,5 @@
 diff --git a/e2e/tests/workflows.test.ts b/e2e/tests/workflows.test.ts
-index f56c934d1ec92f2ab33a403f164ba9530d174c97..ad4ab8271dc3993ed27f4ce44d41eab824c1118e 100644
+index d3c612b4806bbfa2b5a42c781a441b7494eec9bf..d4c0eafcf95c227df6a62a417be64d32c4a9d7e7 100644
 --- a/e2e/tests/workflows.test.ts
 +++ b/e2e/tests/workflows.test.ts
 @@ -177,6 +177,9 @@ async def handler(params, ctx):

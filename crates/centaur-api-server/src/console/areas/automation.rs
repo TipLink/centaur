@@ -3027,6 +3027,7 @@ struct CapabilitiesPayload<'a> {
 
 #[derive(Serialize)]
 struct TurnAttestation<'a> {
+    slack_origin: bool,
     thread_key: &'a centaur_session_core::ThreadKey,
     execution_id: &'a str,
     active: bool,
@@ -3084,15 +3085,28 @@ async fn sandbox_permissions_show(
         let active = context.active_turn(&state).await;
         // Direct subagents share the execution token. Only the executor's
         // root session may use its live speaker. Older executors omit this.
-        let speaker = active
+        let root = active
             .as_ref()
-            .filter(|_| headers.get("x-centaur-root-cell").is_some_and(|h| h == "1"))
-            .and_then(|turn| turn.speaker.as_deref());
+            .filter(|_| headers.get("x-centaur-root-cell").is_some_and(|h| h == "1"));
+        let speaker =
+            SandboxContext::attested_speaker(&pool, root.and_then(|turn| turn.speaker.as_deref()))
+                .await?;
+        // An API client can post to the same Slack thread as the same person.
+        // Require the original Slack team and user, never just a missing requester.
+        let slack_origin = claims.requester.is_none()
+            && thread_key.is_shared_room()
+            && thread_key.as_str().starts_with("slack:")
+            && root
+                .filter(|turn| !turn.started_by_api_client)
+                .and_then(|turn| turn.slack_caller.as_ref())
+                .zip(speaker.as_ref())
+                .is_some_and(|(caller, person)| person.matches_slack(caller));
         Some(TurnAttestation {
+            slack_origin,
             thread_key,
             execution_id,
             active: active.is_some(),
-            speaker: SandboxContext::attested_speaker(&pool, speaker).await?,
+            speaker,
             requester: context.attested_requester(&pool).await?,
         })
     } else {

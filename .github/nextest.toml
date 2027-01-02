@@ -44,8 +44,15 @@ test-group = 'tool-approvals-db'
 filter = 'package(centaur-company-context)'
 test-group = 'company-context-db'
 
+# A temporary default role applies to every new principal. Keep its creation
+# and cleanup apart from other principal inserts and changes to role defaults.
 [[profile.default.overrides]]
-filter = 'package(centaur-console-db) & binary(principal_provisioning)'
+filter = """
+  package(centaur-console-db) & (
+    binary(principal_provisioning) | binary(principals_validation)
+    | (binary(admin) & test(=system_settings_write_only_when_a_value_changes))
+  )
+"""
 test-group = 'console-db-provisioning'
 
 [[profile.default.overrides]]

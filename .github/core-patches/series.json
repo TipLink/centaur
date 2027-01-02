@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "1094183216e6b2c2f53cc27869fcbd00fd932fe1",
+  "result_tree": "3d16c87c1f755d57b366b14cd9c0cabd494091d3",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -738,7 +738,7 @@
     },
     {
       "file": "0198-check-native-questions-identity-and-followups.patch",
-      "sha256": "db21fa1422c54da088c7dd6111b63edc70eeaa145c86a63e9451e7c45e4211c2"
+      "sha256": "283304e179a80326a4a58fb730813427139f5aaca7a4e8f8c7718f300ad1a10a"
     },
     {
       "file": "0199-keep-classified-model-choices-on-the-current-engine.patch",
@@ -746,7 +746,11 @@
     },
     {
       "file": "0200-wait-for-workflow-suspension.patch",
-      "sha256": "de6d642a09acc0a9dfc50f2443566d7e4663ac0dcef12e345d6d174ee4c691a0"
+      "sha256": "58f5231af5ffae7dc7ee10a5157fa478afee5334cde7aa2a8d116134479d849a"
+    },
+    {
+      "file": "0201-attest-slack-room-speaker.patch",
+      "sha256": "ca8db802d4db04569c2405d57c22c935ed7dc621211f0d4d723842e389532994"
     }
   ]
 }

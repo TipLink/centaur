@@ -860,12 +860,17 @@ async fn status(
     .await
     {
         Some(Ok(status)) => {
+            use centaur_session_core::TurnCaller;
             let mut body = json!({"running": status.running, "queued": status.queued});
+            match status.caller {
+                Some(TurnCaller::ApiClient(_)) => body["started_by_api_client"] = json!(true),
+                Some(caller @ TurnCaller::Slack { .. }) if status.speaker.is_some() => {
+                    body["slack_caller"] = json!(caller);
+                }
+                Some(TurnCaller::Slack { .. }) | None => {}
+            }
             if let Some(speaker) = status.speaker {
                 body["speaker"] = json!(speaker);
-            }
-            if status.started_by_api_client {
-                body["started_by_api_client"] = json!(true);
             }
             if let Some(receipt) = status.receipt {
                 body["receipt"] = json!(receipt);
@@ -3607,6 +3612,7 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 assert_eq!(status["running"], "exe_1");
+                assert!(status.get("slack_caller").is_none());
                 status["speaker"].clone()
             };
             assert_eq!(submit("exe_1", Some("prn_ada")).await.0, 200);
@@ -3691,6 +3697,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(status["running"], "exe_1");
+            if status["speaker"].is_null() {
+                assert!(status.get("slack_caller").is_none());
+            } else {
+                assert_eq!(
+                    status["slack_caller"],
+                    json!({"Slack":{"team":"T1","user":"U1"}})
+                );
+            }
             status["speaker"].clone()
         };
         let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});

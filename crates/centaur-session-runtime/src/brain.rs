@@ -773,6 +773,9 @@ pub struct ThreadStatus {
     /// The live human on this execution. Never forward it in a session read.
     #[serde(default, skip_serializing)]
     pub speaker: Option<String>,
+    /// Original Slack ingress, for Console to compare to the current speaker.
+    #[serde(default, skip_serializing)]
+    pub slack_caller: Option<centaur_session_core::TurnCaller>,
     #[serde(default)]
     pub queued: Vec<String>,
     /// Whether an API client, not Slack ingress, submitted the running turn.
@@ -1036,10 +1039,21 @@ mod tests {
                 receipt: None,
                 running: Some("exe_running".to_owned()),
                 speaker: None,
+                slack_caller: None,
                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
                 started_by_api_client: true,
             }
         );
+
+        brain.set_thread_status(json!({
+            "running":"exe_room", "speaker":"prn_ada",
+            "slack_caller":{"Slack":{"team":"T1","user":"U1"}}
+        }));
+        let room = client.thread_status(&thread_key()).await.unwrap();
+        assert!(room.slack_caller.is_some());
+        let public = serde_json::to_value(room).unwrap();
+        assert!(public.get("speaker").is_none());
+        assert!(public.get("slack_caller").is_none());
 
         // An idle thread has no running turn and no queue.
         brain.set_thread_status(json!({"running": null, "queued": []}));

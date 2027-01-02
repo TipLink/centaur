@@ -241,9 +241,8 @@ async def handler(params, ctx):
     expect(next.reply).toBe(reply.text)
     expect(next.executionIds).toEqual([initial.execution.execution_id, next.execution.execution_id])
     expect(next.request?.assistantTurns).toContain(summary.text)
-    const human = await ironControl.turn(reply, next.execution.execution_id)
-    expect(human.principal).toEqual(automation.principal)
-    expect(human.requester?.slackUserId).toBe(USER.id)
+    expect(next.request?.userMessage).toContain(`Slack user ID: ${USER.id}`)
+    expect(await ironControl.turn(reply, next.execution.execution_id)).toEqual(automation)
     expect(await thread.sandboxes()).toHaveLength(0)
     expect(await thread.executions()).toHaveLength(0)
   } finally {
