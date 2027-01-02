@@ -152,6 +152,17 @@ function options(fetchFn: SlackbotV2Options['fetch']): SlackbotV2Options {
   }
 }
 
+test('an unreadable or unknown append receipt cannot start a second turn', async () => {
+  for (const body of ['{', 'null', '{"steering":false}', '{"steering":{"status":"unknown"}}']) {
+    const { fetchFn, requests } = fakeApi()
+    const api = options(async (url, init) =>
+      String(url).endsWith('/messages') ? new Response(body) : fetchFn(url, init)
+    )
+    await expect(forwardToSessionApi(api, forwardInput(apiMessage('one command')))).rejects.toThrow(TypeError)
+    expect(requests.some(request => request.url.endsWith('/execute'))).toBeFalse()
+  }
+})
+
 test('disabled, confirmed and ambiguous uploads never issue a duplicate completion', async () => {
   const files = [{ id: 'att_' + 'b'.repeat(32), name: 'a<!here>.txt', mimetype: 'text/plain', size: 3 }]
   const calls: string[] = []

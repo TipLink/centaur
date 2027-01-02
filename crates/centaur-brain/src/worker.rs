@@ -268,6 +268,7 @@ pub enum Command {
     },
     Status {
         thread: ThreadRef,
+        input: Option<String>,
         reply: oneshot::Sender<Result<ThreadStatus, ThreadError>>,
     },
     /// Durably append a host-generated event (activity summary or progress
@@ -281,9 +282,30 @@ pub enum Command {
     },
 }
 
+// A change of speaker never transfers responsibility for rendering the answer.
+#[derive(serde::Deserialize)]
+struct TurnOrigin {
+    caller: Option<centaur_session_core::TurnCaller>,
+    speaker: Option<String>,
+}
+
+impl TurnOrigin {
+    fn parse(metadata: &str) -> Result<Self, String> {
+        serde_json::from_str(metadata).map_err(|e| e.to_string())
+    }
+
+    fn is_api_client(&self) -> bool {
+        matches!(
+            self.caller,
+            Some(centaur_session_core::TurnCaller::ApiClient(_))
+        )
+    }
+}
+
 /// The turns a thread has not finished, from its durable log.
 #[derive(Debug)]
 pub struct ThreadStatus {
+    pub receipt: Option<centaur_session_core::SteerReceipt>,
     pub running: Option<String>,
     pub speaker: Option<String>,
     pub queued: Vec<String>,
@@ -841,10 +863,15 @@ impl Brain {
                 };
                 let _ = reply.send(outcome);
             }
-            Command::Status { thread, reply } => {
+            Command::Status {
+                thread,
+                input,
+                reply,
+            } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(thread)) => thread.status().await.map_err(ThreadError::Internal),
+                    Ok(Some(thread)) => thread.status(input).await.map_err(ThreadError::Internal),
                     Ok(None) => Ok(ThreadStatus {
+                        receipt: None,
                         running: None,
                         speaker: None,
                         queued: Vec::new(),
@@ -2190,13 +2217,48 @@ impl Thread {
             .map(|record| record.request_id))
     }
 
-    async fn status(&self) -> Result<ThreadStatus, String> {
+    // A retry must find its original target before considering the current
+    // running turn. Look up the two existing records, never their private data.
+    async fn steer_receipt(
+        &self,
+        input: &str,
+    ) -> Result<Option<centaur_session_core::SteerReceipt>, String> {
+        let Some(record) = self.log.turn(input).await.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let fields: Value =
+            serde_json::from_str(record.metadata.get()).map_err(|e| e.to_string())?;
+        let Some(target) = fields["steer_target"].as_str() else {
+            return Ok(None); // A normal start is already idempotent through execute.
+        };
+        let message_id = fields["public_input"]["payload"]["client_user_message_id"]
+            .as_str()
+            .ok_or("missing submitted message id")?;
+        let parent = self
+            .log
+            .turn(target)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("missing steer target")?;
+        let owner = TurnOrigin::parse(parent.metadata.get())?;
+        Ok(Some(centaur_session_core::SteerReceipt {
+            message_id: message_id.to_owned(),
+            target: target.to_owned(),
+            started_by_api_client: owner.is_api_client(),
+        }))
+    }
+
+    async fn status(&self, input: Option<String>) -> Result<ThreadStatus, String> {
         let pending = self
             .log
             .pending()
             .await
             .map_err(|error| error.to_string())?;
         let mut status = ThreadStatus {
+            receipt: match input {
+                Some(id) => self.steer_receipt(&id).await?,
+                None => None,
+            },
             running: None,
             speaker: None,
             queued: Vec::new(),
@@ -2205,11 +2267,10 @@ impl Thread {
         for record in pending {
             match record.state {
                 TurnState::Running => {
-                    let metadata: Value =
-                        serde_json::from_str(record.metadata.get()).unwrap_or_default();
-                    status.started_by_api_client = metadata["caller"]["ApiClient"].is_string();
+                    let owner = TurnOrigin::parse(record.metadata.get())?;
+                    status.started_by_api_client = owner.is_api_client();
                     if !record.cancel_requested {
-                        status.speaker = metadata["speaker"].as_str().map(str::to_owned);
+                        status.speaker = owner.speaker;
                     }
                     status.running = Some(record.request_id);
                 }

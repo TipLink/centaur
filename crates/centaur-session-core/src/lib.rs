@@ -578,6 +578,15 @@ pub struct SessionMessageInput {
     pub metadata: Value,
 }
 
+/// A previously accepted input. Both IDs come from the submission, even if
+/// a different execution is running now. This does not assert a model read.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct SteerReceipt {
+    pub message_id: String,
+    pub target: String,
+    pub started_by_api_client: bool,
+}
+
 /// Ingress identity for turns without a provisioned requester. Keep the two
 /// namespaces disjoint and require the complete Slack identity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

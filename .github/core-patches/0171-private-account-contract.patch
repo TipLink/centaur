@@ -1,16 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 895bdeb405f12218d2f776b95c209e7df3d84be8..a3441c99f9fb5e607f0a284fb8b4c976fd5c47e2 100644
+index 895bdeb405f12218d2f776b95c209e7df3d84be8..5a7158c85d2b6511513869e5053796d8e383480d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -642,6 +642,7 @@ dependencies = [
-  "axum",
-  "base64 0.23.1",
-  "centaur-codemode-protocol",
-+ "centaur-session-core",
-  "clap",
-  "eyre",
-  "flate2",
-@@ -673,6 +674,7 @@ version = "0.1.0"
+@@ -673,6 +673,7 @@ version = "0.1.0"
  dependencies = [
   "aws-lc-rs",
   "base64 0.23.1",
@@ -31,10 +23,10 @@ index 8f9ab7f55d7bf5a60b64c65f44fb83cf22648bad..65d2d3ec45c5f7dbdc2de38f42845bf4
  serde.workspace = true
  serde_json.workspace = true
 diff --git a/crates/centaur-codemode-protocol/src/account.rs b/crates/centaur-codemode-protocol/src/account.rs
-index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b94e83e133 100644
+index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..f87b351527a9f2bbc1d3dae79a45ea0a2c30a5c1 100644
 --- a/crates/centaur-codemode-protocol/src/account.rs
 +++ b/crates/centaur-codemode-protocol/src/account.rs
-@@ -71,6 +71,16 @@ fn one_day() -> u32 {
+@@ -71,6 +71,65 @@ fn one_day() -> u32 {
      24
  }
  
@@ -48,33 +40,76 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
 +    Send,
 +}
 +
++/// The account grant and the person have already been verified. These are
++/// the only ways an action can proceed. A continuation does no provider I/O.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Plan {
++    Approve(RequiredDecision),
++    ReadPass,
++    ContinuePrivately,
++    Unavailable,
++}
++
++impl Plan {
++    pub fn decision(self) -> Option<RequiredDecision> {
++        match self {
++            Self::Approve(decision) => Some(decision),
++            Self::ReadPass | Self::ContinuePrivately | Self::Unavailable => None,
++        }
++    }
++}
++
++/// Classify only the chat. This never proves membership or account ownership.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Chat {
++    Personal,
++    Shared,
++    /// Non-native chats (including Slack DMs) and cases have separate
++    /// enrollment rules. None supports personal reads or receives raw results.
++    Other,
++}
++
++impl Chat {
++    pub fn from_thread(thread: &str) -> Self {
++        use centaur_session_core::{AppChat, ThreadKey};
++        match ThreadKey::parse(thread).ok().and_then(|k| k.app_chat()) {
++            Some(AppChat::Personal) => Self::Personal,
++            Some(AppChat::Shared) => Self::Shared,
++            Some(AppChat::Case) | None => Self::Other,
++        }
++    }
++
++    /// No private result, including an error, may enter a shared conversation.
++    pub fn result(self, value: Value) -> Option<Value> {
++        if self == Self::Personal {
++            Some(value)
++        } else {
++            receipt(&value)
++        }
++    }
++}
++
  impl Action {
      pub fn app(&self) -> &'static str {
          match self {
-@@ -81,6 +91,50 @@ impl Action {
+@@ -81,12 +140,63 @@ impl Action {
              Self::SlackHistory { .. } | Self::SlackSend { .. } => "slack",
          }
      }
 +
-+    pub fn required_decision(&self) -> Option<RequiredDecision> {
-+        match self {
-+            Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
-+                Some(RequiredDecision::Allow)
-+            }
-+            Self::SendEmail { .. } | Self::SlackSend { .. } => Some(RequiredDecision::Send),
-+            Self::SlackHistory { .. } => None,
-+        }
-+    }
-+
-+    /// Whether this returns private content of the account. Only its owner's
-+    /// personal chat may run it.
-+    pub fn reads(&self) -> bool {
-+        match self {
-+            Self::ReadDraft { .. } | Self::SlackHistory { .. } => true,
-+            Self::CreateDraft { .. }
-+            | Self::ReplaceDraft { .. }
-+            | Self::SendEmail { .. }
-+            | Self::SlackSend { .. } => false,
++    /// One decision table for the model tool, stored approvals and executor.
++    /// This table only narrows grants. For example, Slack ingress withholds
++    /// the Slack account itself, even in a DM.
++    pub fn plan(&self, chat: Chat) -> Plan {
++        use Plan::{Approve, ContinuePrivately, ReadPass, Unavailable};
++        use RequiredDecision::{Allow, Send};
++        match (self, chat) {
++            (Self::ReadDraft { .. }, Chat::Personal) => Approve(Allow),
++            (Self::SlackHistory { .. }, Chat::Personal) => ReadPass,
++            (Self::ReadDraft { .. } | Self::SlackHistory { .. }, Chat::Shared) => ContinuePrivately,
++            (Self::ReadDraft { .. } | Self::SlackHistory { .. }, Chat::Other) => Unavailable,
++            (Self::CreateDraft { .. } | Self::ReplaceDraft { .. }, _) => Approve(Allow),
++            (Self::SendEmail { .. } | Self::SlackSend { .. }, _) => Approve(Send),
 +        }
 +    }
 +}
@@ -102,20 +137,64 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
  }
  
  // Bind both the stable provider identity and the label shown to the approver.
-@@ -131,22 +185,33 @@ impl Operation {
-         Self::target(grant, action)
-     }
+ #[derive(Clone)]
+ pub struct Operation(Value);
  
-+    /// Whether this resolved operation returns private content, as [`Action::reads`].
-+    pub fn reads(&self) -> bool {
-+        self.0["method"] == "GET"
++/// Retain the verified action when reconstructing the provider request.
++/// No decision depends on an HTTP verb, URL suffix or display label.
++pub struct Resolved {
++    pub action: Action,
++    target: Operation,
++}
++
++impl Resolved {
++    pub fn value(&self) -> &Value {
++        self.target.value()
++    }
++}
++
+ impl Operation {
+     pub fn value(&self) -> &Value {
+         &self.0
+@@ -96,9 +206,11 @@ impl Operation {
+     /// URL, method, raw MIME or bearer crosses the approval boundary.
+     pub fn propose(grant: &Value, action: Action) -> Option<Self> {
+         let target = Self::target(grant, action.clone())?;
+-        Some(Self(
+-            json!({"grant":grant,"action":action,"display":target.value()["display"]}),
+-        ))
++        Some(Self::proposal(grant, &action, &target))
 +    }
 +
-     /// Whether this resolved operation only reads Slack history. A read pass
-     /// runs nothing else, and an approval never runs this.
-     pub fn reads_slack(&self) -> bool {
++    fn proposal(grant: &Value, action: &Action, target: &Self) -> Self {
++        Self(json!({"grant":grant,"action":action,"display":target.value()["display"]}))
+     }
+ 
+     fn target(grant: &Value, action: Action) -> Option<Self> {
+@@ -120,33 +232,34 @@ impl Operation {
+     }
+ 
+     /// Rebuild the approved operation, including the entire confirmation.
+-    pub fn resolve(raw: &str, binding: &str) -> Option<Self> {
++    pub fn resolve(raw: &str, binding: &str) -> Option<Resolved> {
+         let proposal: Value = serde_json::from_str(raw).ok()?;
+         let grant = &proposal["grant"];
+         let action: Action = serde_json::from_value(proposal["action"].clone()).ok()?;
+-        if grant["binding"] != binding || Self::propose(grant, action.clone())?.value() != &proposal
+-        {
++        if grant["binding"] != binding {
+             return None;
+         }
+-        Self::target(grant, action)
+-    }
+-
+-    /// Whether this resolved operation only reads Slack history. A read pass
+-    /// runs nothing else, and an approval never runs this.
+-    pub fn reads_slack(&self) -> bool {
 -        self.0["display"]["service"] == "Slack" && self.0["method"] == "GET"
-+        self.0["display"]["service"] == "Slack" && self.reads()
++        let target = Self::target(grant, action.clone())?;
++        (Self::proposal(grant, &action, &target).value() == &proposal)
++            .then_some(Resolved { action, target })
      }
  
 -    /// A proposed Slack read its owner has yet to open privately or share. It
@@ -146,7 +225,13 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
      }
  
      pub fn gmail(account: &str, action: Action) -> Option<Self> {
-@@ -854,7 +919,7 @@ mod tests {
+@@ -849,12 +962,12 @@ mod tests {
+             json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"});
+         let proposal = propose(&grant, read.clone()).unwrap();
+         let resolved = Operation::resolve(&proposal.value().to_string(), "bound").unwrap();
+-        assert!(resolved.reads_slack());
++        assert_eq!(resolved.action.plan(Chat::Personal), Plan::ReadPass);
+         assert_eq!(resolved.value()["channel_name"], "partner-x");
          assert_eq!(resolved.value()["hours"], 24);
          assert!(Operation::resolve(&proposal.value().to_string(), "other").is_none());
          // The saved choice keeps the request, and nothing can run from it.
@@ -155,42 +240,59 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
          assert_eq!(
              choice.value(),
              &json!({"grant":{"app":"slack"},"choice":{"channel_name":"partner-x","hours":24,
-@@ -891,11 +956,83 @@ mod tests {
+@@ -891,9 +1004,108 @@ mod tests {
          let mut sender = grant;
          sender["send"] = json!(true);
          let send = propose(&sender, send).unwrap();
 -        assert!(send.slack_choice("2030-01-01T00:00:00Z").is_none());
 +        assert!(send.private_choice("2030-01-01T00:00:00Z").is_none());
          let send = Operation::resolve(&send.value().to_string(), "bound").unwrap();
-         assert!(!send.reads_slack());
-     }
- 
+-        assert!(!send.reads_slack());
++        assert_eq!(
++            send.action.plan(Chat::Personal),
++            Plan::Approve(RequiredDecision::Send)
++        );
++    }
++
 +    #[test]
-+    fn a_resolved_operation_reads_exactly_when_its_action_does() {
++    fn account_policy_covers_every_surface_before_and_after_reconstruction() {
++        use Plan::{Approve, ContinuePrivately, ReadPass, Unavailable};
++        let allow = Approve(RequiredDecision::Allow);
++        let send = Approve(RequiredDecision::Send);
 +        let gmail = json!({"app":"google-gmail-drafts","binding":"bound","email":"me@example.org"});
 +        let slack = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true,"send":true});
 +        let email = json!({"draft_id":"d1","to":"to@example.org","subject":"Hello","body":"Hello"});
-+        for (action, grant, fields, reads) in [
-+            ("read_draft", &gmail, json!({"draft_id":"d1"}), true),
++        for (action, grant, fields, plans) in [
++            (
++                "read_draft",
++                &gmail,
++                json!({"draft_id":"d1"}),
++                [allow, ContinuePrivately, Unavailable],
++            ),
 +            (
 +                "create_draft",
 +                &gmail,
 +                json!({"to":"to@example.org","subject":"Hello","body":"Hello"}),
-+                false,
++                [allow, allow, allow],
 +            ),
-+            ("replace_draft", &gmail, email.clone(), false),
-+            ("send_email", &gmail, email, false),
++            (
++                "replace_draft",
++                &gmail,
++                email.clone(),
++                [allow, allow, allow],
++            ),
++            ("send_email", &gmail, email, [send, send, send]),
 +            (
 +                "slack_send",
 +                &slack,
 +                json!({"channel_name":"release","text":"Hello"}),
-+                false,
++                [send, send, send],
 +            ),
 +            (
 +                "slack_history",
 +                &slack,
 +                json!({"channel_name":"release","question":"What is new?"}),
-+                true,
++                [ReadPass, ContinuePrivately, Unavailable],
 +            ),
 +        ] {
 +            let mut input = fields;
@@ -198,8 +300,19 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
 +            let parsed: Action = serde_json::from_value(input).unwrap();
 +            let request = Operation::propose(grant, parsed.clone()).unwrap();
 +            let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
-+            assert_eq!(parsed.reads(), reads, "{action}");
-+            assert_eq!(approved.reads(), reads, "{action}");
++            for (thread, expected) in [
++                ("api:client:p:one", plans[0]),
++                ("api:client:s:two", plans[1]),
++                ("slack:T1:C1:1.1", plans[2]),
++                ("slack:T1:D1:1.1", plans[2]),
++                ("api:client:case:one", plans[2]),
++                ("wf:daily", plans[2]),
++                ("unknown", plans[2]),
++            ] {
++                let chat = Chat::from_thread(thread);
++                assert_eq!(parsed.plan(chat), expected, "{action} in {thread}");
++                assert_eq!(approved.action.plan(chat), expected, "{action} in {thread}");
++            }
 +        }
 +    }
 +
@@ -235,12 +348,10 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
 +            assert_eq!(expected.as_ref().and_then(receipt), expected);
 +        }
 +        assert_eq!(receipt(&json!("private text")), None);
-+    }
-+
+     }
+ 
      #[test]
-     fn rejects_extra_authority() {
-         for input in [
-@@ -936,4 +1073,48 @@ mod tests {
+@@ -936,4 +1148,48 @@ mod tests {
              .is_none()
          );
      }
@@ -274,7 +385,7 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
 +            ),
 +        ] {
 +            let action: Action = serde_json::from_value(raw).unwrap();
-+            assert_eq!(action.required_decision(), expected);
++            assert_eq!(action.plan(Chat::Personal).decision(), expected);
 +        }
 +        assert_eq!(json!(RequiredDecision::Allow), "allow");
 +        assert_eq!(json!(RequiredDecision::Send), "send");
@@ -290,17 +401,17 @@ index 2d4f162740db84f3c67c72a2289520ee7e4b80ef..2afde9bf41f7b8a0d1e46f5f06f315b9
 +    }
  }
 diff --git a/crates/centaur-codemode-protocol/src/token.rs b/crates/centaur-codemode-protocol/src/token.rs
-index 3a100e4020b8ba73998d9b63e21763e8d480f16e..f3c747598218ac5bc91e29b4a0790ff6878f26b9 100644
+index 3a100e4020b8ba73998d9b63e21763e8d480f16e..97770f686bbd64566b520aa57bfa303368ea84a6 100644
 --- a/crates/centaur-codemode-protocol/src/token.rs
 +++ b/crates/centaur-codemode-protocol/src/token.rs
-@@ -16,6 +16,7 @@ use aws_lc_rs::{
+@@ -12,6 +12,7 @@
+ use std::collections::BTreeSet;
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
++use crate::account::Chat;
+ use aws_lc_rs::{
      encoding::AsDer,
      signature::{Ed25519KeyPair, KeyPair},
- };
-+use centaur_session_core::{AppChat, ThreadKey};
- use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
- use serde::{Deserialize, Serialize};
- use thiserror::Error;
 @@ -50,6 +51,21 @@ pub struct ToolPolicy {
  }
  
@@ -368,7 +479,7 @@ index 3a100e4020b8ba73998d9b63e21763e8d480f16e..f3c747598218ac5bc91e29b4a0790ff6
          until: i64,
          now: i64,
      ) -> Result<String, TokenError> {
-+        if !is_personal_app_chat(thread)
++        if Chat::from_thread(thread) != Chat::Personal
 +            || !is_principal(owner)
 +            || id.is_empty()
 +            || !digest(binding)
@@ -425,18 +536,14 @@ index 3a100e4020b8ba73998d9b63e21763e8d480f16e..f3c747598218ac5bc91e29b4a0790ff6
              .sub
              .strip_prefix("slack-read:")
              .is_none_or(str::is_empty)
-+            || !is_personal_app_chat(&pass.thread_key)
++            || Chat::from_thread(&pass.thread_key) != Chat::Personal
              || pass.exp > pass.iat.saturating_add(TTL_SECS)
              || !account_scope(&pass.owner, pass.iat, pass.exp)
              || !digest(&pass.binding)
-@@ -514,13 +560,21 @@ impl TurnTokenVerifier {
+@@ -514,13 +560,17 @@ impl TurnTokenVerifier {
      }
  }
  
-+fn is_personal_app_chat(thread: &str) -> bool {
-+    ThreadKey::parse(thread).ok().and_then(|key| key.app_chat()) == Some(AppChat::Personal)
-+}
-+
 +fn is_principal(owner: &str) -> bool {
 +    owner.strip_prefix("prn_").is_some_and(|id| !id.is_empty())
 +}
@@ -452,7 +559,7 @@ index 3a100e4020b8ba73998d9b63e21763e8d480f16e..f3c747598218ac5bc91e29b4a0790ff6
  }
  
  fn digest(value: &str) -> bool {
-@@ -817,43 +871,91 @@ mod tests {
+@@ -817,43 +867,91 @@ mod tests {
          let signer = TurnTokenSigner::from_pem(pem.as_bytes()).unwrap();
          let verifier = signer.verifier_for(AUDIENCE);
          let binding = "a".repeat(64);
@@ -558,57 +665,43 @@ index 3a100e4020b8ba73998d9b63e21763e8d480f16e..f3c747598218ac5bc91e29b4a0790ff6
          ] {
              assert!(verifier.verify_read_pass(&bad).is_err());
          }
-diff --git a/crates/centaur-codemode/Cargo.toml b/crates/centaur-codemode/Cargo.toml
-index e30600a169a629abc89f2c8d7fe7274b39349682..61968cb7d446df0415e071d59c7cb4f62da61d20 100644
---- a/crates/centaur-codemode/Cargo.toml
-+++ b/crates/centaur-codemode/Cargo.toml
-@@ -14,6 +14,7 @@ path = "src/main.rs"
- axum.workspace = true
- base64.workspace = true
- centaur-codemode-protocol.workspace = true
-+centaur-session-core.workspace = true
- clap.workspace = true
- flate2 = "1"
- futures-util.workspace = true
 diff --git a/crates/centaur-codemode/src/executor/account.rs b/crates/centaur-codemode/src/executor/account.rs
-index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..2b43bd912de31dc25fcaac6d7fb503ee3216e0b3 100644
+index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..b3a17eefd9a70246d4d882f2150402e74903d01b 100644
 --- a/crates/centaur-codemode/src/executor/account.rs
 +++ b/crates/centaur-codemode/src/executor/account.rs
-@@ -13,14 +13,20 @@ use base64::{
+@@ -13,7 +13,7 @@ use base64::{
      engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
  };
  use centaur_codemode_protocol::{
 -    account::Operation,
-+    account::{Operation, receipt},
++    account::{Action, Chat, Operation, Plan, Resolved},
      token::{ApprovedCall, ReadPass, bearer},
  };
-+use centaur_session_core::{AppChat, ThreadKey};
  use reqwest::{Client, RequestBuilder};
- use serde_json::{Value, json};
+@@ -21,25 +21,26 @@ use serde_json::{Value, json};
  use sha2::{Digest, Sha256};
  use std::time::{SystemTime, UNIX_EPOCH};
  
-+/// Whether this is a chat in an API client's own app that only its owner opens.
-+fn personal(thread: &str) -> bool {
-+    ThreadKey::parse(thread).is_ok_and(|key| key.app_chat() == Some(AppChat::Personal))
-+}
-+
- fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
+-fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
++fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Resolved> {
      let mut digest = Sha256::new();
      digest.update(claims.id().as_bytes());
-@@ -28,18 +34,14 @@ fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
+     digest.update(raw.as_bytes());
      if hex::encode(digest.finalize()) != claims.payload_hash {
          return None;
      }
 -    Operation::resolve(raw, &claims.binding).filter(|op| !op.reads_slack())
 +    // An approval alone never brings private content into another chat.
-+    Operation::resolve(raw, &claims.binding)
-+        .filter(|op| !op.reads_slack() && (!op.reads() || personal(&claims.thread_key)))
++    Operation::resolve(raw, &claims.binding).filter(|op| {
++        op.action
++            .plan(Chat::from_thread(&claims.thread_key))
++            .decision()
++            .is_some()
++    })
  }
  
 -/// A pass reads Slack history as its owner, and only its own channel if it names one.
-+/// The verifier only accepts passes for personal chats. A pass cannot authorize a write.
- fn readable(pass: &ReadPass, raw: &str) -> Option<Operation> {
+-fn readable(pass: &ReadPass, raw: &str) -> Option<Operation> {
 -    Operation::resolve(raw, &pass.binding).filter(|op| {
 -        op.reads_slack()
 -            && pass
@@ -616,11 +709,14 @@ index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..2b43bd912de31dc25fcaac6d7fb503ee
 -                .as_ref()
 -                .is_none_or(|name| op.value()["channel_name"] == *name)
 -    })
-+    Operation::resolve(raw, &pass.binding).filter(Operation::reads_slack)
++/// The verifier only accepts passes for personal chats. A pass cannot authorize a write.
++fn readable(pass: &ReadPass, raw: &str) -> Option<Resolved> {
++    Operation::resolve(raw, &pass.binding)
++        .filter(|op| op.action.plan(Chat::from_thread(&pass.thread_key)) == Plan::ReadPass)
  }
  
  pub(super) async fn execute(State(state): State<AppState>, request: Request) -> Response {
-@@ -80,12 +82,28 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) ->
+@@ -80,12 +81,24 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) ->
      let Ok(client) = state.engine.approved_client(&state.proxy_url, auth) else {
          return StatusCode::SERVICE_UNAVAILABLE.into_response();
      };
@@ -628,7 +724,7 @@ index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..2b43bd912de31dc25fcaac6d7fb503ee
 +    let thread = approval
 +        .map(|claims| claims.thread_key)
 +        .or(pass.map(|pass| pass.thread_key));
-+    let result = invoke(&client, operation.value()).await;
++    let result = invoke(&client, &operation.action, operation.value()).await;
 +    match thread
 +        .zip(result)
 +        .and_then(|(thread, result)| reply(&thread, result))
@@ -640,17 +736,84 @@ index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..2b43bd912de31dc25fcaac6d7fb503ee
  
 +/// A personal chat gets the whole result. Every other chat gets a receipt.
 +fn reply(thread: &str, result: Value) -> Option<Value> {
-+    if personal(thread) {
-+        Some(result)
-+    } else {
-+        receipt(&result)
-+    }
++    Chat::from_thread(thread).result(result)
 +}
 +
  async fn read(request: RequestBuilder) -> Option<Value> {
      read_response(request.send().await.ok()?).await
  }
-@@ -636,6 +654,119 @@ mod tests {
+@@ -183,24 +196,30 @@ fn slack_url(op: &Value, api: &str) -> Option<reqwest::Url> {
+     Some(url)
+ }
+ 
+-async fn invoke(client: &Client, op: &Value) -> Option<Value> {
+-    let url = op["url"].as_str()?;
+-    if op["display"]["service"] == "Gmail" {
+-        let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
+-        let reading = method == reqwest::Method::GET;
+-        let request = client.request(method, url);
+-        let result = read(if reading {
+-            request
+-        } else {
+-            request.json(&op["payload"])
+-        })
+-        .await?;
+-        if url.ends_with("/send") {
+-            return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
++async fn invoke(client: &Client, action: &Action, op: &Value) -> Option<Value> {
++    let api = "https://slack.com/api/";
++    match action {
++        Action::SlackSend { .. } => slack_send(client, op, api).await,
++        Action::SlackHistory { .. } => Some(slack_history(client, op, api).await),
++        Action::ReadDraft { .. }
++        | Action::CreateDraft { .. }
++        | Action::ReplaceDraft { .. }
++        | Action::SendEmail { .. } => {
++            let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
++            let request = client.request(method, op["url"].as_str()?);
++            let reading = matches!(action, Action::ReadDraft { .. });
++            let result = read(if reading {
++                request
++            } else {
++                request.json(&op["payload"])
++            })
++            .await?;
++            if matches!(action, Action::SendEmail { .. }) {
++                return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
++            }
++            draft_summary(&result, reading)
+         }
+-        return draft_summary(&result, reading);
+     }
+-    slack_call(client, op, "https://slack.com/api/").await
+ }
+ 
+ /// Find the named channel with the owner's own access. An error is the reason
+@@ -353,14 +372,6 @@ async fn slack_history(client: &Client, op: &Value, api: &str) -> Value {
+     json!({"read":true,"channel":channel_summary(&channel),"messages":messages,"complete":complete,"before":before})
+ }
+ 
+-async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
+-    if op["method"] == "POST" {
+-        slack_send(client, op, api).await
+-    } else {
+-        Some(slack_history(client, op, api).await)
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -464,7 +475,7 @@ mod tests {
+         let local = format!("http://{}/", listener.local_addr().unwrap());
+         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+         let client = Client::builder().no_proxy().build().unwrap();
+-        let result = slack_call(&client, op.value(), &local).await;
++        let result = slack_send(&client, op.value(), &local).await;
+         task.abort();
+         let (lookups, posts) = (lookups.lock().unwrap(), posts.lock().unwrap());
+         (result, lookups.clone(), posts.clone())
+@@ -636,6 +647,119 @@ mod tests {
          assert_eq!(posts.len(), 1);
      }
  
@@ -709,14 +872,14 @@ index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..2b43bd912de31dc25fcaac6d7fb503ee
 +        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 +        let local = format!("http://{}", listener.local_addr().unwrap());
 +        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-+        let action = serde_json::from_value(action.clone()).unwrap();
-+        let op = Operation::gmail("me@example.org", action).unwrap();
++        let action: Action = serde_json::from_value(action.clone()).unwrap();
++        let op = Operation::gmail("me@example.org", action.clone()).unwrap();
 +        let mut op = op.value().clone();
 +        let url = op["url"].as_str().unwrap();
 +        let url = url.replace("https://gmail.mtls.googleapis.com", &local);
 +        op["url"] = json!(url);
 +        let client = Client::builder().no_proxy().build().unwrap();
-+        let result = invoke(&client, &op).await;
++        let result = invoke(&client, &action, &op).await;
 +        task.abort();
 +        let calls = calls.lock().unwrap().clone();
 +        (result, calls)
@@ -770,6 +933,15 @@ index 6e0b3e4f52d6917f97042df02a5a4f0a798b93e2..2b43bd912de31dc25fcaac6d7fb503ee
      #[test]
      fn an_approval_covers_only_its_own_channel() {
          let grant = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","send":true});
+@@ -720,7 +844,7 @@ mod tests {
+         let local = format!("http://{}/", listener.local_addr().unwrap());
+         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+         let client = Client::builder().no_proxy().build().unwrap();
+-        let result = slack_call(&client, op.value(), &local).await.unwrap();
++        let result = slack_history(&client, op.value(), &local).await;
+         task.abort();
+         let queries = queries.lock().unwrap().clone();
+         (result, queries)
 diff --git a/crates/centaur-codemode/src/executor_tests.rs b/crates/centaur-codemode/src/executor_tests.rs
 index 8ae03a31751a31a0d259502b064749ccb9038e2f..629f4c5cbf348b559b896414fb44b27483af0be9 100644
 --- a/crates/centaur-codemode/src/executor_tests.rs
@@ -979,7 +1151,7 @@ index 6c729d7a6901895b79e9861f7dd437e9853fdd3b..0e449ff7e50850e421da57a46a03ac8e
      assert_eq!(status, StatusCode::OK, "{body}");
      assert_eq!(body["secrets"].as_array().unwrap().len(), 1);
 diff --git a/crates/centaur-session-core/src/lib.rs b/crates/centaur-session-core/src/lib.rs
-index a8a74089da752ba04a5a2dbacea26f766aa3a763..dc05af7a21003c3bd80f101af5fca744f73574b9 100644
+index a8a74089da752ba04a5a2dbacea26f766aa3a763..3b8bcf9404c523ab12827351394e0faa476f05cd 100644
 --- a/crates/centaur-session-core/src/lib.rs
 +++ b/crates/centaur-session-core/src/lib.rs
 @@ -400,6 +400,16 @@ impl ThreadKey {
@@ -999,7 +1171,23 @@ index a8a74089da752ba04a5a2dbacea26f766aa3a763..dc05af7a21003c3bd80f101af5fca744
      /// Whether one person has this chat to themselves: a Slack 1:1 direct
      /// message or a personal app chat. It says who is in the room and grants
      /// nothing.
-@@ -968,6 +978,29 @@ mod tests {
+@@ -568,6 +578,15 @@ pub struct SessionMessageInput {
+     pub metadata: Value,
+ }
+ 
++/// A previously accepted input. Both IDs come from the submission, even if
++/// a different execution is running now. This does not assert a model read.
++#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
++pub struct SteerReceipt {
++    pub message_id: String,
++    pub target: String,
++    pub started_by_api_client: bool,
++}
++
+ /// Ingress identity for turns without a provisioned requester. Keep the two
+ /// namespaces disjoint and require the complete Slack identity.
+ #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+@@ -968,6 +987,29 @@ mod tests {
          );
      }
  

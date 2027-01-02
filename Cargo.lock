@@ -642,7 +642,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "centaur-codemode-protocol",
- "centaur-session-core",
  "clap",
  "eyre",
  "flate2",

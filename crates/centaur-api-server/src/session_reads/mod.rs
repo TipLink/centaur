@@ -91,6 +91,9 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
             .map(Option::unwrap_or_default)
     };
     let channel = fields("channel")?;
+    // The execution's own origin survives a steer. An ownerless turn by
+    // itself proves nothing, even in a thread created by a scheduled job.
+    let active = fields("active_turn_owner")?;
     let author = |fields: &Value| author(fields, !channel.is_null());
     let participants = fields("participants")?;
     let participants: Vec<_> = participants
@@ -110,7 +113,8 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
         "participants": participants,
         "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
         "latest_turn": fields("latest_turn")?,
-        "active_turn_owner": author(&fields("active_turn_owner")?),
+        "active_turn_owner": author(&active),
+        "active_turn_is_workflow": active["source"] == centaur_workflows::WORKFLOW_SOURCE,
         "last_event_id": row.try_get::<i64, _>("last_event_id")?,
         "last_activity_at": timestamp(&row,"last_activity_at")?,
         "created_at": timestamp(&row,"created_at")?,

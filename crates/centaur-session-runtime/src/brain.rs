@@ -132,7 +132,7 @@ pub(crate) fn caller_idempotency_key(
     idempotency_key.map(|key| format!("api_client:{scope}\n{key}"))
 }
 
-/// A fresh request id, for turns with no idempotency key and for steers.
+/// A fresh request id for inputs without an idempotency key.
 pub fn new_request_id() -> String {
     format!("exe_{}", uuid::Uuid::new_v4().simple())
 }
@@ -453,9 +453,22 @@ impl BrainClient {
 
     /// The thread's unfinished turns, from the brain's durable log.
     pub async fn thread_status(&self, thread_key: &ThreadKey) -> Result<ThreadStatus, BrainError> {
+        self.status_for_input(thread_key, None).await
+    }
+
+    pub(crate) async fn status_for_input(
+        &self,
+        thread_key: &ThreadKey,
+        input: Option<&str>,
+    ) -> Result<ThreadStatus, BrainError> {
+        let mut url = self.thread_root_url(thread_key);
+        if let Some(id) = input {
+            url.push_str("?input=");
+            url.push_str(&urlencoding::encode(id));
+        }
         let response = self
             .control
-            .get(self.thread_root_url(thread_key))
+            .get(url)
             .header(
                 reqwest::header::AUTHORIZATION,
                 self.auth_header(thread_key)?,
@@ -753,6 +766,8 @@ pub struct TurnSubmitted {
 /// A thread's unfinished turns: one running turn, if any, and its queue.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ThreadStatus {
+    #[serde(default, skip_serializing)]
+    pub receipt: Option<centaur_session_core::SteerReceipt>,
     #[serde(default)]
     pub running: Option<String>,
     /// The live human on this execution. Never forward it in a session read.
@@ -1018,6 +1033,7 @@ mod tests {
         assert_eq!(
             status,
             ThreadStatus {
+                receipt: None,
                 running: Some("exe_running".to_owned()),
                 speaker: None,
                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],

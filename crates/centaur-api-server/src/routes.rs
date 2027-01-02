@@ -1698,6 +1698,12 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value) 
         fields.remove("question_asker");
         fields.remove("turn_speaker");
         fields.remove("slackbot_human");
+        // The workflow host calls the runtime directly. A chat client may not
+        // turn a human request into room-controlled work, even on a late steer.
+        if fields.get("source").and_then(Value::as_str) == Some(centaur_workflows::WORKFLOW_SOURCE)
+        {
+            fields.remove("source");
+        }
         if caller_class != CallerClass::Console {
             fields.remove("requester_principal_foreign_id");
         }
@@ -2692,6 +2698,21 @@ mod session_authorization_tests {
             sanitize_workflow_name(&super::ThreadKey::parse(key).unwrap(), &mut fields);
             assert_eq!(fields.get("workflow_name").is_some(), kept, "{key}");
             assert_eq!(fields["source"], "x");
+        }
+    }
+
+    #[test]
+    fn interactive_callers_cannot_claim_workflow_control() {
+        for class in [
+            CallerClass::Console,
+            CallerClass::Admin,
+            CallerClass::ApiClient,
+            CallerClass::Ingress,
+            CallerClass::Principal,
+        ] {
+            let mut fields = json!({"source": centaur_workflows::WORKFLOW_SOURCE});
+            sanitize_requester_metadata(class, &mut fields);
+            assert_eq!(fields, json!({}));
         }
     }
 

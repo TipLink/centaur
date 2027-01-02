@@ -12,11 +12,11 @@
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::account::Chat;
 use aws_lc_rs::{
     encoding::AsDer,
     signature::{Ed25519KeyPair, KeyPair},
 };
-use centaur_session_core::{AppChat, ThreadKey};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -369,7 +369,7 @@ impl TurnTokenSigner {
         until: i64,
         now: i64,
     ) -> Result<String, TokenError> {
-        if !is_personal_app_chat(thread)
+        if Chat::from_thread(thread) != Chat::Personal
             || !is_principal(owner)
             || id.is_empty()
             || !digest(binding)
@@ -507,7 +507,7 @@ impl TurnTokenVerifier {
             .sub
             .strip_prefix("slack-read:")
             .is_none_or(str::is_empty)
-            || !is_personal_app_chat(&pass.thread_key)
+            || Chat::from_thread(&pass.thread_key) != Chat::Personal
             || pass.exp > pass.iat.saturating_add(TTL_SECS)
             || !account_scope(&pass.owner, pass.iat, pass.exp)
             || !digest(&pass.binding)
@@ -558,10 +558,6 @@ impl TurnTokenVerifier {
         }
         Ok(data.claims)
     }
-}
-
-fn is_personal_app_chat(thread: &str) -> bool {
-    ThreadKey::parse(thread).ok().and_then(|key| key.app_chat()) == Some(AppChat::Personal)
 }
 
 fn is_principal(owner: &str) -> bool {

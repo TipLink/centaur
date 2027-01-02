@@ -49,6 +49,9 @@ pub trait SlackBotTokenResolver: Send + Sync {
     async fn resolve_bot_token(&self, bot_id: &str) -> Result<String, WorkflowRuntimeError>;
 }
 
+/// Reserved origin for turns submitted directly by the workflow host.
+pub const WORKFLOW_SOURCE: &str = "absurd_workflow";
+
 pub const WORKFLOW_QUEUE: &str = "centaur_workflows";
 pub const WORKFLOW_SCHEDULE_QUEUE: &str = "centaur_workflow_schedules";
 /// The queues whose tasks run in a workflow host sandbox.
@@ -4000,7 +4003,7 @@ fn agent_metadata(
     if !metadata.is_object() {
         metadata = json!({});
     }
-    object_insert(&mut metadata, "source", json!("absurd_workflow"));
+    object_insert(&mut metadata, "source", json!(WORKFLOW_SOURCE));
     object_insert(&mut metadata, "workflow_name", json!(input.workflow_name));
     object_insert(&mut metadata, "workflow_task_id", json!(ctx.task_id()));
     object_insert(&mut metadata, "workflow_run_id", json!(ctx.run_id()));

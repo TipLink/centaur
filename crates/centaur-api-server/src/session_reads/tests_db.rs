@@ -35,7 +35,8 @@ async fn summary_rows_match_before_and_after_optimization() {
           ('live','b','running','{"public_input":{"payload":{"slack_user_id":"U1"}}}',NULL,3,NULL,NULL,NULL,NULL),
           ('live','c','queued','{"public_input":{"payload":{"slack_user_id":"U2"}}}',NULL,4,NULL,
            '[4,2000000000001,"c",{}]',4,4),
-          ('empty','q','queued','{"principal_id":"waiting"}',NULL,1,NULL,NULL,NULL,NULL),
+          ('empty','q','queued','{"principal_id":"waiting","public_input":{"payload":{"source":"absurd_workflow"}}}',
+           NULL,1,NULL,NULL,NULL,NULL),
           ('mine','e','completed','{}',NULL,3,4,NULL,NULL,NULL),
           ('mine','d','completed','{"public_input":{"payload":{"text":"ask"}}}','{"ok":{"message":"answer"}}',
            1,2,'[2,2000000000010,"d",{}]',2,2);
@@ -61,10 +62,10 @@ async fn summary_rows_match_before_and_after_optimization() {
         let mut results = Vec::new();
         for sql in [include_str!("summaries_0096.sql"), current] {
             let sql = format!(
-                "SELECT to_jsonb(r) FROM ({}) r",
+                "SELECT r.*, to_jsonb(r) AS full_row FROM ({}) r",
                 sql.replace("nanocode.", "pg_temp.")
             );
-            let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(json!({"channel":{"channel":{"team_id":"T1","channel_id":"C1"}}}))
                 .bind("api:parity:")
                 .bind(None::<String>)
@@ -82,7 +83,19 @@ async fn summary_rows_match_before_and_after_optimization() {
                 .await
                 .unwrap();
             assert_eq!(rows.len(), expected);
-            results.push(rows);
+            let complete = rows
+                .iter()
+                .map(|r| r.get::<Value, _>("full_row"))
+                .collect::<Vec<_>>();
+            for row in rows {
+                let wire = summary(row).unwrap();
+                assert_eq!(
+                    wire["active_turn_is_workflow"],
+                    wire["active_execution_id"] == "q",
+                    "only the job has a workflow origin"
+                );
+            }
+            results.push(complete);
         }
         assert_eq!(results[0], results[1], "{view} limit {limit}");
         let rows = &results[1];

@@ -54,6 +54,8 @@ pub struct AppendedMessage {
     pub message_id: String,
     /// Only the insert wins the right to steer. A conflict keeps the original ID.
     pub inserted: bool,
+    /// A repeated command must match the original content and ingress identity.
+    pub same_input: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -438,7 +440,16 @@ impl PgSessionStore {
                 on conflict (thread_key, client_message_id)
                     where client_message_id is not null
                 do update set client_message_id = excluded.client_message_id
-                returning message_id, message_id = $1 as inserted
+                returning message_id, message_id = $1 as inserted,
+                    -- Compare stable actor fields, not the delivery's trace metadata.
+                    message_id = $1 or (role = $4 and parts = $5
+                        and metadata #> '{speaker,principal_id}' is not distinct from
+                            $6::jsonb #> '{speaker,principal_id}'
+                        and not exists (
+                            select from unnest(array['api_client_id','requester_principal_foreign_id',
+                                'slack_team_id','slack_user_id','principal_id']) as k
+                            where metadata -> k is distinct from $6::jsonb -> k
+                        )) as same_input
                 "#,
             )
             .bind(&message_id)

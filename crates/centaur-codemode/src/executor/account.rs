@@ -13,21 +13,15 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use centaur_codemode_protocol::{
-    account::{Operation, receipt},
+    account::{Action, Chat, Operation, Plan, Resolved},
     token::{ApprovedCall, ReadPass, bearer},
 };
-use centaur_session_core::{AppChat, ThreadKey};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Whether this is a chat in an API client's own app that only its owner opens.
-fn personal(thread: &str) -> bool {
-    ThreadKey::parse(thread).is_ok_and(|key| key.app_chat() == Some(AppChat::Personal))
-}
-
-fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
+fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Resolved> {
     let mut digest = Sha256::new();
     digest.update(claims.id().as_bytes());
     digest.update(raw.as_bytes());
@@ -35,13 +29,18 @@ fn authorized(claims: &ApprovedCall, raw: &str) -> Option<Operation> {
         return None;
     }
     // An approval alone never brings private content into another chat.
-    Operation::resolve(raw, &claims.binding)
-        .filter(|op| !op.reads_slack() && (!op.reads() || personal(&claims.thread_key)))
+    Operation::resolve(raw, &claims.binding).filter(|op| {
+        op.action
+            .plan(Chat::from_thread(&claims.thread_key))
+            .decision()
+            .is_some()
+    })
 }
 
 /// The verifier only accepts passes for personal chats. A pass cannot authorize a write.
-fn readable(pass: &ReadPass, raw: &str) -> Option<Operation> {
-    Operation::resolve(raw, &pass.binding).filter(Operation::reads_slack)
+fn readable(pass: &ReadPass, raw: &str) -> Option<Resolved> {
+    Operation::resolve(raw, &pass.binding)
+        .filter(|op| op.action.plan(Chat::from_thread(&pass.thread_key)) == Plan::ReadPass)
 }
 
 pub(super) async fn execute(State(state): State<AppState>, request: Request) -> Response {
@@ -85,7 +84,7 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> 
     let thread = approval
         .map(|claims| claims.thread_key)
         .or(pass.map(|pass| pass.thread_key));
-    let result = invoke(&client, operation.value()).await;
+    let result = invoke(&client, &operation.action, operation.value()).await;
     match thread
         .zip(result)
         .and_then(|(thread, result)| reply(&thread, result))
@@ -97,11 +96,7 @@ pub(super) async fn execute(State(state): State<AppState>, request: Request) -> 
 
 /// A personal chat gets the whole result. Every other chat gets a receipt.
 fn reply(thread: &str, result: Value) -> Option<Value> {
-    if personal(thread) {
-        Some(result)
-    } else {
-        receipt(&result)
-    }
+    Chat::from_thread(thread).result(result)
 }
 
 async fn read(request: RequestBuilder) -> Option<Value> {
@@ -201,24 +196,30 @@ fn slack_url(op: &Value, api: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
-async fn invoke(client: &Client, op: &Value) -> Option<Value> {
-    let url = op["url"].as_str()?;
-    if op["display"]["service"] == "Gmail" {
-        let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
-        let reading = method == reqwest::Method::GET;
-        let request = client.request(method, url);
-        let result = read(if reading {
-            request
-        } else {
-            request.json(&op["payload"])
-        })
-        .await?;
-        if url.ends_with("/send") {
-            return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
+async fn invoke(client: &Client, action: &Action, op: &Value) -> Option<Value> {
+    let api = "https://slack.com/api/";
+    match action {
+        Action::SlackSend { .. } => slack_send(client, op, api).await,
+        Action::SlackHistory { .. } => Some(slack_history(client, op, api).await),
+        Action::ReadDraft { .. }
+        | Action::CreateDraft { .. }
+        | Action::ReplaceDraft { .. }
+        | Action::SendEmail { .. } => {
+            let method = reqwest::Method::from_bytes(op["method"].as_str()?.as_bytes()).ok()?;
+            let request = client.request(method, op["url"].as_str()?);
+            let reading = matches!(action, Action::ReadDraft { .. });
+            let result = read(if reading {
+                request
+            } else {
+                request.json(&op["payload"])
+            })
+            .await?;
+            if matches!(action, Action::SendEmail { .. }) {
+                return Some(json!({"sent":true,"message_id":result["id"].as_str()?}));
+            }
+            draft_summary(&result, reading)
         }
-        return draft_summary(&result, reading);
     }
-    slack_call(client, op, "https://slack.com/api/").await
 }
 
 /// Find the named channel with the owner's own access. An error is the reason
@@ -371,14 +372,6 @@ async fn slack_history(client: &Client, op: &Value, api: &str) -> Value {
     json!({"read":true,"channel":channel_summary(&channel),"messages":messages,"complete":complete,"before":before})
 }
 
-async fn slack_call(client: &Client, op: &Value, api: &str) -> Option<Value> {
-    if op["method"] == "POST" {
-        slack_send(client, op, api).await
-    } else {
-        Some(slack_history(client, op, api).await)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,7 +475,7 @@ mod tests {
         let local = format!("http://{}/", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Client::builder().no_proxy().build().unwrap();
-        let result = slack_call(&client, op.value(), &local).await;
+        let result = slack_send(&client, op.value(), &local).await;
         task.abort();
         let (lookups, posts) = (lookups.lock().unwrap(), posts.lock().unwrap());
         (result, lookups.clone(), posts.clone())
@@ -709,14 +702,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let action = serde_json::from_value(action.clone()).unwrap();
-        let op = Operation::gmail("me@example.org", action).unwrap();
+        let action: Action = serde_json::from_value(action.clone()).unwrap();
+        let op = Operation::gmail("me@example.org", action.clone()).unwrap();
         let mut op = op.value().clone();
         let url = op["url"].as_str().unwrap();
         let url = url.replace("https://gmail.mtls.googleapis.com", &local);
         op["url"] = json!(url);
         let client = Client::builder().no_proxy().build().unwrap();
-        let result = invoke(&client, &op).await;
+        let result = invoke(&client, &action, &op).await;
         task.abort();
         let calls = calls.lock().unwrap().clone();
         (result, calls)
@@ -851,7 +844,7 @@ mod tests {
         let local = format!("http://{}/", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Client::builder().no_proxy().build().unwrap();
-        let result = slack_call(&client, op.value(), &local).await.unwrap();
+        let result = slack_history(&client, op.value(), &local).await;
         task.abort();
         let queries = queries.lock().unwrap().clone();
         (result, queries)

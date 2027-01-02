@@ -622,9 +622,20 @@ index 394cac725beacfed24b7d32f4431c94930065182..b9e78fd3d7d67843a0e77eb1bedba08c
      if (note) {
        // The answer never waits for the note. It hides the status of whichever turn runs by then.
 diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
-index 06b281143cc08e728070188b10b5446d85e419e3..8c8ab3d74ca19dee95ba52567ba7ac997490288a 100644
+index 06b281143cc08e728070188b10b5446d85e419e3..161db9e0bef81e85d342933ef1f9e3a8bb9a2348 100644
 --- a/services/slackbotv2/src/session-api.ts
 +++ b/services/slackbotv2/src/session-api.ts
+@@ -76,8 +76,8 @@ export function isRetryableSessionApiError(error: unknown): boolean {
+   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TypeError')
+ }
+ 
+-// GET /events can replay a transport failure. Repeating POST /messages after a
+-// lost response could deliver the same steer again.
++// A stream can resume from its cursor. For an append, keep the original
++// message id and let Core resolve its placement before starting any work.
+ export function isRetryableEventStreamError(error: unknown): boolean {
+   const seen = new Set<object>()
+   while (typeof error === 'object' && error !== null && !seen.has(error)) {
 @@ -97,33 +97,35 @@ export function renderRetryDelayMs(attempt: number): number {
    return Math.min(250 * 2 ** attempt, 5_000)
  }
@@ -739,9 +750,19 @@ index 06b281143cc08e728070188b10b5446d85e419e3..8c8ab3d74ca19dee95ba52567ba7ac99
      )
    }
    const response = await fetchWithTimeout(
-@@ -2134,9 +2141,13 @@ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
+@@ -2130,13 +2137,21 @@ const APPEND_STEERING_STATUSES = new Set([
+ ])
+ 
+ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
+-  if (!isJsonObject(body) || !isJsonObject(body.steering)) return undefined
++  // No steering is valid for an ordinary append. A broken receipt must
++  // never become permission to call /execute.
++  if (!isJsonObject(body)) throw new TypeError('Invalid append receipt')
++  if (body.steering == null) return undefined
++  if (!isJsonObject(body.steering)) throw new TypeError('Invalid steering receipt')
    const status = stringValue(body.steering.status)
-   if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined
+-  if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined
++  if (!status || !APPEND_STEERING_STATUSES.has(status)) throw new TypeError('Unknown steering status')
    const executionId = stringValue(body.steering.execution_id)
 +  const steerId = stringValue(body.steering.steer_id)
 +  const reason = body.steering.reason
@@ -753,7 +774,7 @@ index 06b281143cc08e728070188b10b5446d85e419e3..8c8ab3d74ca19dee95ba52567ba7ac99
      ...(body.steering.started_by_api_client === true ? { started_by_api_client: true } : {})
    }
  }
-@@ -2220,7 +2231,8 @@ async function postInterruptSessionExecution(
+@@ -2220,7 +2235,8 @@ async function postInterruptSessionExecution(
    options: SlackbotV2Options,
    threadId: string,
    reason: string,
@@ -763,7 +784,7 @@ index 06b281143cc08e728070188b10b5446d85e419e3..8c8ab3d74ca19dee95ba52567ba7ac99
  ): Promise<SlackbotV2InterruptSessionResponse> {
    const fetchFn = options.fetch ?? fetch
    const response = await fetchWithTimeout(
-@@ -2229,7 +2241,7 @@ async function postInterruptSessionExecution(
+@@ -2229,7 +2245,7 @@ async function postInterruptSessionExecution(
      {
        method: 'POST',
        headers: apiHeaders(options),
@@ -772,7 +793,7 @@ index 06b281143cc08e728070188b10b5446d85e419e3..8c8ab3d74ca19dee95ba52567ba7ac99
      },
      sessionApiTimeoutMs(options),
      'interrupt session'
-@@ -2348,17 +2360,19 @@ export function apiHeaders(options: SlackbotV2Options, jsonBody = true): Headers
+@@ -2348,17 +2364,19 @@ export function apiHeaders(options: SlackbotV2Options, jsonBody = true): Headers
  async function toSessionMessage(
    options: SlackbotV2Options,
    message: SlackbotV2ApiMessage,
@@ -799,7 +820,7 @@ index 06b281143cc08e728070188b10b5446d85e419e3..8c8ab3d74ca19dee95ba52567ba7ac99
    }
  }
  
-@@ -2519,6 +2533,7 @@ function toCodexInputLineWithStaged(
+@@ -2519,6 +2537,7 @@ function toCodexInputLineWithStaged(
    return JSON.stringify({
      type: 'user',
      thread_key: threadId,
@@ -1499,10 +1520,28 @@ index 3c043755f3c479214c5c85327329fe3284138cd2..c90a4b6bb177a13177dce48f669c458a
          harness_switched: false,
          persona_id: body.persona_id ?? null,
 diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
-index 2cd2dda2e23f301667fb40a70c6d9fd0b381f391..3c3cc0023ab338d94920155d98da0d68a54c15ba 100644
+index 2cd2dda2e23f301667fb40a70c6d9fd0b381f391..8f820301a4d22b1857e38be1e71595ca0d6774f9 100644
 --- a/services/slackbotv2/test/session-api.test.ts
 +++ b/services/slackbotv2/test/session-api.test.ts
-@@ -273,6 +273,7 @@ describe('native question deployment admission', () => {
+@@ -152,6 +152,17 @@ function options(fetchFn: SlackbotV2Options['fetch']): SlackbotV2Options {
+   }
+ }
+ 
++test('an unreadable or unknown append receipt cannot start a second turn', async () => {
++  for (const body of ['{', 'null', '{"steering":false}', '{"steering":{"status":"unknown"}}']) {
++    const { fetchFn, requests } = fakeApi()
++    const api = options(async (url, init) =>
++      String(url).endsWith('/messages') ? new Response(body) : fetchFn(url, init)
++    )
++    await expect(forwardToSessionApi(api, forwardInput(apiMessage('one command')))).rejects.toThrow(TypeError)
++    expect(requests.some(request => request.url.endsWith('/execute'))).toBeFalse()
++  }
++})
++
+ test('disabled, confirmed and ambiguous uploads never issue a duplicate completion', async () => {
+   const files = [{ id: 'att_' + 'b'.repeat(32), name: 'a<!here>.txt', mimetype: 'text/plain', size: 3 }]
+   const calls: string[] = []
+@@ -273,6 +284,7 @@ describe('native question deployment admission', () => {
        const execute = requests.find(request => request.url.endsWith('/execute'))!.body as JsonObject
        expect((execute.metadata as JsonObject).supports_user_input).toBe(enabled)
        expect((execute.metadata as JsonObject).supports_account_approval).toBe(enabled)
@@ -1510,7 +1549,7 @@ index 2cd2dda2e23f301667fb40a70c6d9fd0b381f391..3c3cc0023ab338d94920155d98da0d68
        expect((executeLine(requests).trace_metadata as JsonObject).supports_user_input).toBe(enabled)
      }
    })
-@@ -730,6 +731,23 @@ describe('session interruption', () => {
+@@ -730,6 +742,23 @@ describe('session interruption', () => {
      )
      expect(interrupt?.body).toEqual({ reason: 'Interrupted from Slack by U1' })
    })
@@ -1534,7 +1573,7 @@ index 2cd2dda2e23f301667fb40a70c6d9fd0b381f391..3c3cc0023ab338d94920155d98da0d68
  })
  
  describe('Slack display text fallback', () => {
-@@ -1829,6 +1847,25 @@ describe('session principal display name', () => {
+@@ -1829,6 +1858,25 @@ describe('session principal display name', () => {
      expect(channelExecute?.metadata?.slack_team_id).toBeUndefined()
    })
  
@@ -1560,7 +1599,7 @@ index 2cd2dda2e23f301667fb40a70c6d9fd0b381f391..3c3cc0023ab338d94920155d98da0d68
    test('channel bots keep their author but cannot act as a human requester', async () => {
      for (const source of ['sdk', 'bot_id', 'bot_profile', 'subtype', 'profile'] as const) {
        const { fetchFn, requests } = fakeApi()
-@@ -1952,3 +1989,39 @@ describe('session principal display name', () => {
+@@ -1952,3 +2000,39 @@ describe('session principal display name', () => {
      expect('slack_conversation_name' in (createBody(requests).metadata ?? {})).toBe(false)
    })
  })

@@ -484,7 +484,7 @@ index c5cd266496052b04c756db3cdd2ee6daa56a1527..1113564a4824fb45b75dff3f035df3ca
      async fn approval_rejections_have_a_safe_typed_reason() {
          let response = ApiError::Workflow(WorkflowRuntimeError::ApprovalDecisionRejected(
 diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
-index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c4c693c9d 100644
+index 658d46a61b981e83f2f916649b56c69acfab2b37..56b7552c032d009323413449aa9ffc34d363f047 100644
 --- a/crates/centaur-api-server/src/routes.rs
 +++ b/crates/centaur-api-server/src/routes.rs
 @@ -1385,6 +1385,18 @@ async fn execute_session(
@@ -566,7 +566,20 @@ index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c
      SessionTarget::from_thread_key(&thread_key)
          .admit(&state, &caller, &thread_key, metadata.as_ref())
          .await?;
-@@ -1741,7 +1752,13 @@ async fn interrupt_session_execution(
+@@ -1693,6 +1704,12 @@ fn sanitize_requester_metadata(caller_class: CallerClass, metadata: &mut Value)
+         fields.remove("question_asker");
+         fields.remove("turn_speaker");
+         fields.remove("slackbot_human");
++        // The workflow host calls the runtime directly. A chat client may not
++        // turn a human request into room-controlled work, even on a late steer.
++        if fields.get("source").and_then(Value::as_str) == Some(centaur_workflows::WORKFLOW_SOURCE)
++        {
++            fields.remove("source");
++        }
+         if caller_class != CallerClass::Console {
+             fields.remove("requester_principal_foreign_id");
+         }
+@@ -1741,7 +1758,13 @@ async fn interrupt_session_execution(
      };
      let outcome = state
          .runtime()?
@@ -581,7 +594,7 @@ index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c
          .await?;
      Ok(Json(InterruptSessionExecutionResponse {
          ok: true,
-@@ -1781,6 +1798,32 @@ async fn slack_account_owner(
+@@ -1781,6 +1804,32 @@ async fn slack_account_owner(
      Ok(Some((owner, accounts)))
  }
  
@@ -614,7 +627,7 @@ index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c
  /// The kind of this client's own chat that `key` names.
  fn own_chat(client: &ApiClientContext, key: &ThreadKey) -> Option<AppChat> {
      client
-@@ -1789,49 +1832,50 @@ fn own_chat(client: &ApiClientContext, key: &ThreadKey) -> Option<AppChat> {
+@@ -1789,49 +1838,50 @@ fn own_chat(client: &ApiClientContext, key: &ThreadKey) -> Option<AppChat> {
          .flatten()
  }
  
@@ -695,7 +708,7 @@ index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c
      Ok(Some(pass))
  }
  
-@@ -1955,7 +1999,12 @@ async fn account_approvals(
+@@ -1955,7 +2005,12 @@ async fn account_approvals(
                  .runtime()?
                  .account_choices(&key, &viewer.principal)
                  .await
@@ -709,7 +722,7 @@ index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c
          )
      } else {
          Some(Vec::new())
-@@ -2039,6 +2088,9 @@ async fn decide_account_calls(
+@@ -2039,6 +2094,9 @@ async fn decide_account_calls(
          {
              Ok(status.into_response())
          }
@@ -719,6 +732,100 @@ index 658d46a61b981e83f2f916649b56c69acfab2b37..15387861656c199cf58026fe8b91203c
          Err(_) => Err(ApiError::ServiceUnavailable(
              "account approval unavailable".into(),
          )),
+@@ -2649,6 +2707,21 @@ mod session_authorization_tests {
+         }
+     }
+ 
++    #[test]
++    fn interactive_callers_cannot_claim_workflow_control() {
++        for class in [
++            CallerClass::Console,
++            CallerClass::Admin,
++            CallerClass::ApiClient,
++            CallerClass::Ingress,
++            CallerClass::Principal,
++        ] {
++            let mut fields = json!({"source": centaur_workflows::WORKFLOW_SOURCE});
++            sanitize_requester_metadata(class, &mut fields);
++            assert_eq!(fields, json!({}));
++        }
++    }
++
+     #[test]
+     fn only_console_callers_may_assert_a_requester_principal_foreign_id() {
+         let metadata = json!({
+diff --git a/crates/centaur-api-server/src/session_reads/mod.rs b/crates/centaur-api-server/src/session_reads/mod.rs
+index 432d21932c53aab649d3e18cb345d1fe8892c8dc..17e53a64bb89f79a747038d288d624ba18ed9c55 100644
+--- a/crates/centaur-api-server/src/session_reads/mod.rs
++++ b/crates/centaur-api-server/src/session_reads/mod.rs
+@@ -91,6 +91,9 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
+             .map(Option::unwrap_or_default)
+     };
+     let channel = fields("channel")?;
++    // The execution's own origin survives a steer. An ownerless turn by
++    // itself proves nothing, even in a thread created by a scheduled job.
++    let active = fields("active_turn_owner")?;
+     let author = |fields: &Value| author(fields, !channel.is_null());
+     let participants = fields("participants")?;
+     let participants: Vec<_> = participants
+@@ -110,7 +113,8 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
+         "participants": participants,
+         "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
+         "latest_turn": fields("latest_turn")?,
+-        "active_turn_owner": author(&fields("active_turn_owner")?),
++        "active_turn_owner": author(&active),
++        "active_turn_is_workflow": active["source"] == centaur_workflows::WORKFLOW_SOURCE,
+         "last_event_id": row.try_get::<i64, _>("last_event_id")?,
+         "last_activity_at": timestamp(&row,"last_activity_at")?,
+         "created_at": timestamp(&row,"created_at")?,
+diff --git a/crates/centaur-api-server/src/session_reads/tests_db.rs b/crates/centaur-api-server/src/session_reads/tests_db.rs
+index 2da210246c1515072ba65181204e834d55681bb5..f3e0df0cc105fb4bee97a9fe9a0a6e648cb1e429 100644
+--- a/crates/centaur-api-server/src/session_reads/tests_db.rs
++++ b/crates/centaur-api-server/src/session_reads/tests_db.rs
+@@ -35,7 +35,8 @@ async fn summary_rows_match_before_and_after_optimization() {
+           ('live','b','running','{"public_input":{"payload":{"slack_user_id":"U1"}}}',NULL,3,NULL,NULL,NULL,NULL),
+           ('live','c','queued','{"public_input":{"payload":{"slack_user_id":"U2"}}}',NULL,4,NULL,
+            '[4,2000000000001,"c",{}]',4,4),
+-          ('empty','q','queued','{"principal_id":"waiting"}',NULL,1,NULL,NULL,NULL,NULL),
++          ('empty','q','queued','{"principal_id":"waiting","public_input":{"payload":{"source":"absurd_workflow"}}}',
++           NULL,1,NULL,NULL,NULL,NULL),
+           ('mine','e','completed','{}',NULL,3,4,NULL,NULL,NULL),
+           ('mine','d','completed','{"public_input":{"payload":{"text":"ask"}}}','{"ok":{"message":"answer"}}',
+            1,2,'[2,2000000000010,"d",{}]',2,2);
+@@ -61,10 +62,10 @@ async fn summary_rows_match_before_and_after_optimization() {
+         let mut results = Vec::new();
+         for sql in [include_str!("summaries_0096.sql"), current] {
+             let sql = format!(
+-                "SELECT to_jsonb(r) FROM ({}) r",
++                "SELECT r.*, to_jsonb(r) AS full_row FROM ({}) r",
+                 sql.replace("nanocode.", "pg_temp.")
+             );
+-            let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
++            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                 .bind(json!({"channel":{"channel":{"team_id":"T1","channel_id":"C1"}}}))
+                 .bind("api:parity:")
+                 .bind(None::<String>)
+@@ -82,7 +83,19 @@ async fn summary_rows_match_before_and_after_optimization() {
+                 .await
+                 .unwrap();
+             assert_eq!(rows.len(), expected);
+-            results.push(rows);
++            let complete = rows
++                .iter()
++                .map(|r| r.get::<Value, _>("full_row"))
++                .collect::<Vec<_>>();
++            for row in rows {
++                let wire = summary(row).unwrap();
++                assert_eq!(
++                    wire["active_turn_is_workflow"],
++                    wire["active_execution_id"] == "q",
++                    "only the job has a workflow origin"
++                );
++            }
++            results.push(complete);
+         }
+         assert_eq!(results[0], results[1], "{view} limit {limit}");
+         let rows = &results[1];
 diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
 index c9280ef77f7cfa1e65ea732f407d32f65226d320..ab1bca7384882a4a790cfedc7b55c5d8b7df1259 100644
 --- a/crates/centaur-api-server/src/types.rs
@@ -734,7 +841,7 @@ index c9280ef77f7cfa1e65ea732f407d32f65226d320..ab1bca7384882a4a790cfedc7b55c5d8
      /// The chat user asking, as trusted ingress names them. Ignored from others.
      #[serde(default)]
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247adde4d008 100644
+index 75465ac59b1922fcaab0218279eac0b55d4bca8a..31f089aa6f2280b2ac7c40d2b25d187f5b1a5ec9 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -48,6 +48,8 @@ pub type BrainEventStream = BoxStream<'static, Result<SessionEvent, BrainError>>
@@ -787,6 +894,15 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
              || matches!(self, Self::Status { status, .. } if status.is_client_error())
      }
  }
+@@ -135,7 +132,7 @@ pub(crate) fn caller_idempotency_key(
+     idempotency_key.map(|key| format!("api_client:{scope}\n{key}"))
+ }
+ 
+-/// A fresh request id, for turns with no idempotency key and for steers.
++/// A fresh request id for inputs without an idempotency key.
+ pub fn new_request_id() -> String {
+     format!("exe_{}", uuid::Uuid::new_v4().simple())
+ }
 @@ -355,8 +352,7 @@ impl BrainClient {
          Ok(Value::Array(rows))
      }
@@ -822,7 +938,31 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
                  until,
                  OffsetDateTime::now_utc().unix_timestamp(),
              )
-@@ -472,10 +466,12 @@ impl BrainClient {
+@@ -459,9 +453,22 @@ impl BrainClient {
+ 
+     /// The thread's unfinished turns, from the brain's durable log.
+     pub async fn thread_status(&self, thread_key: &ThreadKey) -> Result<ThreadStatus, BrainError> {
++        self.status_for_input(thread_key, None).await
++    }
++
++    pub(crate) async fn status_for_input(
++        &self,
++        thread_key: &ThreadKey,
++        input: Option<&str>,
++    ) -> Result<ThreadStatus, BrainError> {
++        let mut url = self.thread_root_url(thread_key);
++        if let Some(id) = input {
++            url.push_str("?input=");
++            url.push_str(&urlencoding::encode(id));
++        }
+         let response = self
+             .control
+-            .get(self.thread_root_url(thread_key))
++            .get(url)
+             .header(
+                 reqwest::header::AUTHORIZATION,
+                 self.auth_header(thread_key)?,
+@@ -472,10 +479,12 @@ impl BrainClient {
          Ok(response.json().await?)
      }
  
@@ -836,7 +976,7 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
          reason: &str,
          api_client_id: Option<&str>,
          requester: Option<&str>,
-@@ -488,6 +484,7 @@ impl BrainClient {
+@@ -488,6 +497,7 @@ impl BrainClient {
                  self.auth_header(thread_key)?,
              )
              .json(&InterruptTurn {
@@ -844,7 +984,7 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
                  reason,
                  api_client_id,
                  requester,
-@@ -730,6 +727,8 @@ pub struct PromptSkill {
+@@ -730,6 +740,8 @@ pub struct PromptSkill {
  
  #[derive(Debug, Clone, Deserialize, Serialize)]
  struct InterruptTurn<'a> {
@@ -853,7 +993,16 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
      #[serde(skip_serializing_if = "Option::is_none")]
      api_client_id: Option<&'a str>,
      #[serde(skip_serializing_if = "Option::is_none")]
-@@ -876,10 +875,15 @@ async fn ensure_success(
+@@ -754,6 +766,8 @@ pub struct TurnSubmitted {
+ /// A thread's unfinished turns: one running turn, if any, and its queue.
+ #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+ pub struct ThreadStatus {
++    #[serde(default, skip_serializing)]
++    pub receipt: Option<centaur_session_core::SteerReceipt>,
+     #[serde(default)]
+     pub running: Option<String>,
+     /// The live human on this execution. Never forward it in a session read.
+@@ -876,10 +890,15 @@ async fn ensure_success(
      if body.chars().count() > MAX_ERROR_BODY_CHARS {
          body = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
      }
@@ -870,7 +1019,15 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
      })
  }
  
-@@ -1135,25 +1139,34 @@ mod tests {
+@@ -1014,6 +1033,7 @@ mod tests {
+         assert_eq!(
+             status,
+             ThreadStatus {
++                receipt: None,
+                 running: Some("exe_running".to_owned()),
+                 speaker: None,
+                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
+@@ -1135,25 +1155,34 @@ mod tests {
          brain.reject_turns(409, "request id already used");
          let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
  
@@ -922,7 +1079,7 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
      }
  
      #[tokio::test]
-@@ -1166,7 +1179,7 @@ mod tests {
+@@ -1166,7 +1195,7 @@ mod tests {
          let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
  
          let interrupted = client
@@ -931,7 +1088,7 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
              .await
              .unwrap();
          assert_eq!(
-@@ -1180,6 +1193,7 @@ mod tests {
+@@ -1180,6 +1209,7 @@ mod tests {
          let interrupts = brain.recorded_interrupts();
          assert_eq!(interrupts.len(), 1);
          assert_eq!(interrupts[0].thread_key, thread_key().as_str());
@@ -939,7 +1096,7 @@ index 75465ac59b1922fcaab0218279eac0b55d4bca8a..fa3c709a9775f914c2d6509583d0247a
          assert_eq!(interrupts[0].body["reason"], "stop");
      }
  
-@@ -1345,4 +1359,62 @@ mod tests {
+@@ -1345,4 +1375,62 @@ mod tests {
              }
          ));
      }
@@ -1016,9 +1173,18 @@ index b7ce355d08a007a9f0f76038d6766d6dfdac0091..93c75ef9b2f1fac6342f305c66afd57a
                  let prompt = self
                      .brain_system_prompt(key, grant.as_ref().map(|(_, g)| g), None)
 diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
-index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567c8d58184 100644
+index b3af31949abd0854b238f4d2962239e0cef6dda4..fe8bf2c0cba503110742a5d4e799b59870feac02 100644
 --- a/crates/centaur-session-runtime/src/lib.rs
 +++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -654,7 +654,7 @@ pub struct SteerProof<'a> {
+ #[derive(Clone, Debug)]
+ pub struct AppendMessagesOutcome {
+     pub message_ids: Vec<String>,
+-    /// `None` when the append inserted no new user message to steer with.
++    /// A new steering decision or the original receipt of a repeated message.
+     pub steering: Option<SteeringOutcome>,
+ }
+ 
 @@ -935,8 +935,8 @@ impl SessionRuntime {
          Ok(())
      }
@@ -1104,20 +1270,62 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              Ok(outcome) => outcome,
              Err(error) => {
                  error!(
-@@ -1984,8 +2005,10 @@ impl SessionRuntime {
+@@ -1982,12 +2003,49 @@ impl SessionRuntime {
+                 return Err(error);
+             }
          };
-         let steering = match session {
-             Some(session) => {
+-        let steering = match session {
+-            Some(session) => {
 -                self.forward_messages_to_active_execution(&session, messages, &appended, proof)
 -                    .await
-+                self.forward_messages_to_active_execution(
-+                    &session, target, messages, &appended, proof,
-+                )
-+                .await
++        // A chat command has one identity whether it joins a running turn or
++        // starts one. Only the original insertion may submit it. A retry
++        // recovers its placement without renewing authority or steering again.
++        let keyed = if self.caller == SessionCaller::Interactive && target.is_some() {
++            keyed_input(thread_key, messages, &appended)
++        } else {
++            None
++        };
++        let steering = if let (Some((brain, _)), Some((id, row))) = (&target, &keyed)
++            && !row.inserted
++        {
++            if !row.same_input {
++                return Err(SessionRuntimeError::BadRequest(
++                    "client message id already used for another input".into(),
++                ));
              }
-             None => None,
+-            None => None,
++            match brain.status_for_input(thread_key, Some(id)).await?.receipt {
++                Some(receipt) if receipt.message_id != row.message_id => {
++                    return Err(SessionRuntimeError::BadRequest(
++                        "stored steer does not belong to this message".into(),
++                    ));
++                }
++                Some(receipt) => Some(SteeringOutcome {
++                    status: SteeringStatus::Delivered,
++                    execution_id: Some(receipt.target),
++                    started_by_api_client: receipt.started_by_api_client,
++                    reason: None,
++                    steer_id: Some(id.clone()),
++                }),
++                None => None,
++            }
++        } else if let Some(session) = session {
++            self.forward_messages_to_active_execution(
++                &session,
++                target,
++                messages,
++                &appended,
++                proof,
++                keyed.map(|(id, _)| id),
++            )
++            .await
++        } else {
++            None
          };
-@@ -2605,7 +2628,7 @@ impl SessionRuntime {
+         self.spawn_session_title_generation(thread_key);
+         Ok(AppendMessagesOutcome {
+@@ -2605,7 +2663,7 @@ impl SessionRuntime {
                      existing_sandbox_id: session.sandbox_id.as_deref(),
                      existing_sandbox_capabilities: session.sandbox_capabilities.as_ref(),
                      iron_control_principal: session.iron_control_principal.as_deref(),
@@ -1126,7 +1334,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                      proxy_labels: &session.proxy_labels,
                      desired_capabilities: &desired_capabilities,
                      execution_id: &execution.execution_id,
-@@ -2873,22 +2896,24 @@ impl SessionRuntime {
+@@ -2873,22 +2931,24 @@ impl SessionRuntime {
              brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
          let (decision, grant_and_prompt) =
              tokio::join!(self.route_brain_turn(thread_key, &input_line), async {
@@ -1158,7 +1366,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                      )));
                  }
                  // A missing grant would silently open a session without its cutoff.
-@@ -2906,9 +2931,9 @@ impl SessionRuntime {
+@@ -2906,9 +2966,9 @@ impl SessionRuntime {
                              .and_then(|(b, _)| b.system_prompt.as_deref()),
                      )
                      .await?;
@@ -1170,7 +1378,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          if let Some(decision) = decision {
              let routed = input_line_with_pins(
                  serde_json::to_string(&input_line).unwrap_or_else(|_| line.clone()),
-@@ -2957,13 +2982,15 @@ impl SessionRuntime {
+@@ -2957,13 +3017,15 @@ impl SessionRuntime {
              .map(str::to_owned);
          let traceparent = centaur_telemetry::traceparent_for_span(&tracing::Span::current());
          let mut metadata = input.metadata;
@@ -1193,7 +1401,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          }
          let submitted = brain
              .submit_turn(
-@@ -3203,67 +3230,9 @@ impl SessionRuntime {
+@@ -3203,67 +3265,9 @@ impl SessionRuntime {
          }
      }
  
@@ -1263,7 +1471,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          &self,
          thread_key: &ThreadKey,
          session: &Session,
-@@ -3322,6 +3291,7 @@ impl SessionRuntime {
+@@ -3322,6 +3326,7 @@ impl SessionRuntime {
          as_of: Option<&str>,
      ) -> Option<(String, TurnGrant)> {
          let signer = self.codemode_token_signer.as_ref()?;
@@ -1271,7 +1479,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          let private_hosts = match self
              .iron_control
              .private_credential_hosts(principal, fallback_principal, requester.as_deref())
-@@ -3473,12 +3443,13 @@ impl SessionRuntime {
+@@ -3473,12 +3478,13 @@ impl SessionRuntime {
          &self,
          brain: &BrainClient,
          thread_key: &ThreadKey,
@@ -1286,7 +1494,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              .await
          {
              Err(BrainError::Status {
-@@ -3525,8 +3496,8 @@ impl SessionRuntime {
+@@ -3525,8 +3531,8 @@ impl SessionRuntime {
  
      /// The tokens a steer needs as a turn of its own, bound to its request id
      /// and already-resolved requester, and the same access signed again for
@@ -1297,7 +1505,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
      /// a new turn would get could not be minted. Without a signer or a session
      /// principal no turn gets any, so the steer needs none.
      #[allow(clippy::too_many_arguments)]
-@@ -3538,7 +3509,6 @@ impl SessionRuntime {
+@@ -3538,7 +3544,6 @@ impl SessionRuntime {
          running_id: &str,
          requester: Option<String>,
          delegated: bool,
@@ -1305,7 +1513,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
      ) -> Result<BrainSteerTokens, ()> {
          // A verified person's turn never runs without that person.
          if delegated && requester.is_none() {
-@@ -3564,7 +3534,7 @@ impl SessionRuntime {
+@@ -3564,7 +3569,7 @@ impl SessionRuntime {
          // From here on every token is one a new turn would get, so a missing one
          // is a failure and never a reason to submit the steer with less.
          let (tool, tool_grant) = self
@@ -1314,7 +1522,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                  thread_key,
                  session,
                  request_id,
-@@ -3630,22 +3600,11 @@ impl SessionRuntime {
+@@ -3630,22 +3635,11 @@ impl SessionRuntime {
                  .map(|(token, _)| token)
                  .map_err(|error| warn!(%thread_key, %error, "signing a renewed token failed"))
          };
@@ -1337,13 +1545,15 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          });
          Ok(BrainSteerTokens {
              tool: Some(tool),
-@@ -3676,13 +3635,14 @@ impl SessionRuntime {
+@@ -3675,14 +3669,15 @@ impl SessionRuntime {
+     /// Fold appended user messages into the thread's running brain turn.
      async fn submit_brain_steer<'a>(
          &self,
-         brain: &BrainClient,
+-        brain: &BrainClient,
 -        thread_key: &ThreadKey,
-+        status: Result<ThreadStatus, BrainError>,
++        (brain, status): (&BrainClient, Result<ThreadStatus, BrainError>),
          session: &Session,
++        mut input_id: Option<String>,
          input_lines: Vec<String>,
          metadata: impl Iterator<Item = &'a Value>,
          proof: Option<SteerProof<'_>>,
@@ -1354,7 +1564,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              Ok(status) => status,
              Err(error) => {
                  // Nothing was submitted, so no turn saw the messages.
-@@ -3791,7 +3751,11 @@ impl SessionRuntime {
+@@ -3791,7 +3786,11 @@ impl SessionRuntime {
                      public.insert("magnify_note".into(), note.clone());
                  }
              }
@@ -1367,7 +1577,16 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                  public.insert("turn_speaker".into(), json!(id));
              } else if let Some(first) = first
                  && let Some(id) = self
-@@ -3812,7 +3776,6 @@ impl SessionRuntime {
+@@ -3803,7 +3802,7 @@ impl SessionRuntime {
+             // The running turn can end or restart before it reads the steer,
+             // which then runs as a turn of its own and needs its own tokens. If
+             // the steer does join it, that turn needs its access renewed.
+-            let request_id = brain::new_request_id();
++            let request_id = input_id.take().unwrap_or_else(brain::new_request_id);
+             let Ok(tokens) = self
+                 .brain_steer_tokens(
+                     thread_key,
+@@ -3812,7 +3811,6 @@ impl SessionRuntime {
                      &execution_id,
                      requester.clone(),
                      delegated,
@@ -1375,7 +1594,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                  )
                  .await
              else {
-@@ -3832,6 +3795,7 @@ impl SessionRuntime {
+@@ -3832,6 +3830,7 @@ impl SessionRuntime {
                  };
              };
              // The Brain takes these out before it stores or replays anything.
@@ -1383,7 +1602,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              if let Some(running) = tokens.running {
                  public.insert("running_turn_tokens".into(), running);
              }
-@@ -3841,7 +3805,9 @@ impl SessionRuntime {
+@@ -3841,7 +3840,9 @@ impl SessionRuntime {
                      &request_id,
                      input_line,
                      true,
@@ -1394,7 +1613,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                      tokens.tool.as_deref(),
                      tokens.bot.as_deref(),
                      tokens.hands.as_deref(),
-@@ -4054,6 +4020,7 @@ impl SessionRuntime {
+@@ -4054,9 +4055,11 @@ impl SessionRuntime {
      async fn forward_messages_to_active_execution(
          &self,
          session: &Session,
@@ -1402,7 +1621,11 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          messages: &[SessionMessageInput],
          appended: &[AppendedMessage],
          proof: Option<SteerProof<'_>>,
-@@ -4066,9 +4033,9 @@ impl SessionRuntime {
++        input_id: Option<String>,
+     ) -> Option<SteeringOutcome> {
+         let thread_key = &session.thread_key;
+         let (input_lines, metadata, message_ids) =
+@@ -4066,10 +4069,17 @@ impl SessionRuntime {
          }
  
          let metadata = metadata.into_iter();
@@ -1410,11 +1633,20 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
 +        if let Some((brain, status)) = target {
              return Some(
 -                self.submit_brain_steer(&brain, thread_key, session, input_lines, metadata, proof)
-+                self.submit_brain_steer(&brain, status, session, input_lines, metadata, proof)
-                     .await,
+-                    .await,
++                self.submit_brain_steer(
++                    (&brain, status),
++                    session,
++                    input_id,
++                    input_lines,
++                    metadata,
++                    proof,
++                )
++                .await,
              );
          }
-@@ -4204,13 +4171,15 @@ impl SessionRuntime {
+ 
+@@ -4204,13 +4214,15 @@ impl SessionRuntime {
          })
      }
  
@@ -1431,7 +1663,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          reason: &str,
          api_client_id: Option<&str>,
          requester: Option<&Value>,
-@@ -4232,17 +4201,24 @@ impl SessionRuntime {
+@@ -4232,17 +4244,24 @@ impl SessionRuntime {
                  .interrupt_brain_turn(
                      &brain,
                      thread_key,
@@ -1461,7 +1693,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          };
          // Anyone in the thread may stop a turn that no API client started.
          if let Some(requester) = &requester
-@@ -4287,10 +4263,15 @@ impl SessionRuntime {
+@@ -4287,10 +4306,15 @@ impl SessionRuntime {
  
          let pipe = self
              .wait_for_active_steering_pipe(thread_key, &execution.execution_id)
@@ -1480,20 +1712,45 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              &input_lines,
              thread_key,
              &execution.execution_id,
-@@ -8636,7 +8617,11 @@ fn steering_input_line(
+@@ -8615,6 +8639,28 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
+         .map(|m| &m.metadata)
+ }
+ 
++fn live_input(message: &SessionMessageInput) -> bool {
++    // A Slack delivery can backfill several older mentions. Only the live
++    // input is a command, regardless of which rows were already stored.
++    message.role == MessageRole::User
++        && !(message.metadata["source"] == "slackbotv2" && message.metadata["action"] == "history")
++}
++
++fn keyed_input<'a>(
++    key: &ThreadKey,
++    messages: &[SessionMessageInput],
++    appended: &'a [AppendedMessage],
++) -> Option<(String, &'a AppendedMessage)> {
++    let mut live = messages.iter().zip(appended).filter(|(m, _)| live_input(m));
++    let (message, row) = live.next()?;
++    if live.next().is_some() {
++        return None;
++    }
++    let id =
++        brain::caller_idempotency_key(Some(&message.metadata), message.client_message_id.clone())?;
++    Some((brain::request_id(key, Some(&id)), row))
++}
++
+ fn steering_input_lines<'a>(
+     thread_key: &ThreadKey,
+     messages: &'a [SessionMessageInput],
+@@ -8636,7 +8682,7 @@ fn steering_input_line(
      message: &SessionMessageInput,
      message_id: &str,
  ) -> Option<String> {
 -    if message.role != MessageRole::User {
-+    // A Slack append can contain earlier mentions by different people. Store
-+    // those for display. Only the live message may direct the active turn.
-+    if message.role != MessageRole::User
-+        || (message.metadata["source"] == "slackbotv2" && message.metadata["action"] == "history")
-+    {
++    if !live_input(message) {
          return None;
      }
      serde_json::to_string(&json!({
-@@ -10177,12 +10162,14 @@ mod tests {
+@@ -10177,12 +10223,14 @@ mod tests {
          let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
          let runtime = nanocode_test_runtime(&brain);
          let thread_key = nanocode_test_thread_key();
@@ -1512,7 +1769,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          assert!(!idle.interrupted);
          assert_eq!(idle.execution_id, None);
  
-@@ -10190,8 +10177,7 @@ mod tests {
+@@ -10190,8 +10238,7 @@ mod tests {
              "interrupted": true,
              "request_id": "exe_running",
          }));
@@ -1522,7 +1779,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              .await
              .expect("interrupt running thread");
          assert!(outcome.interrupted);
-@@ -10199,7 +10185,9 @@ mod tests {
+@@ -10199,7 +10246,9 @@ mod tests {
  
          let interrupts = fake_brain.recorded_interrupts();
          assert_eq!(interrupts.len(), 2);
@@ -1532,51 +1789,60 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          assert_eq!(interrupts[1].body["reason"], "stop");
      }
  
-@@ -10368,7 +10356,7 @@ mod tests {
+@@ -10367,9 +10416,9 @@ mod tests {
+ 
          let steered = runtime
              .submit_brain_steer(
-                 &brain,
+-                &brain,
 -                &thread_key,
-+                brain.thread_status(&thread_key).await,
++                (&brain, brain.thread_status(&thread_key).await),
                  &session,
++                None,
                  vec![nanocode_steer_line(&thread_key)],
                  std::iter::once(&json!({})),
-@@ -10410,7 +10398,7 @@ mod tests {
+                 None,
+@@ -10409,9 +10458,9 @@ mod tests {
+         // Two messages have no single turn to name, and the field is then left out.
          let several = runtime
              .submit_brain_steer(
-                 &brain,
+-                &brain,
 -                &thread_key,
-+                brain.thread_status(&thread_key).await,
++                (&brain, brain.thread_status(&thread_key).await),
                  &session,
++                None,
                  vec![nanocode_steer_line(&thread_key); 2],
                  [&json!({}), &json!({})].into_iter(),
-@@ -10444,7 +10432,7 @@ mod tests {
+                 None,
+@@ -10443,9 +10492,9 @@ mod tests {
+         let steer = async |session: &Session, metadata: Value| {
              runtime
                  .submit_brain_steer(
-                     &brain,
+-                    &brain,
 -                    &thread_key,
-+                    brain.thread_status(&thread_key).await,
++                    (&brain, brain.thread_status(&thread_key).await),
                      session,
++                    None,
                      vec![nanocode_steer_line(&thread_key)],
                      std::iter::once(&metadata),
-@@ -10563,7 +10551,7 @@ mod tests {
+                     None,
+@@ -10562,9 +10611,9 @@ mod tests {
+             let before = fake_brain.recorded_turns().len();
              let outcome = runtime
                  .submit_brain_steer(
-                     &brain,
+-                    &brain,
 -                    &thread_key,
-+                    brain.thread_status(&thread_key).await,
++                    (&brain, brain.thread_status(&thread_key).await),
                      &session,
++                    None,
                      vec![nanocode_steer_line(&thread_key)],
                      std::iter::once(&json!({})),
-@@ -10605,33 +10593,24 @@ mod tests {
+                     None,
+@@ -10605,34 +10654,25 @@ mod tests {
          let runtime = nanocode_test_runtime(&brain);
          let key = nanocode_test_thread_key();
          let private = Some(SteeringReason::PrivateTurn);
 -        for (reason, status, why) in [
-+        for (code, status, why) in [
-+            ("private_turn", SteeringStatus::NotDelivered, private),
-+            ("unknown", SteeringStatus::NotDelivered, None),
-             (
+-            (
 -                "steer requester differs from running turn",
 -                SteeringStatus::NotDelivered,
 -                private,
@@ -1591,7 +1857,10 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
 -                SteeringStatus::NotDelivered,
 -                None,
 -            ),
--            (
++        for (code, status, why) in [
++            ("private_turn", SteeringStatus::NotDelivered, private),
++            ("unknown", SteeringStatus::NotDelivered, None),
+             (
 -                "no running turn to steer",
 +                "no_active_execution",
                  SteeringStatus::NoActiveExecution,
@@ -1606,40 +1875,51 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
 +            );
              let result = runtime
                  .submit_brain_steer(
-                     &brain,
+-                    &brain,
 -                    &key,
-+                    brain.thread_status(&key).await,
++                    (&brain, brain.thread_status(&key).await),
                      &nanocode_test_session(&key),
++                    None,
                      vec![nanocode_steer_line(&key)],
                      std::iter::once(&json!({"api_client_id":"acl_a"})),
-@@ -10664,7 +10643,7 @@ mod tests {
+                     None,
+@@ -10663,9 +10703,9 @@ mod tests {
+ 
              let idle = runtime
                  .submit_brain_steer(
-                     &brain,
+-                    &brain,
 -                    &thread_key,
-+                    brain.thread_status(&thread_key).await,
++                    (&brain, brain.thread_status(&thread_key).await),
                      &session,
++                    None,
                      vec![nanocode_steer_line(&thread_key)],
                      std::iter::once(&json!({})),
-@@ -10700,7 +10679,7 @@ mod tests {
+                     None,
+@@ -10699,9 +10739,9 @@ mod tests {
+ 
          let outcome = runtime
              .submit_brain_steer(
-                 &brain,
+-                &brain,
 -                &thread_key,
-+                brain.thread_status(&thread_key).await,
++                (&brain, brain.thread_status(&thread_key).await),
                  &session,
++                None,
                  vec![nanocode_steer_line(&thread_key)],
                  std::iter::once(&json!({})),
-@@ -10731,7 +10710,7 @@ mod tests {
+                 None,
+@@ -10730,9 +10770,9 @@ mod tests {
+ 
          let outcome = runtime
              .submit_brain_steer(
-                 &brain,
+-                &brain,
 -                &thread_key,
-+                brain.thread_status(&thread_key).await,
++                (&brain, brain.thread_status(&thread_key).await),
                  &session,
++                None,
                  vec![nanocode_steer_line(&thread_key)],
                  std::iter::once(&json!({})),
-@@ -11836,8 +11815,14 @@ mod tests {
+                 None,
+@@ -11836,10 +11876,17 @@ mod tests {
                  parts: vec![json!({"type": "text", "text": "do not echo assistant"})],
                  metadata: json!({}),
              },
@@ -1654,8 +1934,87 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
 +        let appended = ["msg-user", "msg-assistant", "msg-old"].map(|id| AppendedMessage {
              message_id: id.to_owned(),
              inserted: true,
++            same_input: true,
          });
-@@ -15259,14 +15244,18 @@ mod adoption_tests {
+ 
+         let (lines, metadata, ids) = steering_input_lines(&thread_key, &messages, &appended);
+@@ -14150,6 +14197,75 @@ mod adoption_tests {
+         reset_test_store(&store).await;
+     }
+ 
++    #[tokio::test]
++    async fn a_lost_steer_receipt_is_recovered_for_only_the_original_input() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let key = ThreadKey::parse(format!("test:receipt-{}", uuid::Uuid::new_v4())).unwrap();
++        let fake = crate::fake_brain::FakeBrain::start().await;
++        fake.set_thread_status(
++            json!({"running":"exe_first","queued":[],"started_by_api_client":true}),
++        );
++        let runtime = runtime_with(
++            &store,
++            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
++        )
++        .with_brain(Some(Arc::new(
++            BrainClient::new(fake.url(), fake.signer()).unwrap(),
++        )))
++        .into_interactive();
++        store
++            .create_or_get_session(
++                &key,
++                &HarnessType::Nanocode,
++                None,
++                json!({}),
++                Default::default(),
++            )
++            .await
++            .unwrap();
++        let send = async |author: &str, text: &str| {
++            runtime
++                .append_messages_with_steering(
++                    &key,
++                    &[SessionMessageInput {
++                        client_message_id: Some("live".to_owned()),
++                        role: MessageRole::User,
++                        parts: vec![json!({"type":"text","text":text})],
++                        metadata: json!({"slack_user_id":author}),
++                    }],
++                    None,
++                )
++                .await
++        };
++        let first = send("U1", "my input").await.unwrap();
++        let steer = first.steering.unwrap();
++        let id = brain::request_id(&key, Some("live"));
++        assert_eq!(steer.steer_id.as_deref(), Some(id.as_str()));
++        for running in [Some("exe_next"), None] {
++            fake.set_thread_status(json!({"running":running,"queued":[],"receipt":{
++                "message_id":first.message_ids[0],"target":"exe_first","started_by_api_client":true
++            }}));
++            let repeat = send("U1", "my input").await.unwrap().steering.unwrap();
++            assert_eq!(repeat.status, SteeringStatus::Delivered);
++            assert_eq!(repeat.execution_id.as_deref(), Some("exe_first"));
++            assert_eq!(repeat.steer_id, steer.steer_id);
++            assert!(repeat.started_by_api_client);
++        }
++        // The first append may have committed while the model service has
++        // no receipt yet. Its client id still cannot mean something else.
++        fake.set_thread_status(json!({"running":null,"queued":[]}));
++        for (author, text) in [("U1", "changed"), ("U2", "my input")] {
++            assert!(matches!(
++                send(author, text).await,
++                Err(SessionRuntimeError::BadRequest(_))
++            ));
++        }
++        assert_eq!(fake.recorded_turns().len(), 1);
++    }
++
+     #[tokio::test]
+     async fn concurrent_replayed_messages_steer_only_once() {
+         let Some(store) = test_store().await else {
+@@ -15259,14 +15375,18 @@ mod adoption_tests {
              .unwrap();
          assert_eq!(refused.status, SteeringStatus::NotDelivered);
          assert!(refused.started_by_api_client);
@@ -1681,7 +2040,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
              .await
              .unwrap();
          assert_eq!(stopped.execution_id.as_ref(), Some(&execution.execution_id));
-@@ -15276,6 +15265,53 @@ mod adoption_tests {
+@@ -15276,6 +15396,53 @@ mod adoption_tests {
              .unwrap();
      }
  
@@ -1735,7 +2094,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
      #[tokio::test]
      async fn steer_resolves_one_speaker_read_only_for_both_backends() {
          let Some(store) = test_store().await else {
-@@ -15356,22 +15392,28 @@ mod adoption_tests {
+@@ -15356,22 +15523,28 @@ mod adoption_tests {
              SteeringStatus::Delivered
          );
          let turn = &fake.recorded_turns()[0].body;
@@ -1771,7 +2130,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          let mut outsider = ada.clone();
          outsider.metadata["slack_team_id"] = json!("T0THER");
          steer(&[outsider]).await;
-@@ -15506,7 +15548,7 @@ mod adoption_tests {
+@@ -15506,7 +15679,7 @@ mod adoption_tests {
          };
          let stop = async |client: Option<&str>, metadata: &Value| {
              runtime
@@ -1780,7 +2139,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
                  .await
          };
          let client = Some("acl_a");
-@@ -15541,7 +15583,7 @@ mod adoption_tests {
+@@ -15541,7 +15714,7 @@ mod adoption_tests {
          assert!(stop(None, &ada.0).await.unwrap().interrupted);
          store.complete_execution(&turn.execution_id).await.unwrap();
  
@@ -1789,7 +2148,7 @@ index b3af31949abd0854b238f4d2962239e0cef6dda4..949989df344293ba863ea2b385bfb567
          store
              .switch_session_harness(&key, &HarnessType::Nanocode)
              .await
-@@ -15578,7 +15620,8 @@ mod adoption_tests {
+@@ -15578,7 +15751,8 @@ mod adoption_tests {
              .unwrap()
              .verify(body["tool_token"].as_str().unwrap())
              .unwrap();
@@ -1847,3 +2206,57 @@ index 8c39f8a959bf4e5265efe866f00f53223a0902b6..f5ca1d58f76c88e51b479e45f1be3665
          assert_eq!(claims.execution_id, "exe_1");
          assert_eq!(claims.thread_key, ch_key.as_str());
          assert_eq!(claims.as_of, None);
+diff --git a/crates/centaur-session-sqlx/src/lib.rs b/crates/centaur-session-sqlx/src/lib.rs
+index e94fdb8882aba682e95e408d0296d495cd82fd5c..1f6e48e2dea27c8194e0f84f70d17a648ba6836b 100644
+--- a/crates/centaur-session-sqlx/src/lib.rs
++++ b/crates/centaur-session-sqlx/src/lib.rs
+@@ -54,6 +54,8 @@ pub struct AppendedMessage {
+     pub message_id: String,
+     /// Only the insert wins the right to steer. A conflict keeps the original ID.
+     pub inserted: bool,
++    /// A repeated command must match the original content and ingress identity.
++    pub same_input: bool,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -438,7 +440,16 @@ impl PgSessionStore {
+                 on conflict (thread_key, client_message_id)
+                     where client_message_id is not null
+                 do update set client_message_id = excluded.client_message_id
+-                returning message_id, message_id = $1 as inserted
++                returning message_id, message_id = $1 as inserted,
++                    -- Compare stable actor fields, not the delivery's trace metadata.
++                    message_id = $1 or (role = $4 and parts = $5
++                        and metadata #> '{speaker,principal_id}' is not distinct from
++                            $6::jsonb #> '{speaker,principal_id}'
++                        and not exists (
++                            select from unnest(array['api_client_id','requester_principal_foreign_id',
++                                'slack_team_id','slack_user_id','principal_id']) as k
++                            where metadata -> k is distinct from $6::jsonb -> k
++                        )) as same_input
+                 "#,
+             )
+             .bind(&message_id)
+diff --git a/crates/centaur-workflows/src/lib.rs b/crates/centaur-workflows/src/lib.rs
+index 3612a9e86278f9eb3edcfe0791e5a4ecd374cf65..71d0352d8a736a6ef59fbcf880e6c1ca679cf655 100644
+--- a/crates/centaur-workflows/src/lib.rs
++++ b/crates/centaur-workflows/src/lib.rs
+@@ -49,6 +49,9 @@ pub trait SlackBotTokenResolver: Send + Sync {
+     async fn resolve_bot_token(&self, bot_id: &str) -> Result<String, WorkflowRuntimeError>;
+ }
+ 
++/// Reserved origin for turns submitted directly by the workflow host.
++pub const WORKFLOW_SOURCE: &str = "absurd_workflow";
++
+ pub const WORKFLOW_QUEUE: &str = "centaur_workflows";
+ pub const WORKFLOW_SCHEDULE_QUEUE: &str = "centaur_workflow_schedules";
+ /// The queues whose tasks run in a workflow host sandbox.
+@@ -4000,7 +4003,7 @@ fn agent_metadata(
+     if !metadata.is_object() {
+         metadata = json!({});
+     }
+-    object_insert(&mut metadata, "source", json!("absurd_workflow"));
++    object_insert(&mut metadata, "source", json!(WORKFLOW_SOURCE));
+     object_insert(&mut metadata, "workflow_name", json!(input.workflow_name));
+     object_insert(&mut metadata, "workflow_task_id", json!(ctx.task_id()));
+     object_insert(&mut metadata, "workflow_run_id", json!(ctx.run_id()));

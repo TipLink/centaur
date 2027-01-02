@@ -76,8 +76,8 @@ export function isRetryableSessionApiError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TypeError')
 }
 
-// GET /events can replay a transport failure. Repeating POST /messages after a
-// lost response could deliver the same steer again.
+// A stream can resume from its cursor. For an append, keep the original
+// message id and let Core resolve its placement before starting any work.
 export function isRetryableEventStreamError(error: unknown): boolean {
   const seen = new Set<object>()
   while (typeof error === 'object' && error !== null && !seen.has(error)) {
@@ -2139,9 +2139,13 @@ const APPEND_STEERING_STATUSES = new Set([
 ])
 
 function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
-  if (!isJsonObject(body) || !isJsonObject(body.steering)) return undefined
+  // No steering is valid for an ordinary append. A broken receipt must
+  // never become permission to call /execute.
+  if (!isJsonObject(body)) throw new TypeError('Invalid append receipt')
+  if (body.steering == null) return undefined
+  if (!isJsonObject(body.steering)) throw new TypeError('Invalid steering receipt')
   const status = stringValue(body.steering.status)
-  if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined
+  if (!status || !APPEND_STEERING_STATUSES.has(status)) throw new TypeError('Unknown steering status')
   const executionId = stringValue(body.steering.execution_id)
   const steerId = stringValue(body.steering.steer_id)
   const reason = body.steering.reason

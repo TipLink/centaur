@@ -81,6 +81,55 @@ pub enum RequiredDecision {
     Send,
 }
 
+/// The account grant and the person have already been verified. These are
+/// the only ways an action can proceed. A continuation does no provider I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Plan {
+    Approve(RequiredDecision),
+    ReadPass,
+    ContinuePrivately,
+    Unavailable,
+}
+
+impl Plan {
+    pub fn decision(self) -> Option<RequiredDecision> {
+        match self {
+            Self::Approve(decision) => Some(decision),
+            Self::ReadPass | Self::ContinuePrivately | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Classify only the chat. This never proves membership or account ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Chat {
+    Personal,
+    Shared,
+    /// Non-native chats (including Slack DMs) and cases have separate
+    /// enrollment rules. None supports personal reads or receives raw results.
+    Other,
+}
+
+impl Chat {
+    pub fn from_thread(thread: &str) -> Self {
+        use centaur_session_core::{AppChat, ThreadKey};
+        match ThreadKey::parse(thread).ok().and_then(|k| k.app_chat()) {
+            Some(AppChat::Personal) => Self::Personal,
+            Some(AppChat::Shared) => Self::Shared,
+            Some(AppChat::Case) | None => Self::Other,
+        }
+    }
+
+    /// No private result, including an error, may enter a shared conversation.
+    pub fn result(self, value: Value) -> Option<Value> {
+        if self == Self::Personal {
+            Some(value)
+        } else {
+            receipt(&value)
+        }
+    }
+}
+
 impl Action {
     pub fn app(&self) -> &'static str {
         match self {
@@ -92,25 +141,19 @@ impl Action {
         }
     }
 
-    pub fn required_decision(&self) -> Option<RequiredDecision> {
-        match self {
-            Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
-                Some(RequiredDecision::Allow)
-            }
-            Self::SendEmail { .. } | Self::SlackSend { .. } => Some(RequiredDecision::Send),
-            Self::SlackHistory { .. } => None,
-        }
-    }
-
-    /// Whether this returns private content of the account. Only its owner's
-    /// personal chat may run it.
-    pub fn reads(&self) -> bool {
-        match self {
-            Self::ReadDraft { .. } | Self::SlackHistory { .. } => true,
-            Self::CreateDraft { .. }
-            | Self::ReplaceDraft { .. }
-            | Self::SendEmail { .. }
-            | Self::SlackSend { .. } => false,
+    /// One decision table for the model tool, stored approvals and executor.
+    /// This table only narrows grants. For example, Slack ingress withholds
+    /// the Slack account itself, even in a DM.
+    pub fn plan(&self, chat: Chat) -> Plan {
+        use Plan::{Approve, ContinuePrivately, ReadPass, Unavailable};
+        use RequiredDecision::{Allow, Send};
+        match (self, chat) {
+            (Self::ReadDraft { .. }, Chat::Personal) => Approve(Allow),
+            (Self::SlackHistory { .. }, Chat::Personal) => ReadPass,
+            (Self::ReadDraft { .. } | Self::SlackHistory { .. }, Chat::Shared) => ContinuePrivately,
+            (Self::ReadDraft { .. } | Self::SlackHistory { .. }, Chat::Other) => Unavailable,
+            (Self::CreateDraft { .. } | Self::ReplaceDraft { .. }, _) => Approve(Allow),
+            (Self::SendEmail { .. } | Self::SlackSend { .. }, _) => Approve(Send),
         }
     }
 }
@@ -141,6 +184,19 @@ pub fn receipt(result: &Value) -> Option<Value> {
 #[derive(Clone)]
 pub struct Operation(Value);
 
+/// Retain the verified action when reconstructing the provider request.
+/// No decision depends on an HTTP verb, URL suffix or display label.
+pub struct Resolved {
+    pub action: Action,
+    target: Operation,
+}
+
+impl Resolved {
+    pub fn value(&self) -> &Value {
+        self.target.value()
+    }
+}
+
 impl Operation {
     pub fn value(&self) -> &Value {
         &self.0
@@ -150,9 +206,11 @@ impl Operation {
     /// URL, method, raw MIME or bearer crosses the approval boundary.
     pub fn propose(grant: &Value, action: Action) -> Option<Self> {
         let target = Self::target(grant, action.clone())?;
-        Some(Self(
-            json!({"grant":grant,"action":action,"display":target.value()["display"]}),
-        ))
+        Some(Self::proposal(grant, &action, &target))
+    }
+
+    fn proposal(grant: &Value, action: &Action, target: &Self) -> Self {
+        Self(json!({"grant":grant,"action":action,"display":target.value()["display"]}))
     }
 
     fn target(grant: &Value, action: Action) -> Option<Self> {
@@ -174,26 +232,16 @@ impl Operation {
     }
 
     /// Rebuild the approved operation, including the entire confirmation.
-    pub fn resolve(raw: &str, binding: &str) -> Option<Self> {
+    pub fn resolve(raw: &str, binding: &str) -> Option<Resolved> {
         let proposal: Value = serde_json::from_str(raw).ok()?;
         let grant = &proposal["grant"];
         let action: Action = serde_json::from_value(proposal["action"].clone()).ok()?;
-        if grant["binding"] != binding || Self::propose(grant, action.clone())?.value() != &proposal
-        {
+        if grant["binding"] != binding {
             return None;
         }
-        Self::target(grant, action)
-    }
-
-    /// Whether this resolved operation returns private content, as [`Action::reads`].
-    pub fn reads(&self) -> bool {
-        self.0["method"] == "GET"
-    }
-
-    /// Whether this resolved operation only reads Slack history. A read pass
-    /// runs nothing else, and an approval never runs this.
-    pub fn reads_slack(&self) -> bool {
-        self.0["display"]["service"] == "Slack" && self.reads()
+        let target = Self::target(grant, action.clone())?;
+        (Self::proposal(grant, &action, &target).value() == &proposal)
+            .then_some(Resolved { action, target })
     }
 
     /// The owner can continue the question in a private chat. No binding or
@@ -914,7 +962,7 @@ mod tests {
             json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"});
         let proposal = propose(&grant, read.clone()).unwrap();
         let resolved = Operation::resolve(&proposal.value().to_string(), "bound").unwrap();
-        assert!(resolved.reads_slack());
+        assert_eq!(resolved.action.plan(Chat::Personal), Plan::ReadPass);
         assert_eq!(resolved.value()["channel_name"], "partner-x");
         assert_eq!(resolved.value()["hours"], 24);
         assert!(Operation::resolve(&proposal.value().to_string(), "other").is_none());
@@ -958,35 +1006,51 @@ mod tests {
         let send = propose(&sender, send).unwrap();
         assert!(send.private_choice("2030-01-01T00:00:00Z").is_none());
         let send = Operation::resolve(&send.value().to_string(), "bound").unwrap();
-        assert!(!send.reads_slack());
+        assert_eq!(
+            send.action.plan(Chat::Personal),
+            Plan::Approve(RequiredDecision::Send)
+        );
     }
 
     #[test]
-    fn a_resolved_operation_reads_exactly_when_its_action_does() {
+    fn account_policy_covers_every_surface_before_and_after_reconstruction() {
+        use Plan::{Approve, ContinuePrivately, ReadPass, Unavailable};
+        let allow = Approve(RequiredDecision::Allow);
+        let send = Approve(RequiredDecision::Send);
         let gmail = json!({"app":"google-gmail-drafts","binding":"bound","email":"me@example.org"});
         let slack = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true,"send":true});
         let email = json!({"draft_id":"d1","to":"to@example.org","subject":"Hello","body":"Hello"});
-        for (action, grant, fields, reads) in [
-            ("read_draft", &gmail, json!({"draft_id":"d1"}), true),
+        for (action, grant, fields, plans) in [
+            (
+                "read_draft",
+                &gmail,
+                json!({"draft_id":"d1"}),
+                [allow, ContinuePrivately, Unavailable],
+            ),
             (
                 "create_draft",
                 &gmail,
                 json!({"to":"to@example.org","subject":"Hello","body":"Hello"}),
-                false,
+                [allow, allow, allow],
             ),
-            ("replace_draft", &gmail, email.clone(), false),
-            ("send_email", &gmail, email, false),
+            (
+                "replace_draft",
+                &gmail,
+                email.clone(),
+                [allow, allow, allow],
+            ),
+            ("send_email", &gmail, email, [send, send, send]),
             (
                 "slack_send",
                 &slack,
                 json!({"channel_name":"release","text":"Hello"}),
-                false,
+                [send, send, send],
             ),
             (
                 "slack_history",
                 &slack,
                 json!({"channel_name":"release","question":"What is new?"}),
-                true,
+                [ReadPass, ContinuePrivately, Unavailable],
             ),
         ] {
             let mut input = fields;
@@ -994,8 +1058,19 @@ mod tests {
             let parsed: Action = serde_json::from_value(input).unwrap();
             let request = Operation::propose(grant, parsed.clone()).unwrap();
             let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
-            assert_eq!(parsed.reads(), reads, "{action}");
-            assert_eq!(approved.reads(), reads, "{action}");
+            for (thread, expected) in [
+                ("api:client:p:one", plans[0]),
+                ("api:client:s:two", plans[1]),
+                ("slack:T1:C1:1.1", plans[2]),
+                ("slack:T1:D1:1.1", plans[2]),
+                ("api:client:case:one", plans[2]),
+                ("wf:daily", plans[2]),
+                ("unknown", plans[2]),
+            ] {
+                let chat = Chat::from_thread(thread);
+                assert_eq!(parsed.plan(chat), expected, "{action} in {thread}");
+                assert_eq!(approved.action.plan(chat), expected, "{action} in {thread}");
+            }
         }
     }
 
@@ -1103,7 +1178,7 @@ mod tests {
             ),
         ] {
             let action: Action = serde_json::from_value(raw).unwrap();
-            assert_eq!(action.required_decision(), expected);
+            assert_eq!(action.plan(Chat::Personal).decision(), expected);
         }
         assert_eq!(json!(RequiredDecision::Allow), "allow");
         assert_eq!(json!(RequiredDecision::Send), "send");

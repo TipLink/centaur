@@ -2,7 +2,7 @@
 //! request. The decision and the operation never enter the ordinary cell.
 use super::{
     AccountCalls, Connector, Dispatch, Proposal, Review,
-    operation::{Action, Operation, receipt},
+    operation::{Action, Chat, Operation, Plan},
 };
 use crate::{
     codemode::{self, CodeMode, Running, Turns},
@@ -11,7 +11,6 @@ use crate::{
     worker::Command,
 };
 use centaur_codemode_protocol::tools::ToolSpec;
-use centaur_session_core::{AppChat, ThreadKey};
 use nanocode::tool_contract::{
     Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
 };
@@ -137,10 +136,9 @@ impl AccountTool {
 
     /// A shared chat only offers a private continuation. In a personal chat
     /// Slack uses its signed read pass and Gmail goes through exact approval.
-    async fn read_or_continue(&self, chat: Option<AppChat>, action: Action) -> Option<String> {
+    async fn read_or_continue(&self, plan: Plan, action: Action) -> Option<String> {
         let slack = matches!(action, Action::SlackHistory { .. });
-        let Some(chat) = chat.filter(|chat| *chat != AppChat::Case && !compliance_zdr_enclave())
-        else {
+        if plan == Plan::Unavailable || compliance_zdr_enclave() {
             return Some(
                 if slack {
                     "Nothing was read. Personal Slack is not available in this chat."
@@ -165,12 +163,11 @@ impl AccountTool {
                 "Nothing was read. Pass the exact channel name without #, a question, and at least one hour."
             } else { "Nothing was read. Ask for an exact Gmail draft ID." }.into());
         };
-        if chat == AppChat::Shared {
+        if plan == Plan::ContinuePrivately {
             return self.offer_private(running, binding, read).await;
         }
         let pass = &binding["read_pass"];
-        if slack
-            && chat == AppChat::Personal
+        if plan == Plan::ReadPass
             && pass["expires_at"]
                 .as_i64()
                 .is_some_and(|at| at > codemode::now_secs())
@@ -229,12 +226,12 @@ impl AccountTool {
 
 const PRIVATE_READ: &str = "Nothing was read. A Gmail draft can only be read privately in Magnify. Ask them to request the draft in Magnify with Gmail connected. Never guess what the draft says or try another tool.";
 
-/// Outside a personal chat, a finished call gives the model only a receipt.
-fn shared(done: Dispatch) -> Dispatch {
+/// Apply the same result policy at the final boundary before model context.
+fn for_model(chat: Chat, done: Dispatch) -> Dispatch {
     match done {
-        Dispatch::Complete(value) => {
-            receipt(&value).map_or(Dispatch::Uncertain, Dispatch::Complete)
-        }
+        Dispatch::Complete(value) => chat
+            .result(value)
+            .map_or(Dispatch::Uncertain, Dispatch::Complete),
         other => other,
     }
 }
@@ -273,24 +270,24 @@ impl Tool for AccountTool {
                     "Invalid personal account operation. No request was sent.",
                 ));
             };
-            let chat = ThreadKey::parse(self.thread.as_str())
-                .ok()
-                .and_then(|key| key.app_chat());
-            let personal = chat == Some(AppChat::Personal);
-            let slack = matches!(action, Action::SlackHistory { .. });
-            if slack || (action.reads() && !personal) {
-                return Ok(match self.read_or_continue(chat, action).await {
-                    Some(text) => ToolOutput::text(text),
-                    None if slack => ToolOutput::error(
-                        "Nothing was read. Personal Slack is unavailable right now. Say so, and say that the person can ask again.",
-                    ),
-                    None => ToolOutput::text(PRIVATE_READ),
-                });
-            }
-            let mut done = self.run(action, context.call_id().to_owned()).await;
-            if !personal {
-                done = done.map(shared);
-            }
+            let chat = Chat::from_thread(&self.thread);
+            let plan = action.plan(chat);
+            let done = match plan {
+                Plan::Approve(_) => self
+                    .run(action, context.call_id().to_owned())
+                    .await
+                    .map(|call| for_model(chat, call)),
+                Plan::Unavailable | Plan::ContinuePrivately | Plan::ReadPass => {
+                    let slack = matches!(action, Action::SlackHistory { .. });
+                    return Ok(match self.read_or_continue(plan, action).await {
+                        Some(text) => ToolOutput::text(text),
+                        None if slack => ToolOutput::error(
+                            "Nothing was read. Personal Slack is unavailable right now. Say so, and say that the person can ask again.",
+                        ),
+                        None => ToolOutput::text(PRIVATE_READ),
+                    });
+                }
+            };
             Ok(match done {
                 Some(Dispatch::Complete(value)) => ToolOutput::text(value.to_string()),
                 Some(Dispatch::Uncertain) => ToolOutput::error(
@@ -379,7 +376,7 @@ mod tests {
 
     #[test]
     fn outside_a_personal_chat_a_finished_call_gives_only_a_receipt() {
-        let finished = |result: Value| shared(Dispatch::Complete(result));
+        let finished = |result: Value| for_model(Chat::Shared, Dispatch::Complete(result));
         assert_eq!(
             finished(json!({"draft_id":"r-1","plain_text":"private text"})),
             Dispatch::Complete(json!({"draft_id":"r-1"}))
@@ -393,6 +390,9 @@ mod tests {
             finished(json!({"error":"private text"})),
             Dispatch::Uncertain
         );
-        assert_eq!(shared(Dispatch::NotClaimed), Dispatch::NotClaimed);
+        assert_eq!(
+            for_model(Chat::Shared, Dispatch::NotClaimed),
+            Dispatch::NotClaimed
+        );
     }
 }

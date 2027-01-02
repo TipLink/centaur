@@ -8,8 +8,8 @@
 //! or a fresh turn. A restarted Brain has no live recipients for old grants.
 use crate::{user_input::Questions, worker::Command};
 pub use centaur_codemode_protocol::account as operation;
-use operation::Operation;
 pub use operation::RequiredDecision;
+use operation::{Chat, Operation};
 use tokio::sync::{mpsc, oneshot};
 pub const EVENT: &str = "session.account_approval";
 #[derive(Clone)]
@@ -44,10 +44,11 @@ pub enum Decision {
     Decline,
 }
 
-fn required_decision(action: Option<Value>) -> Option<RequiredDecision> {
+fn required_decision(chat: Chat, action: Option<Value>) -> Option<RequiredDecision> {
     serde_json::from_value::<operation::Action>(action?)
         .ok()?
-        .required_decision()
+        .plan(chat)
+        .decision()
 }
 
 fn decision_target(decision: Decision, required: Option<RequiredDecision>) -> Option<&'static str> {
@@ -364,7 +365,10 @@ impl AccountCalls {
         }
         // Check the stored operation even on repeats. An older client's
         // generic approval must never send a message.
-        let Some(target) = decision_target(decision, required_decision(action)) else {
+        let Some(target) = decision_target(
+            decision,
+            required_decision(Chat::from_thread(thread), action),
+        ) else {
             return Ok(Outcome::Conflict);
         };
         if status == target {
@@ -502,8 +506,8 @@ struct ListedRow {
 }
 
 impl ListedRow {
-    fn into_view(self) -> AccountCallView {
-        let decision = required_decision(self.action);
+    fn into_view(self, chat: Chat) -> AccountCallView {
+        let decision = required_decision(chat, self.action);
         let required_decision = (self.status == "pending").then_some(decision).flatten();
         AccountCallView {
             approval_id: self.approval_id,
@@ -549,7 +553,8 @@ impl AccountCalls {
             case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then operation->'grant'->>'binding' end as binding
             from visible order by expires_at,approval_id")
             .bind(thread).bind(viewer).fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(ListedRow::into_view).collect())
+        let chat = Chat::from_thread(thread);
+        Ok(rows.into_iter().map(|row| row.into_view(chat)).collect())
     }
 }
 
@@ -586,7 +591,7 @@ mod tests {
                 RequiredDecision::Send,
             ),
         ] {
-            let actual = required_decision(Some(action)).unwrap();
+            let actual = required_decision(Chat::Personal, Some(action)).unwrap();
             assert_eq!(actual, expected);
             assert_eq!(
                 decision_target(
@@ -621,7 +626,7 @@ mod tests {
             Some(Value::Null),
             None,
         ] {
-            assert_eq!(required_decision(unsupported), None);
+            assert_eq!(required_decision(Chat::Personal, unsupported), None);
         }
         assert_eq!(decision_target(Decision::Allow, None), None);
         assert_eq!(decision_target(Decision::Send, None), None);
@@ -665,9 +670,21 @@ mod tests {
             row("peer", "pending", Some(json!({"action":"next"})), true),
         ]
         .into_iter()
-        .map(ListedRow::into_view)
+        .map(|row| row.into_view(Chat::Personal))
         .collect();
 
+        let invalid = row(
+            "old",
+            "pending",
+            Some(json!({"action":"read_draft","draft_id":"d1"})),
+            false,
+        )
+        .into_view(Chat::Shared);
+        assert!(
+            invalid.binding.is_none()
+                && invalid.request.is_none()
+                && invalid.required_decision.is_none()
+        );
         for bad in &views[..2] {
             assert!(bad.request.is_none());
             assert!(bad.required_decision.is_none());
@@ -724,8 +741,10 @@ mod tests {
         use nanocode::{backend::Prompt, session_host::Submission};
         let operation = Operation::propose(
             &json!({"app":"google-gmail-drafts","email":"alice@example.test","binding":"bound"}),
-            operation::Action::ReadDraft {
-                draft_id: "one".into(),
+            operation::Action::CreateDraft {
+                to: "to@example.org".into(),
+                subject: "Subject".into(),
+                body: "one".into(),
             },
         )
         .unwrap();
@@ -912,8 +931,10 @@ mod tests {
         };
         let op = gmail(
             "alice@example.org",
-            operation::Action::ReadDraft {
-                draft_id: "one".into(),
+            operation::Action::CreateDraft {
+                to: "to@example.org".into(),
+                subject: "Subject".into(),
+                body: "one".into(),
             },
         )
         .unwrap();
@@ -979,8 +1000,10 @@ mod tests {
                     Proposal {
                         operation: &gmail(
                             "alice@example.org",
-                            operation::Action::ReadDraft {
-                                draft_id: "two".into()
+                            operation::Action::CreateDraft {
+                                to: "to@example.org".into(),
+                                subject: "Subject".into(),
+                                body: "two".into()
                             }
                         )
                         .unwrap(),

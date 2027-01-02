@@ -838,12 +838,27 @@ async fn answer_question(
     .await
 }
 
-async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
+#[derive(Deserialize)]
+struct StatusQuery {
+    input: Option<String>,
+}
+
+async fn status(
+    State(state): State<AppState>,
+    Path(thread_key): Path<String>,
+    Query(StatusQuery { input }): Query<StatusQuery>,
+) -> Response {
     let thread = match state.thread(thread_key, None).await {
         Ok(thread) => thread,
         Err(response) => return *response,
     };
-    match ask(&state, |reply| Command::Status { thread, reply }).await {
+    match ask(&state, |reply| Command::Status {
+        thread,
+        input,
+        reply,
+    })
+    .await
+    {
         Some(Ok(status)) => {
             let mut body = json!({"running": status.running, "queued": status.queued});
             if let Some(speaker) = status.speaker {
@@ -851,6 +866,9 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
             }
             if status.started_by_api_client {
                 body["started_by_api_client"] = json!(true);
+            }
+            if let Some(receipt) = status.receipt {
+                body["receipt"] = json!(receipt);
             }
             Json(body).into_response()
         }
@@ -1809,7 +1827,9 @@ pub(crate) mod tests {
 
             let bare = brain.submit_body(thread, turn(steer_id, true, None));
             assert_eq!(bare.await.0, 409, "a steer without access is never queued");
-            let steer = brain.submit_body(thread, turn(steer_id, true, Some(&second)));
+            let mut correction = turn(steer_id, true, Some(&second));
+            correction["input_line"]["client_user_message_id"] = json!("msg_correction");
+            let steer = brain.submit_body(thread, correction);
             let (status, body) = if steered {
                 let outcome = steer.await;
                 gate.add_permits(10);
@@ -1856,6 +1876,26 @@ pub(crate) mod tests {
                 // It joined nothing, so Slack is told nothing.
                 assert!(!stream.contains("magnify_note"), "{stream}");
             }
+            // After promotion, replay still resolves the original submission.
+            let replay: Value = brain
+                .client
+                .get(format!(
+                    "{}/v1/threads/{thread}?input={steer_id}",
+                    brain.url
+                ))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                replay["receipt"],
+                json!({
+                    "message_id":"msg_correction", "target":"exe_1", "started_by_api_client":false
+                })
+            );
             let seen = seen.lock().unwrap();
             let tokens = seen.iter().map(|entry| entry.1.clone()).collect::<Vec<_>>();
             assert_eq!(

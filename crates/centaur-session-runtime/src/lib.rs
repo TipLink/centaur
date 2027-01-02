@@ -662,7 +662,7 @@ pub struct SteerProof<'a> {
 #[derive(Clone, Debug)]
 pub struct AppendMessagesOutcome {
     pub message_ids: Vec<String>,
-    /// `None` when the append inserted no new user message to steer with.
+    /// A new steering decision or the original receipt of a repeated message.
     pub steering: Option<SteeringOutcome>,
 }
 
@@ -2031,14 +2031,49 @@ impl SessionRuntime {
                 return Err(error);
             }
         };
-        let steering = match session {
-            Some(session) => {
-                self.forward_messages_to_active_execution(
-                    &session, target, messages, &appended, proof,
-                )
-                .await
+        // A chat command has one identity whether it joins a running turn or
+        // starts one. Only the original insertion may submit it. A retry
+        // recovers its placement without renewing authority or steering again.
+        let keyed = if self.caller == SessionCaller::Interactive && target.is_some() {
+            keyed_input(thread_key, messages, &appended)
+        } else {
+            None
+        };
+        let steering = if let (Some((brain, _)), Some((id, row))) = (&target, &keyed)
+            && !row.inserted
+        {
+            if !row.same_input {
+                return Err(SessionRuntimeError::BadRequest(
+                    "client message id already used for another input".into(),
+                ));
             }
-            None => None,
+            match brain.status_for_input(thread_key, Some(id)).await?.receipt {
+                Some(receipt) if receipt.message_id != row.message_id => {
+                    return Err(SessionRuntimeError::BadRequest(
+                        "stored steer does not belong to this message".into(),
+                    ));
+                }
+                Some(receipt) => Some(SteeringOutcome {
+                    status: SteeringStatus::Delivered,
+                    execution_id: Some(receipt.target),
+                    started_by_api_client: receipt.started_by_api_client,
+                    reason: None,
+                    steer_id: Some(id.clone()),
+                }),
+                None => None,
+            }
+        } else if let Some(session) = session {
+            self.forward_messages_to_active_execution(
+                &session,
+                target,
+                messages,
+                &appended,
+                proof,
+                keyed.map(|(id, _)| id),
+            )
+            .await
+        } else {
+            None
         };
         self.spawn_session_title_generation(thread_key);
         Ok(AppendMessagesOutcome {
@@ -3684,9 +3719,9 @@ impl SessionRuntime {
     /// Fold appended user messages into the thread's running brain turn.
     async fn submit_brain_steer<'a>(
         &self,
-        brain: &BrainClient,
-        status: Result<ThreadStatus, BrainError>,
+        (brain, status): (&BrainClient, Result<ThreadStatus, BrainError>),
         session: &Session,
+        mut input_id: Option<String>,
         input_lines: Vec<String>,
         metadata: impl Iterator<Item = &'a Value>,
         proof: Option<SteerProof<'_>>,
@@ -3817,7 +3852,7 @@ impl SessionRuntime {
             // The running turn can end or restart before it reads the steer,
             // which then runs as a turn of its own and needs its own tokens. If
             // the steer does join it, that turn needs its access renewed.
-            let request_id = brain::new_request_id();
+            let request_id = input_id.take().unwrap_or_else(brain::new_request_id);
             let Ok(tokens) = self
                 .brain_steer_tokens(
                     thread_key,
@@ -4074,6 +4109,7 @@ impl SessionRuntime {
         messages: &[SessionMessageInput],
         appended: &[AppendedMessage],
         proof: Option<SteerProof<'_>>,
+        input_id: Option<String>,
     ) -> Option<SteeringOutcome> {
         let thread_key = &session.thread_key;
         let (input_lines, metadata, message_ids) =
@@ -4085,8 +4121,15 @@ impl SessionRuntime {
         let metadata = metadata.into_iter();
         if let Some((brain, status)) = target {
             return Some(
-                self.submit_brain_steer(&brain, status, session, input_lines, metadata, proof)
-                    .await,
+                self.submit_brain_steer(
+                    (&brain, status),
+                    session,
+                    input_id,
+                    input_lines,
+                    metadata,
+                    proof,
+                )
+                .await,
             );
         }
 
@@ -8646,6 +8689,28 @@ fn user_metadata(messages: &[SessionMessageInput]) -> impl Iterator<Item = &Valu
         .map(|m| &m.metadata)
 }
 
+fn live_input(message: &SessionMessageInput) -> bool {
+    // A Slack delivery can backfill several older mentions. Only the live
+    // input is a command, regardless of which rows were already stored.
+    message.role == MessageRole::User
+        && !(message.metadata["source"] == "slackbotv2" && message.metadata["action"] == "history")
+}
+
+fn keyed_input<'a>(
+    key: &ThreadKey,
+    messages: &[SessionMessageInput],
+    appended: &'a [AppendedMessage],
+) -> Option<(String, &'a AppendedMessage)> {
+    let mut live = messages.iter().zip(appended).filter(|(m, _)| live_input(m));
+    let (message, row) = live.next()?;
+    if live.next().is_some() {
+        return None;
+    }
+    let id =
+        brain::caller_idempotency_key(Some(&message.metadata), message.client_message_id.clone())?;
+    Some((brain::request_id(key, Some(&id)), row))
+}
+
 fn steering_input_lines<'a>(
     thread_key: &ThreadKey,
     messages: &'a [SessionMessageInput],
@@ -8667,11 +8732,7 @@ fn steering_input_line(
     message: &SessionMessageInput,
     message_id: &str,
 ) -> Option<String> {
-    // A Slack append can contain earlier mentions by different people. Store
-    // those for display. Only the live message may direct the active turn.
-    if message.role != MessageRole::User
-        || (message.metadata["source"] == "slackbotv2" && message.metadata["action"] == "history")
-    {
+    if !live_input(message) {
         return None;
     }
     serde_json::to_string(&json!({
@@ -10457,9 +10518,9 @@ mod tests {
 
         let steered = runtime
             .submit_brain_steer(
-                &brain,
-                brain.thread_status(&thread_key).await,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
                 None,
@@ -10499,9 +10560,9 @@ mod tests {
         // Two messages have no single turn to name, and the field is then left out.
         let several = runtime
             .submit_brain_steer(
-                &brain,
-                brain.thread_status(&thread_key).await,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key); 2],
                 [&json!({}), &json!({})].into_iter(),
                 None,
@@ -10533,9 +10594,9 @@ mod tests {
         let steer = async |session: &Session, metadata: Value| {
             runtime
                 .submit_brain_steer(
-                    &brain,
-                    brain.thread_status(&thread_key).await,
+                    (&brain, brain.thread_status(&thread_key).await),
                     session,
+                    None,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&metadata),
                     None,
@@ -10652,9 +10713,9 @@ mod tests {
             let before = fake_brain.recorded_turns().len();
             let outcome = runtime
                 .submit_brain_steer(
-                    &brain,
-                    brain.thread_status(&thread_key).await,
+                    (&brain, brain.thread_status(&thread_key).await),
                     &session,
+                    None,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&json!({})),
                     None,
@@ -10711,9 +10772,9 @@ mod tests {
             );
             let result = runtime
                 .submit_brain_steer(
-                    &brain,
-                    brain.thread_status(&key).await,
+                    (&brain, brain.thread_status(&key).await),
                     &nanocode_test_session(&key),
+                    None,
                     vec![nanocode_steer_line(&key)],
                     std::iter::once(&json!({"api_client_id":"acl_a"})),
                     None,
@@ -10744,9 +10805,9 @@ mod tests {
 
             let idle = runtime
                 .submit_brain_steer(
-                    &brain,
-                    brain.thread_status(&thread_key).await,
+                    (&brain, brain.thread_status(&thread_key).await),
                     &session,
+                    None,
                     vec![nanocode_steer_line(&thread_key)],
                     std::iter::once(&json!({})),
                     None,
@@ -10780,9 +10841,9 @@ mod tests {
 
         let outcome = runtime
             .submit_brain_steer(
-                &brain,
-                brain.thread_status(&thread_key).await,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
                 None,
@@ -10811,9 +10872,9 @@ mod tests {
 
         let outcome = runtime
             .submit_brain_steer(
-                &brain,
-                brain.thread_status(&thread_key).await,
+                (&brain, brain.thread_status(&thread_key).await),
                 &session,
+                None,
                 vec![nanocode_steer_line(&thread_key)],
                 std::iter::once(&json!({})),
                 None,
@@ -11930,6 +11991,7 @@ mod tests {
         let appended = ["msg-user", "msg-assistant", "msg-old"].map(|id| AppendedMessage {
             message_id: id.to_owned(),
             inserted: true,
+            same_input: true,
         });
 
         let (lines, metadata, ids) = steering_input_lines(&thread_key, &messages, &appended);
@@ -14351,6 +14413,75 @@ mod adoption_tests {
         assert_eq!(report.idle_pause_attempts, 2);
         assert_eq!(report.failed_idle_pauses, 0);
         reset_test_store(&store).await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_steer_receipt_is_recovered_for_only_the_original_input() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let key = ThreadKey::parse(format!("test:receipt-{}", uuid::Uuid::new_v4())).unwrap();
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        fake.set_thread_status(
+            json!({"running":"exe_first","queued":[],"started_by_api_client":true}),
+        );
+        let runtime = runtime_with(
+            &store,
+            Arc::new(MockBackend::new(SandboxStatus::Running, vec![])),
+        )
+        .with_brain(Some(Arc::new(
+            BrainClient::new(fake.url(), fake.signer()).unwrap(),
+        )))
+        .into_interactive();
+        store
+            .create_or_get_session(
+                &key,
+                &HarnessType::Nanocode,
+                None,
+                json!({}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let send = async |author: &str, text: &str| {
+            runtime
+                .append_messages_with_steering(
+                    &key,
+                    &[SessionMessageInput {
+                        client_message_id: Some("live".to_owned()),
+                        role: MessageRole::User,
+                        parts: vec![json!({"type":"text","text":text})],
+                        metadata: json!({"slack_user_id":author}),
+                    }],
+                    None,
+                )
+                .await
+        };
+        let first = send("U1", "my input").await.unwrap();
+        let steer = first.steering.unwrap();
+        let id = brain::request_id(&key, Some("live"));
+        assert_eq!(steer.steer_id.as_deref(), Some(id.as_str()));
+        for running in [Some("exe_next"), None] {
+            fake.set_thread_status(json!({"running":running,"queued":[],"receipt":{
+                "message_id":first.message_ids[0],"target":"exe_first","started_by_api_client":true
+            }}));
+            let repeat = send("U1", "my input").await.unwrap().steering.unwrap();
+            assert_eq!(repeat.status, SteeringStatus::Delivered);
+            assert_eq!(repeat.execution_id.as_deref(), Some("exe_first"));
+            assert_eq!(repeat.steer_id, steer.steer_id);
+            assert!(repeat.started_by_api_client);
+        }
+        // The first append may have committed while the model service has
+        // no receipt yet. Its client id still cannot mean something else.
+        fake.set_thread_status(json!({"running":null,"queued":[]}));
+        for (author, text) in [("U1", "changed"), ("U2", "my input")] {
+            assert!(matches!(
+                send(author, text).await,
+                Err(SessionRuntimeError::BadRequest(_))
+            ));
+        }
+        assert_eq!(fake.recorded_turns().len(), 1);
     }
 
     #[tokio::test]
