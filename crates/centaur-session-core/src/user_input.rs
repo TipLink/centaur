@@ -37,7 +37,7 @@ pub struct UserInputOption {
     pub description: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInputAnswer {
     pub answers: Vec<String>,
 }

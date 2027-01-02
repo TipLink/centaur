@@ -1,0 +1,323 @@
+diff --git a/services/sandbox/Dockerfile b/services/sandbox/Dockerfile
+index 6aa1f62e3c00490706519ce4f0d039aba47ea7b7..90702f1fd4bd2696a750f7fc10fd0210b73cc16f 100644
+--- a/services/sandbox/Dockerfile
++++ b/services/sandbox/Dockerfile
+@@ -1,6 +1,6 @@
+ # syntax=docker/dockerfile:1.7
+ 
+-FROM ubuntu:24.04 AS toolchain
++FROM ubuntu:24.04 AS workflow-base
+ 
+ ENV PYTHONDONTWRITEBYTECODE=1
+ 
+@@ -23,20 +23,6 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
+     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+     && rm -rf /usr/share/doc /usr/share/man /usr/share/info
+ 
+-# reth's default JIT build uses revmc, which depends on llvm-sys 221.
+-RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked \
+-    --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
+-    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+-      | gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg \
+-    && echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+-      | tee /etc/apt/sources.list.d/llvm-22.list > /dev/null \
+-    && apt-get update && apt-get install -y --no-install-recommends \
+-      clang-22 lld-22 llvm-22-dev libclang-22-dev libpolly-22-dev \
+-    && rm -rf /usr/share/doc /usr/share/man /usr/share/info
+-
+-ENV LLVM_SYS_221_PREFIX=/usr/lib/llvm-22
+-ENV LIBCLANG_PATH=/usr/lib/llvm-22/lib
+-
+ # ── Python deps ──────────────────────────────────────────────────────────────
+ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+     pip3 install --break-system-packages --no-compile --ignore-installed "packaging>=24.2.0" \
+@@ -87,10 +73,69 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
+     && rm -rf /usr/share/doc /usr/share/man /usr/share/info
+ 
+ # ── Non-root agent user ─────────────────────────────────────────────────────
+-RUN useradd -m -s /bin/bash -u 1001 agent \
+-    && echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
++RUN useradd -m -s /bin/bash -u 1001 agent
++# BuildKit's COPY --link creates parent directories without an explicit mode,
++# which can leave /etc/centaur without the execute bit for non-root users.
++# Pre-create it as 0755 so the agent user can traverse into it at runtime.
++RUN install -d -m 0755 /etc/centaur /opt/centaur \
++    && install -d -o 1001 -g 1001 -m 0700 /tmp/downloads
+ 
++# Headless workflow jobs still invoke Claude with their own isolated profile.
+ ARG CLAUDE_CODE_VERSION=2.1.340
++RUN --mount=type=cache,target=/root/.npm,sharing=locked \
++    npm install -g --prefer-online --force \
++      "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
++    && find /usr/lib/node_modules -type f \( -name '*.map' -o -name '*.tsbuildinfo' \) -delete \
++    && claude --version | grep -F "${CLAUDE_CODE_VERSION}"
++
++USER agent
++WORKDIR /home/agent
++
++ARG UV_VERSION=0.13.13
++RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh \
++    && "$HOME/.local/bin/uv" --version | grep -F "uv ${UV_VERSION} "
++# git-branch configures each writable clone with the publishing GitHub account.
++# A baked agent identity would reappear as a co-author when GitHub squash-merges its commits.
++RUN mkdir -p ~/github ~/workspace \
++    && git config --global init.defaultBranch main \
++    && git config --global push.autoSetupRemote true \
++    && git config --global core.hooksPath /opt/centaur/git-hooks \
++    && git config --global --add safe.directory '*' \
++    && git config --global user.useConfigOnly true
++
++# Build the two Rust binaries without installing any interactive agents.
++FROM workflow-base AS rust-base
++# ── Agent-scoped toolchains ─────────────────────────────────────────────────
++RUN export PATH="$HOME/.cargo/bin:$PATH" \
++    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
++      | sh -s -- -y --profile minimal --default-toolchain nightly --component rustfmt --component clippy \
++    && rustup toolchain install stable --profile minimal \
++    && rustc --version \
++    && cargo --version \
++    && cargo +stable --version \
++    && cargo +nightly fmt --version \
++    && cargo +nightly clippy --version \
++    && rm -rf "$HOME/.rustup/toolchains"/*/share/doc "$HOME/.rustup/toolchains"/*/share/man
++
++# Heavy development tools and interactive CLIs stay out of workflow hosts.
++FROM rust-base AS toolchain
++USER root
++WORKDIR /
++RUN echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
++# reth's default JIT build uses revmc, which depends on llvm-sys 221.
++RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked \
++    --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
++    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
++      | gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg \
++    && echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
++      | tee /etc/apt/sources.list.d/llvm-22.list > /dev/null \
++    && apt-get update && apt-get install -y --no-install-recommends \
++      clang-22 lld-22 llvm-22-dev libclang-22-dev libpolly-22-dev \
++    && rm -rf /usr/share/doc /usr/share/man /usr/share/info
++
++ENV LLVM_SYS_221_PREFIX=/usr/lib/llvm-22
++ENV LIBCLANG_PATH=/usr/lib/llvm-22/lib
++
+ # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
+ # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
+ ARG CODEX_VERSION=0.177.4
+@@ -156,13 +201,11 @@ RUN set -eux; \
+ # ── Global npm CLIs (root) ──────────────────────────────────────────────────
+ RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+     npm install -g --prefer-online --force \
+-      "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+       "@openai/codex@${CODEX_VERSION}" \
+       "@earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION}" \
+       "pnpm@${PNPM_VERSION}" \
+       agent-browser@0.45.0 \
+     && find /usr/lib/node_modules -type f \( -name '*.map' -o -name '*.tsbuildinfo' \) -delete \
+-    && claude --version | grep -F "${CLAUDE_CODE_VERSION}" \
+     && codex --version | grep -F "${CODEX_VERSION}" \
+     && pi --version | grep -Fx "${PI_CODING_AGENT_VERSION}" \
+     && pnpm --version | grep -F "${PNPM_VERSION}"
+@@ -215,27 +258,14 @@ ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin
+ ARG FOUNDRY_VERSION=v1.10.1
+ ARG AMP_CLI_VERSION=0.0.1796817645-g356eb0
+ ARG BUN_VERSION=bun-v1.4.5
+-ARG UV_VERSION=0.13.13
+ ARG OMP_VERSION=19.6.1
+ 
+-# ── Agent-scoped toolchains ─────────────────────────────────────────────────
+-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+-      | sh -s -- -y --profile minimal --default-toolchain nightly --component rustfmt --component clippy \
+-    && rustup toolchain install stable --profile minimal \
+-    && rustc --version \
+-    && cargo --version \
+-    && cargo +stable --version \
+-    && cargo +nightly fmt --version \
+-    && cargo +nightly clippy --version \
+-    && rm -rf "$HOME/.rustup/toolchains"/*/share/doc "$HOME/.rustup/toolchains"/*/share/man
+ RUN --mount=type=cache,target=/home/agent/.cargo/registry,uid=1001,gid=1001,sharing=locked \
+     --mount=type=cache,target=/home/agent/.cargo/git,uid=1001,gid=1001,sharing=locked \
+     --mount=type=cache,target=/home/agent/.cache/kache-install-target,uid=1001,gid=1001,sharing=locked \
+     CARGO_TARGET_DIR=/home/agent/.cache/kache-install-target \
+     cargo +stable install --git https://github.com/kunobi-ninja/kache --tag "${KACHE_VERSION}" --locked kache \
+     && kache --version
+-RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh \
+-    && uv --version | grep -F "uv ${UV_VERSION} "
+ RUN curl -fsSL https://bun.sh/install | bash -s "${BUN_VERSION}"
+ # Optional and peer dependencies are OMP's local-model features (onnxruntime,
+ # transformers, speech), off by default and about 600 MB. Omitting them also
+@@ -305,20 +335,10 @@ RUN uv tool install "playwright==${PLAYWRIGHT_VERSION}" \
+ RUN --mount=type=cache,target=/home/agent/.npm,uid=1001,gid=1001,sharing=locked \
+     npx -y skills add vercel-labs/agent-browser --agent codex --skill agent-browser --yes \
+     && test -s .agents/skills/agent-browser/SKILL.md
+-# git-branch configures each writable clone with the publishing GitHub account.
+-# A baked agent identity would reappear as a co-author when GitHub squash-merges its commits.
+-RUN mkdir -p ~/.amp/bin ~/.config/amp ~/.codex ~/github ~/workspace \
+-    && git config --global init.defaultBranch main \
+-    && git config --global push.autoSetupRemote true \
+-    && git config --global core.hooksPath /opt/centaur/git-hooks \
+-    && git config --global --add safe.directory '*' \
+-    && git config --global user.useConfigOnly true
+-
+-# harness-server is a member of the repo-wide Cargo workspace, so the build
+-# needs the workspace manifest, lockfile, and every crate's sources. Build it
+-# in its own stage so only the binary reaches the sandbox image.
+-FROM toolchain AS harness-server-build
++RUN mkdir -p ~/.amp/bin ~/.config/amp ~/.codex
+ 
++FROM rust-base AS codemode-build
++ENV PATH="/home/agent/.cargo/bin:${PATH}"
+ WORKDIR /home/agent/centaur-src
+ COPY --chown=1001:1001 Cargo.toml Cargo.lock ./
+ COPY --chown=1001:1001 crates/ crates/
+@@ -332,50 +352,71 @@ RUN --mount=type=cache,target=/home/agent/.cargo/registry,uid=1001,gid=1001,shar
+     --mount=type=cache,target=/home/agent/.cache/harness-server-target,uid=1001,gid=1001,sharing=locked \
+     find Cargo.toml Cargo.lock crates -type f -exec touch {} + \
+     && CARGO_TARGET_DIR=/home/agent/.cache/harness-server-target \
+-    cargo +stable install --locked --path crates/harness-server --root /home/agent/harness-server \
+-    && cargo +stable install --locked --path crates/centaur-codemode --root /home/agent/harness-server
++    cargo +stable install --locked --path crates/centaur-codemode --root /home/agent/centaur-bin
+ 
+-# ==============================================================================
+-# Final thin stage: only frequently-changing local files below.
+-# Changing harness_session.py / SYSTEM_PROMPT.md / entrypoint.sh rebuilds only
+-# the COPY layers — the entire toolchain stage stays cached.
+-# ==============================================================================
+-
+-FROM toolchain AS sandbox
++FROM codemode-build AS harness-server-build
++RUN --mount=type=cache,target=/home/agent/.cargo/registry,uid=1001,gid=1001,sharing=locked \
++    --mount=type=cache,target=/home/agent/.cargo/git,uid=1001,gid=1001,sharing=locked \
++    --mount=type=cache,target=/home/agent/.cache/harness-server-target,uid=1001,gid=1001,sharing=locked \
++    find Cargo.toml Cargo.lock crates -type f -exec touch {} + \
++    && CARGO_TARGET_DIR=/home/agent/.cache/harness-server-target \
++    cargo +stable install --locked --path crates/harness-server --root /home/agent/centaur-bin
+ 
++# Keep the application payload independent of the cached toolchains. Both
++# images have the same SDK, tools, discovery and workflow execution paths.
++FROM workflow-base AS sdk
+ USER root
+-RUN rm -f /etc/sudoers.d/agent
+-# BuildKit's COPY --link creates parent directories without an explicit mode,
+-# which can leave /etc/centaur without the execute bit for non-root users.
+-# Pre-create it as 0755 so the agent user can traverse into it at runtime.
+-RUN install -d -m 0755 /etc/centaur /opt/centaur \
+-    && install -d -o 1001 -g 1001 -m 0700 /tmp/downloads
+ COPY --link centaur_sdk/ /opt/centaur/centaur_sdk/
++COPY --link services/workflow-python/api/ /usr/local/bin/api/
++# Set the stub's mode in the existing /etc/centaur directory. Setting 0644
++# on a scratch COPY would also remove traversal from its parent directories.
++COPY --chmod=0644 services/sandbox/claude-credentials.json /etc/centaur/claude-credentials.default.json
+ # Tool runs write bytecode (see install_tool_shims.py tool_env), but the SDK is
+ # root-owned, so compile it here rather than on every tool call.
+-RUN python3 -m compileall -q /opt/centaur/centaur_sdk
++# Make the root-owned libraries readable even from a checkout with umask 077.
++RUN python3 -m compileall -q /opt/centaur/centaur_sdk \
++    && chmod -R a+rX /opt/centaur/centaur_sdk /usr/local/bin/api
++
++FROM scratch AS runtime-files
++COPY --link --from=sdk /opt/centaur/centaur_sdk/ /opt/centaur/centaur_sdk/
+ COPY --link --chmod=0755 services/sandbox/git-hooks/ /opt/centaur/git-hooks/
+ COPY --link --chown=1001:1001 tools/ /opt/centaur/tools/
+ # Code Mode connectors; the chart's CENTAUR_CODEMODE_CONNECTORS lists this root first.
+ COPY --link --chown=1001:1001 connectors/ /opt/centaur/connectors/
+-COPY --link --chmod=644 services/sandbox/codex-auth.json /etc/centaur/codex-auth.default.json
+-COPY --link --chmod=644 services/sandbox/claude-credentials.json /etc/centaur/claude-credentials.default.json
++COPY --link --from=sdk /etc/centaur/claude-credentials.default.json /etc/centaur/claude-credentials.default.json
++COPY --link --from=sdk /usr/local/bin/api/ /usr/local/bin/api/
+ COPY --link --chmod=755 services/sandbox/md2docx.py /usr/local/bin/md2docx
+ COPY --link --chmod=755 services/workflow-python/workflow_host.py /usr/local/bin/workflow-host
+-COPY --link services/workflow-python/api/ /usr/local/bin/api/
+ COPY --link --chmod=755 services/sandbox/git-branch.sh /usr/local/bin/git-branch
+ COPY --link --chmod=755 services/sandbox/install_tool_shims.py /usr/local/bin/install-tool-shims
+-COPY --link --chmod=755 services/sandbox/seed_hermes_codex_auth.py /usr/local/bin/seed-hermes-codex-auth
+-COPY --link --chmod=755 services/sandbox/compose_system_prompt.py /usr/local/bin/compose-system-prompt
+ COPY --link --chmod=755 services/sandbox/repo_cache_sync.py /usr/local/bin/repo-cache-sync
+ COPY --link --chmod=755 services/sandbox/repo_cache_watch.py /usr/local/bin/repo-cache-watch
++COPY --link --chmod=755 services/sandbox/entrypoint.sh /entrypoint.sh
++COPY --link --chmod=755 --from=codemode-build /home/agent/centaur-bin/bin/centaur-codemode /usr/local/bin/centaur-codemode
++COPY --link --chown=1001:1001 workflows/ /opt/centaur/workflows/
++
++# Use with WORKFLOW_HOST_IMAGE. Agent turns are dispatched by api-rs.
++FROM workflow-base AS workflow-host
++ENV PATH="/home/agent/.local/bin:${PATH}" CENTAUR_WORKLOAD=workflow-host
++COPY --link --from=runtime-files / /
++COPY --link --chown=1001:1001 .agents/skills/ /home/agent/.agents/skills/
++ENTRYPOINT ["/entrypoint.sh"]
++CMD ["python3", "/usr/local/bin/workflow-host"]
++
++# Preserve the existing default build target for jobs that launch an agent.
++FROM toolchain AS sandbox
++
++USER root
++RUN rm -f /etc/sudoers.d/agent
++COPY --link --from=runtime-files / /
++COPY --link --chmod=644 services/sandbox/codex-auth.json /etc/centaur/codex-auth.default.json
++COPY --link --chmod=755 services/sandbox/seed_hermes_codex_auth.py /usr/local/bin/seed-hermes-codex-auth
++COPY --link --chmod=755 services/sandbox/compose_system_prompt.py /usr/local/bin/compose-system-prompt
+ COPY --link --chmod=755 services/sandbox/configure_codex_models.py /usr/local/bin/configure-codex-models
+ # Codex's generic base prompt (Apache-2.0, vendored from openai/codex
+ # rust-v0.167.1 codex-rs/models-manager/prompt.md) for custom catalog models.
+ COPY --link --chmod=644 services/sandbox/codex-base-instructions.md /etc/centaur/codex-base-instructions.md
+-COPY --link --chmod=755 services/sandbox/entrypoint.sh /entrypoint.sh
+-COPY --link --chown=1001:1001 --from=harness-server-build /home/agent/harness-server/bin/harness-server /home/agent/.local/bin/harness-server
+-COPY --link --chmod=755 --from=harness-server-build /home/agent/harness-server/bin/centaur-codemode /usr/local/bin/centaur-codemode
++COPY --link --chown=1001:1001 --from=harness-server-build /home/agent/centaur-bin/bin/harness-server /home/agent/.local/bin/harness-server
+ 
+ USER agent
+ WORKDIR /home/agent
+@@ -383,7 +424,6 @@ WORKDIR /home/agent
+ # No RUN instructions after these — all repo-local content at the very end.
+ COPY --link --chown=1001:1001 .agents/skills/ /home/agent/.agents/skills/
+ COPY --link --chown=1001:1001 harness/ /home/agent/harness/
+-COPY --link --chown=1001:1001 workflows/ /opt/centaur/workflows/
+ COPY --link --chown=1001:1001 services/sandbox/SYSTEM_PROMPT.md /home/agent/AGENTS.md
+ 
+ ENTRYPOINT ["/entrypoint.sh"]
+diff --git a/services/sandbox/test_entrypoint.py b/services/sandbox/test_entrypoint.py
+index 46ff7f75503986dc61609a47809b23e167d09470..73bb095393847fa7d72afe11839c1b8db03ff093 100644
+--- a/services/sandbox/test_entrypoint.py
++++ b/services/sandbox/test_entrypoint.py
+@@ -25,7 +25,9 @@ HELPERS = (
+ 
+ 
+ class EntrypointTest(unittest.TestCase):
+-    def _boot(self, extra_env: dict[str, str], *, persistent: bool = False) -> tuple[set[str], Path]:
++    def _boot(
++        self, extra_env: dict[str, str], *, persistent: bool = False, agent_files: bool = True
++    ) -> tuple[set[str], Path]:
+         """Run the real entrypoint with stub helpers; return their calls and the home."""
+         tempdir = tempfile.TemporaryDirectory()
+         self.addCleanup(tempdir.cleanup)
+@@ -35,12 +37,15 @@ class EntrypointTest(unittest.TestCase):
+         bin_dir = root / "bin"
+         codex_config = home / "harness" / "codex" / "config.toml"
+         claude_settings = home / "harness" / "claude" / "settings.json"
+-        for directory in (tools, bin_dir, codex_config.parent, claude_settings.parent):
+-            directory.mkdir(parents=True)
++        for directory in (tools, bin_dir, home):
++            directory.mkdir()
+         if persistent:
+             (home / "state").mkdir()
+-        codex_config.write_text('model = "test"\n')
+-        claude_settings.write_text("{}\n")
++        if agent_files:
++            for config in (codex_config, claude_settings):
++                config.parent.mkdir(parents=True)
++            codex_config.write_text('model = "test"\n')
++            claude_settings.write_text("{}\n")
+         calls = root / "calls"
+         for name in HELPERS:
+             stub = bin_dir / name
+@@ -100,6 +105,12 @@ class EntrypointTest(unittest.TestCase):
+         for path in (".claude", ".codex", ".hermes", ".config/amp", ".pi", ".omp"):
+             self.assertFalse((home / path).exists(), path)
+ 
++    def test_workflow_host_starts_without_baked_agent_files(self) -> None:
++        seen, home = self._boot({"CENTAUR_WORKLOAD": "workflow-host"}, agent_files=False)
++        self.assertEqual(seen, SHARED)
++        self.assertFalse((home / "harness").exists())
++        self.assertFalse((home / "AGENTS.md").exists())
++
+     def test_persistent_workflow_host_keeps_shared_state_without_agent_profiles(self) -> None:
+         for workload in ("agent", "workflow-host"):
+             with self.subTest(workload=workload):

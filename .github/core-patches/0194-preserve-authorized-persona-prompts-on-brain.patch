@@ -1,0 +1,201 @@
+diff --git a/crates/centaur-session-runtime/src/dispatch.rs b/crates/centaur-session-runtime/src/dispatch.rs
+index 93c75ef9b2f1fac6342f305c66afd57a0d025266..c359f126560c2f7f2ee51e2887d9627ea494bd85 100644
+--- a/crates/centaur-session-runtime/src/dispatch.rs
++++ b/crates/centaur-session-runtime/src/dispatch.rs
+@@ -56,7 +56,7 @@ impl SessionRuntime {
+                     .brain_tool_token(key, &session, &id, None, None, None)
+                     .await;
+                 let prompt = self
+-                    .brain_system_prompt(key, grant.as_ref().map(|(_, g)| g), None)
++                    .brain_system_prompt(&session, grant.as_ref().map(|(_, g)| g), None)
+                     .await?;
+                 (id, prompt, grant.map(|(token, _)| token))
+             }
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index 85dc1e45a38ca7d78e43809c8ee0a0a7ff16d87e..66a53b389c61da3790bce56f1952195ecdeb0fb8 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -236,8 +236,7 @@ pub struct SessionRuntime {
+     /// Whether `nanocode` turns also get a hands token, signed with the same
+     /// key for the `centaur-hands` audience. Set when hands are enabled.
+     hands_tokens: bool,
+-    /// The deployment's custom system prompt for `nanocode` turns. Without
+-    /// it, the brain applies only its built-in prompt.
++    /// Source of the deployment, skill and bot instructions for `nanocode` turns.
+     system_prompts: Option<Arc<dyn SystemPromptSource>>,
+     warm_pools: Option<WarmPools>,
+     personas: Option<Arc<PersonaRegistry>>,
+@@ -2939,7 +2938,7 @@ impl SessionRuntime {
+                 }
+                 let system_prompt = self
+                     .brain_system_prompt(
+-                        thread_key,
++                        session,
+                         grant.as_ref().map(|(_, grant)| grant),
+                         resolved_bot
+                             .as_ref()
+@@ -3173,18 +3172,29 @@ impl SessionRuntime {
+         }
+     }
+ 
+-    /// The custom system prompt for one `nanocode` turn, or `None` when there
+-    /// is no source and nothing is set. It is, separated by rules: the listed
+-    /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
+-    /// prompt, and for named bot sessions the bot's prompt.
++    /// Brain pins this prompt on the first turn. Recheck the stored persona
++    /// against the principal's current access on every submission, just as
++    /// when attaching it to a sandbox. Never accept prompt text from a turn.
+     async fn brain_system_prompt(
+         &self,
+-        thread_key: &ThreadKey,
++        session: &Session,
+         grant: Option<&TurnGrant>,
+         bot_prompt: Option<&str>,
+     ) -> Result<Option<String>, SessionRuntimeError> {
++        let thread_key = &session.thread_key;
++        let persona_prompt = if let Some(id) = session.persona_id.as_deref() {
++            let principal = session.iron_control_principal.as_deref().ok_or_else(|| {
++                SessionRuntimeError::SystemPrompt("persona requires a session principal".into())
++            })?;
++            let capabilities = self.resolve_sandbox_capabilities(Some(principal)).await?;
++            self.resolve_stored_persona(Some(id), &capabilities)?
++                .map(|persona| persona.prompt)
++                .filter(|prompt| !prompt.trim().is_empty())
++        } else {
++            None
++        };
+         let Some(source) = self.system_prompts.as_ref() else {
+-            return Ok(None);
++            return Ok(persona_prompt);
+         };
+         let deployment_prompt = match source.system_prompt().await {
+             Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
+@@ -3207,7 +3217,7 @@ impl SessionRuntime {
+             Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
+             None => None,
+         };
+-        let parts: Vec<String> = [skills, deployment_prompt, bot_prompt]
++        let parts: Vec<String> = [skills, deployment_prompt, persona_prompt, bot_prompt]
+             .into_iter()
+             .flatten()
+             .collect();
+@@ -9766,17 +9776,17 @@ mod tests {
+         );
+     }
+ 
+-    #[tokio::test]
+-    async fn nanocode_turns_carry_the_custom_system_prompt() {
+-        struct Fixed(Result<Option<String>, String>);
++    struct FixedPrompt(Result<Option<String>, String>);
+ 
+-        #[async_trait::async_trait]
+-        impl SystemPromptSource for Fixed {
+-            async fn system_prompt(&self) -> Result<Option<String>, String> {
+-                self.0.clone()
+-            }
++    #[async_trait::async_trait]
++    impl SystemPromptSource for FixedPrompt {
++        async fn system_prompt(&self) -> Result<Option<String>, String> {
++            self.0.clone()
+         }
++    }
+ 
++    #[tokio::test]
++    async fn nanocode_turns_carry_the_custom_system_prompt() {
+         let fake_brain = crate::fake_brain::FakeBrain::start().await;
+         let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+         let thread_key = nanocode_test_thread_key();
+@@ -9790,7 +9800,8 @@ mod tests {
+         for source in sources {
+             nanocode_test_runtime(&brain)
+                 .with_system_prompt_source(
+-                    source.map(|prompt| Arc::new(Fixed(prompt)) as Arc<dyn SystemPromptSource>),
++                    source
++                        .map(|prompt| Arc::new(FixedPrompt(prompt)) as Arc<dyn SystemPromptSource>),
+                 )
+                 .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+                 .await
+@@ -9809,6 +9820,57 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn nanocode_uses_the_stored_persona_only_after_rechecking_its_source() {
++        let fake = crate::fake_brain::FakeBrain::start().await;
++        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
++        let key = nanocode_test_thread_key();
++        let mut session = nanocode_test_session(&key);
++        session.persona_id = Some("public".to_owned());
++        let mut runtime = nanocode_test_runtime(&brain).with_personas(scoped_personas());
++        let mut input = nanocode_turn_input(None);
++        input.metadata = Some(json!({"persona_id":"private","prompt":"untrusted"}));
++        runtime
++            .submit_brain_turn(&brain, &key, &session, input)
++            .await
++            .unwrap();
++        assert_eq!(
++            fake.recorded_turns()[0].body["system_prompt"],
++            "public prompt"
++        );
++
++        runtime = runtime.with_system_prompt_source(Some(Arc::new(FixedPrompt(Ok(Some(
++            "Deployment".to_owned(),
++        ))))));
++        assert_eq!(
++            runtime
++                .brain_system_prompt(&session, None, Some("Bot"))
++                .await
++                .unwrap()
++                .unwrap(),
++            "Deployment\n\n---\n\npublic prompt\n\n---\n\nBot"
++        );
++
++        runtime.iron_control = Arc::new(crate::adoption_tests::UnreadablePrincipal(Some(
++            "prn_denied",
++        )));
++        for (persona, principal) in [
++            ("removed", Some("prn_test")),
++            ("public", Some("prn_denied")),
++            ("public", None),
++        ] {
++            session.persona_id = Some(persona.to_owned());
++            session.iron_control_principal = principal.map(str::to_owned);
++            assert!(
++                runtime
++                    .submit_brain_turn(&brain, &key, &session, nanocode_turn_input(None))
++                    .await
++                    .is_err()
++            );
++        }
++        assert_eq!(fake.recorded_turns().len(), 1);
++    }
++
+     #[tokio::test]
+     async fn nanocode_turns_with_the_skills_connector_list_the_principals_skills() {
+         use centaur_codemode_protocol::token::testing;
+@@ -11044,9 +11106,8 @@ mod tests {
+         );
+     }
+ 
+-    #[test]
+-    fn persona_registry_limits_public_access_to_public_source_roots() {
+-        let registry = PersonaRegistry::new(
++    fn scoped_personas() -> PersonaRegistry {
++        PersonaRegistry::new(
+             [
+                 PersonaDefinition {
+                     id: "private".to_owned(),
+@@ -11076,8 +11137,12 @@ mod tests {
+             ],
+         )
+         .unwrap()
+-        .with_public_source_roots(["/repo/public/tools".to_owned()]);
++        .with_public_source_roots(["/repo/public/tools".to_owned()])
++    }
+ 
++    #[test]
++    fn persona_registry_limits_public_access_to_public_source_roots() {
++        let registry = scoped_personas();
+         assert_eq!(
+             registry.default_persona_id_for_access(&SessionRepoCacheAccess::All),
+             Some("private")

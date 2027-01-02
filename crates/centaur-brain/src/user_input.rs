@@ -6,13 +6,14 @@
 //! async gate serializes concurrent tool calls so at most one question card is
 //! ever open on a thread at once.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    pin::Pin,
+    sync::Arc,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use centaur_codemode_protocol::{
-    token::{ToolPolicy, TurnClaims},
-    tools::ToolSpec,
-};
+use centaur_codemode_protocol::{token::TurnClaims, tools::ToolSpec};
 use centaur_session_core::user_input::{
     MAX_USER_INPUT_REQUESTS_PER_TURN, QUESTION_GUIDANCE, SESSION_USER_INPUT_REQUESTED_EVENT,
     SESSION_USER_INPUT_RESOLVED_EVENT, SessionUserInputRequest as Request, UserInputAnswers,
@@ -20,7 +21,8 @@ use centaur_session_core::user_input::{
     validate_user_input_questions,
 };
 use nanocode::{
-    session_host::{LogEntry, TurnRecord, TurnState},
+    durability::{SqlAccess, SqlStatement},
+    session_host::{LogEntry, Submission, Submitted, TurnRecord, TurnState},
     tool_contract::{
         Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     },
@@ -30,6 +32,7 @@ use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::{
+    account_calls::{Dispatch, Resolution},
     admission::{self, Admission, Sender},
     codemode::{HandsToken, TurnToken, Turns as _},
     worker::{PAGE_LIMIT, ThreadError, ThreadLog},
@@ -139,8 +142,6 @@ pub struct RefreshedTokens {
     pub tool_token: Option<(TurnToken, TurnClaims)>,
     pub bot_tool_token: Option<(TurnToken, TurnClaims)>,
     pub hands_token: Option<(HandsToken, TurnClaims)>,
-    /// The tool token again, without the person whom the first one names.
-    pub room_tool_token: Option<(TurnToken, TurnClaims)>,
 }
 
 impl RefreshedTokens {
@@ -177,12 +178,75 @@ type Waiter = oneshot::Sender<Result<UserInputAnswers, String>>;
 
 struct PendingApproval {
     id: String,
-    reply: oneshot::Sender<Option<String>>,
+    reply: oneshot::Sender<Resolution>,
 }
+
+struct OpenApproval {
+    execution: String,
+    call: String,
+    pending: PendingApproval,
+    insert: Pin<Box<dyn Future<Output = bool> + Send>>,
+    opened: oneshot::Sender<Result<(), Dispatch>>,
+}
+
+// A direct Nanocode tool can have empty history. Only accept a corrected
+// proposal when this very call belongs to a model request started after
+// *all* of the turn's corrections were read. A queued input, a successful
+// move, and the start of tool execution are each insufficient on their own.
+struct ProposalHistory {
+    unread: HashSet<String>,
+    answers: HashSet<String>,
+    model_start_offset: u64,
+    model: Option<u64>,
+}
+
+impl ProposalHistory {
+    fn observe(&mut self, call: &str, body: &Value) -> Option<bool> {
+        if body["type"] == SESSION_USER_INPUT_RESOLVED_EVENT
+            && body["payload"]["status"] == "resolved"
+        {
+            self.answers.remove(body["payload"]["request_id"].as_str()?);
+            return None;
+        }
+        if body["source"] != "agent" {
+            return None;
+        }
+        let event = &body["event"];
+        let payload = &event["payload"];
+        match event["type"].as_str()? {
+            "run.steered" => {
+                self.unread.remove(payload["message_id"].as_str()?);
+            }
+            "model.call.started" if self.unread.is_empty() && self.answers.is_empty() => {
+                self.model = payload["call_index"]
+                    .as_u64()
+                    .or_else(|| payload["model_call_index"].as_u64())
+                    .and_then(|i| i.checked_sub(self.model_start_offset));
+            }
+            "tool.call" if payload["call_id"] == call => {
+                return Some(
+                    payload["tool"] == crate::account_calls::NAME
+                        && self.model.is_some()
+                        && payload["model_call_index"].as_u64() == self.model,
+                );
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+type AcceptedInput = (Submitted, Option<oneshot::Sender<Resolution>>);
 
 enum Message {
     Open(String, Vec<UserInputQuestion>, Waiter),
-    AwaitApproval(PendingApproval),
+    OpenApproval(OpenApproval),
+    DropApproval(String),
+    Submit(
+        Box<Submission>,
+        Option<String>,
+        oneshot::Sender<Result<AcceptedInput, String>>,
+    ),
     Api(Operation, oneshot::Sender<Result<Value, ThreadError>>),
     Cancel(String),
     CancelTurn(String, String, oneshot::Sender<Result<(), String>>),
@@ -399,6 +463,213 @@ impl Journal {
         Ok(request)
     }
 
+    async fn current_proposal(&self, execution: &str, call: &str) -> Result<bool, String> {
+        // A pre-upgrade turn may have unlabelled steers. Conservatively count
+        // those queued after it, too. Never infer freshness from elapsed time.
+        let select = SqlStatement {
+            sql: self.log.host().dialect().pick(&[
+                "SELECT request_id FROM log_turns WHERE scope = ?1
+                 AND first_seq > (SELECT first_seq FROM log_turns WHERE scope = ?1 AND request_id = ?2)
+                 AND json_extract(metadata, '$.public_input.await_steer') = 1
+                 AND COALESCE(json_extract(metadata, '$.steer_target'), ?2) = ?2 ORDER BY log_turns.first_seq",
+                "SELECT request_id FROM log_turns WHERE scope = $1::text
+                 AND first_seq > (SELECT first_seq FROM log_turns WHERE scope = $1::text AND request_id = $2::text)
+                 AND metadata::jsonb #>> '{public_input,await_steer}' = 'true'
+                 AND COALESCE(metadata::jsonb ->> 'steer_target', $2::text) = $2::text ORDER BY log_turns.first_seq",
+            ]),
+            params: vec![self.log.scope(), execution],
+        };
+        let rows = self
+            .log
+            .host()
+            // Read from the writer that just committed the submission.
+            .run(SqlAccess::Write, "read account corrections", &[select])
+            .await
+            .map_err(|e| e.to_string())?;
+        let inputs = rows.first().ok_or("missing correction result")?;
+        // A question and an account call can come from the same model response.
+        // An answer is also new input. Do not publish the sibling call.
+        let answers: HashSet<_> = self
+            .history
+            .requests
+            .values()
+            .filter(|r| r.execution_id == execution && r.answers.is_some())
+            .map(|r| r.request_id.clone())
+            .collect();
+        if inputs.is_empty() && answers.is_empty() {
+            return Ok(true);
+        }
+        let Some(turn) = admission::running_turn(&self.log, execution).await? else {
+            return Ok(false);
+        };
+        let Some((model, _)) = crate::worker::turn_session_settings(turn.metadata.get()) else {
+            return Ok(false);
+        };
+        // In the pinned Claude backend model starts are one-based and tool
+        // calls zero-based. Never accept either index interchangeably.
+        let model_start_offset = match model.backend.as_str() {
+            "claude" => 1,
+            "codex" | "antigravity" => 0,
+            _ => return Ok(false),
+        };
+        let mut after = turn.first_seq;
+        let mut history = ProposalHistory {
+            answers,
+            model_start_offset,
+            unread: inputs
+                .iter()
+                .map(|row| row[0].clone())
+                .collect::<Option<_>>()
+                .ok_or("missing correction id")?,
+            model: None,
+        };
+        loop {
+            let page = self
+                .log
+                .page(after, PAGE_LIMIT)
+                .await
+                .map_err(|e| e.to_string())?;
+            for event in page.events {
+                let expanded = event
+                    .expanded(self.log.scope())
+                    .map_err(|e| e.to_string())?;
+                let body: Value =
+                    serde_json::from_str(expanded.event.get()).map_err(|e| e.to_string())?;
+                if expanded
+                    .request_id
+                    .as_deref()
+                    .or_else(|| body["request_id"].as_str())
+                    == Some(execution)
+                    && let Some(current) = history.observe(call, &body)
+                {
+                    return Ok(current);
+                }
+            }
+            // Providers without a linked call event, or an event still in the
+            // pump, need fresh work. Never wait for the tool's own completion.
+            if !page.has_more || page.next_cursor <= after {
+                return Ok(false);
+            }
+            after = page.next_cursor;
+        }
+    }
+
+    // The mailbox owns both publication and submission. No correction can be
+    // admitted between the freshness check and the INSERT, even for a client
+    // polling the table directly. The mailbox never waits for the decision.
+    async fn open_approval(&mut self, opening: OpenApproval) {
+        let OpenApproval {
+            execution,
+            call,
+            pending,
+            insert,
+            opened,
+        } = opening;
+        match self.current_proposal(&execution, &call).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = opened.send(Err(Dispatch::Withdrawn));
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to verify proposal input");
+                let _ = opened.send(Err(Dispatch::NotClaimed));
+                return;
+            }
+        }
+        if opened.is_closed() || pending.reply.is_closed() {
+            return;
+        }
+        self.approval = Some(pending);
+        let outcome = if insert.await {
+            Ok(())
+        } else {
+            // Keep the id until DropApproval even on a lost commit response.
+            Err(Dispatch::NotClaimed)
+        };
+        let _ = opened.send(outcome);
+    }
+
+    // Only the update that wins against the owner's click can wake it as withdrawn.
+    async fn withdraw_approval(
+        &mut self,
+        execution: &str,
+    ) -> Result<Option<oneshot::Sender<Resolution>>, String> {
+        let Some(waiter) = self.approval.as_ref() else {
+            return Ok(None);
+        };
+        let update = SqlStatement {
+            sql: self.log.host().dialect().pick(&[
+                "UPDATE account_call_approvals SET status = 'cancelled' \
+                 WHERE approval_id = ?1 AND execution_id = ?2 AND status = 'pending' RETURNING approval_id",
+                "UPDATE account_call_approvals SET status = 'cancelled' \
+                 WHERE approval_id = $1::text AND execution_id = $2::text AND status = 'pending' RETURNING approval_id",
+            ]),
+            params: vec![waiter.id.as_str(), execution],
+        };
+        let rows = self
+            .log
+            .host()
+            .run(
+                SqlAccess::Write,
+                "withdraw pending approval on steer",
+                &[update],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if rows.first().ok_or("missing withdrawal result")?.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.approval.take().map(|waiter| waiter.reply))
+    }
+
+    async fn submit(
+        &mut self,
+        input: &Submission,
+        target: Option<&str>,
+    ) -> Result<AcceptedInput, String> {
+        // A failed withdrawal must leave nothing queued for the driver. Check
+        // idempotency under the same owner before changing a live decision.
+        // These are separate commits. If submission itself then fails, drop
+        // the sender to release the tool and never revive a cancelled card.
+        let withdrawn = if let Some(execution) = target
+            && self.approval.is_some()
+            && self
+                .log
+                .turn(&input.request_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+        {
+            self.withdraw_approval(execution).await?
+        } else {
+            None
+        };
+        let submitted = self.log.submit(input).await.map_err(|e| e.to_string())?;
+        Ok((submitted, withdrawn))
+    }
+
+    async fn drop_approval(&mut self, id: &str) -> Result<(), String> {
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.approval = None;
+        }
+        let update = SqlStatement {
+            sql: "UPDATE account_call_approvals SET status = 'cancelled'
+                  WHERE approval_id = $1 AND claimed_at IS NULL AND status IN ('pending', 'allowed')",
+            params: vec![id],
+        };
+        self.log
+            .host()
+            .run(SqlAccess::Write, "close dropped approval", &[update])
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     async fn cancel(&mut self, execution: Option<&str>, reason: &str) -> Result<(), String> {
         let pending: Vec<Request> = self
             .history
@@ -444,7 +715,7 @@ impl Journal {
                     .is_some_and(|pending| pending.id == id)
                     && let Some(PendingApproval { reply: tx, .. }) = self.approval.take()
                 {
-                    let _ = tx.send(permit);
+                    let _ = tx.send(Resolution::Decided(permit));
                 }
                 Ok(Value::Null)
             }
@@ -570,8 +841,7 @@ impl Journal {
                     ));
                 };
                 let refreshed = refreshed_tokens.map_err(ThreadError::BadRequest)?;
-                let admission = self
-                    .admit(&request, asked, teammate.is_some())
+                self.admit(&request, asked, teammate.is_some())
                     .await
                     .ok_or(ThreadError::Forbidden)?;
                 let read: Value = serde_json::from_str(turn.metadata.get()).map_err(|e| {
@@ -580,19 +850,22 @@ impl Journal {
                 let responder = verified_responder.then_some(responder_user_id.as_str());
                 // Slack answers name the workspace user. Paired chat answers name
                 // the principal. An unproved answer never preserves attribution.
+                // A paired client in Slack has an API caller, a principal speaker
+                // and the authenticated requester's Slack ID on the same turn.
+                let slack = read["thread_key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("slack:"));
                 let clear_speaker = read["speaker"].as_str().is_some_and(|speaker| {
-                    !responder
-                        .is_some_and(|id| id == speaker || read["caller"]["Slack"]["user"] == id)
+                    !responder.is_some_and(|id| {
+                        id == speaker
+                            || read["caller"]["Slack"]["user"] == id
+                            || (slack
+                                && asked
+                                && read["caller"]["ApiClient"].is_string()
+                                && read["requester_user_id"] == id)
+                    })
                 });
-                if admission == Admission::GiveUpAccessThenJoin {
-                    let given_up =
-                        admission::renew(&self.log, &execution_id, &refreshed, true, clear_speaker)
-                            .await
-                            .map_err(ThreadError::Internal)?;
-                    if !given_up {
-                        return Err(ThreadError::Conflict(admission::REFUSED.into()));
-                    }
-                } else if !refreshed.is_empty()
+                if !refreshed.is_empty()
                     && let Err(error) = self.refresh_turn_tokens(&turn, &refreshed).await
                 {
                     if let ThreadError::Conflict(ref reason) = error {
@@ -601,7 +874,6 @@ impl Journal {
                     return Err(error);
                 }
                 if clear_speaker
-                    && admission != Admission::GiveUpAccessThenJoin
                     && !admission::merge_running_metadata(
                         &self.log,
                         &execution_id,
@@ -705,26 +977,6 @@ pub(crate) fn decode_jwt_claims(token: &str) -> Result<TurnClaims, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid JWT claims: {e}"))
 }
 
-fn tool_policy_is_subset(new: &ToolPolicy, existing: &ToolPolicy) -> bool {
-    match &existing.allowlist {
-        Some(_) => {
-            let Some(new_allow) = &new.allowlist else {
-                return false;
-            };
-            new_allow
-                .iter()
-                .filter(|name| new.allows(name))
-                .all(|name| existing.allows(name))
-        }
-        None => existing
-            .blocklist
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .all(|blocked| !new.allows(blocked)),
-    }
-}
-
 fn validate_turn_token_refresh(
     kind: &str,
     existing_raw: Option<&Value>,
@@ -759,7 +1011,7 @@ fn validate_turn_token_refresh(
             "refreshed {kind} identity does not match the running turn"
         )));
     }
-    if !tool_policy_is_subset(&new_claims.tools, &existing_claims.tools) {
+    if !new_claims.tools.is_subset_of(&existing_claims.tools) {
         return Err(ThreadError::BadRequest(format!(
             "refreshed {kind} cannot widen the running turn's tool policy"
         )));
@@ -812,27 +1064,53 @@ fn wake_at(wake: &watch::Sender<u64>, seq: u64) {
     });
 }
 
+pub(crate) struct ApprovalGuard {
+    tx: mpsc::UnboundedSender<Message>,
+    id: String,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for ApprovalGuard {
+    fn drop(&mut self) {
+        // Ordered after the whole INSERT and before the next gate holder.
+        let _ = self
+            .tx
+            .send(Message::DropApproval(std::mem::take(&mut self.id)));
+    }
+}
+
 impl Questions {
-    /// Reuse the question gate so only one card can ask for a decision.
-    /// Register before publishing, including for an immediate Allow.
-    pub async fn approval(
+    pub(crate) async fn publish_approval(
         &self,
-    ) -> Result<
-        (
-            tokio::sync::OwnedMutexGuard<()>,
-            crate::account_calls::Review,
-        ),
-        (),
-    > {
-        let gate = self.gate.clone().lock_owned().await;
-        let (reply, review) = crate::account_calls::Review::channel();
+        execution: &str,
+        call: &str,
+        id: &str,
+        reply: oneshot::Sender<Resolution>,
+        insert: impl Future<Output = Result<Option<String>, sqlx::Error>> + Send + 'static,
+    ) -> Result<ApprovalGuard, Dispatch> {
+        let guard = ApprovalGuard {
+            tx: self.tx.clone(),
+            id: id.into(),
+            _gate: self.gate.clone().lock_owned().await,
+        };
+        let (opened, acknowledged) = oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
         self.tx
-            .send(Message::AwaitApproval(PendingApproval {
-                id: review.id.clone(),
-                reply,
+            .send(Message::OpenApproval(OpenApproval {
+                execution: execution.into(),
+                call: call.into(),
+                pending: PendingApproval {
+                    id: id.into(),
+                    reply,
+                },
+                insert: Box::pin(
+                    async move { matches!(runtime.spawn(insert).await, Ok(Ok(Some(_)))) },
+                ),
+                opened,
             }))
-            .map_err(|_| ())?;
-        Ok((gate, review))
+            .map_err(|_| Dispatch::NotClaimed)?;
+        acknowledged.await.map_err(|_| Dispatch::NotClaimed)??;
+        Ok(guard)
     }
 
     pub fn tool(&self, session_id: &str) -> impl Tool {
@@ -864,8 +1142,14 @@ impl Questions {
         nanocode_executor::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 match msg {
-                    Message::AwaitApproval(pending) => {
-                        journal.approval = Some(pending);
+                    Message::OpenApproval(opening) => journal.open_approval(opening).await,
+                    Message::DropApproval(id) => {
+                        if let Err(error) = journal.drop_approval(&id).await {
+                            tracing::error!(%error, "failed to close dropped approval");
+                        }
+                    }
+                    Message::Submit(input, target, reply) => {
+                        let _ = reply.send(journal.submit(&input, target.as_deref()).await);
                     }
                     Message::Open(id, questions, reply) => {
                         if reply.is_closed() {
@@ -902,6 +1186,25 @@ impl Questions {
             tx,
             gate: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub async fn submit(
+        &self,
+        input: Submission,
+        target: Option<&str>,
+    ) -> Result<AcceptedInput, ThreadError> {
+        let (tx, rx) = oneshot::channel();
+        let unavailable = || ThreadError::Internal("questions unavailable".into());
+        self.tx
+            .send(Message::Submit(
+                Box::new(input),
+                target.map(str::to_owned),
+                tx,
+            ))
+            .map_err(|_| unavailable())?;
+        rx.await
+            .map_err(|_| unavailable())?
+            .map_err(ThreadError::Internal)
     }
 
     pub async fn cancel_turn(&self, id: &str, reason: &str) -> Result<(), String> {
@@ -1024,7 +1327,7 @@ impl Tool for QuestionTool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use centaur_codemode_protocol::token::{TurnGrant, TurnTokenSigner};
+    use centaur_codemode_protocol::token::{ToolPolicy, TurnGrant, TurnTokenSigner};
     use centaur_session_core::user_input::UserInputAnswer;
     use nanocode::{
         backend::Prompt,
@@ -1077,17 +1380,32 @@ pub(crate) mod tests {
     #[test]
     fn answer_clears_speaker_before_releasing_text_even_without_fresh_tokens() {
         run_on_executor(async {
-            for (verified, speaker, expected) in [
-                (true, "prn_ada", json!("prn_ada")),
-                (false, "prn_ada", Value::Null),
-                (true, "prn_grace", Value::Null),
+            for (verified, speaker, thread, requester, expected) in [
+                (
+                    true,
+                    "prn_ada",
+                    "api:acl_a:s:room",
+                    "prn_ada",
+                    json!("prn_ada"),
+                ),
+                (false, "prn_ada", "api:acl_a:s:room", "prn_ada", Value::Null),
+                (
+                    true,
+                    "prn_grace",
+                    "api:acl_a:s:room",
+                    "prn_ada",
+                    Value::Null,
+                ),
+                (true, "prn_ada", "slack:T1:C1:1.1", "U1", json!("prn_ada")),
+                (false, "prn_ada", "slack:T1:C1:1.1", "U1", Value::Null),
             ] {
                 let (_dir, log, questions) = setup_questions(true).await;
                 admission::merge_running_metadata(
                     &log,
                     "exe",
                     json!({
-                        "speaker":speaker, "requester_user_id":"prn_ada"
+                        "thread_key":thread, "caller":{"ApiClient":"acl_a"},
+                        "speaker":speaker, "requester_user_id":requester
                     }),
                     None,
                 )
@@ -1103,7 +1421,7 @@ pub(crate) mod tests {
                     .api(Operation::Answer(Box::new(AnswerSubmission {
                         id: "q1".into(),
                         execution_id: "exe".into(),
-                        responder_user_id: "prn_ada".into(),
+                        responder_user_id: requester.into(),
                         teammate: None,
                         verified_responder: verified,
                         answers,
@@ -1202,6 +1520,228 @@ pub(crate) mod tests {
         let statement = SqlStatement { sql, params };
         let done = log.host().run(SqlAccess::Write, "test", &[statement]).await;
         done.unwrap();
+    }
+
+    fn correction(id: &str) -> Submission {
+        Submission {
+            request_id: id.into(),
+            prompt: Prompt::new("correct the draft"),
+            hand: None,
+            metadata: to_raw_value(&json!({
+                "steer_target": "exe", "public_input": {"await_steer": true}
+            }))
+            .unwrap(),
+        }
+    }
+
+    fn open_card(
+        questions: &Questions,
+        call: &str,
+        insert: impl Future<Output = bool> + Send + 'static,
+    ) -> (
+        oneshot::Receiver<Resolution>,
+        oneshot::Receiver<Result<(), Dispatch>>,
+    ) {
+        let (reply, decision) = oneshot::channel();
+        let (opened, published) = oneshot::channel();
+        questions
+            .tx
+            .send(Message::OpenApproval(OpenApproval {
+                execution: "exe".into(),
+                call: call.into(),
+                pending: PendingApproval {
+                    id: "a".into(),
+                    reply,
+                },
+                insert: Box::pin(insert),
+                opened,
+            }))
+            .unwrap();
+        (decision, published)
+    }
+
+    #[test]
+    fn corrected_proposal_needs_every_receipt_before_its_own_model_request() {
+        run_on_executor(async {
+            let (_dir, log, questions) = setup_turn(json!({
+                "requester_user_id": "U1", "session": {"model":"gpt-5.4", "thinking":"low"}
+            }))
+            .await;
+            let publish = async |call: &str| {
+                let (_decision, result) = open_card(&questions, call, async { true });
+                result.await.unwrap()
+            };
+            let event = async |kind: &str, payload: Value| {
+                let body = json!({"source":"agent","event":{"type":kind,"payload":payload}});
+                log.append(&[LogEntry {
+                    request_id: Some("exe".into()),
+                    event: to_raw_value(&body).unwrap(),
+                }])
+                .await
+                .unwrap();
+            };
+            let action = |id: &str, model| {
+                json!({
+                    "tool":crate::account_calls::NAME, "call_id":id, "model_call_index":model
+                })
+            };
+            for id in ["first", "second"] {
+                questions.submit(correction(id), Some("exe")).await.unwrap();
+            }
+            assert_eq!(publish("in-flight").await, Err(Dispatch::Withdrawn));
+            event("run.steered", json!({"message_id":"second"})).await;
+            event("run.steered", json!({"message_id":"unrelated"})).await;
+            event("model.call.started", json!({"call_index":1})).await;
+            event("run.steered", json!({"message_id":"first"})).await;
+            event("tool.call", action("late", 1)).await;
+            assert_eq!(publish("late").await, Err(Dispatch::Withdrawn));
+            event("model.call.started", json!({"call_index":2})).await;
+            event("tool.call", action("same-batch", 1)).await;
+            assert_eq!(publish("same-batch").await, Err(Dispatch::Withdrawn));
+            event("tool.call", action("fresh", 2)).await;
+            assert_eq!(publish("fresh").await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn a_proposal_must_be_based_on_the_answer_even_on_claude() {
+        run_on_executor(async {
+            let (_dir, log, questions) = setup_turn(json!({
+                "requester_user_id": "U1", "session": {"model":"claude-sonnet-4-6", "thinking":"low"}
+            })).await;
+            let event = async |kind: &str, payload: Value| {
+                let body = json!({"source":"agent","event":{"type":kind,"payload":payload}});
+                log.append(&[LogEntry {
+                    request_id: Some("exe".into()),
+                    event: to_raw_value(&body).unwrap(),
+                }])
+                .await
+                .unwrap();
+            };
+            event("model.call.started", json!({"call_index":1})).await;
+            let (tx, rx) = oneshot::channel();
+            questions
+                .tx
+                .send(Message::Open("q1".into(), sample_questions(), tx))
+                .unwrap();
+            questions
+                .api(Operation::Answer(Box::new(AnswerSubmission {
+                    id: "q1".into(),
+                    execution_id: "exe".into(),
+                    responder_user_id: "U1".into(),
+                    teammate: None,
+                    verified_responder: true,
+                    answers: serde_json::from_value(json!({"q":{"answers":["yes"]}})).unwrap(),
+                    refreshed_tokens: Ok(Box::default()),
+                })))
+                .await
+                .unwrap();
+            rx.await.unwrap().unwrap();
+            let propose =
+                async |id: &str, model: u64| {
+                    event("tool.call", json!({
+                    "tool":crate::account_calls::NAME, "call_id":id, "model_call_index":model
+                })).await;
+                    let (_decision, result) = open_card(&questions, id, async { true });
+                    result.await.unwrap()
+                };
+            assert_eq!(propose("sibling", 0).await, Err(Dispatch::Withdrawn));
+            event("model.call.started", json!({"call_index":2})).await;
+            assert_eq!(propose("wrong-round", 2).await, Err(Dispatch::Withdrawn));
+            assert_eq!(propose("fresh", 1).await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn a_steer_cannot_pass_a_registered_but_unpublished_approval() {
+        run_on_executor(async {
+            let (_dir, log, questions) = setup_questions(true).await;
+            let (entered, registered) = oneshot::channel();
+            let (release, proceed) = oneshot::channel();
+            let db = log.clone();
+            let (decision, published) = open_card(&questions, "one", async move {
+                entered.send(()).unwrap();
+                proceed.await.unwrap();
+                approvals(&db, CHAT, &[("exe", "pending")]).await;
+                true
+            });
+            registered.await.unwrap();
+            let (answer, mut outcome) = oneshot::channel();
+            questions
+                .tx
+                .send(Message::Submit(
+                    Box::new(correction("edit")),
+                    Some("exe".into()),
+                    answer,
+                ))
+                .unwrap();
+            assert!(log.turn("edit").await.unwrap().is_none());
+            assert!(matches!(
+                outcome.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            release.send(()).unwrap();
+            published.await.unwrap().unwrap();
+            let (submitted, withdrawn) = outcome.await.unwrap().unwrap();
+            assert!(matches!(submitted, Submitted::Accepted { .. }));
+            assert!(withdrawn.unwrap().send(Resolution::Withdrawn).is_ok());
+            assert!(matches!(decision.await, Ok(Resolution::Withdrawn)));
+            let rows = log
+                .host()
+                .run(
+                    SqlAccess::Read,
+                    "test",
+                    &[SqlStatement {
+                        sql: "SELECT status FROM account_call_approvals WHERE approval_id='a'",
+                        params: vec![],
+                    }],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows[0][0][0].as_deref(), Some("cancelled"));
+        });
+    }
+
+    #[test]
+    fn failed_withdrawal_queues_nothing_and_duplicate_input_leaves_the_card_open() {
+        run_on_executor(async {
+            let (_dir, log, questions) = setup_questions(true).await;
+            let (mut decision, published) = open_card(&questions, "one", async { true });
+            published.await.unwrap().unwrap();
+            // No approval table yet. Neither a replay nor a conflict may
+            // attempt to withdraw the currently open card.
+            let replay = Submission {
+                request_id: "exe".into(),
+                prompt: Prompt::new("pick"),
+                hand: None,
+                metadata: to_raw_value(&json!({"requester_user_id":"U1"})).unwrap(),
+            };
+            let (duplicate, withdrawn) = questions.submit(replay, Some("exe")).await.unwrap();
+            assert!(matches!(duplicate, Submitted::Existing(_)));
+            assert!(withdrawn.is_none());
+            let (duplicate, withdrawn) = questions
+                .submit(correction("exe"), Some("exe"))
+                .await
+                .unwrap();
+            assert!(matches!(duplicate, Submitted::Conflict(_)));
+            assert!(withdrawn.is_none());
+            assert!(matches!(
+                questions.submit(correction("edit"), Some("exe")).await,
+                Err(ThreadError::Internal(_))
+            ));
+            assert!(log.turn("edit").await.unwrap().is_none());
+            assert!(matches!(
+                decision.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            approvals(&log, CHAT, &[("exe", "pending")]).await;
+            let (submitted, withdrawn) = questions
+                .submit(correction("edit"), Some("exe"))
+                .await
+                .unwrap();
+            assert!(matches!(submitted, Submitted::Accepted { .. }));
+            assert!(withdrawn.is_some());
+        });
     }
 
     /// The approvals of a chat, as `(execution, status)`.
@@ -1336,7 +1876,7 @@ pub(crate) mod tests {
 
     /// Ada's Slack turn asks. Whoever answers for her takes her access from it.
     #[test]
-    fn a_teammates_answer_ends_the_askers_access_and_hers_does_not() {
+    fn a_room_token_cannot_turn_a_personal_question_into_a_shared_one() {
         const SLACK: &str = "slack:T1:C1:1.1";
         fn pair(token: &Value) -> (TurnToken, TurnClaims) {
             let token: TurnToken = serde_json::from_value(token.clone()).unwrap();
@@ -1393,59 +1933,17 @@ pub(crate) mod tests {
             assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
             assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
 
-            // Ben's is refused without a room token, and with one that still names her.
+            // No replacement, even one for the room, can turn this into a shared run.
             let (id, asked) = ask(&questions);
-            assert!(is_open(&questions, &id).await);
-            for bad in [None, Some(&named)] {
-                let refused = submit(&questions, &id, "U2", bad).await;
-                assert!(matches!(refused, Err(ThreadError::Conflict(_))));
-                assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
-                assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
-                assert!(is_open(&questions, &id).await);
+            assert!(!is_open(&questions, &id).await);
+            for token in [None, Some(&named), Some(&room)] {
+                let refused = submit(&questions, &id, "U2", token).await;
+                assert!(matches!(refused, Err(ThreadError::Forbidden)));
             }
-            let done = submit(&questions, &id, "U2", Some(&room)).await.unwrap();
-            assert_eq!(done["answered_by"], "Ben");
-            assert_eq!(speaker(&log).await, None);
-            assert_eq!(requester(&log).await, None);
+            submit(&questions, &id, "U1", None).await.unwrap();
             assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
-            let stored = log.turn("exe").await.unwrap().unwrap().metadata;
-            assert!(!stored.get().contains("prn_ada"));
-            let stored: Value = serde_json::from_str(stored.get()).unwrap();
-            assert_eq!(stored["kept"], 1);
-
-            // Her next answer was minted before that. It is delivered, and her
-            // access and speaker stay gone.
-            let (id, asked) = ask(&questions);
-            submit(&questions, &id, "U1", Some(&named)).await.unwrap();
-            assert_eq!(asked.await.unwrap().unwrap()["q"].answers, ["blue"]);
-            assert_eq!(requester(&log).await, None);
-            assert_eq!(speaker(&log).await, None);
-
-            // The same when the turn changes between her answer's read and write.
-            let (_dir, log, _questions) = setup_turn(turn).await;
-            let before = log.turn("exe").await.unwrap().unwrap();
-            let fresh = |token: &Value| RefreshedTokens {
-                tool_token: Some(pair(token)),
-                ..Default::default()
-            };
-            assert_eq!(
-                admission::renew(&log, "exe", &fresh(&room), true, true).await,
-                Ok(true)
-            );
-            let journal = Journal {
-                log: log.clone(),
-                wake: watch::channel(0).0,
-                as_of: None,
-                history: History::default(),
-                waiters: HashMap::new(),
-                approval: None,
-            };
-            journal
-                .refresh_turn_tokens(&before, &fresh(&named))
-                .await
-                .unwrap();
-            assert_eq!(requester(&log).await, None);
-            assert_eq!(speaker(&log).await, None);
+            assert_eq!(requester(&log).await.as_deref(), Some("prn_ada"));
+            assert_eq!(speaker(&log).await.as_deref(), Some("prn_ada"));
         });
     }
 
@@ -1522,10 +2020,7 @@ pub(crate) mod tests {
                 tool_token: Some((t2.clone(), c2)),
                 ..Default::default()
             };
-            assert_eq!(
-                admission::renew(&log, "exe", &fresh_t2, false, false).await,
-                Ok(true)
-            );
+            assert_eq!(admission::renew(&log, "exe", &fresh_t2).await, Ok(true));
             // A stale write_tokens CAS against the older token loses without touching metadata.
             let (t3, _) = sign_room(crate::codemode::now_secs() + 120);
             let mut stale_tokens = Map::new();

@@ -18,10 +18,7 @@ COPY services/slackbotv2/package.json services/slackbotv2/package.json
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
     pnpm install --filter slackbotv2 --prod --frozen-lockfile
 
-COPY services/slackbotv2/ services/slackbotv2/
-# Harness config files: response-context.ts imports the baked default models
-# so Slack response metadata can name the model without a hardcoded copy.
-COPY harness/ harness/
+COPY services/slackbotv2/src/ services/slackbotv2/src/
 WORKDIR /repo/services/slackbotv2
 
 EXPOSE 3001

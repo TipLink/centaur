@@ -33,6 +33,8 @@ import {
 } from '../src/session-api'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
 import { drainForShutdown } from '../src/shutdown'
+import { parseChannelDefaults } from '../src/channel-defaults'
+import { interactiveHarnessOptions } from '../src/overrides'
 import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
 import type { ProactivityRules } from '../src/proactivity-rules'
 import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
@@ -373,7 +375,10 @@ describe('slackbotv2', () => {
       }
     })
     const stateKey = `thread-state:${key}`
-    await sharedState.set(stateKey, { activeExecution: true, lastEventId: 7 })
+    await sharedState.set(stateKey, {
+      activeExecution: true, lastEventId: 7,
+      renderObligation: { afterEventId: 7, executionId: 'exe-stopped', message: { id: threadTs } }
+    })
 
     const delivery = await deliverEvent({
       type: 'agent_session_stopped',
@@ -391,7 +396,7 @@ describe('slackbotv2', () => {
       (await sharedState.get<Record<string, unknown>>(stateKey))?.activeExecution === false
     )
     expect(interrupts).toEqual([{
-      body: { reason: `Interrupted from Slack by ${USER_ID}` },
+      body: { execution_id: 'exe-stopped', reason: `Interrupted from Slack by ${USER_ID}` },
       url: `${codexApi.url}/api/session/${encodeURIComponent(key)}/interrupt`
     }])
     expect(await sharedState.get<Record<string, unknown>>(stateKey)).toMatchObject({
@@ -399,6 +404,101 @@ describe('slackbotv2', () => {
       lastEventId: 7,
       renderObligation: null
     })
+  })
+
+  it('names the execution on screen for the Stop button but not for a typed stop', async () => {
+    const stopped: unknown[] = []
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      agentViewEnabled: true,
+      state: sharedState,
+      fetch: async (input, init) => {
+        if (String(input).endsWith('/interrupt')) {
+          stopped.push(JSON.parse(String(init?.body)).execution_id)
+          return Response.json({ ok: true, interrupted: false, thread_key: 'unused' })
+        }
+        return globalThis.fetch(input, init)
+      }
+    })
+    const parent = await postUserMessage('Context before two stops.')
+    const stateKey = `thread-state:${threadKey(parent.ts)}`
+    const renderObligation = {
+      afterEventId: 0, executionId: 'exe-on-screen', message: { id: parent.ts }
+    }
+    await sharedState.set(stateKey, { activeExecution: true, renderObligation })
+
+    const button = await deliverEvent({
+      type: 'agent_session_stopped', channel: CHANNEL_ID, thread_ts: parent.ts,
+      streaming_message_ts: ['1700000000.000200'], user: USER_ID
+    })
+    await button.finished()
+    await waitFor(() => stopped.length === 1)
+    const typed = await sendMessage(`<@${BOT_USER_ID}> stop`, { threadTs: parent.ts })
+    await typed.finished()
+    await waitFor(() => stopped.length === 2)
+
+    expect(stopped).toEqual(['exe-on-screen', undefined])
+    // Neither stopped anything, so the answer on screen is still delivered.
+    expect(await sharedState.get<Record<string, unknown>>(stateKey)).toMatchObject({
+      activeExecution: true,
+      renderObligation
+    })
+  })
+
+  it('leaves a new answer alone when a Stop receipt arrives late', async () => {
+    const logs: CapturedLog[] = []
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    const parent = await postUserMessage('Another answer will replace this one.')
+    const key = `thread-state:${threadKey(parent.ts)}`
+    const showing = (executionId: string) => ({
+      activeExecution: true, proactiveEligible: true,
+      renderObligation: { afterEventId: 0, executionId, message: { id: parent.ts } }
+    })
+    await sharedState.set(key, showing('exe-first'))
+    bot = createTestBot({
+      agentViewEnabled: true,
+      state: sharedState,
+      logger: captureLogger(logs),
+      fetch: async (input, init) => {
+        if (String(input).endsWith('/interrupt')) {
+          expect(JSON.parse(String(init?.body)).execution_id).toBe('exe-first')
+          await sharedState.set(key, showing('exe-next'))
+          return Response.json({ ok: true, interrupted: true, execution_id: 'exe-first', thread_key: threadKey(parent.ts) })
+        }
+        return globalThis.fetch(input, init)
+      }
+    })
+    const button = await deliverEvent({
+      type: 'agent_session_stopped', channel: CHANNEL_ID, thread_ts: parent.ts,
+      streaming_message_ts: [], user: USER_ID
+    })
+    await button.finished()
+    await waitFor(() => hasLog(logs, 'slackbotv2_stop_left_render_unchanged'))
+    expect(await sharedState.get(key)).toEqual(showing('exe-next'))
+  })
+
+  it('never turns a Stop button with no known target into a stop of the current turn', async () => {
+    const interrupts: unknown[] = []
+    bot = createTestBot({
+      agentViewEnabled: true,
+      fetch: async (input, init) => {
+        if (String(input).endsWith('/interrupt')) {
+          interrupts.push(init?.body)
+          return Response.json({ ok: true, interrupted: false, thread_key: 'unused' })
+        }
+        return globalThis.fetch(input, init)
+      }
+    })
+    const parent = await postUserMessage('A finished thread.')
+    const button = await deliverEvent({
+      type: 'agent_session_stopped', channel: CHANNEL_ID, thread_ts: parent.ts,
+      streaming_message_ts: [], user: USER_ID
+    })
+    await button.finished()
+    await waitFor(() => slackApi.calls.some(call => call.method === 'chat.postEphemeral'))
+    expect(interrupts).toHaveLength(0)
   })
 
   it('logs a failed native stop without failing the webhook', async () => {
@@ -417,7 +517,10 @@ describe('slackbotv2', () => {
       }
     })
     const stateKey = `thread-state:${threadKey('1700000000.000300')}`
-    await sharedState.set(stateKey, { activeExecution: true, lastEventId: 3 })
+    await sharedState.set(stateKey, {
+      activeExecution: true, lastEventId: 3,
+      renderObligation: { afterEventId: 3, executionId: 'exe-stopped', message: { id: '1700000000.000300' } }
+    })
 
     const delivery = await deliverEvent({
       type: 'agent_session_stopped',
@@ -505,7 +608,10 @@ describe('slackbotv2', () => {
     })
     expect(stop.response.status).toBe(200)
     await stop.finished()
-    await waitFor(() => interruptCount === 1)
+    await waitFor(async () =>
+      !!(await sharedState.get<Record<string, unknown>>(`thread-state:${threadKey(parent.ts)}`))?.stopRequestedAt
+    )
+    expect(interruptCount).toBe(0)
     releaseAppend()
     const delivery = await mentionDelivery
     expect(delivery.response.status).toBe(200)
@@ -519,14 +625,17 @@ describe('slackbotv2', () => {
 
   it('interrupts an execution stopped while execute is in flight', async () => {
     const interrupts: unknown[] = []
+    const sharedState = createMemoryState()
+    await sharedState.connect()
     bot = createTestBot({
+      state: sharedState,
       fetch: async (input, init) => {
         if (String(input).endsWith('/interrupt')) {
-          // Nothing is active until the held execute returns.
           interrupts.push(JSON.parse(String(init?.body)))
           return Response.json({
             ok: true,
-            interrupted: interrupts.length > 1,
+            interrupted: true,
+            execution_id: 'exe-1',
             thread_key: 'unused'
           })
         }
@@ -548,15 +657,17 @@ describe('slackbotv2', () => {
       streaming_message_ts: [], user: USER_ID
     })
     await stop.finished()
-    await waitFor(() => interrupts.length === 1)
+    await waitFor(async () =>
+      !!(await sharedState.get<Record<string, unknown>>(`thread-state:${threadKey(parent.ts)}`))?.stopRequestedAt
+    )
+    expect(interrupts).toHaveLength(0)
     releaseExecute()
     const delivery = await mentionDelivery
-    await waitFor(() => interrupts.length === 2)
+    await waitFor(() => interrupts.length === 1)
     await delivery.finished()
 
     expect(interrupts).toEqual([
-      { reason: `Interrupted from Slack by ${USER_ID}` },
-      { reason: 'Interrupted from Slack' }
+      { execution_id: 'exe-1', reason: 'Interrupted from Slack' }
     ])
   })
 
@@ -1101,6 +1212,110 @@ describe('slackbotv2', () => {
     expectSlackRenderedReply(renderedReplies[0]!, 'Executed request 1.')
   })
 
+  for (const scenario of [
+    '--claude', '--codex', '--amp', '--hermes', '--pi', '--omp', '--claude --opus',
+    '--nanocode --claude', '--codex --nanocode', '--nanocode --meta', '--provider fixture --nanocode',
+    'sticky thread', 'channel default', 'channel override'
+  ]) {
+    it(`keeps a single-harness deployment off a retired ${scenario} without restarting`, async () => {
+      const state = createMemoryState()
+      await state.connect()
+      bot = createTestBot({
+        state,
+        ...interactiveHarnessOptions('claudecode,codex,nanocode'),
+        channelDefaults: scenario.startsWith('channel ')
+          ? { [CHANNEL_ID]: { harnessType: 'claudecode', model: 'claude-fable-5-2' } } : undefined
+      })
+      const parent = await postUserMessage('Historical conversation.')
+      const key = `thread-state:${threadKey(parent.ts)}`
+      if (scenario === 'sticky thread') await state.set(key, { harnessType: 'claudecode', model: 'claude-fable-5-2' })
+      const selection = scenario === 'channel override' ? '--nanocode ' : scenario.startsWith('--') ? `${scenario} ` : ''
+      const text = `${selection}review this`
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+      expect(codexApi.creates).toHaveLength(0)
+      expect(codexApi.executes).toHaveLength(0)
+      const reply = await threadText(parent.ts)
+      if (scenario.startsWith('channel ')) {
+        expect(reply).toContain('unavailable in this channel')
+        expect(reply).not.toContain('Start a new thread')
+      } else {
+        expect(reply).toContain('Start a new thread')
+      }
+      if (scenario === 'sticky thread') {
+        expect(await state.get(key)).toMatchObject({ harnessType: 'claudecode', model: 'claude-fable-5-2' })
+      }
+    })
+  }
+
+  for (const [text, model] of [
+    ['review this', undefined],
+    ['--model opus review this', 'claude-opus-5-6'],
+    ['--opus review this', 'claude-opus-5-6'],
+    ['--sonnet review this', 'claude-sonnet-5-5'],
+    ['--haiku review this', 'claude-haiku-5-5'],
+    ['--fable review this', 'claude-fable-5-2'],
+    ['--model gpt-6.3-astra review this', 'gpt-6.3-astra']
+  ] as const) {
+    it(`selects Brain for an unpinned Slack conversation (${text})`, async () => {
+      bot = createTestBot(interactiveHarnessOptions('claudecode,codex,nanocode'))
+      const parent = await postUserMessage('New conversation.')
+      codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      await mention.finished()
+      expect(codexApi.creates).toHaveLength(1)
+      expect(codexApi.creates[0]!.body).toMatchObject({ default_harness_type: 'nanocode' })
+      expect(codexApi.creates[0]!.body).not.toHaveProperty('harness_type')
+      expect(codexApi.executes).toHaveLength(1)
+      const turn = codexApi.executes[0]!.body
+      expect(turn.metadata.harness_type).toBe('nanocode')
+      if (model) expect(JSON.parse(turn.input_lines.at(-1)!).model).toBe(model)
+    })
+  }
+
+  for (const [name, model] of [
+    ['Sonnet', 'claude-sonnet-5-5'], ['Sol', 'gpt-6.2-sol'], ['Hydrogen', 'gemini-4-hydrogen']
+  ] as const) {
+    it(`keeps a classified ${name} request on Brain with the stated effort`, async () => {
+      bot = createTestBot({
+        ...interactiveHarnessOptions(),
+        messageOverridesStrategy: createOpenAiMessageOverridesStrategy({
+          apiKey: 'test-key', model: 'classifier',
+          fetch: (async () => Response.json({ answers: [
+            { name: 'selection_request', probability: 0.99, type: 'predicate' },
+            { name: 'model', choice: model, type: 'choice' },
+            { name: 'reasoning', choice: 'high', type: 'choice' }
+          ] })) as unknown as typeof fetch
+        })
+      })
+      codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+      const mention = await sendMessage(`<@${BOT_USER_ID}> use ${name} with high effort`)
+      await mention.finished()
+      expect(codexApi.creates).toHaveLength(1)
+      expect(codexApi.creates[0]!.body).toMatchObject({ default_harness_type: 'nanocode' })
+      expect(codexApi.creates[0]!.body).not.toHaveProperty('harness_type')
+      expect(codexApi.executes).toHaveLength(1)
+      const turn = codexApi.executes[0]!.body
+      expect(turn.metadata.harness_type).toBe('nanocode')
+      expect(JSON.parse(turn.input_lines.at(-1)!)).toMatchObject({ model, reasoning: 'high' })
+    })
+  }
+
+  it('keeps Claude models on Nanocode without starting an interactive Claude CLI', async () => {
+    bot = createTestBot({ defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] })
+    const parent = await postUserMessage('New conversation.')
+    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+    const mention = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model opus review this`, { threadTs: parent.ts })
+    await mention.finished()
+    expect(codexApi.creates).toHaveLength(1)
+    expect(codexApi.creates[0]!.body).toMatchObject({ harness_type: 'nanocode', on_harness_conflict: 'reject' })
+    expect(codexApi.executes).toHaveLength(1)
+    const turn = codexApi.executes[0]!.body
+    expect(turn.metadata.harness_type).toBe('nanocode')
+    expect(JSON.parse(turn.input_lines.at(-1)!).model).toBe('claude-opus-5-6')
+  })
+
   // The paragraph break (`\n\n`) after the model value is deliberate: the
   // unpatched chat SDK dropped it, gluing the value to the next word
   // (`fablefirst`); this exercises the patched extractPlainText end to end.
@@ -1403,11 +1618,12 @@ describe('slackbotv2', () => {
     }
   })
 
-  it('switches a pinned model using default Claude and versioned Codex names', async () => {
+  it('switches a pinned model by name while keeping Nanocode and the same conversation', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
     bot = createTestBot({
       state: sharedState,
+      ...interactiveHarnessOptions(),
       messageOverridesStrategy: createOpenAiMessageOverridesStrategy({
         apiKey: 'test-key', model: 'classifier',
         fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
@@ -1422,21 +1638,26 @@ describe('slackbotv2', () => {
         }) as unknown as typeof fetch
       })
     })
-    const parent = await sendMessage(`<@${BOT_USER_ID}> --codex --model gpt-6.1-sol start here`)
+    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+    const parent = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model gpt-6.1-sol start here`)
     await parent.finished()
-    for (const [text, harness, model] of [
-      ['use claude', 'claudecode', 'claude-opus-5-6'],
-      ['switch to codex 5.5', 'codex', 'gpt-5.5'],
-      ['switch to codex 5.4 pro', 'codex', 'gpt-5.4-pro']
+    for (const [text, model] of [
+      ['use claude', 'claude-opus-5-6'],
+      ['switch to codex 5.5', 'gpt-5.5'],
+      ['switch to codex 5.4 pro', 'gpt-5.4-pro']
     ] as const) {
+      codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
       const followup = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
       await followup.finished()
-      expect(codexApi.creates.at(-1)!.body.harness_type).toBe(harness)
+      expect(codexApi.creates.at(-1)!.body).toMatchObject({
+        harness_type: 'nanocode', on_harness_conflict: 'reject'
+      })
       expect(JSON.parse(codexApi.executes.at(-1)!.body.input_lines.at(-1)!).model).toBe(model)
       expect(await sharedState.get(`thread-state:${threadKey(parent.ts)}`)).toMatchObject({
-        harnessType: harness, model
+        harnessType: 'nanocode', model
       })
     }
+    expect(codexApi.creates).toHaveLength(4)
     expect(codexApi.executes).toHaveLength(4)
   })
 
@@ -1547,11 +1768,13 @@ describe('slackbotv2', () => {
     expect(metadataBlockTexts(slackApi.calls)).toHaveLength(1)
   })
 
-  it('adds the service tier without showing metadata on every response', async () => {
+  it('shows only the Brain settings on the first native reply', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
     bot = createTestBot({
-      responseServiceTierEnabled: true,
+      ...interactiveHarnessOptions(),
+      harnessDefaultModels: { nanocode: 'gpt-6.3-astra' },
+      harnessDefaultReasoning: { nanocode: 'low' },
       state: sharedState
     })
 
@@ -1560,16 +1783,19 @@ describe('slackbotv2', () => {
         .filter(call => call.method === 'chat.stopStream')
         .flatMap(call => (Array.isArray(call.body.blocks) ? (call.body.blocks as unknown[]) : []))
         .map(block => JSON.stringify(block))
-        .filter(text => text.includes(modelDisplayName((codexConfig as { model: string }).model)))
+        .filter(text => text.includes('Astra 6.3'))
 
     const parent = await postUserMessage('Service tier thread context.')
+    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
     const firstMention = await sendMessage(`<@${BOT_USER_ID}> start`, { threadTs: parent.ts })
     expect(firstMention.response.status).toBe(200)
     await firstMention.finished()
     expect(metadataBlockTexts(slackApi.calls)).toHaveLength(1)
-    expect(metadataBlockTexts(slackApi.calls)[0]).toContain('Fast')
+    expect(metadataBlockTexts(slackApi.calls)[0]).toContain('Astra 6.3 · Nanocode · Low')
+    expect(metadataBlockTexts(slackApi.calls)[0]).not.toContain('Fast')
 
     slackApi.reset()
+    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
     const secondMention = await sendMessage(`<@${BOT_USER_ID}> continue`, { threadTs: parent.ts })
     expect(secondMention.response.status).toBe(200)
     await secondMention.finished()
@@ -1794,6 +2020,31 @@ describe('slackbotv2', () => {
     expect(executeBody.metadata.model).toBe('claude-opus-4-8')
   })
 
+  it('keeps Claude channel defaults off both the Codex switch and its follow-ups', async () => {
+    const channelDefaults = parseChannelDefaults(JSON.stringify({
+      [CHANNEL_ID]: { persona: 'eng', harness: 'claude', model: 'sonnet', reasoning: 'high' }
+    }))
+    bot = createTestBot({ channelDefaults })
+    const parent = await postUserMessage('Channel defaults thread context.')
+    for (const [text, effort] of [
+      ['--codex hello', undefined],
+      ['again', undefined],
+      ['-rsn high investigate', 'high'],
+      ['continue', undefined]
+    ] as const) {
+      codexApi.queueCreateResponse({ harness_type: 'codex', harness_switched: false, persona_id: 'eng' })
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      await mention.finished()
+      expect(codexApi.creates.at(-1)!.body).toMatchObject({ harness_type: 'codex', persona_id: 'eng' })
+      const body = codexApi.executes.at(-1)!.body
+      expect(body.idempotency_key).toBe(mention.ts)
+      const input = JSON.parse(body.input_lines.at(-1)!)
+      expect(input.model).toBeUndefined()
+      expect(input.provider).toBeUndefined()
+      expect(input.reasoning).toBe(effort)
+    }
+  })
+
   it('activates nanocode in a channel with default persona, harness, model, and provider', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
@@ -1834,10 +2085,9 @@ describe('slackbotv2', () => {
       const inputLine = JSON.parse(execute.body.input_lines.at(-1)!) as Record<string, unknown>
       expect(inputLine.model).toBeUndefined()
       expect(inputLine.provider).toBeUndefined()
+      expect(inputLine.reasoning).toBeUndefined()
       expect(execute.body.metadata.harness_type).toBe('nanocode')
     }
-    const followUp = JSON.parse(codexApi.executes[1]!.body.input_lines.at(-1)!)
-    expect(followUp.reasoning).toBeUndefined()
   })
 
   it('keeps nanocode active when paired with a Claude model even if claudecode is disabled', async () => {
@@ -5551,6 +5801,37 @@ describe('slackbotv2', () => {
     ])
   })
 
+  it.each([
+    ['delivered', 'exe-1', 'Slack', true],
+    ['delivery_unknown', 'exe-1', 'Slack', false],
+    ['delivered', 'exe-1', 'API', false],
+    ['delivered', 'exe-other', 'Slack', false]
+  ] as const)('restores status only on a confirmed steer to the live Brain turn (%s, %s, %s)', async (
+    status, executionId, source, restored
+  ) => {
+    bot = createTestBot(interactiveHarnessOptions())
+    codexApi.autoRespond = false
+    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+    const parent = await postUserMessage('Context before a native steer.')
+    const first = await sendMessage(`<@${BOT_USER_ID}> start running`, { threadTs: parent.ts })
+    await waitFor(() => codexApi.streamCount === 1)
+    const statuses = () => slackApi.calls.filter(call => call.method === 'assistant.threads.setStatus')
+      .map(call => stringField(call.body.status))
+    await waitFor(() => statuses().length === 1)
+    expect(codexApi.eventRequests[0]?.executionId).toBe('exe-1')
+    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+    codexApi.nextAppendSteering = { status, execution_id: executionId, started_by_api_client: source === 'API' }
+    const steer = await sendMessage(`<@${BOT_USER_ID}> also handle this`, { threadTs: parent.ts })
+    await steer.finished()
+    expect(codexApi.nextAppendSteering).toBeNull()
+    expect(statuses()).toEqual(restored ? ['Thinking...', 'Thinking...'] : ['Thinking...'])
+
+    codexApi.emitOutputLines(threadKey(parent.ts), sampleCodexOutputLines('Only turn.'))
+    await first.finished()
+    expect(codexApi.executes).toHaveLength(1)
+    expect(statuses().at(-1)).toBe('')
+  })
+
   it('restores the status when api-rs reports a steering delivery failure', async () => {
     bot = createProductionDefaultTestBot()
     codexApi.autoRespond = false
@@ -6218,6 +6499,30 @@ describe('slackbotv2', () => {
     })
   })
 
+  it.each(['execute', 'messages'])('asks for a new thread on retired /%s and never resubmits it', async route => {
+    let attempts = 0
+    const state = createMemoryState()
+    bot = createTestBot({ state, recoverRenderObligationsOnStart: false, fetch: async (input, init) => {
+      if (String(input).endsWith(`/${route}`) && init?.method === 'POST') {
+        attempts++
+        return Response.json({ code: 'session_retired' }, { status: 409 })
+      }
+      return fetch(input, init)
+    } })
+    const parent = await postUserMessage('A thread from the previous version.')
+    if (route === 'messages') {
+      await state.set(`thread-state:${threadKey(parent.ts)}`, {
+        activeExecution: true, activeTurnMessageId: parent.ts, historyForwarded: true
+      })
+    }
+    const mention = await sendMessage(`<@${BOT_USER_ID}> continue`, { threadTs: parent.ts })
+    await mention.finished()
+    expect(attempts).toBe(1)
+    expect(codexApi.executes).toHaveLength(0)
+    expect((await threadTexts(parent.ts)).filter(text => text.includes('Start a new thread.'))).toHaveLength(1)
+    expect(codexApi.streamCount).toBe(0)
+  })
+
   it.each(['delivered', 'delivery_unknown', 'not_delivered', 'conflict'])(
     'recovers the original render when an intended start encounters %s', async outcome => {
       const sharedState = createMemoryState()
@@ -6551,6 +6856,200 @@ describe('slackbotv2', () => {
     await waitFor(() => slackApi.calls.some(call =>
       call.method === 'reactions.remove' && stringField(call.body.timestamp) === lateMention.ts
     ), 3000)
+  })
+
+  describe('answers already submitted by a Slack steer', () => {
+    const nanocode = { defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] }
+
+    it.each(['missed_turn', 'unread'] as const)(
+      'renders both answers once with a live original renderer and Nanocode only (%s)', async outcome => {
+        const state = createMemoryState()
+        bot = createTestBot({ state, ...nanocode })
+        codexApi.autoRespond = false
+        const parent = await postUserMessage('Existing thread.')
+        const key = threadKey(parent.ts)
+        const first = await sendMessage(`<@${BOT_USER_ID}> first question`, { threadTs: parent.ts })
+        await waitFor(() => codexApi.streamCount === 1)
+        codexApi.nextAppendSteering = outcome === 'missed_turn'
+          ? { status: 'delivered', reason: 'missed_turn', execution_id: 'exe-follow' }
+          : { status: 'delivered', execution_id: 'exe-1', steer_id: 'exe-follow' }
+        const text = `<@${BOT_USER_ID}> second question`
+        const follow = await sendMessage(text, { threadTs: parent.ts })
+        await follow.finished()
+        expect(await pendingTurnIds(state, key)).toEqual([follow.ts])
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({
+          activeTurnMessageId: first.ts, renderObligation: { executionId: 'exe-1' }
+        })
+        if (outcome === 'unread') {
+          // Accepted and visible in the log, but only a different steer was read.
+          codexApi.emitSessionEvent(key, 'session.user_message', {
+            execution_id: 'exe-follow', steered: true
+          }, 'exe-follow')
+          codexApi.emitSessionEvent(key, 'session.steering_delivered', {
+            execution_id: 'exe-1', steer_id: 'exe-other'
+          }, 'exe-1')
+        }
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Original answer.'), 'exe-1')
+        await waitFor(() => codexApi.eventRequests.some(request => request.executionId === 'exe-follow'), 3000)
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({
+          activeTurnMessageId: follow.ts, renderObligation: { executionId: 'exe-follow', message: { id: follow.ts } }
+        })
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Follow-up answer.'), 'exe-follow')
+        await first.finished()
+        expect(await bot.drain(3000)).toBe(0)
+        const redelivery = await deliverEvent({
+          type: 'app_mention', channel: CHANNEL_ID, user: USER_ID, team: TEAM_ID,
+          ts: follow.ts, thread_ts: parent.ts, text
+        })
+        await redelivery.finished()
+        expect(await bot.drain(3000)).toBe(0)
+        expect(codexApi.appends.flatMap(request => request.body.messages)
+          .filter(message => message.client_message_id === follow.ts)).toHaveLength(1)
+        expect(codexApi.executes).toHaveLength(1)
+        expect(codexApi.eventRequests.filter(request => request.executionId === 'exe-follow')).toEqual([
+          { threadKey: key, executionId: 'exe-follow', afterEventId: 0 }
+        ])
+        const replies = await threadTexts(parent.ts)
+        expect(replies.filter(reply => reply.includes('Original answer.'))).toHaveLength(1)
+        expect(replies.filter(reply => reply.includes('Follow-up answer.'))).toHaveLength(1)
+        expect(await pendingTurnIds(state, key)).toEqual([])
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({
+          activeExecution: false, renderObligation: null, executedMessageIds: [first.ts, follow.ts]
+        })
+      }
+    )
+
+    it.each(['before', 'after'] as const)(
+      'keeps one answer when the running turn reads a steer %s the append response', async order => {
+        const state = createMemoryState()
+        const logs: CapturedLog[] = []
+        const parent = await postUserMessage('Existing thread.')
+        const key = threadKey(parent.ts)
+        const read = () => codexApi.emitSessionEvent(key, 'session.steering_delivered', {
+          thread_key: key, execution_id: 'exe-1', steer_id: 'exe-joined'
+        }, 'exe-1')
+        bot = createTestBot({ state, ...nanocode, logger: captureLogger(logs), fetch: async (input, init) => {
+          const response = await fetch(input, init)
+          if (order === 'before' && String(input).endsWith('/messages') && codexApi.appends.length === 2) {
+            read()
+            await waitFor(() => hasLog(logs, 'slackbotv2_assistant_status_restored_after_steering'))
+          }
+          return response
+        } })
+        codexApi.autoRespond = false
+        const first = await sendMessage(`<@${BOT_USER_ID}> first question`, { threadTs: parent.ts })
+        await waitFor(() => codexApi.streamCount === 1)
+        codexApi.nextAppendSteering = { status: 'delivered', execution_id: 'exe-1', steer_id: 'exe-joined' }
+        const follow = await sendMessage(`<@${BOT_USER_ID}> include costs`, { threadTs: parent.ts })
+        await follow.finished()
+        if (order === 'after') {
+          read()
+          read()
+          await waitFor(async () => (await pendingTurnIds(state, key)).length === 0)
+        }
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Combined answer.'), 'exe-1')
+        await first.finished()
+        expect(await bot.drain(3000)).toBe(0)
+        expect(codexApi.eventRequests.map(request => request.executionId))
+          .toEqual(order === 'before' ? ['exe-1', 'exe-1'] : ['exe-1'])
+        expect(codexApi.executes).toHaveLength(1)
+        expect(codexApi.appends).toHaveLength(2)
+        expect((await threadTexts(parent.ts)).filter(text => text.includes('Combined answer.'))).toHaveLength(1)
+        expect(await pendingTurnIds(state, key)).toEqual([])
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({ activeExecution: false, renderObligation: null })
+      }
+    )
+
+    it.each(['read', 'unread', 'denied'] as const)(
+      'never publishes another client’s original answer when checking a Slack steer (%s)', async outcome => {
+        const state = createMemoryState()
+        const parent = await postUserMessage('Existing thread.')
+        const key = threadKey(parent.ts)
+        bot = createTestBot({ state, ...nanocode, fetch: async (input, init) => {
+          if (outcome === 'denied' && String(input).includes('execution_id=exe-client')) {
+            return new Response(null, { status: 403 })
+          }
+          return fetch(input, init)
+        } })
+        codexApi.nextAppendSteering = {
+          status: 'delivered', execution_id: 'exe-client', started_by_api_client: true, steer_id: 'exe-slack'
+        }
+        if (outcome === 'read') codexApi.emitSessionEvent(key, 'session.steering_delivered', {
+          execution_id: 'exe-client', steer_id: 'exe-slack'
+        }, 'exe-client')
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Client-only answer.'), 'exe-client')
+        if (outcome !== 'read') codexApi.emitOutputLines(key, sampleCodexOutputLines('Slack answer.'), 'exe-slack')
+        const follow = await sendMessage(`<@${BOT_USER_ID}> also check costs`, { threadTs: parent.ts })
+        await follow.finished()
+        expect(await bot.drain(3000)).toBe(0)
+        const text = await threadText(parent.ts)
+        expect(text).not.toContain('Client-only answer.')
+        expect(text.includes('Slack answer.')).toBe(outcome === 'unread')
+        expect(codexApi.eventRequests.some(request => request.executionId === 'exe-slack')).toBe(outcome === 'unread')
+        expect(codexApi.executes).toHaveLength(0)
+        expect(await pendingTurnIds(state, key)).toEqual([])
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({ activeExecution: false, renderObligation: null })
+      }
+    )
+
+    it.each(['allowed', 'revoked', 'forbidden', 'provisional'] as const)(
+      'recovers the queued answer on restart only while authorized (%s)', async access => {
+        const state = createMemoryState()
+        await state.connect()
+        const parent = await postUserMessage('Existing thread.')
+        const key = threadKey(parent.ts)
+        const owner = await postUserMessage('First question', parent.ts)
+        await state.set(`thread-state:${key}`, {
+          activeExecution: true, activeTurnMessageId: owner.ts, executedMessageIds: [owner.ts],
+          renderObligation: { afterEventId: 0, executionId: 'exe-original', message: apiMessageFromSlackEvent({
+            isMention: true, text: 'First question', threadId: key, ts: owner.ts
+          }) }
+        })
+        await state.set(`slackbotv2:render:lease:${key}`, 'original-renderer')
+        bot = createTestBot({ state, ...nanocode, recoverRenderObligationsOnStart: false })
+        codexApi.nextAppendSteering = { status: 'delivered', execution_id: 'exe-original', steer_id: 'exe-next' }
+        const follow = await sendMessage(`<@${BOT_USER_ID}> follow up`, { client: slackB, threadTs: parent.ts })
+        await follow.finished()
+        expect(await pendingTurnIds(state, key)).toEqual([follow.ts])
+        // The process may have died after indexing the new receipt but
+        // before clearing this message's provisional active marker.
+        const provisional = access === 'provisional'
+        const delivered = access === 'allowed' || provisional
+        if (provisional) {
+          await state.set('thread-state:' + key, {
+            activeExecution: true, activeTurnMessageId: follow.ts, renderObligation: null
+          })
+        }
+        // No renderer survives the restart. Both results are already durable.
+        await state.delete(`slackbotv2:render:lease:${key}`)
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('First response.'), 'exe-original')
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Second response.'), 'exe-next')
+        let forbidden = false
+        bot = createTestBot({
+          state, ...nanocode,
+          channelUserPolicy: access === 'revoked'
+            ? { [CHANNEL_ID]: { team_id: TEAM_ID, allowed_user_ids: [USER_ID] } } : undefined,
+          fetch: async (input, init) => {
+            if (access === 'forbidden' && String(input).includes('execution_id=exe-next')) {
+              forbidden = true
+              return Response.json({ code: 'bot_access_denied' }, { status: 403 })
+            }
+            return fetch(input, init)
+          }
+        })
+        expect(await bot.drain(3000)).toBe(0)
+        expect(forbidden).toBe(access === 'forbidden')
+        expect(codexApi.executes).toHaveLength(0)
+        expect(codexApi.appends).toHaveLength(1)
+        const replies = await threadTexts(parent.ts)
+        expect(replies.filter(reply => reply.includes('First response.'))).toHaveLength(provisional ? 0 : 1)
+        expect(replies.filter(reply => reply.includes('Second response.'))).toHaveLength(delivered ? 1 : 0)
+        expect(codexApi.eventRequests.some(request => request.executionId === 'exe-next')).toBe(delivered)
+        expect(slackApi.calls.filter(call => call.method === 'chat.startStream')).toHaveLength(access === 'allowed' ? 2 : 1)
+        expect(await pendingTurnIds(state, key)).toEqual([])
+        expect(await state.get(`thread-state:${key}`)).toMatchObject({ activeExecution: false, renderObligation: null })
+      }
+    )
   })
 
   it('does not start another turn when steer delivery is unknown', async () => {
@@ -8713,6 +9212,10 @@ function createTestBot(
   overrides: Partial<Parameters<typeof createSlackbotV2>[0]> = {}
 ): SlackbotV2 {
   return createProductionDefaultTestBot({
+    // Older adapters are exercised with the actual deployment settings supplied
+    // by the fixture. Slack itself never imports a workflow image's CLI files.
+    harnessDefaultModels: { codex: String(codexConfig.model), claudecode: claudeSettings.model },
+    harnessDefaultReasoning: { codex: String(codexConfig.model_reasoning_effort) },
     // Most tests in this file pin the structured progress renderer explicitly.
     streamTaskDisplayMode: 'plan',
     ...overrides
@@ -9562,7 +10065,7 @@ async function handleMockCodexRequest(
         ...(body.check_sandbox && input.reusableSandboxId
           ? { reusable_sandbox_id: input.reusableSandboxId }
           : {}),
-        harness_type: body.harness_type,
+        harness_type: body.harness_type ?? body.default_harness_type,
         harness_thread_id: null,
         harness_switched: false,
         persona_id: body.persona_id ?? null,

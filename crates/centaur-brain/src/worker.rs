@@ -64,7 +64,7 @@ use tracing::{info, warn};
 
 use crate::{
     activity_summary::ActivityInput,
-    admission::{self, Admission, Sender, same_principals},
+    admission::{self, Sender, same_principals},
     blocks::{self, Input},
     codemode::{self, CodeMode, Turns},
     hands, otel, prompt, user_input,
@@ -75,12 +75,17 @@ const PG_CONNECTIONS: usize = 8;
 const LOG_WINDOW: Duration = Duration::from_millis(20);
 /// How long an idle driver waits before checking for more work.
 const DRIVE_POLL: Duration = Duration::from_millis(50);
+/// Tells a test that a stop has found `exe_late_stop` running.
+#[cfg(test)]
+pub(crate) static STOP_CHECKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 pub const PAGE_LIMIT: usize = 500;
 const PAGE_BYTES: usize = 1024 * 1024;
 /// How many times a turn interrupted by a crash is resumed before it fails,
 /// so a turn that crashes the brain cannot crash-loop it.
 const TURN_RESTARTS: u64 = 3;
 const AS_OF_KEY: &str = "centaur.as_of";
+const SHARED_FORMAT_KEY: &str = "centaur.shared_room_format";
+const SHARED_FORMAT: u64 = 1;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -243,8 +248,15 @@ pub enum Command {
         op: user_input::Operation,
         reply: oneshot::Sender<Result<Value, ThreadError>>,
     },
+    /// Check a decision's root without opening a thread or driving its queue.
+    CheckSharedRoot {
+        session_id: String,
+        reply: oneshot::Sender<Result<(), ThreadError>>,
+    },
     Interrupt {
         thread: ThreadRef,
+        /// The only turn to stop. `None` stops whichever turn is running.
+        execution_id: Option<String>,
         api_client_id: Option<String>,
         requester: Option<String>,
         reply: oneshot::Sender<Result<Option<String>, ThreadError>>,
@@ -252,7 +264,7 @@ pub enum Command {
     Page {
         thread: ThreadRef,
         cursor: PageCursor,
-        reply: oneshot::Sender<Result<Page, String>>,
+        reply: oneshot::Sender<Result<Page, ThreadError>>,
     },
     Status {
         thread: ThreadRef,
@@ -294,13 +306,16 @@ pub enum ThreadError {
     Forbidden,
     BadRequest(String),
     Conflict(String),
+    Retired,
+    NoActiveTurn,
+    SeparateTurn,
     Internal(String),
 }
 
 impl From<Error> for ThreadError {
     fn from(error: Error) -> Self {
         if error.is::<LegacySession>() {
-            Self::Conflict(error.to_string())
+            Self::Retired
         } else {
             Self::Internal(error.to_string())
         }
@@ -319,6 +334,17 @@ impl std::fmt::Display for LegacySession {
 }
 
 impl std::error::Error for LegacySession {}
+
+fn require_shared_root(record: Option<&SessionRecord>) -> Result<(), Error> {
+    if record
+        .and_then(|r| r.metadata.get(SHARED_FORMAT_KEY))
+        .and_then(Value::as_u64)
+        != Some(SHARED_FORMAT)
+    {
+        return Err(LegacySession.into());
+    }
+    Ok(())
+}
 
 pub enum PageCursor {
     Resume(u64), // Centaur event ID
@@ -339,28 +365,56 @@ pub fn spawn(
     config: Config,
     commands: mpsc::UnboundedReceiver<Command>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
+    // Owner lists and clicks go directly to Postgres, before a thread is
+    // opened. Do not serve them until the old process's waiters are retired.
+    let accounts = config.code_mode.account_host.is_some();
+    let (ready, started) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
         .name("nanocode".into())
         .spawn(move || {
             let outcome = nanocode_executor::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(Error::from)
-                .and_then(|runtime| runtime.block_on(run(config, commands)));
+                .and_then(|runtime| runtime.block_on(run(config, commands, ready)));
             if let Err(error) = outcome {
                 tracing::error!(%error, "nanocode worker stopped");
                 std::process::exit(1);
             }
-        })
+        })?;
+    if accounts {
+        started.recv().map_err(std::io::Error::other)?;
+    }
+    Ok(worker)
 }
 
-async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
+async fn run(
+    config: Config,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    ready: std::sync::mpsc::Sender<()>,
+) -> Result<(), Error> {
     let effects = if config.hands.is_some() {
         hands::effects()
     } else {
         codemode::effects()
     };
     let storage = open_storage(config.database_url.as_deref(), effects).await?;
+    if config.code_mode.account_host.is_some() {
+        // Brain is the single owner (Recreate). Neither a pending request
+        // nor an unclaimed Allow has a surviving recipient after restart.
+        storage
+            .sql
+            .transaction(
+                "retire lost approval waiters",
+                &[SqlStatement {
+                    sql: "UPDATE account_call_approvals SET status = 'cancelled'
+                          WHERE status IN ('pending', 'allowed') AND claimed_at IS NULL",
+                    params: vec![],
+                }],
+            )
+            .await?;
+    }
+    let _ = ready.send(());
     let brain = Arc::new(Brain {
         allowed: config.allowed,
         storage,
@@ -560,6 +614,19 @@ impl InteractiveTools {
             .and_then(|a| a["accounts"].as_array())
             .is_some()
     }
+
+    fn record(self, record: &mut SessionRecord) {
+        if self.questions {
+            record
+                .metadata
+                .insert("centaur.supports_user_input".into(), json!(true));
+        }
+        if self.accounts {
+            record
+                .metadata
+                .insert("centaur.supports_account_calls".into(), json!(true));
+        }
+    }
 }
 
 /// How [`Brain::thread`] may open a thread that is not open yet.
@@ -721,7 +788,9 @@ impl Brain {
                         metadata.as_ref(),
                         max_duration_ms,
                         traceparent.as_deref(),
-                        running_tokens.as_deref(),
+                        metadata
+                            .as_ref()
+                            .and_then(|m| m["steer_execution_id"].as_str()),
                     )
                     .await;
                 // The steer is already part of the turn, so failing to renew
@@ -731,12 +800,17 @@ impl Brain {
                     && let Some(joined) = self.open_thread(&thread.session_id)
                     && let Some((_, claims)) = &fresh.tool_token
                     && let Err(error) =
-                        admission::renew(&joined.log, &claims.execution_id, fresh, false, false)
-                            .await
+                        admission::renew(&joined.log, &claims.execution_id, fresh).await
                 {
                     warn!(session_id = %thread.session_id, %error, "could not renew the steered turn's tokens");
                 }
                 let _ = reply.send(outcome);
+            }
+            Command::CheckSharedRoot { session_id, reply } => {
+                let result = load_record(self.storage.sql.as_ref(), &session_id)
+                    .await
+                    .and_then(|root| require_shared_root(root.as_ref()));
+                let _ = reply.send(result.map_err(ThreadError::from));
             }
             Command::Questions { thread, op, reply } => {
                 let result = match self.thread(&thread, Open::Existing).await {
@@ -751,12 +825,17 @@ impl Brain {
             }
             Command::Interrupt {
                 thread,
+                execution_id,
                 api_client_id,
                 requester,
                 reply,
             } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(thread)) => thread.interrupt(api_client_id, requester).await,
+                    Ok(Some(thread)) => {
+                        thread
+                            .interrupt(execution_id, api_client_id, requester)
+                            .await
+                    }
                     Ok(None) => Ok(None),
                     Err(error) => Err(error.into()),
                 };
@@ -784,7 +863,10 @@ impl Brain {
                 // still wakes the stream.
                 let opened = self.opened.subscribe();
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(open)) => open.page(&self.code_mode, cursor).await,
+                    Ok(Some(open)) => open
+                        .page(&self.code_mode, cursor)
+                        .await
+                        .map_err(ThreadError::Internal),
                     // No turn yet, so no events. The stream looks again when
                     // a thread opens.
                     Ok(None) => Ok(Page {
@@ -798,7 +880,7 @@ impl Brain {
                         has_more: false,
                         wake: opened,
                     }),
-                    Err(error) => Err(error.to_string()),
+                    Err(error) => Err(error.into()),
                 };
                 let _ = reply.send(outcome);
             }
@@ -833,7 +915,7 @@ impl Brain {
         caller_metadata: Option<&Value>,
         max_duration_ms: Option<u64>,
         traceparent: Option<&str>,
-        running_tokens: Option<&user_input::RefreshedTokens>,
+        expected_execution: Option<&str>,
     ) -> Result<SubmitOutcome, ThreadError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| ThreadError::BadRequest(error.to_string()))?;
@@ -880,7 +962,7 @@ impl Brain {
             .map_err(ThreadError::from)?
         else {
             return Err(if steer {
-                ThreadError::Conflict("no running turn to steer".into())
+                ThreadError::NoActiveTurn
             } else {
                 ThreadError::Internal("the thread's system prompt is not pinned".into())
             });
@@ -907,7 +989,7 @@ impl Brain {
                 traceparent,
                 &turn.goal_text,
                 turn.client_user_message_id.as_deref(),
-                running_tokens,
+                expected_execution,
             )
             .await?;
         if outcome.created
@@ -991,6 +1073,22 @@ impl Brain {
             session_id,
             &self.storage.session_log_migrated,
         ));
+        // Recovery follows a turn's model switch and can resume pending work
+        // even on a read. Only the original root can attest to the whole room.
+        let shared = ThreadKey::parse(thread_key)?.is_shared_room();
+        let sql = self.storage.sql.as_ref();
+        let root = load_record(sql, session_id).await?;
+        let recovered = if shared && root.is_none() {
+            if self.storage.has_prior_history(session_id).await? {
+                return Err(LegacySession.into());
+            }
+            None
+        } else {
+            if shared {
+                require_shared_root(root.as_ref())?;
+            }
+            active_session_for_thread(&log, sql, root.as_ref(), self.thinking).await?
+        };
         let (
             active_session_id,
             session_model,
@@ -998,14 +1096,7 @@ impl Brain {
             latest_model,
             latest_initial,
             recovered_as_of,
-        ) = match active_session_for_thread(
-            &log,
-            self.storage.sql.as_ref(),
-            session_id,
-            self.thinking,
-        )
-        .await?
-        {
+        ) = match recovered {
             Some(recovered) => (
                 recovered.active_session_id,
                 recovered.active_model,
@@ -1022,6 +1113,9 @@ impl Brain {
                     .await?
                     .is_some()
                 {
+                    if shared {
+                        return Err(LegacySession.into());
+                    }
                     return Err(format!(
                         "session {session_id} has gate history without a persisted summary"
                     )
@@ -1053,8 +1147,24 @@ impl Brain {
             }
         };
         self.allowed.check(&latest_model)?;
+        if shared && root.is_none() {
+            // Only Open::Create on an empty room reaches here. Never upgrade
+            // an existing record, even if another process won the insert.
+            let mut fresh = SessionRecord::root(session_id, session_model.clone(), None);
+            fresh.initial = Some(initial);
+            interactive.record(&mut fresh);
+            fresh
+                .metadata
+                .insert(SHARED_FORMAT_KEY.into(), json!(SHARED_FORMAT));
+            if let Some(as_of) = &initial_as_of {
+                fresh.metadata.insert(AS_OF_KEY.into(), json!(as_of));
+            }
+            save_record(sql, &fresh, false).await?;
+            require_shared_root(load_record(sql, session_id).await?.as_ref())?;
+        }
         let (history, mut durable) = user_input::History::load(&log).await?;
         if durable == 0
+            && !shared
             && self.storage.has_legacy_log
             && has_legacy_session(self.storage.sql.as_ref(), session_id).await?
         {
@@ -1340,16 +1450,7 @@ impl Brain {
                 record
             }
         };
-        if questions_enabled {
-            record
-                .metadata
-                .insert("centaur.supports_user_input".into(), json!(true));
-        }
-        if interactive.accounts {
-            record
-                .metadata
-                .insert("centaur.supports_account_calls".into(), json!(true));
-        }
+        interactive.record(&mut record);
         if let Some(as_of) = as_of {
             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
         }
@@ -1719,7 +1820,7 @@ impl Thread {
         traceparent: Option<&str>,
         goal_text: &str,
         client_user_message_id: Option<&str>,
-        running_tokens: Option<&user_input::RefreshedTokens>,
+        expected_execution: Option<&str>,
     ) -> Result<SubmitOutcome, ThreadError> {
         if self.as_of.as_deref() != tool_token.as_ref().and_then(|t| t.as_of.as_deref()) {
             return Err(ThreadError::BadRequest(
@@ -1744,6 +1845,11 @@ impl Thread {
                     let thinking = match requested_thinking {
                         Some(thinking) => {
                             resolve_thinking(&prior_model, Some(thinking), prior_initial.thinking)
+                        }
+                        // Slack's -rsn is per message. Bot, channel and router
+                        // settings have already supplied any explicit effort.
+                        None if caller_metadata.is_some_and(|m| m["slackbot_human"] == true) => {
+                            resolve_thinking(&prior_model, None, default_thinking)
                         }
                         None => prior_initial.thinking,
                     };
@@ -1783,7 +1889,12 @@ impl Thread {
                 .running()
                 .await
                 .map_err(|error| internal(&error))?
-                .ok_or_else(|| ThreadError::Conflict("no running turn to steer".into()))?;
+                .ok_or(ThreadError::NoActiveTurn)?;
+            // Never acknowledge A as the recipient if B became active while
+            // the API was resolving credentials. Nothing has been queued yet.
+            if expected_execution.is_some_and(|expected| expected != running.request_id) {
+                return Err(ThreadError::Conflict("steer target changed".into()));
+            }
             let fields = caller_metadata.unwrap_or(&Value::Null);
             let sender = Sender::Message {
                 requester: requester.as_deref(),
@@ -1791,7 +1902,10 @@ impl Thread {
                 approver: fields.get("account_approver"),
                 teammate: fields["teammate"] == true,
             };
-            let Some(admission) = admission::admit(&self.log, &running, sender).await else {
+            if admission::admit(&self.log, &running, sender)
+                .await
+                .is_none()
+            {
                 // A team run records no access and takes no steers from anyone,
                 // so it must not be reported as someone's private turn.
                 let team = self
@@ -1799,13 +1913,12 @@ impl Thread {
                     .dispatch
                     .as_ref()
                     .is_some_and(|run| run.request_id == running.request_id);
-                let reason = if team {
-                    "no running turn to steer"
+                return Err(if team {
+                    ThreadError::NoActiveTurn
                 } else {
-                    admission::REFUSED
-                };
-                return Err(ThreadError::Conflict(reason.into()));
-            };
+                    ThreadError::SeparateTurn
+                });
+            }
             // The running turn can end or restart before it reads the steer,
             // which then runs on its own.
             check_steer_tokens(
@@ -1828,25 +1941,10 @@ impl Thread {
                     .iter()
                     .any(|(id, _)| id == &running.request_id)
             {
-                return Err(ThreadError::Conflict("no running turn to steer".into()));
+                return Err(ThreadError::NoActiveTurn);
             }
             let clear_speaker = running.speaker.is_some() && running.speaker.as_deref() != speaker;
-            if admission == Admission::GiveUpAccessThenJoin {
-                let given_up = match running_tokens {
-                    Some(fresh) => {
-                        admission::renew(&self.log, &running.request_id, fresh, true, clear_speaker)
-                            .await
-                    }
-                    None => Ok(false),
-                };
-                if given_up != Ok(true) {
-                    return Err(ThreadError::Conflict(admission::REFUSED.into()));
-                }
-            }
-            Some((
-                running.request_id,
-                clear_speaker && admission != Admission::GiveUpAccessThenJoin,
-            ))
+            Some((running.request_id, clear_speaker))
         } else {
             None
         };
@@ -1956,6 +2054,12 @@ impl Thread {
         metadata["public_input"] = json!({
             "type": "session.user_message", "payload": payload, "await_steer": steer
         });
+        // The submission and its intended execution are one durable fact. A
+        // move receipt alone cannot say which model request read the input.
+        let target = running.as_ref().map(|(id, _)| id.as_str());
+        if let Some(id) = target {
+            metadata["steer_target"] = json!(id);
+        }
         if steer && let Some(note) = caller_metadata.and_then(|m| m.get("magnify_note")) {
             metadata["public_input"]["magnify_note"] = note.clone();
         }
@@ -1965,11 +2069,16 @@ impl Thread {
             hand: None,
             metadata: to_raw_value(&metadata).map_err(|error| internal(&error))?,
         };
-        let submitted = self
-            .log
-            .submit(&submission)
-            .await
-            .map_err(|error| internal(&error))?;
+        let (submitted, withdrawn) = if active.interactive.accounts {
+            self.questions.submit(submission, target).await?
+        } else {
+            let submitted = self
+                .log
+                .submit(&submission)
+                .await
+                .map_err(|error| internal(&error))?;
+            (submitted, None)
+        };
         let record = match submitted {
             Submitted::Accepted { record, event } => {
                 if !steer {
@@ -2021,15 +2130,18 @@ impl Thread {
                 )
                 .await
                 .map_err(ThreadError::Internal)?;
-            steered = may_join
-                && matches!(
-                    self.active_session()
-                        .inbox
-                        .move_queued(request_id, Some(&running))
-                        .await
-                        .map_err(|error| internal(&error))?,
-                    MovedQueued::Moved
-                );
+            if may_join {
+                let moved = self
+                    .active_session()
+                    .inbox
+                    .move_queued(request_id, Some(&running))
+                    .await;
+                // Give Nanocode the input before unblocking the old proposal.
+                if let Some(waiter) = withdrawn {
+                    let _ = waiter.send(crate::account_calls::Resolution::Withdrawn);
+                }
+                steered = matches!(moved.map_err(|error| internal(&error))?, MovedQueued::Moved);
+            }
             if steered
                 && let Err(error) = self
                     .questions
@@ -2108,19 +2220,28 @@ impl Thread {
         Ok(status)
     }
 
+    /// A stop that names a turn never reaches the turn after it.
     async fn interrupt(
         &self,
+        execution_id: Option<String>,
         api_client_id: Option<String>,
         requester: Option<String>,
     ) -> Result<Option<String>, ThreadError> {
         let Some(turn) = self.log.running().await.map_err(ThreadError::Internal)? else {
             return Ok(None);
         };
+        if execution_id
+            .as_ref()
+            .is_some_and(|id| *id != turn.request_id)
+        {
+            return Ok(None);
+        }
         if let Some(requester) = requester {
-            let running = turn
-                .token
-                .as_ref()
-                .and_then(|token| token.requester.as_deref());
+            let running = turn.speaker.as_deref().or_else(|| {
+                turn.token
+                    .as_ref()
+                    .and_then(|token| token.requester.as_deref())
+            });
             if !centaur_session_core::TurnCaller::may_interrupt(
                 running,
                 turn.caller.as_ref(),
@@ -2138,19 +2259,38 @@ impl Thread {
         let running = turn.request_id;
         let dispatch = self.live().dispatch.clone();
         if let Some(handle) = dispatch.filter(|h| h.request_id == running) {
-            handle.stop().await?;
-            return Ok(Some(running));
+            let stopped = handle.stop().await;
+            // The named run ended before the stop reached it.
+            if stopped.is_err()
+                && execution_id.is_some()
+                && self.running().await.map_err(ThreadError::Internal)? != Some(running.clone())
+            {
+                return Ok(None);
+            }
+            return stopped.map(|()| Some(running));
+        }
+        // Lets a test end the running turn exactly here.
+        #[cfg(test)]
+        if running == "exe_late_stop" {
+            STOP_CHECKED.notify_one();
+            while self.running().await.ok().flatten().as_ref() == Some(&running) {
+                nanocode_executor::sleep(DRIVE_POLL).await;
+            }
         }
         self.questions
             .cancel_turn(&running, "turn interrupted")
             .await
             .map_err(ThreadError::Internal)?;
-        self.active_session()
+        let cancelled = self
+            .active_session()
             .inbox
             .cancel(&running, &Map::new())
             .await
             .map_err(|error| ThreadError::Internal(error.to_string()))?;
-        Ok(Some(running))
+        // The cancel names this turn, which may have ended since the check.
+        Ok(cancelled
+            .is_some_and(|(record, _)| record.state == TurnState::Running)
+            .then_some(running))
     }
 
     async fn append_event(
@@ -3126,20 +3266,36 @@ struct TurnSessionSettings {
     service_tier: ServiceTier,
 }
 
-fn turn_session_settings(raw_metadata: &str) -> Option<(ModelSelection, InitialSettings)> {
-    #[derive(serde::Deserialize)]
-    struct Wrapper {
-        session: Option<TurnSessionSettings>,
+#[derive(serde::Deserialize)]
+struct TurnSettings {
+    session: TurnSessionSettings,
+    public_input: Option<InputKind>,
+}
+
+#[derive(serde::Deserialize)]
+struct InputKind {
+    #[serde(default)]
+    await_steer: bool,
+}
+
+impl TurnSettings {
+    fn selected(self) -> (ModelSelection, InitialSettings) {
+        (
+            self.session.model,
+            InitialSettings {
+                thinking: self.session.thinking,
+                service_tier: self.session.service_tier,
+            },
+        )
     }
-    let wrapper: Wrapper = serde_json::from_str(raw_metadata).ok()?;
-    let session = wrapper.session?;
-    Some((
-        session.model,
-        InitialSettings {
-            thinking: session.thinking,
-            service_tier: session.service_tier,
-        },
-    ))
+}
+
+pub(super) fn turn_session_settings(
+    raw_metadata: &str,
+) -> Option<(ModelSelection, InitialSettings)> {
+    serde_json::from_str::<TurnSettings>(raw_metadata)
+        .ok()
+        .map(TurnSettings::selected)
 }
 
 fn resolve_thinking(
@@ -3185,16 +3341,15 @@ struct RecoveredThread {
 async fn active_session_for_thread(
     log: &ThreadLog,
     sql: &dyn Sql,
-    thread_session_id: &str,
+    root_record: Option<&SessionRecord>,
     default_thinking: Thinking,
 ) -> Result<Option<RecoveredThread>, Error> {
-    let root_record = load_record(sql, thread_session_id).await?;
+    let thread_session_id = log.scope();
     let root_as_of = root_record
-        .as_ref()
         .and_then(|record| record.metadata.get(AS_OF_KEY))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let (first_model, first_initial, as_of) = match (first_settings(log).await?, &root_record) {
+    let (first_model, first_initial, as_of) = match (first_settings(log).await?, root_record) {
         (Some((model, initial, turn_as_of)), _) => (model, initial, root_as_of.or(turn_as_of)),
         (None, Some(record)) => {
             let initial = record.initial.unwrap_or(InitialSettings {
@@ -3229,8 +3384,15 @@ async fn active_session_for_thread(
         let [Some(request_id), Some(metadata), result] = row.as_slice() else {
             continue;
         };
-        let parsed = turn_session_settings(metadata);
-        if latest.is_none() {
+        // Match submit: a steer inherits the active model for this request,
+        // but cannot overwrite a later default chosen by a queued turn.
+        let settings = serde_json::from_str::<TurnSettings>(metadata).ok();
+        let steer = settings
+            .as_ref()
+            .and_then(|s| s.public_input.as_ref())
+            .is_some_and(|input| input.await_steer);
+        let parsed = settings.map(TurnSettings::selected);
+        if latest.is_none() && !steer {
             latest = parsed.clone();
         }
         if active.is_some() {
@@ -3810,6 +3972,43 @@ pub(crate) fn gate_facts(
 }
 
 impl Storage {
+    /// A missing summary is also possible on older storage layouts. Probe
+    /// for history without reading prompts, interpreting turns or replaying events.
+    async fn has_prior_history(&self, session_id: &str) -> Result<bool, Error> {
+        let sql = self.sql.as_ref();
+        let query = sql.dialect().pick(&[
+            "SELECT '1' WHERE EXISTS (SELECT 1 FROM log_turns WHERE scope = ?1)
+                            OR EXISTS (SELECT 1 FROM log_chunks WHERE scope = ?1)",
+            "SELECT '1' WHERE EXISTS (SELECT 1 FROM log_turns WHERE scope = $1::text)
+                            OR EXISTS (SELECT 1 FROM log_chunks WHERE scope = $1::text)",
+        ]);
+        if sql_scalar(sql, "check_session_log", query, vec![session_id])
+            .await?
+            .is_some()
+            || (self.has_legacy_log && has_legacy_session(sql, session_id).await?)
+        {
+            return Ok(true);
+        }
+        // Pre-SqlGates Postgres sessions can have only a SqlStore checkpoint.
+        Ok(sql.dialect() == SqlDialect::Postgres
+            && sql_scalar(
+                sql,
+                "check_legacy_sqlstore",
+                "SELECT '1' WHERE to_regclass('states') IS NOT NULL",
+                Vec::new(),
+            )
+            .await?
+            .is_some()
+            && sql_scalar(
+                sql,
+                "check_legacy_checkpoint",
+                "SELECT '1' FROM states WHERE id = $1::text",
+                vec![session_id],
+            )
+            .await?
+            .is_some())
+    }
+
     fn open_session_store(
         &self,
         model: &ModelSelection,
@@ -4027,7 +4226,7 @@ async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Err
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::admission::{renewed_tokens, within_policy};
+    use crate::admission::renewed_tokens;
     use centaur_codemode_protocol::token::ToolPolicy;
 
     #[test]
@@ -4892,7 +5091,194 @@ pub(crate) mod tests {
             let Err(error) = first_settings(&log).await else {
                 panic!("retired session was accepted");
             };
-            assert!(matches!(ThreadError::from(error), ThreadError::Conflict(_)));
+            assert!(matches!(ThreadError::from(error), ThreadError::Retired));
+        });
+    }
+
+    #[test]
+    fn retired_shared_roots_block_replay_dispatch_and_decisions_without_driving_the_log() {
+        with_steer_brain(async |brain, mut room| {
+            room.key = "api:acl_test:s:room".into();
+            let sql = brain.storage.sql.as_ref();
+            let root = SessionRecord::root(&room.session_id, brain.default_model.clone(), None);
+            save_record(sql, &root, false).await.unwrap();
+            let log = ThreadLog::new(
+                Arc::clone(&brain.storage.sql),
+                room.session_id.clone(),
+                &brain.storage.session_log_migrated,
+            );
+            for id in ["running", "queued"] {
+                log.submit(&Submission {
+                    request_id: id.into(),
+                    prompt: Prompt::new(id),
+                    hand: None,
+                    metadata: to_raw_value(&json!({
+                        (SHARED_FORMAT_KEY): SHARED_FORMAT,
+                        "session": {"model": brain.default_model, "thinking": "low"},
+                        "dispatch": {"mode": "compare", "speaker_id": "one"}
+                    }))
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            }
+            log.start("running").await.unwrap().unwrap();
+            // Neither turn metadata nor a switched session can bless an old root.
+            let mut child = SessionRecord::root(
+                switched_session_id(&room.session_id, "queued"),
+                brain.default_model.clone(),
+                None,
+            );
+            child
+                .metadata
+                .insert(SHARED_FORMAT_KEY.into(), json!(SHARED_FORMAT));
+            save_record(sql, &child, false).await.unwrap();
+
+            let (reply, answer) = oneshot::channel();
+            brain
+                .clone()
+                .handle(Command::Page {
+                    thread: room.clone(),
+                    cursor: PageCursor::Resume(0),
+                    reply,
+                })
+                .await;
+            assert!(matches!(answer.await.unwrap(), Err(ThreadError::Retired)));
+            let (reply, answer) = oneshot::channel();
+            brain
+                .clone()
+                .handle(Command::CheckSharedRoot {
+                    session_id: room.session_id.clone(),
+                    reply,
+                })
+                .await;
+            assert!(matches!(answer.await.unwrap(), Err(ThreadError::Retired)));
+            let result = brain
+                .dispatch_command(
+                    &room,
+                    "new".into(),
+                    "acl_test".into(),
+                    Dispatch::Start {
+                        mode: centaur_session_core::dispatch::Mode::Compare,
+                        speaker_id: "one".into(),
+                        client_message_id: "new".into(),
+                        text: "follow up".into(),
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(ThreadError::Retired)));
+            assert!(brain.open_thread(&room.session_id).is_none());
+            assert!(log.turn("new").await.unwrap().is_none());
+            assert_eq!(
+                log.turn("running").await.unwrap().unwrap().state,
+                TurnState::Running
+            );
+            assert_eq!(
+                log.turn("queued").await.unwrap().unwrap().state,
+                TurnState::Queued
+            );
+            let saved = load_record(sql, &room.session_id).await.unwrap().unwrap();
+            assert_eq!(saved.metadata, root.metadata);
+        });
+    }
+
+    #[test]
+    fn a_shared_log_without_a_root_is_never_adopted() {
+        with_steer_brain(async |brain, mut room| {
+            for key in ["C123:1.2", "slack:bot:ea:T1:C123:1.2"] {
+                room.key = key.into();
+                room.session_id = uuid::Uuid::now_v7().to_string();
+                let log = ThreadLog::new(
+                    Arc::clone(&brain.storage.sql),
+                    room.session_id.clone(),
+                    &brain.storage.session_log_migrated,
+                );
+                if key.starts_with("slack:") {
+                    seed_cutover_seq(&log).await.unwrap();
+                } else {
+                    log.submit(&Submission {
+                        request_id: "old".into(),
+                        prompt: Prompt::new("old"),
+                        hand: None,
+                        metadata: to_raw_value(&json!({})).unwrap(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                let create = Open::Create {
+                    model: None,
+                    thinking: None,
+                    as_of: None,
+                    interactive: InteractiveTools::default(),
+                };
+                for open in [Open::Existing, create] {
+                    let Err(error) = brain.thread(&room, open).await else {
+                        panic!("adopted {key}");
+                    };
+                    assert!(matches!(ThreadError::from(error), ThreadError::Retired));
+                }
+                assert!(
+                    load_record(brain.storage.sql.as_ref(), &room.session_id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn only_new_shared_roots_get_a_format_and_reopen_with_the_same_tools() {
+        with_steer_brain(async |brain, _| {
+            let sql = brain.storage.sql.as_ref();
+            for (key, shared) in [
+                ("slack:T1:C123:1.2", true),
+                ("api:acl_test:s:room", true),
+                ("slack:bot:ea:T1:D123:1.2", false),
+                ("api:acl_test:p:personal", false),
+                ("api:acl_test:case:one:inq_1", false),
+                ("wf:task:agent:summary", false),
+            ] {
+                let id = uuid::Uuid::now_v7().to_string();
+                assert!(
+                    brain
+                        .open(&id, key, Open::Existing, None)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(load_record(sql, &id).await.unwrap().is_none());
+                let create = Open::Create {
+                    model: None,
+                    thinking: None,
+                    as_of: None,
+                    interactive: InteractiveTools {
+                        questions: true,
+                        accounts: false,
+                    },
+                };
+                for open in [create, Open::Existing] {
+                    let thread = brain.open(&id, key, open, None).await.unwrap().unwrap();
+                    let active = thread.active_session();
+                    assert!(active.interactive.questions);
+                    let _ = active.inbox.shutdown().await;
+                    let record = load_record(sql, &id).await.unwrap().unwrap();
+                    assert_eq!(
+                        record.metadata.get(SHARED_FORMAT_KEY).cloned(),
+                        shared.then(|| json!(SHARED_FORMAT)),
+                        "{key}"
+                    );
+                }
+                if shared {
+                    let mut record = load_record(sql, &id).await.unwrap().unwrap();
+                    record.metadata.insert(SHARED_FORMAT_KEY.into(), json!("1"));
+                    save_record(sql, &record, true).await.unwrap();
+                    let Err(error) = brain.open(&id, key, Open::Existing, None).await else {
+                        panic!("accepted invalid format in {key}");
+                    };
+                    assert!(matches!(ThreadError::from(error), ThreadError::Retired));
+                }
+            }
         });
     }
 
@@ -5397,9 +5783,8 @@ pub(crate) mod tests {
                 tool_token: Some((test_token(&tool), tool)),
                 bot_tool_token: Some((test_token(&bot), bot)),
                 hands_token: Some((test_hands_token(&hands), hands)),
-                room_tool_token: None,
             };
-            renewed_tokens(metadata, &fresh, false, false)
+            renewed_tokens(metadata, &fresh)
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -5457,10 +5842,10 @@ pub(crate) mod tests {
             allowlist: None,
             blocklist: Some(vec![name.into()]),
         };
-        assert!(within_policy(&blocked("a"), &ToolPolicy::default()));
-        assert!(within_policy(&policy(&["b"]), &blocked("a")));
-        assert!(!within_policy(&policy(&["a"]), &blocked("a")));
-        assert!(!within_policy(&blocked("b"), &blocked("a")));
+        assert!(blocked("a").is_subset_of(&ToolPolicy::default()));
+        assert!(policy(&["b"]).is_subset_of(&blocked("a")));
+        assert!(!policy(&["a"]).is_subset_of(&blocked("a")));
+        assert!(!blocked("b").is_subset_of(&blocked("a")));
     }
 
     #[test]
@@ -5552,7 +5937,7 @@ pub(crate) mod tests {
             for fields in [None, Some(&shared), Some(&teammate), Some(&malformed)] {
                 let result = steer(fields).await;
                 assert!(
-                    matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
+                    matches!(result, Err(ThreadError::SeparateTurn)),
                     "{result:?}"
                 );
             }
@@ -5562,7 +5947,7 @@ pub(crate) mod tests {
                 json!({"api_client_id":"acl_test","account_approver":{"principal":"prn_ada"}});
             let result = steer(Some(&own)).await;
             assert!(
-                matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("no running turn")),
+                matches!(result, Err(ThreadError::NoActiveTurn)),
                 "{result:?}"
             );
             assert!(thread.log.turn("follow").await.unwrap().is_none());
@@ -5633,7 +6018,7 @@ pub(crate) mod tests {
                 )
                 .await;
             assert!(
-                matches!(result, Err(ThreadError::Conflict(ref message)) if message.contains("account turns")),
+                matches!(result, Err(ThreadError::SeparateTurn)),
                 "{result:?}"
             );
             assert!(other.log.turn("late").await.unwrap().is_none());
@@ -5697,19 +6082,12 @@ pub(crate) mod tests {
                 )
                 .await;
             assert!(
-                matches!(result, Err(ThreadError::Conflict(ref message)) if message == "no running turn to steer"),
+                matches!(result, Err(ThreadError::NoActiveTurn)),
                 "{result:?}"
             );
             assert!(thread.log.turn("follow").await.unwrap().is_none());
 
-            // A teammate's message does not cost that turn its access either.
-            let pair = |claims: TurnClaims| Some((test_token(&claims), claims));
-            let mut room = test_claims("parent", None);
-            room.private_hosts = Some(vec![]);
-            let fresh = crate::user_input::RefreshedTokens {
-                room_tool_token: pair(room),
-                ..Default::default()
-            };
+            // A teammate cannot make the same personal turn shared.
             let result = brain
                 .submit(
                     &root,
@@ -5724,11 +6102,11 @@ pub(crate) mod tests {
                     Some(&json!({"teammate": true})),
                     None,
                     None,
-                    Some(&fresh),
+                    None,
                 )
                 .await;
             assert!(
-                matches!(result, Err(ThreadError::Conflict(ref message)) if message == "no running turn to steer"),
+                matches!(result, Err(ThreadError::SeparateTurn)),
                 "{result:?}"
             );
             let running = thread.log.running().await.unwrap().unwrap();
@@ -5883,7 +6261,7 @@ pub(crate) mod tests {
                 .unwrap();
 
             let before_switch =
-                active_session_for_thread(&log, storage.sql.as_ref(), &id, Thinking::Low)
+                active_session_for_thread(&log, storage.sql.as_ref(), None, Thinking::Low)
                     .await
                     .unwrap()
                     .unwrap();
@@ -5891,6 +6269,25 @@ pub(crate) mod tests {
             assert_eq!(before_switch.active_model.as_str(), "claude-sonnet-5-5");
             assert_eq!(before_switch.latest_model.as_str(), "gpt-6.3-astra");
             assert_eq!(before_switch.latest_initial.thinking, Thinking::High);
+
+            // A steer submitted to the active session after a model switch was
+            // queued carries the old model. It never chose a new default.
+            let mut steer = make_sub("folded", "claude-sonnet-5-5", Thinking::Low);
+            let mut metadata: Value = serde_json::from_str(steer.metadata.get()).unwrap();
+            metadata["public_input"] = json!({"await_steer":true});
+            steer.metadata = to_raw_value(&metadata).unwrap();
+            log.submit(&steer).await.unwrap();
+            log.finish("folded", TurnState::Completed, &Map::new())
+                .await
+                .unwrap();
+            let reopened =
+                active_session_for_thread(&log, storage.sql.as_ref(), None, Thinking::Low)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(reopened.active_session_id, id);
+            assert_eq!(reopened.latest_model.as_str(), "gpt-6.3-astra");
+            assert_eq!(reopened.latest_initial.thinking, Thinking::High);
 
             // Turn 2 created its switched session in centaur_session_summaries before crashing.
             let sid2 = switched_session_id(&id, "t2");
@@ -5906,7 +6303,7 @@ pub(crate) mod tests {
                 .unwrap();
 
             let during_switch =
-                active_session_for_thread(&log, storage.sql.as_ref(), &id, Thinking::Low)
+                active_session_for_thread(&log, storage.sql.as_ref(), None, Thinking::Low)
                     .await
                     .unwrap()
                     .unwrap();
@@ -5926,7 +6323,7 @@ pub(crate) mod tests {
                 .unwrap();
 
             let after_complete =
-                active_session_for_thread(&log, storage.sql.as_ref(), &id, Thinking::Low)
+                active_session_for_thread(&log, storage.sql.as_ref(), None, Thinking::Low)
                     .await
                     .unwrap()
                     .unwrap();

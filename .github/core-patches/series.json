@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "887e636994497ff80825a59e261157ef15ab4c89",
+  "result_tree": "8d21161896526c52d04dfcfdca7bdf0547b45d76",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -647,6 +647,106 @@
     {
       "file": "0170-answer-late-dispatch-directions.patch",
       "sha256": "762cfa64dd517ca2cf8341061432cbe3d96cb2da65e4a71ec8039f69569829db"
+    },
+    {
+      "file": "0171-private-account-contract.patch",
+      "sha256": "7579f55af68abc4f4d15897bcc6f34975403c8bd3b8a67507daa4d57b75a833b"
+    },
+    {
+      "file": "0172-room-authority-and-approvals.patch",
+      "sha256": "af7464c028792e8582517c6926b112281b5c22b9f331e7635487f03c84d512ba"
+    },
+    {
+      "file": "0173-session-admission-and-control.patch",
+      "sha256": "1620eae6a7374fe78198937ccacb699875d70142510498807917c033a496758f"
+    },
+    {
+      "file": "0174-slack-steering-and-approvals.patch",
+      "sha256": "81b159975739b2868b4b1a362810672f0b2b562540e96836931bb8daa861e7c1"
+    },
+    {
+      "file": "0180-slack-harness-selection.patch",
+      "sha256": "60ee2d6a710715eb21afc3f793c7c26fd972724039d4837917b972b8dd7fb06b"
+    },
+    {
+      "file": "0181-share-turn-protocol.patch",
+      "sha256": "f5488780af70fabb24e3970cfc4811a1204b36be70330356120ac454b839c7aa"
+    },
+    {
+      "file": "0182-skip-interactive-workflow-setup.patch",
+      "sha256": "2742ff75f19a0750ae2a69859673b38a49d91c55db296b4030f6884103aede6f"
+    },
+    {
+      "file": "0183-share-cli-question-validation.patch",
+      "sha256": "9e38670e8583edaee772affdacb3b39f270f47c06e019b7f73ef53832b4b8dcf"
+    },
+    {
+      "file": "0184-preserve-retired-slack-threads.patch",
+      "sha256": "424beb872752bed027483029960a496d7684061a109aee1b69dbedaf6d93e28e"
+    },
+    {
+      "file": "0185-isolate-headless-workflow-profiles.patch",
+      "sha256": "2d74d2190d4806bc81438886cd1668d4d610edc8bcb772a01c151fffdfab3cf9"
+    },
+    {
+      "file": "0186-bind-interactive-sessions-to-brain.patch",
+      "sha256": "61e88ed058e9d3e8121d7ffabf52ca93c2dbc0cde963184bb93bef75ecadf915"
+    },
+    {
+      "file": "0187-route-slack-through-nanocode.patch",
+      "sha256": "34d5624f869f4c46984fb5b4124a58d1e2a07c60bc63797519a3559ea9f437a1"
+    },
+    {
+      "file": "0188-retire-new-cli-schedule-pins.patch",
+      "sha256": "44c92668209f8cceb08906507c521ed5cda3fe4027431f5c1e77fca7282b76ec"
+    },
+    {
+      "file": "0189-split-workflow-host-from-agent-toolchain.patch",
+      "sha256": "014b677e76f38825edf29215d812f8ae1163c63ad982af8e85673d3b6257d34d"
+    },
+    {
+      "file": "0190-prove-nanocode-slack-routing.patch",
+      "sha256": "f12e8d807ed17c9490dd5ca42d15f2506258cf6c9bdadc7b6445e2949bc7e84e"
+    },
+    {
+      "file": "0191-verify-cli-credentials-through-workflows.patch",
+      "sha256": "9e72a4926e5764681126948527946070d37adf0a54ed3b97753208a3d88c0427"
+    },
+    {
+      "file": "0192-keep-model-shortcuts-on-brain-and-honor-channel-routing.patch",
+      "sha256": "040d1f06595c44cd1b6302d2964c5e8a2913f10e74c10712a11077a001cf3021"
+    },
+    {
+      "file": "0193-check-native-console-scheduled-delivery.patch",
+      "sha256": "4b825495f25432cecfff0d3fa0b555e6ed8b9ce56d4d57b32fa858cead0bbefe"
+    },
+    {
+      "file": "0194-preserve-authorized-persona-prompts-on-brain.patch",
+      "sha256": "d5c664797f38cd6992e06f2544f88f31383613b4dccb9f451302ed32b7dcb364"
+    },
+    {
+      "file": "0195-remove-slack-image-dependency-on-cli-config.patch",
+      "sha256": "c435b338a6bcb81a603f4fad25f1b0f28d2699346d4d0e937de1373e1fabbde0"
+    },
+    {
+      "file": "0196-check-native-model-selection-and-forward-one-turn-effort.patch",
+      "sha256": "13f9b3c6e3bf32c76e37d088aa83dc15f0db4d614096962079ce0f52e1c4c3f8"
+    },
+    {
+      "file": "0197-exercise-remaining-cli-jobs-through-workflow-hosts.patch",
+      "sha256": "9308b15362614324021cf5628598190bc6ea6e2cd2a1d40f1a9eea8fe41ce648"
+    },
+    {
+      "file": "0198-check-native-questions-identity-and-followups.patch",
+      "sha256": "db21fa1422c54da088c7dd6111b63edc70eeaa145c86a63e9451e7c45e4211c2"
+    },
+    {
+      "file": "0199-keep-classified-model-choices-on-the-current-engine.patch",
+      "sha256": "ccb929bfedd8938154b8e3a333066f7e9a49552df3ca4af430c7c5f9ce14749b"
+    },
+    {
+      "file": "0200-wait-for-workflow-suspension.patch",
+      "sha256": "de6d642a09acc0a9dfc50f2443566d7e4663ac0dcef12e345d6d174ee4c691a0"
     }
   ]
 }

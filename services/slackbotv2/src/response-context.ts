@@ -9,8 +9,6 @@
  */
 
 import { configuredModels, configuredModelReasoning, findConfiguredModel } from './model-catalog'
-import claudeSettings from '../../../harness/claude/settings.json'
-import codexConfig from '../../../harness/codex/config.toml'
 
 const HARNESS_DISPLAY_NAMES: Record<string, string> = {
   amp: 'Amp',
@@ -55,10 +53,13 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
 ])
 const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
 const GEMINI_3_FLASH_REASONING_EFFORTS = new Set(['low', 'medium', 'high'])
-// Claude Code `effortLevel` values; applied per turn by the harness server.
-const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+// Effort levels shared by the Claude adapter and the native Claude models below.
+const CLAUDE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 // Match the exact Claude model IDs accepted by the Nanocode backend.
-const NANOCODE_FABLE_MODELS = new Set(['claude-fable-5-1', 'claude-fable-5-2', 'claude-fable-5-5'])
+const NANOCODE_CLAUDE_MODELS = new Set([
+  'claude-fable-5-1', 'claude-fable-5-2', 'claude-fable-5-5',
+  'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-haiku-5-5'
+])
 // Pi thinking levels (`none` runs with thinking off); applied per turn by the
 // harness server. Pi clamps a level to what the selected model supports.
 // OMP uses the same levels.
@@ -101,45 +102,6 @@ const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
   'gpt-6-luna': GPT_5_6_REASONING_EFFORTS
 }
 
-const CODEX_CONFIG = codexConfig as {
-  model?: unknown
-  model_reasoning_effort?: unknown
-  service_tier?: unknown
-}
-
-// Default model each harness runs when no --model/--opus/... override is set,
-// read from the same harness config files the sandbox images bake in
-// (harness/claude/settings.json, harness/codex/config.toml; the slackbotv2
-// Dockerfile copies harness/ so these imports resolve in the image too).
-// Deployers who override the sandbox model via CLAUDE_MODEL / CODEX_MODEL
-// (sandbox.extraEnv) get the same values mirrored into slackbotv2 by the chart
-// and passed here through SlackbotV2Options.harnessDefaultModels, which takes
-// precedence. Pi and OMP defaults come only from CENTAUR_PI_MODEL and
-// CENTAUR_OMP_MODEL. Amp has no fixed default model (deep/fast modes), so it is
-// intentionally absent.
-const BAKED_DEFAULT_MODELS: Record<string, string | undefined> = {
-  claudecode: typeof claudeSettings.model === 'string' ? claudeSettings.model : undefined,
-  codex: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined,
-  nanocode: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined
-}
-
-// Nanocode shares Codex's default reasoning policy and the same
-// CODEX_MODEL_REASONING_EFFORT deployment override.
-const BAKED_DEFAULT_REASONING: Record<string, string | undefined> = {
-  codex:
-    typeof CODEX_CONFIG.model_reasoning_effort === 'string'
-      ? CODEX_CONFIG.model_reasoning_effort
-      : undefined,
-  nanocode:
-    typeof CODEX_CONFIG.model_reasoning_effort === 'string'
-      ? CODEX_CONFIG.model_reasoning_effort
-      : undefined
-}
-
-const BAKED_DEFAULT_SERVICE_TIERS: Record<string, string | undefined> = {
-  codex: typeof CODEX_CONFIG.service_tier === 'string' ? CODEX_CONFIG.service_tier : undefined
-}
-
 /** Slack mrkdwn requires `&`, `<`, `>` to be escaped in free text. */
 export function escapeSlackMrkdwn(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -165,39 +127,23 @@ export function harnessDisplayName(harnessType: string | null | undefined): stri
   return HARNESS_DISPLAY_NAMES[key] ?? titleCase(key)
 }
 
-/**
- * Returns the model a harness runs by default (no explicit override):
- * the deployment-configured value (CLAUDE_MODEL / CODEX_MODEL via
- * SlackbotV2Options.harnessDefaultModels, keyed by harness wire value) when
- * set, else the model pinned in this repo's harness config files. Undefined
- * for harnesses without a fixed default (amp, unknown harnesses).
- */
+/** Only the deployment knows the model and effort for an unflagged turn. */
 export function defaultModelForHarness(
   harnessType: string | null | undefined,
   configured?: Record<string, string>
 ): string | undefined {
   if (!harnessType) return undefined
   const key = harnessType.trim().toLowerCase()
-  return configured?.[key]?.trim() || BAKED_DEFAULT_MODELS[key]
+  return configured?.[key]?.trim() || undefined
 }
 
-/** Returns the configured or baked default reasoning effort for a harness. */
 export function defaultReasoningForHarness(
   harnessType: string | null | undefined,
   configured?: Record<string, string>
 ): string | undefined {
   if (!harnessType) return undefined
   const key = harnessType.trim().toLowerCase()
-  return configured?.[key]?.trim().toLowerCase() || BAKED_DEFAULT_REASONING[key]
-}
-
-/** Returns the baked service tier for a harness that consumes Codex config.toml. */
-export function defaultServiceTierForHarness(
-  harnessType: string | null | undefined
-): string | undefined {
-  if (!harnessType) return undefined
-  const key = harnessType.trim().toLowerCase()
-  return BAKED_DEFAULT_SERVICE_TIERS[key]
+  return configured?.[key]?.trim().toLowerCase() || undefined
 }
 
 /** Resolves the effort the selected harness actually runs for this turn. */
@@ -232,7 +178,7 @@ export function reasoningForModel(
     const supported =
       Object.entries(CLAUDE_REASONING_EFFORTS_BY_MODEL).find(
         ([modelId]) => selectedModel === modelId || selectedModel?.startsWith(`${modelId}-20`)
-      )?.[1] ?? CLAUDE_CODE_REASONING_EFFORTS
+      )?.[1] ?? CLAUDE_REASONING_EFFORTS
     return effort && supported.has(effort) ? effort : undefined
   }
   if (harness === 'pi' || harness === 'omp') {
@@ -240,10 +186,17 @@ export function reasoningForModel(
   }
   if (!selectedModel || !effort) return undefined
   if (harness !== 'codex' && harness !== 'nanocode') return undefined
-  if (harness === 'nanocode' && model && NANOCODE_FABLE_MODELS.has(model.trim())) {
-    return CLAUDE_CODE_REASONING_EFFORTS.has(effort) ? effort : undefined
+  if (harness === 'nanocode' && model && NANOCODE_CLAUDE_MODELS.has(model.trim())) {
+    if (model.trim() === 'claude-haiku-5-5' && effort === 'none') return effort
+    return CLAUDE_REASONING_EFFORTS.has(effort) ? effort : undefined
   }
   if (harness === 'nanocode') {
+    // Brain may be configured with a short model name (the chart defaults
+    // to luna). Preserve the exact effort set of its resolved model.
+    if (selectedModel === 'luna') return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
+    if (['astra', 'sol', 'terra'].includes(selectedModel)) {
+      return GPT_6_ULTRA_REASONING_EFFORTS.has(effort) ? effort : undefined
+    }
     const bareModel = selectedModel.replace(/^(?:google|antigravity)\//, '')
     if (
       bareModel === 'neon' ||

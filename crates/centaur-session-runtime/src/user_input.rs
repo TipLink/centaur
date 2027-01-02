@@ -56,7 +56,9 @@ pub(super) fn user_input_requester(metadata: Option<&Value>) -> Option<&str> {
     }
     // Slack's existing question cards address a Slack user, even when the
     // corresponding principal is also known as the live speaker.
-    if metadata["slackbot_human"] == true {
+    if metadata["slackbot_human"] == true
+        || (is_delegated(Some(metadata)) && speaker_field(metadata, "user_id").is_some())
+    {
         return speaker_field(metadata, "user_id");
     }
     // Only api-rs sets `turn_speaker`: a verified person whose access the turn
@@ -123,7 +125,7 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
     ) -> Result<Vec<SessionUserInputRequest>, SessionRuntimeError> {
         let session = self.store.get_session(thread_key).await?;
-        self.admit_harness(&session.harness_type)?;
+        harness_admission(&session.harness_type, self.brain.as_deref())?;
         if let Some(brain) = self.nanocode_brain(&session) {
             return brain
                 .list_user_input_requests(thread_key)
@@ -143,7 +145,7 @@ impl SessionRuntime {
             Err(SessionStoreError::NotFound { .. }) => return Err(UserInputError::NotFound.into()),
             Err(error) => return Err(error.into()),
         };
-        self.admit_harness(&session.harness_type)?;
+        harness_admission(&session.harness_type, self.brain.as_deref())?;
         if let Some(brain) = self.nanocode_brain(&session) {
             if request_id.trim().is_empty() {
                 return Err(UserInputError::NotFound.into());
@@ -363,12 +365,11 @@ impl SessionRuntime {
             brain_dm_fallback_principal(thread_key, session, resolved_bot.as_ref());
 
         let tool_token = if ctx.has_tool_token && dm_config_ok {
-            self.brain_tool_token_with_requester(
+            self.brain_tool_token(
                 thread_key,
                 session,
                 execution_id,
-                // A teammate's answer takes the asker's access from the turn.
-                ctx.requester.filter(|_| !teammate),
+                ctx.requester,
                 fallback_principal,
                 ctx.tool_policy.as_ref(),
             )
@@ -682,7 +683,7 @@ mod tests {
         .into_iter()
         .collect();
 
-        // 1. Shared channel turn: preserves requester principal & hands_token.
+        // 1. A shared channel retains its Hands grant but never renews a personal credential.
         let ch_key = ThreadKey::try_from("slack:C123:1700.1".to_owned()).unwrap();
         let mut ch_session = crate::tests::nanocode_test_session(&ch_key);
         ch_session.iron_control_principal = Some("prn_channel".to_owned());
@@ -726,7 +727,7 @@ mod tests {
             .unwrap();
         assert_eq!(claims.sub, "prn_channel");
         assert!(!claims.tools.allows("github"));
-        assert_eq!(claims.requester.as_deref(), Some("prn_alice"));
+        assert_eq!(claims.requester, None);
         assert_eq!(claims.execution_id, "exe_1");
         assert_eq!(claims.thread_key, ch_key.as_str());
         assert_eq!(claims.as_of, None);

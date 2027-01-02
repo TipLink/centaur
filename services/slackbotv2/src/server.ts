@@ -10,7 +10,7 @@ import { drainForShutdown } from './shutdown'
 import { parseChannelDefaults } from './channel-defaults'
 import { createCompanyContextPool } from './live-company-context'
 import { parseChannelUserPolicy, parseComplianceIngress } from './channel-user-policy'
-import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
+import { interactiveHarnessOptions } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
 import { resolveSlackBotUserId } from './slack-user'
 import {
@@ -27,11 +27,7 @@ const botToken = requiredEnv('SLACK_BOT_TOKEN')
 const signingSecret = requiredEnv('SLACK_SIGNING_SECRET')
 const slackApiUrl = optionalEnv('SLACK_API_URL')
 const slackApiTimeoutMs = optionalNumberEnv('SLACKBOTV2_SLACK_API_TIMEOUT_MS')
-const enabledHarnesses = parseEnabledHarnesses(process.env.SLACKBOTV2_ENABLED_HARNESSES)
-const defaultHarnessType = stringEnv('SLACKBOTV2_DEFAULT_HARNESS', 'codex')
-if (!isHarnessEnabled(defaultHarnessType, enabledHarnesses)) {
-  throw new Error('SLACKBOTV2_DEFAULT_HARNESS must be enabled in SLACKBOTV2_ENABLED_HARNESSES')
-}
+const harness = interactiveHarnessOptions(process.env.SLACKBOTV2_ENABLED_HARNESSES)
 const botUserId = await resolveSlackBotUserId({
   botToken,
   configuredBotUserId: optionalEnv('SLACK_BOT_USER_ID'),
@@ -91,36 +87,14 @@ const options: SlackbotV2Options = {
     consoleLogger.warn('slackbotv2 SLACKBOTV2_CHANNEL_DEFAULTS', { reason })
   ),
   responseMetadataMode: responseMetadataModeEnv('SLACKBOTV2_RESPONSE_METADATA_MODE'),
-  responseServiceTierEnabled: booleanEnv('SLACKBOTV2_RESPONSE_SERVICE_TIER_ENABLED', false),
-  defaultHarnessType,
-  enabledHarnesses,
+  ...harness,
   generativeUi: {
     enabled: booleanEnv('SLACKBOTV2_GENERATIVE_UI_ENABLED', false),
     limits: parseGenerativeUiLimits(optionalEnv('SLACKBOTV2_GENERATIVE_UI_LIMITS'))
   },
-  // Same env vars deployers use to override the sandbox/brain harness model;
-  // the chart mirrors them here so displayed defaults track the deployment
-  // instead of the baked harness config.
-  harnessDefaultModels: {
-    ...(optionalEnv('CLAUDE_MODEL') ? { claudecode: optionalEnv('CLAUDE_MODEL')! } : {}),
-    ...(optionalEnv('CODEX_MODEL') ? { codex: optionalEnv('CODEX_MODEL')! } : {}),
-    ...((optionalEnv('BRAIN_DEFAULT_MODEL') ?? optionalEnv('CODEX_MODEL'))
-      ? { nanocode: (optionalEnv('BRAIN_DEFAULT_MODEL') ?? optionalEnv('CODEX_MODEL'))! }
-      : {}),
-    ...(optionalEnv('CENTAUR_PI_MODEL') ? { pi: optionalEnv('CENTAUR_PI_MODEL')! } : {}),
-    ...(optionalEnv('CENTAUR_OMP_MODEL') ? { omp: optionalEnv('CENTAUR_OMP_MODEL')! } : {})
-  },
-  harnessDefaultReasoning: {
-    ...(optionalEnv('CODEX_MODEL_REASONING_EFFORT')
-      ? { codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')! }
-      : {}),
-    ...((optionalEnv('BRAIN_DEFAULT_THINKING') ?? optionalEnv('CODEX_MODEL_REASONING_EFFORT'))
-      ? {
-          nanocode: (optionalEnv('BRAIN_DEFAULT_THINKING') ??
-            optionalEnv('CODEX_MODEL_REASONING_EFFORT'))!
-        }
-      : {})
-  },
+  // The sandbox model variables describe workflow jobs, not Brain turns.
+  harnessDefaultModels: { nanocode: stringEnv('BRAIN_DEFAULT_MODEL', 'luna') },
+  harnessDefaultReasoning: { nanocode: stringEnv('BRAIN_DEFAULT_THINKING', 'low') },
   idleTimeoutMs: optionalNumberEnv('SESSION_IDLE_TIMEOUT_MS'),
   maxDurationMs: optionalNumberEnv('SESSION_MAX_DURATION_MS'),
   messageOverridesStrategy: createMessageOverridesStrategy(),
@@ -183,7 +157,7 @@ console.log(
     activity_summary_status_enabled: options.activitySummaryStatusEnabled,
     auto_join_created_channels_enabled: options.autoJoinCreatedChannels,
     message_overrides_strategy: messageOverridesStrategyMode,
-    enabled_harnesses: enabledHarnesses,
+    enabled_harnesses: options.enabledHarnesses,
     generative_ui_enabled: options.generativeUi?.enabled === true,
     generative_ui_limits: options.generativeUi?.limits,
     proactivity_policy: options.proactivity?.policy ?? 'when_mentioned',
@@ -196,7 +170,6 @@ console.log(
     message_overrides_strategy_enabled:
       messageOverridesStrategyMode !== 'llm' || Boolean(messageOverridesStrategyApiKey),
     response_metadata_mode: options.responseMetadataMode,
-    response_service_tier_enabled: options.responseServiceTierEnabled,
     ack_reaction_enabled: options.ackReactionEnabled,
     ack_reaction_name: options.ackReactionName,
     steering_reaction_enabled: options.steeringReactionEnabled,

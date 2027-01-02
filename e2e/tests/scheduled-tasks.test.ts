@@ -1,5 +1,5 @@
 // Console scheduled tasks, run by api-rs: a due task starts on its schedule,
-// runs its prompt as its author on a real harness, posts the answer to Slack,
+// runs its prompt as its author on Brain, posts the answer to Slack,
 // and has its next run and outcome recorded in Console; "Run now" starts a
 // manual task the same way; and a task whose destination the bot has left is
 // refused with the reason, without running.
@@ -8,7 +8,7 @@ import {
   CHANNEL,
   DEFAULTS_CHANNEL,
   USER,
-  api,
+  db,
   eventually,
   model,
   releaseSandboxesAfterAll,
@@ -18,20 +18,25 @@ import {
   type Channel,
   type Script
 } from '../lib'
+import { waitForRun } from '../lib/workflows'
 
 releaseSandboxesAfterAll()
 
 const FOOTER = `Sent by <@${USER.id}>'s scheduled task`
 
-async function waitForRun(runId: string): Promise<any> {
-  return eventually(`workflow run ${runId} to complete`, turnTimeoutMs, async () => {
-    const { run } = await api.ok('GET', `/api/workflows/runs/${runId}`)
-    if (run.status === 'completed') return run
-    if (['failed', 'cancelled'].includes(run.status)) {
-      throw new Error(`workflow run ${runId} ended ${run.status}: ${JSON.stringify(run)}`)
-    }
-    return undefined
-  })
+async function expectNativeRun(runId: string, answer: Script) {
+  const run = await waitForRun(runId, 'completed', turnTimeoutMs)
+  expect(run.workflow_name).toBe('console_workflow')
+  expect(run.input.slack_user_id).toBe(USER.id)
+  expect(run.input.principal).toMatch(/^prn_/)
+  const key = `wf:${run.task_id.replaceAll('-', '')}:agent:console_workflow`
+  const [session] = await db`
+    select harness_type, sandbox_id, iron_control_principal from sessions where thread_key = ${key}`
+  expect(session?.harness_type).toBe('nanocode')
+  expect(session?.iron_control_principal).toBe(run.input.principal)
+  expect(session?.sandbox_id).toBeNull()
+  expect(await db`select 1 from session_executions where thread_key = ${key}`).toHaveLength(0)
+  expect(await model.requests(answer)).toHaveLength(1)
 }
 
 /** The bot's top-level post in `channel` carrying the script's answer. */
@@ -64,13 +69,10 @@ test.concurrent('a due task runs on its schedule and posts its answer to Slack',
   // api-rs advanced the schedule to the following minute.
   expect(ran.nextRunAt!.getTime() - firstRun!.getTime()).toBe(60_000)
 
-  const run = await waitForRun(ran.lastRunId!)
-  expect(run.workflow_name).toBe('console_workflow')
+  await expectNativeRun(ran.lastRunId!, answer)
   const message = await delivered(CHANNEL, answer)
   expect(message.text).toContain(FOOTER)
   expect(message.user).not.toBe(USER.id)
-  const [request] = await model.requests(answer)
-  expect(request).toBeDefined()
 }, turnTimeoutMs + 180_000)
 
 test.concurrent('Run now starts a manual task without scheduling it', async () => {
@@ -93,7 +95,7 @@ test.concurrent('Run now starts a manual task without scheduling it', async () =
   expect(after.nextRunAt).toBeNull()
   expect(after.lastEnqueuedAt).toBeNull()
 
-  await waitForRun(run.runId)
+  await expectNativeRun(run.runId, answer)
   expect((await delivered(CHANNEL, answer)).text).toContain(FOOTER)
 }, turnTimeoutMs + 60_000)
 

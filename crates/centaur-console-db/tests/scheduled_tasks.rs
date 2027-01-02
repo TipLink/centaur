@@ -688,6 +688,91 @@ async fn runs_a_task_with_its_model_and_reasoning_level() {
 }
 
 #[tokio::test]
+async fn schedules_can_keep_or_clear_an_existing_cli_but_cannot_pin_a_new_one() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let (principal, _) = fixture.channel_principal(&channel).await;
+    let pool = &fixture.admin_pool;
+    for (owner, stored) in [
+        (TaskOwner::Author(fixture.author), Owner::Author),
+        (TaskOwner::Channel(principal), Owner::Channel(principal)),
+    ] {
+        let pin = |h: &str| TaskDraft {
+            harness: Some(Some(h.to_owned())),
+            ..TaskDraft::default()
+        };
+        for h in ["codex", " CLAUDECODE ", "amp", "pi", "omp", "hermes"] {
+            let draft = TaskDraft {
+                name: Some(format!("New {h}")),
+                prompt: Some("Summarize open incidents.".to_owned()),
+                delivery_channel: Some(Some(channel.clone())),
+                ..pin(h)
+            };
+            let write = create_task(pool, owner, draft).await.unwrap();
+            assert!(write.task.is_none(), "accepted {h}");
+            let errors: Vec<_> = write.errors.entries().map(|(name, _)| name).collect();
+            assert_eq!(errors, ["harness"]);
+        }
+        let id = fixture
+            .task(
+                stored,
+                &channel,
+                Some("0 * * * *"),
+                Some("2026-08-19T12:00:00Z"),
+            )
+            .await;
+        let original = fixture.state(id).await;
+        sqlx::query("UPDATE scheduled_tasks SET harness = 'claudecode' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let edit = async |draft| update_task(pool, owner, id, draft).await.unwrap().unwrap();
+        for draft in [TaskDraft::default(), pin(" ClaudeCode ")] {
+            let task = edit(TaskDraft {
+                prompt: Some("Summarize today's incidents.".to_owned()),
+                ..draft
+            })
+            .await
+            .task
+            .unwrap();
+            assert_eq!(task.harness.as_deref(), Some("claudecode"));
+        }
+        assert!(edit(pin("codex")).await.task.is_none());
+        let cleared = edit(pin("")).await.task.unwrap();
+        assert_eq!(cleared.harness, None);
+        assert!(edit(pin("claudecode")).await.task.is_none());
+        let native = edit(pin("nanocode")).await.task.unwrap();
+        assert_eq!(native.harness.as_deref(), Some("nanocode"));
+        assert_eq!(fixture.state(id).await, original);
+
+        // Switching the harness preserves the next occurrence and its key.
+        let now = at("2026-08-19T12:00:30Z");
+        let starter = Starter::ok();
+        for _ in 0..2 {
+            scheduled_tasks::run_due(&fixture.pool, now, starter.start())
+                .await
+                .unwrap();
+        }
+        let requests = starter.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].input["harness"], "nanocode");
+        assert_eq!(requests[0].input["channel"], channel);
+        assert_eq!(
+            requests[0].idempotency_key,
+            format!("scheduled-task:{id}:2026-08-19T12:00:00Z")
+        );
+    }
+}
+
+#[tokio::test]
 async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
 
@@ -719,12 +804,12 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     assert_eq!(attributes, ["harness", "model", "reasoning"]);
 
     // Stored trimmed, with harness and reasoning level lowercased.
-    let created = create_task(pool, owner, draft(" OMP ", " openai/gpt-5.2 ", "HIGH"))
+    let created = create_task(pool, owner, draft(" NANOCode ", " openai/gpt-5.2 ", "HIGH"))
         .await
         .unwrap()
         .task
         .expect("valid task");
-    assert_eq!(created.harness.as_deref(), Some("omp"));
+    assert_eq!(created.harness.as_deref(), Some("nanocode"));
     assert_eq!(created.model.as_deref(), Some("openai/gpt-5.2"));
     assert_eq!(created.reasoning.as_deref(), Some("high"));
 
@@ -742,7 +827,7 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     .unwrap()
     .and_then(|write| write.task)
     .expect("updated task");
-    assert_eq!(cleared_model.harness.as_deref(), Some("omp"));
+    assert_eq!(cleared_model.harness.as_deref(), Some("nanocode"));
     assert_eq!(cleared_model.model, None);
     assert_eq!(cleared_model.reasoning.as_deref(), Some("high"));
 

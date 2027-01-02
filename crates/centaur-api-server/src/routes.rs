@@ -249,7 +249,7 @@ impl AppState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *initialized = Some(AppRuntimeState {
-            runtime,
+            runtime: runtime.into_interactive(),
             workflows,
             pool,
             hands,
@@ -871,13 +871,7 @@ async fn create_or_get_session(
                     "API clients cannot restart or switch Slack session harnesses".into(),
                 ));
             }
-            if as_of.is_some()
-                && session.harness_type != centaur_session_core::HarnessType::Nanocode
-            {
-                return Err(ApiError::BadRequest(
-                    "as_of is only supported for nanocode sessions".into(),
-                ));
-            }
+            runtime.admit_harness(&session.harness_type)?;
             if as_of.is_some() && as_of != session.as_of {
                 return Err(SessionRuntimeError::Store(SessionStoreError::AsOfConflict {
                     thread_key: thread_key.as_str().to_owned(),
@@ -1385,6 +1379,18 @@ async fn execute_session(
     state
         .session_admission()
         .check_input_lines(&request.input_lines)?;
+    let private_app = continuation_app(&request)?;
+    if private_app.is_some()
+        && (!has_pair(&headers)
+            || api_client
+                .as_deref()
+                .and_then(|c| personal_speaker(&state, c, &thread_key))
+                .is_none())
+    {
+        return Err(ApiError::Forbidden(
+            "personal reads require the owner's private chat".into(),
+        ));
+    }
     let mut metadata = request.metadata;
     if let Some(fields) = &mut metadata {
         sanitize_requester_metadata(caller.class(), fields);
@@ -1392,12 +1398,6 @@ async fn execute_session(
     if let Some(client) = api_client.as_deref() {
         metadata = Some(client.metadata(channel.as_deref(), metadata));
     }
-    // The person pressed "Share here" on this saved choice.
-    let choice = request
-        .idempotency_key
-        .as_deref()
-        .filter(|key| key.starts_with(centaur_codemode_protocol::ACCOUNT_CHOICE_PREFIX));
-    let mut read_pass = None;
     if has_pair(&headers) {
         let speaker = api_client.as_deref().and_then(|c| c.speaker.as_ref());
         let (viewer, approves) = if let Some(proof) = speaker {
@@ -1413,11 +1413,17 @@ async fn execute_session(
             )
             .await?
         };
-        let accounts = if approves {
+        let mut accounts = if approves {
             current_account_grants(&state, &viewer.principal).await?
         } else {
             Vec::new()
         };
+        if let Some(app) = private_app {
+            accounts.retain(|a| a["app"] == app);
+            if accounts.is_empty() {
+                return Err(ApiError::Forbidden("account unavailable".into()));
+            }
+        }
         let fields = metadata
             .as_mut()
             .ok_or_else(|| ApiError::BadRequest("missing shared client".into()))?;
@@ -1432,19 +1438,18 @@ async fn execute_session(
         // Also without any account in a chat, so that the turn can say to
         // connect one. A case turn without accounts stays bound to nobody.
         if approves && (is_native_chat(&thread_key) || !accounts.is_empty()) {
-            if let Some(client) = api_client.as_deref() {
-                read_pass =
-                    sign_read_pass(&state, client, &thread_key, &viewer, &accounts, choice).await?;
+            let pass = match api_client.as_deref() {
+                Some(client) => sign_read_pass(&state, client, &thread_key, &viewer, &accounts)?,
+                None => None,
+            };
+            if private_app == Some("slack") && pass.is_none() {
+                return Err(ApiError::Forbidden("this Slack read is unavailable".into()));
             }
             fields["account_approver"] = json!({"principal":viewer.principal,"accounts":accounts,"expires_at":viewer.expires_at});
-            if let Some(pass) = &read_pass {
+            if let Some(pass) = pass {
                 fields["account_approver"]["read_pass"] = json!(pass);
             }
         }
-    }
-    // Sharing without its access would post the question and read nothing.
-    if choice.is_some() && !thread_key.is_private() && read_pass.is_none() {
-        return Err(ApiError::Forbidden("this Slack read is unavailable".into()));
     }
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
@@ -1741,7 +1746,13 @@ async fn interrupt_session_execution(
     };
     let outcome = state
         .runtime()?
-        .interrupt_active_execution(&thread_key, reason, client, requester.as_ref())
+        .interrupt_active_execution(
+            &thread_key,
+            request.execution_id.as_deref(),
+            reason,
+            client,
+            requester.as_ref(),
+        )
         .await?;
     Ok(Json(InterruptSessionExecutionResponse {
         ok: true,
@@ -1781,6 +1792,32 @@ async fn slack_account_owner(
     Ok(Some((owner, accounts)))
 }
 
+/// A saved choice narrows the owner's accounts for the first private turn.
+/// Its identifier never grants access. Reject old unscoped choice submissions.
+fn continuation_app(request: &ExecuteSessionRequest) -> Result<Option<&'static str>, ApiError> {
+    match request
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("private_source"))
+    {
+        Some(source) if source == "slack" => Ok(Some("slack")),
+        Some(source) if source == "gmail" => Ok(Some("google-gmail-drafts")),
+        None if !is_choice_submission(request) => Ok(None),
+        _ => Err(ApiError::Forbidden("unknown private source".into())),
+    }
+}
+
+fn is_choice_submission(request: &ExecuteSessionRequest) -> bool {
+    let prefix = centaur_codemode_protocol::ACCOUNT_CHOICE_PREFIX;
+    let is_choice = |id: &str| id.trim().starts_with(prefix);
+    request.idempotency_key.as_deref().is_some_and(is_choice)
+        || request.input_lines.iter().any(|line| {
+            line.contains(prefix)
+                && serde_json::from_str::<Value>(line)
+                    .is_ok_and(|v| v["client_user_message_id"].as_str().is_some_and(is_choice))
+        })
+}
+
 /// The kind of this client's own chat that `key` names.
 fn own_chat(client: &ApiClientContext, key: &ThreadKey) -> Option<AppChat> {
     client
@@ -1789,49 +1826,50 @@ fn own_chat(client: &ApiClientContext, key: &ThreadKey) -> Option<AppChat> {
         .flatten()
 }
 
-/// The pass that lets this turn read Slack as `viewer` without an approval. A
-/// personal chat gets one on every turn its owner starts. A shared chat gets one
-/// only for a choice the viewer saved there, and only for that channel.
-async fn sign_read_pass(
+/// Verified by the paired-client guard. Only the enrolled speaker in this
+/// client's own Business chat can use their personal accounts.
+fn personal_speaker<'a>(
+    state: &AppState,
+    client: &'a ApiClientContext,
+    key: &ThreadKey,
+) -> Option<&'a crate::api_clients::DelegatedUser> {
+    if !state.session_admission().native_sessions_allowed()
+        || own_chat(client, key) != Some(AppChat::Personal)
+        || client.user().is_some()
+    {
+        return None;
+    }
+    let (speaker, true) = client.speaker.as_ref()? else {
+        return None;
+    };
+    Some(speaker)
+}
+
+/// The pass that lets this turn read Slack as `viewer` without an approval.
+/// The session guard already authorized this exact POST. Here we check
+/// the paired speaker, ownership, native chat kind and live account binding.
+pub(crate) fn sign_read_pass(
     state: &AppState,
     client: &ApiClientContext,
     key: &ThreadKey,
     viewer: &crate::api_clients::DelegatedUser,
     accounts: &[Value],
-    choice: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
+    if personal_speaker(state, client, key)
+        .is_none_or(|speaker| speaker.principal != viewer.principal)
+    {
+        return Ok(None);
+    }
     let account = accounts
         .iter()
         .find(|account| account["app"] == "slack" && account["history"] == true);
     let Some(binding) = account.and_then(|account| account["binding"].as_str()) else {
         return Ok(None);
     };
-    // Business only, so never in the Compliance deployment or a case chat.
-    if !state.session_admission().native_sessions_allowed() {
-        return Ok(None);
-    }
-    let runtime = state.runtime()?;
-    let saved;
-    let chat = own_chat(client, key);
-    let channel = if chat.is_some() && key.is_private() {
-        None
-    } else if chat == Some(AppChat::Shared)
-        && let Some(id) = choice
-    {
-        saved = runtime.account_choices(key, &viewer.principal).await?;
-        let name = saved
-            .iter()
-            .find(|saved| saved["choice_id"] == id)
-            .and_then(|saved| saved["channel_name"].as_str());
-        let Some(name) = name else {
-            return Ok(None);
-        };
-        Some(name)
-    } else {
-        return Ok(None);
-    };
     let pass =
-        runtime.sign_read_pass(key, &viewer.principal, binding, channel, viewer.expires_at)?;
+        state
+            .runtime()?
+            .sign_read_pass(key, &viewer.principal, binding, viewer.expires_at)?;
     Ok(Some(pass))
 }
 
@@ -1955,7 +1993,12 @@ async fn account_approvals(
                 .runtime()?
                 .account_choices(&key, &viewer.principal)
                 .await
-                .map_err(|_| ApiError::ServiceUnavailable("account approval unavailable".into()))?,
+                .map_err(|error| match error {
+                    SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Retired) => {
+                        ApiError::from(error)
+                    }
+                    _ => ApiError::ServiceUnavailable("account approval unavailable".into()),
+                })?,
         )
     } else {
         Some(Vec::new())
@@ -2038,6 +2081,9 @@ async fn decide_account_calls(
         ) =>
         {
             Ok(status.into_response())
+        }
+        Err(error @ SessionRuntimeError::Brain(centaur_session_runtime::BrainError::Retired)) => {
+            Err(error.into())
         }
         Err(_) => Err(ApiError::ServiceUnavailable(
             "account approval unavailable".into(),

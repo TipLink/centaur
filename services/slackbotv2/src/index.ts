@@ -68,10 +68,12 @@ import {
   harnessRestartPreamble,
   interruptSessionExecution,
   isRetryableEventStreamError,
+  isRetiredSession,
   isRetryableSessionApiError,
   isSessionPrincipalAdmissionDenied,
   isSlackFileUrl,
   isSlackLoginRedirectUrl,
+  isTerminalCodexOutputLine,
   NON_SLACK_FILE_URL_ERROR,
   openSessionEventStream,
   renderRetryDelayMs,
@@ -84,6 +86,7 @@ import {
   SESSION_ACCOUNT_APPROVAL_EVENT,
   SESSION_USER_INPUT_REQUESTED_EVENT,
   SESSION_USER_INPUT_RESOLVED_EVENT,
+  SessionApiError,
   sessionStreamError,
   shouldSkipSlackHuddleAttachment,
   SLACK_FILE_LOGIN_REDIRECT_ERROR,
@@ -101,7 +104,6 @@ import {
   buildProactiveMuteBlock,
   buildSlackResponseContextBlock,
   defaultModelForHarness,
-  defaultServiceTierForHarness,
   effectiveReasoningForHarness,
   personaFallbackNotice,
   PROACTIVE_MUTE_ACTION_ID,
@@ -119,7 +121,6 @@ import {
   extractMessageOverrides,
   extractPersonaOverride,
   isHarnessEnabled,
-  isMultiProviderHarness,
   namesRequestedSelection,
   validateStrategyOverrides,
   type HarnessOverrides
@@ -722,8 +723,22 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       threadId: thread.id
     }
     try {
+      // The button ends the execution this thread shows, not one that replaced it.
+      const state = await thread.state
+      let shown = state?.renderObligation?.executionId
+      if (!shown) {
+        // Before execute returns, the handoff owns the stop. It will skip the
+        // request or interrupt the exact execution it started.
+        if (!state?.activeExecution || !state.activeTurnMessageId) {
+          throw new Error('No active Slack execution to stop')
+        }
+        await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
+        const render = (await thread.state)?.renderObligation
+        if (render?.message.id !== state.activeTurnMessageId) return
+        shown = render.executionId
+      }
       await stopPromptSuggestions(thread.id, options, backgroundWaitUntil)
-      await interruptThreadExecution(thread, options, trace, 'agent_session_stopped')
+      await interruptThreadExecution(thread, options, trace, 'agent_session_stopped', shown)
     } catch {
       // Slack already shows the session as stopped, so say the stop may
       // not have taken effect.
@@ -1065,22 +1080,33 @@ async function interruptThreadExecution(
   thread: Thread<SlackbotV2ThreadState>,
   options: SlackbotV2Options,
   trace: SlackbotV2Trace,
-  trigger: string
+  trigger: string,
+  executionId?: string
 ): Promise<void> {
   traceLog(options, 'slackbotv2_stop_command_started', trace, { trigger })
-  const latest = (await thread.state) ?? {}
   const reason = `Interrupted from Slack by ${trace.slackUserId ?? 'unknown user'}`
   try {
-    // Record the stop before interrupting: an execution api-rs has not
-    // started yet sees it in its handoff (see stopRequestedFor), and one it
-    // has started is visible to the interrupt below. A stop also ends
-    // proactive replies until the next mention.
-    await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
-    const response = await interruptSessionExecution(options, thread.id, reason, trace.slackUserId)
-    // With nothing interrupted, a handoff may still own this state.
+    // Only a typed stop applies to whatever is running or being handed off.
+    if (!executionId) {
+      await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
+    }
+    const response = await interruptSessionExecution(
+      options, thread.id, reason, trace.slackUserId, executionId
+    )
+    // Another answer may have taken the screen while the request was in flight.
+    const latest = (await thread.state) ?? {}
+    const shown = latest.renderObligation?.executionId
+    if (
+      (executionId && (!response.interrupted || response.execution_id !== executionId || shown !== executionId))
+      || (shown && response.execution_id && shown !== response.execution_id)
+    ) {
+      traceLog(options, 'slackbotv2_stop_left_render_unchanged', trace, { trigger })
+      return
+    }
     if (response.interrupted) {
       cancelNudges(options, thread.id)
       await thread.setState({
+        proactiveEligible: false,
         activeExecution: false,
         lastEventId: latest.lastEventId ?? latest.renderObligation?.afterEventId ?? 0,
         renderObligation: null
@@ -2052,6 +2078,21 @@ function steerNeedsOwnTurn(steering: SlackbotV2AppendSteering | undefined): bool
   return steering?.status === 'no_active_execution' || steering?.status === 'not_delivered'
 }
 
+function steerRenderObligation(
+  steering: SlackbotV2AppendSteering | undefined,
+  message: SlackbotV2ApiMessage
+): SlackbotV2RenderObligation | undefined {
+  if (steering?.status !== 'delivered' || !steering.execution_id) return
+  // A missed steer already has its own execution. An accepted steer can
+  // still run under its own ID if the running turn ends without reading it.
+  const missed = steering.reason === 'missed_turn'
+  if (missed && steering.started_by_api_client) return
+  const executionId = missed ? steering.execution_id : steering.steer_id
+  if (!executionId || (!missed && executionId === steering.execution_id)) return
+  // The message identifies the Slack recipient. Its files were already sent.
+  return { afterEventId: 0, executionId, message: { ...message, attachments: [] }, steering }
+}
+
 function pendingTurnFor(message: ChatMessage, input: SyncThreadMessageInput): SlackbotV2PendingTurn {
   return {
     message: message.toJSON(),
@@ -2062,10 +2103,10 @@ function pendingTurnFor(message: ChatMessage, input: SyncThreadMessageInput): Sl
 }
 
 function chatMessageFromPendingTurn(
-  turn: SlackbotV2PendingTurn,
+  turn: { message: SerializedMessage },
   options: SlackbotV2Options
 ): ChatMessage {
-  const message = ChatSdkMessage.fromJSON(turn.message as SerializedMessage)
+  const message = ChatSdkMessage.fromJSON(turn.message)
   // Serialization drops the byte loaders; Slack files reload from their URL.
   for (const attachment of message.attachments) {
     const url = attachment.fetchMetadata?.url ?? attachment.url
@@ -2092,7 +2133,8 @@ async function enqueuePendingTurn(
   thread: Thread<SlackbotV2ThreadState>,
   message: ChatMessage,
   input: SyncThreadMessageInput,
-  trace: SlackbotV2Trace
+  trace: SlackbotV2Trace,
+  render?: SlackbotV2RenderObligation
 ): Promise<void> {
   const key = pendingTurnsKey(thread.id)
   const entries = await input.state.getList<SlackbotV2PendingTurn>(key)
@@ -2104,7 +2146,8 @@ async function enqueuePendingTurn(
       max_entries: PENDING_TURN_MAX
     })
   }
-  await input.state.appendToList(key, pendingTurnFor(message, input), {
+  const turn = render ? { ...render, queuedAt: Date.now() } : pendingTurnFor(message, input)
+  await input.state.appendToList(key, turn, {
     maxLength: PENDING_TURN_MAX,
     ttlMs: PENDING_TURN_TTL_MS
   })
@@ -2137,6 +2180,27 @@ async function retirePendingTurn(
   await state.set(pendingTurnDoneKey(threadId, messageId), true, PENDING_TURN_TTL_MS)
 }
 
+function readSteer(event: SlackbotV2RendererSource): { executionId: string; steerId: string } | undefined {
+  if (sessionEventKind(event) !== SESSION_STEERING_DELIVERED_EVENT || !isJsonObject(event.data)) return
+  const executionId = stringValue(event.data.execution_id)
+  const steerId = stringValue(event.data.steer_id)
+  if (executionId && steerId) return { executionId, steerId }
+}
+
+async function retireReadSteer(
+  state: StateAdapter,
+  threadId: string,
+  read: { executionId: string; steerId: string }
+): Promise<void> {
+  const turns = await state.getList<SlackbotV2PendingTurn>(pendingTurnsKey(threadId))
+  for (const turn of turns) {
+    if ('executionId' in turn && turn.steering?.execution_id === read.executionId
+      && turn.steering.steer_id === read.steerId) {
+      await retirePendingTurn(state, threadId, turn.message.id)
+    }
+  }
+}
+
 /**
  * A pending turn's retry budget and backoff, kept per message so that every
  * trigger (a render, the sweep, a restart) honours them, not only the timer.
@@ -2148,11 +2212,9 @@ function pendingTurnRetryKey(threadId: string, messageId: string): string {
 }
 
 /**
- * Starts queued pending turns once the thread is idle. A message is queued
- * when it was appended while the thread looked active but api-rs had no
- * execution to steer: the turn ended (turn.completed) before its render
- * finalized. Any replica runs the queue: from a render's finalization, from
- * the append when the thread is already idle, or from the recovery sweep.
+ * Runs queued turns once the previous answer is delivered. A late append
+ * can need a new execution or just a renderer for an already submitted one.
+ * Any replica can run the queue on finalization, append or startup.
  */
 function schedulePendingTurns(
   thread: Thread<SlackbotV2ThreadState>,
@@ -2183,10 +2245,15 @@ function schedulePendingTurns(
  * scheduled to finalize and run the queue.
  */
 async function pendingTurnBlocker(
-  thread: Thread<SlackbotV2ThreadState>
+  thread: Thread<SlackbotV2ThreadState>,
+  next: SlackbotV2PendingTurn
 ): Promise<'idle' | 'obligated' | undefined> {
   const current = await thread.state
-  if (current?.activeExecution === true) return 'idle'
+  // A crash can leave a provisional active marker between queuing an
+  // accepted render and releasing the handoff. The existing queue claim may
+  // resume that exact render. Never replace a live owner or start a new turn.
+  if (current?.activeExecution === true && (current.renderObligation ||
+    !('executionId' in next) || current.activeTurnMessageId !== next.message.id)) return 'idle'
   if (current?.renderObligation) return 'obligated'
   return undefined
 }
@@ -2203,10 +2270,11 @@ async function runPendingTurns(
   trace?: SlackbotV2Trace
 ): Promise<'blocked' | 'idle' | 'obligated' | 'waiting'> {
   const { options, state } = runner
-  if ((await listPendingTurns(state, thread.id)).length === 0) return 'idle'
+  const [first] = await listPendingTurns(state, thread.id)
+  if (!first) return 'idle'
   // Starting a turn now would replace the obligation and lose recovery for
   // the earlier answer; finalizing it schedules the queue again.
-  const blocked = await pendingTurnBlocker(thread)
+  const blocked = await pendingTurnBlocker(thread, first)
   if (blocked) return blocked
   const claim = await claimThreadTurn(thread, state)
   if (!claim) {
@@ -2219,10 +2287,10 @@ async function runPendingTurns(
     const maxAgeMs =
       options.renderRecoveryMaxObligationAgeMs ?? RENDER_RECOVERY_MAX_OBLIGATION_AGE_MS
     while (true) {
-      const blocker = await pendingTurnBlocker(thread)
-      if (blocker) return blocker
       const [next] = await listPendingTurns(state, thread.id)
       if (!next) return 'idle'
+      const blocker = await pendingTurnBlocker(thread, next)
+      if (blocker) return blocker
       const retry = await state.get<PendingTurnRetry>(pendingTurnRetryKey(thread.id, next.message.id))
       // Its retry timer runs it; after a restart, the recovery sweep does.
       if (retry && retry.notBefore > Date.now()) return 'waiting'
@@ -2236,6 +2304,18 @@ async function runPendingTurns(
         traceWarn(options, 'slackbotv2_pending_turn_stale_dropped', trace, fields)
         await retirePendingTurn(state, thread.id, next.message.id)
         continue
+      }
+      if ('executionId' in next) {
+        const { queuedAt, ...obligation } = next
+        // Make the render durable before retiring the queue entry. Recovery
+        // also covers a crash between those writes and uses the render lease.
+        await thread.setState({
+          activeExecution: true,
+          activeTurnMessageId: obligation.message.id,
+          renderObligation: obligation
+        })
+        backgroundWaitUntil(recoverRenderObligationsWithRetry(thread, runner))
+        return 'idle'
       }
       const message = chatMessageFromPendingTurn(next, options)
       const proactiveRule = next.proactiveRuleName
@@ -2557,17 +2637,28 @@ async function syncThreadMessageToSession(
   const selectedHarnessType =
     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
-  const rawModelHarness = validateStrategyOverrides({
+  const modelHarness = validateStrategyOverrides({
     model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
       ? undefined : effectiveOverrides.model ?? channelDefault?.model
-  }).harnessType
-  const modelHarness =
-    isMultiProviderHarness(selectedHarnessType) &&
-    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode' || rawModelHarness === 'nanocode')
-      ? selectedHarnessType
-      : rawModelHarness ?? selectedHarnessType
-  if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
+  }).harnessType ?? selectedHarnessType
+  // A per-message flag cannot admit a channel still assigned to a retired engine.
+  const unavailableChannel = input.options.enabledHarnesses?.length === 1 && channelDefault?.harnessType &&
+    !isHarnessEnabled(channelDefault.harnessType, input.options.enabledHarnesses)
+  if (unavailableChannel || !isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
+    if (input.options.enabledHarnesses?.length === 1) {
+      // A fallback would become an explicit switch and clear the old thread.
+      if (input.proactive !== true && shouldStartExecution) {
+        const message = unavailableChannel
+          ? 'That agent is unavailable in this channel. Contact the channel owner.'
+          : 'That agent is unavailable here. Start a new thread without an agent flag.'
+        await withSlackApiTimeout(input.options, 'post harness selection error', () => thread.post(message))
+        await setAssistantStatus(thread, '', input.options, trace)
+      }
+      finishSteeringReaction(input, trace)
+      recordForward(input.mode, 'selection_rejected', traceStartedAtMs)
+      return
+    }
     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'
     stickyOverridesUpdate = {
       ...stickyOverridesUpdate,
@@ -2616,9 +2707,7 @@ async function syncThreadMessageToSession(
           ? 'flag'
           : 'channel'
 
-  // Without an explicit override or channel default the harness runs its
-  // configured default (CLAUDE_MODEL/CODEX_MODEL, else the baked harness
-  // config); show and record that instead of dropping the model entirely.
+  // With no explicit or channel selection, display the configured model.
   const effectiveModel =
     resolvedModel ??
     defaultModelForHarness(effectiveHarnessType, input.options.harnessDefaultModels)
@@ -2907,8 +2996,13 @@ async function syncThreadMessageToSession(
     const latest = (await thread.state) ?? {}
     let obligation = latest.renderObligation
     if (!obligation && executionId && state.renderObligation?.executionId !== executionId) {
+      // Another mention can find the accepted turn running before its queue
+      // entry is promoted. Keep its recipient and consume the same receipt.
+      const queued = (await listPendingTurns(input.state, thread.id))
+        .find(turn => 'executionId' in turn && turn.executionId === executionId)
       const owner = candidateMessages.find(item => item.id === state.activeTurnMessageId)
-      obligation = { executionId, afterEventId: 0, message: owner ?? serializedMessage }
+      obligation = queued && 'executionId' in queued
+        ? queued : { executionId, afterEventId: 0, message: owner ?? serializedMessage }
       await indexRenderObligation(input.state, { options: input.options, threadId: thread.id, trace })
     }
     if (obligation) {
@@ -2930,13 +3024,16 @@ async function syncThreadMessageToSession(
   const commitMessagesAppended = async (
     result: { steering?: SlackbotV2AppendSteering } = {}
   ): Promise<void> => {
-    const latest = (await thread.state) ?? {}
     if (input.mode === 'execute' && messagesToAppend.some(item => item.id === message.id)) {
       steering = result.steering
     }
+    const latest = (await thread.state) ?? {}
     const handled = steering?.status === 'delivered' || steering?.status === 'delivery_unknown'
-    queuedPendingTurn = steerNeedsOwnTurn(steering) &&
-      (!shouldStartExecution || !!steering?.execution_id || !!latest.renderObligation)
+    const render = steerRenderObligation(steering, serializedMessage)
+    queuedPendingTurn = render
+      ? render.executionId !== latest.renderObligation?.executionId
+      : steerNeedsOwnTurn(steering) &&
+        (!shouldStartExecution || !!steering?.execution_id || !!latest.renderObligation)
     skipExecute = handled || queuedPendingTurn
     const latestExecutedIds = new Set(latest.executedMessageIds ?? [])
     if (handled) latestExecutedIds.add(message.id)
@@ -2947,7 +3044,7 @@ async function syncThreadMessageToSession(
       steeringReactionAck !== undefined && latest.activeExecution === true && !shouldStartExecution
     // Queue the turn before marking the message forwarded, so no crash can
     // leave it forwarded yet unanswered.
-    if (queuedPendingTurn) await enqueuePendingTurn(thread, message, input, trace)
+    if (queuedPendingTurn) await enqueuePendingTurn(thread, message, input, trace, render)
     const update = {
       ...(stickyOverridesUpdate ?? {}),
       ...(handled ? { executedMessageIds: Array.from(latestExecutedIds).slice(-1000) } : {}),
@@ -2955,13 +3052,24 @@ async function syncThreadMessageToSession(
       historyForwarded: latest.historyForwarded || (shouldIncludeContext && !contextDegraded),
       lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId)
     }
-    const detached = steering?.execution_id && latest.renderObligation?.executionId === steering.execution_id
+    const detached = latest.renderObligation && (render || latest.renderObligation.executionId === steering?.execution_id)
       && !(await input.state.get(renderRecoveryLeaseKey(thread.id)))
     if (skipExecute && (shouldStartExecution || detached)) {
-      // An API client's answer belongs to that client, never to this thread's render.
-      await keepRenderOwner(steering?.started_by_api_client ? undefined : steering?.execution_id, update)
+      // A missed turn is already queued for its own render. An API client's
+      // answer belongs to that client unless separately admitted as a mirror.
+      const owner = steering?.started_by_api_client || steering?.reason === 'missed_turn'
+        ? undefined : steering?.execution_id
+      await keepRenderOwner(owner, update)
     } else {
       await thread.setState(update)
+    }
+    // Slack hides the status on each mention. Ordinary Brain steers have
+    // no execution-scoped delivery event, so use the confirmed append.
+    if (effectiveHarnessType === 'nanocode' && steering?.status === 'delivered' &&
+      !steering.started_by_api_client && steering.execution_id &&
+      latest.renderObligation?.executionId === steering.execution_id) {
+      const owner = openAssistantStatusTrackers.get(thread.id)
+      if (owner) await setTrackedAssistantStatus(thread, owner, owner.current, input.options, trace)
     }
     if (holdSteeringReaction) {
       input.steeringReactions.hold(steeringReactionAck)
@@ -2996,21 +3104,6 @@ async function syncThreadMessageToSession(
       thread.id, serializedMessage.id, execution.execution_id,
       forwardInput.metadataHarnessType, input.options
     )
-    if (stopRequestedFor(latest, message)) {
-      // The stop landed while execute was in flight. Interrupt in the
-      // background; the live render shows the interrupted result.
-      traceLog(input.options, 'slackbotv2_forward_stop_requested_during_execute', trace, {
-        execution_id: execution.execution_id
-      })
-      backgroundWaitUntil(
-        interruptSessionExecution(input.options, thread.id, 'Interrupted from Slack').catch(error => {
-          traceWarn(input.options, 'slackbotv2_forward_stop_interrupt_failed', trace, {
-            error: errorMessage(error),
-            execution_id: execution.execution_id
-          })
-        })
-      )
-    }
     // Take the render lease before the obligation becomes visible so a
     // concurrent recovery sweep never claims it while this process is about
     // to render it live.
@@ -3043,6 +3136,23 @@ async function syncThreadMessageToSession(
         message: serializedMessage
       }
     })
+    if (stopRequestedFor((await thread.state) ?? {}, message)) {
+      // The stop landed while execute was in flight. Interrupt in the
+      // background; the live render shows the interrupted result.
+      traceLog(input.options, 'slackbotv2_forward_stop_requested_during_execute', trace, {
+        execution_id: execution.execution_id
+      })
+      backgroundWaitUntil(
+        interruptSessionExecution(
+          input.options, thread.id, 'Interrupted from Slack', undefined, execution.execution_id
+        ).catch(error => {
+          traceWarn(input.options, 'slackbotv2_forward_stop_interrupt_failed', trace, {
+            error: errorMessage(error),
+            execution_id: execution.execution_id
+          })
+        })
+      )
+    }
     if (steeringReactionAck) {
       input.steeringReactions.hold(steeringReactionAck)
       input.steeringReactionAck = undefined
@@ -3058,6 +3168,22 @@ async function syncThreadMessageToSession(
     })
   }
 
+  // An error while saving an accepted receipt must never send the message
+  // back through a fresh append/execute handoff.
+  const retryableHandoff = (error: unknown) => steering?.status !== 'delivered'
+    && steering?.status !== 'delivery_unknown' && isRetryableSessionApiError(error)
+
+  const retiredNotice = async () => {
+    finishSteeringReaction(input, trace)
+    if (input.mode === 'execute' && !input.proactive) {
+      await withSlackApiTimeout(input.options, 'post retired thread notice', () =>
+        thread.post('This thread uses an older session format. Start a new thread.'))
+      await setAssistantStatus(thread, '', input.options, trace)
+    }
+    recordForward(input.mode, 'error_notice_rendered', traceStartedAtMs)
+    return undefined
+  }
+
   if (!shouldStartExecution) {
     try {
       if (messagesToAppend.length > 0) {
@@ -3066,13 +3192,14 @@ async function syncThreadMessageToSession(
         })
       }
     } catch (error) {
+      if (isRetiredSession(error)) return retiredNotice()
       if (isSessionPrincipalAdmissionDenied(error)) {
         finishSteeringReaction(input, trace)
         traceLog(input.options, 'slackbotv2_session_admission_denied', trace)
         recordForward(input.mode, 'admission_denied', traceStartedAtMs)
         return
       }
-      if (isRetryableSessionApiError(error)) {
+      if (retryableHandoff(error)) {
         if (scheduleHandoffRetry(thread, message, input, error, trace)) {
           recordForward(input.mode, 'retry_scheduled', traceStartedAtMs)
           return input.pendingTurn ? 'deferred' : undefined
@@ -3199,10 +3326,9 @@ async function syncThreadMessageToSession(
         forwardInput.metadataHarnessType = harnessType
         // A persona- or bot-pinned model overrides any model or provider selection.
         const personaModel = outcome.personaModel
-        // Without a new harness selection, a sticky flag or the API can keep
-        // the thread on a different harness from the channel's defaults.
-        const skipChannelDefaults = !stickyOverridesUpdate?.harnessType &&
-          channelDefault?.harnessType && channelDefault.harnessType !== harnessType
+        // A channel's model, provider and effort belong to its harness.
+        // Apply the same rule on the switch itself and on later turns.
+        const skipChannelDefaults = channelDefault?.harnessType && channelDefault.harnessType !== harnessType
         if (skipChannelDefaults) {
           forwardInput.model = effectiveOverrides.model
           forwardInput.provider = effectiveOverrides.provider
@@ -3245,11 +3371,7 @@ async function syncThreadMessageToSession(
           provider,
           model,
           notice: fallbackNotice,
-          reasoning,
-          serviceTier:
-            input.options.responseServiceTierEnabled === true && (!provider || provider === 'openai')
-              ? defaultServiceTierForHarness(harnessType)
-              : undefined
+          reasoning
         }
       },
       onSessionRestarted: handleSessionRestarted
@@ -3324,6 +3446,7 @@ async function syncThreadMessageToSession(
       activeExecution: false,
       lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId)
     })
+    if (isRetiredSession(error)) return retiredNotice()
     if (isSessionPrincipalAdmissionDenied(error)) {
       finishSteeringReaction(input, trace)
       backgroundWaitUntil(
@@ -3340,7 +3463,7 @@ async function syncThreadMessageToSession(
       recordForward(input.mode, 'admission_denied', traceStartedAtMs)
       return
     }
-    if (isRetryableSessionApiError(error)) {
+    if (retryableHandoff(error)) {
       // The assistant status stays visible through the retry window; a
       // successful retry replaces it with the live render, and exhaustion
       // falls through to the visible error notice below (which clears it).
@@ -4009,6 +4132,7 @@ async function recoverRenderObligations(
         continue
       }
       activeObligationCount += 1
+      if (obligation.steering) await retirePendingTurn(state, threadId, obligation.message.id)
 
       const obligationAgeMs = renderObligationAgeMs(obligation)
       const deniedMirror = obligation.mirrored
@@ -4169,6 +4293,32 @@ async function recoverRenderObligations(
   return deferredCount
 }
 
+// A read can precede the append response, or the live renderer can die before
+// it records one. Replay only the target execution, without rendering it.
+// A user_message marked steered proves acceptance alone.
+async function replaySteerRead(
+  options: SlackbotV2Options,
+  input: ForwardSessionInput,
+  executionId: string,
+  steerId: string
+): Promise<boolean | undefined> {
+  const stream = await openSessionEventStream(options, {
+    ...input, executionId, afterEventId: 0, onEventId: () => {}
+  })
+  for await (const event of stream) {
+    const read = readSteer(event)
+    if (read?.executionId === executionId && read.steerId === steerId) return true
+    const kind = sessionEventKind(event)
+    if (kind === 'session.execution_completed' || kind === 'session.execution_failed'
+      || kind === 'session.execution_cancelled'
+      || (kind === 'session.output.line' && typeof event.data === 'string' && isTerminalCodexOutputLine(event.data))) {
+      return false
+    }
+  }
+  // A broken stream is not evidence the steer ran separately.
+  return undefined
+}
+
 async function recoverRenderObligation(
   thread: Thread<SlackbotV2ThreadState>,
   runner: PendingTurnRunner,
@@ -4206,10 +4356,42 @@ async function recoverRenderObligation(
   const renderStartedAtMs = nowMs()
   let renderOutcome = 'failure'
 
+  const clearObligation = async () => {
+    const latest = (await thread.state) ?? {}
+    if (latest.renderObligation?.executionId === obligation.executionId && ownsThreadExecution(latest, {
+      executionId: obligation.executionId,
+      messageId: obligation.message.id
+    })) {
+      await thread.setState({
+        activeExecution: false,
+        lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
+        renderObligation: null
+      })
+      schedulePendingTurns(thread, runner, trace)
+    }
+    return false
+  }
+
   let openedStream: AsyncIterable<SlackbotV2RendererSource>
   try {
+    const { steering } = obligation
+    if (steering) {
+      if (!(await isAllowedSlackMessage(obligation.message, options, options.logger ?? noopLogger))) {
+        return clearObligation()
+      }
+      if (steering.reason !== 'missed_turn' && steering.steer_id && steering.execution_id) {
+        const read = await replaySteerRead(options, input, steering.execution_id, steering.steer_id)
+        if (!(await input.ownsRender?.())) return false
+        if (read === undefined) return true
+        if (read) return clearObligation()
+      }
+    }
     openedStream = await openSessionEventStream(options, input)
   } catch (error) {
+    if (obligation.steering && error instanceof SessionApiError && (error.status === 401 || error.status === 403)) {
+      traceLog(options, 'slackbotv2_steer_render_denied', trace)
+      return clearObligation()
+    }
     const retryable = isRetryableEventStreamError(error)
     traceLog(options, 'slackbotv2_render_recovery_deferred', trace, {
       error: errorMessage(error),
@@ -4222,20 +4404,9 @@ async function recoverRenderObligation(
       return true
     }
     await renderRecoveredExecutionStream(thread, streamError(error), obligation.message, options, trace)
-    if (ownsThreadExecution((await thread.state) ?? {}, {
-      executionId: obligation.executionId,
-      messageId: obligation.message.id
-    })) {
-      await thread.setState({
-        activeExecution: false,
-        lastEventId,
-        renderObligation: null
-      })
-      schedulePendingTurns(thread, runner, trace)
-    }
     renderOutcome = 'stream_error_rendered'
     recordRenderAttempt('recovery', renderOutcome, renderStartedAtMs)
-    return false
+    return clearObligation()
   }
 
   let rendered = false
@@ -6040,6 +6211,13 @@ async function* restoreAssistantStatusAfterSteering(
       if (kind === SESSION_USER_INPUT_RESOLVED_EVENT || kind === SESSION_ACCOUNT_APPROVAL_EVENT) continue
     }
     const steeringEvent = steeringEventKind(event)
+    const read = readSteer(event)
+    if (read && options.state) {
+      // If the receipt has not arrived yet, recovery checks the same event
+      // in replay. A failed queue write must not break the running answer.
+      await retireReadSteer(options.state, thread.id, read).catch(() =>
+        traceWarn(options, 'slackbotv2_steer_retire_failed', trace, { steer_id: read.steerId }))
+    }
     const note = steeringEvent === SESSION_STEERING_DELIVERED_EVENT && postMagnifyNote(thread, event, options)
     if (note) {
       // The answer never waits for the note. It hides the status of whichever turn runs by then.

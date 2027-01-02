@@ -19,7 +19,9 @@ await cc.run_scheduled_task({ task_id });                     // queue an immedi
 
 Only `name` and `prompt` are required to create a task; omitted fields on update are kept.
 
-Omit `harness`, `model`, and `reasoning` unless the user names them; each run then uses the deployment defaults. Pass `harness` (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, `omp`) only when the user asks for a specific harness. Pass `model` only when the user gives an exact model ID: tasks run on the task's harness (or the deployment default when unset), not this session's, and a model that harness does not serve makes every run fail without posting. Pass `reasoning` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) only when the user names a level (Amp and Nanocode ignore it); asking the task to think hard does not select one. Pass `""` to `update_scheduled_task` to go back to the default.
+Omit `harness` for automatic routing. The scheduler uses Nanocode where the workflow and destination are approved. Elsewhere it keeps the existing workflow route. Only pin `nanocode` when the user requests it for an approved destination. On an edit, omit `harness` to preserve an existing CLI pin. Once cleared or replaced, that pin cannot be restored.
+
+Set `model` only for an exact model ID the selected harness serves. An unsupported model fails the run without a post. Set `reasoning` only for an explicit level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Pass `""` to `update_scheduled_task` to clear an override.
 
 ## Ownership and delivery
 

@@ -71,6 +71,16 @@ fn one_day() -> u32 {
     24
 }
 
+/// A display label is never permission to send. Both the owner view and the
+/// final decision decode the same stored action. A new action must choose
+/// its confirmation here before it can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequiredDecision {
+    Allow,
+    Send,
+}
+
 impl Action {
     pub fn app(&self) -> &'static str {
         match self {
@@ -80,6 +90,50 @@ impl Action {
             | Self::SendEmail { .. } => "google-gmail-drafts",
             Self::SlackHistory { .. } | Self::SlackSend { .. } => "slack",
         }
+    }
+
+    pub fn required_decision(&self) -> Option<RequiredDecision> {
+        match self {
+            Self::ReadDraft { .. } | Self::CreateDraft { .. } | Self::ReplaceDraft { .. } => {
+                Some(RequiredDecision::Allow)
+            }
+            Self::SendEmail { .. } | Self::SlackSend { .. } => Some(RequiredDecision::Send),
+            Self::SlackHistory { .. } => None,
+        }
+    }
+
+    /// Whether this returns private content of the account. Only its owner's
+    /// personal chat may run it.
+    pub fn reads(&self) -> bool {
+        match self {
+            Self::ReadDraft { .. } | Self::SlackHistory { .. } => true,
+            Self::CreateDraft { .. }
+            | Self::ReplaceDraft { .. }
+            | Self::SendEmail { .. }
+            | Self::SlackSend { .. } => false,
+        }
+    }
+}
+
+/// What a finished write may tell a chat that other people can read: that it
+/// ran, and its ID. Every channel problem gets the same reason, because the
+/// difference can reveal a private channel. `None` means an unknown result, so
+/// the write may have run.
+pub fn receipt(result: &Value) -> Option<Value> {
+    let id = |key: &str, valid: fn(&str) -> bool| result[key].as_str().filter(|id| valid(id));
+    match result["sent"].as_bool() {
+        Some(true) => id("message_id", valid_id)
+            .map(|id| json!({"sent":true,"message_id":id}))
+            .or_else(|| id("ts", slack_timestamp).map(|ts| json!({"sent":true,"ts":ts}))),
+        Some(false) => {
+            let reason = match result["reason"].as_str()? {
+                "not_found" | "not_allowed" | "ambiguous" => "channel_unavailable",
+                reason @ ("external" | "too_long" | "channel_unavailable") => reason,
+                _ => "unavailable",
+            };
+            Some(json!({"sent":false,"reason":reason}))
+        }
+        None => id("draft_id", valid_id).map(|id| json!({"draft_id":id})),
     }
 }
 
@@ -131,22 +185,33 @@ impl Operation {
         Self::target(grant, action)
     }
 
+    /// Whether this resolved operation returns private content, as [`Action::reads`].
+    pub fn reads(&self) -> bool {
+        self.0["method"] == "GET"
+    }
+
     /// Whether this resolved operation only reads Slack history. A read pass
     /// runs nothing else, and an approval never runs this.
     pub fn reads_slack(&self) -> bool {
-        self.0["display"]["service"] == "Slack" && self.0["method"] == "GET"
+        self.0["display"]["service"] == "Slack" && self.reads()
     }
 
-    /// A proposed Slack read its owner has yet to open privately or share. It
-    /// names no account binding, so nothing can run from this record.
-    pub fn slack_choice(&self, now: &str) -> Option<Self> {
+    /// The owner can continue the question in a private chat. No binding or
+    /// executable operation crosses over. Gmail still requires a fresh approval.
+    pub fn private_choice(&self, now: &str) -> Option<Self> {
         let read = &self.0["action"];
-        (read["action"] == "slack_history").then(|| {
-            Self(
-                json!({"grant":{"app":"slack"},"choice":{"channel_name":read["channel_name"],
-                "hours":read["hours"],"question":read["question"],"created_at":now}}),
-            )
-        })
+        let choice = match read["action"].as_str()? {
+            "slack_history" => json!({"channel_name":read["channel_name"],
+                "hours":read["hours"],"question":read["question"],"created_at":now}),
+            "read_draft" => {
+                let draft = read["draft_id"].as_str()?;
+                json!({"question":format!("Read my Gmail draft {draft}."),"created_at":now})
+            }
+            _ => return None,
+        };
+        Some(Self(
+            json!({"grant":{"app":self.0["grant"]["app"]},"choice":choice}),
+        ))
     }
 
     pub fn gmail(account: &str, action: Action) -> Option<Self> {
@@ -854,7 +919,7 @@ mod tests {
         assert_eq!(resolved.value()["hours"], 24);
         assert!(Operation::resolve(&proposal.value().to_string(), "other").is_none());
         // The saved choice keeps the request, and nothing can run from it.
-        let choice = proposal.slack_choice("2030-01-01T00:00:00Z").unwrap();
+        let choice = proposal.private_choice("2030-01-01T00:00:00Z").unwrap();
         assert_eq!(
             choice.value(),
             &json!({"grant":{"app":"slack"},"choice":{"channel_name":"partner-x","hours":24,
@@ -891,9 +956,81 @@ mod tests {
         let mut sender = grant;
         sender["send"] = json!(true);
         let send = propose(&sender, send).unwrap();
-        assert!(send.slack_choice("2030-01-01T00:00:00Z").is_none());
+        assert!(send.private_choice("2030-01-01T00:00:00Z").is_none());
         let send = Operation::resolve(&send.value().to_string(), "bound").unwrap();
         assert!(!send.reads_slack());
+    }
+
+    #[test]
+    fn a_resolved_operation_reads_exactly_when_its_action_does() {
+        let gmail = json!({"app":"google-gmail-drafts","binding":"bound","email":"me@example.org"});
+        let slack = json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true,"send":true});
+        let email = json!({"draft_id":"d1","to":"to@example.org","subject":"Hello","body":"Hello"});
+        for (action, grant, fields, reads) in [
+            ("read_draft", &gmail, json!({"draft_id":"d1"}), true),
+            (
+                "create_draft",
+                &gmail,
+                json!({"to":"to@example.org","subject":"Hello","body":"Hello"}),
+                false,
+            ),
+            ("replace_draft", &gmail, email.clone(), false),
+            ("send_email", &gmail, email, false),
+            (
+                "slack_send",
+                &slack,
+                json!({"channel_name":"release","text":"Hello"}),
+                false,
+            ),
+            (
+                "slack_history",
+                &slack,
+                json!({"channel_name":"release","question":"What is new?"}),
+                true,
+            ),
+        ] {
+            let mut input = fields;
+            input["action"] = json!(action);
+            let parsed: Action = serde_json::from_value(input).unwrap();
+            let request = Operation::propose(grant, parsed.clone()).unwrap();
+            let approved = Operation::resolve(&request.value().to_string(), "bound").unwrap();
+            assert_eq!(parsed.reads(), reads, "{action}");
+            assert_eq!(approved.reads(), reads, "{action}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_says_only_what_a_write_did() {
+        let same = |result: Value| (result.clone(), Some(result));
+        let refused = |reason: &str| json!({"sent":false,"reason":reason});
+        let hidden = Some(refused("channel_unavailable"));
+        for (mut result, expected) in [
+            same(json!({"draft_id":"r-1"})),
+            same(json!({"sent":true,"message_id":"18c5e0"})),
+            same(json!({"sent":true,"ts":"123.456"})),
+            same(refused("external")),
+            same(refused("too_long")),
+            same(refused("unavailable")),
+            (refused("not_found"), hidden.clone()),
+            (refused("not_allowed"), hidden.clone()),
+            (refused("ambiguous"), hidden),
+            (refused("private text"), Some(refused("unavailable"))),
+            // Text in place of an ID, and results of no known write.
+            (json!({"draft_id":"private text"}), None),
+            (json!({"sent":true,"message_id":"private text"}), None),
+            (json!({"sent":true,"ts":"private text"}), None),
+            (json!({"sent":true}), None),
+            (json!({"sent":false}), None),
+            (json!({"read":true}), None),
+        ] {
+            for key in ["headers", "plain_text", "channel", "messages", "error"] {
+                result[key] = json!("private text");
+            }
+            assert_eq!(receipt(&result), expected, "{result}");
+            // The executor and then Brain apply it to the same result.
+            assert_eq!(expected.as_ref().and_then(receipt), expected);
+        }
+        assert_eq!(receipt(&json!("private text")), None);
     }
 
     #[test]
@@ -935,5 +1072,49 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn action_required_decision_is_explicit() {
+        for (raw, expected) in [
+            (
+                json!({"action":"read_draft","draft_id":"id"}),
+                Some(RequiredDecision::Allow),
+            ),
+            (
+                json!({"action":"create_draft","to":"a","subject":"s","body":"b"}),
+                Some(RequiredDecision::Allow),
+            ),
+            (
+                json!({"action":"replace_draft","draft_id":"id","to":"a","subject":"s","body":"b"}),
+                Some(RequiredDecision::Allow),
+            ),
+            (
+                json!({"action":"send_email","to":"a","subject":"s","body":"b"}),
+                Some(RequiredDecision::Send),
+            ),
+            (
+                json!({"action":"slack_send","channel_name":"room","text":"body"}),
+                Some(RequiredDecision::Send),
+            ),
+            (
+                json!({"action":"slack_history","channel_name":"room","question":"what?"}),
+                None,
+            ),
+        ] {
+            let action: Action = serde_json::from_value(raw).unwrap();
+            assert_eq!(action.required_decision(), expected);
+        }
+        assert_eq!(json!(RequiredDecision::Allow), "allow");
+        assert_eq!(json!(RequiredDecision::Send), "send");
+        assert_eq!(
+            serde_json::from_value::<RequiredDecision>(json!("allow")).unwrap(),
+            RequiredDecision::Allow
+        );
+        assert_eq!(
+            serde_json::from_value::<RequiredDecision>(json!("send")).unwrap(),
+            RequiredDecision::Send
+        );
+        assert!(serde_json::from_value::<RequiredDecision>(json!("decline")).is_err());
     }
 }

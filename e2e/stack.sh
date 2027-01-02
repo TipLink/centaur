@@ -365,6 +365,10 @@ run_tests() {
   # The private key the SSH gateway authorizes, for tests to store and grant.
   E2E_SSH_PRIVATE_KEY="$(kubectl -n "$SSH_NAMESPACE" get secret ssh-gateway-key -o jsonpath='{.data.id_ed25519}' | base64 -d)"
   export E2E_SSH_PRIVATE_KEY
+  # Supply the actual chart-rendered model catalog to the custom provider test.
+  CODEX_CUSTOM_PROVIDERS="$(kubectl -n "$NAMESPACE" get "deploy/${RELEASE}-centaur-slackbotv2" \
+    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CODEX_CUSTOM_PROVIDERS")].value}')"
+  export CODEX_CUSTOM_PROVIDERS
   # Expect the credentials of the auth mode the stack runs in.
   E2E_AUTH_MODE="$(kubectl -n "$NAMESPACE" get "deploy/${RELEASE}-centaur-api-rs" \
     -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CODEX_AUTH_MODE")].value}')"

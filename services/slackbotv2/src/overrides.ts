@@ -1,31 +1,13 @@
-import { configuredModels, findConfiguredModel, mentionsSelectionName } from './model-catalog'
+import { MODEL_CHOICES, configuredModels, findConfiguredModel, mentionsSelectionName } from './model-catalog'
 import { escapeRegExp } from './utils'
 
 /**
- * Inline message directives, restored from the v1 slackbot:
- *   --claude | --claude-code | --amp | --codex | --nanocode | --pi | --omp
- *                                                  pick the harness for the thread
- *   --bedrock                                    codex via the AWS Bedrock provider
- *   --meta                                       codex via Meta AI direct
- *   --provider <name>                            codex via a configured provider
- *   --persona <id> (or --persona=<id>)           pick the persona independently
- *   --model <name> (or --model=<name>)           pick the model within that harness
- *   -rsn <effort> (or -rsn=<effort>)             per-turn reasoning effort (codex/nanocode/claude-code/pi/omp)
- *   --fable | --opus | --sonnet | --haiku        model shortcuts (imply claude-code)
- *
- * Flags are stripped from the text before it reaches the agent. The harness
- * applies at session creation — an explicit harness flag on a thread pinned to
- * another harness restarts the thread on the requested one. The persona chosen
- * when the session is created is pinned for the lifetime of the thread; later
- * persona flags are stripped but do not change it. Harness, model, and provider
- * choices are sticky at the Slack thread level. `--model`
- * accepts either a full model id (claude-sonnet-4-6, gpt-5.2, ...), an amp mode
- * (deep/fast), or a Claude alias
- * (fable/opus/sonnet/haiku) which expands to the full id. Reasoning effort only
- * affects the codex-compatible harnesses and stays per-turn; other harnesses
- * ignore it. The provider rides the blocks-protocol
- * `provider` field and is fixed when the codex thread starts. Provider
- * shortcuts imply the codex harness.
+ * Slack runs on Nanocode. Preserve explicit engine and provider directives
+ * so admission can refuse a retired selection before starting a turn.
+ * --model <id> and the --fable, --opus, --sonnet and --haiku shortcuts
+ * select a model on the current harness. -rsn applies to one turn.
+ * --persona sets the persona when the thread starts. Subsequent persona
+ * flags are stripped without changing the original choice.
  */
 
 /**
@@ -75,7 +57,7 @@ const PROVIDER_FLAGS: Record<string, ProviderMapping> = {
 }
 
 // Claude model aliases, usable both as bare flags (--opus) and as --model
-// values (--model opus). Bare-flag form also implies the claude-code harness.
+// values (--model opus).
 const CLAUDE_MODEL_ALIASES: Record<string, string> = {
   fable: 'claude-fable-5-2',
   haiku: 'claude-haiku-5-5',
@@ -83,15 +65,7 @@ const CLAUDE_MODEL_ALIASES: Record<string, string> = {
   sonnet: 'claude-sonnet-5-5'
 }
 
-const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
-  Object.fromEntries(
-    Object.entries(CLAUDE_MODEL_ALIASES).map(([alias, model]) => [
-      alias,
-      { harnessType: 'claudecode', model }
-    ])
-  )
-
-const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
+const STRATEGY_HARNESSES = new Set(Object.values(HARNESS_FLAGS))
 // Harnesses that can run OpenAI and Claude model IDs directly.
 const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
 const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
@@ -106,43 +80,7 @@ const STRATEGY_REASONING_EFFORTS = new Set([
   'ultra'
 ])
 
-const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
-  'claude-fable-5': 'claudecode',
-  'claude-fable-5-1': 'claudecode',
-  'claude-fable-5-2': 'claudecode',
-  'claude-haiku-4-5': 'claudecode',
-  'claude-haiku-5-5': 'claudecode',
-  'claude-opus-4-7': 'claudecode',
-  'claude-opus-4-8': 'claudecode',
-  'claude-opus-5': 'claudecode',
-  'claude-opus-5-fast': 'claudecode',
-  'claude-opus-5-5': 'claudecode',
-  'claude-opus-5-6': 'claudecode',
-  'claude-sonnet-4-6': 'claudecode',
-  'claude-sonnet-5': 'claudecode',
-  'claude-sonnet-5-5': 'claudecode',
-  deep: 'amp',
-  fast: 'amp',
-  'gemini-4-hydrogen': 'nanocode',
-  'gemini-4-neon': 'nanocode',
-  'gpt-5.4': 'codex',
-  'gpt-5.4-mini': 'codex',
-  'gpt-5.4-nano': 'codex',
-  'gpt-5.4-pro': 'codex',
-  'gpt-5.5': 'codex',
-  'gpt-5.5-pro': 'codex',
-  'gpt-5.6-luna': 'codex',
-  'gpt-5.6-sol': 'codex',
-  'gpt-5.6-terra': 'codex',
-  'gpt-6-astra': 'codex',
-  'gpt-6-sol': 'codex',
-  'gpt-6.1-sol': 'codex',
-  'gpt-6.1-terra': 'codex',
-  'gpt-6.2-astra': 'codex',
-  'gpt-6.2-sol': 'codex',
-  'gpt-6.3-astra': 'codex',
-  'gpt-6-luna': 'codex'
-}
+const STRATEGY_MODELS = new Set(MODEL_CHOICES.map(choice => choice.value))
 
 // Values are one horizontal-whitespace-delimited token; a newline after the
 // value starts the user's prompt, not part of the model/reasoning value.
@@ -214,15 +152,16 @@ export function extractMessageOverrides(text: string): MessageOverrides {
   for (const [flag, harness] of Object.entries(HARNESS_FLAGS)) {
     const match = flagPattern(flag).exec(cleaned)
     if (!match) continue
-    harnessType = harness
+    // Keep a retired selection visible to admission even if a second
+    // flag requests Nanocode. Flag order must not silently change agents.
+    if (!harnessType || harness !== 'nanocode') harnessType = harness
     cleaned = stripMatch(cleaned, match)
   }
 
-  for (const [flag, shortcut] of Object.entries(MODEL_SHORTCUTS)) {
+  for (const [flag, shortcut] of Object.entries(CLAUDE_MODEL_ALIASES)) {
     const match = flagPattern(flag).exec(cleaned)
     if (!match) continue
-    model ??= shortcut.model
-    harnessType ??= shortcut.harnessType
+    model ??= shortcut
     cleaned = stripMatch(cleaned, match)
   }
 
@@ -230,7 +169,7 @@ export function extractMessageOverrides(text: string): MessageOverrides {
     const match = flagPattern(flag).exec(cleaned)
     if (!match) continue
     provider ??= mapping.provider
-    harnessType ??= mapping.harnessType
+    harnessType = mapping.harnessType
     model ??= mapping.model
     cleaned = stripMatch(cleaned, match)
   }
@@ -282,15 +221,21 @@ export function validateStrategyOverrides(
 
   const modelRaw = cleanString(raw.model)
   if (modelRaw) {
-    const modelHarness = findConfiguredModel(modelRaw, provider) ? 'codex' : STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
-    if (!modelHarness) return {}
-    if (harnessType && MULTI_PROVIDER_HARNESSES.has(harnessType)) {
-      if (modelHarness !== 'codex' && modelHarness !== 'claudecode' && modelHarness !== 'nanocode') return {}
-      model = modelRaw.toLowerCase()
-    } else {
-      if (harnessType && harnessType !== modelHarness) return {}
-      model = modelRaw.toLowerCase()
-      harnessType = modelHarness
+    // A model alone leaves the engine unpinned, just like --model. Preserve
+    // explicit and provider-only choices so admission can reject retired ones.
+    model = modelRaw.toLowerCase()
+    if (findConfiguredModel(model, provider)) {
+      if (harnessType && harnessType !== 'codex') return {}
+      harnessType = 'codex'
+    } else if (!STRATEGY_MODELS.has(model)) {
+      return {}
+    } else if (model === 'deep' || model === 'fast') {
+      if (harnessType && harnessType !== 'amp') return {}
+      harnessType = 'amp'
+    } else if (harnessType && !MULTI_PROVIDER_HARNESSES.has(harnessType)) {
+      const compatible = (harnessType === 'codex' && model.startsWith('gpt-')) ||
+        (harnessType === 'claudecode' && model.startsWith('claude-'))
+      if (!compatible) return {}
     }
   }
 
@@ -418,15 +363,20 @@ export function parseEnabledHarnesses(value: string | undefined): string[] | und
   return [...new Set(harnesses)]
 }
 
-// Unknown harnesses (for example one a thread pinned before it was removed)
-// count as disabled so callers fall back to the deployment default.
+// Older charts pass the workflow sandbox default to all bots. Interactive
+// Slack sessions always use Brain, including when the chart lists CLI engines.
+export function interactiveHarnessOptions(value?: string) {
+  const defaultHarnessType = 'nanocode'
+  if (!isHarnessEnabled(defaultHarnessType, parseEnabledHarnesses(value))) {
+    throw new Error('SLACKBOTV2_ENABLED_HARNESSES must include nanocode')
+  }
+  return { defaultHarnessType, enabledHarnesses: [defaultHarnessType] }
+}
+
+// Unknown harnesses, including historical pins, are disabled.
 export function isHarnessEnabled(harness: string, enabledHarnesses?: readonly string[]): boolean {
   if (!STRATEGY_HARNESSES.has(harness)) return false
   return enabledHarnesses === undefined || enabledHarnesses.includes(harness)
-}
-
-export function isMultiProviderHarness(harness: string): boolean {
-  return MULTI_PROVIDER_HARNESSES.has(harness)
 }
 
 function resolveConfiguredSelection(overrides: HarnessOverrides, explicit = false): HarnessOverrides {
@@ -440,7 +390,7 @@ function resolveConfiguredSelection(overrides: HarnessOverrides, explicit = fals
   if (candidates.length === 0) return overrides
   const model = findConfiguredModel(overrides.model, overrides.provider)
   if (!model || (overrides.harnessType && overrides.harnessType !== 'codex')) {
-    return explicit ? { selectionError: 'That model selection is ambiguous or incompatible with the requested provider or harness. Choose its configured provider and use the Codex harness.' } : {}
+    return explicit ? { selectionError: 'That model selection is ambiguous or incompatible with the requested provider or harness. Choose a model available in this chat.' } : {}
   }
   return { ...overrides, harnessType: 'codex', model: model.id, provider: model.provider }
 }

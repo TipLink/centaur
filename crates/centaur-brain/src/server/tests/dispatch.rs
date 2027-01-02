@@ -519,8 +519,9 @@ async fn stopping_closes_every_worker_and_never_launches_the_judge() {
     assert!(captured(&mut seen).len() <= 3);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_direction_or_stop_after_the_last_agent_finished_is_a_conflict() {
+/// Send a direction and a stop after the last agent finished, and return what
+/// the stop was told.
+async fn late_stop(body: Value) -> (u16, Value) {
     let (brain, _seen) = providers(None, &[]).await;
     let run = "exe_late_direction";
     assert_eq!(send(&brain, run, start("compare")).await.0, 200);
@@ -533,15 +534,16 @@ async fn a_direction_or_stop_after_the_last_agent_finished_is_a_conflict() {
     let mut command = direction("all", "late", "late direction");
     command["execution_id"] = json!(run);
     let stop = async {
-        brain
+        let response = brain
             .client
             .post(format!("{}/v1/threads/{KEY}/interrupt", brain.url))
             .header(AUTHORIZATION, brain.auth_header(KEY))
-            .json(&json!({"api_client_id":"client"}))
+            .json(&body)
             .send()
             .await
-            .unwrap()
-            .status()
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap())
     };
     let ((direction, _), stop) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(send(&brain, run, command), stop)
@@ -549,10 +551,20 @@ async fn a_direction_or_stop_after_the_last_agent_finished_is_a_conflict() {
     .await
     .unwrap();
     assert_eq!(direction, 409);
-    assert_eq!(stop, 409);
     let stream = events(&brain, KEY, run).await;
     assert!(stream.contains("One synthesis"));
     assert!(stream.contains("event: session.execution_completed"));
+    stop
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_direction_or_stop_after_the_last_agent_finished_is_a_conflict() {
+    let (status, _) = late_stop(json!({"api_client_id":"client"})).await;
+    assert_eq!(status, 409);
+    // A stop that names the run learns instead that it stopped nothing.
+    let named = json!({"api_client_id":"client","execution_id":"exe_late_direction"});
+    let nothing = json!({"interrupted":false,"request_id":null});
+    assert_eq!(late_stop(named).await, (200, nothing));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

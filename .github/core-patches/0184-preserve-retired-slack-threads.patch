@@ -1,0 +1,141 @@
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 8e05b5e39b8bea4c717ed819c226e696ed625d8b..1c4d2cf87656f8b4ed01f171d6a61c5fe78af7cd 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -2568,6 +2568,17 @@ async function syncThreadMessageToSession(
+       : rawModelHarness ?? selectedHarnessType
+   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
+     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
++    if (input.options.enabledHarnesses?.length === 1) {
++      // A fallback would become an explicit switch and clear the old thread.
++      if (input.proactive !== true && shouldStartExecution) {
++        await withSlackApiTimeout(input.options, 'post harness selection error', () =>
++          thread.post('That agent is unavailable here. Start a new thread without an agent flag.'))
++        await setAssistantStatus(thread, '', input.options, trace)
++      }
++      finishSteeringReaction(input, trace)
++      recordForward(input.mode, 'selection_rejected', traceStartedAtMs)
++      return
++    }
+     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'
+     stickyOverridesUpdate = {
+       ...stickyOverridesUpdate,
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index 06b281143cc08e728070188b10b5446d85e419e3..15b7a402b7eee2b525d2e0934d43ee3f3fc8263c 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -1542,10 +1542,9 @@ async function createSession(
+   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
+     throw new Error(`Harness ${requested} is not enabled for this deployment`)
+   }
+-  // An explicit harness selection overrides persona defaults and restarts a
+-  // thread pinned to another harness; omitting harness_type lets the API keep
+-  // an existing session's harness, else use the persona's default, else fall
+-  // back to default_harness_type.
++  // A single-harness client has no valid switch. Even on an older API, never
++  // restart a retired thread, either on the first POST or after a conflict.
++  const fixed = options.enabledHarnesses?.length === 1
+   const response = await postCreateSession(
+     options,
+     threadId,
+@@ -1553,7 +1552,7 @@ async function createSession(
+     defaultHarness,
+     personaId,
+     message,
+-    harnessType ? 'restart' : undefined,
++    harnessType ? (fixed ? 'reject' : 'restart') : undefined,
+     checkSandbox
+   )
+   if (response.ok) {
+@@ -1571,7 +1570,7 @@ async function createSession(
+   // a non-default harness lands here: keep the thread alive on its existing
+   // harness instead of failing the message.
+   const existing = response.status === 409 ? existingHarnessFromConflict(body) : undefined
+-  if (existing && existing !== requested) {
++  if (!fixed && existing && existing !== requested) {
+     const existingEnabled = isHarnessEnabled(existing, options.enabledHarnesses)
+     const retry = await postCreateSession(
+       options,
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 57f241c76fac26f28576638866245bc899e7607c..d2530986c24131f54f3f97c2aeb90795b27fd9d5 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -1102,6 +1102,47 @@ describe('slackbotv2', () => {
+     expectSlackRenderedReply(renderedReplies[0]!, 'Executed request 1.')
+   })
+ 
++  for (const scenario of ['--claude', '--codex', 'sticky thread', 'channel default']) {
++    it(`keeps a single-harness deployment off a retired ${scenario} without restarting`, async () => {
++      const state = createMemoryState()
++      await state.connect()
++      bot = createTestBot({
++        state,
++        defaultHarnessType: 'nanocode',
++        enabledHarnesses: ['nanocode'],
++        channelDefaults: scenario === 'channel default'
++          ? { [CHANNEL_ID]: { harnessType: 'claudecode', model: 'claude-fable-5-2' } } : undefined
++      })
++      const parent = await postUserMessage('Historical conversation.')
++      const key = `thread-state:${threadKey(parent.ts)}`
++      if (scenario === 'sticky thread') await state.set(key, { harnessType: 'claudecode', model: 'claude-fable-5-2' })
++      const text = scenario.startsWith('--') ? `${scenario} review this` : 'review this'
++      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
++      expect(mention.response.status).toBe(200)
++      await mention.finished()
++      expect(codexApi.creates).toHaveLength(0)
++      expect(codexApi.executes).toHaveLength(0)
++      expect(await threadText(parent.ts)).toContain('Start a new thread')
++      if (scenario === 'sticky thread') {
++        expect(await state.get(key)).toMatchObject({ harnessType: 'claudecode', model: 'claude-fable-5-2' })
++      }
++    })
++  }
++
++  it('keeps Claude models on Nanocode without starting an interactive Claude CLI', async () => {
++    bot = createTestBot({ defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] })
++    const parent = await postUserMessage('New conversation.')
++    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
++    const mention = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model opus review this`, { threadTs: parent.ts })
++    await mention.finished()
++    expect(codexApi.creates).toHaveLength(1)
++    expect(codexApi.creates[0]!.body).toMatchObject({ harness_type: 'nanocode', on_harness_conflict: 'reject' })
++    expect(codexApi.executes).toHaveLength(1)
++    const turn = codexApi.executes[0]!.body
++    expect(turn.metadata.harness_type).toBe('nanocode')
++    expect(JSON.parse(turn.input_lines.at(-1)!).model).toBe('claude-opus-5-6')
++  })
++
+   // The paragraph break (`\n\n`) after the model value is deliberate: the
+   // unpatched chat SDK dropped it, gluing the value to the next word
+   // (`fablefirst`); this exercises the patched extractPlainText end to end.
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index 2cd2dda2e23f301667fb40a70c6d9fd0b381f391..b8f2aa455c775f448ea54a1c2cac6137aa143960 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -1468,6 +1468,26 @@ describe('forwardToSessionApi overrides', () => {
+     ])
+   })
+ 
++  for (const harnessType of [undefined, 'nanocode']) {
++    test(`never restarts a retired thread on a single harness (${harnessType ?? 'implicit'})`, async () => {
++      const { fetchFn, requests } = fakeApi({
++        createSession: [{
++          body: { error: 'session slack:C1:1700000000.000100 already exists with harness_type claudecode, requested nanocode' },
++          status: 409
++        }]
++      })
++      await expect(forwardToSessionApi(
++        { ...options(fetchFn), defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] },
++        forwardInput(apiMessage('hi'), { harnessType })
++      )).rejects.toMatchObject({ status: 409, retryable: false })
++      expect(requests).toHaveLength(1)
++      expect(requests[0]!.body).toMatchObject(harnessType
++        ? { harness_type: 'nanocode', on_harness_conflict: 'reject' }
++        : { default_harness_type: 'nanocode' })
++      expect(requests[0]!.body).not.toHaveProperty('on_harness_conflict', 'restart')
++    })
++  }
++
+   test('restarts an existing disabled harness instead of routing back to it on conflict', async () => {
+     const { fetchFn, requests } = fakeApi({
+       createSession: [

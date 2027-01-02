@@ -53,10 +53,10 @@ impl SessionRuntime {
                 // Brain uses the token only for this snapshot and never stores
                 // it with the dispatch or gives it to a candidate or judge.
                 let grant = self
-                    .brain_tool_token(key, &session, &id, Some(&metadata), None, None)
+                    .brain_tool_token(key, &session, &id, None, None, None)
                     .await;
                 let prompt = self
-                    .brain_system_prompt(key, grant.as_ref().map(|(_, g)| g), None)
+                    .brain_system_prompt(&session, grant.as_ref().map(|(_, g)| g), None)
                     .await?;
                 (id, prompt, grant.map(|(token, _)| token))
             }

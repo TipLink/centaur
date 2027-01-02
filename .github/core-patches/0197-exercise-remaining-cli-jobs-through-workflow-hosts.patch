@@ -1,0 +1,717 @@
+diff --git a/e2e/lib/index.ts b/e2e/lib/index.ts
+index 12ddcf1d509e1c9539f2281f04e674f91c49f243..69125a2170a299dd53b419d9792afe40787b9adb 100644
+--- a/e2e/lib/index.ts
++++ b/e2e/lib/index.ts
+@@ -102,6 +102,17 @@ export type ModelRequest = {
+ /** The sandbox that ran a turn, and how the control plane obtained it. */
+ export type Sandbox = { id: string; harness: string; source: string }
+ 
++export async function sandboxForExecution(key: string, executionId: string): Promise<Sandbox> {
++  const [sandbox]: Sandbox[] = await db`
++    select payload->>'sandbox_id' as id, payload->>'harness_type' as harness,
++      payload->>'sandbox_ready_source' as source
++    from session_events
++    where thread_key = ${key} and execution_id = ${executionId} and event_type = 'session.sandbox_ready'
++    order by event_id desc limit 1`
++  if (!sandbox) throw new Error(`execution ${executionId} of ${key} recorded no ready sandbox`)
++  return sandbox
++}
++
+ export type Turn = {
+   /** Text of the turn's one Slack reply. */
+   reply: string
+@@ -320,7 +331,7 @@ function operatorApi(baseUrl: string, key: string) {
+ export const api = {
+   ...operatorApi(apiUrl, apiKey),
+   /** Pauses the thread's sandbox now, as its idle timeout would; returns whether it paused. */
+-  async pause(thread: Thread): Promise<boolean> {
++  async pause(thread: Pick<Thread, 'key'>): Promise<boolean> {
+     const result = await api.ok('POST', `/api/session/${encodeURIComponent(thread.key)}/pause`)
+     return result.paused
+   }
+@@ -376,6 +387,15 @@ export const cluster = {
+     await Bun.write(`${logDir}/${component}-before-restart-${Date.now()}.log`, logs)
+     await kubectl({}, 'rollout', 'restart', `deploy/${release}-centaur-${component}`)
+     await kubectl({}, 'rollout', 'status', `deploy/${release}-centaur-${component}`, '--timeout=180s')
++    if (component === 'api-rs') {
++      // Rollout readiness is measured inside the cluster. Wait for the
++      // NodePort the suite uses before issuing a non-repeatable workflow POST.
++      await eventually('the restarted API NodePort', turnTimeoutMs, async () => {
++        const response = await fetch(`${apiUrl}/readyz`).catch(() => undefined)
++        await response?.body?.cancel()
++        return response?.ok ? true : undefined
++      })
++    }
+   },
+   /** What a sandbox's iron-proxy reports applying from proxy-sync, from its management API. */
+   async proxyStatus(sandboxId: string): Promise<{ config_hash: string; principal_id: string; last_sync_at: string }> {
+@@ -1018,13 +1038,7 @@ export class Thread {
+     if (replies.length !== 1) {
+       throw new Error(`turn ${index + 1} of ${this.key} produced ${replies.length} replies: ${JSON.stringify(replies)}`)
+     }
+-    const [sandbox]: Sandbox[] = await db`
+-      select payload->>'sandbox_id' as id, payload->>'harness_type' as harness,
+-        payload->>'sandbox_ready_source' as source
+-      from session_events
+-      where execution_id = ${execution.execution_id} and event_type = 'session.sandbox_ready'
+-      order by event_id desc limit 1`
+-    if (!sandbox) throw new Error(`turn ${index + 1} of ${this.key} recorded no ready sandbox; ${seen}`)
++    const sandbox = await sandboxForExecution(this.key, execution.execution_id)
+     const token = this.scripts[index]
+     return {
+       reply: replies[0]!.text ?? '',
+diff --git a/e2e/lib/workflows.ts b/e2e/lib/workflows.ts
+index 7a58335b9675e9011f31db4035f1e4c9f00cea91..7cee8c476244b3450b7abd901f8ab189885bbb35 100644
+--- a/e2e/lib/workflows.ts
++++ b/e2e/lib/workflows.ts
+@@ -1,5 +1,6 @@
+ import { randomUUID } from 'node:crypto'
+-import { api, eventually, workflows } from './index'
++import { afterAll, beforeAll } from 'bun:test'
++import { api, eventually, model, sandboxForExecution, workflows, type Execution, type Script } from './index'
+ 
+ const DISCOVERY_TIMEOUT_MS = 60_000
+ // Each run, and each resumption after a durable wait, starts a sandbox.
+@@ -41,3 +42,49 @@ export async function waitForRun(runId: string, status: string, timeoutMs = RUN_
+ }
+ 
+ export const uniqueName = (kind: string) => `e2e_${kind}_${randomUUID().replaceAll('-', '')}`
++
++type AgentOptions = { model?: string; provider?: string; reasoning?: string }
++type AgentResult = Pick<Execution, 'execution_id' | 'status'> & { thread_key: string; result_text: string }
++
++/** Runs the CLI adapter only through a real workflow. Each test chooses a
++ * fresh session key, so two jobs can exercise pause, resume or reattachment
++ * on the same session without relying on interactive CLI access. */
++export function agentWorkflow(kind: string) {
++  const name = uniqueName(kind)
++  beforeAll(() => addWorkflow(name, `
++WORKFLOW_NAME = "${name}"
++SCHEDULE = {"schedule_id": WORKFLOW_NAME, "interval_seconds": 3600, "enabled": False, "input": {}}
++
++
++async def handler(params, ctx):
++    return await ctx.agent_turn(
++        params["prompt"], thread_key=params["key"], model=params.get("model"),
++        provider=params.get("provider"), reasoning=params.get("reasoning"),
++    )
++`), RUN_TIMEOUT_MS)
++  afterAll(() => workflows.uninstall(name), RUN_TIMEOUT_MS)
++
++  return () => {
++    const key = `workflow:${randomUUID()}:agent`
++    async function start(script: Script, options: AgentOptions = {}) {
++      await model.register(script)
++      const run = await startRun(name, { ...options, key, prompt: `Perform the scripted check. ${script.token}` })
++      return run.run_id as string
++    }
++    return {
++      key,
++      start,
++      async turn(script: Script, options?: AgentOptions) {
++        const run = await waitForRun(await start(script, options), 'completed')
++        const result: AgentResult = run.result.output
++        if (result.thread_key !== key) throw new Error(`agent turn returned another session: ${result.thread_key}`)
++        return {
++          reply: result.result_text,
++          execution: result,
++          sandbox: await sandboxForExecution(key, result.execution_id),
++          request: (await model.requests(script))[0]
++        }
++      }
++    }
++  }
++}
+diff --git a/e2e/stack.sh b/e2e/stack.sh
+index 8c6a81ba2a243a5f2b72f1311a3b91b2dd5e1c84..959ac4dbf2598130a5cc7174ca98a532d3fae578 100755
+--- a/e2e/stack.sh
++++ b/e2e/stack.sh
+@@ -365,6 +365,10 @@ run_tests() {
+   # The private key the SSH gateway authorizes, for tests to store and grant.
+   E2E_SSH_PRIVATE_KEY="$(kubectl -n "$SSH_NAMESPACE" get secret ssh-gateway-key -o jsonpath='{.data.id_ed25519}' | base64 -d)"
+   export E2E_SSH_PRIVATE_KEY
++  # Supply the actual chart-rendered model catalog to the custom provider test.
++  CODEX_CUSTOM_PROVIDERS="$(kubectl -n "$NAMESPACE" get "deploy/${RELEASE}-centaur-slackbotv2" \
++    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CODEX_CUSTOM_PROVIDERS")].value}')"
++  export CODEX_CUSTOM_PROVIDERS
+   # Expect the credentials of the auth mode the stack runs in.
+   E2E_AUTH_MODE="$(kubectl -n "$NAMESPACE" get "deploy/${RELEASE}-centaur-api-rs" \
+     -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CODEX_AUTH_MODE")].value}')"
+diff --git a/e2e/tests/brain.test.ts b/e2e/tests/brain.test.ts
+index 027719462146bdf95f997c930ec1a56b5df3dd7e..c18e88f2582ec906185dc9e84e1f3288d8fc553d 100644
+--- a/e2e/tests/brain.test.ts
++++ b/e2e/tests/brain.test.ts
+@@ -3,23 +3,19 @@
+ // reaches Slack, the turn's completion and first-token latency come from the
+ // session event stream api-rs proxies from the brain, and nothing is recorded
+ // in session_executions or session.sandbox_ready, so no Kubernetes Sandbox
+-// exists for the thread. The timing scenarios report time to first token for
+-// nanocode next to a sandboxed harness, without asserting a threshold. A
+-// nanocode turn's Code Mode cell runs in the shared executor, and its
++// exists for the thread. The workflow tests report sandbox latency separately.
++// A nanocode turn's Code Mode cell runs in the shared executor, and its
+ // requests go through the shared tenancy iron-proxy with the channel
+ // principal's credentials; none of it needs a sandbox.
+ import { expect, test } from 'bun:test'
+ import {
+   CHANNEL,
+   db,
+-  eventually,
+   ironControl,
+   model,
+   releaseSandboxesAfterAll,
+   slack,
+-  turnTimeoutMs,
+-  type Execution,
+-  type Thread
++  turnTimeoutMs
+ } from '../lib'
+ 
+ releaseSandboxesAfterAll()
+@@ -77,42 +73,14 @@ test.concurrent('nanocode runs Code Mode cells on the executor as the channel pr
+   expect(await thread.sandboxes()).toEqual([])
+ }, turnTimeoutMs)
+ 
+-/**
+- * Time from execution start to first token for a sandboxed harness, from the
+- * `latency_ms` api-rs stamped in the durable session.first_token row.
+- */
+-async function sandboxFirstTokenMs(executionId: string): Promise<number> {
+-  const timing = await eventually(`the first-token marker of execution ${executionId}`, turnTimeoutMs, async () => {
+-    const [row] = await db`
+-      select (payload->>'latency_ms')::int as "latencyMs"
+-      from session_events
+-      where execution_id = ${executionId} and event_type = 'session.first_token'`
+-    return row ?? undefined
+-  })
+-  return timing.latencyMs as number
+-}
+-
+-/** The next turn of a thread, with its time to first token, whichever harness ran it. */
+-async function nextTimedTurn(thread: Thread, harness: string): Promise<{ execution: Execution; firstTokenMs: number }> {
+-  if (harness === 'nanocode') return thread.nextBrainTurn()
+-  const turn = await thread.nextTurn()
+-  return { execution: turn.execution, firstTokenMs: await sandboxFirstTokenMs(turn.execution.execution_id) }
+-}
+-
+-// Time to first token per harness, on the same stack and scripted model: the
+-// first turn of a thread (a sandboxed harness boots its sandbox; this stack
+-// runs without a warm pool) and a second turn in that thread. Reported, not
+-// asserted.
+-for (const harness of ['codex', 'nanocode']) {
+-  test.concurrent(`${harness} reports its time to first token`, async () => {
+-    const thread = await slack.mention(`--${harness} Say hello.`, model.says('First.'))
+-    const first = await nextTimedTurn(thread, harness)
+-    await thread.mention('Again.', model.says('Second.'))
+-    const second = await nextTimedTurn(thread, harness)
+-
+-    expect(first.execution.status).toBe('completed')
+-    expect(second.execution.status).toBe('completed')
+-    console.log(`time to first token: ${harness} first turn ${first.firstTokenMs}ms, second turn ${second.firstTokenMs}ms`)
+-    expect(first.firstTokenMs).toBeGreaterThanOrEqual(0)
+-  }, turnTimeoutMs * 2)
+-}
++test.concurrent('nanocode reports its time to first token', async () => {
++  const thread = await slack.mention('Say hello.', model.says('First.'))
++  const first = await thread.nextBrainTurn()
++  await thread.mention('Again.', model.says('Second.'))
++  const second = await thread.nextBrainTurn()
++  for (const turn of [first, second]) {
++    expect(turn.execution.status).toBe('completed')
++    expect(turn.firstTokenMs).toBeGreaterThanOrEqual(0)
++  }
++  console.log(`time to first token: nanocode first turn ${first.firstTokenMs}ms, second turn ${second.firstTokenMs}ms`)
++}, turnTimeoutMs * 2)
+diff --git a/e2e/tests/credentials.test.ts b/e2e/tests/credentials.test.ts
+index 57fd7ad4c2d2eea59b3ea82ebca70631c5bab565..257779672ab9da36b84e38aa851b826e4fd5dfd7 100644
+--- a/e2e/tests/credentials.test.ts
++++ b/e2e/tests/credentials.test.ts
+@@ -11,13 +11,12 @@ import {
+   ironControl,
+   model,
+   releaseSandboxesAfterAll,
+-  slack,
+-  turnTimeoutMs,
+-  type Script,
+-  type Thread
++  turnTimeoutMs
+ } from '../lib'
++import { agentWorkflow } from '../lib/workflows'
+ 
+ releaseSandboxesAfterAll()
++const newAgent = agentWorkflow('credential')
+ 
+ const consoleApi = ironControl.api
+ // The model server serves the echo path on the provider hosts.
+@@ -25,7 +24,7 @@ const ECHO_HOST = 'api.openai.com'
+ // Marks the secrets this file creates, so they can be found and removed.
+ const LABELS = { e2e: 'credential-swap' }
+ 
+-// A failed run must not leave its grant on the channel principal.
++// A failed run must not leave its grant on the workflow session.
+ async function removeSwappedSecrets(): Promise<void> {
+   const { data } = await consoleApi.ok('GET', '/api/v1/static_secrets?labels[e2e]=credential-swap&limit=200')
+   for (const secret of data) await consoleApi.ok('DELETE', `/api/v1/static_secrets/${secret.id}`)
+@@ -48,32 +47,25 @@ async function waitForSyncsAfterChange(sandboxId: string): Promise<void> {
+ test('granted, rotated, and revoked credentials reach a running sandbox', async () => {
+   await removeSwappedSecrets()
+ 
+-  /** Runs a turn whose model curls the echo path; returns the credential it carried. */
+-  const echoedCredential = async (send: (script: Script) => Promise<Thread>): Promise<string | undefined> => {
++  const thread = newAgent()
++  const echoedCredential = async () => {
+     const match = randomUUID().slice(0, 8)
+     const script = model.runs(`curl -fsS https://${ECHO_HOST}/_e2e/echo/${match}`, 'Checked.')
+-    const turn = await (await send(script)).nextTurn()
++    const turn = await thread.turn(script)
+     expect(turn.reply).toBe('Checked.')
+     const echoes = await model.echoes(match)
+     expect(echoes).toHaveLength(1)
+-    return echoes[0]
++    return { credential: echoes[0], sandbox: turn.sandbox }
+   }
+ 
+-  let thread: Thread | undefined
+-  expect(await echoedCredential(async script => {
+-    thread = await slack.mention('--codex Check the credential.', script)
+-    return thread
+-  })).toBeUndefined()
+-  const [sandbox] = await thread!.sandboxes()
++  const { credential, sandbox } = await echoedCredential()
++  expect(credential).toBeUndefined()
+   const credentialAfter = async (change: () => Promise<unknown>): Promise<string | undefined> => {
+     await change()
+-    await waitForSyncsAfterChange(sandbox!.id)
+-    const credential = await echoedCredential(async script => {
+-      await thread!.mention('Check it again.', script)
+-      return thread!
+-    })
+-    expect((await thread!.sandboxes()).map(({ id }) => id)).toEqual([sandbox!.id])
+-    return credential
++    await waitForSyncsAfterChange(sandbox.id)
++    const after = await echoedCredential()
++    expect(after.sandbox.id).toBe(sandbox.id)
++    return after.credential
+   }
+ 
+   const foreignId = `e2e-credential-swap-${randomUUID().slice(0, 8)}`
+@@ -86,7 +78,7 @@ test('granted, rotated, and revoked credentials reach a running sandbox', async
+         rules: [{ host: ECHO_HOST, paths: ['/_e2e/echo/*'] }]
+       }
+     })
+-  const { principal } = await ironControl.proxy(sandbox!.id)
++  const { principal } = await ironControl.proxy(sandbox.id)
+   const { data: principalRecord } = await consoleApi.ok(
+     'GET',
+     `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`
+diff --git a/e2e/tests/custom-provider.test.ts b/e2e/tests/custom-provider.test.ts
+index bf909ae282177b16ebefea00f3458aa283ec6126..2a685dbde88c5f1b17daac1803cf7a3833858eb1 100644
+--- a/e2e/tests/custom-provider.test.ts
++++ b/e2e/tests/custom-provider.test.ts
+@@ -1,14 +1,24 @@
+ import { expect, test } from 'bun:test'
+-import { executionOutput, model, providerCredentials, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
++import { api, db, eventually, executionOutput, model, providerCredentials, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
++import { agentWorkflow, waitForRun } from '../lib/workflows'
++import { configuredModelReasoning, findConfiguredModel } from '../../services/slackbotv2/src/model-catalog'
+ 
+ releaseSandboxesAfterAll()
++const newAgent = agentWorkflow('custom')
++// The model catalog resolves aliases. The workflow API forwards an
++// already-selected effort verbatim, without parsing chat flags.
++function fixture(model: string, requested?: string) {
++  const configured = findConfiguredModel(model, 'fixture')
++  if (!configured) throw new Error(`missing model ${model} in the chart's provider catalog`)
++  return { provider: configured.provider, model: configured.id, reasoning: configuredModelReasoning(configured, requested) }
++}
+ 
+ const credential = 'Bearer e2e-custom-provider-test-key'
+ 
+ test('a custom model runs natively with scoped credentials, effective reasoning, tools, and history', async () => {
+   const first = model.says('Native custom provider answer.')
+-  const thread = await slack.mention('--provider fixture -rsn medium Say hello.', first)
+-  const initial = await thread.nextTurn()
++  const thread = newAgent()
++  const initial = await thread.turn(first, fixture('fixture', 'medium'))
+   expect(initial.reply).toBe(first.text)
+   expect(initial.execution.status).toBe('completed')
+   expect(initial.sandbox.harness).toBe('codex')
+@@ -18,11 +28,9 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
+   expect(initial.request?.effort).toBe('high')
+   const events = await executionOutput(initial.execution.execution_id)
+   expect(events.find(event => event.method === 'thread/tokenUsage/updated')?.params.tokenUsage.modelContextWindow).toBe(62259)
+-  expect(initial.context).toBe('Fixture Reasoner · Fixture Provider · Codex · High')
+ 
+   const followup = model.says('The native session continues.')
+-  await thread.mention('Continue.', followup)
+-  const continued = await thread.nextTurn()
++  const continued = await thread.turn(followup, fixture('fixture-reasoner'))
+   expect(continued.reply).toBe(followup.text)
+   expect(continued.sandbox.id).toBe(initial.sandbox.id)
+   expect(continued.request?.assistantTurns).toContain(first.text)
+@@ -31,16 +39,14 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
+   expect(continued.request?.credential).toBe(credential)
+ 
+   const maximum = model.says('Maximum effort applied.')
+-  await thread.mention('-rsn xhigh Solve this carefully.', maximum)
+-  const maximal = await thread.nextTurn()
++  const maximal = await thread.turn(maximum, fixture('fixture-reasoner', 'xhigh'))
+   expect(maximal.reply).toBe(maximum.text)
+   expect(maximal.request?.effort).toBe('max')
+   expect(maximal.request?.credential).toBe(credential)
+ 
+   const marker = `native-tools-${Date.now()}`
+   const tool = model.runs(`curl -fsS https://custom-provider.test/_e2e/echo/${marker}`, 'Native tools completed.')
+-  await thread.mention('--model fixture-fast Run the requested check.', tool)
+-  const checked = await thread.nextTurn()
++  const checked = await thread.turn(tool, fixture('fixture-fast'))
+   expect(checked.reply).toBe(tool.text)
+   expect(checked.execution.status).toBe('completed')
+   expect(checked.sandbox.id).toBe(initial.sandbox.id)
+@@ -52,8 +58,7 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
+   expect(requests.every(request => request.host === 'custom-provider.test' && request.credential === credential)).toBe(true)
+ 
+   const switched = model.says('Back on the original provider.')
+-  await thread.mention('--provider openai --model gpt-6.1-terra Continue.', switched)
+-  const back = await thread.nextTurn()
++  const back = await thread.turn(switched, { provider: 'openai', model: 'gpt-6.1-terra' })
+   expect(back.reply).toBe(switched.text)
+   expect(back.sandbox.id).toBe(initial.sandbox.id)
+   expect(back.request?.host).toBe('api.openai.com')
+@@ -62,21 +67,35 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
+   expect(back.request?.assistantTurns).toContain(tool.text)
+ }, 5 * turnTimeoutMs)
+ 
+-
+ test('a cancelled custom model turn accepts a native follow-up', async () => {
+   const slow = model.says('This answer should be cancelled.', { delayMs: 60_000 })
+-  const thread = await slack.mention('--provider fixture Start a slow task.', slow)
+-  await thread.inFlight()
+-  await thread.interject('stop')
+-  const cancelled = await thread.nextCancelledExecution()
+-  expect(cancelled.status).toBe('cancelled')
++  const thread = newAgent()
++  const runId = await thread.start(slow, fixture('fixture'))
++  await eventually('the slow provider request', turnTimeoutMs, async () =>
++    (await model.requests(slow)).length > 0 ? true : undefined)
++  const interrupted = await api.ok('POST', `/api/session/${encodeURIComponent(thread.key)}/interrupt`, {})
++  expect(interrupted.interrupted).toBe(true)
++  // An interrupted agent turn fails its enclosing workflow.
++  await waitForRun(runId, 'failed')
++  const [cancelled] = await db`
++    select status from session_executions where thread_key = ${thread.key} and execution_id = ${interrupted.execution_id}`
++  expect(cancelled?.status).toBe('cancelled')
+ 
+   const answer = model.says('Recovered after cancellation.')
+-  await thread.mention('Start again.', answer)
+-  const recovered = await thread.nextTurn()
++  const recovered = await thread.turn(answer, fixture('fixture'))
+   expect(recovered.reply).toBe(answer.text)
+   expect(recovered.execution.status).toBe('completed')
+   expect(recovered.request?.model).toBe('fixture-reasoner')
+   expect(recovered.request?.host).toBe('custom-provider.test')
+   expect(recovered.request?.credential).toBe(credential)
+ }, 2 * turnTimeoutMs)
++
++test('Slack cannot select a workflow-only provider or advertise it in the reply', async () => {
++  const script = model.says('This must never reach the provider.')
++  const thread = await slack.mention('--provider fixture -rsn medium Say hello.', script)
++  const refusal = await eventually('the selection notice', turnTimeoutMs, async () => (await thread.botReplies())[0])
++  expect(refusal.text).toContain('Start a new thread')
++  expect(JSON.stringify(refusal.blocks ?? [])).not.toContain('Fixture Reasoner')
++  expect(await model.requests(script)).toHaveLength(0)
++  expect(await db`select 1 from sessions where thread_key = ${thread.key}`).toHaveLength(0)
++}, turnTimeoutMs)
+diff --git a/e2e/tests/harnesses.test.ts b/e2e/tests/harnesses.test.ts
+index bb2c525b7822997f857fac52fd4dd1d93c2cb784..6d9450a1f6c7c52b9e278d33b89c49f33df2474d 100644
+--- a/e2e/tests/harnesses.test.ts
++++ b/e2e/tests/harnesses.test.ts
+@@ -2,7 +2,7 @@
+ // provider through its proxy, including the workspace for subscriptions.
+ import { afterAll, beforeAll, expect, test } from 'bun:test'
+ import {
+-  authMode, chatgptAccountId, db, model, providerCredentials, releaseSandboxesAfterAll, turnTimeoutMs, workflows
++  authMode, chatgptAccountId, db, eventually, model, providerCredentials, releaseSandboxesAfterAll, turnTimeoutMs, workflows
+ } from '../lib'
+ import { addWorkflow, startRun, uniqueName, waitForRun } from '../lib/workflows'
+ 
+@@ -22,6 +22,21 @@ async def handler(params, ctx):
+ 
+ afterAll(() => workflows.uninstall(name), turnTimeoutMs)
+ 
++/**
++ * Time from execution start to first token for a sandboxed harness, from the
++ * `latency_ms` api-rs stamped in the durable session.first_token row.
++ */
++async function sandboxFirstTokenMs(executionId: string): Promise<number> {
++  const timing = await eventually(`the first-token marker of execution ${executionId}`, turnTimeoutMs, async () => {
++    const [row] = await db`
++      select (payload->>'latency_ms')::int as "latencyMs"
++      from session_events
++      where execution_id = ${executionId} and event_type = 'session.first_token'`
++    return row ?? undefined
++  })
++  return timing.latencyMs as number
++}
++
+ // Pi and OMP support API keys only.
+ const harnesses = authMode === 'access_token' ? ['codex', 'claudecode'] : ['codex', 'claudecode', 'pi', 'omp']
+ 
+@@ -46,6 +61,11 @@ for (const harness of harnesses) {
+       expect(request!.account).toBe(request!.provider === 'openai' ? chatgptAccountId : undefined)
+       if (index) expect(request!.assistantTurns).toContain(answers[0]!.text)
+     }
++    if (harness === 'codex') {
++      const times = await Promise.all(turns.map((turn: { execution_id: string }) => sandboxFirstTokenMs(turn.execution_id)))
++      for (const latency of times) expect(latency).toBeGreaterThanOrEqual(0)
++      console.log(`time to first token: codex first turn ${times[0]}ms, second turn ${times[1]}ms`)
++    }
+     const ready = await db`
+       select distinct payload->>'sandbox_id' as id, payload->>'harness_type' as harness
+       from session_events where thread_key = ${turns[0].thread_key} and event_type = 'session.sandbox_ready'`
+diff --git a/e2e/tests/lifecycle.test.ts b/e2e/tests/lifecycle.test.ts
+index b36b676ba35eda67c26f027000fbef80febe642d..e307c9ee074be81990ffd0c246a1818cad864f3f 100644
+--- a/e2e/tests/lifecycle.test.ts
++++ b/e2e/tests/lifecycle.test.ts
+@@ -1,17 +1,19 @@
+-// Sandbox lifecycle through real Kubernetes, seen from a Slack thread: pause
++// Sandbox lifecycle through real Kubernetes. Workflow jobs exercise pause
+ // and resume, a sandbox killed between turns, an api-rs restart, a slackbotv2
+-// restart mid-turn, and cleanup after a harness switch. These disrupt shared
++// restart mid-turn, and cleanup after releasing an idle session. These disrupt shared
+ // components, so they run one at a time rather than alongside other scenarios.
+ import { expect, test } from 'bun:test'
+ import { api, cluster, eventually, model, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
++import { agentWorkflow } from '../lib/workflows'
+ 
+ releaseSandboxesAfterAll()
++const newAgent = agentWorkflow('lifecycle')
+ 
+ test('a paused thread resumes in the same sandbox on its next turn', async () => {
+   const first = model.says('First answer.')
+   const second = model.says('Second answer.')
+-  const thread = await slack.mention('--codex Start the thread.', first)
+-  const before = await thread.nextTurn()
++  const thread = newAgent()
++  const before = await thread.turn(first)
+ 
+   expect(await api.pause(thread)).toBe(true)
+   // Sandbox pods exit on SIGTERM, so a pause frees the pod within seconds.
+@@ -21,8 +23,7 @@ test('a paused thread resumes in the same sandbox on its next turn', async () =>
+       : true
+   )
+ 
+-  await thread.mention('Follow up.', second)
+-  const after = await thread.nextTurn()
++  const after = await thread.turn(second)
+   expect(after.reply).toBe(second.text)
+   expect(after.sandbox).toEqual({ ...before.sandbox, source: 'resumed' })
+ }, 3 * turnTimeoutMs)
+@@ -30,24 +31,22 @@ test('a paused thread resumes in the same sandbox on its next turn', async () =>
+ test('a thread is answered after its sandbox pod is killed', async () => {
+   const first = model.says('First answer.')
+   const second = model.says('Second answer.')
+-  const thread = await slack.mention('--codex Start the thread.', first)
+-  const before = await thread.nextTurn()
++  const thread = newAgent()
++  const before = await thread.turn(first)
+ 
+   await cluster.killSandbox(before.sandbox.id)
+-  await thread.mention('Follow up.', second)
+-  const after = await thread.nextTurn()
++  const after = await thread.turn(second)
+   expect(after.reply).toBe(second.text)
+ }, 3 * turnTimeoutMs)
+ 
+ test('a thread carries on in the same sandbox after an api-rs restart', async () => {
+   const first = model.says('First answer.')
+   const second = model.says('Second answer.')
+-  const thread = await slack.mention('--codex Start the thread.', first)
+-  const before = await thread.nextTurn()
++  const thread = newAgent()
++  const before = await thread.turn(first)
+ 
+   await cluster.restart('api-rs')
+-  await thread.mention('Follow up.', second)
+-  const after = await thread.nextTurn()
++  const after = await thread.turn(second)
+   expect(after.reply).toBe(second.text)
+   expect(after.sandbox.id).toBe(before.sandbox.id)
+   expect(after.request?.assistantTurns).toContain(first.text)
+@@ -55,19 +54,19 @@ test('a thread carries on in the same sandbox after an api-rs restart', async ()
+ 
+ test('a turn answers once after slackbotv2 restarts during it', async () => {
+   const answer = model.says('Answered across the restart.', { delayMs: 20_000 })
+-  const thread = await slack.mention('--codex Start a slow answer.', answer)
++  const thread = await slack.mention('Start a slow answer.', answer)
+   await thread.inFlight()
+ 
+   await cluster.restart('slackbotv2')
+-  const turn = await thread.nextTurn()
++  const turn = await thread.nextBrainTurn()
+   expect(turn.reply).toBe(answer.text)
+ }, 3 * turnTimeoutMs)
+ 
+-test('a harness switch removes the old sandbox and its proxy', async () => {
++test('a rejected switch keeps the workflow sandbox until an explicit release', async () => {
+   const first = model.says('First answer.')
+   const second = model.says('Second answer.')
+-  const thread = await slack.mention('--codex Start the thread.', first)
+-  const before = await thread.nextTurn()
++  const thread = newAgent()
++  const before = await thread.turn(first)
+   // Guard against a vacuous pass: the lookup must see what the sandbox owns.
+   const owned = await cluster.sandboxResources(before.sandbox.id)
+   expect(owned).toContain(`pod/${before.sandbox.id}`)
+@@ -75,8 +74,15 @@ test('a harness switch removes the old sandbox and its proxy', async () => {
+   expect(owned).toContain(`service/${before.sandbox.id}-proxy`)
+   expect(owned.filter(name => name.startsWith('networkpolicy'))).toHaveLength(3)
+ 
+-  await thread.mention('--claude Switch.', second)
+-  const after = await thread.nextTurn()
++  const path = `/api/session/${encodeURIComponent(thread.key)}`
++  const rejected = await api.request('POST', path, { harness_type: 'nanocode', on_harness_conflict: 'restart' })
++  expect(rejected.status).toBe(409)
++  expect(rejected.body).toMatchObject({
++    code: 'harness_conflict', existing_harness: 'codex', requested_harness: 'nanocode'
++  })
++  expect(await cluster.sandboxResources(before.sandbox.id)).toEqual(expect.arrayContaining(owned))
++  expect(await api.ok('DELETE', `${path}/sandbox`)).toMatchObject({ released: true, sandbox_id: before.sandbox.id })
++  const after = await thread.turn(second)
+   expect(after.reply).toBe(second.text)
+   expect(after.sandbox.id).not.toBe(before.sandbox.id)
+   await eventually('the old sandbox to be cleaned up', 15_000, async () => {
+diff --git a/e2e/tests/ssh.test.ts b/e2e/tests/ssh.test.ts
+index 1d10eaa39fc25f967462300335bcc5045ce64853..756502698a2c2441a4cea94fe329c215e7ce51e2 100644
+--- a/e2e/tests/ssh.test.ts
++++ b/e2e/tests/ssh.test.ts
+@@ -9,9 +9,11 @@
+ // on the shared kind node, and pauses the sandbox when it is done.
+ import { afterAll, beforeAll, expect, test } from 'bun:test'
+ import { randomUUID } from 'node:crypto'
+-import { api, eventually, ironControl, model, releaseSandboxesAfterAll, slack, sshGateway, turnTimeoutMs, type Thread } from '../lib'
++import { api, eventually, ironControl, model, releaseSandboxesAfterAll, sshGateway, turnTimeoutMs } from '../lib'
++import { agentWorkflow } from '../lib/workflows'
+ 
+ releaseSandboxesAfterAll()
++const newAgent = agentWorkflow('ssh')
+ 
+ const consoleApi = ironControl.api
+ // Marks the keys this file creates, so they can be found and removed.
+@@ -42,9 +44,8 @@ async function createKey(): Promise<{ id: string; publicKey: string }> {
+ }
+ 
+ /** Grants the key to the principal of the thread's sandbox proxy; returns the grant id. */
+-async function grantToConversation(thread: Thread, keyId: string): Promise<string> {
+-  const [sandbox] = await thread.sandboxes()
+-  const { principal } = await ironControl.proxy(sandbox!.id)
++async function grantToConversation(sandboxId: string, keyId: string): Promise<string> {
++  const { principal } = await ironControl.proxy(sandboxId)
+   const { data: record } = await consoleApi.ok(
+     'GET',
+     `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`
+@@ -67,12 +68,13 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live
+ 
+   // No key is granted yet, so the proxy refuses the connection.
+   const denied = model.runs(remoteCat, 'Denied.')
+-  const thread = await slack.mention('--codex Read the remote marker.', denied)
+-  expect((await thread.nextTurn()).reply).toBe('Denied.')
++  const thread = newAgent()
++  const first = await thread.turn(denied)
++  expect(first.reply).toBe('Denied.')
+   expect(fields(await model.commandOutput(denied)).exit).toBe(REFUSED)
+ 
+   const key = await createKey()
+-  let grantId = await grantToConversation(thread, key.id)
++  let grantId = await grantToConversation(first.sandbox.id, key.id)
+ 
+   // Authorization is checked per connection, so the grant applies at once.
+   const granted = model.runs(
+@@ -90,8 +92,9 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live
+     ].join('\n'),
+     'Connected.'
+   )
+-  await thread.mention('Read it again.', granted)
+-  expect((await thread.nextTurn()).reply).toBe('Connected.')
++  const grantedTurn = await thread.turn(granted)
++  expect(grantedTurn.sandbox.id).toBe(first.sandbox.id)
++  expect(grantedTurn.reply).toBe('Connected.')
+   const output = fields(await model.commandOutput(granted))
+   expect(output).toMatchObject({
+     who: 'dev',
+@@ -110,12 +113,13 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live
+ 
+   await consoleApi.ok('DELETE', `/api/v1/grants/${grantId}`)
+   const revoked = model.runs(remoteCat, 'Denied again.')
+-  await thread.mention('Read it once more.', revoked)
+-  expect((await thread.nextTurn()).reply).toBe('Denied again.')
++  const revokedTurn = await thread.turn(revoked)
++  expect(revokedTurn.sandbox.id).toBe(first.sandbox.id)
++  expect(revokedTurn.reply).toBe('Denied again.')
+   expect(fields(await model.commandOutput(revoked)).exit).toBe(REFUSED)
+ 
+   // A live connection ends once its grant is revoked.
+-  grantId = await grantToConversation(thread, key.id)
++  grantId = await grantToConversation(first.sandbox.id, key.id)
+   // A detached connection outlives the turn. Its remote loop records its pid,
+   // then writes until the connection closes and the write fails.
+   const pidFile = `/workspace/live-${randomUUID().slice(0, 8)}.pid`
+@@ -124,8 +128,9 @@ test('a granted SSH key reaches allowed destinations until revoked, ending live
+     `setsid nohup remote-ssh exec --url ${sshGateway.url} -- sh -c '${loop}' > /dev/null 2>&1 < /dev/null &`,
+     'Connected.'
+   )
+-  await thread.mention('Open a connection.', connect)
+-  expect((await thread.nextTurn()).reply).toBe('Connected.')
++  const connectTurn = await thread.turn(connect)
++  expect(connectTurn.sandbox.id).toBe(first.sandbox.id)
++  expect(connectTurn.reply).toBe('Connected.')
+ 
+   const alive = async () => (await sshGateway.exec(`kill -0 "$(cat ${pidFile})" 2>/dev/null && echo alive || echo gone`)) === 'alive'
+   await eventually('the remote loop to start', 60_000, async () => ((await alive()) ? true : undefined))
+diff --git a/e2e/tests/tools.test.ts b/e2e/tests/tools.test.ts
+index 73c960bacdc8bc6a1c7bc5d90235f8b25c8414f7..e98be45034050414ee909687a760a7b56da0caf2 100644
+--- a/e2e/tests/tools.test.ts
++++ b/e2e/tests/tools.test.ts
+@@ -14,8 +14,10 @@
+ import { expect, test } from 'bun:test'
+ import { randomUUID } from 'node:crypto'
+ import { api, CHANNEL, model, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
++import { agentWorkflow } from '../lib/workflows'
+ 
+ releaseSandboxesAfterAll()
++const newAgent = agentWorkflow('tools')
+ 
+ /** `name=value` lines a command printed, keyed by name. */
+ function fields(output: string): Record<string, string> {
+@@ -48,8 +50,8 @@ test('allowlisted tools mount as CLIs the harness can call, and others do not',
+     ].join('\n'),
+     'Tools checked.'
+   )
+-  const thread = await slack.mention('--codex Check the mounted tools.', script)
+-  const turn = await thread.nextTurn()
++  const thread = newAgent()
++  const turn = await thread.turn(script)
+   expect(turn.reply).toBe('Tools checked.')
+   expect(turn.execution.status).toBe('completed')
+ 
+@@ -101,8 +103,9 @@ test('Code Mode connectors are found and called from the sandbox under the tool
+     ].join('\n'),
+     'Connectors checked.'
+   )
+-  const thread = await slack.mention(`--codex Check the connectors. ${marker}`, script)
+-  const turn = await thread.nextTurn()
++  await slack.post(`Check the connectors. ${marker}`)
++  const thread = newAgent()
++  const turn = await thread.turn(script)
+   expect(turn.reply).toBe('Connectors checked.')
+   expect(turn.execution.status).toBe('completed')
+ 
+@@ -117,7 +120,7 @@ test('Code Mode connectors are found and called from the sandbox under the tool
+     declares_history: expect.stringMatching(/^[1-9]/),
+     exec_exit: '0'
+   })
+-  // The connector read the thread's own message back through Centaur's Slack
++  // The connector read the marker back through Centaur's Slack
+   // API, and saw the session's calling context.
+   expect(JSON.parse(output.cell!)).toEqual({ seen: true, thread: thread.key })
+ 

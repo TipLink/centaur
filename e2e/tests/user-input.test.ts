@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { api, eventually, model, slack, turnTimeoutMs, USER, USER_B } from '../lib'
 
-for (const harness of ['codex', 'claudecode']) {
-  test(`${harness} asks two native questions and continues the same execution`, async () => {
+for (const [provider, selection] of [['openai', '--nanocode'], ['anthropic', '--sonnet']] as const) {
+  test(`${provider} asks two native questions and continues the same execution`, async () => {
     const script = model.asks([
       { id: 'project', header: 'Project', question: 'Which project should own this work?', options: [
         { label: 'API reliability', description: 'Improve the API service.' },
@@ -12,8 +12,7 @@ for (const harness of ['codex', 'claudecode']) {
         { label: 'Improve retries', description: 'Focus on request retry behavior.' },
         { label: 'Improve monitoring', description: 'Focus on service visibility.' }
       ] }
-    ], `The ${harness} task continued with the supplied answers.`)
-    const selection = harness === 'claudecode' ? '--sonnet' : '--codex'
+    ], `The ${provider} task continued with the supplied answers.`)
     const thread = await slack.mention(`${selection} Ask the scoped questions, then continue.`, script)
     const path = `/api/session/${encodeURIComponent(thread.key)}/user-input`
     const request = await eventually('a durable native question request', turnTimeoutMs, async () => {
@@ -48,11 +47,12 @@ for (const harness of ['codex', 'claudecode']) {
 
     expect((await slack.click(thread.channel, card.ts, submit, { stateValues: both })).status).toBe(200)
 
-    const turn = await thread.nextTurn()
+    const turn = await thread.nextBrainTurn()
     expect(turn.execution.status).toBe('completed')
     expect(turn.execution.execution_id).toBe(request.execution_id)
     expect(turn.reply).toBe(script.text)
-    expect(await thread.executions()).toHaveLength(1)
+    expect(turn.executionIds).toEqual([request.execution_id])
+    expect(await thread.executions()).toHaveLength(0)
     expect(await thread.questionCards()).toHaveLength(1)
     const resolved = await api.ok('GET', `${path}/${request.request_id}`)
     expect(resolved.status).toBe('resolved')
@@ -62,8 +62,9 @@ for (const harness of ['codex', 'claudecode']) {
     })
     const providerRequests = await model.requests(script)
     expect(providerRequests).toHaveLength(2)
-    if (harness === 'claudecode') expect(providerRequests[0]!.model).toBe('claude-sonnet-5-5')
-    expect(JSON.stringify(providerRequests[1].body)).toContain('API reliability')
-    expect(JSON.stringify(providerRequests[1].body)).toContain('duplicate work')
+    expect(providerRequests.every(entry => entry.provider === provider)).toBe(true)
+    if (provider === 'anthropic') expect(providerRequests[0]!.model).toBe('claude-sonnet-5-5')
+    expect(JSON.stringify(providerRequests[1]!.body)).toContain('API reliability')
+    expect(JSON.stringify(providerRequests[1]!.body)).toContain('duplicate work')
   }, turnTimeoutMs)
 }

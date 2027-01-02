@@ -1,0 +1,353 @@
+diff --git a/docs/pages/reference/configuration.mdx b/docs/pages/reference/configuration.mdx
+index 7a63e485b5dfa821737a50b5b077d4987d217519..6e726d189688b09b739121ec9271046cd23a3a0f 100644
+--- a/docs/pages/reference/configuration.mdx
++++ b/docs/pages/reference/configuration.mdx
+@@ -163,6 +163,7 @@ per-execution idle timeout; deletion is controlled by sandbox max lifetime.
+ | `SLACKBOTV2_PROACTIVITY_TIMEOUT_MS` | `slackbotv2.proactivity.timeoutMs`. | Classifier deadline; defaults to 2s. A late or failed decision counts as no reply. |
+ | `SLACKBOTV2_DEFAULT_HARNESS` | Ignored. | Slack always uses Nanocode. Older charts also pass the workflow sandbox default here. |
+ | `SLACKBOTV2_ENABLED_HARNESSES` | `nanocode`. | If supplied, the list must include Nanocode. Extra CLI entries cannot enable interactive CLI sessions. A retired harness selection stops before forwarding the message. |
++| `BRAIN_DEFAULT_MODEL`, `BRAIN_DEFAULT_THINKING` | `brain.defaultModel` and `brain.defaultThinking`, with overrides in `slackbotv2.extraEnv`. | Slack uses `luna` and `low` when omitted. It ignores mirrored CLI model, effort and service tier settings. |
+ | `SLACKBOTV2_CHANNEL_DEFAULTS` | `slackbotv2.channelDefaults`. | Per-channel defaults, for example `{"C0ENG":{"harness":"nanocode","model":"opus","reasoning":"high"},"C0TRIAGE":{"reasoning":"low"}}`. A channel assigned to a retired harness is unavailable even with an explicit flag. Model flags override the channel model and persist for the thread. `--opus`, `--sonnet`, `--fable` and `--haiku` work like `--model <alias>` on Nanocode. Brain enforces provider availability. `-rsn` overrides effort for one turn. A persona is chosen when the session is created. Malformed JSON and unrecognized field values are logged and ignored. |
+ 
+ ## Teamsbot
+@@ -250,14 +251,14 @@ Sandbox entrypoint and wrappers:
+ | `GOOGLE_APPLICATION_CREDENTIALS` | Sandbox entrypoint or `sandbox.extraEnv`. | Google ADC path; entrypoint creates a local stub when unset. |
+ | `CODEX_API_KEY`, `CODEX_HOME`, `CODEX_CONTINUE_THREAD_ID` | `sandbox.extraEnv` or runtime resume. | Codex auth/config/resume behavior. |
+ | `CODEX_AUTH_MODE` | `sandbox.codexAuthMode`. | Codex auth flow: `api_key` (default, hits `api.openai.com`) or `access_token` (hits `chatgpt.com` via the brokered ChatGPT login). The chart sets this on api-rs, which propagates it into sandboxes. See [Codex Auth Modes](/deploying-in-production#codex-auth-modes). |
+-| `META_AI_API_KEY` | Secret mounted into api-rs. | Meta AI direct credential for Codex provider `responses` and Slack or Linear `--meta` selection. |
+-| `CODEX_CUSTOM_PROVIDERS` | Chart-rendered from `codex.customProviders`. | JSON provider catalog consumed by api-rs, sandboxes, chat ingresses, and Console. Prefer the chart value over setting this environment variable directly. Each entry supplies `name`, HTTPS `baseUrl`, `apiKeyEnv`, an optional `defaultModel`, and an optional `webSearch` boolean (default `true`; `false` stops Codex from sending its hosted `web_search` tool to that provider); select it with `--provider <id>`. |
++| `META_AI_API_KEY` | Secret mounted into api-rs. | Meta AI direct credential for the Codex `responses` provider. Slack cannot select a CLI provider. |
++| `CODEX_CUSTOM_PROVIDERS` | Chart-rendered from `codex.customProviders`. | JSON provider catalog consumed by api-rs, sandboxes and Console. Prefer the chart value over setting this environment variable directly. Each entry supplies `name`, HTTPS `baseUrl`, `apiKeyEnv`, an optional `defaultModel`, and an optional `webSearch` boolean (default `true`; `false` stops Codex from sending its hosted `web_search` tool to that provider). Slack does not support `--provider <id>`. |
+ | Custom provider `apiKeyEnv` | The configured iron-proxy secret source. | Bearer token for that provider. Sandboxes receive only a same-name placeholder, and replacement is restricted to the provider's `baseUrl` DNS host. |
+ | `CODEX_MODEL_REASONING_SUMMARY` | `sandbox.extraEnv`. | Sets `model_reasoning_summary` in the Codex config (`auto`, `concise`, `detailed`, `none`). Codex >= 0.139 emits no reasoning summaries unless this is set, so renderers show no thinking trace. |
+-| `CODEX_MODEL_REASONING_EFFORT` | `sandbox.extraEnv`. | Overrides the Codex `model_reasoning_effort` (baked into `harness/codex/config.toml`). It is mirrored into Slackbot so the first response footer displays the effective level. One of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; an unknown value is ignored (the config default stands). |
+-| `CLAUDE_MODEL`, `CODEX_MODEL` | `sandbox.extraEnv`. | Harness default models. The chart also mirrors them into slackbotv2 and the Console so their model displays track the deployment. |
+-| `CENTAUR_PI_MODEL` | `sandbox.extraEnv`. | Pi harness default model (`provider/id`). The chart mirrors it into slackbotv2 so the Slack footer names the model. See [Using the Pi Harness](/extend/pi-harness). |
+-| `CENTAUR_OMP_MODEL` | `sandbox.extraEnv`. | OMP harness default model (`provider/modelId`). The chart mirrors it into slackbotv2 so the Slack footer names the model. See [Using the OMP Harness](/extend/omp-harness). |
++| `CODEX_MODEL_REASONING_EFFORT` | `sandbox.extraEnv`. | Overrides the Codex `model_reasoning_effort` (baked into `harness/codex/config.toml`). One of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; an unknown value is ignored (the config default stands). |
++| `CLAUDE_MODEL`, `CODEX_MODEL` | `sandbox.extraEnv`. | Default models for CLI jobs. |
++| `CENTAUR_PI_MODEL` | `sandbox.extraEnv`. | Pi harness default model (`provider/id`). See [Using the Pi Harness](/extend/pi-harness). |
++| `CENTAUR_OMP_MODEL` | `sandbox.extraEnv`. | OMP harness default model (`provider/modelId`). See [Using the OMP Harness](/extend/omp-harness). |
+ | `CLAUDE_CODE_AUTH_MODE` | `sandbox.claudeCodeAuthMode`. | Claude Code auth flow: `api_key` (default, uses `ANTHROPIC_API_KEY`) or `access_token` (Claude.ai Pro or Max via the brokered OAuth login). The chart sets this on api-rs, which propagates it into sandboxes. See [Claude Auth Modes](/deploying-in-production#claude-auth-modes). |
+ | `CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS` | `sandbox.telemetry.captureTranscripts`; defaults to `false`. | Includes user prompts and assistant responses on harness and brain spans. Usage, cost, status, session association, and tool telemetry do not require transcript capture. |
+ | `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` | `sandbox.telemetry.captureToolTraces`; defaults to `false`. | Includes bounded shell commands and workspace-relative working directories on harness tool spans, and bounded tool arguments on Code Mode and brain tool spans, independently of transcript capture. Tool names, executables, and status are exported either way. |
+diff --git a/services/slackbotv2/Dockerfile b/services/slackbotv2/Dockerfile
+index 04105fc11e19d9037b2468028e0291a7d721cba4..7cfb37dbd403c36814318f93f7e93eb716ec2452 100644
+--- a/services/slackbotv2/Dockerfile
++++ b/services/slackbotv2/Dockerfile
+@@ -18,10 +18,7 @@ COPY services/slackbotv2/package.json services/slackbotv2/package.json
+ RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+     pnpm install --filter slackbotv2 --prod --frozen-lockfile
+ 
+-COPY services/slackbotv2/ services/slackbotv2/
+-# Harness config files: response-context.ts imports the baked default models
+-# so Slack response metadata can name the model without a hardcoded copy.
+-COPY harness/ harness/
++COPY services/slackbotv2/src/ services/slackbotv2/src/
+ WORKDIR /repo/services/slackbotv2
+ 
+ EXPOSE 3001
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 1a64d54740f5e354d06f0aebc92441c72ffd2133..e682432a5653ebf9774345237e8ca3fcdaa30a48 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -101,7 +101,6 @@ import {
+   buildProactiveMuteBlock,
+   buildSlackResponseContextBlock,
+   defaultModelForHarness,
+-  defaultServiceTierForHarness,
+   effectiveReasoningForHarness,
+   personaFallbackNotice,
+   PROACTIVE_MUTE_ACTION_ID,
+@@ -3258,11 +3257,7 @@ async function syncThreadMessageToSession(
+           provider,
+           model,
+           notice: fallbackNotice,
+-          reasoning,
+-          serviceTier:
+-            input.options.responseServiceTierEnabled === true && (!provider || provider === 'openai')
+-              ? defaultServiceTierForHarness(harnessType)
+-              : undefined
++          reasoning
+         }
+       },
+       onSessionRestarted: handleSessionRestarted
+diff --git a/services/slackbotv2/src/response-context.ts b/services/slackbotv2/src/response-context.ts
+index 737ade57ce97358cb7f73f0c3aedade593f661a8..5dedeb7051ba6f116429b74efcb562cf3e8091cd 100644
+--- a/services/slackbotv2/src/response-context.ts
++++ b/services/slackbotv2/src/response-context.ts
+@@ -9,8 +9,6 @@
+  */
+ 
+ import { configuredModels, configuredModelReasoning, findConfiguredModel } from './model-catalog'
+-import claudeSettings from '../../../harness/claude/settings.json'
+-import codexConfig from '../../../harness/codex/config.toml'
+ 
+ const HARNESS_DISPLAY_NAMES: Record<string, string> = {
+   amp: 'Amp',
+@@ -101,45 +99,6 @@ const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
+   'gpt-6-luna': GPT_5_6_REASONING_EFFORTS
+ }
+ 
+-const CODEX_CONFIG = codexConfig as {
+-  model?: unknown
+-  model_reasoning_effort?: unknown
+-  service_tier?: unknown
+-}
+-
+-// Default model each harness runs when no --model/--opus/... override is set,
+-// read from the same harness config files the sandbox images bake in
+-// (harness/claude/settings.json, harness/codex/config.toml; the slackbotv2
+-// Dockerfile copies harness/ so these imports resolve in the image too).
+-// Deployers who override the sandbox model via CLAUDE_MODEL / CODEX_MODEL
+-// (sandbox.extraEnv) get the same values mirrored into slackbotv2 by the chart
+-// and passed here through SlackbotV2Options.harnessDefaultModels, which takes
+-// precedence. Pi and OMP defaults come only from CENTAUR_PI_MODEL and
+-// CENTAUR_OMP_MODEL. Amp has no fixed default model (deep/fast modes), so it is
+-// intentionally absent.
+-const BAKED_DEFAULT_MODELS: Record<string, string | undefined> = {
+-  claudecode: typeof claudeSettings.model === 'string' ? claudeSettings.model : undefined,
+-  codex: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined,
+-  nanocode: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined
+-}
+-
+-// Nanocode shares Codex's default reasoning policy and the same
+-// CODEX_MODEL_REASONING_EFFORT deployment override.
+-const BAKED_DEFAULT_REASONING: Record<string, string | undefined> = {
+-  codex:
+-    typeof CODEX_CONFIG.model_reasoning_effort === 'string'
+-      ? CODEX_CONFIG.model_reasoning_effort
+-      : undefined,
+-  nanocode:
+-    typeof CODEX_CONFIG.model_reasoning_effort === 'string'
+-      ? CODEX_CONFIG.model_reasoning_effort
+-      : undefined
+-}
+-
+-const BAKED_DEFAULT_SERVICE_TIERS: Record<string, string | undefined> = {
+-  codex: typeof CODEX_CONFIG.service_tier === 'string' ? CODEX_CONFIG.service_tier : undefined
+-}
+-
+ /** Slack mrkdwn requires `&`, `<`, `>` to be escaped in free text. */
+ export function escapeSlackMrkdwn(text: string): string {
+   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+@@ -165,39 +124,23 @@ export function harnessDisplayName(harnessType: string | null | undefined): stri
+   return HARNESS_DISPLAY_NAMES[key] ?? titleCase(key)
+ }
+ 
+-/**
+- * Returns the model a harness runs by default (no explicit override):
+- * the deployment-configured value (CLAUDE_MODEL / CODEX_MODEL via
+- * SlackbotV2Options.harnessDefaultModels, keyed by harness wire value) when
+- * set, else the model pinned in this repo's harness config files. Undefined
+- * for harnesses without a fixed default (amp, unknown harnesses).
+- */
++/** Only the deployment knows the model and effort for an unflagged turn. */
+ export function defaultModelForHarness(
+   harnessType: string | null | undefined,
+   configured?: Record<string, string>
+ ): string | undefined {
+   if (!harnessType) return undefined
+   const key = harnessType.trim().toLowerCase()
+-  return configured?.[key]?.trim() || BAKED_DEFAULT_MODELS[key]
++  return configured?.[key]?.trim() || undefined
+ }
+ 
+-/** Returns the configured or baked default reasoning effort for a harness. */
+ export function defaultReasoningForHarness(
+   harnessType: string | null | undefined,
+   configured?: Record<string, string>
+ ): string | undefined {
+   if (!harnessType) return undefined
+   const key = harnessType.trim().toLowerCase()
+-  return configured?.[key]?.trim().toLowerCase() || BAKED_DEFAULT_REASONING[key]
+-}
+-
+-/** Returns the baked service tier for a harness that consumes Codex config.toml. */
+-export function defaultServiceTierForHarness(
+-  harnessType: string | null | undefined
+-): string | undefined {
+-  if (!harnessType) return undefined
+-  const key = harnessType.trim().toLowerCase()
+-  return BAKED_DEFAULT_SERVICE_TIERS[key]
++  return configured?.[key]?.trim().toLowerCase() || undefined
+ }
+ 
+ /** Resolves the effort the selected harness actually runs for this turn. */
+diff --git a/services/slackbotv2/src/server.ts b/services/slackbotv2/src/server.ts
+index bf0cffed6b95ccdf604b54eb908a312f273bef1b..3d85b9f78d3fff1c086d1a71a7357e39c0ddcea5 100644
+--- a/services/slackbotv2/src/server.ts
++++ b/services/slackbotv2/src/server.ts
+@@ -87,7 +87,6 @@ const options: SlackbotV2Options = {
+     consoleLogger.warn('slackbotv2 SLACKBOTV2_CHANNEL_DEFAULTS', { reason })
+   ),
+   responseMetadataMode: responseMetadataModeEnv('SLACKBOTV2_RESPONSE_METADATA_MODE'),
+-  responseServiceTierEnabled: booleanEnv('SLACKBOTV2_RESPONSE_SERVICE_TIER_ENABLED', false),
+   ...harness,
+   generativeUi: {
+     enabled: booleanEnv('SLACKBOTV2_GENERATIVE_UI_ENABLED', false),
+@@ -171,7 +170,6 @@ console.log(
+     message_overrides_strategy_enabled:
+       messageOverridesStrategyMode !== 'llm' || Boolean(messageOverridesStrategyApiKey),
+     response_metadata_mode: options.responseMetadataMode,
+-    response_service_tier_enabled: options.responseServiceTierEnabled,
+     ack_reaction_enabled: options.ackReactionEnabled,
+     ack_reaction_name: options.ackReactionName,
+     steering_reaction_enabled: options.steeringReactionEnabled,
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index bd226516c059169d77cf94055d8874f2b349b502..0d20001f0bcee39af89fbdd8d2133b281ce1da05 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -210,8 +210,6 @@ export type SlackbotV2Options = {
+   botUserId?: string
+   /** Controls whether response metadata renders on the first, every, or no live responses. */
+   responseMetadataMode?: 'first' | 'always' | 'never'
+-  /** Include the Codex service tier in response metadata footers when they render. */
+-  responseServiceTierEnabled?: boolean
+   /**
+    * Per-channel default persona/harness/model/provider/reasoning, keyed by Slack
+    * conversation id (SLACKBOTV2_CHANNEL_DEFAULTS). See channel-defaults.ts.
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 3c0d0af740f0a3e0ab20eb120a00b48500e7c6a5..d06872e2b164294364b80b726b0f568b331715ab 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -1621,11 +1621,13 @@ describe('slackbotv2', () => {
+     expect(metadataBlockTexts(slackApi.calls)).toHaveLength(1)
+   })
+ 
+-  it('adds the service tier without showing metadata on every response', async () => {
++  it('shows only the Brain settings on the first native reply', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+     bot = createTestBot({
+-      responseServiceTierEnabled: true,
++      ...interactiveHarnessOptions(),
++      harnessDefaultModels: { nanocode: 'gpt-6.3-astra' },
++      harnessDefaultReasoning: { nanocode: 'low' },
+       state: sharedState
+     })
+ 
+@@ -1634,16 +1636,19 @@ describe('slackbotv2', () => {
+         .filter(call => call.method === 'chat.stopStream')
+         .flatMap(call => (Array.isArray(call.body.blocks) ? (call.body.blocks as unknown[]) : []))
+         .map(block => JSON.stringify(block))
+-        .filter(text => text.includes(modelDisplayName((codexConfig as { model: string }).model)))
++        .filter(text => text.includes('Astra 6.3'))
+ 
+     const parent = await postUserMessage('Service tier thread context.')
++    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+     const firstMention = await sendMessage(`<@${BOT_USER_ID}> start`, { threadTs: parent.ts })
+     expect(firstMention.response.status).toBe(200)
+     await firstMention.finished()
+     expect(metadataBlockTexts(slackApi.calls)).toHaveLength(1)
+-    expect(metadataBlockTexts(slackApi.calls)[0]).toContain('Fast')
++    expect(metadataBlockTexts(slackApi.calls)[0]).toContain('Astra 6.3 · Nanocode · Low')
++    expect(metadataBlockTexts(slackApi.calls)[0]).not.toContain('Fast')
+ 
+     slackApi.reset()
++    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+     const secondMention = await sendMessage(`<@${BOT_USER_ID}> continue`, { threadTs: parent.ts })
+     expect(secondMention.response.status).toBe(200)
+     await secondMention.finished()
+@@ -8811,6 +8816,10 @@ function createTestBot(
+   overrides: Partial<Parameters<typeof createSlackbotV2>[0]> = {}
+ ): SlackbotV2 {
+   return createProductionDefaultTestBot({
++    // Older adapters are exercised with the actual deployment settings supplied
++    // by the fixture. Slack itself never imports a workflow image's CLI files.
++    harnessDefaultModels: { codex: String(codexConfig.model), claudecode: claudeSettings.model },
++    harnessDefaultReasoning: { codex: String(codexConfig.model_reasoning_effort) },
+     // Most tests in this file pin the structured progress renderer explicitly.
+     streamTaskDisplayMode: 'plan',
+     ...overrides
+diff --git a/services/slackbotv2/test/response-context.test.ts b/services/slackbotv2/test/response-context.test.ts
+index 947f0a10a04cff6a4e2f5517b56761c14662caa7..8cd71f8cf4cc031c29815b0fce33bf9c01507bba 100644
+--- a/services/slackbotv2/test/response-context.test.ts
++++ b/services/slackbotv2/test/response-context.test.ts
+@@ -4,7 +4,6 @@ import {
+   buildSlackResponseContextBlock,
+   defaultModelForHarness,
+   defaultReasoningForHarness,
+-  defaultServiceTierForHarness,
+   effectiveReasoningForHarness,
+   harnessDisplayName,
+   modelDisplayName,
+@@ -180,19 +179,17 @@ describe('defaultModelForHarness', () => {
+   const bakedClaudeModel = claudeSettings.model
+   const bakedCodexModel = (codexConfig as { model: string }).model
+ 
+-  test('reads the baked default model from the repo harness config files', () => {
+-    expect(bakedClaudeModel).toBeTruthy()
+-    expect(bakedCodexModel).toBeTruthy()
+-    expect(defaultModelForHarness('claudecode')).toBe(bakedClaudeModel)
+-    expect(defaultModelForHarness('codex')).toBe(bakedCodexModel)
+-    expect(defaultModelForHarness('nanocode')).toBe(bakedCodexModel)
++  test('only reports an explicitly configured default for that harness', () => {
++    const configured = { codex: bakedCodexModel, claudecode: bakedClaudeModel, nanocode: 'luna' }
++    expect(defaultModelForHarness('claudecode', configured)).toBe(bakedClaudeModel)
++    expect(defaultModelForHarness('codex', configured)).toBe(bakedCodexModel)
++    expect(defaultModelForHarness('nanocode', configured)).toBe('luna')
++    expect(defaultModelForHarness('nanocode', { codex: bakedCodexModel })).toBeUndefined()
+   })
+ 
+-  test('prefers the deployment-configured model over the baked default', () => {
+-    const configured = { claudecode: 'claude-fable-5' }
+-    expect(defaultModelForHarness('claudecode', configured)).toBe('claude-fable-5')
+-    expect(defaultModelForHarness('codex', configured)).toBe(bakedCodexModel)
+-    expect(defaultModelForHarness('claudecode', { claudecode: '   ' })).toBe(bakedClaudeModel)
++  test('does not guess a model from an absent or blank setting', () => {
++    expect(defaultModelForHarness('codex')).toBeUndefined()
++    expect(defaultModelForHarness('claudecode', { claudecode: '   ' })).toBeUndefined()
+     for (const harness of ['pi', 'omp']) {
+       expect(defaultModelForHarness(harness, { [harness]: 'anthropic/claude-opus-4-8' })).toBe(
+         'anthropic/claude-opus-4-8'
+@@ -202,7 +199,7 @@ describe('defaultModelForHarness', () => {
+   })
+ 
+   test('is case-insensitive and trims', () => {
+-    expect(defaultModelForHarness(' CLAUDECODE ')).toBe(bakedClaudeModel)
++    expect(defaultModelForHarness(' CLAUDECODE ', { claudecode: ` ${bakedClaudeModel} ` })).toBe(bakedClaudeModel)
+   })
+ 
+   test('returns undefined for harnesses without a fixed default', () => {
+@@ -218,10 +215,12 @@ describe('defaultReasoningForHarness', () => {
+   const bakedCodexReasoning = (codexConfig as { model_reasoning_effort: string })
+     .model_reasoning_effort
+ 
+-  test('reads the baked Codex reasoning default', () => {
++  test('does not inherit CLI reasoning defaults on Brain', () => {
++    const configured = { codex: bakedCodexReasoning }
+     expect(bakedCodexReasoning).toBe('medium')
+-    expect(defaultReasoningForHarness('codex')).toBe(bakedCodexReasoning)
+-    expect(defaultReasoningForHarness('nanocode')).toBe(bakedCodexReasoning)
++    expect(defaultReasoningForHarness('codex', configured)).toBe('medium')
++    expect(defaultReasoningForHarness('nanocode', configured)).toBeUndefined()
++    expect(defaultReasoningForHarness('nanocode', { ...configured, nanocode: 'low' })).toBe('low')
+     expect(defaultReasoningForHarness('claudecode')).toBeUndefined()
+   })
+ 
+@@ -243,14 +242,13 @@ describe('defaultReasoningForHarness', () => {
+   })
+ })
+ 
+-describe('defaultServiceTierForHarness', () => {
+-  const bakedServiceTier = (codexConfig as { service_tier: string }).service_tier
+-
+-  test('reports the baked Codex service tier only for the Codex harness', () => {
+-    expect(bakedServiceTier).toBe('fast')
+-    expect(defaultServiceTierForHarness('codex')).toBe(bakedServiceTier)
+-    expect(defaultServiceTierForHarness('claudecode')).toBeUndefined()
++test('a sandbox tier never appears in the Brain footer', () => {
++  const cli = codexConfig as { service_tier: string }
++  expect(cli.service_tier).toBe('fast')
++  const block = buildSlackResponseContextBlock({
++    harnessType: 'nanocode', model: 'gpt-6.3-astra', reasoning: 'medium', metadataEnabled: true
+   })
++  expect(block?.elements[0]?.text).toBe('Astra 6.3 · Nanocode · Medium')
+ })
+ 
+ describe('modelDisplayName', () => {
+diff --git a/services/slackbotv2/src/toml.d.ts b/services/slackbotv2/test/toml.d.ts
+similarity index 100%
+rename from services/slackbotv2/src/toml.d.ts
+rename to services/slackbotv2/test/toml.d.ts

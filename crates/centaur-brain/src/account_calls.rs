@@ -1,8 +1,15 @@
 //! Private per-call authorization. The owner comes from verified identity,
 //! never a decision body. Only a trusted adapter may construct the operation.
-use crate::worker::Command;
+//!
+//! A proposal and a correction share one thread mailbox through their writes.
+//! Once a card exists, the first change to its pending row wins. A correction
+//! never changes an approved operation or grants a second claim. After a
+//! correction, a new proposal needs evidence from the model's own request,
+//! or a fresh turn. A restarted Brain has no live recipients for old grants.
+use crate::{user_input::Questions, worker::Command};
 pub use centaur_codemode_protocol::account as operation;
 use operation::Operation;
+pub use operation::RequiredDecision;
 use tokio::sync::{mpsc, oneshot};
 pub const EVENT: &str = "session.account_approval";
 #[derive(Clone)]
@@ -12,8 +19,8 @@ pub struct AccountCalls {
 use serde_json::Value;
 use time::OffsetDateTime;
 
-/// Whether a turn may ask `owner`. A shared room's token never names a person.
-/// A Slack channel's token names its speaker, who must be the owner.
+/// The verified approver owns the account. Only a private Slack turn
+/// may also have a personal requester, who must be that same owner.
 pub fn may_ask(thread: &str, requester: Option<&str>, owner: &str) -> bool {
     requester.is_none_or(|id| thread.starts_with("slack:") && id == owner)
 }
@@ -37,6 +44,21 @@ pub enum Decision {
     Decline,
 }
 
+fn required_decision(action: Option<Value>) -> Option<RequiredDecision> {
+    serde_json::from_value::<operation::Action>(action?)
+        .ok()?
+        .required_decision()
+}
+
+fn decision_target(decision: Decision, required: Option<RequiredDecision>) -> Option<&'static str> {
+    match (decision, required) {
+        (Decision::Allow, Some(RequiredDecision::Allow))
+        | (Decision::Send, Some(RequiredDecision::Send)) => Some("allowed"),
+        (Decision::Decline, _) => Some("declined"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Accepted,
@@ -47,18 +69,42 @@ pub enum Outcome {
 
 /// Only the live tool that presented the approval receives this decision.
 /// Nothing in the log or table can be replayed to obtain a bearer.
+pub enum Resolution {
+    Decided(Option<String>),
+    Withdrawn,
+}
+
 pub struct Review {
     pub id: String,
-    result: oneshot::Receiver<Option<String>>,
+    result: oneshot::Receiver<Resolution>,
+    owner: ReviewOwner,
 }
+
+enum ReviewOwner {
+    Thread(Questions, oneshot::Sender<Resolution>),
+    #[cfg(test)]
+    Direct,
+}
+
 impl Review {
-    pub fn channel() -> (oneshot::Sender<Option<String>>, Self) {
+    pub fn new(questions: Questions) -> Self {
+        let (reply, result) = oneshot::channel();
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            result,
+            owner: ReviewOwner::Thread(questions, reply),
+        }
+    }
+
+    #[cfg(test)]
+    fn channel() -> (oneshot::Sender<Resolution>, Self) {
         let (tx, result) = oneshot::channel();
         (
             tx,
             Self {
                 id: uuid::Uuid::new_v4().to_string(),
                 result,
+                owner: ReviewOwner::Direct,
             },
         )
     }
@@ -75,6 +121,7 @@ pub trait Connector {
 pub enum Dispatch {
     Denied,
     NotClaimed,
+    Withdrawn,
     Complete(Value),
     Uncertain,
 }
@@ -97,11 +144,23 @@ impl AccountCalls {
         {
             return Ok(Dispatch::Denied);
         }
-        let Some(id) = self
-            .insert_approval(p, scope, &review.id, "pending")
-            .await?
-        else {
-            return Ok(Dispatch::NotClaimed);
+        let id = review.id;
+        let insert = self.insert_approval(p, scope, &id, "pending");
+        let _gate = match review.owner {
+            ReviewOwner::Thread(questions, reply) => match questions
+                .publish_approval(p.execution, p.call, &id, reply, insert)
+                .await
+            {
+                Ok(gate) => Some(gate),
+                Err(outcome) => return Ok(outcome),
+            },
+            #[cfg(test)]
+            ReviewOwner::Direct => {
+                if insert.await?.is_none() {
+                    return Ok(Dispatch::NotClaimed);
+                }
+                None
+            }
         };
         let invalidate = async |pending: bool| {
             // Slack calls are discovered through the owner's private list. Even empty room events reveal their outcome.
@@ -147,8 +206,10 @@ impl AccountCalls {
         if !invalidate(false).await {
             return Ok(Dispatch::NotClaimed);
         }
-        let Ok(Ok(Some(permit))) = decision else {
-            return Ok(Dispatch::NotClaimed);
+        let permit = match decision {
+            Ok(Ok(Resolution::Decided(Some(permit)))) => permit,
+            Ok(Ok(Resolution::Withdrawn)) => return Ok(Dispatch::Withdrawn),
+            _ => return Ok(Dispatch::NotClaimed),
         };
         self.dispatch(&id, p, scope, connector, &permit).await
     }
@@ -188,7 +249,8 @@ impl AccountCalls {
     ) -> Result<Vec<Value>, sqlx::Error> {
         sqlx::query_scalar(
             "select operation->'choice' || jsonb_build_object('choice_id',approval_id,
-                 'execution_id',execution_id,'owner_principal',owner_principal,'service','slack')
+                 'execution_id',execution_id,'owner_principal',owner_principal,
+                 'service',operation #>> '{grant,app}')
              from nanocode.account_call_approvals
              where thread_key=$1 and owner_principal=$2 and operation ? 'choice'
              order by operation #>> '{choice,created_at}',approval_id",
@@ -199,14 +261,17 @@ impl AccountCalls {
         .await
     }
 
-    async fn insert_approval(
+    // Bind an owned query. The question owner runs this short write to completion
+    // even when the calling tool is dropped, before handling the next message.
+    fn insert_approval(
         &self,
         p: Proposal<'_>,
         scope: &str,
         id: &str,
         status: &str,
-    ) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar("with live as (
+    ) -> impl Future<Output = Result<Option<String>, sqlx::Error>> + Send + 'static + use<> {
+        let pool = self.pool.clone();
+        let insert = sqlx::query_scalar::<_, String>("with live as (
             select l.request_id as execution_id,
             to_timestamp((l.metadata::jsonb #>> '{account_approver,expires_at}')::bigint) as valid_until
             from nanocode.log_turns l
@@ -220,8 +285,10 @@ impl AccountCalls {
             select $9,$1,execution_id,$4,$5,$6,$7,least($8,valid_until),$10 from live
             where $8 > clock_timestamp() and valid_until > clock_timestamp()
             on conflict (thread_key,execution_id,input_id,call_id) do nothing returning approval_id")
-            .bind(p.thread).bind(p.execution).bind(scope).bind(p.input).bind(p.call)
-            .bind(p.owner).bind(p.operation.value()).bind(p.expires_at).bind(id).bind(status).fetch_optional(&self.pool).await
+            .bind(p.thread.to_owned()).bind(p.execution.to_owned()).bind(scope.to_owned())
+            .bind(p.input.to_owned()).bind(p.call.to_owned()).bind(p.owner.to_owned())
+            .bind(p.operation.value().clone()).bind(p.expires_at).bind(id.to_owned()).bind(status.to_owned());
+        async move { insert.fetch_optional(&pool).await }
     }
 
     #[cfg(test)]
@@ -255,12 +322,21 @@ impl AccountCalls {
              where a.thread_key=$1 and a.approval_id=$2 and a.owner_principal=$3
              and l.status='running' and l.cancel_requested=0 for update of l")
             .bind(thread).bind(id).bind(viewer).fetch_optional(&mut *tx).await?;
-        let row = sqlx::query_as::<_, (String, String, bool, bool, bool, Option<String>, String)>(
-            "select owner_principal,status,expires_at<=clock_timestamp(),claimed_at is null,
-             encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3,
-             operation #>> '{grant,binding}',
-             case when operation #>> '{action,action}' in ('slack_send','send_email') then 'send'
-                  else 'allow' end
+        #[derive(sqlx::FromRow)]
+        struct ReviewRow {
+            owner: String,
+            status: String,
+            expired: bool,
+            unclaimed: bool,
+            matches: bool,
+            binding: Option<String>,
+            action: Option<Value>,
+        }
+        let row = sqlx::query_as::<_, ReviewRow>(
+            "select owner_principal as owner,status,expires_at<=clock_timestamp() as expired,
+             claimed_at is null as unclaimed,
+             encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex')=$3 as matches,
+             operation #>> '{grant,binding}' as binding, operation->'action' as action
              from nanocode.account_call_approvals where thread_key=$1 and approval_id=$2 for update",
         )
         .bind(thread)
@@ -268,7 +344,16 @@ impl AccountCalls {
         .bind(payload_hash)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((owner, status, expired, unclaimed, matches, binding, required)) = row else {
+        let Some(ReviewRow {
+            owner,
+            status,
+            expired,
+            unclaimed,
+            matches,
+            binding,
+            action,
+        }) = row
+        else {
             return Ok(Outcome::Missing);
         };
         if owner != viewer {
@@ -279,11 +364,8 @@ impl AccountCalls {
         }
         // Check the stored operation even on repeats. An older client's
         // generic approval must never send a message.
-        let target = match decision {
-            Decision::Allow if required == "allow" => "allowed",
-            Decision::Send if required == "send" => "allowed",
-            Decision::Decline => "declined",
-            _ => return Ok(Outcome::Conflict),
+        let Some(target) = decision_target(decision, required_decision(action)) else {
+            return Ok(Outcome::Conflict);
         };
         if status == target {
             // A committed Allow can still be waiting for its one-shot wake.
@@ -384,7 +466,7 @@ impl AccountCalls {
     }
 }
 
-#[derive(sqlx::FromRow, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct AccountCallView {
     pub approval_id: String,
     pub execution_id: String,
@@ -397,10 +479,45 @@ pub struct AccountCallView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_decision: Option<RequiredDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_hash: Option<String>,
     // Internal only. api-rs consumes it and removes it at the HTTP boundary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ListedRow {
+    approval_id: String,
+    execution_id: String,
+    owner_principal: String,
+    expires_at: OffsetDateTime,
+    status: String,
+    slack_intent: Option<String>,
+    request: Option<Value>,
+    action: Option<Value>,
+    payload_hash: Option<String>,
+    binding: Option<String>,
+}
+
+impl ListedRow {
+    fn into_view(self) -> AccountCallView {
+        let decision = required_decision(self.action);
+        let required_decision = (self.status == "pending").then_some(decision).flatten();
+        AccountCallView {
+            approval_id: self.approval_id,
+            execution_id: self.execution_id,
+            owner_principal: self.owner_principal,
+            expires_at: self.expires_at,
+            status: self.status,
+            slack_intent: self.slack_intent,
+            request: self.request.filter(|_| required_decision.is_some()),
+            required_decision,
+            payload_hash: self.payload_hash,
+            binding: self.binding.filter(|_| decision.is_some()),
+        }
+    }
 }
 
 impl AccountCalls {
@@ -412,7 +529,7 @@ impl AccountCalls {
         viewer: &str,
     ) -> Result<Vec<AccountCallView>, sqlx::Error> {
         // Only rows from before Slack choices are previews and shares.
-        sqlx::query_as("with visible as (
+        let rows: Vec<ListedRow> = sqlx::query_as("with visible as (
             select *, case when status in ('pending','allowed') and claimed_at is null and not exists (
             select 1 from nanocode.log_turns l join nanocode.thread_sessions t on l.scope=t.session_id
             where t.thread_key=$1 and l.request_id=execution_id and l.status='running' and l.cancel_requested=0)
@@ -426,11 +543,13 @@ impl AccountCalls {
                    when operation #>> '{action,action}'='slack_send' then 'send'
                    else 'preview' end end as slack_intent,
             case when owner_principal=$2 and effective_status='pending' then operation->'display' end as request,
+            case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then operation->'action' end as action,
             case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then
             encode(sha256(convert_to(approval_id::text || operation::text,'UTF8')),'hex') end as payload_hash,
             case when owner_principal=$2 and effective_status in ('pending','allowed') and claimed_at is null then operation->'grant'->>'binding' end as binding
             from visible order by expires_at,approval_id")
-            .bind(thread).bind(viewer).fetch_all(&self.pool).await
+            .bind(thread).bind(viewer).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(ListedRow::into_view).collect())
     }
 }
 
@@ -442,6 +561,134 @@ mod tests {
     use super::*;
     use serde_json::json;
     use time::Duration;
+
+    #[test]
+    fn required_decision_uses_the_stored_action() {
+        for (action, expected) in [
+            (
+                json!({"action":"read_draft","draft_id":"id"}),
+                RequiredDecision::Allow,
+            ),
+            (
+                json!({"action":"create_draft","to":"a","subject":"s","body":"b"}),
+                RequiredDecision::Allow,
+            ),
+            (
+                json!({"action":"replace_draft","draft_id":"id","to":"a","subject":"s","body":"b"}),
+                RequiredDecision::Allow,
+            ),
+            (
+                json!({"action":"send_email","to":"a","subject":"s","body":"b"}),
+                RequiredDecision::Send,
+            ),
+            (
+                json!({"action":"slack_send","channel_name":"room","text":"body"}),
+                RequiredDecision::Send,
+            ),
+        ] {
+            let actual = required_decision(Some(action)).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                decision_target(
+                    match expected {
+                        RequiredDecision::Allow => Decision::Allow,
+                        RequiredDecision::Send => Decision::Send,
+                    },
+                    Some(actual),
+                ),
+                Some("allowed")
+            );
+            assert_eq!(
+                decision_target(
+                    match expected {
+                        RequiredDecision::Allow => Decision::Send,
+                        RequiredDecision::Send => Decision::Allow,
+                    },
+                    Some(actual),
+                ),
+                None
+            );
+            assert_eq!(
+                decision_target(Decision::Decline, Some(actual)),
+                Some("declined")
+            );
+        }
+        for unsupported in [
+            Some(json!({"action":"future"})),
+            Some(json!({"action":"slack_channels"})),
+            Some(json!({"action":"slack_history","channel_name":"room","question":"what?"})),
+            Some(json!({"action":"send_email"})),
+            Some(Value::Null),
+            None,
+        ] {
+            assert_eq!(required_decision(unsupported), None);
+        }
+        assert_eq!(decision_target(Decision::Allow, None), None);
+        assert_eq!(decision_target(Decision::Send, None), None);
+        assert_eq!(decision_target(Decision::Decline, None), Some("declined"));
+
+        // Unsupported stored rows never break sibling rows or leak actionable fields,
+        // while keeping the owner's payload_hash so exact ID+hash decline still works.
+        let expires_at = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+        let row = |id: &str, status: &str, action, masked: bool| ListedRow {
+            approval_id: id.into(),
+            execution_id: "exec".into(),
+            owner_principal: "alice".into(),
+            expires_at,
+            status: status.into(),
+            slack_intent: None,
+            request: (!masked && status == "pending").then(|| json!({"service":"Gmail"})),
+            action: (!masked).then_some(action).flatten(),
+            payload_hash: (!masked).then(|| format!("hash-{id}")),
+            binding: (!masked).then(|| "bound".into()),
+        };
+        let views: Vec<_> = [
+            row("unknown", "pending", Some(json!({"action":"next"})), false),
+            row(
+                "history",
+                "pending",
+                Some(json!({"action":"slack_history","channel_name":"room","question":"q"})),
+                false,
+            ),
+            row(
+                "valid",
+                "pending",
+                Some(json!({"action":"send_email","to":"a","subject":"s","body":"b"})),
+                false,
+            ),
+            row(
+                "allowed",
+                "allowed",
+                Some(json!({"action":"read_draft","draft_id":"d1"})),
+                false,
+            ),
+            row("peer", "pending", Some(json!({"action":"next"})), true),
+        ]
+        .into_iter()
+        .map(ListedRow::into_view)
+        .collect();
+
+        for bad in &views[..2] {
+            assert!(bad.request.is_none());
+            assert!(bad.required_decision.is_none());
+            assert!(bad.binding.is_none());
+            assert_eq!(bad.payload_hash, Some(format!("hash-{}", bad.approval_id)));
+        }
+        assert!(views[2].request.is_some());
+        assert_eq!(views[2].required_decision, Some(RequiredDecision::Send));
+        assert_eq!(views[2].payload_hash.as_deref(), Some("hash-valid"));
+        assert_eq!(views[2].binding.as_deref(), Some("bound"));
+
+        assert!(views[3].request.is_none());
+        assert!(views[3].required_decision.is_none());
+        assert_eq!(views[3].payload_hash.as_deref(), Some("hash-allowed"));
+        assert_eq!(views[3].binding.as_deref(), Some("bound"));
+
+        assert!(views[4].request.is_none());
+        assert!(views[4].required_decision.is_none());
+        assert!(views[4].payload_hash.is_none());
+        assert!(views[4].binding.is_none());
+    }
 
     struct CountingConnector {
         current: Option<Operation>,
@@ -471,6 +718,114 @@ mod tests {
         }
     }
 
+    // Stop the real INSERT on both sides of its commit. An owner can list
+    // and click directly, without waiting for the mailbox or an SSE event.
+    async fn during_publication(store: AccountCalls, questions: Questions, scope: &'static str) {
+        use nanocode::{backend::Prompt, session_host::Submission};
+        let operation = Operation::propose(
+            &json!({"app":"google-gmail-drafts","email":"alice@example.test","binding":"bound"}),
+            operation::Action::ReadDraft {
+                draft_id: "one".into(),
+            },
+        )
+        .unwrap();
+        let proposal = Proposal {
+            thread: scope,
+            execution: "exec",
+            input: "input",
+            call: "one",
+            owner: "alice",
+            operation: &operation,
+            expires_at: OffsetDateTime::now_utc() + Duration::minutes(5),
+        };
+        let (reply, review) = Review::channel();
+        let id = &review.id;
+        let (registered, ready) = oneshot::channel();
+        let (allow_insert, proceed) = oneshot::channel();
+        let (inserted, visible) = oneshot::channel();
+        let (finish, resume) = oneshot::channel();
+        let insert = store.insert_approval(proposal, scope, id, "pending");
+        let opening = questions.publish_approval("exec", "one", id, reply, async move {
+            registered.send(()).unwrap();
+            proceed.await.unwrap();
+            let row = insert.await?;
+            inserted.send(()).unwrap();
+            resume.await.unwrap();
+            Ok(row)
+        });
+        let race = async {
+            ready.await.unwrap();
+            let input = Submission {
+                request_id: "edit".into(),
+                prompt: Prompt::new("correction"),
+                hand: None,
+                metadata: serde_json::value::to_raw_value(&json!({
+                    "steer_target":"exec", "public_input":{"await_steer":true}
+                }))
+                .unwrap(),
+            };
+            let mut steer = std::pin::pin!(questions.submit(input, Some("exec")));
+            assert!(futures_util::poll!(&mut steer).is_pending());
+            let list = async || {
+                store
+                    .account_calls_for_viewer(scope, "alice")
+                    .await
+                    .unwrap()
+            };
+            assert!(list().await.is_empty());
+            allow_insert.send(()).unwrap();
+            visible.await.unwrap();
+            let card = &list().await[0];
+            assert_eq!(&card.approval_id, id);
+            let hash = card.payload_hash.as_deref().unwrap();
+            let click = async || {
+                store
+                    .decide_account_call(scope, id, "alice", hash, Decision::Allow)
+                    .await
+                    .unwrap()
+            };
+            let approved = scope == "approve-first";
+            if approved {
+                assert_eq!(click().await, Outcome::Accepted);
+            }
+            finish.send(()).unwrap();
+            let (submission, withdrawn) = steer.await.unwrap();
+            assert!(matches!(
+                submission,
+                nanocode::session_host::Submitted::Accepted { .. }
+            ));
+            if approved {
+                assert!(withdrawn.is_none());
+                assert_eq!(list().await[0].status, "allowed");
+                assert!(
+                    store
+                        .claim_account_call(id, proposal, scope)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            } else {
+                assert!(withdrawn.unwrap().send(Resolution::Withdrawn).is_ok());
+                assert!(matches!(review.result.await, Ok(Resolution::Withdrawn)));
+                assert_eq!(list().await[0].status, "cancelled");
+                assert_eq!(click().await, Outcome::Conflict);
+            }
+            assert!(
+                store
+                    .claim_account_call(id, proposal, scope)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        };
+        let (opened, ()) = tokio::join!(opening, race);
+        drop(opened.unwrap());
+        questions
+            .api(crate::user_input::Operation::List)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires an empty disposable ACCOUNT_CALL_TEST_DATABASE_URL"]
     async fn private_single_use() -> Result<(), Box<dyn std::error::Error>> {
@@ -491,10 +846,13 @@ mod tests {
         let admin_pool = sqlx::PgPool::connect(&admin).await?;
         let pool = sqlx::PgPool::connect(url.as_str()).await?;
         sqlx::query(
-            "insert into nanocode.thread_sessions(thread_key,session_id) values ('room','worker')",
+            "insert into nanocode.thread_sessions(thread_key,session_id) values
+             ('room','worker'), ('approve-first','approve-first'), ('edit-first','edit-first')",
         )
         .execute(&pool)
         .await?;
+        let runtime = tokio::runtime::Handle::current();
+        let calls = AccountCalls { pool: pool.clone() };
         tokio::task::spawn_blocking(move || {
             nanocode_executor::Builder::new_multi_thread()
                 .enable_all()
@@ -504,25 +862,55 @@ mod tests {
                     let pg_pool = PgPool::new(PgOptions::parse(url.as_str()).unwrap(), 2);
                     let pg = PgSql::reading(pg_pool.clone(), pg_pool);
                     let migrated = SessionLog::migrate(&pg).await.unwrap();
-                    let log = SessionLog::new(std::sync::Arc::new(pg), "worker", &migrated);
-                    log.submit(&Submission {
-                        request_id: "exec".into(),
-                        prompt: Prompt::new("synthetic"),
-                        hand: None,
-                        metadata: serde_json::value::to_raw_value(&json!({"thread_key":"room",
-                            "account_approver":{"principal":"alice","expires_at":OffsetDateTime::now_utc().unix_timestamp()+3600},
+                    let pg = std::sync::Arc::new(pg);
+                    for scope in ["approve-first", "edit-first", "worker"] {
+                        let log = std::sync::Arc::new(crate::worker::ThreadLog::new(
+                            pg.clone(),
+                            scope,
+                            &migrated,
+                        ));
+                        let thread = if scope == "worker" { "room" } else { scope };
+                        let metadata = json!({
+                            "thread_key":thread,
+                            "account_approver":{"principal":"alice",
+                                "expires_at":OffsetDateTime::now_utc().unix_timestamp()+3600},
                             "public_input":{"payload":{"client_user_message_id":"input"}}
-                        }))
-                            .unwrap(),
-                    })
-                    .await
-                    .unwrap();
-                    log.start("exec").await.unwrap().unwrap();
+                        });
+                        log.submit(&Submission {
+                            request_id: "exec".into(),
+                            prompt: Prompt::new("synthetic"),
+                            hand: None,
+                            metadata: serde_json::value::to_raw_value(&metadata).unwrap(),
+                        })
+                        .await
+                        .unwrap();
+                        log.start("exec").await.unwrap().unwrap();
+                        if scope != "worker" {
+                            let owner = Questions::start(
+                                log,
+                                tokio::sync::watch::channel(0).0,
+                                Default::default(),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                            runtime
+                                .spawn(during_publication(calls.clone(), owner, scope))
+                                .await
+                                .unwrap();
+                        }
+                    }
                 })
         })
         .await?;
         let store = AccountCalls { pool: pool.clone() };
-        let op = Operation::gmail(
+        let gmail = |email: &str, action| {
+            Operation::propose(
+                &json!({"app":"google-gmail-drafts","email":email,"binding":"bound"}),
+                action,
+            )
+        };
+        let op = gmail(
             "alice@example.org",
             operation::Action::ReadDraft {
                 draft_id: "one".into(),
@@ -557,8 +945,10 @@ mod tests {
         assert!(store.propose_account_call(p, "worker").await?.is_none());
         let other = &store.account_calls_for_viewer("room", "bob").await?[0];
         assert!(other.request.is_none() && other.payload_hash.is_none());
+        assert!(json!(other).get("required_decision").is_none());
         let owner = &store.account_calls_for_viewer("room", "alice").await?[0];
         assert_eq!(owner.request.as_ref(), Some(&op.value()["display"]));
+        assert_eq!(json!(owner)["required_decision"], "allow");
         let hash = owner.payload_hash.as_deref().unwrap();
         assert!(store.claim_account_call(&id, p, "worker").await?.is_none());
         assert_eq!(
@@ -587,7 +977,7 @@ mod tests {
                 .claim_account_call(
                     &id,
                     Proposal {
-                        operation: &Operation::gmail(
+                        operation: &gmail(
                             "alice@example.org",
                             operation::Action::ReadDraft {
                                 draft_id: "two".into()
@@ -611,8 +1001,180 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![op.value().clone()]
         );
+        // The same immutable operation determines both the button and the decision.
+        let send = gmail(
+            "alice@example.org",
+            operation::Action::SendEmail {
+                draft_id: None,
+                from: None,
+                in_reply_to: None,
+                to: "to@example.org".into(),
+                cc: vec![],
+                bcc: vec![],
+                subject: "Test".into(),
+                body: "Synthetic".into(),
+            },
+        )
+        .unwrap();
+        let send_id = store
+            .propose_account_call(
+                Proposal {
+                    call: "send",
+                    operation: &send,
+                    ..p
+                },
+                "worker",
+            )
+            .await?
+            .unwrap();
+        let view = store
+            .account_calls_for_viewer("room", "alice")
+            .await?
+            .into_iter()
+            .find(|row| row.approval_id == send_id)
+            .unwrap();
+        assert_eq!(json!(view)["required_decision"], "send");
+        let send_hash = view.payload_hash.unwrap();
+        for (decision, expected) in [
+            (Decision::Allow, Outcome::Conflict),
+            (Decision::Send, Outcome::Accepted),
+            (Decision::Allow, Outcome::Conflict),
+        ] {
+            assert_eq!(
+                store
+                    .decide_account_call("room", &send_id, "alice", &send_hash, decision)
+                    .await?,
+                expected
+            );
+        }
+        // Unknown or historic non-actionable rows never break the list or run,
+        // keep viewer masking, and still allow owner decline by exact ID+hash.
+        let sibling_id = store
+            .propose_account_call(Proposal { call: "sib", ..p }, "worker")
+            .await?
+            .unwrap();
+        let history_op = Operation::propose(
+            &json!({"app":"slack","binding":"bound","team":"T1","member":"U1","history":true}),
+            operation::Action::SlackHistory {
+                channel_name: "partner-x".into(),
+                question: "What is new?".into(),
+                hours: 24,
+                before: None,
+            },
+        )
+        .unwrap();
+        let mut unsupported_ids = Vec::new();
+        for (call, raw_op, is_slack) in [
+            (
+                "unknown-future",
+                json!({"grant":{"app":"google-gmail-drafts","binding":"bound"},
+                    "action":{"action":"future_action","target":"x"},
+                    "display":{"service":"Gmail","action":"Send email","details":[]}}),
+                false,
+            ),
+            (
+                "retired-channels",
+                json!({"grant":{"app":"slack","binding":"bound"},
+                    "action":{"action":"slack_channels"},
+                    "display":{"service":"Slack"}}),
+                true,
+            ),
+            ("legacy-history", history_op.value().clone(), true),
+        ] {
+            let bad_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "insert into nanocode.account_call_approvals
+                 (approval_id,thread_key,execution_id,input_id,call_id,owner_principal,operation,expires_at,status)
+                 values ($1,'room','exec','input',$2,'alice',$3,$4,'pending')",
+            )
+            .bind(&bad_id)
+            .bind(call)
+            .bind(&raw_op)
+            .bind(p.expires_at)
+            .execute(&pool)
+            .await?;
+            unsupported_ids.push((bad_id, is_slack));
+        }
+        let alice_rows = store.account_calls_for_viewer("room", "alice").await?;
+        let sibling = alice_rows
+            .iter()
+            .find(|r| r.approval_id == sibling_id)
+            .unwrap();
+        assert_eq!(sibling.required_decision, Some(RequiredDecision::Allow));
+        assert!(sibling.request.is_some() && sibling.binding.is_some());
+        let bob_rows = store.account_calls_for_viewer("room", "bob").await?;
+        for (bad_id, is_slack) in &unsupported_ids {
+            let mine = alice_rows
+                .iter()
+                .find(|r| r.approval_id == *bad_id)
+                .unwrap();
+            assert_eq!(mine.status, "pending");
+            assert!(mine.request.is_none());
+            assert!(mine.required_decision.is_none());
+            assert!(mine.binding.is_none());
+            let bad_hash = mine.payload_hash.as_deref().unwrap();
+            let peer = bob_rows.iter().find(|r| r.approval_id == *bad_id);
+            if *is_slack {
+                assert!(peer.is_none());
+            } else {
+                let peer = peer.unwrap();
+                assert!(
+                    peer.request.is_none()
+                        && peer.required_decision.is_none()
+                        && peer.payload_hash.is_none()
+                        && peer.binding.is_none()
+                );
+            }
+            for blocked in [Decision::Allow, Decision::Send] {
+                assert_eq!(
+                    store
+                        .decide_account_call("room", bad_id, "alice", bad_hash, blocked)
+                        .await?,
+                    Outcome::Conflict
+                );
+            }
+            assert_eq!(
+                store
+                    .decide_account_call("room", bad_id, "bob", bad_hash, Decision::Decline)
+                    .await?,
+                Outcome::Forbidden
+            );
+            assert_eq!(
+                store
+                    .decide_account_call("room", bad_id, "alice", "wrong", Decision::Decline)
+                    .await?,
+                Outcome::Conflict
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    store
+                        .decide_account_call("room", bad_id, "alice", bad_hash, Decision::Decline)
+                        .await?,
+                    Outcome::Accepted
+                );
+            }
+            assert_eq!(
+                store
+                    .decide_account_call("room", bad_id, "alice", bad_hash, Decision::Allow)
+                    .await?,
+                Outcome::Conflict
+            );
+        }
+        assert_eq!(
+            store
+                .decide_account_call(
+                    "room",
+                    &sibling_id,
+                    "alice",
+                    sibling.payload_hash.as_deref().unwrap(),
+                    Decision::Decline
+                )
+                .await?,
+            Outcome::Accepted
+        );
+
         let draft = |account| {
-            Operation::gmail(
+            gmail(
                 account,
                 operation::Action::CreateDraft {
                     to: "to@example.org".into(),
@@ -622,37 +1184,39 @@ mod tests {
             )
             .unwrap()
         };
-        for (call, operation, changed, lose_reply) in [
+        for (call, operation, changed, decision, lose_reply) in [
             (
                 "gmail",
                 draft("alice@example.org"),
                 draft("other@example.org"),
+                Decision::Allow,
                 true,
             ),
             (
                 "slack",
-                Operation::slack(
-                    "T1",
-                    "U1",
-                    operation::Action::SlackHistory {
+                Operation::propose(
+                    &json!({"app":"slack","binding":"bound","team":"T1","member":"U1","send":true}),
+                    operation::Action::SlackSend {
+                        channel: None,
                         channel_name: "partner-x".into(),
-                        question: "What is new?".into(),
-                        hours: 24,
-                        before: None,
+                        external: false,
+                        text: "What is new?".into(),
+                        thread_ts: None,
                     },
                 )
                 .unwrap(),
-                Operation::slack(
-                    "T1",
-                    "U2",
-                    operation::Action::SlackHistory {
+                Operation::propose(
+                    &json!({"app":"slack","binding":"bound","team":"T1","member":"U2","send":true}),
+                    operation::Action::SlackSend {
+                        channel: None,
                         channel_name: "partner-x".into(),
-                        question: "What is new?".into(),
-                        hours: 24,
-                        before: None,
+                        external: false,
+                        text: "What is new?".into(),
+                        thread_ts: None,
                     },
                 )
                 .unwrap(),
+                Decision::Send,
                 false,
             ),
         ] {
@@ -685,7 +1249,7 @@ mod tests {
             let hash = row.payload_hash.unwrap();
             assert_eq!(
                 store
-                    .decide_account_call("room", &request, "alice", &hash, Decision::Allow)
+                    .decide_account_call("room", &request, "alice", &hash, decision)
                     .await?,
                 Outcome::Accepted
             );
@@ -820,11 +1384,15 @@ mod tests {
                                 .unwrap(),
                             Outcome::Accepted
                         );
-                        notify
-                            .take()
-                            .unwrap()
-                            .send(permit.then(|| "test permit".to_string()))
-                            .unwrap();
+                        assert!(
+                            notify
+                                .take()
+                                .unwrap()
+                                .send(Resolution::Decided(
+                                    permit.then(|| "test permit".to_string())
+                                ))
+                                .is_ok()
+                        );
                     }
                 }
             };
@@ -910,7 +1478,7 @@ mod tests {
                 before: None,
             };
             let read = Operation::propose(&grant, read).unwrap();
-            read.slack_choice("2030-01-01T00:00:00Z").unwrap()
+            read.private_choice("2030-01-01T00:00:00Z").unwrap()
         };
         let (first, other) = (choice("partner-x"), choice("partner-y"));
         let read = Proposal {
@@ -994,7 +1562,10 @@ mod tests {
             .await?;
         assert_eq!(store.choices_for_viewer("room", "alice").await?, saved);
         let rows = store.account_calls_for_viewer("room", "alice").await?;
-        assert!(rows.iter().all(|r| r.request.is_none()));
+        assert!(
+            rows.iter()
+                .all(|r| r.request.is_none() && r.required_decision.is_none())
+        );
         let timeout_id = timeout_id.unwrap();
         assert!(
             rows.iter()

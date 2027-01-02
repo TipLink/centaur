@@ -16,6 +16,7 @@ use aws_lc_rs::{
     encoding::AsDer,
     signature::{Ed25519KeyPair, KeyPair},
 };
+use centaur_session_core::{AppChat, ThreadKey};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -50,6 +51,21 @@ pub struct ToolPolicy {
 }
 
 impl ToolPolicy {
+    /// Whether `self` allows nothing that `ceiling` does not.
+    pub fn is_subset_of(&self, ceiling: &Self) -> bool {
+        match (&self.allowlist, &ceiling.allowlist) {
+            (Some(names), _) => names
+                .iter()
+                .all(|name| !self.allows(name) || ceiling.allows(name)),
+            (None, Some(_)) => false,
+            (None, None) => ceiling
+                .blocklist
+                .iter()
+                .flatten()
+                .all(|name| !self.allows(name)),
+        }
+    }
+
     /// Read the same four settings from either the sandbox spec or the runner's environment.
     pub fn from_env<S: AsRef<str>>(get: impl Fn(&str) -> Option<S>) -> Self {
         fn names(raw: impl AsRef<str>) -> BTreeSet<String> {
@@ -186,10 +202,10 @@ impl ApprovedCall {
     }
 }
 
-/// Lets one turn read Slack history as `owner`, without an approval per read.
-/// It names what it may read and has no execution_id or payload hash, so it is
-/// neither a turn grant nor an approved call. The subject is unique because the
-/// tenancy proxy caches a config by subject.
+/// Lets one personal native chat turn read Slack history as `owner`, without an
+/// approval per read. It names what it may read and has no execution_id or
+/// payload hash, so it is neither a turn grant nor an approved call. The
+/// subject is unique because the tenancy proxy caches a config by subject.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadPass {
@@ -200,9 +216,6 @@ pub struct ReadPass {
     pub owner: String,
     pub binding: String,
     read_only: SlackHistory,
-    /// The one channel name it covers. `None` covers every eligible channel.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel: Option<String>,
     pub iat: i64,
     pub exp: i64,
 }
@@ -344,10 +357,45 @@ impl TurnTokenSigner {
             .map_err(|error| TokenError::Sign(error.to_string()))
     }
 
-    /// Mint a [`ReadPass`] that ends with the owner's sign-in at `until`, or
-    /// after [`TTL_SECS`]. `id` must be new for every pass.
-    #[allow(clippy::too_many_arguments)]
+    /// Mint a [`ReadPass`] for `owner`'s personal native chat that ends with
+    /// their sign-in at `until`, or after [`TTL_SECS`]. `id` must be new for
+    /// every pass.
     pub fn sign_read_pass(
+        &self,
+        thread: &str,
+        owner: &str,
+        id: &str,
+        binding: &str,
+        until: i64,
+        now: i64,
+    ) -> Result<String, TokenError> {
+        if !is_personal_app_chat(thread)
+            || !is_principal(owner)
+            || id.is_empty()
+            || !digest(binding)
+        {
+            return Err(TokenError::Invalid("invalid read pass".into()));
+        }
+        let pass = ReadPass {
+            iss: ISSUER.into(),
+            aud: AUDIENCE.into(),
+            sub: format!("slack-read:{id}"),
+            thread_key: thread.into(),
+            owner: owner.into(),
+            binding: binding.into(),
+            read_only: SlackHistory::SlackHistory,
+            iat: now,
+            exp: until.min(now.saturating_add(TTL_SECS)),
+        };
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &pass, &self.key)
+            .map_err(|error| TokenError::Sign(error.to_string()))
+    }
+
+    /// Mint an unvalidated pre-cutover [`ReadPass`] shape (for example a shared
+    /// chat or single-channel pass) to test verification-time rejection.
+    #[cfg(any(test, feature = "testing"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_legacy_read_pass(
         &self,
         thread: &str,
         owner: &str,
@@ -357,19 +405,16 @@ impl TurnTokenSigner {
         until: i64,
         now: i64,
     ) -> Result<String, TokenError> {
-        let pass = ReadPass {
-            iss: ISSUER.into(),
-            aud: AUDIENCE.into(),
-            sub: format!("slack-read:{id}"),
-            thread_key: thread.into(),
-            owner: owner.into(),
-            binding: binding.into(),
-            read_only: SlackHistory::SlackHistory,
-            channel: channel.map(str::to_owned),
-            iat: now,
-            exp: until.min(now + TTL_SECS),
-        };
-        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &pass, &self.key)
+        // Keep the old wire fixture out of the production claim type.
+        let mut claims = serde_json::json!({
+            "iss":ISSUER,"aud":AUDIENCE,"sub":format!("slack-read:{id}"),
+            "thread_key":thread,"owner":owner,"binding":binding,
+            "read_only":SlackHistory::SlackHistory,"iat":now,"exp":until.min(now.saturating_add(TTL_SECS))
+        });
+        if let Some(name) = channel {
+            claims["channel"] = serde_json::json!(name);
+        }
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
             .map_err(|error| TokenError::Sign(error.to_string()))
     }
 
@@ -462,6 +507,7 @@ impl TurnTokenVerifier {
             .sub
             .strip_prefix("slack-read:")
             .is_none_or(str::is_empty)
+            || !is_personal_app_chat(&pass.thread_key)
             || pass.exp > pass.iat.saturating_add(TTL_SECS)
             || !account_scope(&pass.owner, pass.iat, pass.exp)
             || !digest(&pass.binding)
@@ -514,13 +560,21 @@ impl TurnTokenVerifier {
     }
 }
 
+fn is_personal_app_chat(thread: &str) -> bool {
+    ThreadKey::parse(thread).ok().and_then(|key| key.app_chat()) == Some(AppChat::Personal)
+}
+
+fn is_principal(owner: &str) -> bool {
+    owner.strip_prefix("prn_").is_some_and(|id| !id.is_empty())
+}
+
 /// The checks a call to a person's own account shares with a read pass.
 fn account_scope(owner: &str, iat: i64, exp: i64) -> bool {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    owner.starts_with("prn_") && iat <= now + LEEWAY_SECS as i64 && exp > now
+    is_principal(owner) && iat <= now + LEEWAY_SECS as i64 && exp > now
 }
 
 fn digest(value: &str) -> bool {
@@ -817,43 +871,91 @@ mod tests {
         let signer = TurnTokenSigner::from_pem(pem.as_bytes()).unwrap();
         let verifier = signer.verifier_for(AUDIENCE);
         let binding = "a".repeat(64);
-        let sign = |owner: &str, channel, until, at| {
+        let personal = "api:acl_1:p:chat";
+        let sign = |owner: &str, until, at| {
             signer
-                .sign_read_pass("thread", owner, "one", &binding, channel, until, at)
+                .sign_read_pass(personal, owner, "one", &binding, until, at)
                 .unwrap()
         };
         let hour = now() + TTL_SECS;
-        let token = sign("prn_1", Some("partner-x"), i64::MAX, now());
+        let token = sign("prn_1", i64::MAX, now());
         let pass = verifier.verify_read_pass(&token).unwrap();
         assert_eq!(pass.exp - pass.iat, TTL_SECS);
-        assert_eq!(pass.channel.as_deref(), Some("partner-x"));
-        assert_eq!((&*pass.thread_key, &*pass.owner), ("thread", "prn_1"));
-        let short = sign("prn_1", None, now() + 90, now());
+        assert_eq!((&*pass.thread_key, &*pass.owner), (personal, "prn_1"));
+        let short = sign("prn_1", now() + 90, now());
         let short = verifier.verify_read_pass(&short).unwrap();
-        assert!(short.exp <= now() + 90 && short.channel.is_none());
+        assert!(short.exp <= now() + 90);
+
+        for (thread, owner, id, bound) in [
+            ("api:acl_1:s:chat", "prn_1", "one", binding.as_str()),
+            (
+                "api:acl_1:case:chat:inq_1",
+                "prn_1",
+                "one",
+                binding.as_str(),
+            ),
+            ("slack:D123:1.2", "prn_1", "one", binding.as_str()),
+            ("slack:C123:1.2", "prn_1", "one", binding.as_str()),
+            ("wf:acl_1:p:chat", "prn_1", "one", binding.as_str()),
+            ("api::p:chat", "prn_1", "one", binding.as_str()),
+            ("api:acl_1:p:", "prn_1", "one", binding.as_str()),
+            ("thread", "prn_1", "one", binding.as_str()),
+            (personal, "someone", "one", binding.as_str()),
+            (personal, "prn_", "one", binding.as_str()),
+            (personal, "prn_1", "", binding.as_str()),
+            (personal, "prn_1", "one", "not-a-digest"),
+        ] {
+            assert!(
+                signer
+                    .sign_read_pass(thread, owner, id, bound, hour, now())
+                    .is_err(),
+                "{thread} {owner} {id}"
+            );
+        }
 
         // Not a turn, a send permit, a hand lease or a request to the brain.
         assert!(verifier.verify(&token).is_err());
         assert!(verifier.verify_approval(&token).is_err());
         assert!(signer.verifier_for(HANDS_AUDIENCE).verify(&token).is_err());
-        assert!(verifier.verify_brain_request(&token, "thread").is_err());
+        assert!(verifier.verify_brain_request(&token, personal).is_err());
         let hands = signer.verifier_for(HANDS_AUDIENCE);
         assert!(hands.verify_read_pass(&token).is_err());
         // And none of those is a read pass.
         let approval = signer
-            .sign_approval("thread", "prn_1", "one", &binding, &binding, now())
+            .sign_approval(personal, "prn_1", "one", &binding, &binding, now())
             .unwrap();
         let turn = signer.sign(&grant(), now()).unwrap().0;
-        let brain = signer.sign_brain_request("thread", now()).unwrap().0;
+        let brain = signer.sign_brain_request(personal, now()).unwrap().0;
         for other in [approval, turn, brain] {
             assert!(verifier.verify_read_pass(&other).is_err());
         }
 
+        let legacy = |thread, owner, id, bound, channel| {
+            signer
+                .sign_legacy_read_pass(thread, owner, id, bound, channel, hour, now())
+                .unwrap()
+        };
         for bad in [
-            sign("prn_1", None, now(), now()),
-            sign("prn_1", None, i64::MAX, now() - TTL_SECS - 1),
-            sign("prn_1", None, hour * 2, now() + LEEWAY_SECS as i64 + 1_000),
-            sign("someone", None, hour, now()),
+            sign("prn_1", now(), now()),
+            sign("prn_1", i64::MAX, now() - TTL_SECS - 1),
+            sign("prn_1", hour * 2, now() + LEEWAY_SECS as i64 + 1_000),
+            legacy("api:acl_1:s:chat", "prn_1", "one", &binding, None),
+            legacy(
+                "api:acl_1:s:chat",
+                "prn_1",
+                "one",
+                &binding,
+                Some("partner-x"),
+            ),
+            legacy(personal, "prn_1", "one", &binding, Some("partner-x")),
+            legacy(personal, "prn_1", "one", &binding, Some("")),
+            legacy("api:acl_1:case:chat:inq_1", "prn_1", "one", &binding, None),
+            legacy("slack:D123:1.2", "prn_1", "one", &binding, None),
+            legacy("thread", "prn_1", "one", &binding, None),
+            legacy(personal, "someone", "one", &binding, None),
+            legacy(personal, "prn_", "one", &binding, None),
+            legacy(personal, "prn_1", "", &binding, None),
+            legacy(personal, "prn_1", "one", "short", None),
         ] {
             assert!(verifier.verify_read_pass(&bad).is_err());
         }

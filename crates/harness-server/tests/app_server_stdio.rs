@@ -130,6 +130,8 @@ for line in sys.stdin:
     elif (claude and value.get('type') == 'user') or method == 'turn/start':
         turn += 1
         question = {'header':'Project','question':'Which project?','options':[{'label':'Alpha','description':'First fit'},{'label':'Beta','description':'Second fit'}],'multiSelect':False}
+        if 'missing header' in line:
+            del question['header']
         if claude:
             emit({'type':'control_request','request_id':'native-reused-id','request':{'subtype':'can_use_tool','tool_name':'AskUserQuestion','tool_use_id':'tool-'+str(turn),'input':{'questions':[question]}}})
         else:
@@ -314,9 +316,26 @@ fn native_questions_are_cancelled_when_the_turn_is_interrupted() {
 
 #[test]
 fn native_questions_are_denied_when_the_ingress_has_not_opted_in() {
+    assert_native_questions_denied(json!({
+        "type": "user",
+        "text": "Unattended task",
+        "trace_metadata": {"execution_id": "execution"}
+    }));
+}
+
+#[test]
+fn native_questions_still_require_a_header_when_the_ingress_opts_in() {
+    assert_native_questions_denied(json!({
+        "type": "user",
+        "text": "missing header",
+        "trace_metadata": {"execution_id": "execution", "supports_user_input": true}
+    }));
+}
+
+fn assert_native_questions_denied(input: Value) {
     for harness in [Harness::ClaudeCode, Harness::Codex] {
         let (mut process, script, log) = question_bridge(harness);
-        process.send(json!({"type":"user","text":"Unattended task","trace_metadata":{"execution_id":"execution"}}));
+        process.send(input.clone());
         assert_eq!(
             read_question_method(&mut process, "turn/completed")["params"]["turn"]["status"],
             "completed"
@@ -3091,10 +3110,13 @@ fn fake_codex_blocks_mode_forwards_traceparent_to_app_server_requests() {
 }
 
 #[test]
-fn fake_codex_blocks_mode_forwards_reasoning_as_turn_start_effort() {
+fn fake_codex_blocks_mode_restores_thread_effort_after_a_one_turn_override() {
     let fake_codex = temp_path("fake-codex-effort.sh");
     let fake_codex_log = temp_path("fake-codex-effort-requests.jsonl");
-    let script = fake_codex_app_server_script(&fake_codex_log);
+    let script = fake_codex_app_server_script(&fake_codex_log).replace(
+        r#""result":{"thread":{"id":"thread-1"}}"#,
+        r#""result":{"thread":{"id":"thread-1"},"reasoningEffort":"low"}"#,
+    );
     write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks(
@@ -3105,32 +3127,25 @@ fn fake_codex_blocks_mode_forwards_reasoning_as_turn_start_effort() {
             fake_codex.to_str().expect("utf-8 fake codex path"),
         )),
     );
-    let turn = bridge.run_blocks_user_line(
-        json!({
-            "type": "user",
-            "thread_key": "slack:C123:123.456",
-            "reasoning": "max",
-            "message": {
-                "role": "user",
-                "content": [{"type": "text", "text": "say codex blocks"}],
-            },
-        }),
-        Duration::from_secs(10),
-    );
+    let mut input = json!({
+        "type": "user",
+        "thread_key": "slack:C123:123.456",
+        "message": {"role": "user", "content": [{"type": "text", "text": "say codex blocks"}]},
+    });
+    let follow_up = input.clone();
+    input["reasoning"] = json!("max");
+    assert_completed_turn(&bridge.run_blocks_user_line(input, Duration::from_secs(10)));
+    assert_completed_turn(&bridge.run_blocks_user_line(follow_up, Duration::from_secs(10)));
     bridge.finish_successfully();
-    assert_completed_turn(&turn);
 
     let requests = std::fs::read_to_string(&fake_codex_log).expect("read fake codex request log");
-    let turn_start = requests
+    let efforts: Vec<_> = requests
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("fake codex request JSON"))
-        .find(|value| value.get("method").and_then(Value::as_str) == Some("turn/start"))
-        .expect("blocks mode did not send turn/start");
-    assert_eq!(
-        turn_start.pointer("/params/effort").and_then(Value::as_str),
-        Some("max"),
-        "reasoning should be forwarded as turn/start effort; turn_start={turn_start}"
-    );
+        .filter(|request| request["method"] == "turn/start")
+        .map(|request| request["params"]["effort"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("max"), json!("low")]);
 
     let _ = std::fs::remove_file(fake_codex);
     let _ = std::fs::remove_file(fake_codex_log);

@@ -14,6 +14,27 @@ from unittest import mock
 import install_tool_shims
 
 
+class WorkspaceSkillsTest(unittest.TestCase):
+    def test_only_agent_workspaces_get_a_claude_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "skills"
+            (source / "example").mkdir(parents=True)
+            (source / "example" / "SKILL.md").write_text("fixture")
+            for workload in ("agent", "workflow-host"):
+                workspace = root / workload
+                with mock.patch.dict(os.environ, {"CENTAUR_WORKLOAD": workload}), mock.patch.object(
+                    install_tool_shims, "_skill_sources", return_value=[source]
+                ):
+                    self.assertEqual(install_tool_shims._refresh_skill_dirs(workspace), 1)
+                skills = workspace / ".agents" / "skills"
+                self.assertEqual((skills / "example" / "SKILL.md").read_text(), "fixture")
+                if workload == "agent":
+                    self.assertEqual((workspace / ".claude" / "skills").resolve(), skills)
+                else:
+                    self.assertFalse((workspace / ".claude").exists())
+
+
 class CopyPublishedToolsTest(unittest.TestCase):
     def test_copies_tool_dirs_and_skips_duplicate_names(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

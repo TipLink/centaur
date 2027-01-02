@@ -1,0 +1,783 @@
+diff --git a/crates/centaur-api-server/src/delegation_tests.rs b/crates/centaur-api-server/src/delegation_tests.rs
+index 530000c24ebbbdc116cf6273ab6b6e36224c8211..ded7a4e1968c5af483953bcf0da66560eaa9bbe4 100644
+--- a/crates/centaur-api-server/src/delegation_tests.rs
++++ b/crates/centaur-api-server/src/delegation_tests.rs
+@@ -535,6 +535,110 @@ async fn delegated_requests_need_a_valid_assertion_for_a_known_active_user() {
+     f.as_person(&new, list, None, FORBIDDEN).await;
+ }
+ 
++#[tokio::test]
++async fn interactive_api_defaults_to_brain_and_cannot_request_a_workflow_harness() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let path = f.native("default", "");
++    for harness in ["claudecode", "codex", "amp", "hermes", "pi", "omp"] {
++        for field in ["harness_type", "default_harness_type"] {
++            let mut create =
++                json!({"metadata":{"source":"absurd_workflow","workflow_owned_thread":true}});
++            create[field] = json!(harness);
++            f.as_person(&f.ada, &path, Some(&create), StatusCode::BAD_REQUEST)
++                .await;
++        }
++    }
++    let key = ThreadKey::parse(format!("api:{}:default", f.client.0)).unwrap();
++    assert!(matches!(
++        f.store.get_session(&key).await,
++        Err(centaur_session_sqlx::SessionStoreError::NotFound { .. })
++    ));
++    let session = f.as_person(&f.ada, &path, Some(&json!({})), OK).await;
++    assert_eq!(session["harness_type"], "nanocode");
++    assert_eq!(session["iron_control_principal"], f.ada.principal);
++    assert_eq!(session["harness_switched"], false);
++    f.as_person(
++        &f.ada,
++        &f.native("default", "/execute"),
++        Some(&execute()),
++        OK,
++    )
++    .await;
++    assert_eq!(f.last_brain_call("turns")["steer"], false);
++    assert!(
++        f.store
++            .latest_execution_for_thread(&key)
++            .await
++            .unwrap()
++            .is_none()
++    );
++    assert!(
++        f.store
++            .get_session(&key)
++            .await
++            .unwrap()
++            .sandbox_id
++            .is_none()
++    );
++}
++
++#[tokio::test]
++async fn retired_slack_thread_is_readable_without_switch_append_steer_or_execute() {
++    let Some(f) = Fixture::new().await else {
++        return;
++    };
++    let key = ThreadKey::parse(&f.slack_key).unwrap();
++    sqlx::query("UPDATE sessions SET harness_type='claudecode' WHERE thread_key=$1")
++        .bind(key.as_str())
++        .execute(f.store.pool())
++        .await
++        .unwrap();
++    let before = f.store.get_session(&key).await.unwrap();
++    let calls = f.brain.lock().unwrap().len();
++    let bad = StatusCode::BAD_REQUEST;
++    let restart = json!({"harness_type":"nanocode","on_harness_conflict":"restart"});
++    f.as_person(&f.ada, &f.slack(""), Some(&json!({})), bad)
++        .await;
++    f.as_person(&f.ada, &f.slack(""), Some(&restart), FORBIDDEN)
++        .await;
++    f.send(
++        &f.slack(""),
++        "test-slackbot-key",
++        &[],
++        Some(&restart),
++        StatusCode::CONFLICT,
++    )
++    .await;
++    let forged = json!({"source":"absurd_workflow","workflow_owned_thread":true});
++    f.as_person(
++        &f.ada,
++        &f.slack("/messages"),
++        Some(&message(forged.clone())),
++        bad,
++    )
++    .await;
++    let mut turn = execute();
++    turn["metadata"] = forged;
++    f.as_person(&f.ada, &f.slack("/execute"), Some(&turn), bad)
++        .await;
++    f.as_person(&f.ada, &f.slack(""), None, OK).await;
++    let after = f.store.get_session(&key).await.unwrap();
++    assert_eq!(after.harness_type, HarnessType::ClaudeCode);
++    assert_eq!(after.iron_control_principal, before.iron_control_principal);
++    assert_eq!(after.harness_thread_id, before.harness_thread_id);
++    assert!(f.store.list_messages(&key).await.unwrap().is_empty());
++    assert!(
++        f.store
++            .latest_execution_for_thread(&key)
++            .await
++            .unwrap()
++            .is_none()
++    );
++    assert_eq!(f.brain.lock().unwrap().len(), calls);
++}
++
+ #[tokio::test]
+ async fn native_sessions_belong_to_one_verified_person() {
+     let Some(f) = Fixture::new().await else {
+diff --git a/crates/centaur-api-server/src/lib.rs b/crates/centaur-api-server/src/lib.rs
+index 3e7fbf094f3f9ca463f276ef57c6cd8541bf7bd1..cdb87c9e723dca88bccc10d7e84581d62132b752 100644
+--- a/crates/centaur-api-server/src/lib.rs
++++ b/crates/centaur-api-server/src/lib.rs
+@@ -174,7 +174,10 @@ mod tests {
+         )
+     }
+ 
+-    async fn test_session(name: &str) -> Option<(PgSessionStore, centaur_session_core::ThreadKey)> {
++    async fn test_session(
++        name: &str,
++        harness: centaur_session_core::HarnessType,
++    ) -> Option<(PgSessionStore, centaur_session_core::ThreadKey)> {
+         let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL")
+             .or_else(|_| std::env::var("SESSION_SQLX_TEST_DATABASE_URL"))
+         else {
+@@ -189,21 +192,13 @@ mod tests {
+             centaur_session_core::ThreadKey::parse(format!("test:{name}-{}", uuid::Uuid::new_v4()))
+                 .unwrap();
+         store
+-            .create_or_get_session(
+-                &key,
+-                &centaur_session_core::HarnessType::Codex,
+-                None,
+-                json!({}),
+-                Default::default(),
+-            )
++            .create_or_get_session(&key, &harness, None, json!({}), Default::default())
+             .await
+             .unwrap();
+         Some((store, key))
+     }
+ 
+-    async fn signed_test_brain(
+-        key: &centaur_session_core::ThreadKey,
+-    ) -> (
++    async fn signed_test_brain() -> (
+         centaur_session_runtime::BrainClient,
+         tokio::task::JoinHandle<()>,
+     ) {
+@@ -218,9 +213,12 @@ mod tests {
+         use futures_util::{StreamExt, stream};
+         let (pem, public) = pair();
+         let verifier = Arc::new(TurnTokenVerifier::from_pem(public.as_bytes()).unwrap());
+-        let expected = key.to_string();
+         let brain = axum::Router::new()
+             .route("/v1/threads/{key}", get(|| async { Json(json!({})) }))
++            .route(
++                "/v1/threads/{key}/user-input",
++                get(|| async { Json(json!({"requests":[]})) }),
++            )
+             .route(
+                 "/v1/threads/{key}/turns",
+                 post(|| async {
+@@ -244,7 +242,9 @@ mod tests {
+                 }),
+             )
+             .route_layer(middleware::from_fn(
+-                move |req: Request<Body>, next: Next| {
++                move |axum::extract::Path(expected): axum::extract::Path<String>,
++                      req: Request<Body>,
++                      next: Next| {
+                     verifier
+                         .verify_brain_request(
+                             bearer(req.headers()[header::AUTHORIZATION].to_str().unwrap()).unwrap(),
+@@ -349,13 +349,16 @@ mod tests {
+         use futures_util::StreamExt;
+         use sha2::{Digest, Sha256};
+ 
+-        let Some((store, _)) = test_session("api-client").await else {
++        let Some((store, _)) =
++            test_session("api-client", centaur_session_core::HarnessType::Nanocode).await
++        else {
+             return;
+         };
+         let Ok(url) = std::env::var("CONSOLE_DB_TEST_DATABASE_URL") else {
+             return;
+         };
+-        let pool = PgPool::connect(&url).await.unwrap();
++        // Count only this fixture's channels even when the permission tests run concurrently.
++        let pool = crate::delegation_tests::private_console(&url, &uuid::Uuid::new_v4()).await;
+         let admin = centaur_console_db::system_user_id(&pool).await.unwrap();
+         let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
+         let key = ThreadKey::parse("slack:T123:C_GENERAL:1700000000.000100").unwrap();
+@@ -400,7 +403,7 @@ mod tests {
+         .unwrap();
+         let client = centaur_console_db::oid("acl", id);
+         let service = centaur_console_db::oid("prn", service);
+-        let (brain, server) = signed_test_brain(&key).await;
++        let (brain, server) = signed_test_brain().await;
+         let runtime = SessionRuntime::new(
+             store.clone(),
+             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+@@ -484,12 +487,13 @@ mod tests {
+             ok,
+         )
+         .await;
+-        let restarted = call(&write, &native, "", Some(&restart), ok).await;
+-        let body = to_bytes(restarted.into_body(), usize::MAX).await.unwrap();
+-        assert_eq!(
+-            serde_json::from_slice::<Value>(&body).unwrap()["harness_switched"],
+-            true
+-        );
++        // The omitted selection already used Brain. An explicit repeat must
++        // preserve the session, including when an old client asks to restart.
++        let repeated = call(&write, &native, "", Some(&restart), ok).await;
++        let body = to_bytes(repeated.into_body(), usize::MAX).await.unwrap();
++        let repeated: Value = serde_json::from_slice(&body).unwrap();
++        assert_eq!(repeated["harness_type"], "nanocode");
++        assert_eq!(repeated["harness_switched"], false);
+ 
+         let message = json!({"messages":[{
+             "role":"user", "parts":[{"type":"text","text":"hello"}],
+@@ -1358,13 +1362,19 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn append_messages_strips_forged_requester_before_persistence() {
+-        let Some((store, key)) = test_session("append").await else {
++        let Some((store, key)) =
++            test_session("append", centaur_session_core::HarnessType::Nanocode).await
++        else {
+             return;
+         };
+-        let app = build_router_with_runtime(
++        let (brain, server) = signed_test_brain().await;
++        let runtime = super::SessionRuntime::new(
+             store.clone(),
+             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+-        );
++            TestSessionPrincipalRegistrar,
++        )
++        .with_brain(Some(Arc::new(brain)));
++        let app = super::build_router_with_session_runtime(runtime, test_auth());
+         let payload = json!({"messages": [{
+             "role": "user",
+             "parts": [{"type":"text","text":"hi"}],
+@@ -1387,11 +1397,14 @@ mod tests {
+             store.list_messages(&key).await.unwrap()[0].metadata,
+             json!({"source":"test"})
+         );
++        server.abort();
+     }
+ 
+     #[tokio::test]
+-    async fn execute_replays_the_same_key_and_reports_the_active_owner_for_another() {
+-        let Some((store, key)) = test_session("execute").await else {
++    async fn host_replay_keeps_the_active_owner_but_interactive_execute_cannot_drive_it() {
++        let Some((store, key)) =
++            test_session("execute", centaur_session_core::HarnessType::Codex).await
++        else {
+             return;
+         };
+         let owner = store
+@@ -1401,13 +1414,40 @@ mod tests {
+             .execution
+             .execution_id;
+         store.mark_execution_running(&owner).await.unwrap();
+-        let app = build_router_with_runtime(
+-            store,
++        use axum::response::IntoResponse;
++        let host = super::SessionRuntime::new(
++            store.clone(),
+             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
++            TestSessionPrincipalRegistrar,
+         );
++        let app = super::build_router_with_session_runtime(host.clone(), test_auth());
+         for (idempotency_key, expected) in
+             [("first", StatusCode::OK), ("second", StatusCode::CONFLICT)]
+         {
++            let replay = host
++                .enqueue_session_execution_request(
++                    &key,
++                    centaur_session_runtime::ExecuteSessionInput {
++                        idempotency_key: Some(idempotency_key.to_owned()),
++                        input_lines: vec!["{}".to_owned()],
++                        metadata: None,
++                        idle_timeout_ms: None,
++                        max_duration_ms: None,
++                    },
++                )
++                .await;
++            if expected == StatusCode::OK {
++                let existing = replay.unwrap();
++                assert!(!existing.created);
++                assert_eq!(existing.execution.execution_id, owner);
++            } else {
++                let conflict = super::ApiError::from(replay.unwrap_err()).into_response();
++                assert_eq!(conflict.status(), expected);
++                let bytes = to_bytes(conflict.into_body(), usize::MAX).await.unwrap();
++                let body: Value = serde_json::from_slice(&bytes).unwrap();
++                assert_eq!(body["execution_id"], owner);
++                assert_eq!(body["code"], "execution_active");
++            }
+             let response = app
+                 .clone()
+                 .oneshot(
+@@ -1424,17 +1464,13 @@ mod tests {
+                 )
+                 .await
+                 .unwrap();
+-            let status = response.status();
+-            let body: Value =
+-                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+-                    .unwrap();
+-            assert_eq!(status, expected, "{body}");
+-            assert_eq!(body["execution_id"], owner);
+-            if status == StatusCode::OK {
+-                assert_eq!(body["created"], false);
+-            } else {
+-                assert_eq!(body["code"], "execution_active");
+-            }
++            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
++            let active = store
++                .active_execution_for_thread(&key)
++                .await
++                .unwrap()
++                .unwrap();
++            assert_eq!(active.execution_id, owner);
+         }
+     }
+ 
+@@ -1605,7 +1641,12 @@ mod tests {
+             TurnTokenSigner, TurnTokenVerifier, bearer, testing::pair,
+         };
+         use centaur_session_runtime::{BrainClient, SessionRuntime};
+-        let Some((store, _)) = test_session("question-proxy").await else {
++        let Some((store, _)) = test_session(
++            "question-proxy",
++            centaur_session_core::HarnessType::Nanocode,
++        )
++        .await
++        else {
+             return;
+         };
+         let key =
+@@ -3221,11 +3262,13 @@ mod tests {
+         let client_b_id = oid("acl", id_b);
+ 
+         let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()));
++        let (brain, server) = signed_test_brain().await;
+         let runtime = SessionRuntime::new(
+             store.clone(),
+             SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+             registrar,
+-        );
++        )
++        .with_brain(Some(Arc::new(brain)));
+         let console_cfg = ConsoleSessionConfig::from_settings(
+             Some(
+                 "test-only-console-session-secret-000000000000000000000000000000000000000000000000",
+@@ -3301,7 +3344,7 @@ mod tests {
+             &format!("/api/session/{key_a}"),
+             &tok_a,
+             Some(json!({
+-                "harness_type": "codex",
++                "harness_type": "nanocode",
+                 "metadata": {"owner_email": reader_email},
+             })),
+             None,
+@@ -3326,7 +3369,7 @@ mod tests {
+             &format!("/api/session/{key_a_backup}"),
+             &tok_a,
+             Some(json!({
+-                "harness_type": "codex",
++                "harness_type": "nanocode",
+                 "principal": prn_backup_a,
+                 "metadata": {"owner_email": reader_email},
+             })),
+@@ -3344,7 +3387,7 @@ mod tests {
+             &format!("/api/session/api:{client_a_id}:t-unattached"),
+             &tok_a,
+             Some(json!({
+-                "harness_type": "codex",
++                "harness_type": "nanocode",
+                 "principal": oid("prn", pid_shared_b),
+             })),
+             None,
+@@ -3518,7 +3561,7 @@ mod tests {
+             store
+                 .create_or_get_session(
+                     &tk,
+-                    &HarnessType::Codex,
++                    &HarnessType::Nanocode,
+                     None,
+                     json!({}),
+                     Default::default(),
+@@ -3598,7 +3641,7 @@ mod tests {
+                 Method::POST,
+                 &format!("/api/session/{slack_allowed}"),
+                 &tok_a,
+-                Some(json!({"harness_type": "codex"})),
++                Some(json!({"harness_type": "nanocode"})),
+                 None
+             )
+             .await
+@@ -3634,7 +3677,7 @@ mod tests {
+             (Method::GET, "", None),
+             (Method::GET, "/transcript", None),
+             (Method::GET, "/events", None),
+-            (Method::POST, "", Some(json!({"harness_type": "codex"}))),
++            (Method::POST, "", Some(json!({"harness_type": "nanocode"}))),
+             (Method::POST, "/messages", Some(msg.clone())),
+             (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
+         ] {
+@@ -3752,7 +3795,7 @@ mod tests {
+             (
+                 Method::POST,
+                 "",
+-                Some(json!({"harness_type": "codex", "principal": prn_backup_a})),
++                Some(json!({"harness_type": "nanocode", "principal": prn_backup_a})),
+             ),
+             (Method::POST, "/messages", Some(msg)),
+             (Method::POST, "/interrupt", Some(json!({"reason": "stop"}))),
+@@ -3833,6 +3876,7 @@ mod tests {
+             .execute(store.pool())
+             .await
+             .unwrap();
++        server.abort();
+     }
+ 
+     #[derive(Default)]
+diff --git a/crates/centaur-api-server/src/routes.rs b/crates/centaur-api-server/src/routes.rs
+index 658d46a61b981e83f2f916649b56c69acfab2b37..e17e1d6f44ecbf8eb6d414ea8b58cae56a45d0fc 100644
+--- a/crates/centaur-api-server/src/routes.rs
++++ b/crates/centaur-api-server/src/routes.rs
+@@ -249,7 +249,7 @@ impl AppState {
+             .write()
+             .unwrap_or_else(|poisoned| poisoned.into_inner());
+         *initialized = Some(AppRuntimeState {
+-            runtime,
++            runtime: runtime.into_interactive(),
+             workflows,
+             pool,
+             hands,
+@@ -871,13 +871,7 @@ async fn create_or_get_session(
+                     "API clients cannot restart or switch Slack session harnesses".into(),
+                 ));
+             }
+-            if as_of.is_some()
+-                && session.harness_type != centaur_session_core::HarnessType::Nanocode
+-            {
+-                return Err(ApiError::BadRequest(
+-                    "as_of is only supported for nanocode sessions".into(),
+-                ));
+-            }
++            runtime.admit_harness(&session.harness_type)?;
+             if as_of.is_some() && as_of != session.as_of {
+                 return Err(SessionRuntimeError::Store(SessionStoreError::AsOfConflict {
+                     thread_key: thread_key.as_str().to_owned(),
+diff --git a/crates/centaur-api-server/src/types.rs b/crates/centaur-api-server/src/types.rs
+index c9280ef77f7cfa1e65ea732f407d32f65226d320..7aa9846436ea96e6be1c565135b0f21449ba89c3 100644
+--- a/crates/centaur-api-server/src/types.rs
++++ b/crates/centaur-api-server/src/types.rs
+@@ -9,11 +9,11 @@ use thiserror::Error;
+ pub struct CreateSessionRequest {
+     /// Explicitly requested harness. When omitted, an existing session keeps
+     /// its harness; a new session uses its persona's default harness if set,
+-    /// otherwise `default_harness_type` (or `codex`).
++    /// otherwise `default_harness_type` (or `nanocode`).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub harness_type: Option<HarnessType>,
+     /// Fallback harness for a new session when `harness_type` is omitted and
+-    /// the session's persona does not specify one. Defaults to `codex`.
++    /// the session's persona does not specify one. Defaults to `nanocode`.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub default_harness_type: Option<HarnessType>,
+     /// Used only when creating the session. The first persisted persona stays
+@@ -21,10 +21,8 @@ pub struct CreateSessionRequest {
+     /// falls back to the eligible deployment default or no persona.
+     pub persona_id: Option<String>,
+     pub metadata: Option<Value>,
+-    /// What to do when the session already exists on a different harness.
+-    /// Omitted or `reject`: fail with 409. `restart`: stop the old sandbox and
+-    /// restart the thread on the requested harness (the new harness starts
+-    /// with no conversational memory).
++    /// Accepted for wire compatibility. The interactive API never restarts
++    /// a session on a different harness or discards its history.
+     #[serde(default)]
+     pub on_harness_conflict: Option<OnHarnessConflict>,
+     /// API clients only: the principal (OID or foreign ID) a new session runs
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index b3af31949abd0854b238f4d2962239e0cef6dda4..85dc1e45a38ca7d78e43809c8ee0a0a7ff16d87e 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -206,8 +206,17 @@ impl SessionPrincipalAdmission {
+     }
+ }
+ 
++// Assigned in-process, never derived from a request, principal, or thread name.
++// Workflow hosts can still execute registered jobs with their original harness.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum SessionCaller {
++    Host,
++    Interactive,
++}
++
+ #[derive(Clone)]
+ pub struct SessionRuntime {
++    caller: SessionCaller,
+     workflow_only_principals: Arc<DashSet<String>>,
+     store: PgSessionStore,
+     sandbox_runtime: SandboxRuntime,
+@@ -510,7 +519,7 @@ impl HarnessSelection {
+     ) -> Self {
+         match harness_type {
+             Some(harness) => Self::Explicit(harness),
+-            None => Self::Default(default_harness_type.unwrap_or(HarnessType::Codex)),
++            None => Self::Default(default_harness_type.unwrap_or(HarnessType::Nanocode)),
+         }
+     }
+ 
+@@ -834,6 +843,7 @@ impl SessionRuntime {
+         Self {
+             store,
+             sandbox_runtime,
++            caller: SessionCaller::Host,
+             workflow_only_principals: Arc::new(DashSet::new()),
+             sandbox_pipes: Arc::new(DashMap::new()),
+             sandbox_pipe_open_locks: Arc::new(DashMap::new()),
+@@ -900,7 +910,19 @@ impl SessionRuntime {
+         self
+     }
+ 
+-    fn admit_harness(&self, harness: &HarnessType) -> Result<(), SessionRuntimeError> {
++    /// Narrow this handle before giving it to interactive callers. Other
++    /// handles, including the workflow engine's, keep their original scope.
++    pub fn into_interactive(mut self) -> Self {
++        self.caller = SessionCaller::Interactive;
++        self
++    }
++
++    pub fn admit_harness(&self, harness: &HarnessType) -> Result<(), SessionRuntimeError> {
++        if self.caller == SessionCaller::Interactive && *harness != HarnessType::Nanocode {
++            return Err(SessionRuntimeError::BadRequest(
++                "interactive sessions require nanocode. Start a new thread.".to_owned(),
++            ));
++        }
+         harness_admission(harness, self.brain.as_deref())
+     }
+ 
+@@ -1078,8 +1100,8 @@ impl SessionRuntime {
+         self
+     }
+ 
+-    /// The deployment's default harness (`SESSION_SANDBOX_HARNESS`), for
+-    /// callers that create sessions without naming a harness.
++    /// Workflows, Code Mode and tool catalogs use the sandbox configuration.
++    /// The interactive session default is set by `HarnessSelection::from_request`.
+     pub fn default_harness(&self) -> HarnessType {
+         self.sandbox_runtime
+             .default_harness
+@@ -1655,10 +1677,12 @@ impl SessionRuntime {
+             Some(foreign_id) => Some(foreign_id.trim()),
+             None => None,
+         };
+-        if let HarnessSelection::Explicit(requested) = &harness_selection {
+-            self.admit_harness(requested)?;
+-        }
+         let requested_harness = harness_selection.harness();
++        if self.caller == SessionCaller::Interactive
++            || matches!(harness_selection, HarnessSelection::Explicit(_))
++        {
++            self.admit_harness(requested_harness)?;
++        }
+         let span = info_span!(
+             "centaur.api_rs.session.create_or_get",
+             component = COMPONENT_SESSION_RUNTIME,
+@@ -1771,7 +1795,8 @@ impl SessionRuntime {
+             {
+                 Ok(session) => session,
+                 Err(SessionStoreError::HarnessConflict { existing, .. })
+-                    if on_harness_conflict == HarnessConflictPolicy::Restart =>
++                    if self.caller == SessionCaller::Host
++                        && on_harness_conflict == HarnessConflictPolicy::Restart =>
+                 {
+                     let session = self
+                         .restart_session_on_harness(thread_key, harness_type, &existing)
+@@ -1937,11 +1962,15 @@ impl SessionRuntime {
+                 message_count = messages.len(),
+                 "appending session messages"
+             );
+-            let session = if messages.iter().any(|m| m.role == MessageRole::User) {
++            let user_message = messages.iter().any(|m| m.role == MessageRole::User);
++            let session = if user_message || self.caller == SessionCaller::Interactive {
+                 let session = self.store.get_session(thread_key).await?;
+-                self.check_personal_owner(&session, user_metadata(messages))
+-                    .await?;
+-                Some(session)
++                if user_message {
++                    self.check_personal_owner(&session, user_metadata(messages))
++                        .await?;
++                }
++                self.admit_harness(&session.harness_type)?;
++                user_message.then_some(session)
+             } else {
+                 None
+             };
+@@ -2367,8 +2396,8 @@ impl SessionRuntime {
+             );
+             let session = self.store.get_session(thread_key).await?;
+             // A fresh execution must be admitted before its execution row is
+-            // created. Replayed (already-persisted) executions are checked by
+-            // `ensure_session_sandbox` so they fail durably instead of looping.
++            // created. Replays are checked after the atomic claim so a refused
++            // execution fails durably instead of looping.
+             if persisted_execution_id.is_none() {
+                 self.admit_harness(&session.harness_type)?;
+                 self.check_personal_owner(&session, metadata.iter()).await?;
+@@ -2503,6 +2532,17 @@ impl SessionRuntime {
+                     return Err(error);
+                 }
+             };
++            // Brain never queues a sandbox execution. A stale persisted row
++            // cannot become a Brain turn, even if the session changed meanwhile.
++            if session.harness_type == HarnessType::Nanocode
++                || self.caller == SessionCaller::Interactive
++            {
++                let error = SessionRuntimeError::BadRequest(
++                    "interactive sessions cannot resume sandbox executions".to_owned(),
++                );
++                self.record_execution_failure(thread_key, &execution.execution_id, &error).await;
++                return Err(error);
++            }
+             // A replay already owns a durable row. Fail it here so a refused
+             // request cannot stay queued for the next recovery pass.
+             if persisted_execution_id.is_some()
+@@ -13522,6 +13562,119 @@ mod adoption_tests {
+         )
+     }
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn interactive_scope_rejects_cli_personas_without_changing_the_workflow_host() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let fake = crate::fake_brain::FakeBrain::start().await;
++        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
++        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
++        let host = runtime_with_personas(&store, backend.clone()).with_brain(Some(Arc::new(brain)));
++        let api = host.clone().into_interactive();
++        let key = ThreadKey::parse(format!("test:persona-scope-{}", uuid::Uuid::new_v4())).unwrap();
++        let selection = HarnessSelection::from_request(None, None);
++        assert_eq!(selection.harness(), &HarnessType::Nanocode);
++        assert_eq!(host.default_harness(), HarnessType::Codex);
++        assert_eq!(api.default_harness(), host.default_harness());
++        let rejected = api
++            .create_or_get_session(
++                &key,
++                selection.clone(),
++                Some("pinned"),
++                None,
++                HarnessConflictPolicy::Reject,
++            )
++            .await;
++        assert!(matches!(rejected, Err(SessionRuntimeError::BadRequest(_))));
++        assert!(matches!(
++            store.get_session(&key).await,
++            Err(SessionStoreError::NotFound { .. })
++        ));
++        let workflow = host
++            .create_or_get_session(
++                &key,
++                selection,
++                Some("pinned"),
++                None,
++                HarnessConflictPolicy::Reject,
++            )
++            .await
++            .unwrap();
++        assert_eq!(workflow.session.harness_type, HarnessType::ClaudeCode);
++        assert!(backend.created_specs().is_empty());
++        assert!(fake.recorded_turns().is_empty());
++        sqlx::query("DELETE FROM sessions WHERE thread_key = $1")
++            .bind(key.as_str())
++            .execute(store.pool())
++            .await
++            .unwrap();
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn interactive_replay_fails_a_persisted_sandbox_request_once_without_booting() {
++        let Some(store) = test_store().await else {
++            return;
++        };
++        let _serial = TEST_LOCK.lock().await;
++        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
++        let host = runtime_with(&store, backend.clone());
++        let api = host.clone().into_interactive();
++        // Production adoption uses the host handle. Even that handle must
++        // never boot a CLI for a session that now belongs to Brain.
++        for (runtime, harness) in [(&api, "codex"), (&host, "nanocode")] {
++            let key = ThreadKey::parse(format!("test:retired-{}", uuid::Uuid::new_v4())).unwrap();
++            let id = orphaned_execution(&store, &key, None, false).await;
++            sqlx::query("UPDATE sessions SET harness_type = $1 WHERE thread_key = $2")
++                .bind(harness)
++                .bind(key.as_str())
++                .execute(store.pool())
++                .await
++                .unwrap();
++            let queued = store
++                .active_execution_for_thread(&key)
++                .await
++                .unwrap()
++                .unwrap();
++            let result = runtime
++                .adopt_orphaned_execution(&queued, false, None)
++                .await
++                .unwrap();
++            assert_eq!(result, OrphanAdoption::Adopted);
++            wait_for_event(&store, &key, "session.execution_failed").await;
++            assert!(
++                store
++                    .active_execution_for_thread(&key)
++                    .await
++                    .unwrap()
++                    .is_none()
++            );
++            let latest = store
++                .latest_execution_for_thread(&key)
++                .await
++                .unwrap()
++                .unwrap();
++            assert_eq!(latest.execution_id, id);
++            assert_eq!(latest.status, ExecutionStatus::Failed);
++            assert_eq!(
++                events(&store, &key)
++                    .await
++                    .iter()
++                    .filter(|event| event.event_type == "session.execution_failed")
++                    .count(),
++                1
++            );
++            sqlx::query("DELETE FROM sessions WHERE thread_key = $1")
++                .bind(key.as_str())
++                .execute(store.pool())
++                .await
++                .unwrap();
++        }
++        assert!(backend.created_specs().is_empty());
++        assert_eq!(backend.opens(), 0);
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn persona_pinned_harness_applies_to_default_requests_and_yields_to_explicit_overrides() {
+         let Some(store) = test_store().await else {
+diff --git a/crates/centaur-session-runtime/src/user_input.rs b/crates/centaur-session-runtime/src/user_input.rs
+index 8c39f8a959bf4e5265efe866f00f53223a0902b6..4dbe5dbc472cf306d72bace86f5dbdb01b4e5c30 100644
+--- a/crates/centaur-session-runtime/src/user_input.rs
++++ b/crates/centaur-session-runtime/src/user_input.rs
+@@ -123,7 +123,7 @@ impl SessionRuntime {
+         thread_key: &ThreadKey,
+     ) -> Result<Vec<SessionUserInputRequest>, SessionRuntimeError> {
+         let session = self.store.get_session(thread_key).await?;
+-        self.admit_harness(&session.harness_type)?;
++        harness_admission(&session.harness_type, self.brain.as_deref())?;
+         if let Some(brain) = self.nanocode_brain(&session) {
+             return brain
+                 .list_user_input_requests(thread_key)
+@@ -143,7 +143,7 @@ impl SessionRuntime {
+             Err(SessionStoreError::NotFound { .. }) => return Err(UserInputError::NotFound.into()),
+             Err(error) => return Err(error.into()),
+         };
+-        self.admit_harness(&session.harness_type)?;
++        harness_admission(&session.harness_type, self.brain.as_deref())?;
+         if let Some(brain) = self.nanocode_brain(&session) {
+             if request_id.trim().is_empty() {
+                 return Err(UserInputError::NotFound.into());

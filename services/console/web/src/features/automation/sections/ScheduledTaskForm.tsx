@@ -36,7 +36,6 @@ export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[]
 
 // Select items cannot be empty, so the form keeps "default" for "no override".
 const DEFAULT_SELECT = "default";
-const HARNESS_TYPES: HarnessType[] = ["codex", "claudecode", "amp", "nanocode", "hermes", "pi", "omp"];
 const HARNESS_LABELS: Record<HarnessType, string> = {
   codex: "Codex",
   claudecode: "Claude Code",
@@ -46,11 +45,6 @@ const HARNESS_LABELS: Record<HarnessType, string> = {
   pi: "Pi",
   omp: "OMP",
 };
-export const HARNESS_OPTIONS: { value: HarnessType | typeof DEFAULT_SELECT; label: string }[] = [
-  { value: DEFAULT_SELECT, label: "Default" },
-  ...HARNESS_TYPES.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
-];
-
 const REASONING_LEVELS: ReasoningLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_SELECT; label: string }[] = [
   { value: DEFAULT_SELECT, label: "Default" },
@@ -90,7 +84,7 @@ function fromDateTimeLocalValue(local: string): string | null {
   return date.toISOString();
 }
 
-function buildSchema(initialRunAt: string) {
+function buildSchema(initialRunAt: string, harnesses: HarnessType[]) {
   return z
     .object({
       name: z.string().trim().min(1, "can't be blank").max(100, "is too long (maximum is 100 characters)"),
@@ -102,7 +96,7 @@ function buildSchema(initialRunAt: string) {
       custom_days: z.array(z.string()),
       custom_time: z.string(),
       enabled: z.boolean(),
-      harness: z.enum([DEFAULT_SELECT, ...HARNESS_TYPES]),
+      harness: z.enum([DEFAULT_SELECT, ...harnesses]),
       model: z
         .string()
         .trim()
@@ -151,8 +145,10 @@ interface ScheduledTaskFormProps {
 export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTaskFormProps) {
   const dmUserId = task.direct_message_user_id;
   const initialRunAt = toDateTimeLocalValue(task.run_at);
+  const legacy = task.harness && task.harness !== "nanocode" ? task.harness : null;
+  const harnesses: HarnessType[] = legacy ? ["nanocode", legacy] : ["nanocode"];
   const form = useForm<Values>({
-    resolver: zodResolver(buildSchema(initialRunAt)),
+    resolver: zodResolver(buildSchema(initialRunAt, harnesses)),
     defaultValues: {
       name: task.name ?? "",
       prompt: task.prompt ?? "",
@@ -393,8 +389,15 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           control={form.control}
           name="harness"
           label="Harness"
-          options={HARNESS_OPTIONS}
-          hint="Default uses Nanocode for eligible channels. Other channels use the deployment default, or Claude Code if that default is Nanocode."
+          options={[
+            { value: DEFAULT_SELECT, label: "Automatic" },
+            ...harnesses.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
+          ]}
+          hint={
+            legacy
+              ? `If you switch away from ${HARNESS_LABELS[legacy]}, you cannot select it again after saving.`
+              : "Automatic uses Nanocode in approved channels and the workflow default elsewhere. A Nanocode pin requires an approved destination."
+          }
         />
         <TextField
           control={form.control}

@@ -177,7 +177,7 @@ async function isAllowedSlackInteraction(
 }
 
 export async function isAllowedSlackMessage(
-  message: Message,
+  message: Pick<Message, 'author' | 'id' | 'raw' | 'threadId'>,
   options: SlackbotV2Options,
   logger: Logger
 ): Promise<boolean> {

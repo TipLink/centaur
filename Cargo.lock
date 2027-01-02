@@ -608,9 +608,9 @@ dependencies = [
  "centaur-codemode-protocol",
  "centaur-session-core",
  "centaur-telemetry",
+ "centaur-turn-protocol",
  "clap",
  "futures-util",
- "harness-server",
  "nanocode",
  "nanocode-executor",
  "nanocode-http",
@@ -642,6 +642,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "centaur-codemode-protocol",
+ "centaur-session-core",
  "clap",
  "eyre",
  "flate2",
@@ -673,6 +674,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "centaur-session-core",
  "jsonwebtoken",
  "serde",
  "serde_json",
@@ -1025,6 +1027,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "centaur-turn-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -2290,6 +2302,8 @@ name = "harness-server"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "centaur-session-core",
+ "centaur-turn-protocol",
  "clap",
  "image",
  "libc",

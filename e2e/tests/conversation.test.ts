@@ -1,29 +1,32 @@
-// A user starts a Slack thread with each harness and follows up in it. Each
-// answer must reach the thread once, the harness must still hold the first
-// exchange in its own session, and the thread must stay on one sandbox running
-// the requested harness.
+// CLI conversations still run inside workflows (harnesses.test.ts). A CLI
+// request in an active Slack thread must leave its Brain session intact.
 import { expect, test } from 'bun:test'
-import { model, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
+import { db, eventually, model, slack, turnTimeoutMs } from '../lib'
 
-releaseSandboxesAfterAll()
-
-for (const harness of ['codex', 'claudecode']) {
-  test.concurrent(`${harness} answers and remembers a Slack thread`, async () => {
+for (const flag of ['--codex', '--claudecode']) {
+  test.concurrent(`${flag} cannot replace an active Nanocode conversation`, async () => {
     const firstAnswer = model.says('First answer.')
     const secondAnswer = model.says('Second answer.')
+    const rejected = model.says('A retired harness must never execute.')
 
-    const thread = await slack.mention(`--${harness} Start the thread.`, firstAnswer)
-    const first = await thread.nextTurn()
+    const thread = await slack.mention('--nanocode Start the thread.', firstAnswer)
+    const first = await thread.nextBrainTurn()
     expect(first.reply).toBe(firstAnswer.text)
 
     await thread.mention('Follow up.', secondAnswer)
-    const second = await thread.nextTurn()
+    const second = await thread.nextBrainTurn()
     expect(second.reply).toBe(secondAnswer.text)
-
     for (const turn of [first, second]) expect(turn.execution.status).toBe('completed')
-    // slackbotv2 quotes earlier Slack messages into each turn, so only an
-    // assistant turn in the request proves the harness kept its own session.
-    expect(second.request?.assistantTurns).toContain(firstAnswer.text)
-    expect((await thread.sandboxes()).map(sandbox => sandbox.harness)).toEqual([harness])
-  }, 2 * turnTimeoutMs)
+    const [request] = await model.requests(secondAnswer)
+    expect(request?.assistantTurns).toContain(firstAnswer.text)
+
+    await thread.mention(`${flag} switch`, rejected)
+    const reply = await eventually('the retired harness notice', turnTimeoutMs, async () =>
+      (await thread.botReplies())[2]?.text)
+    expect(reply).toContain('Start a new thread')
+    expect(await model.requests(rejected)).toHaveLength(0)
+    const [session] = await db`select harness_type from sessions where thread_key = ${thread.key}`
+    expect(session?.harness_type).toBe('nanocode')
+    expect(await thread.sandboxes()).toEqual([])
+  }, 3 * turnTimeoutMs)
 }

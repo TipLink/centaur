@@ -262,12 +262,14 @@ async function anthropicMessage(path: string, caller: Caller, body: any): Promis
   }
   const answered = hasAnthropicToolResult(body.messages ?? [])
   if (!predicting && !answered && (reply?.questions || reply?.run)) {
+    // Follow the tool the caller actually offered. Brain exposes the same
+    // question protocol to both providers. The CLI has its own schema.
+    const native = body.tools?.some((tool: { name: string }) => tool.name === 'request_user_input')
     const input = reply.questions
-      ? { questions: reply.questions.map(({ id: _id, ...question }) => ({ ...question, multiSelect: false })) }
+      ? { questions: native ? reply.questions : reply.questions.map(({ id: _id, ...question }) => ({ ...question, multiSelect: false })) }
       : { command: reply.run, description: 'Run the scripted command' }
-    const content = {
-      type: 'tool_use', id: `toolu_${randomUUID()}`, name: reply.questions ? 'AskUserQuestion' : 'Bash', input
-    }
+    const name = reply.questions ? (native ? 'request_user_input' : 'AskUserQuestion') : 'Bash'
+    const content = { type: 'tool_use', id: `toolu_${randomUUID()}`, name, input }
     if (!body.stream) return Response.json({ ...message, content: [content], stop_reason: 'tool_use' })
     return sse([
       { type: 'message_start', message },
@@ -298,12 +300,13 @@ function record(
   body: any,
   conversation: unknown[]
 ): Reply | undefined {
-  // Claude returns tool results as a new user message without the script token.
-  // Its native prediction also appends a user message without the script token.
-  // Only these continuations inherit the preceding conversation's script.
+  // Only provider continuations without a new script inherit the preceding
+  // script. Nanocode asks once more on an empty OpenAI answer.
+  const input = lastUserText(conversation)
   const continuation = provider === 'anthropic'
-    && (hasAnthropicToolResult(conversation) || isAnthropicPromptSuggestion(conversation))
-  const reply = findReply(lastUserText(conversation)) ?? (continuation ? findReply(JSON.stringify(conversation)) : undefined)
+    ? hasAnthropicToolResult(conversation) || isAnthropicPromptSuggestion(conversation)
+    : input.includes('<empty_response>')
+  const reply = findReply(input) ?? (continuation ? findReply(JSON.stringify(conversation)) : undefined)
   requests.push({
     at: new Date().toISOString(),
     provider,

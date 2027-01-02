@@ -400,6 +400,16 @@ impl ThreadKey {
         }
     }
 
+    /// Interactive rooms share a model context. Case and workflow sessions
+    /// have their own access rules, so they are not implied by !is_private().
+    pub fn is_shared_room(&self) -> bool {
+        self.app_chat() == Some(AppChat::Shared)
+            || matches!(
+                self.chat_destination(),
+                Some(ChatDestination::Slack { channel_id, .. }) if !channel_id.starts_with('D')
+            )
+    }
+
     /// Whether one person has this chat to themselves: a Slack 1:1 direct
     /// message or a personal app chat. It says who is in the room and grants
     /// nothing.
@@ -966,6 +976,29 @@ mod tests {
                 .chat_destination()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn shared_rooms_cover_native_and_slack_conversation_keys() {
+        for (key, shared) in [
+            ("C123:1.2", true),
+            ("G123:1.2", true),
+            ("slack:T1:C123:1.2", true),
+            ("slack:bot:ea:G123:1.2", true),
+            ("slack:bot:ea:T1:C123:1.2", true),
+            ("api:acl_1:s:one", true),
+            ("api:acl_1:p:one", false),
+            ("api:acl_1:case:one:inq_1", false),
+            ("slack:D123:1.2", false),
+            ("slack:bot:ea:T1:D123:1.2", false),
+            ("wf:acl_1:s:one", false),
+        ] {
+            assert_eq!(
+                ThreadKey::parse(key).unwrap().is_shared_room(),
+                shared,
+                "{key}"
+            );
+        }
     }
 
     #[test]

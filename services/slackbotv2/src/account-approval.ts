@@ -21,11 +21,11 @@ const MODAL_BLOCK_LIMIT = 100
 const MODAL_BYTE_LIMIT = 250_000
 const HEADER_TEXT_LIMIT = 150
 /** The question and the button of the actions we know. Slack allows 24 characters for each. */
-const GMAIL_ACTIONS: Record<string, [title: string, button: string]> = {
-  'Send email': ['Send this email?', 'Send email'],
-  'Create unsent draft': ['Save this draft?', 'Save draft'],
-  'Replace unsent draft': ['Replace this draft?', 'Replace draft'],
-  'Read draft': ['Read this draft?', 'Read draft']
+const GMAIL_ACTIONS: Record<string, { choice: 'allow' | 'send'; title: string; button: string }> = {
+  'Send email': { choice: 'send', title: 'Send this email?', button: 'Send email' },
+  'Create unsent draft': { choice: 'allow', title: 'Save this draft?', button: 'Save draft' },
+  'Replace unsent draft': { choice: 'allow', title: 'Replace this draft?', button: 'Replace draft' },
+  'Read draft': { choice: 'allow', title: 'Read this draft?', button: 'Read draft' }
 }
 const NOT_YOURS = 'Only the person who asked can review this.'
 const GONE = 'This request is no longer waiting. Nothing was approved here.'
@@ -155,12 +155,18 @@ async function decline(click: Click, options: SlackbotV2Options): Promise<void> 
   }
 }
 
+function isApprovalChoice(value: unknown): value is 'allow' | 'send' {
+  return value === 'allow' || value === 'send'
+}
+
 async function submitReview(
   view: JsonObject, user: string, options: SlackbotV2Options, keepAlive: (promise: Promise<unknown>) => void
 ): Promise<Response> {
   let review: JsonObject
   try {
-    review = JSON.parse(String(view.private_metadata)) as JsonObject
+    const data: unknown = JSON.parse(String(view.private_metadata))
+    if (!isJsonObject(data) || !isApprovalChoice(data.choice)) throw new Error('Invalid approval choice')
+    review = data
   } catch {
     return new Response('Invalid approval', { status: 400 })
   }
@@ -169,7 +175,7 @@ async function submitReview(
   const decided = (async () => {
     try {
       const status = await decide(threadId(place), user,
-        { id, choice: String(review.choice), payload_hash: String(review.payload_hash) }, options)
+        { id, choice: review.choice, payload_hash: String(review.payload_hash) }, options)
       await closeCard({ channel: place.channel, ts: String(review.message_ts) }, { approval_id: id, status }, options)
         .catch(error => warn('slackbotv2_account_approval_close_failed', id, error, options))
       return notice(status === 'allowed' ? 'Approved. The result will appear in the thread.' : GONE)
@@ -266,21 +272,27 @@ function notice(text: string): JsonObject {
 
 function reviewModal(row: SessionAccountApproval, click: Click): JsonObject {
   const request = row.request!
-  // The server refuses a plain `allow` for email.
-  const sends = request.service === 'Gmail' && request.action === 'Send email'
   const known = request.service === 'Gmail' ? GMAIL_ACTIONS[request.action] : undefined
+  const choice = row.required_decision
+  if (!isApprovalChoice(choice)) return notice('Slack can’t approve this type of request. Nothing was approved.')
+  const sends = choice === 'send'
+  // A stale action label must not contradict the decision in the title, button or body.
+  const labels = known?.choice === choice ? known : undefined
   const blocks: JsonObject[] = known ? [] : [{ type: 'section', text: { type: 'plain_text', text: request.action } }]
   blocks.push(...detailBlocks(request))
+  const sendWarning = request.service === 'Gmail'
+    ? 'This sends the email from your Gmail account. It can’t be unsent.'
+    : `This sends a message from your ${request.service} account.`
+  const change = request.effect === 'write' ? 'This will make a change in your account. ' : ''
   blocks.push({ type: 'context', elements: [{
-    type: 'plain_text', text: sends ? 'This sends the email from your Gmail account. It can’t be unsent.'
-      : `${request.effect === 'write' ? 'This will make a change in your account. ' : ''}Everyone in this thread can see the answer.`
+    type: 'plain_text', text: sends ? sendWarning : `${change}Everyone in this thread can see the answer.`
   }] })
-  const view = modal(known?.[0] ?? `Use your ${request.service}?`, blocks, {
+  const view = modal(labels?.title ?? (sends ? 'Confirm send?' : `Use your ${request.service}?`), blocks, {
     callback_id: REVIEW_ACTION,
-    submit: { type: 'plain_text', text: known?.[1] ?? 'Allow' },
+    submit: { type: 'plain_text', text: labels?.button ?? (sends ? 'Send' : 'Allow') },
     private_metadata: JSON.stringify({
       channel_id: click.place.channel, thread_ts: click.place.threadTs, message_ts: click.card.ts,
-      id: row.approval_id, payload_hash: row.payload_hash, choice: sends ? 'send' : 'allow'
+      id: row.approval_id, payload_hash: row.payload_hash, choice
     })
   })
   // Never offer to approve text the person cannot read in full.

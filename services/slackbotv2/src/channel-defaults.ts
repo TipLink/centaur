@@ -5,17 +5,13 @@
  * `normalizeHarnessOverrides`):
  *
  *   SLACKBOTV2_CHANNEL_DEFAULTS='{
- *     "C0ENG":     {"persona": "eng", "harness": "claude", "model": "opus", "reasoning": "high"},
- *     "C0TRIAGE":  {"reasoning": "low"},
- *     "C0BEDROCK": {"provider": "bedrock", "model": "gpt-5.2"}
+ *     "C0ENG":    {"persona": "eng", "harness": "nanocode", "model": "opus", "reasoning": "high"},
+ *     "C0TRIAGE": {"reasoning": "low"}
  *   }'
  *
- * Fields are independent. Precedence (in index.ts): per-thread override, then
- * existing thread / persona default, then channel default, then deployment
- * default. `harness` is a default for new threads (it does not restart existing
- * threads or override a persona's default harness); `reasoning` affects Codex
- * and Claude Code. `persona` applies only when a session is created, like
- * `--persona`.
+ * The server accepts legacy entries so a channel with a retired harness
+ * stays closed. Model and reasoning defaults apply only to the selected
+ * harness. A persona applies on session creation, like `--persona`.
  */
 
 import { normalizeHarnessOverrides, PERSONA_ID_PATTERN, type HarnessOverrides } from './overrides'

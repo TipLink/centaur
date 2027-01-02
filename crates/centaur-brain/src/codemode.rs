@@ -817,30 +817,6 @@ fn tool_result(body: &Value) -> Option<(&str, &Value)> {
     Some((payload["tool"].as_str().unwrap_or(""), metadata))
 }
 
-/// Whether a call that finished since `turn` started could have used the access
-/// of the person it acts for. Subagents log under turn ids of their own, so this
-/// goes by position in the log. Approved account calls are recorded elsewhere.
-pub(crate) async fn used_personal_access<H: Sql + Send + Sync + ?Sized + 'static>(
-    log: &SessionLog<H>,
-    turn: &str,
-) -> bool {
-    let Ok(Some(record)) = log.turn(turn).await else {
-        return true;
-    };
-    // A turn can wait in line behind another one, whose calls are not its own.
-    let mut started = false;
-    let words = ["tool.result", "\"running\""];
-    let used = any_event(log, record.first_seq, &words, |body| {
-        started |= body["type"] == "running" && body["request_id"] == turn;
-        started
-            && tool_result(body).is_some_and(|(tool, metadata)| {
-                tool == "centaur_execute" && metadata["personal_access"] != false
-            })
-    })
-    .await;
-    used || !started
-}
-
 impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
     fn has_private_call(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(any_event(

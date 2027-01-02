@@ -1,0 +1,257 @@
+diff --git a/docs/pages/reference/configuration.mdx b/docs/pages/reference/configuration.mdx
+index fb0a1a93fc92b3a1792d1e06b78d3088fccf7848..7a63e485b5dfa821737a50b5b077d4987d217519 100644
+--- a/docs/pages/reference/configuration.mdx
++++ b/docs/pages/reference/configuration.mdx
+@@ -163,7 +163,7 @@ per-execution idle timeout; deletion is controlled by sandbox max lifetime.
+ | `SLACKBOTV2_PROACTIVITY_TIMEOUT_MS` | `slackbotv2.proactivity.timeoutMs`. | Classifier deadline; defaults to 2s. A late or failed decision counts as no reply. |
+ | `SLACKBOTV2_DEFAULT_HARNESS` | Ignored. | Slack always uses Nanocode. Older charts also pass the workflow sandbox default here. |
+ | `SLACKBOTV2_ENABLED_HARNESSES` | `nanocode`. | If supplied, the list must include Nanocode. Extra CLI entries cannot enable interactive CLI sessions. A retired harness selection stops before forwarding the message. |
+-| `SLACKBOTV2_CHANNEL_DEFAULTS` | `slackbotv2.channelDefaults`. | Per-channel default persona / harness / model / provider / reasoning as a JSON object keyed by Slack conversation id, where each value is an object of optional `persona`/`harness`/`model`/`provider`/`reasoning` fields (same vocabulary as the inline flags, so `harness: claude`, `provider: bedrock`, and Claude model aliases like `opus` all work), e.g. `{"C0ENG":{"harness":"claude","model":"opus","reasoning":"high"},"C0TRIAGE":{"reasoning":"low"}}`. A model is only meaningful within a harness, so name the harness alongside it. Applied when a message in that channel carries no explicit/sticky per-thread flag (below such a flag, above the deployment/baked default) and forwarded onto the harness input line so it takes effect; setting the harness restarts a thread onto it like a `--claude`/`--codex` flag. `reasoning` affects the Codex, Claude Code, and Pi harnesses. `persona` names a deployed persona and, like `--persona`, applies only when the thread's session is created. Malformed JSON and unrecognized field values are logged and ignored. |
++| `SLACKBOTV2_CHANNEL_DEFAULTS` | `slackbotv2.channelDefaults`. | Per-channel defaults, for example `{"C0ENG":{"harness":"nanocode","model":"opus","reasoning":"high"},"C0TRIAGE":{"reasoning":"low"}}`. A channel assigned to a retired harness is unavailable even with an explicit flag. Model flags override the channel model and persist for the thread. `--opus`, `--sonnet`, `--fable` and `--haiku` work like `--model <alias>` on Nanocode. Brain enforces provider availability. `-rsn` overrides effort for one turn. A persona is chosen when the session is created. Malformed JSON and unrecognized field values are logged and ignored. |
+ 
+ ## Teamsbot
+ 
+diff --git a/e2e/tests/native-routing.test.ts b/e2e/tests/native-routing.test.ts
+index 45c539e516042e999d6d4ac208e6ad628cd0ee83..39a0363ed7af100a076c1f972820c187cf391352 100644
+--- a/e2e/tests/native-routing.test.ts
++++ b/e2e/tests/native-routing.test.ts
+@@ -1,7 +1,7 @@
+ // Run on the API-key fixture with the same chat and workflow images.
+ // The provider sees the actual Brain settings, independent of the Slack footer.
+ import { expect, test } from 'bun:test'
+-import { db, eventually, model, slack, turnTimeoutMs } from '../lib'
++import { DEFAULTS_CHANNEL, db, eventually, model, slack, turnTimeoutMs } from '../lib'
+ 
+ test('an ordinary Slack conversation stays on Brain across a reasoning change', async () => {
+   const first = model.says('First native answer.')
+@@ -35,6 +35,33 @@ test('an ordinary Slack conversation stays on Brain across a reasoning change',
+   expect(await db`select 1 from session_executions where thread_key = ${thread.key}`).toHaveLength(0)
+ }, 3 * turnTimeoutMs)
+ 
++test('a Claude model shortcut stays on Brain across follow-ups', async () => {
++  const first = model.says('Native Sonnet.')
++  const again = model.says('Still on Brain.')
++  const thread = await slack.mention('--sonnet Say hello.', first)
++  for (const script of [first, again]) {
++    if (script === again) await thread.mention('Continue.', script)
++    const turn = await thread.nextBrainTurn()
++    expect(turn.execution.status).toBe('completed')
++    expect(turn.reply).toBe(script.text)
++    const requests = await model.requests(script)
++    expect(requests).toHaveLength(1)
++    expect(requests[0]).toMatchObject({ provider: 'anthropic', model: 'claude-sonnet-5-5' })
++    expect(requests[0]!.userText).not.toContain('--sonnet')
++    if (script === again) expect(requests[0]!.assistantTurns).toContain(first.text)
++  }
++  expect(await thread.sandboxes()).toHaveLength(0)
++}, 2 * turnTimeoutMs)
++
++test('a flag cannot admit a channel still assigned to a retired harness', async () => {
++  const script = model.says('This channel does not run.')
++  const thread = await slack.mention('--nanocode Say hello.', script, { channel: DEFAULTS_CHANNEL })
++  const reply = await eventually('the channel notice', turnTimeoutMs, async () => (await thread.botReplies())[0]?.text)
++  expect(reply).toContain('unavailable in this channel')
++  expect(await model.requests(script)).toHaveLength(0)
++  expect(await db`select 1 from sessions where thread_key = ${thread.key}`).toHaveLength(0)
++}, turnTimeoutMs)
++
+ for (const flag of ['--claude', '--codex']) {
+   test(`${flag} cannot start a CLI session or silently switch models`, async () => {
+     const script = model.says('This request must never reach the provider.')
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index b2b023f893f412e28782da8e9c7256ff6ff7c4e4..1a64d54740f5e354d06f0aebc92441c72ffd2133 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -2566,13 +2566,14 @@ async function syncThreadMessageToSession(
+     (rawModelHarness === 'codex' || rawModelHarness === 'claudecode' || rawModelHarness === 'nanocode')
+       ? selectedHarnessType
+       : rawModelHarness ?? selectedHarnessType
+-  if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
++  // A per-message flag cannot admit a channel still assigned to a retired engine.
++  const unavailableChannel = input.options.enabledHarnesses?.length === 1 && channelDefault?.harnessType &&
++    !isHarnessEnabled(channelDefault.harnessType, input.options.enabledHarnesses)
++  if (unavailableChannel || !isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
+     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
+     if (input.options.enabledHarnesses?.length === 1) {
+       // A fallback would become an explicit switch and clear the old thread.
+       if (input.proactive !== true && shouldStartExecution) {
+-        const unavailableChannel = channelDefault?.harnessType &&
+-          !isHarnessEnabled(channelDefault.harnessType, input.options.enabledHarnesses)
+         const message = unavailableChannel
+           ? 'That agent is unavailable in this channel. Contact the channel owner.'
+           : 'That agent is unavailable here. Start a new thread without an agent flag.'
+diff --git a/services/slackbotv2/src/overrides.ts b/services/slackbotv2/src/overrides.ts
+index 4b0611ac46207d365a2ed66bdf64ee67f888da51..2456f323a8a5d058894b00b904e961af12bb79ea 100644
+--- a/services/slackbotv2/src/overrides.ts
++++ b/services/slackbotv2/src/overrides.ts
+@@ -2,30 +2,12 @@ import { configuredModels, findConfiguredModel, mentionsSelectionName } from './
+ import { escapeRegExp } from './utils'
+ 
+ /**
+- * Inline message directives, restored from the v1 slackbot:
+- *   --claude | --claude-code | --amp | --codex | --nanocode | --pi | --omp
+- *                                                  pick the harness for the thread
+- *   --bedrock                                    codex via the AWS Bedrock provider
+- *   --meta                                       codex via Meta AI direct
+- *   --provider <name>                            codex via a configured provider
+- *   --persona <id> (or --persona=<id>)           pick the persona independently
+- *   --model <name> (or --model=<name>)           pick the model within that harness
+- *   -rsn <effort> (or -rsn=<effort>)             per-turn reasoning effort (codex/nanocode/claude-code/pi/omp)
+- *   --fable | --opus | --sonnet | --haiku        model shortcuts (imply claude-code)
+- *
+- * Flags are stripped from the text before it reaches the agent. The harness
+- * applies at session creation — an explicit harness flag on a thread pinned to
+- * another harness restarts the thread on the requested one. The persona chosen
+- * when the session is created is pinned for the lifetime of the thread; later
+- * persona flags are stripped but do not change it. Harness, model, and provider
+- * choices are sticky at the Slack thread level. `--model`
+- * accepts either a full model id (claude-sonnet-4-6, gpt-5.2, ...), an amp mode
+- * (deep/fast), or a Claude alias
+- * (fable/opus/sonnet/haiku) which expands to the full id. Reasoning effort only
+- * affects the codex-compatible harnesses and stays per-turn; other harnesses
+- * ignore it. The provider rides the blocks-protocol
+- * `provider` field and is fixed when the codex thread starts. Provider
+- * shortcuts imply the codex harness.
++ * Slack runs on Nanocode. Preserve explicit engine and provider directives
++ * so admission can refuse a retired selection before starting a turn.
++ * --model <id> and the --fable, --opus, --sonnet and --haiku shortcuts
++ * select a model on the current harness. -rsn applies to one turn.
++ * --persona sets the persona when the thread starts. Subsequent persona
++ * flags are stripped without changing the original choice.
+  */
+ 
+ /**
+@@ -75,7 +57,7 @@ const PROVIDER_FLAGS: Record<string, ProviderMapping> = {
+ }
+ 
+ // Claude model aliases, usable both as bare flags (--opus) and as --model
+-// values (--model opus). Bare-flag form also implies the claude-code harness.
++// values (--model opus).
+ const CLAUDE_MODEL_ALIASES: Record<string, string> = {
+   fable: 'claude-fable-5-2',
+   haiku: 'claude-haiku-5-5',
+@@ -83,14 +65,6 @@ const CLAUDE_MODEL_ALIASES: Record<string, string> = {
+   sonnet: 'claude-sonnet-5-5'
+ }
+ 
+-const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
+-  Object.fromEntries(
+-    Object.entries(CLAUDE_MODEL_ALIASES).map(([alias, model]) => [
+-      alias,
+-      { harnessType: 'claudecode', model }
+-    ])
+-  )
+-
+ const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
+ // Harnesses that can run OpenAI and Claude model IDs directly.
+ const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
+@@ -218,11 +192,10 @@ export function extractMessageOverrides(text: string): MessageOverrides {
+     cleaned = stripMatch(cleaned, match)
+   }
+ 
+-  for (const [flag, shortcut] of Object.entries(MODEL_SHORTCUTS)) {
++  for (const [flag, shortcut] of Object.entries(CLAUDE_MODEL_ALIASES)) {
+     const match = flagPattern(flag).exec(cleaned)
+     if (!match) continue
+-    model ??= shortcut.model
+-    harnessType ??= shortcut.harnessType
++    model ??= shortcut
+     cleaned = stripMatch(cleaned, match)
+   }
+ 
+diff --git a/services/slackbotv2/test/channel-defaults.test.ts b/services/slackbotv2/test/channel-defaults.test.ts
+index 821c9efb50a071ebf122b032026438b304a1504a..fb94eb137b4442d9496849f78f23b532ff279b72 100644
+--- a/services/slackbotv2/test/channel-defaults.test.ts
++++ b/services/slackbotv2/test/channel-defaults.test.ts
+@@ -52,7 +52,7 @@ describe('parseChannelDefaults', () => {
+   })
+ 
+   test('expands a model alias but leaves the harness to the explicit field', () => {
+-    // Like `--model opus` (not `--opus`): fields are independent, so a model
++    // As with `--opus` and `--model opus`, fields are independent, so a model
+     // with no `harness` inherits the thread/deployment harness rather than one
+     // guessed from the model name.
+     expect(
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 6ca9209b30b1e8e8253894492476d0a9c04aab75..3c0d0af740f0a3e0ab20eb120a00b48500e7c6a5 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -1103,27 +1103,28 @@ describe('slackbotv2', () => {
+     expectSlackRenderedReply(renderedReplies[0]!, 'Executed request 1.')
+   })
+ 
+-  for (const scenario of ['--claude', '--codex', '--amp', '--hermes', '--pi', '--omp', 'sticky thread', 'channel default']) {
++  for (const scenario of ['--claude', '--codex', '--amp', '--hermes', '--pi', '--omp', '--claude --opus', 'sticky thread', 'channel default', 'channel override']) {
+     it(`keeps a single-harness deployment off a retired ${scenario} without restarting`, async () => {
+       const state = createMemoryState()
+       await state.connect()
+       bot = createTestBot({
+         state,
+         ...interactiveHarnessOptions('claudecode,codex,nanocode'),
+-        channelDefaults: scenario === 'channel default'
++        channelDefaults: scenario.startsWith('channel ')
+           ? { [CHANNEL_ID]: { harnessType: 'claudecode', model: 'claude-fable-5-2' } } : undefined
+       })
+       const parent = await postUserMessage('Historical conversation.')
+       const key = `thread-state:${threadKey(parent.ts)}`
+       if (scenario === 'sticky thread') await state.set(key, { harnessType: 'claudecode', model: 'claude-fable-5-2' })
+-      const text = scenario.startsWith('--') ? `${scenario} review this` : 'review this'
++      const selection = scenario === 'channel override' ? '--nanocode ' : scenario.startsWith('--') ? `${scenario} ` : ''
++      const text = `${selection}review this`
+       const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+       expect(mention.response.status).toBe(200)
+       await mention.finished()
+       expect(codexApi.creates).toHaveLength(0)
+       expect(codexApi.executes).toHaveLength(0)
+       const reply = await threadText(parent.ts)
+-      if (scenario === 'channel default') {
++      if (scenario.startsWith('channel ')) {
+         expect(reply).toContain('unavailable in this channel')
+         expect(reply).not.toContain('Start a new thread')
+       } else {
+@@ -1138,6 +1139,10 @@ describe('slackbotv2', () => {
+   for (const [text, model] of [
+     ['review this', undefined],
+     ['--model opus review this', 'claude-opus-5-6'],
++    ['--opus review this', 'claude-opus-5-6'],
++    ['--sonnet review this', 'claude-sonnet-5-5'],
++    ['--haiku review this', 'claude-haiku-5-5'],
++    ['--fable review this', 'claude-fable-5-2'],
+     ['--model gpt-6.3-astra review this', 'gpt-6.3-astra']
+   ] as const) {
+     it(`selects Brain for an unpinned Slack conversation (${text})`, async () => {
+diff --git a/services/slackbotv2/test/overrides.test.ts b/services/slackbotv2/test/overrides.test.ts
+index d902b1beba4123f91d52ddbaf588d3cbdd87e2a0..4efc1cb07e855bb0a2353c4ed55bdf242126a7d6 100644
+--- a/services/slackbotv2/test/overrides.test.ts
++++ b/services/slackbotv2/test/overrides.test.ts
+@@ -91,10 +91,10 @@ describe('extractMessageOverrides', () => {
+     })
+   })
+ 
+-  test('model shortcuts set model and imply claude-code', () => {
++  test('model shortcuts select the model without requesting a CLI', () => {
+     expect(extractMessageOverrides('--opus fix it')).toEqual({
+       cleanedText: 'fix it',
+-      harnessType: 'claudecode',
++      harnessType: undefined,
+       model: 'claude-opus-5-6',
+       reasoning: undefined
+     })
+@@ -364,7 +364,7 @@ describe('normalizeHarnessOverrides', () => {
+   })
+ 
+   test('expands a model alias but does not imply a harness (fields are independent)', () => {
+-    // Like `--model opus` (not `--opus`): the alias expands, harness is left to
++    // As with `--opus` and `--model opus`, the alias expands, harness is left to
+     // the explicit `harness` field / thread / deployment default.
+     expect(normalizeHarnessOverrides({ model: 'opus' })).toEqual({
+       harnessType: undefined,
+@@ -620,7 +620,7 @@ describe('messageOverridesForText strategy invocation', () => {
+     ).resolves.toEqual({
+       cleanedText: 'fix it',
+       overrides: {
+-        harnessType: 'claudecode',
++        harnessType: undefined,
+         model: 'claude-opus-5-6',
+         provider: undefined,
+         reasoning: undefined

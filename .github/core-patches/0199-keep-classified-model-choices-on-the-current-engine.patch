@@ -1,0 +1,643 @@
+diff --git a/services/slackbotv2/README.md b/services/slackbotv2/README.md
+index afef8ca3559d7a66eb6ec2c6078402a78dd0a485..d46ed4bef93ad19f122dec67d87bdb952343524e 100644
+--- a/services/slackbotv2/README.md
++++ b/services/slackbotv2/README.md
+@@ -1,26 +1,29 @@
+ # Slackbot v2
+ 
+-## Claude prompt suggestions
++## Selecting a model
+ 
+-Set `SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED=true` to opt in to Claude Code's
+-native next-prompt suggestions. It defaults to false and requires
+-`SLACKBOTV2_AGENT_VIEW_ENABLED=true` plus Slack's `assistant:write` scope.
+-Remove any static suggested prompts from the Slack app configuration, since
+-Slack rejects dynamic updates when static prompts are configured.
+-Only Claude executions in direct messages request suggestions; other harnesses
+-and channel conversations keep their existing behavior.
++The primary bot and named bots start interactive sessions on Nanocode.
++Brain must admit the conversation. A model name selects a model within
++Nanocode. For example, `--sonnet` selects a Claude model. `-rsn high`
++changes effort for one message. Leave the flag off the next message to
++use the configured effort again.
+ 
+-Claude may return one suggestion after its answer, or none. It uses a separate
+-background model request with the current conversation, so enabling this feature
+-adds model usage. Centaur does not generate replacement suggestions. The answer
+-streams immediately; optional suggestions are collected for a bounded period.
++`SLACKBOTV2_ENABLED_HARNESSES` must include `nanocode` when set. Other
++entries in an older list do not enable CLI agents. A channel assigned to
++a retired agent stays unavailable, even with `--nanocode`. Check its
++admission and permissions before changing its default. Let existing CLI
++threads finish on the matching version and use a fresh thread for new
++messages. A flag cannot migrate an existing conversation.
+ 
+-Slack's native `assistant.threads.setSuggestedPrompts` feature displays these
+-at the top of the Agent view's Messages tab. Clicking one follows Slack's normal
+-message flow and does not guarantee continuation in the original thread.
+-Centaur clears its prior suggestions when a newer DM message is accepted and
+-ignores suggestions from older executions. Suggested-prompt writes are
+-best-effort and cannot fail answer delivery.
++## Agent view
+ 
+-References: [Claude prompt suggestions](https://code.claude.com/docs/en/interactive-mode#prompt-suggestions),
+-[Slack suggested prompts](https://docs.slack.dev/reference/methods/assistant.threads.setSuggestedPrompts/).
++Agent view can show native status and stop controls. The optional
++suggested prompts came from a separate Claude Code prediction after an
++answer. Nanocode does not produce that event. Setting
++`SLACKBOTV2_PROMPT_SUGGESTIONS_ENABLED` or selecting a Claude model does
++not generate predictions. Account for this difference before moving DMs.
++The renderer still accepts eligible events during replay and clears
++outdated suggestions when a new message arrives.
++
++See [Claude prompt suggestions](https://code.claude.com/docs/en/interactive-mode#prompt-suggestions)
++and [Slack suggested prompts](https://docs.slack.dev/reference/methods/assistant.threads.setSuggestedPrompts/).
+diff --git a/services/slackbotv2/src/channel-defaults.ts b/services/slackbotv2/src/channel-defaults.ts
+index c96f8f0838802032844cd5c78978c99a51b313ab..e71ee982a5b7098dce6fe34dcdf1b6db81556be7 100644
+--- a/services/slackbotv2/src/channel-defaults.ts
++++ b/services/slackbotv2/src/channel-defaults.ts
+@@ -5,18 +5,13 @@
+  * `normalizeHarnessOverrides`):
+  *
+  *   SLACKBOTV2_CHANNEL_DEFAULTS='{
+- *     "C0ENG":     {"persona": "eng", "harness": "claude", "model": "opus", "reasoning": "high"},
+- *     "C0TRIAGE":  {"reasoning": "low"},
+- *     "C0BEDROCK": {"provider": "bedrock", "model": "gpt-5.2"}
++ *     "C0ENG":    {"persona": "eng", "harness": "nanocode", "model": "opus", "reasoning": "high"},
++ *     "C0TRIAGE": {"reasoning": "low"}
+  *   }'
+  *
+- * A named harness scopes the channel's model, provider and reasoning to that
+- * harness. Precedence (in index.ts): per-thread override, then
+- * existing thread / persona default, then channel default, then deployment
+- * default. `harness` is a default for new threads (it does not restart existing
+- * threads or override a persona's default harness); `reasoning` affects Codex
+- * and Claude Code. `persona` applies only when a session is created, like
+- * `--persona`.
++ * The server accepts legacy entries so a channel with a retired harness
++ * stays closed. Model and reasoning defaults apply only to the selected
++ * harness. A persona applies on session creation, like `--persona`.
+  */
+ 
+ import { normalizeHarnessOverrides, PERSONA_ID_PATTERN, type HarnessOverrides } from './overrides'
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 336a90706289fdec6803393285b86582fe037658..9f98df79a3be092837de18a3f4cb46e21840006f 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -118,7 +118,6 @@ import {
+   extractMessageOverrides,
+   extractPersonaOverride,
+   isHarnessEnabled,
+-  isMultiProviderHarness,
+   namesRequestedSelection,
+   validateStrategyOverrides,
+   type HarnessOverrides
+@@ -2556,15 +2555,10 @@ async function syncThreadMessageToSession(
+   const selectedHarnessType =
+     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
+     input.options.defaultHarnessType ?? 'codex'
+-  const rawModelHarness = validateStrategyOverrides({
++  const modelHarness = validateStrategyOverrides({
+     model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
+       ? undefined : effectiveOverrides.model ?? channelDefault?.model
+-  }).harnessType
+-  const modelHarness =
+-    isMultiProviderHarness(selectedHarnessType) &&
+-    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode' || rawModelHarness === 'nanocode')
+-      ? selectedHarnessType
+-      : rawModelHarness ?? selectedHarnessType
++  }).harnessType ?? selectedHarnessType
+   // A per-message flag cannot admit a channel still assigned to a retired engine.
+   const unavailableChannel = input.options.enabledHarnesses?.length === 1 && channelDefault?.harnessType &&
+     !isHarnessEnabled(channelDefault.harnessType, input.options.enabledHarnesses)
+diff --git a/services/slackbotv2/src/message-overrides-strategy.ts b/services/slackbotv2/src/message-overrides-strategy.ts
+index 739dcbe1cf861c7d6d03a9e6d866da3b4be8559f..dc04a3aaf2d4e9fbc2f2bf6e7feab2e3d7f7d4d9 100644
+--- a/services/slackbotv2/src/message-overrides-strategy.ts
++++ b/services/slackbotv2/src/message-overrides-strategy.ts
+@@ -1,5 +1,5 @@
+ import type { Logger } from 'chat'
+-import { configuredModels, mentionsSelectionName } from './model-catalog'
++import { MODEL_CHOICES, configuredModels, mentionsSelectionName } from './model-catalog'
+ import {
+   extractMessageOverrides,
+   modelSelectionNames,
+@@ -54,62 +54,6 @@ const REASONING_CHOICES: Choice[] = [
+   { value: 'ultra', description: 'Ultra.' }
+ ]
+ 
+-// Descriptions carry the user-facing aliases. Each states exactly when it
+-// applies so a bare family name ("sol") resolves to its default generation.
+-const MODEL_CHOICES: Choice[] = [
+-  { value: 'claude-fable-5', description: 'Only when the user says "fable 5" (not 5.1 or 5.2).' },
+-  { value: 'claude-fable-5-1', description: 'Only when the user says "fable 5.1".' },
+-  { value: 'claude-fable-5-2', description: 'Fable: plain "fable", "claude fable", or "fable 5.2".' },
+-  { value: 'claude-haiku-4-5', description: 'Only when the user says "haiku 4.5".' },
+-  { value: 'claude-haiku-5-5', description: 'Haiku: plain "haiku" or "haiku 5.5".' },
+-  { value: 'claude-opus-4-7', description: 'Only when the user says "opus 4.7".' },
+-  { value: 'claude-opus-4-8', description: 'Only when the user says "opus 4.8".' },
+-  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, 5.6, or fast).' },
+-  { value: 'claude-opus-5-fast', description: 'Only when the user says "opus 5 fast".' },
+-  { value: 'claude-opus-5-5', description: 'Only when the user says "opus 5.5".' },
+-  {
+-    value: 'claude-opus-5-6',
+-    description:
+-      'Default Claude model: plain "opus", "opus 5.6", or "claude" / "using claude:" with no other Claude model named.'
+-  },
+-  { value: 'claude-sonnet-4-6', description: 'Only when the user says "sonnet 4.6".' },
+-  { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5).' },
+-  { value: 'claude-sonnet-5-5', description: 'Sonnet: plain "sonnet" or "sonnet 5.5".' },
+-  {
+-    value: 'deep',
+-    description: 'Amp deep model. Only when the user asks for "the deep model" or "deep mode"; naming Amp alone does not select it.'
+-  },
+-  {
+-    value: 'fast',
+-    description: 'Amp fast model. Only when the user asks for "the fast model" or "fast mode"; naming Amp alone does not select it.'
+-  },
+-  {
+-    value: 'gemini-4-hydrogen',
+-    description: 'Hydrogen: plain "hydrogen", "gemini hydrogen", or "gemini 4 hydrogen".'
+-  },
+-  {
+-    value: 'gemini-4-neon',
+-    description: 'Neon: plain "neon", "gemini neon", or "gemini 4 neon".'
+-  },
+-  { value: 'gpt-5.4', description: 'Only when the user says "5.4", "gpt 5.4", or "codex 5.4" with no suffix.' },
+-  { value: 'gpt-5.4-mini', description: 'Only when the user says "5.4 mini".' },
+-  { value: 'gpt-5.4-nano', description: 'Only when the user says "5.4 nano".' },
+-  { value: 'gpt-5.4-pro', description: 'Only when the user says "5.4 pro".' },
+-  { value: 'gpt-5.5', description: 'Only when the user says "5.5", "gpt 5.5", or "codex 5.5" with no suffix.' },
+-  { value: 'gpt-5.5-pro', description: 'Only when the user says "5.5 pro".' },
+-  { value: 'gpt-5.6-luna', description: 'Only when the user says "5.6 luna".' },
+-  { value: 'gpt-5.6-sol', description: 'Only when the user says "5.6 sol".' },
+-  { value: 'gpt-5.6-terra', description: 'Only when the user says "5.6 terra".' },
+-  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2 or 6.3).' },
+-  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1 or 6.2).' },
+-  { value: 'gpt-6.1-sol', description: 'Only when the user says "6.1 sol".' },
+-  { value: 'gpt-6.1-terra', description: 'Terra: plain "terra" or "6.1 terra".' },
+-  { value: 'gpt-6.2-astra', description: 'Only when the user says "6.2 astra".' },
+-  { value: 'gpt-6.2-sol', description: 'Sol: plain "sol", "the sol model", or "6.2 sol".' },
+-  { value: 'gpt-6.3-astra', description: 'Astra: plain "astra" or "6.3 astra".' },
+-  { value: 'gpt-6-luna', description: 'Luna: plain "luna" or "6 luna".' }
+-]
+-
+ function choiceQuestion(name: string, instructions: string, choices: Choice[]) {
+   return {
+     choices: [
+diff --git a/services/slackbotv2/src/model-catalog.ts b/services/slackbotv2/src/model-catalog.ts
+index 90a68bf37d7fd9d9603dac87353ea08eeaa5dd23..933117b197f302ec0c312ae738b977bd87ba7c23 100644
+--- a/services/slackbotv2/src/model-catalog.ts
++++ b/services/slackbotv2/src/model-catalog.ts
+@@ -1,3 +1,59 @@
++// Descriptions carry the user-facing aliases. Each states exactly when it
++// applies so a bare family name ("sol") resolves to its default generation.
++export const MODEL_CHOICES = [
++  { value: 'claude-fable-5', description: 'Only when the user says "fable 5" (not 5.1 or 5.2).' },
++  { value: 'claude-fable-5-1', description: 'Only when the user says "fable 5.1".' },
++  { value: 'claude-fable-5-2', description: 'Fable: plain "fable", "claude fable", or "fable 5.2".' },
++  { value: 'claude-haiku-4-5', description: 'Only when the user says "haiku 4.5".' },
++  { value: 'claude-haiku-5-5', description: 'Haiku: plain "haiku" or "haiku 5.5".' },
++  { value: 'claude-opus-4-7', description: 'Only when the user says "opus 4.7".' },
++  { value: 'claude-opus-4-8', description: 'Only when the user says "opus 4.8".' },
++  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, 5.6, or fast).' },
++  { value: 'claude-opus-5-fast', description: 'Only when the user says "opus 5 fast".' },
++  { value: 'claude-opus-5-5', description: 'Only when the user says "opus 5.5".' },
++  {
++    value: 'claude-opus-5-6',
++    description:
++      'Default Claude model: plain "opus", "opus 5.6", or "claude" / "using claude:" with no other Claude model named.'
++  },
++  { value: 'claude-sonnet-4-6', description: 'Only when the user says "sonnet 4.6".' },
++  { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5).' },
++  { value: 'claude-sonnet-5-5', description: 'Sonnet: plain "sonnet" or "sonnet 5.5".' },
++  {
++    value: 'deep',
++    description: 'Amp deep model. Only when the user asks for "the deep model" or "deep mode"; naming Amp alone does not select it.'
++  },
++  {
++    value: 'fast',
++    description: 'Amp fast model. Only when the user asks for "the fast model" or "fast mode"; naming Amp alone does not select it.'
++  },
++  {
++    value: 'gemini-4-hydrogen',
++    description: 'Hydrogen: plain "hydrogen", "gemini hydrogen", or "gemini 4 hydrogen".'
++  },
++  {
++    value: 'gemini-4-neon',
++    description: 'Neon: plain "neon", "gemini neon", or "gemini 4 neon".'
++  },
++  { value: 'gpt-5.4', description: 'Only when the user says "5.4", "gpt 5.4", or "codex 5.4" with no suffix.' },
++  { value: 'gpt-5.4-mini', description: 'Only when the user says "5.4 mini".' },
++  { value: 'gpt-5.4-nano', description: 'Only when the user says "5.4 nano".' },
++  { value: 'gpt-5.4-pro', description: 'Only when the user says "5.4 pro".' },
++  { value: 'gpt-5.5', description: 'Only when the user says "5.5", "gpt 5.5", or "codex 5.5" with no suffix.' },
++  { value: 'gpt-5.5-pro', description: 'Only when the user says "5.5 pro".' },
++  { value: 'gpt-5.6-luna', description: 'Only when the user says "5.6 luna".' },
++  { value: 'gpt-5.6-sol', description: 'Only when the user says "5.6 sol".' },
++  { value: 'gpt-5.6-terra', description: 'Only when the user says "5.6 terra".' },
++  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2 or 6.3).' },
++  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1 or 6.2).' },
++  { value: 'gpt-6.1-sol', description: 'Only when the user says "6.1 sol".' },
++  { value: 'gpt-6.1-terra', description: 'Terra: plain "terra" or "6.1 terra".' },
++  { value: 'gpt-6.2-astra', description: 'Only when the user says "6.2 astra".' },
++  { value: 'gpt-6.2-sol', description: 'Sol: plain "sol", "the sol model", or "6.2 sol".' },
++  { value: 'gpt-6.3-astra', description: 'Astra: plain "astra" or "6.3 astra".' },
++  { value: 'gpt-6-luna', description: 'Luna: plain "luna" or "6 luna".' }
++]
++
+ /** Operator-owned model metadata, carried alongside existing Codex provider config. */
+ export type CatalogModel = {
+   id: string
+diff --git a/services/slackbotv2/src/overrides.ts b/services/slackbotv2/src/overrides.ts
+index 83b2568ecef0d0e73730b00915bf5b22b7cbddda..aa1e0b71d504b4a9bf1c1c2833c084931ef49d5d 100644
+--- a/services/slackbotv2/src/overrides.ts
++++ b/services/slackbotv2/src/overrides.ts
+@@ -1,4 +1,4 @@
+-import { configuredModels, findConfiguredModel, mentionsSelectionName } from './model-catalog'
++import { MODEL_CHOICES, configuredModels, findConfiguredModel, mentionsSelectionName } from './model-catalog'
+ import { escapeRegExp } from './utils'
+ 
+ /**
+@@ -65,7 +65,7 @@ const CLAUDE_MODEL_ALIASES: Record<string, string> = {
+   sonnet: 'claude-sonnet-5-5'
+ }
+ 
+-const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
++const STRATEGY_HARNESSES = new Set(Object.values(HARNESS_FLAGS))
+ // Harnesses that can run OpenAI and Claude model IDs directly.
+ const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
+ const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
+@@ -80,43 +80,7 @@ const STRATEGY_REASONING_EFFORTS = new Set([
+   'ultra'
+ ])
+ 
+-const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
+-  'claude-fable-5': 'claudecode',
+-  'claude-fable-5-1': 'claudecode',
+-  'claude-fable-5-2': 'claudecode',
+-  'claude-haiku-4-5': 'claudecode',
+-  'claude-haiku-5-5': 'claudecode',
+-  'claude-opus-4-7': 'claudecode',
+-  'claude-opus-4-8': 'claudecode',
+-  'claude-opus-5': 'claudecode',
+-  'claude-opus-5-fast': 'claudecode',
+-  'claude-opus-5-5': 'claudecode',
+-  'claude-opus-5-6': 'claudecode',
+-  'claude-sonnet-4-6': 'claudecode',
+-  'claude-sonnet-5': 'claudecode',
+-  'claude-sonnet-5-5': 'claudecode',
+-  deep: 'amp',
+-  fast: 'amp',
+-  'gemini-4-hydrogen': 'nanocode',
+-  'gemini-4-neon': 'nanocode',
+-  'gpt-5.4': 'codex',
+-  'gpt-5.4-mini': 'codex',
+-  'gpt-5.4-nano': 'codex',
+-  'gpt-5.4-pro': 'codex',
+-  'gpt-5.5': 'codex',
+-  'gpt-5.5-pro': 'codex',
+-  'gpt-5.6-luna': 'codex',
+-  'gpt-5.6-sol': 'codex',
+-  'gpt-5.6-terra': 'codex',
+-  'gpt-6-astra': 'codex',
+-  'gpt-6-sol': 'codex',
+-  'gpt-6.1-sol': 'codex',
+-  'gpt-6.1-terra': 'codex',
+-  'gpt-6.2-astra': 'codex',
+-  'gpt-6.2-sol': 'codex',
+-  'gpt-6.3-astra': 'codex',
+-  'gpt-6-luna': 'codex'
+-}
++const STRATEGY_MODELS = new Set(MODEL_CHOICES.map(choice => choice.value))
+ 
+ // Values are one horizontal-whitespace-delimited token; a newline after the
+ // value starts the user's prompt, not part of the model/reasoning value.
+@@ -257,15 +221,21 @@ export function validateStrategyOverrides(
+ 
+   const modelRaw = cleanString(raw.model)
+   if (modelRaw) {
+-    const modelHarness = findConfiguredModel(modelRaw, provider) ? 'codex' : STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
+-    if (!modelHarness) return {}
+-    if (harnessType && MULTI_PROVIDER_HARNESSES.has(harnessType)) {
+-      if (modelHarness !== 'codex' && modelHarness !== 'claudecode' && modelHarness !== 'nanocode') return {}
+-      model = modelRaw.toLowerCase()
+-    } else {
+-      if (harnessType && harnessType !== modelHarness) return {}
+-      model = modelRaw.toLowerCase()
+-      harnessType = modelHarness
++    // A model alone leaves the engine unpinned, just like --model. Preserve
++    // explicit and provider-only choices so admission can reject retired ones.
++    model = modelRaw.toLowerCase()
++    if (findConfiguredModel(model, provider)) {
++      if (harnessType && harnessType !== 'codex') return {}
++      harnessType = 'codex'
++    } else if (!STRATEGY_MODELS.has(model)) {
++      return {}
++    } else if (model === 'deep' || model === 'fast') {
++      if (harnessType && harnessType !== 'amp') return {}
++      harnessType = 'amp'
++    } else if (harnessType && !MULTI_PROVIDER_HARNESSES.has(harnessType)) {
++      const compatible = (harnessType === 'codex' && model.startsWith('gpt-')) ||
++        (harnessType === 'claudecode' && model.startsWith('claude-'))
++      if (!compatible) return {}
+     }
+   }
+ 
+@@ -409,10 +379,6 @@ export function isHarnessEnabled(harness: string, enabledHarnesses?: readonly st
+   return enabledHarnesses === undefined || enabledHarnesses.includes(harness)
+ }
+ 
+-export function isMultiProviderHarness(harness: string): boolean {
+-  return MULTI_PROVIDER_HARNESSES.has(harness)
+-}
+-
+ function resolveConfiguredSelection(overrides: HarnessOverrides, explicit = false): HarnessOverrides {
+   if (!overrides.model && overrides.provider) {
+     const model = customProviderDefaultModel(overrides.provider)
+diff --git a/services/slackbotv2/src/types.ts b/services/slackbotv2/src/types.ts
+index 0d20001f0bcee39af89fbdd8d2133b281ce1da05..91e78bf371e7add05699f689d63be01d7e5d2b32 100644
+--- a/services/slackbotv2/src/types.ts
++++ b/services/slackbotv2/src/types.ts
+@@ -508,7 +508,7 @@ export type ForwardSessionInput = {
+   personaId?: string
+   /** Effective model provider selected by sticky thread flags (--bedrock); codex only. */
+   provider?: string
+-  /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
++  /** Per-turn reasoning effort parsed from the `-rsn` flag. */
+   reasoning?: string
+   onEventId(eventId: number): void
+   ownsRender?(): Promise<boolean>
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 49b3233859cf08f35fcbe44e67de89e6d50f158c..2f618dff2889cdaf4b813236ef018c959d66c279 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -1165,6 +1165,34 @@ describe('slackbotv2', () => {
+     })
+   }
+ 
++  for (const [name, model] of [
++    ['Sonnet', 'claude-sonnet-5-5'], ['Sol', 'gpt-6.2-sol'], ['Hydrogen', 'gemini-4-hydrogen']
++  ] as const) {
++    it(`keeps a classified ${name} request on Brain with the stated effort`, async () => {
++      bot = createTestBot({
++        ...interactiveHarnessOptions(),
++        messageOverridesStrategy: createOpenAiMessageOverridesStrategy({
++          apiKey: 'test-key', model: 'classifier',
++          fetch: (async () => Response.json({ answers: [
++            { name: 'selection_request', probability: 0.99, type: 'predicate' },
++            { name: 'model', choice: model, type: 'choice' },
++            { name: 'reasoning', choice: 'high', type: 'choice' }
++          ] })) as unknown as typeof fetch
++        })
++      })
++      codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
++      const mention = await sendMessage(`<@${BOT_USER_ID}> use ${name} with high effort`)
++      await mention.finished()
++      expect(codexApi.creates).toHaveLength(1)
++      expect(codexApi.creates[0]!.body).toMatchObject({ default_harness_type: 'nanocode' })
++      expect(codexApi.creates[0]!.body).not.toHaveProperty('harness_type')
++      expect(codexApi.executes).toHaveLength(1)
++      const turn = codexApi.executes[0]!.body
++      expect(turn.metadata.harness_type).toBe('nanocode')
++      expect(JSON.parse(turn.input_lines.at(-1)!)).toMatchObject({ model, reasoning: 'high' })
++    })
++  }
++
+   it('keeps Claude models on Nanocode without starting an interactive Claude CLI', async () => {
+     bot = createTestBot({ defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] })
+     const parent = await postUserMessage('New conversation.')
+@@ -1481,11 +1509,12 @@ describe('slackbotv2', () => {
+     }
+   })
+ 
+-  it('switches a pinned model using default Claude and versioned Codex names', async () => {
++  it('switches a pinned model by name while keeping Nanocode and the same conversation', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+     bot = createTestBot({
+       state: sharedState,
++      ...interactiveHarnessOptions(),
+       messageOverridesStrategy: createOpenAiMessageOverridesStrategy({
+         apiKey: 'test-key', model: 'classifier',
+         fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+@@ -1500,21 +1529,26 @@ describe('slackbotv2', () => {
+         }) as unknown as typeof fetch
+       })
+     })
+-    const parent = await sendMessage(`<@${BOT_USER_ID}> --codex --model gpt-6.1-sol start here`)
++    codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
++    const parent = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model gpt-6.1-sol start here`)
+     await parent.finished()
+-    for (const [text, harness, model] of [
+-      ['use claude', 'claudecode', 'claude-opus-5-6'],
+-      ['switch to codex 5.5', 'codex', 'gpt-5.5'],
+-      ['switch to codex 5.4 pro', 'codex', 'gpt-5.4-pro']
++    for (const [text, model] of [
++      ['use claude', 'claude-opus-5-6'],
++      ['switch to codex 5.5', 'gpt-5.5'],
++      ['switch to codex 5.4 pro', 'gpt-5.4-pro']
+     ] as const) {
++      codexApi.queueCreateResponse({ harness_type: 'nanocode', harness_switched: false })
+       const followup = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+       await followup.finished()
+-      expect(codexApi.creates.at(-1)!.body.harness_type).toBe(harness)
++      expect(codexApi.creates.at(-1)!.body).toMatchObject({
++        harness_type: 'nanocode', on_harness_conflict: 'reject'
++      })
+       expect(JSON.parse(codexApi.executes.at(-1)!.body.input_lines.at(-1)!).model).toBe(model)
+       expect(await sharedState.get(`thread-state:${threadKey(parent.ts)}`)).toMatchObject({
+-        harnessType: harness, model
++        harnessType: 'nanocode', model
+       })
+     }
++    expect(codexApi.creates).toHaveLength(4)
+     expect(codexApi.executes).toHaveLength(4)
+   })
+ 
+diff --git a/services/slackbotv2/test/overrides.test.ts b/services/slackbotv2/test/overrides.test.ts
+index 4efc1cb07e855bb0a2353c4ed55bdf242126a7d6..9e6cd30be1a05d93d440eb3d5dfd6f21ab82c911 100644
+--- a/services/slackbotv2/test/overrides.test.ts
++++ b/services/slackbotv2/test/overrides.test.ts
+@@ -393,112 +393,37 @@ describe('normalizeHarnessOverrides', () => {
+ })
+ 
+ describe('validateStrategyOverrides', () => {
+-  for (const model of ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
+-    test(`accepts ${model} and routes it to Codex`, () => {
+-      expect(validateStrategyOverrides({ model, reasoning: 'max' })).toEqual({
+-        harnessType: 'codex',
+-        model,
+-        provider: undefined,
+-        reasoning: 'max'
+-      })
+-      expect(extractMessageOverrides(`--codex --model=${model} -rsn none fix it`)).toEqual({
+-        cleanedText: 'fix it',
+-        harnessType: 'codex',
+-        model,
+-        reasoning: 'none'
+-      })
++  for (const model of [
++    'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.4-pro', 'gpt-5.5', 'gpt-5.5-pro',
++    'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-6-astra', 'gpt-6-sol',
++    'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6-luna',
++    'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-4-5', 'claude-haiku-5-5',
++    'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-fast', 'claude-opus-5-5',
++    'claude-opus-5-6', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5',
++    'gemini-4-hydrogen', 'gemini-4-neon'
++  ]) {
++    test(`selecting ${model} alone leaves the engine unpinned`, () => {
++      for (const reasoning of [undefined, 'high', 'max']) {
++        expect(validateStrategyOverrides({ model, reasoning })).toEqual({
++          harnessType: undefined, model, provider: undefined, reasoning
++        })
++      }
++      const legacy = model.startsWith('gpt-') ? 'codex' : model.startsWith('claude-') ? 'claudecode' : undefined
++      if (legacy) {
++        expect(validateStrategyOverrides({ harness: legacy, model })).toEqual({
++          harnessType: legacy, model, provider: undefined, reasoning: undefined
++        })
++        expect(extractMessageOverrides(`--${legacy} --model=${model} -rsn none fix it`)).toEqual({
++          cleanedText: 'fix it', harnessType: legacy, model, reasoning: 'none'
++        })
++      }
+     })
+   }
+ 
+-  test('accepts canonical strategy model ids', () => {
+-    expect(
+-      validateStrategyOverrides({
+-        model: 'gpt-5.6-sol',
+-        reasoning: 'max'
+-      })
+-    ).toEqual({
+-      harnessType: 'codex',
+-      model: 'gpt-5.6-sol',
+-      provider: undefined,
+-      reasoning: 'max'
+-    })
+-  })
+-
+-  test('accepts canonical OpenAI model ids from the model catalog', () => {
+-    expect(validateStrategyOverrides({ model: 'gpt-6-astra' })).toEqual({
+-      harnessType: 'codex',
+-      model: 'gpt-6-astra',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'gpt-5.6-terra' })).toEqual({
+-      harnessType: 'codex',
+-      model: 'gpt-5.6-terra',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'gpt-5.6-luna' })).toEqual({
+-      harnessType: 'codex',
+-      model: 'gpt-5.6-luna',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'gpt-5.5-pro' })).toEqual({
+-      harnessType: 'codex',
+-      model: 'gpt-5.5-pro',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-  })
+-
+-  test('canonical strategy model ids imply their compatible harness', () => {
+-    expect(validateStrategyOverrides({ model: 'claude-opus-4-7' })).toEqual({
+-      harnessType: 'claudecode',
+-      model: 'claude-opus-4-7',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(
+-      validateStrategyOverrides({
+-        model: 'claude-opus-4-8'
+-      })
+-    ).toEqual({
+-      harnessType: 'claudecode',
+-      model: 'claude-opus-4-8',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'claude-opus-5' })).toEqual({
+-      harnessType: 'claudecode',
+-      model: 'claude-opus-5',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'claude-opus-5-fast' })).toEqual({
+-      harnessType: 'claudecode',
+-      model: 'claude-opus-5-fast',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'claude-sonnet-4-6' })).toEqual({
+-      harnessType: 'claudecode',
+-      model: 'claude-sonnet-4-6',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    expect(validateStrategyOverrides({ model: 'claude-sonnet-5' })).toEqual({
+-      harnessType: 'claudecode',
+-      model: 'claude-sonnet-5',
+-      provider: undefined,
+-      reasoning: undefined
+-    })
+-    for (const model of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+-      expect(validateStrategyOverrides({ model })).toEqual({
+-        harnessType: 'claudecode',
+-        model,
+-        provider: undefined,
+-        reasoning: undefined
+-      })
++  test('Amp-only names still carry a retired engine selection', () => {
++    for (const model of ['deep', 'fast']) {
++      expect(validateStrategyOverrides({ model })).toMatchObject({ harnessType: 'amp', model })
++      expect(validateStrategyOverrides({ harness: 'nanocode', model })).toEqual({})
+     }
+   })
+ 
+@@ -521,7 +446,7 @@ describe('validateStrategyOverrides', () => {
+       provider: undefined,
+       reasoning: 'max'
+     })
+-    expect(validateStrategyOverrides({ model: 'claude-opus-4-8', reasoning: 'max' })).toEqual({
++    expect(validateStrategyOverrides({ harness: 'claudecode', model: 'claude-opus-4-8', reasoning: 'max' })).toEqual({
+       harnessType: 'claudecode',
+       model: 'claude-opus-4-8',
+       provider: undefined,
+@@ -533,7 +458,7 @@ describe('validateStrategyOverrides', () => {
+       provider: undefined,
+       reasoning: undefined
+     })
+-    expect(validateStrategyOverrides({ model: 'gpt-5.6-sol', reasoning: 'max' })).toEqual({
++    expect(validateStrategyOverrides({ harness: 'codex', model: 'gpt-5.6-sol', reasoning: 'max' })).toEqual({
+       harnessType: 'codex',
+       model: 'gpt-5.6-sol',
+       provider: undefined,
+@@ -585,14 +510,6 @@ describe('validateStrategyOverrides', () => {
+       })
+       expect(validateStrategyOverrides({ harness, model: 'fast' })).toEqual({})
+     }
+-    for (const model of ['gemini-4-hydrogen', 'gemini-4-neon']) {
+-      expect(validateStrategyOverrides({ model, reasoning: 'high' })).toEqual({
+-        harnessType: 'nanocode',
+-        model,
+-        provider: undefined,
+-        reasoning: 'high'
+-      })
+-    }
+     for (const harness of ['pi', 'omp']) {
+       expect(validateStrategyOverrides({ harness, reasoning: 'none' })).toEqual({
+         harnessType: harness,
+@@ -886,7 +803,7 @@ describe('messageOverridesForText strategy invocation', () => {
+     ).resolves.toEqual({
+       cleanedText: 'use sol for this',
+       overrides: {
+-        harnessType: 'codex',
++        harnessType: undefined,
+         model: 'gpt-6.2-sol',
+         personaId: 'invest',
+         provider: undefined,

@@ -1413,7 +1413,7 @@ async fn save_task(
         &mut tx,
         owner,
         &candidate,
-        existing.as_ref().map(|task| task.id),
+        existing.as_ref(),
         invalid_run_at,
         run_at_changed,
         now_primitive,
@@ -1537,9 +1537,8 @@ async fn save_task(
 ///
 /// This is a merged view of the stored row and the submitted draft, because
 /// Console validates the record it is about to write, not the request alone.
-/// Every rule that only reads the record is a garde attribute; the two that
-/// need the database (name uniqueness, destination availability) are in
-/// [`validate`].
+/// Garde handles the field rules. [`validate`] checks the stored row and
+/// the database for transitions, name uniqueness and destination availability.
 #[derive(Debug, garde::Validate)]
 struct Candidate {
     // A present name of at most 100 characters.
@@ -1664,20 +1663,28 @@ mod task_rules {
     }
 }
 
-/// The task validations: [`Candidate`]'s field rules, then the two that need the
-/// database: a name another task of the same owner already holds, and a
-/// destination the owner cannot deliver to.
+/// Check the merged record, transitions from its stored values, ownership
+/// of the name and delivery to the destination.
 async fn validate(
     tx: &mut Transaction<'static, Postgres>,
     owner: TaskOwner,
     candidate: &Candidate,
-    exclude_id: Option<i64>,
+    existing: Option<&ScheduledTask>,
     invalid_run_at: bool,
     run_at_changed: bool,
     now: PrimitiveDateTime,
 ) -> Result<FieldErrors> {
     let mut validation = Validation::new();
     validation.check(candidate);
+    // Preserve a stored CLI choice on unrelated edits. Only the original
+    // owner-scoped row can establish that pin, never the submitted draft.
+    if let Some(harness) = candidate.harness.as_deref()
+        && harness != "nanocode"
+        && HARNESS_TYPES.contains(&harness)
+        && existing.and_then(|task| task.harness.as_deref()) != Some(harness)
+    {
+        validation.add("harness", "choose Nanocode or use automatic routing");
+    }
     if invalid_run_at {
         validation.add("run_at", RUN_AT_INVALID);
     } else if candidate.cron_expression.is_some() && candidate.run_at.is_some() {
@@ -1687,7 +1694,7 @@ async fn validate(
     }
     // The name is unique per owner, by author or by principal.
     if let Some(name) = candidate.name.as_deref().filter(|name| !name.is_empty()) {
-        let id = exclude_id.unwrap_or_default();
+        let id = existing.map(|task| task.id).unwrap_or_default();
         let taken: bool = match owner {
             TaskOwner::Author(author_id) => {
                 sqlx::query_scalar(

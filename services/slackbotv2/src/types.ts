@@ -85,6 +85,9 @@ export type SlackbotV2AppendMessagesRequest = {
 export type SlackbotV2AppendSteering = {
   status: 'delivered' | 'delivery_unknown' | 'no_active_execution' | 'not_delivered'
   execution_id?: string
+  reason?: 'missed_turn' | 'private_turn'
+  /** The submitted turn's own ID if the running turn never reads this steer. */
+  steer_id?: string
   /** An API client owns `execution_id`; Slack must not render its answer. */
   started_by_api_client?: boolean
 }
@@ -210,18 +213,12 @@ export type SlackbotV2Options = {
   botUserId?: string
   /** Controls whether response metadata renders on the first, every, or no live responses. */
   responseMetadataMode?: 'first' | 'always' | 'never'
-  /** Include the Codex service tier in response metadata footers when they render. */
-  responseServiceTierEnabled?: boolean
   /**
    * Per-channel default persona/harness/model/provider/reasoning, keyed by Slack
    * conversation id (SLACKBOTV2_CHANNEL_DEFAULTS). See channel-defaults.ts.
    */
   channelDefaults?: ChannelDefaults
-  /**
-   * Harness for new threads when no --claude/--amp/--codex/--hermes/--pi/--omp
-   * flag is given (HarnessType wire value: codex | amp | claudecode | hermes |
-   * pi | omp). Defaults to codex.
-   */
+  /** The Slack service uses Nanocode for both primary and named bots. */
   defaultHarnessType?: string
   enabledHarnesses?: readonly string[]
   fetch?: SlackbotV2Fetch
@@ -230,20 +227,8 @@ export type SlackbotV2Options = {
    * answer (see generative-ui.ts). Off when unset: the block stays a code block.
    */
   generativeUi?: GenerativeUiOptions
-  /**
-   * Deployment-configured default model per harness wire value (claudecode |
-   * codex | pi | omp), from the CLAUDE_MODEL / CODEX_MODEL /
-   * CENTAUR_PI_MODEL / CENTAUR_OMP_MODEL env vars the chart mirrors
-   * out of sandbox.extraEnv. Display/metadata only — never forwarded to the
-   * harness. Unset harnesses fall back to the models pinned in this repo's
-   * harness config files (see response-context.ts).
-   */
+  /** Model and thinking defaults for display. Explicit selections travel on each turn. */
   harnessDefaultModels?: Record<string, string>
-  /**
-   * Deployment-configured default reasoning per Codex-compatible harness,
-   * mirrored from CODEX_MODEL_REASONING_EFFORT. Display only; explicit and
-   * channel reasoning selections are forwarded separately on each turn.
-   */
   harnessDefaultReasoning?: Record<string, string>
   /** Strategy for resolving message-level harness/model/provider/reasoning overrides. */
   messageOverridesStrategy?: MessageOverridesStrategy
@@ -445,18 +430,19 @@ export type SlackbotV2ThreadState = {
   stopRequestedAt?: number
 }
 
-/** A message that missed the turn it was sent to steer and waits for its own. */
-export type SlackbotV2PendingTurn = {
+/** Only unsubmitted messages may pass through execute. An accepted turn awaits rendering alone. */
+export type SlackbotV2PendingTurn = { queuedAt: number } & (SlackbotV2RenderObligation | {
   message: SerializedMessage
   proactive?: boolean
   /** The proactivity rule the message matched, resolved again when it runs. */
   proactiveRuleName?: string
-  queuedAt: number
-}
+})
 
 export type SlackbotV2RenderObligation = {
   /** An API client's turn that api-rs announced. Its admission is rechecked on recovery. */
   mirrored?: true
+  /** Receipt for a turn submitted by the append itself. */
+  steering?: SlackbotV2AppendSteering
   afterEventId: number
   executionId: string
   message: SlackbotV2ApiMessage
@@ -469,6 +455,7 @@ export type SessionAccountApproval = {
   approval_id: string
   owner_principal?: string
   status: string
+  required_decision?: 'allow' | 'send'
   request?: { service: string; action: string; effect?: string; details: { label: string; value: string }[] }
   payload_hash?: string
 }
@@ -526,7 +513,7 @@ export type ForwardSessionInput = {
   personaId?: string
   /** Effective model provider selected by sticky thread flags (--bedrock); codex only. */
   provider?: string
-  /** Per-turn reasoning effort parsed from the `-rsn` flag (Codex/Claude Code). */
+  /** Per-turn reasoning effort parsed from the `-rsn` flag. */
   reasoning?: string
   onEventId(eventId: number): void
   ownsRender?(): Promise<boolean>

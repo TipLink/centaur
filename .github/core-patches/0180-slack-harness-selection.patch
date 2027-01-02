@@ -1,0 +1,219 @@
+diff --git a/crates/harness-server/src/codex.rs b/crates/harness-server/src/codex.rs
+index d0b9ff10c7f6956bf2df376dcab321a30b6d1999..d738490b14bfddd52871ccbb68490f605888acd1 100644
+--- a/crates/harness-server/src/codex.rs
++++ b/crates/harness-server/src/codex.rs
+@@ -505,10 +505,9 @@ fn run_codex_user_turn<W: Write>(
+     if let Some(model) = model {
+         params["model"] = Value::String(model);
+     }
+-    // Per-turn reasoning effort (codex `turn/start.effort`), parsed from the
+-    // `-rsn` message flag. Values match codex's ReasoningEffort enum
+-    // (none|minimal|low|medium|high|xhigh|max|ultra); validation happens upstream.
+-    if let Some(reasoning) = reasoning {
++    // Codex retains the last effort on omission or null. Restore the provider's
++    // opening default on unflagged turns so `-rsn` affects just one turn.
++    if let Some(reasoning) = reasoning.or_else(|| codex.default_effort.clone()) {
+         params["effort"] = Value::String(reasoning);
+     }
+ 
+@@ -656,6 +655,7 @@ fn start_or_resume_thread<W: Write>(
+     let id = next_request_id(request_id);
+     codex.send_request(id, method, params, traceparent)?;
+     let result = codex.read_response_or_forward(id, stdout, None)?;
++    codex.default_effort = result["reasoningEffort"].as_str().map(str::to_owned);
+     started_codex_thread_from_response(&result, method)
+ }
+ 
+@@ -700,6 +700,7 @@ struct CodexJsonRpcChild {
+     /// The provider this app-server was launched on. Codex 0.166+ rejects
+     /// resume and input for a thread whose provider differs from it.
+     model_provider: String,
++    default_effort: Option<String>,
+     questions: PendingQuestions,
+     supports_user_input: bool,
+ }
+@@ -760,6 +761,7 @@ impl CodexJsonRpcChild {
+             stdout: stdout_rx,
+             citations: CodexCitationFilter::default(),
+             model_provider: model_provider.to_owned(),
++            default_effort: None,
+             questions: PendingQuestions::new(None, supports_user_input),
+             supports_user_input,
+         })
+diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
+index 1a49e49a93b12cc7423092b40eef0286032c5905..b5081624932a22b7598c92fbfbdddf88ce60bbec 100644
+--- a/crates/harness-server/tests/app_server_stdio.rs
++++ b/crates/harness-server/tests/app_server_stdio.rs
+@@ -3091,10 +3091,13 @@ fn fake_codex_blocks_mode_forwards_traceparent_to_app_server_requests() {
+ }
+ 
+ #[test]
+-fn fake_codex_blocks_mode_forwards_reasoning_as_turn_start_effort() {
++fn fake_codex_blocks_mode_restores_thread_effort_after_a_one_turn_override() {
+     let fake_codex = temp_path("fake-codex-effort.sh");
+     let fake_codex_log = temp_path("fake-codex-effort-requests.jsonl");
+-    let script = fake_codex_app_server_script(&fake_codex_log);
++    let script = fake_codex_app_server_script(&fake_codex_log).replace(
++        r#""result":{"thread":{"id":"thread-1"}}"#,
++        r#""result":{"thread":{"id":"thread-1"},"reasoningEffort":"low"}"#,
++    );
+     write_executable(&fake_codex, script);
+ 
+     let mut bridge = BridgeProcess::spawn_harness_blocks(
+@@ -3105,32 +3108,25 @@ fn fake_codex_blocks_mode_forwards_reasoning_as_turn_start_effort() {
+             fake_codex.to_str().expect("utf-8 fake codex path"),
+         )),
+     );
+-    let turn = bridge.run_blocks_user_line(
+-        json!({
+-            "type": "user",
+-            "thread_key": "slack:C123:123.456",
+-            "reasoning": "max",
+-            "message": {
+-                "role": "user",
+-                "content": [{"type": "text", "text": "say codex blocks"}],
+-            },
+-        }),
+-        Duration::from_secs(10),
+-    );
++    let mut input = json!({
++        "type": "user",
++        "thread_key": "slack:C123:123.456",
++        "message": {"role": "user", "content": [{"type": "text", "text": "say codex blocks"}]},
++    });
++    let follow_up = input.clone();
++    input["reasoning"] = json!("max");
++    assert_completed_turn(&bridge.run_blocks_user_line(input, Duration::from_secs(10)));
++    assert_completed_turn(&bridge.run_blocks_user_line(follow_up, Duration::from_secs(10)));
+     bridge.finish_successfully();
+-    assert_completed_turn(&turn);
+ 
+     let requests = std::fs::read_to_string(&fake_codex_log).expect("read fake codex request log");
+-    let turn_start = requests
++    let efforts: Vec<_> = requests
+         .lines()
+         .map(|line| serde_json::from_str::<Value>(line).expect("fake codex request JSON"))
+-        .find(|value| value.get("method").and_then(Value::as_str) == Some("turn/start"))
+-        .expect("blocks mode did not send turn/start");
+-    assert_eq!(
+-        turn_start.pointer("/params/effort").and_then(Value::as_str),
+-        Some("max"),
+-        "reasoning should be forwarded as turn/start effort; turn_start={turn_start}"
+-    );
++        .filter(|request| request["method"] == "turn/start")
++        .map(|request| request["params"]["effort"].clone())
++        .collect();
++    assert_eq!(efforts, [json!("max"), json!("low")]);
+ 
+     let _ = std::fs::remove_file(fake_codex);
+     let _ = std::fs::remove_file(fake_codex_log);
+diff --git a/e2e/tests/selection.test.ts b/e2e/tests/selection.test.ts
+index 7376087aaa0b947f08f40990863fb2cc7c79ec7f..c02b0422aeb8f13c8bfd320fe84993d746105dc1 100644
+--- a/e2e/tests/selection.test.ts
++++ b/e2e/tests/selection.test.ts
+@@ -150,12 +150,13 @@ const scenarios: Record<string, Scenario> = {
+       { say: '--codex --model gpt-5.4 -rsn low hello', harness: 'codex', model: 'gpt-5.4', effort: 'low', persona: 'eng' }
+     ]
+   },
+-  'a harness flag does not carry the channel model to the new harness': {
++  'a harness switch keeps the persona and uses the selected harness defaults': {
+     channel: DEFAULTS_CHANNEL,
+     steps: [
+-      // The channel's reasoning default still applies to every turn.
+-      { say: '--codex hello', harness: 'codex', model: CODEX_MODEL, effort: 'high', persona: 'eng' },
+-      { say: 'again', harness: 'codex', model: CODEX_MODEL, effort: 'high', persona: 'eng', sandbox: 'same' }
++      { say: '--codex hello', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng' },
++      { say: 'again', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng', sandbox: 'same' },
++      { say: '-rsn high investigate', harness: 'codex', model: CODEX_MODEL, effort: 'high', persona: 'eng', sandbox: 'same' },
++      { say: 'continue', harness: 'codex', model: CODEX_MODEL, effort: CODEX_EFFORT, persona: 'eng', sandbox: 'same' }
+     ]
+   }
+ }
+diff --git a/services/slackbotv2/src/channel-defaults.ts b/services/slackbotv2/src/channel-defaults.ts
+index 50e9bd5f40f66302d9a8c6dc0e56ef597e8d7194..c96f8f0838802032844cd5c78978c99a51b313ab 100644
+--- a/services/slackbotv2/src/channel-defaults.ts
++++ b/services/slackbotv2/src/channel-defaults.ts
+@@ -10,7 +10,8 @@
+  *     "C0BEDROCK": {"provider": "bedrock", "model": "gpt-5.2"}
+  *   }'
+  *
+- * Fields are independent. Precedence (in index.ts): per-thread override, then
++ * A named harness scopes the channel's model, provider and reasoning to that
++ * harness. Precedence (in index.ts): per-thread override, then
+  * existing thread / persona default, then channel default, then deployment
+  * default. `harness` is a default for new threads (it does not restart existing
+  * threads or override a persona's default harness); `reasoning` affects Codex
+diff --git a/services/slackbotv2/src/index.ts b/services/slackbotv2/src/index.ts
+index 394cac725beacfed24b7d32f4431c94930065182..8e05b5e39b8bea4c717ed819c226e696ed625d8b 100644
+--- a/services/slackbotv2/src/index.ts
++++ b/services/slackbotv2/src/index.ts
+@@ -3199,10 +3199,9 @@ async function syncThreadMessageToSession(
+         forwardInput.metadataHarnessType = harnessType
+         // A persona- or bot-pinned model overrides any model or provider selection.
+         const personaModel = outcome.personaModel
+-        // Without a new harness selection, a sticky flag or the API can keep
+-        // the thread on a different harness from the channel's defaults.
+-        const skipChannelDefaults = !stickyOverridesUpdate?.harnessType &&
+-          channelDefault?.harnessType && channelDefault.harnessType !== harnessType
++        // A channel's model, provider and effort belong to its harness.
++        // Apply the same rule on the switch itself and on later turns.
++        const skipChannelDefaults = channelDefault?.harnessType && channelDefault.harnessType !== harnessType
+         if (skipChannelDefaults) {
+           forwardInput.model = effectiveOverrides.model
+           forwardInput.provider = effectiveOverrides.provider
+diff --git a/services/slackbotv2/test/chat-sdk-emulate.test.ts b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+index 3c043755f3c479214c5c85327329fe3284138cd2..57f241c76fac26f28576638866245bc899e7607c 100644
+--- a/services/slackbotv2/test/chat-sdk-emulate.test.ts
++++ b/services/slackbotv2/test/chat-sdk-emulate.test.ts
+@@ -33,6 +33,7 @@ import {
+ } from '../src/session-api'
+ import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
+ import { drainForShutdown } from '../src/shutdown'
++import { parseChannelDefaults } from '../src/channel-defaults'
+ import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
+ import type { ProactivityRules } from '../src/proactivity-rules'
+ import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
+@@ -1794,6 +1795,31 @@ describe('slackbotv2', () => {
+     expect(executeBody.metadata.model).toBe('claude-opus-4-8')
+   })
+ 
++  it('keeps Claude channel defaults off both the Codex switch and its follow-ups', async () => {
++    const channelDefaults = parseChannelDefaults(JSON.stringify({
++      [CHANNEL_ID]: { persona: 'eng', harness: 'claude', model: 'sonnet', reasoning: 'high' }
++    }))
++    bot = createTestBot({ channelDefaults })
++    const parent = await postUserMessage('Channel defaults thread context.')
++    for (const [text, effort] of [
++      ['--codex hello', undefined],
++      ['again', undefined],
++      ['-rsn high investigate', 'high'],
++      ['continue', undefined]
++    ] as const) {
++      codexApi.queueCreateResponse({ harness_type: 'codex', harness_switched: false, persona_id: 'eng' })
++      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
++      await mention.finished()
++      expect(codexApi.creates.at(-1)!.body).toMatchObject({ harness_type: 'codex', persona_id: 'eng' })
++      const body = codexApi.executes.at(-1)!.body
++      expect(body.idempotency_key).toBe(mention.ts)
++      const input = JSON.parse(body.input_lines.at(-1)!)
++      expect(input.model).toBeUndefined()
++      expect(input.provider).toBeUndefined()
++      expect(input.reasoning).toBe(effort)
++    }
++  })
++
+   it('activates nanocode in a channel with default persona, harness, model, and provider', async () => {
+     const sharedState = createMemoryState()
+     await sharedState.connect()
+@@ -1834,10 +1860,9 @@ describe('slackbotv2', () => {
+       const inputLine = JSON.parse(execute.body.input_lines.at(-1)!) as Record<string, unknown>
+       expect(inputLine.model).toBeUndefined()
+       expect(inputLine.provider).toBeUndefined()
++      expect(inputLine.reasoning).toBeUndefined()
+       expect(execute.body.metadata.harness_type).toBe('nanocode')
+     }
+-    const followUp = JSON.parse(codexApi.executes[1]!.body.input_lines.at(-1)!)
+-    expect(followUp.reasoning).toBeUndefined()
+   })
+ 
+   it('keeps nanocode active when paired with a Claude model even if claudecode is disabled', async () => {

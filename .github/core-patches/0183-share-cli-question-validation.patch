@@ -1,0 +1,354 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 12010d7907b8e96e91bb6a48817480da64f3ab46..281ee6c6b820b34e6ca59a4bd4d845c699e7f5b8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2300,6 +2300,7 @@ name = "harness-server"
+ version = "0.1.0"
+ dependencies = [
+  "base64 0.23.1",
++ "centaur-session-core",
+  "centaur-turn-protocol",
+  "clap",
+  "image",
+diff --git a/crates/centaur-session-core/src/user_input.rs b/crates/centaur-session-core/src/user_input.rs
+index c68ca0d07ff07ecac7a18908eb9032b3352ffcdd..29fea80eb29d496bf7ebd3c1852505bd6d8d0af7 100644
+--- a/crates/centaur-session-core/src/user_input.rs
++++ b/crates/centaur-session-core/src/user_input.rs
+@@ -37,7 +37,7 @@ pub struct UserInputOption {
+     pub description: String,
+ }
+ 
+-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct UserInputAnswer {
+     pub answers: Vec<String>,
+ }
+diff --git a/crates/harness-server-conformance/Cargo.lock b/crates/harness-server-conformance/Cargo.lock
+index b36831006c7d68f1155913d3e3014cd6b75c69d8..52368f28d8813962bf8179fe903df6f593b69a1b 100644
+--- a/crates/harness-server-conformance/Cargo.lock
++++ b/crates/harness-server-conformance/Cargo.lock
+@@ -383,6 +383,17 @@ dependencies = [
+  "shlex 2.0.1",
+ ]
+ 
++[[package]]
++name = "centaur-session-core"
++version = "0.1.0"
++dependencies = [
++ "serde",
++ "serde_json",
++ "strum 0.28.0",
++ "thiserror 2.0.21",
++ "time",
++]
++
+ [[package]]
+ name = "centaur-turn-protocol"
+ version = "0.1.0"
+@@ -627,7 +638,7 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "serde_with",
+- "strum",
++ "strum 0.27.2",
+  "strum_macros",
+  "sys-locale",
+  "thiserror 2.0.21",
+@@ -1657,6 +1668,7 @@ name = "harness-server"
+ version = "0.1.0"
+ dependencies = [
+  "base64 0.23.1",
++ "centaur-session-core",
+  "centaur-turn-protocol",
+  "clap",
+  "image",
+@@ -4624,6 +4636,15 @@ version = "0.27.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "af23d6f6c1a224baef9d3f61e287d2761385a5b88fdab4eb4c6f11aeb54c4bcf"
+ 
++[[package]]
++name = "strum"
++version = "0.28.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
++dependencies = [
++ "strum_macros",
++]
++
+ [[package]]
+ name = "strum_macros"
+ version = "0.28.0"
+diff --git a/crates/harness-server/Cargo.toml b/crates/harness-server/Cargo.toml
+index 6bb3a75dce0e3c24e34b2132d57cb9010850ae24..ed86f65db3232494fefb0ed03bca388ab15adcc3 100644
+--- a/crates/harness-server/Cargo.toml
++++ b/crates/harness-server/Cargo.toml
+@@ -10,6 +10,7 @@ path = "src/main.rs"
+ 
+ [dependencies]
+ base64 = "0.23"
++centaur-session-core.workspace = true
+ centaur-turn-protocol.workspace = true
+ clap = { version = "4.5", features = ["derive"] }
+ # Decode + downscale oversized image attachments so they stay under the model
+diff --git a/crates/harness-server/src/claude.rs b/crates/harness-server/src/claude.rs
+index bb0f875cfbe8934b7011b0ae11c05c079ed8d996..4be9ed1c59013e4e76eebd5aad05b5b0d6f93209 100644
+--- a/crates/harness-server/src/claude.rs
++++ b/crates/harness-server/src/claude.rs
+@@ -818,7 +818,10 @@ impl HarnessServer for ClaudeCodeHarness {
+             let mut normalized = Vec::with_capacity(questions.len());
+             let mut texts = std::collections::HashSet::new();
+             for (index, question) in questions.iter().enumerate() {
+-                if !texts.insert(question["question"].as_str().unwrap_or_default()) {
++                // The durable format allows a missing header. The native protocol requires one.
++                if !question["header"].is_string()
++                    || !texts.insert(question["question"].as_str().unwrap_or_default())
++                {
+                     return Ok(Some(rejected_question_control(id)?));
+                 }
+                 let mut question = question.clone();
+diff --git a/crates/harness-server/src/codex.rs b/crates/harness-server/src/codex.rs
+index d738490b14bfddd52871ccbb68490f605888acd1..7d5068dfc213a08cc595c90e96da549570cf2067 100644
+--- a/crates/harness-server/src/codex.rs
++++ b/crates/harness-server/src/codex.rs
+@@ -824,7 +824,7 @@ impl CodexJsonRpcChild {
+         let mut normalized = Vec::with_capacity(questions.len());
+         for question in questions {
+             // Slack's normal question surface is not a secret input channel.
+-            if question["isSecret"] == true {
++            if question["isSecret"] == true || !question["header"].is_string() {
+                 return Ok(false);
+             }
+             let mut question = question.clone();
+diff --git a/crates/harness-server/src/user_input.rs b/crates/harness-server/src/user_input.rs
+index 97d29f3d520f05f6a08cbe93acf5f6ba923962dc..5cc4a04b419cd022c324a0176883002aaa322188 100644
+--- a/crates/harness-server/src/user_input.rs
++++ b/crates/harness-server/src/user_input.rs
+@@ -1,22 +1,21 @@
+ //! A turn-scoped bridge for native harness questions. The control plane owns
+ //! persistence; this map only correlates a live native request with its reply.
+-use std::collections::{BTreeMap, HashMap, HashSet};
++use std::collections::HashMap;
+ 
+-use serde::{Deserialize, Serialize};
++pub(crate) use centaur_session_core::user_input::QUESTION_GUIDANCE;
++use centaur_session_core::user_input::{
++    MAX_USER_INPUT_REQUESTS_PER_TURN, validate_user_input_answers, validate_user_input_questions,
++};
++pub use centaur_session_core::user_input::{
++    UserInputAnswer, UserInputAnswers as Answers, UserInputOption as QuestionOption,
++    UserInputQuestion as Question,
++};
++use serde::Deserialize;
+ use serde_json::{Value, json};
+ use uuid::Uuid;
+ 
+ use crate::{HarnessServerError, Result};
+ 
+-pub(crate) const QUESTION_GUIDANCE: &str = "When a requester decision is needed to continue, use the native question tool, group related choices, and resume the task after the answers; reuse information already provided.";
+-
+-pub type Answers = BTreeMap<String, UserInputAnswer>;
+-
+-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+-pub struct UserInputAnswer {
+-    pub answers: Vec<String>,
+-}
+-
+ #[derive(Debug, Clone, Deserialize)]
+ pub struct UserInputResponse {
+     pub request_id: String,
+@@ -24,31 +23,6 @@ pub struct UserInputResponse {
+     pub answers: Answers,
+ }
+ 
+-#[derive(Debug, Clone, Serialize, Deserialize)]
+-#[serde(rename_all = "camelCase")]
+-pub struct Question {
+-    pub id: String,
+-    pub header: String,
+-    pub question: String,
+-    #[serde(default)]
+-    pub options: Vec<QuestionOption>,
+-    #[serde(default)]
+-    pub multi_select: bool,
+-    #[serde(default = "yes")]
+-    pub allow_other: bool,
+-}
+-
+-fn yes() -> bool {
+-    true
+-}
+-
+-#[derive(Debug, Clone, Serialize, Deserialize)]
+-pub struct QuestionOption {
+-    pub label: String,
+-    #[serde(default)]
+-    pub description: String,
+-}
+-
+ #[derive(Debug, Clone)]
+ pub struct NativeUserInputRequest {
+     pub native_id: Value,
+@@ -97,7 +71,7 @@ impl PendingQuestions {
+                 "calling ingress does not support native questions".into(),
+             ));
+         }
+-        validate_questions(&request.questions)?;
++        validate_user_input_questions(&request.questions).map_err(invalid_answer)?;
+         if !request.native_id.is_i64()
+             && !request
+                 .native_id
+@@ -108,7 +82,7 @@ impl PendingQuestions {
+                 "invalid native user input request id".into(),
+             ));
+         }
+-        if self.pending.len() + self.answered.len() >= 64 {
++        if self.pending.len() + self.answered.len() >= MAX_USER_INPUT_REQUESTS_PER_TURN {
+             return Err(HarnessServerError::Protocol(
+                 "too many user input requests in one turn".into(),
+             ));
+@@ -156,31 +130,8 @@ impl PendingQuestions {
+         let request = self.pending.get(&response.request_id).ok_or_else(|| {
+             HarnessServerError::Protocol("user input request is no longer pending".into())
+         })?;
+-        if response.answers.len() != request.questions.len() {
+-            return invalid_answer();
+-        }
+-        for question in &request.questions {
+-            let Some(answer) = response.answers.get(&question.id) else {
+-                return invalid_answer();
+-            };
+-            if answer.answers.is_empty()
+-                || answer.answers.len() > 16
+-                || (!question.multi_select && answer.answers.len() != 1)
+-            {
+-                return invalid_answer();
+-            }
+-            let mut seen = HashSet::new();
+-            for text in &answer.answers {
+-                if text.trim().is_empty()
+-                    || text.len() > 16_000
+-                    || !seen.insert(text)
+-                    || (!question.allow_other
+-                        && !question.options.iter().any(|option| &option.label == text))
+-                {
+-                    return invalid_answer();
+-                }
+-            }
+-        }
++        validate_user_input_answers(&request.questions, &response.answers)
++            .map_err(invalid_answer)?;
+         Ok(Some(request))
+     }
+ 
+@@ -220,41 +171,8 @@ impl PendingQuestions {
+     }
+ }
+ 
+-fn invalid_answer<T>() -> Result<T> {
+-    Err(HarnessServerError::Protocol(
+-        "invalid or incomplete user input answers".into(),
+-    ))
+-}
+-
+-fn validate_questions(questions: &[Question]) -> Result<()> {
+-    let mut ids = HashSet::new();
+-    if questions.is_empty() || questions.len() > 4 {
+-        return invalid_answer();
+-    }
+-    for question in questions {
+-        if question.id.is_empty()
+-            || question.id.len() > 128
+-            || !ids.insert(&question.id)
+-            || question.question.trim().is_empty()
+-            || question.question.len() > 6000
+-            || question.header.len() > 200
+-            || question.options.len() > 10
+-            || (!question.allow_other && question.options.is_empty())
+-        {
+-            return invalid_answer();
+-        }
+-        let mut labels = HashSet::new();
+-        for option in &question.options {
+-            if option.label.trim().is_empty()
+-                || option.label.len() > 300
+-                || option.description.len() > 2000
+-                || !labels.insert(&option.label)
+-            {
+-                return invalid_answer();
+-            }
+-        }
+-    }
+-    Ok(())
++fn invalid_answer(_: String) -> HarnessServerError {
++    HarnessServerError::Protocol("invalid or incomplete user input answers".into())
+ }
+ 
+ pub(crate) fn resolved(request_id: &str, reason: &str) -> Value {
+@@ -298,7 +216,7 @@ mod tests {
+         let mut answer = UserInputResponse {
+             request_id: wire["id"].as_str().unwrap().into(),
+             execution_id: "execution-2".into(),
+-            answers: BTreeMap::from([(
++            answers: Answers::from([(
+                 "project".into(),
+                 UserInputAnswer {
+                     answers: vec!["Custom project".into()],
+@@ -325,7 +243,7 @@ mod tests {
+         let answer = UserInputResponse {
+             request_id: first["id"].as_str().unwrap().into(),
+             execution_id: "execution".into(),
+-            answers: BTreeMap::new(),
++            answers: Answers::new(),
+         };
+         assert!(pending.validate_response(&answer).is_err());
+         assert_eq!(
+@@ -344,7 +262,7 @@ mod tests {
+         let mut answer = UserInputResponse {
+             request_id: wire["id"].as_str().unwrap().into(),
+             execution_id: "execution".into(),
+-            answers: BTreeMap::new(),
++            answers: Answers::new(),
+         };
+         assert!(pending.validate_response(&answer).is_err());
+         answer.answers.insert(
+diff --git a/crates/harness-server/tests/app_server_stdio.rs b/crates/harness-server/tests/app_server_stdio.rs
+index b5081624932a22b7598c92fbfbdddf88ce60bbec..d6c8b74824b8435c80b1dd10f3cb4a2483de8f9c 100644
+--- a/crates/harness-server/tests/app_server_stdio.rs
++++ b/crates/harness-server/tests/app_server_stdio.rs
+@@ -130,6 +130,8 @@ for line in sys.stdin:
+     elif (claude and value.get('type') == 'user') or method == 'turn/start':
+         turn += 1
+         question = {'header':'Project','question':'Which project?','options':[{'label':'Alpha','description':'First fit'},{'label':'Beta','description':'Second fit'}],'multiSelect':False}
++        if 'missing header' in line:
++            del question['header']
+         if claude:
+             emit({'type':'control_request','request_id':'native-reused-id','request':{'subtype':'can_use_tool','tool_name':'AskUserQuestion','tool_use_id':'tool-'+str(turn),'input':{'questions':[question]}}})
+         else:
+@@ -314,9 +316,26 @@ fn native_questions_are_cancelled_when_the_turn_is_interrupted() {
+ 
+ #[test]
+ fn native_questions_are_denied_when_the_ingress_has_not_opted_in() {
++    assert_native_questions_denied(json!({
++        "type": "user",
++        "text": "Unattended task",
++        "trace_metadata": {"execution_id": "execution"}
++    }));
++}
++
++#[test]
++fn native_questions_still_require_a_header_when_the_ingress_opts_in() {
++    assert_native_questions_denied(json!({
++        "type": "user",
++        "text": "missing header",
++        "trace_metadata": {"execution_id": "execution", "supports_user_input": true}
++    }));
++}
++
++fn assert_native_questions_denied(input: Value) {
+     for harness in [Harness::ClaudeCode, Harness::Codex] {
+         let (mut process, script, log) = question_bridge(harness);
+-        process.send(json!({"type":"user","text":"Unattended task","trace_metadata":{"execution_id":"execution"}}));
++        process.send(input.clone());
+         assert_eq!(
+             read_question_method(&mut process, "turn/completed")["params"]["turn"]["status"],
+             "completed"

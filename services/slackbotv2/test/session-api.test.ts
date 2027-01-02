@@ -273,6 +273,7 @@ describe('native question deployment admission', () => {
       const execute = requests.find(request => request.url.endsWith('/execute'))!.body as JsonObject
       expect((execute.metadata as JsonObject).supports_user_input).toBe(enabled)
       expect((execute.metadata as JsonObject).supports_account_approval).toBe(enabled)
+      expect(executeLine(requests).client_user_message_id).toBe(execute.idempotency_key)
       expect((executeLine(requests).trace_metadata as JsonObject).supports_user_input).toBe(enabled)
     }
   })
@@ -729,6 +730,23 @@ describe('session interruption', () => {
       'http://api.test/api/session/slack%3AC1%3A1700000000.000100/interrupt'
     )
     expect(interrupt?.body).toEqual({ reason: 'Interrupted from Slack by U1' })
+  })
+
+  test('names the execution to stop when given one', async () => {
+    const { fetchFn, requests } = fakeApi()
+
+    await interruptSessionExecution(
+      options(fetchFn),
+      'slack:C1:1700000000.000100',
+      'Interrupted from Slack',
+      undefined,
+      'exe-1'
+    )
+
+    expect(requests.at(-1)?.body).toEqual({
+      execution_id: 'exe-1',
+      reason: 'Interrupted from Slack'
+    })
   })
 })
 
@@ -1468,6 +1486,40 @@ describe('forwardToSessionApi overrides', () => {
     ])
   })
 
+  for (const harness of [undefined, 'claudecode', 'codex']) {
+    test(`requires the API to confirm Nanocode before appending or executing (received ${harness})`, async () => {
+      const { fetchFn, requests } = fakeApi({
+        createSession: [{ status: 200, body: { harness_type: harness } }]
+      })
+      await expect(forwardToSessionApi(
+        { ...options(fetchFn), defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] },
+        forwardInput(apiMessage('hi'))
+      )).rejects.toThrow(/harness/i)
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.body).toMatchObject({ default_harness_type: 'nanocode' })
+    })
+  }
+
+  for (const harnessType of [undefined, 'nanocode']) {
+    test(`never restarts a retired thread on a single harness (${harnessType ?? 'implicit'})`, async () => {
+      const { fetchFn, requests } = fakeApi({
+        createSession: [{
+          body: { error: 'session slack:C1:1700000000.000100 already exists with harness_type claudecode, requested nanocode' },
+          status: 409
+        }]
+      })
+      await expect(forwardToSessionApi(
+        { ...options(fetchFn), defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] },
+        forwardInput(apiMessage('hi'), { harnessType })
+      )).rejects.toMatchObject({ status: 409, retryable: false })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.body).toMatchObject(harnessType
+        ? { harness_type: 'nanocode', on_harness_conflict: 'reject' }
+        : { default_harness_type: 'nanocode' })
+      expect(requests[0]!.body).not.toHaveProperty('on_harness_conflict', 'restart')
+    })
+  }
+
   test('restarts an existing disabled harness instead of routing back to it on conflict', async () => {
     const { fetchFn, requests } = fakeApi({
       createSession: [
@@ -1829,6 +1881,25 @@ describe('session principal display name', () => {
     expect(channelExecute?.metadata?.slack_team_id).toBeUndefined()
   })
 
+  test('a fresh Slack mention can join a Magnify turn without steering as the thread parent', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const parent = apiMessage('An earlier mention')
+    const current = apiMessage('Include costs', { id: '1700000000.000200' })
+    await withSlackStub(
+      () => Response.json({ ok: true, user: { id: 'U1', team_id: 'T_HOME' } }),
+      () => forwardToSessionApi({ ...slackOptions(fetchFn), slackHomeTeamId: 'T_HOME' },
+        forwardInput(current, { messages: [parent, current] })).then(() => undefined)
+    )
+    const append = requests.find(request => request.url.endsWith('/messages'))!.body as {
+      messages: [{ metadata: JsonObject }, { metadata: JsonObject }]
+    }
+    expect(append.messages[0].metadata.action).toBe('history')
+    expect(append.messages[0].metadata.slack_user_id).toBeUndefined()
+    expect(append.messages[1].metadata).toMatchObject({ slack_user_id: 'U1', slack_team_id: 'T_HOME' })
+    expect(append.messages[1].metadata.action).toBeUndefined()
+    expect(executeLine(requests).client_user_message_id).toBe(current.id)
+  })
+
   test('channel bots keep their author but cannot act as a human requester', async () => {
     for (const source of ['sdk', 'bot_id', 'bot_profile', 'subtype', 'profile'] as const) {
       const { fetchFn, requests } = fakeApi()
@@ -1951,4 +2022,40 @@ describe('session principal display name', () => {
     )
     expect('slack_conversation_name' in (createBody(requests).metadata ?? {})).toBe(false)
   })
+})
+
+test('a stream fault reopens the scoped GET at the last good cursor only while authorized', async () => {
+  for (const mode of ['resume','denied','lost-render','failed','done'] as const) {
+    const cursors: string[] = []
+    const events: string[] = []
+    const ids: number[] = []
+    const stream = await openSessionEventStream(options(async input => {
+      const u = new URL(String(input))
+      expect(u.searchParams.get('execution_id')).toEqual('exe-1')
+      cursors.push(u.searchParams.get('after_event_id')!)
+      const cut = 'id: 9\nevent: session.stream_error\ndata: {"error":"stream closed"}\n\n'
+      const done = 'id: 5\nevent: session.execution_completed\ndata: {"result_text":"done"}\n\n'
+      if (cursors.length === 1) {
+        if (mode === 'failed') return new Response('id: 4\nevent: session.execution_failed\ndata: {"error":"failed"}\n\n')
+        if (mode === 'done') return new Response(done + cut)
+        return new Response('id: 4\nevent: session.sandbox_ready\ndata: {"sandbox_id":"sbx-1"}\n\n' + cut)
+      }
+      return mode === 'denied' ? new Response('denied', {status:403}) : new Response(done)
+    }), {
+      afterEventId: 3, executionId: 'exe-1', threadId: 'slack:C1:100.1',
+      onEventId: id => ids.push(id), ownsRender: async () => mode !== 'lost-render'
+    })
+    let errorStatus: unknown
+    try {
+      for await (const event of stream) events.push(String(event.event))
+    } catch (error) {
+      if (mode !== 'denied') throw error
+      errorStatus = (error as { status?: unknown }).status
+    }
+    expect(errorStatus).toEqual(mode === 'denied' ? 403 : undefined)
+    expect(cursors).toEqual(mode === 'resume' || mode === 'denied' ? ['3','4'] : ['3'])
+    expect(ids.includes(9)).toBe(false)
+    expect(events).toEqual(mode === 'resume' || mode === 'done' ? ['session.execution_completed'] :
+      mode === 'failed' ? ['session.execution_failed'] : [])
+  }
 })

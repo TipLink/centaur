@@ -14,8 +14,10 @@
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { api, CHANNEL, model, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
+import { agentWorkflow } from '../lib/workflows'
 
 releaseSandboxesAfterAll()
+const newAgent = agentWorkflow('tools')
 
 /** `name=value` lines a command printed, keyed by name. */
 function fields(output: string): Record<string, string> {
@@ -48,8 +50,8 @@ test('allowlisted tools mount as CLIs the harness can call, and others do not', 
     ].join('\n'),
     'Tools checked.'
   )
-  const thread = await slack.mention('--codex Check the mounted tools.', script)
-  const turn = await thread.nextTurn()
+  const thread = newAgent()
+  const turn = await thread.turn(script)
   expect(turn.reply).toBe('Tools checked.')
   expect(turn.execution.status).toBe('completed')
 
@@ -101,8 +103,9 @@ test('Code Mode connectors are found and called from the sandbox under the tool 
     ].join('\n'),
     'Connectors checked.'
   )
-  const thread = await slack.mention(`--codex Check the connectors. ${marker}`, script)
-  const turn = await thread.nextTurn()
+  await slack.post(`Check the connectors. ${marker}`)
+  const thread = newAgent()
+  const turn = await thread.turn(script)
   expect(turn.reply).toBe('Connectors checked.')
   expect(turn.execution.status).toBe('completed')
 
@@ -117,7 +120,7 @@ test('Code Mode connectors are found and called from the sandbox under the tool 
     declares_history: expect.stringMatching(/^[1-9]/),
     exec_exit: '0'
   })
-  // The connector read the thread's own message back through Centaur's Slack
+  // The connector read the marker back through Centaur's Slack
   // API, and saw the session's calling context.
   expect(JSON.parse(output.cell!)).toEqual({ seen: true, thread: thread.key })
 

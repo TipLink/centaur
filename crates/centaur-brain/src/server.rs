@@ -18,7 +18,6 @@ use centaur_session_core::{
     AppChat, ThreadKey,
     dispatch::{Dispatch, DispatchRequest, Mode},
 };
-use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -343,6 +342,16 @@ async fn submit(
     if request.steer && dropped {
         return error(StatusCode::CONFLICT, "steer token is not valid");
     }
+    if ThreadKey::parse(&thread_key).is_ok_and(|key| key.is_shared_room())
+        && (bot_tool_token.is_some()
+            || (dropped
+                && request
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.get("account_approver").is_some())))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid room access");
+    }
     // Taken out of the metadata here, so nothing stores or replays them.
     let running_tokens = request
         .metadata
@@ -358,7 +367,6 @@ async fn submit(
                         running.tool_token.as_deref(),
                         running.bot_tool_token.as_deref(),
                         running.hands_token.as_deref(),
-                        running.room_tool_token.as_deref(),
                     ];
                     verify_refreshed_tokens(&state, &thread_key, &running.execution_id, tokens)
                 })
@@ -377,20 +385,14 @@ async fn submit(
             .as_str()
             .and_then(|token| state.verifier.verify_read_pass(token).ok())
             .filter(|pass| {
-                let Ok(thread) = ThreadKey::parse(thread_key.as_str()) else {
-                    return false;
-                };
                 !request.steer
                     && pass.thread_key == thread_key
                     && approver["principal"] == pass.owner
-                    // Only a private chat may read more than the chosen channel.
-                    && (thread.is_private()
-                        || (thread.app_chat() == Some(AppChat::Shared) && pass.channel.is_some()))
             });
         let Some(pass) = pass else {
             return error(StatusCode::BAD_REQUEST, "invalid read pass");
         };
-        approver["read_pass"] = json!({"token":raw,"channel":pass.channel,"expires_at":pass.exp});
+        approver["read_pass"] = json!({"token":raw,"expires_at":pass.exp});
     }
     // The thread's first non-steer turn pins its ambient catalog and custom
     // system prompt for life.
@@ -470,6 +472,15 @@ fn verified(
         warn!(
             thread_key,
             "ignoring a {kind} token minted for another thread"
+        );
+        return None;
+    }
+    if ThreadKey::parse(thread_key).is_ok_and(|key| key.is_shared_room())
+        && !crate::admission::room_grant(&claims)
+    {
+        warn!(
+            thread_key,
+            "refusing personal credentials for a shared model"
         );
         return None;
     }
@@ -571,15 +582,19 @@ struct RunningTurnTokens {
     tool_token: Option<String>,
     bot_tool_token: Option<String>,
     hands_token: Option<String>,
-    room_tool_token: Option<String>,
 }
 
 fn verify_refreshed_tokens(
     state: &AppState,
     thread_key: &str,
     execution_id: &str,
-    [tool_token, bot_tool_token, hands_token, room_tool_token]: [Option<&str>; 4],
+    [tool_token, bot_tool_token, hands_token]: [Option<&str>; 3],
 ) -> Result<crate::user_input::RefreshedTokens, String> {
+    if bot_tool_token.is_some()
+        && ThreadKey::parse(thread_key).is_ok_and(|key| key.is_shared_room())
+    {
+        return Err("room turns cannot refresh alternate credentials".into());
+    }
     let tool_token =
         verified_refreshed_token(state, "Code Mode", thread_key, execution_id, tool_token)?;
     let bot_tool_token = verified_refreshed_token(
@@ -588,13 +603,6 @@ fn verify_refreshed_tokens(
         thread_key,
         execution_id,
         bot_tool_token,
-    )?;
-    let room_tool_token = verified_refreshed_token(
-        state,
-        "room Code Mode",
-        thread_key,
-        execution_id,
-        room_tool_token,
     )?;
     let hands_token = verified_refreshed_hands_token(state, thread_key, execution_id, hands_token)?;
     if tool_token
@@ -608,7 +616,6 @@ fn verify_refreshed_tokens(
         tool_token,
         bot_tool_token,
         hands_token,
-        room_tool_token,
     })
 }
 
@@ -651,9 +658,10 @@ async fn account_approvals(
     Json(query): Json<ApprovalQuery>,
 ) -> Response {
     use crate::account_calls::Outcome;
-    let chat = ThreadKey::parse(key.as_str())
-        .ok()
-        .and_then(|key| key.app_chat());
+    let Ok(parsed) = ThreadKey::parse(key.as_str()) else {
+        return error(StatusCode::FORBIDDEN, "invalid account approval scope");
+    };
+    let chat = parsed.app_chat();
     let mut parts = key.split(':');
     let scoped = match parts.next() {
         Some("api") => {
@@ -678,17 +686,44 @@ async fn account_approvals(
     let Some(store) = state.sessions.account_calls() else {
         return unavailable();
     };
+    // A list can open a private continuation just as a click can start a
+    // write. Validate the original root before either can leave Brain. A brand
+    // new chat may legitimately have no root and no account rows yet.
+    let check_root = async || -> Result<(), Response> {
+        if !parsed.is_shared_room() {
+            return Ok(());
+        }
+        let thread = state.thread(key.clone(), None).await.map_err(|err| *err)?;
+        match ask(&state, |reply| Command::CheckSharedRoot {
+            session_id: thread.session_id,
+            reply,
+        })
+        .await
+        {
+            Some(result) => result.map_err(IntoResponse::into_response),
+            None => Err(unavailable()),
+        }
+    };
     if query.choices {
-        return match store.choices_for_viewer(&key, &query.viewer).await {
-            Ok(choices) => (
-                [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-                Json(choices),
-            )
-                .into_response(),
-            Err(_) => unavailable(),
+        let Ok(choices) = store.choices_for_viewer(&key, &query.viewer).await else {
+            return unavailable();
         };
+        if !choices.is_empty()
+            && let Err(error) = check_root().await
+        {
+            return error;
+        }
+        return (
+            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+            Json(choices),
+        )
+            .into_response();
     }
+    let deciding = query.decision.is_some();
     if let Some(d) = query.decision {
+        if let Err(error) = check_root().await {
+            return error;
+        }
         let ticket = query
             .permit
             .as_deref()
@@ -739,6 +774,12 @@ async fn account_approvals(
     let Ok(rows) = store.account_calls_for_viewer(&key, &query.viewer).await else {
         return unavailable();
     };
+    if !deciding
+        && !rows.is_empty()
+        && let Err(error) = check_root().await
+    {
+        return error;
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(rows),
@@ -778,7 +819,6 @@ async fn answer_question(
         answer.tool_token.as_deref(),
         answer.bot_tool_token.as_deref(),
         answer.hands_token.as_deref(),
-        None,
     ];
     let refreshed_tokens =
         verify_refreshed_tokens(&state, &key, &answer.execution_id, tokens).map(Box::new);
@@ -819,8 +859,10 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct InterruptRequest {
+    /// Stop only this turn. Without it, stop whichever turn is running.
+    execution_id: Option<String>,
     api_client_id: Option<String>,
     /// The person asking, as a principal. Empty when they could not be resolved.
     requester: Option<String>,
@@ -831,15 +873,18 @@ async fn interrupt(
     Path(thread_key): Path<String>,
     request: Option<Json<InterruptRequest>>,
 ) -> Response {
-    let (api_client_id, requester) = request
-        .map(|Json(request)| (request.api_client_id, request.requester))
-        .unwrap_or_default();
+    let InterruptRequest {
+        execution_id,
+        api_client_id,
+        requester,
+    } = request.map(|Json(request)| request).unwrap_or_default();
     let thread = match state.thread(thread_key, None).await {
         Ok(thread) => thread,
         Err(response) => return *response,
     };
     match ask(&state, |reply| Command::Interrupt {
         thread,
+        execution_id,
         api_client_id,
         requester,
         reply,
@@ -866,75 +911,58 @@ async fn events(
     State(state): State<AppState>,
     Path(thread_key): Path<String>,
     Query(query): Query<EventsQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Response {
+    // Reject retired sessions before opening SSE. Reconnecting cannot fix them.
+    let thread = match state.thread(thread_key, None).await {
+        Ok(thread) => thread,
+        Err(response) => return *response,
+    };
+    let after = query.after_event_id.unwrap_or(0);
+    let first = match page(&state, &thread, PageCursor::Resume(after)).await {
+        Some(Ok(first)) => first,
+        Some(Err(error)) => return error.into_response(),
+        None => return unavailable(),
+    };
     let (sender, receiver) = mpsc::channel(256);
     tokio::spawn(follow(
         state,
-        thread_key,
-        query.after_event_id.unwrap_or(0),
+        thread,
+        first,
+        after,
         query.execution_id,
         sender,
     ));
     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|event| (Ok(event), receiver))
+        receiver
+            .recv()
+            .await
+            .map(|event| (Ok::<_, Infallible>(event), receiver))
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// Replay from a settled turn boundary, then tail the log by sequence.
 async fn follow(
     state: AppState,
-    thread_key: String,
+    mut thread: ThreadRef,
+    mut current: Page,
     after_event_id: u64,
     execution_id: Option<String>,
     sender: mpsc::Sender<Event>,
 ) {
-    let mut thread = match state.sessions.resolve(&thread_key).await {
-        Ok(resolved) => ThreadRef {
-            key: thread_key.clone(),
-            session_id: resolved.session_id,
-            system_prompt: resolved.system_prompt,
-        },
-        Err(failure) => {
-            let _ = sender
-                .send(stream_error(&format!(
-                    "cannot resolve the thread's session: {failure}"
-                )))
-                .await;
-            return;
-        }
-    };
-    let mut projector: Option<Projector> = None;
-    let mut cursor = PageCursor::Resume(after_event_id);
+    let thread_key = &thread.key;
+    let mut projector =
+        Projector::resume(&current.session_id, thread_key, current.thread_announced);
     loop {
-        // Until its first turn pins a prompt the thread has no events; look
-        // again each round so the stream picks that turn up.
-        if thread.system_prompt.is_none()
-            && let Ok(resolved) = state.sessions.resolve(&thread_key).await
-        {
-            thread.system_prompt = resolved.system_prompt;
-        }
-        let Some(page) = page(&state, &thread, cursor).await else {
-            let _ = sender.send(stream_error("the brain is unavailable")).await;
-            return;
-        };
-        let page = match page {
-            Ok(page) => page,
-            Err(message) => {
-                let _ = sender.send(stream_error(&message)).await;
-                return;
-            }
-        };
         let Page {
-            session_id,
-            thread_announced,
             events,
             next_cursor,
             has_more,
             mut wake,
-        } = page;
-        let projector = projector
-            .get_or_insert_with(|| Projector::resume(&session_id, &thread_key, thread_announced));
+            ..
+        } = current;
         for logged in &events {
             let body: Value = serde_json::from_str(logged.event.get()).unwrap_or_default();
             let entry = Entry {
@@ -960,7 +988,6 @@ async fn follow(
                 }
             }
         }
-        cursor = PageCursor::After(next_cursor);
         if !has_more {
             tokio::select! {
                 changed = wake.changed() => {
@@ -972,6 +999,19 @@ async fn follow(
                 () = sender.closed() => return,
             }
         }
+        // A stream may be opened before the first turn pins its prompt.
+        if thread.system_prompt.is_none()
+            && let Ok(resolved) = state.sessions.resolve(thread_key).await
+        {
+            thread.system_prompt = resolved.system_prompt;
+        }
+        current = match page(&state, &thread, PageCursor::After(next_cursor)).await {
+            Some(Ok(next)) => next,
+            _ => {
+                let _ = sender.send(stream_error("the brain is unavailable")).await;
+                return;
+            }
+        };
     }
 }
 
@@ -979,7 +1019,7 @@ async fn page(
     state: &AppState,
     thread: &ThreadRef,
     cursor: PageCursor,
-) -> Option<Result<Page, String>> {
+) -> Option<Result<Page, ThreadError>> {
     ask(state, |reply| Command::Page {
         thread: thread.clone(),
         cursor,
@@ -1021,6 +1061,22 @@ impl IntoResponse for ThreadError {
                 "only the original requester may perform this action",
             ),
             Self::Conflict(message) => error(StatusCode::CONFLICT, &message),
+            Self::Retired => (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"session_retired","error":"Start a new thread. This thread uses an older session format."})),
+            ).into_response(),
+            Self::NoActiveTurn => (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"no_active_execution","error":"no running turn to steer"})),
+            )
+                .into_response(),
+            Self::SeparateTurn => (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({"code":"private_turn","error":"account turns require a separate input"}),
+                ),
+            )
+                .into_response(),
             Self::Internal(message) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
         }
     }
@@ -1228,7 +1284,7 @@ pub(crate) mod tests {
             principal: "prn_channel".into(),
             fallback_principal: None,
             requester: Some("prn_user".into()),
-            thread_key: "slack:T:C:1".into(),
+            thread_key: "slack:T:D1:1".into(),
             execution_id: "exe_1".into(),
             tools: ToolPolicy::default(),
             as_of: None,
@@ -1245,14 +1301,14 @@ pub(crate) mod tests {
             hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
                 .unwrap(),
         };
-        let verified = verified_hands_token(&state, "slack:T:C:1", Some(&token)).unwrap();
+        let verified = verified_hands_token(&state, "slack:T:D1:1", Some(&token)).unwrap();
         assert_eq!(verified.token, token);
         assert_eq!(verified.expires_at, claims.exp);
         assert_eq!(verified.principal, "prn_channel");
-        assert!(verified_hands_token(&state, "slack:T:C:1", Some("junk")).is_none());
-        assert!(verified_hands_token(&state, "slack:T:C:1", Some("  ")).is_none());
+        assert!(verified_hands_token(&state, "slack:T:D1:1", Some("junk")).is_none());
+        assert!(verified_hands_token(&state, "slack:T:D1:1", Some("  ")).is_none());
         assert!(
-            verified_hands_token(&state, "slack:T:C:2", Some(&token)).is_none(),
+            verified_hands_token(&state, "slack:T:D1:2", Some(&token)).is_none(),
             "a token for another thread is dropped"
         );
     }
@@ -1553,7 +1609,19 @@ pub(crate) mod tests {
             let asks_first = input
                 .get(last_user)
                 .is_some_and(|v| v.to_string().contains("ask, then read test channel"));
-            let answered = answered && !(asks_first && outputs == 1);
+            let revised = input
+                .get(last_user)
+                .is_some_and(|v| v.to_string().contains("use the revised total"));
+            let answered = if revised {
+                input.iter().any(|item| {
+                    item["type"] == "function_call"
+                        && item["arguments"]
+                            .as_str()
+                            .is_some_and(|a| a.contains("revised total"))
+                })
+            } else {
+                answered && !(asks_first && outputs == 1)
+            };
             let read_slack = input
                 .get(last_user)
                 .is_some_and(|v| v.to_string().contains("read test channel"))
@@ -1564,9 +1632,13 @@ pub(crate) mod tests {
             let send_email = input
                 .get(last_user)
                 .is_some_and(|v| v.to_string().contains("approve a test email"));
+            let read_draft = input
+                .get(last_user)
+                .is_some_and(|v| v.to_string().contains("read a test draft"));
             let account = send_slack
                 || send_email
                 || read_slack
+                || read_draft
                 || input
                     .get(last_user)
                     .is_some_and(|v| v.to_string().contains("approve a test draft"));
@@ -1604,8 +1676,12 @@ pub(crate) mod tests {
                         json!({"action":"slack_send","channel_name":"partners","text":"private outbound text"}).to_string()
                     } else if read_slack {
                         json!({"action":"slack_history","channel_name":"partners","question":"What is new?"}).to_string()
+                    } else if revised {
+                        json!({"action":"send_email","to":"friend@example.test","subject":"Proposal","body":"revised total"}).to_string()
                     } else if send_email {
                         json!({"action":"send_email","to":"friend@example.test","cc":["cc@example.test"],"subject":"Proposal","body":"private body"}).to_string()
+                    } else if read_draft {
+                        json!({"action":"read_draft","draft_id":"saved-draft"}).to_string()
                     } else if account {
                         json!({"action":"create_draft","to":"friend@example.test","subject":"Proposal","body":"private body"}).to_string()
                     } else if native_questions {
@@ -1704,7 +1780,7 @@ pub(crate) mod tests {
                 let grant = TurnGrant {
                     principal: "prn_channel".into(),
                     fallback_principal: None,
-                    requester: Some("prn_ada".into()),
+                    requester: None,
                     thread_key: thread.into(),
                     execution_id: id.into(),
                     tools: ToolPolicy::default(),
@@ -1716,7 +1792,6 @@ pub(crate) mod tests {
             let turn = |id: &str, steer: bool, token: Option<&str>| {
                 json!({
                     "request_id": id, "steer": steer, "tool_token": token,
-                    "requester": "prn_ada",
                     "metadata": {"slack_team_id":"T","slack_user_id":"U1","turn_speaker":steer.then_some("prn_ada"),
                         "magnify_note":{"name":"Ada"}},
                     "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
@@ -1947,23 +2022,20 @@ pub(crate) mod tests {
                 let grant = TurnGrant {
                     principal: "prn_channel".into(),
                     fallback_principal: None,
-                    requester: Some("prn_ada".into()),
+                    requester: None,
                     thread_key: thread.into(),
                     execution_id: id.into(),
                     tools: ToolPolicy::default(),
                     as_of: None,
                 };
                 let tool = brain.signer.sign(&grant, now()).unwrap().0;
-                let grant = TurnGrant {
-                    requester: None,
-                    ..grant
-                };
                 let hands = brain.signer.sign_for(&grant, now(), HANDS_AUDIENCE);
                 (tool, hands.unwrap().0)
             };
             let turn = |id: &str, steer: bool, (tool, hands): &(String, String)| {
                 json!({
-                    "request_id": id, "steer": steer, "requester": "prn_ada",
+                    "request_id": id, "steer": steer,
+                    "metadata":{"slack_team_id":"T","slack_user_id":"U1"},
                     "tool_token": tool, "hands_token": hands,
                     "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": id}]}}
                 })
@@ -2062,7 +2134,7 @@ pub(crate) mod tests {
         ] {
             let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
             let (brain, seen, bodies) = brain_with_cells(Some(gate.clone())).await;
-            let thread = "slack:T:C:1";
+            let thread = "slack:T:D1:1";
             let sign = |id: &str, requester: &str, issued_at: i64| {
                 let grant = TurnGrant {
                     principal: "prn_channel".into(),
@@ -3143,6 +3215,92 @@ pub(crate) mod tests {
         }
     }
 
+    /// A stop that names a turn reaches only that turn, even if it ends after
+    /// the stop found it running. One that names none stops the current turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_named_stop_never_reaches_another_turn() {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (brain, _, _) = brain_with_cells(Some(gate.clone())).await;
+        let thread = "slack:T:C:9";
+        let stop = async |body: Value| {
+            let response = brain
+                .client
+                .post(format!("{}/v1/threads/{thread}/interrupt", brain.url))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap())
+        };
+        let running = async |id: &str| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let status: Value = brain
+                        .client
+                        .get(format!("{}/v1/threads/{thread}", brain.url))
+                        .header(AUTHORIZATION, brain.auth_header(thread))
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    if status["running"] == id {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{id} never ran"));
+        };
+        let nothing = (200, json!({"interrupted": false, "request_id": null}));
+        let (first, second, third) = ("exe_late_stop", "exe_second", "exe_third");
+
+        assert_eq!(brain.submit(thread, first, None).await.0, 200);
+        running(first).await;
+        assert_eq!(brain.submit(thread, second, None).await.0, 200);
+        // The second turn is still queued, so it is not what is running.
+        assert_eq!(stop(json!({"execution_id": second})).await, nothing);
+
+        // The first turn ends, and the second starts, after the stop found it.
+        let end_first = async {
+            crate::worker::STOP_CHECKED.notified().await;
+            gate.add_permits(1);
+        };
+        let (late, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(stop(json!({"execution_id": first})), end_first)
+        })
+        .await
+        .expect("the late stop is answered");
+        assert_eq!(late, nothing);
+        running(second).await;
+        assert_eq!(stop(json!({"execution_id": first})).await, nothing);
+
+        // Naming the running turn gives a stranger no right to stop it.
+        let stranger = json!({"execution_id": second, "api_client_id": "acl_b"});
+        assert_eq!(stop(stranger).await.0, 403);
+        let stopped = json!({"interrupted": true, "request_id": second});
+        assert_eq!(stop(json!({"execution_id": second})).await, (200, stopped));
+        let stream = events(&brain, thread, second).await;
+        assert!(
+            stream.contains("event: session.execution_cancelled"),
+            "{stream}"
+        );
+        let stream = events(&brain, thread, first).await;
+        assert!(
+            stream.contains("event: session.execution_completed"),
+            "{stream}"
+        );
+
+        assert_eq!(brain.submit(thread, third, None).await.0, 200);
+        running(third).await;
+        let stopped = json!({"interrupted": true, "request_id": third});
+        assert_eq!(stop(json!({})).await, (200, stopped));
+    }
+
     /// One person owns a turn from both surfaces, and nobody else can touch it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_verified_requester_controls_their_turn_from_slack_and_an_api_client() {
@@ -3151,7 +3309,7 @@ pub(crate) mod tests {
         for (owner, other) in [(&slack, &client), (&client, &slack)] {
             let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
             let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
-            let thread = "slack:T1:C1:8";
+            let thread = "slack:T1:D1:8";
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
                 fallback_principal: None,
@@ -3216,28 +3374,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// A teammate joins while a call runs. The turn first gives up the access of
-    /// whoever started it, so that call keeps its token and the next has the room's.
+    /// A teammate joins during a real call. Both calls use the same room authority.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_teammate_joins_a_turn_by_the_same_rule_in_every_chat() {
-        for (thread, ada, metadata, bens) in [
+        for (thread, metadata, bens) in [
             (
                 "slack:T1:C1:8",
-                Some("prn_ada"),
                 json!({"slack_team_id":"T1","slack_user_id":"U1"}),
                 json!({"slack_team_id":"T1","slack_user_id":"U2"}),
             ),
             // A private channel.
             (
                 "slack:T1:G1:8",
-                Some("prn_ada"),
                 json!({"slack_team_id":"T1","slack_user_id":"U1"}),
                 json!({"slack_team_id":"T1","slack_user_id":"U2"}),
             ),
-            // Magnify's own chats never name the person.
             (
                 "api:acl_a:s:room",
-                None,
                 json!({"api_client_id":"acl_a","account_approver":{"principal":"prn_ada"}}),
                 json!({"api_client_id":"acl_a","account_approver":{"principal":"prn_ben"}}),
             ),
@@ -3286,54 +3439,49 @@ pub(crate) mod tests {
                     .0
             };
             let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
-            let turn = json!({"request_id":"exe_1","requester":ada,"input_line":input,
-                "tool_token":sign("exe_1", ada, now()),"metadata":metadata});
+            let turn = json!({"request_id":"exe_1","input_line":input,
+                "tool_token":sign("exe_1", None, now()),"metadata":metadata});
             assert_eq!(brain.submit_body(thread, turn).await.0, 200);
             let mut next_call = async || {
                 let call = tokio::time::timeout(Duration::from_secs(30), calls.recv()).await;
                 call.expect("a cell runs").unwrap().unwrap()
             };
-            assert_eq!(next_call().await.requester.as_deref(), ada, "{thread}");
+            assert_eq!(next_call().await.requester, None, "{thread}");
 
-            let ben = ada.map(|_| "prn_ben");
-            let message = |id: &str, steer: bool, teammate: bool, room: bool| {
+            let message = |id: &str, steer: bool, teammate: bool| {
                 let mut metadata = bens.clone();
                 if teammate {
                     metadata["teammate"] = json!(true);
                 }
                 let later = now() + 5;
                 if steer {
-                    let mut tokens =
-                        json!({"execution_id":"exe_1","tool_token":sign("exe_1", ben, later)});
-                    if room && ben.is_some() {
-                        tokens["room_tool_token"] = json!(sign("exe_1", None, later));
-                    }
-                    metadata["running_turn_tokens"] = tokens;
+                    metadata["steer_execution_id"] = json!("exe_1");
+                    metadata["running_turn_tokens"] =
+                        json!({"execution_id":"exe_1","tool_token":sign("exe_1", None, later)});
                     metadata["magnify_note"] = json!({"name":format!("Ben {id}")});
                 }
-                json!({"request_id":id,"steer":steer,"requester":ben,"input_line":input,
-                    "tool_token":sign(id, ben, now()),"metadata":metadata})
+                json!({"request_id":id,"steer":steer,"input_line":input,
+                    "tool_token":sign(id, None, now()),"metadata":metadata})
             };
             // An outsider, or an api-rs that does not say who is a teammate.
             assert_eq!(
                 brain
-                    .submit_body(thread, message("exe_2", true, false, true))
+                    .submit_body(thread, message("exe_2", true, false))
                     .await
                     .0,
                 409
             );
-            // Without the room's own token, the turn would keep hers.
-            if ada.is_some() {
-                let bare = message("exe_2", true, true, false);
-                let (status, body) = brain.submit_body(thread, bare).await;
-                assert_eq!(
-                    (status, &body["error"]),
-                    (409, &json!(crate::admission::REFUSED))
-                );
-            }
+            // The runtime saw a different execution when it generated this steer.
+            let mut stale = message("exe_2", true, true);
+            stale["metadata"]["steer_execution_id"] = json!("earlier");
+            let (status, body) = brain.submit_body(thread, stale).await;
+            assert_eq!(
+                (status, &body["error"]),
+                (409, &json!("steer target changed"))
+            );
             // The refused id was never stored, so it can still join, or run on its own.
             let (status, body) = brain
-                .submit_body(thread, message("exe_2", true, true, true))
+                .submit_body(thread, message("exe_2", true, true))
                 .await;
             assert_eq!(
                 (status, &body["steered"]),
@@ -3367,16 +3515,16 @@ pub(crate) mod tests {
             // The turn is over, so nothing takes another message.
             assert_eq!(
                 brain
-                    .submit_body(thread, message("exe_3", true, true, true))
+                    .submit_body(thread, message("exe_3", true, true))
                     .await
                     .0,
                 409
             );
             let (status, body) = brain
-                .submit_body(thread, message("exe_3", false, true, true))
+                .submit_body(thread, message("exe_3", false, true))
                 .await;
             assert_eq!((status, &body["created"]), (200, &json!(true)), "{body}");
-            assert_eq!(next_call().await.requester.as_deref(), ben, "{thread}");
+            assert_eq!(next_call().await.requester, None, "{thread}");
             let stream = events(&brain, thread, "exe_3").await;
             assert!(stream.contains("The answer is 42."), "{stream}");
         }
@@ -3447,7 +3595,7 @@ pub(crate) mod tests {
     /// her Slack requester access, keeps her speaker in the same write, clears
     /// it when Ben joins, and never restores it once gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn same_person_steering_slack_turn_from_magnify_drops_access_but_keeps_speaker() {
+    async fn same_person_steering_slack_turn_from_magnify_keeps_speaker_and_room_access() {
         let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let cell = {
@@ -3506,8 +3654,8 @@ pub(crate) mod tests {
             status["speaker"].clone()
         };
         let input = json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}});
-        let start = json!({"request_id":"exe_1","requester":"prn_ada","input_line":input,
-            "tool_token":sign("exe_1", Some("prn_ada"), now()),
+        let start = json!({"request_id":"exe_1","input_line":input,
+            "tool_token":sign("exe_1", None, now()),
             "metadata":{"slack_team_id":"T1","slack_user_id":"U1","turn_speaker":"prn_ada"}});
         assert_eq!(brain.submit_body(thread, start).await.0, 200);
         let first = tokio::time::timeout(Duration::from_secs(30), calls.recv())
@@ -3515,7 +3663,7 @@ pub(crate) mod tests {
             .expect("first cell runs")
             .unwrap()
             .unwrap();
-        assert_eq!(first.requester.as_deref(), Some("prn_ada"));
+        assert_eq!(first.requester, None);
         assert_eq!(speaker().await, "prn_ada");
 
         let magnify_steer = |id: &str, who: &str, offset: i64| {
@@ -3525,7 +3673,7 @@ pub(crate) mod tests {
                 "metadata":{"api_client_id":"acl_a","turn_speaker":who,"teammate":true,
                     "running_turn_tokens":{"execution_id":"exe_1","tool_token":room}}})
         };
-        // Ada steers from Magnify: personal requester drops, speaker stays Ada.
+        // Ada steers from Magnify: room credentials and speaker stay the same.
         let (status, body) = brain
             .submit_body(thread, magnify_steer("exe_2", "prn_ada", 5))
             .await;
@@ -3568,8 +3716,13 @@ pub(crate) mod tests {
             (Value::Null, Value::Null),
         ] {
             let unlinked = owner.is_null() && sender.is_null();
-            for hosts in [None, Some(vec!["gmail.googleapis.com"]), Some(vec![])] {
-                // The turn names nobody, so it uses no one's private hosts.
+            for hosts in [
+                None,
+                Some(vec!["gmail.googleapis.com"]),
+                Some(vec!["*"]),
+                Some(vec![]),
+            ] {
+                // Even a room-owned credential can require full trace redaction.
                 let joins = unlinked || hosts.is_some();
                 let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
                 let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
@@ -3653,8 +3806,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A turn in a private chat takes only its owner. A teammate can join one with
-    /// a read pass in a shared chat, but only if its token can be replaced.
+    /// A private chat takes only its owner. Neither a shared chat with
+    /// unrestricted hosts nor a private chat can admit a teammate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_its_owner_steers_a_private_turn() {
         for kind in ["p", "s"] {
@@ -3673,7 +3826,7 @@ pub(crate) mod tests {
                 };
                 let token = brain
                     .signer
-                    .sign_with_private_hosts(&grant, Some(vec![]), now())
+                    .sign_with_private_hosts(&grant, (kind == "p").then(Vec::new), now())
                     .unwrap()
                     .0;
                 let mut metadata = json!({"api_client_id":"acl_a"});
@@ -3693,22 +3846,7 @@ pub(crate) mod tests {
                     )
                     .await
             };
-            let mut ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
-            if kind == "s" {
-                let pass = brain
-                    .signer
-                    .sign_read_pass(
-                        &thread,
-                        "prn_ada",
-                        "one",
-                        &"a".repeat(64),
-                        Some("partners"),
-                        i64::MAX,
-                        now(),
-                    )
-                    .unwrap();
-                ada["read_pass"] = json!(pass);
-            }
+            let ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
             assert_eq!(submit("exe_1", false, ada, false).await.0, 200);
             tokio::time::timeout(Duration::from_secs(30), async {
                 while bodies.lock().unwrap().is_empty() {
@@ -3775,10 +3913,16 @@ pub(crate) mod tests {
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let (brain, _, _) = brain_with_cells(Some(gate.clone())).await;
         let binding = "a".repeat(64);
-        let pass = |thread: &str, owner: &str, channel: Option<&str>| {
+        let pass = |thread: &str, owner: &str| {
             brain
                 .signer
-                .sign_read_pass(thread, owner, "one", &binding, channel, i64::MAX, now())
+                .sign_read_pass(thread, owner, "one", &binding, i64::MAX, now())
+                .unwrap()
+        };
+        let legacy = |thread: &str, owner: &str, channel: Option<&str>| {
+            brain
+                .signer
+                .sign_legacy_read_pass(thread, owner, "one", &binding, channel, i64::MAX, now())
                 .unwrap()
         };
         let id = uuid::Uuid::new_v4();
@@ -3788,6 +3932,14 @@ pub(crate) mod tests {
                 "p-other" => format!("api:acl_a:p:{}", uuid::Uuid::new_v4()),
                 kind => format!("api:acl_a:{kind}:{id}"),
             });
+        for disallowed in [&shared, &case] {
+            assert!(
+                brain
+                    .signer
+                    .sign_read_pass(disallowed, "prn_ada", "one", &binding, i64::MAX, now())
+                    .is_err()
+            );
+        }
         let submit = async |thread: &str, request: &str, steer: bool, pass: String| {
             let grant = TurnGrant {
                 principal: "prn_shared".into(),
@@ -3816,18 +3968,20 @@ pub(crate) mod tests {
             .signer
             .sign_approval(&personal, "prn_ada", "one", &binding, &binding, now())
             .unwrap();
-        for (thread, pass) in [
-            (&personal, pass(&other, "prn_ada", None)),
-            (&personal, pass(&personal, "prn_grace", None)),
+        for (thread, bad) in [
+            (&personal, pass(&other, "prn_ada")),
+            (&personal, pass(&personal, "prn_grace")),
             (&personal, approval),
-            // Everyone reads a shared chat, so its pass must name one channel.
-            (&shared, pass(&shared, "prn_ada", None)),
-            (&case, pass(&case, "prn_ada", Some("partner-x"))),
+            (&personal, legacy(&personal, "prn_ada", Some("partner-x"))),
+            // A valid signature cannot make a shared chat private.
+            (&shared, legacy(&shared, "prn_ada", None)),
+            (&shared, legacy(&shared, "prn_ada", Some("partner-x"))),
+            (&case, legacy(&case, "prn_ada", Some("partner-x"))),
         ] {
-            assert_eq!(submit(thread, "exe_bad", false, pass).await, 400);
+            assert_eq!(submit(thread, "exe_bad", false, bad).await, 400);
         }
-        for (thread, channel) in [(&personal, None), (&shared, Some("partner-x"))] {
-            let good = || pass(thread, "prn_ada", channel);
+        for thread in [&personal, &other] {
+            let good = || pass(thread, "prn_ada");
             assert_eq!(submit(thread, "exe_1", false, good()).await, 200);
             assert_eq!(submit(thread, "exe_2", true, good()).await, 400);
         }
@@ -3903,7 +4057,7 @@ pub(crate) mod tests {
         for requester in [Some("prn_ada"), None] {
             let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
             let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
-            let thread = "slack:T:C:8";
+            let thread = "slack:T:D1:8";
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
                 fallback_principal: None,
@@ -6277,6 +6431,26 @@ pub(crate) mod tests {
         assert_eq!(body["reasoning"], "high");
         check_stream(events(&brain, thread, "exe_3").await, "high");
 
+        // A human Slack follow-up keeps the model, but -rsn applies to one turn.
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_4",
+                    "tool_token": token,
+                    "metadata": {"slackbot_human": true},
+                    "input_line": {
+                        "type": "user",
+                        "message": {"content": [{"type": "text", "text": "normal effort again"}]}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"], "low");
+        check_stream(events(&brain, thread, "exe_4").await, "low");
+
         let effective_effort = |req: &Value| -> Option<String> {
             req["input"]
                 .as_array()
@@ -6291,7 +6465,7 @@ pub(crate) mod tests {
                 .or_else(|| req["reasoning"]["effort"].as_str().map(str::to_owned))
         };
         let recorded = openai_bodies.lock().unwrap();
-        assert_eq!(recorded.len(), 3, "recorded: {recorded:?}");
+        assert_eq!(recorded.len(), 4, "recorded: {recorded:?}");
         assert_eq!(recorded[0]["model"], "gpt-6.3-astra");
         assert_eq!(effective_effort(&recorded[0]).as_deref(), Some("medium"));
         assert_eq!(recorded[1]["model"], "gpt-6.3-astra");
@@ -6322,6 +6496,12 @@ pub(crate) mod tests {
                 .contains("deep architectural dive"),
             "turn 3 must keep turn 2 history: {}",
             recorded[2]
+        );
+        assert_eq!(recorded[3]["model"], "gpt-6.3-astra");
+        assert_eq!(effective_effort(&recorded[3]).as_deref(), Some("low"));
+        assert_eq!(
+            recorded[3]["prompt_cache_key"],
+            recorded[0]["prompt_cache_key"]
         );
     }
 
@@ -6717,22 +6897,28 @@ pub(crate) mod tests {
             .await
             .expect("centaur-brain migrate must succeed on Postgres 16");
 
-        let thread_a = "slack:TPROD:CGREGS:1700000001.000100";
+        // The original storage migration still applies to personal threads.
+        let thread_a = "slack:T1:D123:1700000001.000100";
         let sess_a = uuid::Uuid::now_v7().to_string();
-        let thread_b = "slack:TPROD:CGREGS:1700000002.000200";
+        let thread_b = "slack:T1:D123:1700000002.000200";
         let sess_b = uuid::Uuid::now_v7().to_string();
-        let thread_c = "slack:TPROD:CGREGS:1700000003.000300";
+        let thread_c = "slack:T1:D123:1700000003.000300";
         let sess_c = uuid::Uuid::now_v7().to_string();
+        let old_room = "slack:T1:C123:1700000002.000200";
+        let state_only = uuid::Uuid::now_v7().to_string();
+        let old_group = "slack:T1:G123:1700000003.000300";
+        let log_only = uuid::Uuid::now_v7().to_string();
 
         // 2. Connect strictly as `centaur_brain` (search_path = nanocode, no public access)
-        // and pre-seed 0044's exact SqlStore tables + SessionLog + legacy nanocode_log +
-        // #gregs-summoning-circle threads.
+        // and pre-seed 0044's exact SqlStore tables + SessionLog + legacy nanocode_log.
         {
             let mut conn = PgConnection::connect(&brain_url).await.unwrap();
             for (tkey, sid) in [
                 (thread_a, &sess_a),
                 (thread_b, &sess_b),
                 (thread_c, &sess_c),
+                (old_room, &state_only),
+                (old_group, &log_only),
             ] {
                 sqlx::query(
                     "INSERT INTO nanocode.thread_sessions (thread_key, session_id, system_prompt) \
@@ -6783,7 +6969,7 @@ pub(crate) mod tests {
                         .await
                         .unwrap();
 
-                    for sid in [&seed_sess_a, &seed_sess_b] {
+                    for sid in [&seed_sess_a, &seed_sess_b, &state_only] {
                         pg.transaction(
                             "seed_sqlstore_rows",
                             &[
@@ -6812,8 +6998,8 @@ pub(crate) mod tests {
                                 params: vec![seed_sess_a.as_str()],
                             },
                             SqlStatement {
-                                sql: "INSERT INTO nanocode_log (scope, seq, entry) VALUES ($1::text, 7, '{\"legacy\":true}')",
-                                params: vec![seed_sess_c.as_str()],
+                                sql: "INSERT INTO nanocode_log (scope, seq, entry) VALUES ($1::text, 7, '{\"legacy\":true}'), ($2::text, 7, '{\"legacy\":true}')",
+                                params: vec![seed_sess_c.as_str(), log_only.as_str()],
                             },
                         ],
                     )
@@ -7003,7 +7189,35 @@ pub(crate) mod tests {
             conn.close().await.unwrap();
         }
 
-        // 3b. Reply to all three pre-existing #gregs-summoning-circle threads:
+        // Neither a legacy checkpoint nor a legacy event log is a fresh room.
+        for key in [old_room, old_group] {
+            let (status, body) = pg_brain1.brain.submit(key, "new", None).await;
+            assert_eq!(status, 409, "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Start a new thread")
+            );
+        }
+        // Reject the room before looking up or changing an old decision.
+        let brain = &pg_brain1.brain;
+        let decision = brain
+            .client
+            .post(format!(
+                "{}/v1/threads/{old_room}/account-approvals",
+                brain.url
+            ))
+            .header(AUTHORIZATION, brain.auth_header(old_room))
+            .json(&json!({"viewer": "prn_test", "decision": {
+                "id": "stale", "payload_hash": "old", "choice": "decline"
+            }}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(decision.status(), 409);
+
+        // 3b. Reply to all three pre-existing personal threads.
         // Thread A (0044 SqlStore + SessionLog): recovers gpt-6.3-astra / medium from log_turns.
         let (tok_a, _) = pg_brain1.brain.token(thread_a, now());
         let (st_a, body_a) = pg_brain1
@@ -7348,7 +7562,7 @@ pub(crate) mod tests {
         });
 
         let brain = brain_with(&model_url, &executor, None).await;
-        let thread = "slack:C123:999.001";
+        let thread = "slack:D123:999.001";
         let execution = "exe_expired_wait";
         let root = format!("{}/v1/threads/{thread}", brain.url);
         let signed =

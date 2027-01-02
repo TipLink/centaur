@@ -1000,6 +1000,67 @@ async fn approved_call_uses_only_its_own_operation_and_proxy_ticket() {
 }
 
 #[tokio::test]
+async fn an_approved_draft_read_runs_only_in_a_personal_chat() {
+    use centaur_codemode_protocol::{ACCOUNT_CALL_PATH, account::Operation};
+    use sha2::{Digest, Sha256};
+    let fx = executor().await;
+    let binding = "a".repeat(64);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let gmail = json!({"app":"google-gmail-drafts","binding":binding,"email":"user@example.test"});
+    let slack = json!({"app":"slack","binding":binding,"team":"T1","member":"U1","send":true});
+    // The owner approved each of these calls in this chat.
+    let run = async |thread: &str, grant: &Value, action: Value| {
+        let op = Operation::propose(grant, serde_json::from_value(action).unwrap()).unwrap();
+        let raw = op.value().to_string();
+        let hash = hex::encode(Sha256::digest(format!("id_1{raw}")));
+        let permit = fx
+            .signer
+            .sign_approval(thread, "prn_1", "id_1", &binding, &hash, now)
+            .unwrap();
+        fx.post(ACCOUNT_CALL_PATH, Some(&permit), json!(raw)).await
+    };
+    let others = [
+        "api:acl_test:s:room",
+        "api:acl_test:case:case1:inq_1",
+        "slack:T1:C1:1.1",
+        "slack:T1:D1:1.1",
+        "unknown",
+    ];
+    let read = json!({"action":"read_draft","draft_id":"one"});
+    for thread in others {
+        let (status, error) = run(thread, &gmail, read.clone()).await;
+        assert_eq!((status, error), (403, Value::Null), "{thread}");
+    }
+    assert!(fx.seen().is_empty());
+    // The fixture rejects CONNECT. No live Google or Slack traffic is possible.
+    assert_eq!(run("api:acl_test:p:mine", &gmail, read).await.0, 502);
+    assert_eq!(fx.seen().len(), 1);
+    for thread in others {
+        for action in [
+            json!({"action":"create_draft","to":"a@example.test","subject":"Hi","body":"Hi"}),
+            json!({"action":"replace_draft","draft_id":"one","to":"a@example.test","subject":"Hi","body":"Hi"}),
+            json!({"action":"send_email","to":"a@example.test","subject":"Hi","body":"Hi"}),
+        ] {
+            let before = fx.seen().len();
+            assert_eq!(run(thread, &gmail, action).await.0, 502, "{thread}");
+            let seen = fx.seen();
+            assert_eq!(seen.len(), before + 1, "{thread}");
+            assert_eq!(seen[before].1, "gmail.mtls.googleapis.com:443");
+        }
+        let post = json!({"action":"slack_send","channel_name":"partner-x","text":"Hello"});
+        assert_eq!(
+            run(thread, &slack, post).await,
+            (200, json!({"sent":false,"reason":"unavailable"})),
+            "{thread}"
+        );
+        assert_eq!(fx.seen().last().unwrap().1, "slack.com:443");
+    }
+}
+
+#[tokio::test]
 async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
     use centaur_codemode_protocol::{ACCOUNT_CALL_PATH, account::Operation};
     use sha2::{Digest, Sha256};
@@ -1023,12 +1084,18 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
             json!({"action":"slack_history","channel_name":channel,"question":"What is new?"}),
         )
     };
-    let pass = |binding: &str, channel: Option<&str>| {
+    let mine = "api:acl_test:p:mine";
+    let pass = |binding: &str| {
         fx.signer
-            .sign_read_pass("thread", "prn_1", "one", binding, channel, now + 600, now)
+            .sign_read_pass(mine, "prn_1", "one", binding, now + 600, now)
             .unwrap()
     };
-    let (any, one) = (pass(&binding, None), pass(&binding, Some("partner-x")));
+    let legacy = |thread: &str, channel: Option<&str>| {
+        fx.signer
+            .sign_legacy_read_pass(thread, "prn_1", "one", &binding, channel, now + 600, now)
+            .unwrap()
+    };
+    let any = pass(&binding);
     // It is no turn token.
     assert_eq!(
         fx.post("/v1/exec", Some(&any), json!({"code":"return 1;"}))
@@ -1037,6 +1104,33 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
         401
     );
     let history = read("partner-x");
+    // Pre-cutover shared, non-app, and channel-scoped passes fail token verification.
+    for (thread, channel) in [
+        ("api:acl_test:s:room", Some("partner-x")),
+        ("api:acl_test:s:room", None),
+        (mine, Some("partner-x")),
+        ("api:acl_test:case:case1", Some("partner-x")),
+        ("slack:T1:C1:123", Some("partner-x")),
+        ("slack:D123:1.2", None),
+        ("unknown", Some("partner-x")),
+    ] {
+        if thread != mine {
+            assert!(
+                fx.signer
+                    .sign_read_pass(thread, "prn_1", "one", &binding, now + 600, now)
+                    .is_err()
+            );
+        }
+        let old = legacy(thread, channel);
+        assert_eq!(
+            fx.post(ACCOUNT_CALL_PATH, Some(&old), json!(history))
+                .await
+                .0,
+            401,
+            "{thread} {channel:?}"
+        );
+    }
+    assert!(fx.seen().is_empty());
     let hash = hex::encode(Sha256::digest(format!("id_1{history}")));
     let approval = fx
         .signer
@@ -1070,8 +1164,7 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
                 json!({"action":"slack_history","channel_name":"partner-x","question":"What is new?"}),
             ),
         ),
-        (&pass(&"b".repeat(64), None), history.clone()),
-        (&one, read("partner-y")),
+        (&pass(&"b".repeat(64)), history.clone()),
         // An approval never reads history, so only a choice can start a read.
         (&approval, history.clone()),
     ] {
@@ -1080,9 +1173,9 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
     }
     assert!(fx.seen().is_empty());
     // The fixture rejects CONNECT. No live Slack traffic is possible.
-    for (token, channel) in [(&any, "partner-y"), (&one, "partner-x")] {
+    for channel in ["partner-y", "partner-x"] {
         let (status, result) = fx
-            .post(ACCOUNT_CALL_PATH, Some(token), json!(read(channel)))
+            .post(ACCOUNT_CALL_PATH, Some(&any), json!(read(channel)))
             .await;
         assert_eq!(status, 200);
         assert_eq!(result, json!({"read":false,"reason":"unavailable"}));
@@ -1092,7 +1185,7 @@ async fn a_read_pass_runs_only_slack_history_for_its_account_and_channel() {
             (method.as_str(), host.as_str()),
             ("CONNECT", "slack.com:443")
         );
-        assert!(*auth == format!("Bearer {token}"));
+        assert!(*auth == format!("Bearer {any}"));
     }
 }
 

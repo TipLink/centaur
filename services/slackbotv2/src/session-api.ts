@@ -97,33 +97,35 @@ export function renderRetryDelayMs(attempt: number): number {
   return Math.min(250 * 2 ** attempt, 5_000)
 }
 
-export function conflictingExecution(
-  error: unknown
-): { executionId: string; startedByApiClient: boolean } | undefined {
-  if (!(error instanceof SessionApiError) || error.action !== 'execute session' || error.status !== 409) return
+function sessionErrorBody(error: unknown, status: number) {
+  if (!(error instanceof SessionApiError) || error.status !== status) return
   try {
     const body: unknown = JSON.parse(error.body)
-    if (!isJsonObject(body) || body.code !== 'execution_active') return
-    const executionId = stringValue(body.execution_id)
-    return executionId
-      ? { executionId, startedByApiClient: body.started_by_api_client === true }
-      : undefined
+    return isJsonObject(body) ? body : undefined
   } catch {
-    // Other conflicts follow the ordinary handoff error path.
+    return
   }
 }
 
+export function conflictingExecution(
+  error: unknown
+): { executionId: string; startedByApiClient: boolean } | undefined {
+  if (!(error instanceof SessionApiError) || error.action !== 'execute session') return
+  const body = sessionErrorBody(error, 409)
+  if (body?.code !== 'execution_active') return
+  const executionId = stringValue(body.execution_id)
+  return executionId
+    ? { executionId, startedByApiClient: body.started_by_api_client === true }
+    : undefined
+}
+
+export function isRetiredSession(error: unknown): boolean {
+  return sessionErrorBody(error, 409)?.code === 'session_retired'
+}
+
 export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
-  if (!(error instanceof SessionApiError) || error.status !== 403) return false
-  try {
-    const body: unknown = JSON.parse(error.body)
-    return (
-      isJsonObject(body) &&
-      (body.code === 'session_principal_not_preapproved' || body.code === 'bot_access_denied')
-    )
-  } catch {
-    return false
-  }
+  const code = sessionErrorBody(error, 403)?.code
+  return code === 'session_principal_not_preapproved' || code === 'bot_access_denied'
 }
 
 export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 3 * 60 * 60 * 1000
@@ -850,6 +852,9 @@ export async function forwardToSessionApi(
     sessionApiTimeoutMs(options),
     'create session'
   )
+  if (!created.harnessType && options.enabledHarnesses?.length === 1) {
+    throw new Error('The session API did not confirm its harness')
+  }
   if (created.harnessType && !isHarnessEnabled(created.harnessType, options.enabledHarnesses)) {
     throw new Error(`Harness ${created.harnessType} is not enabled for this deployment`)
   }
@@ -869,7 +874,7 @@ export async function forwardToSessionApi(
     const appendStartedAtMs = nowMs()
     const steering = await recordSessionApiOperation(
       'append_messages',
-      () => appendSessionMessages(options, input.threadId, input.messages, !input.executeMessage),
+      () => appendSessionMessages(options, input.threadId, input.messages, input.executeMessage?.id),
       sessionApiTimeoutMs(options),
       'append session messages'
     )
@@ -1177,6 +1182,9 @@ export async function openSessionEventStream(
         }
         if (reader) {
           for await (const event of parseSseEvents(reader)) {
+            // Transport ended. Re-open the scoped GET from the last good frame.
+            // The existing loop checks ownership and stops on a refused GET.
+            if (input.executionId && event.event === 'session.stream_error') break
             if (event.id !== undefined) cursor = Math.max(cursor, event.id)
             yield event
           }
@@ -1226,18 +1234,20 @@ export async function slackActorMetadata(
 
 /**
  * `slackUserId` names who asked to stop. An API client's verified turn accepts
- * a stop only from its own person.
+ * a stop only from its own person. `executionId` limits the stop to that
+ * execution; without it, the stop means whichever one is running.
  */
 export async function interruptSessionExecution(
   options: SlackbotV2Options,
   threadId: string,
   reason: string,
-  slackUserId?: string
+  slackUserId?: string,
+  executionId?: string
 ): Promise<SlackbotV2InterruptSessionResponse> {
   const metadata = slackUserId ? await slackActorMetadata(options, slackUserId) : undefined
   return recordSessionApiOperation(
     'interrupt_session',
-    () => postInterruptSessionExecution(options, threadId, reason, metadata),
+    () => postInterruptSessionExecution(options, threadId, reason, metadata, executionId),
     sessionApiTimeoutMs(options),
     'interrupt session'
   )
@@ -1542,10 +1552,9 @@ async function createSession(
   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
     throw new Error(`Harness ${requested} is not enabled for this deployment`)
   }
-  // An explicit harness selection overrides persona defaults and restarts a
-  // thread pinned to another harness; omitting harness_type lets the API keep
-  // an existing session's harness, else use the persona's default, else fall
-  // back to default_harness_type.
+  // A single-harness client has no valid switch. Even on an older API, never
+  // restart a retired thread, either on the first POST or after a conflict.
+  const fixed = options.enabledHarnesses?.length === 1
   const response = await postCreateSession(
     options,
     threadId,
@@ -1553,7 +1562,7 @@ async function createSession(
     defaultHarness,
     personaId,
     message,
-    harnessType ? 'restart' : undefined,
+    harnessType ? (fixed ? 'reject' : 'restart') : undefined,
     checkSandbox
   )
   if (response.ok) {
@@ -1571,7 +1580,7 @@ async function createSession(
   // a non-default harness lands here: keep the thread alive on its existing
   // harness instead of failing the message.
   const existing = response.status === 409 ? existingHarnessFromConflict(body) : undefined
-  if (existing && existing !== requested) {
+  if (!fixed && existing && existing !== requested) {
     const existingEnabled = isHarnessEnabled(existing, options.enabledHarnesses)
     const retry = await postCreateSession(
       options,
@@ -2099,12 +2108,12 @@ async function appendSessionMessages(
   options: SlackbotV2Options,
   threadId: string,
   messages: SlackbotV2ApiMessage[],
-  includeRequesterContext = false
+  executeId?: string
 ): Promise<SlackbotV2AppendSteering | undefined> {
   const fetchFn = options.fetch ?? fetch
   const body: SlackbotV2AppendMessagesRequest = {
     messages: await Promise.all(
-      messages.map(message => toSessionMessage(options, message, includeRequesterContext))
+      messages.map(message => toSessionMessage(options, message, executeId))
     )
   }
   const response = await fetchWithTimeout(
@@ -2134,9 +2143,13 @@ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
   const status = stringValue(body.steering.status)
   if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined
   const executionId = stringValue(body.steering.execution_id)
+  const steerId = stringValue(body.steering.steer_id)
+  const reason = body.steering.reason
   return {
     status: status as SlackbotV2AppendSteering['status'],
     ...(executionId ? { execution_id: executionId } : {}),
+    ...(steerId ? { steer_id: steerId } : {}),
+    ...(reason === 'missed_turn' || reason === 'private_turn' ? { reason } : {}),
     ...(body.steering.started_by_api_client === true ? { started_by_api_client: true } : {})
   }
 }
@@ -2220,7 +2233,8 @@ async function postInterruptSessionExecution(
   options: SlackbotV2Options,
   threadId: string,
   reason: string,
-  metadata?: JsonObject
+  metadata?: JsonObject,
+  executionId?: string
 ): Promise<SlackbotV2InterruptSessionResponse> {
   const fetchFn = options.fetch ?? fetch
   const response = await fetchWithTimeout(
@@ -2229,7 +2243,7 @@ async function postInterruptSessionExecution(
     {
       method: 'POST',
       headers: apiHeaders(options),
-      body: JSON.stringify({ reason, metadata })
+      body: JSON.stringify({ execution_id: executionId, reason, metadata })
     },
     sessionApiTimeoutMs(options),
     'interrupt session'
@@ -2348,17 +2362,19 @@ export function apiHeaders(options: SlackbotV2Options, jsonBody = true): Headers
 async function toSessionMessage(
   options: SlackbotV2Options,
   message: SlackbotV2ApiMessage,
-  includeRequesterContext: boolean
+  executeId?: string
 ): Promise<SlackbotV2SessionMessage> {
-  const requesterIdentity =
-    includeRequesterContext && message.isMention && !message.author.isMe
-      ? await resolveRequesterIdentity(options, message)
-      : undefined
+  // Slack may look idle while Magnify is running a turn. Authenticate the
+  // current message on either path and keep older context out of steering.
+  const history = executeId !== undefined && message.id !== executeId
+  const requester = !history && !message.author.isMe && (message.isMention || message.id === executeId)
+    ? await resolveRequesterIdentity(options, message)
+    : undefined
   return {
     client_message_id: message.id,
     role: message.author.isMe ? 'assistant' : 'user',
-    parts: sessionMessageParts(message, requesterIdentity),
-    metadata: sessionMetadata(options, message, {}, requesterIdentity)
+    parts: sessionMessageParts(message, executeId ? undefined : requester),
+    metadata: sessionMetadata(options, message, history ? { action: 'history' } : {}, requester)
   }
 }
 
@@ -2519,6 +2535,7 @@ function toCodexInputLineWithStaged(
   return JSON.stringify({
     type: 'user',
     thread_key: threadId,
+    client_user_message_id: message.id,
     trace_metadata: sessionMetadata(options, message, {
       action: 'execute',
       // `threadId` is the session key, which a named bot prefixes with its

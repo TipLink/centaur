@@ -9,57 +9,23 @@ import { randomUUID } from 'node:crypto'
 import { expect, test } from 'bun:test'
 import {
   CHANNEL,
+  TEAM,
+  Thread,
   USER,
   USER_B,
   api,
   eventually,
+  identityProbe,
+  ironControl,
   model,
   providerCredentials,
   releaseSandboxesAfterAll,
   slack,
   workflows
 } from '../lib'
+import { RUN_TIMEOUT_MS, addWorkflow, startRun, uniqueName, waitForRun, waitForSchedule } from '../lib/workflows'
 
 releaseSandboxesAfterAll()
-
-const DISCOVERY_TIMEOUT_MS = 60_000
-// Each run, and each resumption after a durable wait, starts a sandbox.
-const RUN_TIMEOUT_MS = 180_000
-
-/** Installs a workflow file and waits until api-rs has scheduled it. */
-async function addWorkflow(name: string, source: string): Promise<void> {
-  await workflows.install(name, source)
-  await waitForSchedule(name, true)
-}
-
-async function waitForSchedule(name: string, present: boolean): Promise<void> {
-  await eventually(`workflow ${name} to be ${present ? 'scheduled' : 'unscheduled'}`, DISCOVERY_TIMEOUT_MS, async () => {
-    const { schedules } = await api.ok('GET', '/api/workflows/schedules')
-    const scheduled = schedules.some((schedule: any) => schedule.schedule_id === name)
-    return scheduled === present ? true : undefined
-  })
-}
-
-async function startRun(name: string, input: unknown, idempotencyKey = `${name}-${randomUUID()}`) {
-  return api.ok('POST', '/api/workflows/runs', {
-    workflow_name: name,
-    input,
-    idempotency_key: idempotencyKey,
-    harness_type: 'codex',
-    max_attempts: 1
-  })
-}
-
-async function waitForRun(runId: string, status: string, timeoutMs = RUN_TIMEOUT_MS): Promise<any> {
-  return eventually(`workflow run ${runId} to be ${status}`, timeoutMs, async () => {
-    const { run } = await api.ok('GET', `/api/workflows/runs/${runId}`)
-    if (run.status === status) return run
-    if (['completed', 'failed', 'cancelled'].includes(run.status)) {
-      throw new Error(`workflow run ${runId} ended ${run.status}, expected ${status}: ${JSON.stringify(run)}`)
-    }
-    return undefined
-  })
-}
 
 /** A scheduled workflow that echoes its input, optionally sleeping or failing. */
 function echoWorkflow(name: string): string {
@@ -87,8 +53,6 @@ async def handler(params, ctx):
     return {"workflow_name": ctx.workflow_name, "received": params}
 `
 }
-
-const uniqueName = (kind: string) => `e2e_${kind}_${randomUUID().replaceAll('-', '')}`
 
 test('an added workflow is discovered and runs', async () => {
   const name = uniqueName('added')
@@ -213,6 +177,9 @@ async def handler(params, ctx):
     model: 'gpt-5.4',
     prompt: `Answer the workflow. ${answer.token}`
   })
+  // A short sleep can expire while its checkpoint is saved. Hold the event
+  // until the run has actually suspended, either on the sleep or on the event.
+  await waitForRun(started.run_id, 'sleeping')
   await api.ok('POST', '/api/workflows/events', {
     event_type: 'e2e_test',
     correlation_id: correlationId,
@@ -221,8 +188,7 @@ async def handler(params, ctx):
   const run = await waitForRun(started.run_id, 'completed', 300_000)
   const output = run.result.output
 
-  // The step ran before the durable sleep, in a host process the sleep ended:
-  // its result is replayed from the checkpoint, not recomputed.
+  // A different host must replay the value saved before suspension.
   expect(output.checkpoint.host_instance_id).not.toBe(output.result_host_instance_id)
   expect(output.event).toEqual({ approved: true })
   expect(output.agent.status).toBe('completed')
@@ -234,6 +200,55 @@ async def handler(params, ctx):
   expect(output.child.created).toBe(true)
   const childRun = await waitForRun(output.child.run_id, 'completed')
   expect(childRun.result.output.received).toEqual({ from_parent: true })
+}, 600_000)
+
+test('a workflow can start a native channel thread without impersonating the owner', async () => {
+  // Register the channel in Console without relying on another test.
+  const warm = await slack.mention('Open a channel.', model.says('Ready.'))
+  await warm.nextBrainTurn()
+  const name = uniqueName('channel_thread')
+  await addWorkflow(name, `
+WORKFLOW_NAME = "${name}"
+WORKFLOW_PRINCIPAL = True
+SCHEDULE = {"schedule_id": WORKFLOW_NAME, "interval_seconds": 3600, "enabled": False, "input": {}}
+
+
+async def handler(params, ctx):
+    return await ctx.agent_turn(
+        params["prompt"], thread_key=params["thread"], principal="slack-channel-${CHANNEL.id.toLowerCase()}",
+        harness="nanocode", model="gpt-6.3-astra",
+        metadata={"slack_channel_id": "${CHANNEL.id}", "slack_thread_ts": params["ts"],
+                  "slack_user_id": "${USER.id}", "slack_team_id": "${TEAM.id}"},
+    )
+`)
+  try {
+    const ts = await slack.post('An automated event.')
+    const summary = identityProbe('Event summary.')
+    const thread = new Thread(CHANNEL, ts, summary)
+    await model.register(summary)
+    const started = await startRun(name, { ts, thread: thread.key, prompt: `Summarize this event. ${summary.token}` })
+    const run = await waitForRun(started.run_id, 'completed')
+    const initial = await thread.nextBrainExecution()
+    expect(run.result.output.result_text).toBe(summary.text)
+    expect(initial.execution.execution_id).toBe(run.result.output.execution_id)
+    const automation = await ironControl.turn(summary, initial.execution.execution_id)
+    expect(automation.principal.kind).toBe('slack_channel')
+    expect(automation.requester).toBeNull()
+
+    const reply = identityProbe('Human follow-up.')
+    await thread.mention('What happened?', reply, { as: USER })
+    const next = await thread.nextBrainTurn()
+    expect(next.reply).toBe(reply.text)
+    expect(next.executionIds).toEqual([initial.execution.execution_id, next.execution.execution_id])
+    expect(next.request?.assistantTurns).toContain(summary.text)
+    const human = await ironControl.turn(reply, next.execution.execution_id)
+    expect(human.principal).toEqual(automation.principal)
+    expect(human.requester?.slackUserId).toBe(USER.id)
+    expect(await thread.sandboxes()).toHaveLength(0)
+    expect(await thread.executions()).toHaveLength(0)
+  } finally {
+    await workflows.uninstall(name)
+  }
 }, 600_000)
 
 /** A workflow that posts what its input asks for to Slack and returns the posted message. */

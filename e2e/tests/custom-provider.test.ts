@@ -1,14 +1,24 @@
 import { expect, test } from 'bun:test'
-import { executionOutput, model, providerCredentials, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
+import { api, db, eventually, executionOutput, model, providerCredentials, releaseSandboxesAfterAll, slack, turnTimeoutMs } from '../lib'
+import { agentWorkflow, waitForRun } from '../lib/workflows'
+import { configuredModelReasoning, findConfiguredModel } from '../../services/slackbotv2/src/model-catalog'
 
 releaseSandboxesAfterAll()
+const newAgent = agentWorkflow('custom')
+// The model catalog resolves aliases. The workflow API forwards an
+// already-selected effort verbatim, without parsing chat flags.
+function fixture(model: string, requested?: string) {
+  const configured = findConfiguredModel(model, 'fixture')
+  if (!configured) throw new Error(`missing model ${model} in the chart's provider catalog`)
+  return { provider: configured.provider, model: configured.id, reasoning: configuredModelReasoning(configured, requested) }
+}
 
 const credential = 'Bearer e2e-custom-provider-test-key'
 
 test('a custom model runs natively with scoped credentials, effective reasoning, tools, and history', async () => {
   const first = model.says('Native custom provider answer.')
-  const thread = await slack.mention('--provider fixture -rsn medium Say hello.', first)
-  const initial = await thread.nextTurn()
+  const thread = newAgent()
+  const initial = await thread.turn(first, fixture('fixture', 'medium'))
   expect(initial.reply).toBe(first.text)
   expect(initial.execution.status).toBe('completed')
   expect(initial.sandbox.harness).toBe('codex')
@@ -18,11 +28,9 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
   expect(initial.request?.effort).toBe('high')
   const events = await executionOutput(initial.execution.execution_id)
   expect(events.find(event => event.method === 'thread/tokenUsage/updated')?.params.tokenUsage.modelContextWindow).toBe(62259)
-  expect(initial.context).toBe('Fixture Reasoner · Fixture Provider · Codex · High')
 
   const followup = model.says('The native session continues.')
-  await thread.mention('Continue.', followup)
-  const continued = await thread.nextTurn()
+  const continued = await thread.turn(followup, fixture('fixture-reasoner'))
   expect(continued.reply).toBe(followup.text)
   expect(continued.sandbox.id).toBe(initial.sandbox.id)
   expect(continued.request?.assistantTurns).toContain(first.text)
@@ -31,16 +39,14 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
   expect(continued.request?.credential).toBe(credential)
 
   const maximum = model.says('Maximum effort applied.')
-  await thread.mention('-rsn xhigh Solve this carefully.', maximum)
-  const maximal = await thread.nextTurn()
+  const maximal = await thread.turn(maximum, fixture('fixture-reasoner', 'xhigh'))
   expect(maximal.reply).toBe(maximum.text)
   expect(maximal.request?.effort).toBe('max')
   expect(maximal.request?.credential).toBe(credential)
 
   const marker = `native-tools-${Date.now()}`
   const tool = model.runs(`curl -fsS https://custom-provider.test/_e2e/echo/${marker}`, 'Native tools completed.')
-  await thread.mention('--model fixture-fast Run the requested check.', tool)
-  const checked = await thread.nextTurn()
+  const checked = await thread.turn(tool, fixture('fixture-fast'))
   expect(checked.reply).toBe(tool.text)
   expect(checked.execution.status).toBe('completed')
   expect(checked.sandbox.id).toBe(initial.sandbox.id)
@@ -52,8 +58,7 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
   expect(requests.every(request => request.host === 'custom-provider.test' && request.credential === credential)).toBe(true)
 
   const switched = model.says('Back on the original provider.')
-  await thread.mention('--provider openai --model gpt-6.1-terra Continue.', switched)
-  const back = await thread.nextTurn()
+  const back = await thread.turn(switched, { provider: 'openai', model: 'gpt-6.1-terra' })
   expect(back.reply).toBe(switched.text)
   expect(back.sandbox.id).toBe(initial.sandbox.id)
   expect(back.request?.host).toBe('api.openai.com')
@@ -62,21 +67,35 @@ test('a custom model runs natively with scoped credentials, effective reasoning,
   expect(back.request?.assistantTurns).toContain(tool.text)
 }, 5 * turnTimeoutMs)
 
-
 test('a cancelled custom model turn accepts a native follow-up', async () => {
   const slow = model.says('This answer should be cancelled.', { delayMs: 60_000 })
-  const thread = await slack.mention('--provider fixture Start a slow task.', slow)
-  await thread.inFlight()
-  await thread.interject('stop')
-  const cancelled = await thread.nextCancelledExecution()
-  expect(cancelled.status).toBe('cancelled')
+  const thread = newAgent()
+  const runId = await thread.start(slow, fixture('fixture'))
+  await eventually('the slow provider request', turnTimeoutMs, async () =>
+    (await model.requests(slow)).length > 0 ? true : undefined)
+  const interrupted = await api.ok('POST', `/api/session/${encodeURIComponent(thread.key)}/interrupt`, {})
+  expect(interrupted.interrupted).toBe(true)
+  // An interrupted agent turn fails its enclosing workflow.
+  await waitForRun(runId, 'failed')
+  const [cancelled] = await db`
+    select status from session_executions where thread_key = ${thread.key} and execution_id = ${interrupted.execution_id}`
+  expect(cancelled?.status).toBe('cancelled')
 
   const answer = model.says('Recovered after cancellation.')
-  await thread.mention('Start again.', answer)
-  const recovered = await thread.nextTurn()
+  const recovered = await thread.turn(answer, fixture('fixture'))
   expect(recovered.reply).toBe(answer.text)
   expect(recovered.execution.status).toBe('completed')
   expect(recovered.request?.model).toBe('fixture-reasoner')
   expect(recovered.request?.host).toBe('custom-provider.test')
   expect(recovered.request?.credential).toBe(credential)
 }, 2 * turnTimeoutMs)
+
+test('Slack cannot select a workflow-only provider or advertise it in the reply', async () => {
+  const script = model.says('This must never reach the provider.')
+  const thread = await slack.mention('--provider fixture -rsn medium Say hello.', script)
+  const refusal = await eventually('the selection notice', turnTimeoutMs, async () => (await thread.botReplies())[0])
+  expect(refusal.text).toContain('Start a new thread')
+  expect(JSON.stringify(refusal.blocks ?? [])).not.toContain('Fixture Reasoner')
+  expect(await model.requests(script)).toHaveLength(0)
+  expect(await db`select 1 from sessions where thread_key = ${thread.key}`).toHaveLength(0)
+}, turnTimeoutMs)

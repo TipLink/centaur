@@ -1,4 +1,5 @@
 import { createSlackbotV2 } from './index'
+import { interactiveHarnessOptions } from './overrides'
 import { fetchWithTimeout } from './session-api'
 import type { SlackbotV2, SlackbotV2Options } from './types'
 import { errorMessage } from './utils'
@@ -113,8 +114,7 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           signingSecret: bot.signing_secret,
           botUserId: bot.bot_user_id,
           userName: slug,
-          defaultHarnessType: 'nanocode',
-          enabledHarnesses: ['nanocode'],
+          ...interactiveHarnessOptions(),
           channelDefaults: undefined,
           autoJoinCreatedChannels: false,
           proactivity: baseOptions.proactivity

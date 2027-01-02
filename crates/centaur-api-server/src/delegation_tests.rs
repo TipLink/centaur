@@ -235,7 +235,11 @@ impl Fixture {
                 "/v1/threads/{key}",
                 get({
                     let status = status.clone();
-                    async move || Json(status.lock().unwrap().clone())
+                    async move || {
+                        let body = status.lock().unwrap().clone();
+                        let code = if body["code"] == "session_retired" {StatusCode::CONFLICT} else {OK};
+                        (code, Json(body))
+                    }
                 }),
             )
             .route("/v1/threads/{key}/dispatch",get(async || Json(json!(["compare","swarm"])))
@@ -536,6 +540,110 @@ async fn delegated_requests_need_a_valid_assertion_for_a_known_active_user() {
 }
 
 #[tokio::test]
+async fn interactive_api_defaults_to_brain_and_cannot_request_a_workflow_harness() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let path = f.native("default", "");
+    for harness in ["claudecode", "codex", "amp", "hermes", "pi", "omp"] {
+        for field in ["harness_type", "default_harness_type"] {
+            let mut create =
+                json!({"metadata":{"source":"absurd_workflow","workflow_owned_thread":true}});
+            create[field] = json!(harness);
+            f.as_person(&f.ada, &path, Some(&create), StatusCode::BAD_REQUEST)
+                .await;
+        }
+    }
+    let key = ThreadKey::parse(format!("api:{}:default", f.client.0)).unwrap();
+    assert!(matches!(
+        f.store.get_session(&key).await,
+        Err(centaur_session_sqlx::SessionStoreError::NotFound { .. })
+    ));
+    let session = f.as_person(&f.ada, &path, Some(&json!({})), OK).await;
+    assert_eq!(session["harness_type"], "nanocode");
+    assert_eq!(session["iron_control_principal"], f.ada.principal);
+    assert_eq!(session["harness_switched"], false);
+    f.as_person(
+        &f.ada,
+        &f.native("default", "/execute"),
+        Some(&execute()),
+        OK,
+    )
+    .await;
+    assert_eq!(f.last_brain_call("turns")["steer"], false);
+    assert!(
+        f.store
+            .latest_execution_for_thread(&key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.store
+            .get_session(&key)
+            .await
+            .unwrap()
+            .sandbox_id
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn retired_slack_thread_is_readable_without_switch_append_steer_or_execute() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let key = ThreadKey::parse(&f.slack_key).unwrap();
+    sqlx::query("UPDATE sessions SET harness_type='claudecode' WHERE thread_key=$1")
+        .bind(key.as_str())
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let before = f.store.get_session(&key).await.unwrap();
+    let calls = f.brain.lock().unwrap().len();
+    let bad = StatusCode::BAD_REQUEST;
+    let restart = json!({"harness_type":"nanocode","on_harness_conflict":"restart"});
+    f.as_person(&f.ada, &f.slack(""), Some(&json!({})), bad)
+        .await;
+    f.as_person(&f.ada, &f.slack(""), Some(&restart), FORBIDDEN)
+        .await;
+    f.send(
+        &f.slack(""),
+        "test-slackbot-key",
+        &[],
+        Some(&restart),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let forged = json!({"source":"absurd_workflow","workflow_owned_thread":true});
+    f.as_person(
+        &f.ada,
+        &f.slack("/messages"),
+        Some(&message(forged.clone())),
+        bad,
+    )
+    .await;
+    let mut turn = execute();
+    turn["metadata"] = forged;
+    f.as_person(&f.ada, &f.slack("/execute"), Some(&turn), bad)
+        .await;
+    f.as_person(&f.ada, &f.slack(""), None, OK).await;
+    let after = f.store.get_session(&key).await.unwrap();
+    assert_eq!(after.harness_type, HarnessType::ClaudeCode);
+    assert_eq!(after.iron_control_principal, before.iron_control_principal);
+    assert_eq!(after.harness_thread_id, before.harness_thread_id);
+    assert!(f.store.list_messages(&key).await.unwrap().is_empty());
+    assert!(
+        f.store
+            .latest_execution_for_thread(&key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.brain.lock().unwrap().len(), calls);
+}
+
+#[tokio::test]
 async fn native_sessions_belong_to_one_verified_person() {
     let Some(f) = Fixture::new().await else {
         return;
@@ -669,16 +777,34 @@ async fn slack_turns_carry_the_verified_requester_and_never_client_claims() {
         .verify(submitted["tool_token"].as_str().unwrap())
         .unwrap();
     assert_eq!(grant.sub, f.channel_principal);
-    assert_eq!(grant.requester.as_ref(), Some(&f.ada.principal));
+    assert!(grant.requester.is_none());
+    assert_eq!(submitted["metadata"]["turn_speaker"], f.ada.principal);
     assert_eq!(submitted["requester_user_id"], json!(f.ada.slack));
     let stored = f.store.list_messages(&key).await.unwrap();
+    *f.status.lock().unwrap() = json!({"code":"session_retired"});
+    let refusal = f
+        .as_person(
+            &f.ada,
+            &f.slack("/messages"),
+            Some(&message(json!({}))),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert_eq!(refusal["code"], "session_retired");
+    assert_eq!(
+        f.store.list_messages(&key).await.unwrap().len(),
+        stored.len()
+    );
+    *f.status.lock().unwrap() = json!({});
     // Client claims survive only as an untrusted, nested copy.
     let mut untrusted = forged.clone();
     for key in ["requester_principal_foreign_id", "api_client_id"] {
         untrusted.as_object_mut().unwrap().remove(key);
     }
+    let mut verified = submitted["metadata"].clone();
+    verified.as_object_mut().unwrap().remove("turn_speaker");
     for (metadata, untrusted) in [
-        (&submitted["metadata"], untrusted),
+        (&verified, untrusted),
         (&stored.last().unwrap().metadata, forged),
     ] {
         assert_eq!(
@@ -697,9 +823,11 @@ async fn slack_turns_carry_the_verified_requester_and_never_client_claims() {
     );
 
     // Either surface names the person asking to stop.
-    f.as_person(&f.ada, &f.slack("/interrupt"), Some(&json!({})), OK)
+    let named = json!({"execution_id":"exe_1"});
+    f.as_person(&f.ada, &f.slack("/interrupt"), Some(&named), OK)
         .await;
     let stop = f.last_brain_call("interrupt");
+    assert_eq!(stop["execution_id"], json!("exe_1"));
     assert_eq!(stop["api_client_id"], json!(f.client.0));
     assert_eq!(stop["requester"], json!(f.ada.principal));
     let slack = |user: &str| {
@@ -721,6 +849,7 @@ async fn slack_turns_carry_the_verified_requester_and_never_client_claims() {
         .await;
         let stop = f.last_brain_call("interrupt");
         assert_eq!(stop["requester"], requester);
+        assert!(stop.get("execution_id").is_none());
         assert!(stop.get("api_client_id").is_none());
     }
     f.send(
@@ -773,7 +902,10 @@ async fn a_person_without_slack_uses_their_own_and_channel_sessions() {
         let token = submitted["tool_token"].as_str().unwrap();
         let grant = f.grants.verify(token).unwrap();
         assert_eq!(&grant.sub, session_principal);
-        assert_eq!(grant.requester.as_ref(), Some(&person.principal));
+        assert_eq!(
+            grant.requester.as_ref(),
+            (session_principal == &person.principal).then_some(&person.principal)
+        );
         // Questions name the principal, which only this person can answer as.
         assert_eq!(submitted["requester_user_id"], json!(person.principal));
         assert!(submitted["metadata"].get("slack_user_id").is_none());
@@ -2612,34 +2744,30 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
             assert_eq!(bound[key], approver[key]);
         }
     }
-    slack_is_read_only_in_private_or_for_one_saved_choice(
-        &f,
-        [&room, &personal],
-        &headers,
-        &accounts[1],
-    )
-    .await;
+    slack_is_read_only_in_personal_chats(&f, [&room, &personal], &headers, &accounts[1]).await;
     let hash = "b".repeat(64);
     *f.approvals.lock().unwrap() = vec![
         json!({"approval_id":"a","owner_principal":f.ada.principal,"binding":binding,
         "status":"pending","payload_hash":hash}),
     ];
 
-    for choice in ["allow", "send"] {
-        let decision = json!({"id":"a","choice":choice,"payload_hash":hash});
-        let result = f
-            .send(&path, &f.machine.1, &headers, Some(&decision), OK)
-            .await;
-        assert!(!result.to_string().contains(binding));
-        assert!(!result.to_string().contains("permit"));
-        let request = f.last_brain_call("account-approvals");
-        let permit = request["permit"].as_str().unwrap();
-        let claim = f.grants.verify_approval(permit).unwrap();
-        assert_eq!(claim.binding, binding);
-        assert_eq!(claim.owner, f.ada.principal);
-        assert_eq!(claim.id(), "a");
-        assert_eq!(claim.payload_hash, hash);
-        assert!(f.grants.verify(permit).is_err());
+    for target in [&path, &format!("{personal}/account-approvals")] {
+        for choice in ["allow", "send"] {
+            let decision = json!({"id":"a","choice":choice,"payload_hash":hash});
+            let result = f
+                .send(target, &f.machine.1, &headers, Some(&decision), OK)
+                .await;
+            assert!(!result.to_string().contains(binding));
+            assert!(!result.to_string().contains("permit"));
+            let request = f.last_brain_call("account-approvals");
+            let permit = request["permit"].as_str().unwrap();
+            let claim = f.grants.verify_approval(permit).unwrap();
+            assert_eq!(claim.binding, binding);
+            assert_eq!(claim.owner, f.ada.principal);
+            assert_eq!(claim.id(), "a");
+            assert_eq!(claim.payload_hash, hash);
+            assert!(f.grants.verify(permit).is_err());
+        }
     }
     f.send(
         &path,
@@ -2705,7 +2833,7 @@ async fn approved_binding_follows_the_live_user_and_direct_grant() {
     );
 }
 
-async fn slack_is_read_only_in_private_or_for_one_saved_choice(
+async fn slack_is_read_only_in_personal_chats(
     f: &Fixture,
     [room, personal]: [&String; 2],
     ada: &[(&str, &str)],
@@ -2726,6 +2854,13 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
         body["idempotency_key"] = json!(key);
         // A caller can claim a pass, but never bring one.
         body["metadata"] = json!({"account_approver":{"read_pass":"forged"}});
+        if key.trim().starts_with("choice_") && key != "choice_missing" {
+            body["metadata"]["private_source"] = json!(match key {
+                "choice_gmail" | "choice_gmail_only" | "choice_gmail_gone" => "gmail",
+                "choice_unknown_source" => "other",
+                _ => "slack",
+            });
+        }
         body
     };
     let turns = || {
@@ -2754,26 +2889,68 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
                     .as_i64()
                     .unwrap()
         );
-        Some((pass.sub, pass.channel))
+        Some(pass.sub)
     };
 
     // An ordinary message in a shared chat reads nothing.
     let (_, plain) = run(room, ada, "message-1", OK).await;
     assert!(pass(&plain).is_none());
-    // Only the owner's own saved choice there, and only its channel.
+    // Shared chats never mint a read pass, even for the owner's saved choice ID.
     for (headers, key) in [
+        (ada, "choice_ada"),
+        (ada, " choice_ada"),
         (ada, "choice_unknown"),
         (ada, "choice_grace"),
         (&grace[..], "choice_ada"),
         (&[], "choice_ada"),
     ] {
-        run(room, headers, key, FORBIDDEN).await;
+        let (refusal, _) = run(room, headers, key, FORBIDDEN).await;
+        assert!(
+            refusal["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("private chat")),
+            "{refusal}"
+        );
     }
-    let (first, turn) = run(room, ada, "choice_ada", OK).await;
-    let (_, channel) = pass(&turn).unwrap();
-    assert_eq!(channel.as_deref(), Some("partner-x"));
+    let before = turns();
+    let legacy_line = json!({"type":"user","client_user_message_id":"choice_ada",
+        "message":{"content":[{"type":"text","text":"share here"}]}});
+    let legacy_body = json!({
+        "idempotency_key": "legacy-share",
+        "input_lines": [legacy_line.to_string()],
+    });
+    let refusal = f
+        .send(
+            &format!("{room}/execute"),
+            &f.machine.1,
+            ada,
+            Some(&legacy_body),
+            FORBIDDEN,
+        )
+        .await;
+    assert_eq!(turns(), before);
+    assert_eq!(refusal["error"], "unknown private source");
+
+    // Private continuation runs in the owner's personal native chat with a pass.
+    let continued = format!(
+        "/api/session/api:{}:p:{}",
+        f.machine.0,
+        uuid::Uuid::new_v4()
+    );
+    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
+    f.send(&continued, &f.machine.1, &[], Some(&create), OK)
+        .await;
+    for (headers, key) in [(&grace[..], "choice_grace"), (&[], "choice_ada")] {
+        run(&continued, headers, key, FORBIDDEN).await;
+    }
+    let (first, turn) = run(&continued, ada, "choice_ada", OK).await;
+    let continued_sub = pass(&turn).unwrap();
+    assert_eq!(
+        turn["metadata"]["account_approver"]["accounts"],
+        json!([slack])
+    );
     // Pressed twice, it is still the same turn.
-    let (again, _) = run(room, ada, "choice_ada", OK).await;
+    let (again, _) = run(&continued, ada, "choice_ada", OK).await;
     assert_eq!(
         (&first["created"], &again["created"]),
         (&json!(true), &json!(false))
@@ -2782,8 +2959,8 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
 
     let (_, one) = run(personal, ada, "message-1", OK).await;
     let (_, two) = run(personal, ada, "message-2", OK).await;
-    let [(one, channel), (two, _)] = [pass(&one).unwrap(), pass(&two).unwrap()];
-    assert!(one != two && channel.is_none());
+    let [one, two] = [pass(&one).unwrap(), pass(&two).unwrap()];
+    assert!(one != two && one != continued_sub);
     // Nobody proved, or an unenrolled person: an ordinary turn without a pass.
     let (_, unproved) = run(personal, &[], "message-3", OK).await;
     assert!(unproved["metadata"].get("account_approver").is_none());
@@ -2804,11 +2981,26 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
         f.machine.0,
         uuid::Uuid::new_v4()
     );
-    let create = json!({"harness_type":"nanocode","principal":f.shared_principal});
     f.send(&case, &f.machine.1, &[], Some(&create), OK).await;
     let (_, turn) = run(&case, ada, "message-1", OK).await;
     assert!(turn["metadata"]["account_approver"].is_object() && pass(&turn).is_none());
     run(&case, ada, "choice_ada", FORBIDDEN).await;
+
+    // Session authorization belongs to the real HTTP guard. No unbound
+    // personal thread can reach the signer, even with an enrolled caller.
+    let uncreated = format!(
+        "/api/session/api:{}:p:uncreated-{}",
+        f.machine.0,
+        uuid::Uuid::new_v4()
+    );
+    run(&uncreated, ada, "choice_ada", StatusCode::NOT_FOUND).await;
+    sign_read_pass_mints_only_for_authorized_personal_native_chats(
+        f,
+        [room, personal, &case],
+        ada,
+        slack,
+    )
+    .await;
 
     // A steer proves its sender and brings no pass, in either chat.
     *f.status.lock().unwrap() = json!({"running":"exe_1"});
@@ -2837,7 +3029,21 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
     }
     assert!(list(&case, ada).await.is_null());
 
-    // Slack disconnected: no pass, so nothing is shared.
+    let draft_only = |turn: &Value| {
+        let accounts = turn["metadata"]["account_approver"]["accounts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0]["app"], "google-gmail-drafts");
+        assert!(pass(turn).is_none());
+    };
+    for key in ["choice_missing", "choice_unknown_source"] {
+        run(&continued, ada, key, FORBIDDEN).await;
+    }
+    run(room, ada, "choice_gmail", FORBIDDEN).await;
+    run(&continued, &grace, "choice_gmail", FORBIDDEN).await;
+    draft_only(&run(&continued, ada, "choice_gmail", OK).await.1);
+    // Slack disconnected: the Slack choice refuses and Gmail is independent.
     let subject = &f.ada.slack;
     let connected = async |labels: Value| {
         sqlx::query("UPDATE broker_credentials SET labels=$1 WHERE provider_subject=$2")
@@ -2849,6 +3055,8 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
     };
     connected(json!({})).await;
     run(room, ada, "choice_ada", FORBIDDEN).await;
+    run(&continued, ada, "choice_disconnected", FORBIDDEN).await;
+    draft_only(&run(&continued, ada, "choice_gmail_only", OK).await.1);
     let (_, turn) = run(personal, ada, "message-5", OK).await;
     assert!(pass(&turn).is_none());
     // With no account left, the turn still knows its owner and can say to connect one.
@@ -2858,6 +3066,7 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
         query.execute(&f.console).await.unwrap();
     };
     ended(true).await;
+    run(&continued, ada, "choice_gmail_gone", FORBIDDEN).await;
     for chat in [room, personal] {
         let (_, turn) = run(chat, ada, "message-6", OK).await;
         let approver = &turn["metadata"]["account_approver"];
@@ -2867,6 +3076,91 @@ async fn slack_is_read_only_in_private_or_for_one_saved_choice(
     }
     ended(false).await;
     connected(json!({"slack_team_id":TEAM})).await;
+}
+
+async fn sign_read_pass_mints_only_for_authorized_personal_native_chats(
+    f: &Fixture,
+    [room, personal, case]: [&String; 3],
+    ada: &[(&str, &str)],
+    slack: &Value,
+) {
+    let mut machine_headers = axum::http::HeaderMap::new();
+    machine_headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", f.machine.1).parse().unwrap(),
+    );
+    let mut caller = f.state.auth().authenticate(&machine_headers).unwrap();
+    let base_client = crate::api_clients::refresh_api_client(&f.console, &mut caller)
+        .await
+        .unwrap();
+    let mut pair_headers = machine_headers.clone();
+    for (name, value) in ada {
+        pair_headers.insert(
+            axum::http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
+    let key_of =
+        |path: &str| ThreadKey::parse(path.strip_prefix("/api/session/").unwrap()).unwrap();
+    let personal_key = key_of(personal);
+    let mut paired = base_client.clone();
+    crate::routes::verify_turn_speaker(
+        &f.state,
+        &mut paired,
+        &Method::POST,
+        "/api/session/{thread_key}/execute",
+        Some(personal_key.clone()),
+        &pair_headers,
+    )
+    .await
+    .unwrap();
+    let viewer = paired.speaker.as_ref().unwrap().0.clone();
+    let grants = vec![slack.clone()];
+
+    let minted = crate::routes::sign_read_pass(&f.state, &paired, &personal_key, &viewer, &grants)
+        .unwrap()
+        .unwrap();
+    let claims = f.grants.verify_read_pass(&minted).unwrap();
+    assert_eq!(claims.thread_key, personal_key.as_str());
+    assert_eq!(claims.owner, f.ada.principal);
+
+    for disallowed in [
+        key_of(room),
+        key_of(case),
+        ThreadKey::parse(format!("api:{}:p:mine", f.client.0)).unwrap(),
+        ThreadKey::parse("slack:D12345678:1.2").unwrap(),
+        ThreadKey::parse(f.slack_key.as_str()).unwrap(),
+    ] {
+        assert!(
+            crate::routes::sign_read_pass(&f.state, &paired, &disallowed, &viewer, &grants)
+                .unwrap()
+                .is_none(),
+            "{disallowed}"
+        );
+    }
+
+    // Requires a paired, enrolled write speaker on an existing authorized session.
+    assert!(
+        crate::routes::sign_read_pass(&f.state, &base_client, &personal_key, &viewer, &grants)
+            .unwrap()
+            .is_none()
+    );
+    let mut unapproved = paired.clone();
+    unapproved.speaker.as_mut().unwrap().1 = false;
+    assert!(
+        crate::routes::sign_read_pass(&f.state, &unapproved, &personal_key, &viewer, &grants)
+            .unwrap()
+            .is_none()
+    );
+    let enclave = f.state.clone().with_session_admission(
+        SessionAdmission::from_settings(|k| (k == "COMPLIANCE_ZDR_ENCLAVE").then(|| "true".into()))
+            .unwrap(),
+    );
+    assert!(
+        crate::routes::sign_read_pass(&enclave, &paired, &personal_key, &viewer, &grants)
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// The same grants and the same decision path, for people Slack names.
@@ -2888,14 +3182,14 @@ async fn slack_people_decide_only_their_own_calls(f: &Fixture, gmail: &Value) {
     let sent = f.last_brain_call("turns");
     assert_eq!(sent["metadata"]["turn_speaker"], f.ada.principal);
     assert_eq!(sent["requester_user_id"], f.ada.slack);
-    assert_eq!(
-        f.grants
-            .verify(sent["tool_token"].as_str().unwrap())
-            .unwrap()
-            .requester
-            .as_deref(),
-        Some(f.ada.principal.as_str())
-    );
+    // The verified speaker can approve her own action. The room token cannot
+    // use her credentials, even before another person joins.
+    let room_grant = f
+        .grants
+        .verify(sent["tool_token"].as_str().unwrap())
+        .unwrap();
+    assert!(room_grant.requester.is_none());
+    assert!(room_grant.fallback_principal.is_none());
     turn(json!({"user_id":"UALERT","turn_speaker":f.ada.principal,"slackbot_human":true})).await;
     let alert = f.last_brain_call("turns");
     assert!(alert["metadata"]["turn_speaker"].is_null());
