@@ -212,7 +212,7 @@ index 77a5b663223f54c1f8aab71daeb26091a6be4c61..6f329e08b2aca838e5c5e548e167d455
                          status.speaker = owner.speaker;
                      }
 diff --git a/crates/centaur-session-runtime/src/brain.rs b/crates/centaur-session-runtime/src/brain.rs
-index 31f089aa6f2280b2ac7c40d2b25d187f5b1a5ec9..68fb34b0eb3f32f14fb594767537b4d31d567e12 100644
+index 31f089aa6f2280b2ac7c40d2b25d187f5b1a5ec9..7b56192fa0ccdee128e11a4f032e3c55058edd3f 100644
 --- a/crates/centaur-session-runtime/src/brain.rs
 +++ b/crates/centaur-session-runtime/src/brain.rs
 @@ -773,6 +773,9 @@ pub struct ThreadStatus {
@@ -225,7 +225,7 @@ index 31f089aa6f2280b2ac7c40d2b25d187f5b1a5ec9..68fb34b0eb3f32f14fb594767537b4d3
      #[serde(default)]
      pub queued: Vec<String>,
      /// Whether an API client, not Slack ingress, submitted the running turn.
-@@ -1036,11 +1039,22 @@ mod tests {
+@@ -1036,18 +1039,29 @@ mod tests {
                  receipt: None,
                  running: Some("exe_running".to_owned()),
                  speaker: None,
@@ -248,3 +248,11 @@ index 31f089aa6f2280b2ac7c40d2b25d187f5b1a5ec9..68fb34b0eb3f32f14fb594767537b4d3
          // An idle thread has no running turn and no queue.
          brain.set_thread_status(json!({"running": null, "queued": []}));
          let idle = client.thread_status(&thread_key()).await.unwrap();
+         assert_eq!(idle, ThreadStatus::default());
+ 
+         let requests = brain.recorded_status_requests();
+-        assert_eq!(requests.len(), 2);
++        assert_eq!(requests.len(), 3); // API client, Slack and idle
+         assert_eq!(requests[0].thread_key, thread_key().as_str());
+     }
+ 

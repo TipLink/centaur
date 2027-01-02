@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "3d16c87c1f755d57b366b14cd9c0cabd494091d3",
+  "result_tree": "105c05b5e7edb8cdd09f11255610518a957e9c42",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -750,7 +750,7 @@
     },
     {
       "file": "0201-attest-slack-room-speaker.patch",
-      "sha256": "ca8db802d4db04569c2405d57c22c935ed7dc621211f0d4d723842e389532994"
+      "sha256": "f509565a0017b802fc3aacc279b530dfd617b15f2bcd97c80abd139ca4058d2d"
     }
   ]
 }

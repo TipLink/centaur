@@ -1061,7 +1061,7 @@ mod tests {
         assert_eq!(idle, ThreadStatus::default());
 
         let requests = brain.recorded_status_requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3); // API client, Slack and idle
         assert_eq!(requests[0].thread_key, thread_key().as_str());
     }
 
