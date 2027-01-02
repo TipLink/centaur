@@ -1237,6 +1237,70 @@ fn magnify_note(
     }))
 }
 
+// The user message has one identity on both paths. Slack can include passive
+// history and a richer start prompt, but neither gets a separate command ID.
+fn validate_chat_command(
+    key: &ThreadKey,
+    caller: &AuthenticatedCaller,
+    messages: &[centaur_session_core::SessionMessageInput],
+    start: &ExecuteSessionRequest,
+) -> Result<(), ApiError> {
+    if !(is_slackbot(caller, key)
+        || (caller.class() == CallerClass::ApiClient
+            && (is_native_chat(key) || key.as_str().starts_with("slack:"))))
+        || continuation_app(start)?.is_some()
+    {
+        return Err(ApiError::Forbidden("ordinary chat input required".into()));
+    }
+    let invalid =
+        || ApiError::BadRequest("one live input with a matching message id is required".into());
+    let mut live = messages
+        .iter()
+        .filter(|m| centaur_session_runtime::live_input(m));
+    let message = live.next().ok_or_else(invalid)?;
+    let id = message
+        .client_message_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(invalid)?;
+    if live.next().is_some() || start.idempotency_key.as_deref() != Some(id) {
+        return Err(invalid());
+    }
+    let mut found = false;
+    for line in &start.input_lines {
+        let input: Value = serde_json::from_str(line).map_err(|_| invalid())?;
+        if input["type"] == "user" {
+            if found || input["client_user_message_id"] != id {
+                return Err(invalid());
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(invalid());
+    }
+    if is_slackbot(caller, key) {
+        // A channel event reports the delivery workspace, which may not
+        // be the sender's workspace. Only the Slack profile establishes it.
+        if key.is_shared_room()
+            && metadata_str(Some(&message.metadata), "slack_user_id").is_some()
+            && metadata_str(Some(&message.metadata), "slack_team_id").is_none()
+        {
+            return Err(ApiError::Forbidden(
+                "could not verify the Slack sender".into(),
+            ));
+        }
+        for field in ["slack_team_id", "slack_user_id", "user_id"] {
+            if message.metadata.get(field) != start.metadata.as_ref().and_then(|m| m.get(field)) {
+                return Err(ApiError::Forbidden(
+                    "the message and turn speakers differ".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn append_messages(
     State(state): State<AppState>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1273,6 +1337,19 @@ async fn append_messages(
                 fields.insert("api_client_id".into(), Value::from(caller.identity()));
             }
         }
+        // The paired speaker may differ between two requests from the same
+        // machine client. Preserve the verified identity, never the proof.
+        if let Some((viewer, _)) = api_client.as_deref().and_then(|c| c.speaker.as_ref())
+            && let Some(fields) = message.metadata.as_object_mut()
+        {
+            fields.insert("turn_speaker".into(), json!(viewer.principal));
+        }
+    }
+    if let Some(start) = &request.start {
+        validate_chat_command(&thread_key, &caller, &request.messages, start)?;
+        state
+            .session_admission()
+            .check_input_lines(&start.input_lines)?;
     }
     // Prove the person exactly as /execute does, so they can steer their own turn.
     let case_owner;
@@ -1311,13 +1388,59 @@ async fn append_messages(
         } else {
             None
         };
-    let outcome = state
+    let mut outcome = state
         .runtime()?
         .append_messages_with_steering(&thread_key, &request.messages, proof)
         .await?;
+    // Both routes have the same SessionsWrite and speaker guard. Use the
+    // existing execution handler for grants, model selection and mirroring.
+    // Neither an unknown outcome nor a missing receipt permits another run.
+    let execution = if let Some(start) = request.start {
+        use centaur_session_runtime::{SteeringReason, SteeringStatus};
+        // Only an idle thread or an explicit separate-turn decision permits
+        // starting work. A failed identity or grant lookup is a refusal.
+        match outcome.steering.as_ref().map(|s| (s.status, s.reason)) {
+            Some(
+                (SteeringStatus::NoActiveExecution, None)
+                | (SteeringStatus::NotDelivered, Some(SteeringReason::PrivateTurn)),
+            ) => {
+                match execute_session(
+                    State(state),
+                    Extension(caller),
+                    api_client,
+                    channel,
+                    Path(thread_key.to_string()),
+                    headers,
+                    Json(start),
+                )
+                .await
+                {
+                    Ok(Json(receipt)) => Some(receipt),
+                    // The input is already visible. A refusal at start must not
+                    // tell the client it can discard the saved message.
+                    Err(ApiError::Forbidden(_)) => {
+                        outcome.steering = Some(centaur_session_runtime::SteeringOutcome {
+                            status: SteeringStatus::NotDelivered,
+                            execution_id: None,
+                            started_by_api_client: false,
+                            reason: None,
+                            steer_id: None,
+                        });
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(_) => None,
+            None => return Err(ApiError::Internal("live command has no placement".into())),
+        }
+    } else {
+        None
+    };
     Ok(Json(AppendMessagesResponse {
         ok: true,
         message_ids: outcome.message_ids,
+        execution,
         steering: outcome.steering,
     }))
 }

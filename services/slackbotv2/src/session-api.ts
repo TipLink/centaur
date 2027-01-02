@@ -870,16 +870,31 @@ export async function forwardToSessionApi(
   if (created.harnessSwitched) {
     await callbacks.onSessionRestarted?.()
   }
-  if (input.messages.length > 0) {
+  // For a live Nanocode input Core alone decides whether to start or steer.
+  // Slack's busy state chooses how to render the result, never where to send it.
+  const message = input.executeMessage ?? input.followUp
+  const command = input.metadataHarnessType === 'nanocode' ? message : undefined
+  let execution: SlackbotV2ExecuteSessionResponse | undefined
+  const executeStartedAtMs = nowMs()
+  if (command && callbacks.shouldExecute && !(await callbacks.shouldExecute())) return null
+  if (input.messages.length > 0 || command) {
     const appendStartedAtMs = nowMs()
-    const steering = await recordSessionApiOperation(
+    const messages = command && !input.messages.some(m => m.id === command.id)
+      ? [...input.messages, command] : input.messages
+    const result = await recordSessionApiOperation(
       'append_messages',
-      () => appendSessionMessages(options, input.threadId, input.messages, input.executeMessage?.id),
+      () => appendSessionMessages(options, input, messages, command),
       sessionApiTimeoutMs(options),
       'append session messages'
     )
+    execution = result.execution
+    // A renderer already owns the thread. Queue only this new execution ID,
+    // exactly as for a follow-up that missed its original target.
+    const steering: SlackbotV2AppendSteering | undefined = execution && input.followUp
+      ? { status: 'delivered', reason: 'missed_turn', execution_id: execution.execution_id }
+      : execution ? undefined : result.steering
     traceLog(options, 'slackbotv2_session_append_complete', input.trace, {
-      message_count: input.messages.length,
+      message_count: messages.length,
       phase_ms: elapsedMs(appendStartedAtMs),
       steering_execution_id: steering?.execution_id,
       steering_status: steering?.status
@@ -890,29 +905,17 @@ export async function forwardToSessionApi(
       message_count: 0
     })
   }
-  if (!input.executeMessage) return null
-  if (callbacks.shouldExecute && !(await callbacks.shouldExecute())) return null
   const executeMessage = input.executeMessage
-
-  const executeStartedAtMs = nowMs()
-  const execution = await recordSessionApiOperation('execute_session', () =>
-    executeSession(
-      options,
-      input.threadId,
-      executeMessage,
-      input.model,
-      input.executeContextMessages,
-      input.contextPreamble,
-      input.reasoning,
-      input.provider,
-      input.metadataModel,
-      input.metadataHarnessType,
-      input.proactiveContext,
-      input.generativeUiNote
-    ),
-    sessionApiTimeoutMs(options),
-    'execute session'
-  )
+  if (!executeMessage) return null
+  if (!execution) {
+    if (command || (callbacks.shouldExecute && !(await callbacks.shouldExecute()))) return null
+    // Non-Nanocode harnesses still have the original execute API.
+    execution = await recordSessionApiOperation('execute_session', async () =>
+      executeSession(options, input.threadId, await executionRequest(options, input, executeMessage)),
+      sessionApiTimeoutMs(options),
+      'execute session'
+    )
+  }
   traceLog(options, 'slackbotv2_session_execute_complete', input.trace, {
     execution_id: execution.execution_id,
     phase_ms: elapsedMs(executeStartedAtMs)
@@ -2106,15 +2109,16 @@ function validGithubHandle(value: string): string | undefined {
 
 async function appendSessionMessages(
   options: SlackbotV2Options,
-  threadId: string,
+  input: ForwardSessionInput,
   messages: SlackbotV2ApiMessage[],
-  executeId?: string
-): Promise<SlackbotV2AppendSteering | undefined> {
+  command?: SlackbotV2ApiMessage
+): Promise<{ steering?: SlackbotV2AppendSteering; execution?: SlackbotV2ExecuteSessionResponse }> {
   const fetchFn = options.fetch ?? fetch
+  const { threadId } = input
+  const executeId = (command ?? input.executeMessage)?.id
   const body: SlackbotV2AppendMessagesRequest = {
-    messages: await Promise.all(
-      messages.map(message => toSessionMessage(options, message, executeId))
-    )
+    messages: await Promise.all(messages.map(message => toSessionMessage(options, message, executeId))),
+    start: command && await executionRequest(options, input, command)
   }
   const response = await fetchWithTimeout(
     fetchFn,
@@ -2128,7 +2132,24 @@ async function appendSessionMessages(
     'append session messages'
   )
   await ensureApiOk(response, 'append session messages')
-  return appendSteering(await response.json().catch(() => undefined))
+  const receipt: unknown = await response.json().catch(() => undefined)
+  const steering = appendSteering(receipt)
+  if (!command) return { steering }
+  const execution = isJsonObject(receipt) ? receipt.execution : undefined
+  if (isJsonObject(execution) && execution.ok === true && stringValue(execution.execution_id) &&
+      execution.thread_key === sessionThreadKey(options, threadId) && typeof execution.status === 'string' &&
+      (!steering || steering.status === 'no_active_execution' || steering.status === 'not_delivered')) {
+    return { execution: execution as SlackbotV2ExecuteSessionResponse }
+  }
+  if (execution == null && (steering?.status === 'delivery_unknown' ||
+      (steering?.status === 'delivered' && steering.execution_id))) return { steering }
+  if (execution == null && steering?.status === 'not_delivered') {
+    throw new SessionApiError({
+      action: 'execute session', status: 403, retryable: false,
+      statusText: 'Forbidden', body: 'The message was saved but the task was refused.'
+    })
+  }
+  throw new TypeError('Invalid chat command receipt')
 }
 
 const APPEND_STEERING_STATUSES = new Set([
@@ -2153,26 +2174,20 @@ function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
     status: status as SlackbotV2AppendSteering['status'],
     ...(executionId ? { execution_id: executionId } : {}),
     ...(steerId ? { steer_id: steerId } : {}),
-    ...(reason === 'missed_turn' || reason === 'private_turn' ? { reason } : {}),
+    ...(reason === 'missed_turn' || reason === 'private_turn' || reason === 'target_ended' ? { reason } : {}),
     ...(body.steering.started_by_api_client === true ? { started_by_api_client: true } : {})
   }
 }
 
-async function executeSession(
+async function executionRequest(
   options: SlackbotV2Options,
-  threadId: string,
-  message: SlackbotV2ApiMessage,
-  model?: string,
-  contextMessages?: SlackbotV2ApiMessage[],
-  contextPreamble?: string,
-  reasoning?: string,
-  provider?: string,
-  metadataModel?: string,
-  metadataHarnessType?: string,
-  proactiveContext?: string,
-  generativeUiNote?: string
-): Promise<SlackbotV2ExecuteSessionResponse> {
-  const fetchFn = options.fetch ?? fetch
+  input: ForwardSessionInput,
+  message: SlackbotV2ApiMessage
+): Promise<SlackbotV2ExecuteSessionRequest> {
+  const {
+    threadId, model, executeContextMessages: contextMessages, contextPreamble, reasoning, provider,
+    metadataModel, metadataHarnessType, proactiveContext, generativeUiNote
+  } = input
   const requesterIdentity = await resolveRequesterIdentity(options, message)
   const idleTimeoutMs = sessionIdleTimeoutMs(options)
   const recordedModel = metadataModel ?? model
@@ -2218,8 +2233,16 @@ async function executeSession(
     idle_timeout_ms: idleTimeoutMs,
     ...(options.maxDurationMs === undefined ? {} : { max_duration_ms: options.maxDurationMs })
   }
+  return body
+}
+
+async function executeSession(
+  options: SlackbotV2Options,
+  threadId: string,
+  body: SlackbotV2ExecuteSessionRequest
+): Promise<SlackbotV2ExecuteSessionResponse> {
   const response = await fetchWithTimeout(
-    fetchFn,
+    options.fetch ?? fetch,
     apiSessionUrl(options, threadId, 'execute'),
     {
       method: 'POST',
@@ -2374,23 +2397,22 @@ async function toSessionMessage(
   const requester = !history && !message.author.isMe && (message.isMention || message.id === executeId)
     ? await resolveRequesterIdentity(options, message)
     : undefined
+  // The command is the user's message. Slack's view of the running turn and
+  // profile enrichment can both change between deliveries of the same event.
+  const context = requesterIdentityContext(requester)
   return {
     client_message_id: message.id,
     role: message.author.isMe ? 'assistant' : 'user',
-    parts: sessionMessageParts(message, executeId ? undefined : requester),
-    metadata: sessionMetadata(options, message, history ? { action: 'history' } : {}, requester)
+    parts: sessionMessageParts(message),
+    metadata: sessionMetadata(options, message, {
+      ...(history ? { action: 'history' } : {}),
+      ...(context ? { slack_requester_context: context } : {})
+    }, requester)
   }
 }
 
-function sessionMessageParts(
-  message: SlackbotV2ApiMessage,
-  requesterIdentity?: RequesterIdentity
-): JsonValue[] {
+function sessionMessageParts(message: SlackbotV2ApiMessage): JsonValue[] {
   const parts: JsonValue[] = []
-  const requesterContext = requesterIdentityContext(requesterIdentity)
-  if (requesterContext) {
-    parts.push({ type: 'text', text: requesterContext })
-  }
   const promptText = slackMessagePromptText(message)
   if (promptText.trim()) {
     parts.push({ type: 'text', text: promptText })

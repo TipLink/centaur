@@ -6861,6 +6861,115 @@ describe('slackbotv2', () => {
   describe('answers already submitted by a Slack steer', () => {
     const nanocode = { defaultHarnessType: 'nanocode', enabledHarnesses: ['nanocode'] }
 
+    it('uses the recovered execution when only the forwarded Slack ID survived', async () => {
+      const state = createMemoryState()
+      bot = createTestBot({ state, ...nanocode })
+      codexApi.autoRespond = false
+      const parent = await postUserMessage('Interrupted handoff.')
+      const key = threadKey(parent.ts)
+      const text = `<@${BOT_USER_ID}> resume my request`
+      const mention = await postUserMessage(text, parent.ts)
+      await state.set(`thread-state:${key}`, { forwardedMessageIds: [mention.ts], activeExecution: false })
+      codexApi.nextAppendSteering = { status: 'delivered', reason: 'missed_turn', execution_id: 'exe-saved' }
+      const redelivery = await deliverEvent({
+        type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
+        ts: mention.ts, thread_ts: parent.ts, text
+      })
+      await waitFor(() => codexApi.eventRequests.some(req => req.executionId === 'exe-saved'), 4000)
+      codexApi.emitOutputLines(key, sampleCodexOutputLines('Recovered reply.'), 'exe-saved')
+      await redelivery.finished()
+      expect(await bot.drain(3000)).toBe(0)
+      expect(codexApi.eventRequests.every(req => req.executionId === 'exe-saved')).toBeTrue()
+      expect((await threadTexts(parent.ts)).filter(t => t.includes('Recovered reply.'))).toHaveLength(1)
+      expect(codexApi.executes).toHaveLength(0)
+    }, 12000)
+
+    it('submits a live mention backfilled by a different running turn', async () => {
+      const state = createMemoryState()
+      bot = createTestBot({ state, ...nanocode })
+      const parent = await postUserMessage('Unrelated earlier message.')
+      const key = threadKey(parent.ts)
+      const text = `<@${BOT_USER_ID}> change the amount`
+      const mention = await postUserMessage(text, parent.ts)
+      await state.set(`thread-state:${key}`, { forwardedMessageIds: [mention.ts], activeExecution: true })
+      codexApi.nextAppendSteering = { status: 'delivery_unknown', reason: 'target_ended', steer_id: 'exe-lost' }
+      const redelivery = await deliverEvent({
+        type: 'app_mention', user: USER_ID, channel: CHANNEL_ID, team: TEAM_ID,
+        ts: mention.ts, thread_ts: parent.ts, text
+      })
+      await redelivery.finished()
+      expect(await bot.drain(3000)).toBe(0)
+      expect(codexApi.appends.flatMap(request => request.body.messages)
+        .filter(message => message.client_message_id === mention.ts)).toHaveLength(1)
+      expect(codexApi.executes).toHaveLength(0)
+      expect(slackApi.calls.find(call => call.method === 'chat.postEphemeral')?.body)
+        .toMatchObject({ user: USER_ID, text: expect.stringContaining("couldn't confirm") })
+      expect(await state.get(`thread-state:${key}`)).toMatchObject({
+        activeExecution: true, executedMessageIds: [mention.ts]
+      })
+    })
+
+    it('privately reports an unresolved placement without starting another execution', async () => {
+      bot = createTestBot(nanocode)
+      const parent = await postUserMessage('The original task has ended.')
+      codexApi.nextAppendSteering = { status: 'delivery_unknown', reason: 'target_ended', steer_id: 'exe-lost' }
+      const mention = await sendMessage(`<@${BOT_USER_ID}> change the amount`, { threadTs: parent.ts })
+      await mention.finished()
+      const notice = slackApi.calls.find(call => call.method === 'chat.postEphemeral')
+      expect(notice?.body).toMatchObject({ user: USER_ID, text: expect.stringContaining("couldn't confirm") })
+      expect(codexApi.executes).toHaveLength(0)
+      expect(codexApi.eventRequests).toHaveLength(0)
+    })
+
+    it.each(['consumed', 'promoted'] as const)(
+      'recovers a lost follow-up response after the parent was rendered (%s)', async outcome => {
+        const state = createMemoryState()
+        const parts: unknown[] = []
+        codexApi.nextAppendSteering = null
+        bot = createTestBot({
+          state, ...nanocode, handoffRetryDelaysMs: [800],
+          fetch: async (input, init) => {
+            if (!String(input).endsWith('/messages')) return fetch(input, init)
+            const body = JSON.parse(String(init?.body)) as { messages: { parts: unknown }[] }
+            const follow = body.messages.find(item => JSON.stringify(item.parts).includes('Correction'))
+            if (!follow) return fetch(input, init)
+            parts.push(follow.parts)
+            if (parts.length === 1) return Response.json({ error: 'lost response' }, { status: 503 })
+            return Response.json({ ok: true, steering: {
+              status: 'delivered', reason: 'target_ended', execution_id: 'exe-1', steer_id: 'exe-follow'
+            } })
+          }
+        })
+        codexApi.autoRespond = false
+        const parent = await postUserMessage('Existing thread.')
+        const key = threadKey(parent.ts)
+        const first = await sendMessage(`<@${BOT_USER_ID}> original`, { threadTs: parent.ts })
+        await waitFor(() => codexApi.streamCount === 1)
+        const follow = await sendMessage(`<@${BOT_USER_ID}> Correction`, { threadTs: parent.ts })
+        await waitFor(() => parts.length === 1, 3000)
+        if (outcome === 'consumed') {
+          codexApi.emitSessionEvent(key, 'session.steering_delivered', {
+            execution_id: 'exe-1', steer_id: 'exe-follow'
+          }, 'exe-1')
+        }
+        codexApi.emitOutputLines(key, sampleCodexOutputLines('Original result.'), 'exe-1')
+        await first.finished()
+        await waitFor(() => parts.length === 2, 4500)
+        expect(parts[1]).toEqual(parts[0])
+        if (outcome === 'promoted') {
+          await waitFor(() => codexApi.eventRequests.some(req => req.executionId === 'exe-follow'), 4000)
+          codexApi.emitOutputLines(key, sampleCodexOutputLines('Independent result.'), 'exe-follow')
+        }
+        await follow.finished()
+        expect(await bot.drain(3000)).toBe(0)
+        const replies = await threadTexts(parent.ts)
+        expect(replies.filter(text => text.includes('Original result.'))).toHaveLength(1)
+        expect(replies.filter(text => text.includes('Independent result.')))
+          .toHaveLength(outcome === 'consumed' ? 0 : 1)
+        expect(codexApi.executes).toHaveLength(1)
+      }, 15000
+    )
+
     it.each(['missed_turn', 'unread'] as const)(
       'renders both answers once with a live original renderer and Nanocode only (%s)', async outcome => {
         const state = createMemoryState()
@@ -10109,19 +10218,26 @@ async function handleMockCodexRequest(
   }
 
   const request = await nodeRequestToWebRequest(req, url)
+  let append: { ok: true; message_ids: string[]; steering?: Record<string, unknown> }
+    | undefined
+  let body: SlackbotV2ExecuteSessionRequest
   if (endpoint === 'messages') {
-    const body = (await request.json()) as SlackbotV2AppendMessagesRequest
-    input.appends.push({ threadKey, body })
+    const command = (await request.json()) as SlackbotV2AppendMessagesRequest
+    input.appends.push({ threadKey, body: command })
     const steering = input.takeAppendSteering()
-    await sendWebResponse(res, Response.json({
+    append = {
       ok: true,
-      message_ids: body.messages.map((_, index) => `msg-${index + 1}`),
+      message_ids: command.messages.map((_, index) => `msg-${index + 1}`),
       ...(steering ? { steering } : {})
-    }))
-    return
+    }
+    if (!command.start || steering?.status === 'delivered' || steering?.status === 'delivery_unknown') {
+      await sendWebResponse(res, Response.json(append))
+      return
+    }
+    body = command.start
+  } else {
+    body = (await request.json()) as SlackbotV2ExecuteSessionRequest
   }
-
-  const body = (await request.json()) as SlackbotV2ExecuteSessionRequest
   input.executes.push({ threadKey, body })
   if (input.failNextExecute) {
     input.setFailNextExecute(false)
@@ -10174,17 +10290,15 @@ async function handleMockCodexRequest(
     return
   }
   const queuedExecute = input.executeResponses.shift()
-  await sendWebResponse(
-    res,
-    Response.json({
-      ok: true,
-      execution_id: executionId,
-      thread_key: threadKey,
-      status: 'completed',
-      created: !existingExecutionId,
-      ...(queuedExecute ?? {})
-    })
-  )
+  const execution = {
+    ok: true,
+    execution_id: executionId,
+    thread_key: threadKey,
+    status: 'completed',
+    created: !existingExecutionId,
+    ...(queuedExecute ?? {})
+  }
+  await sendWebResponse(res, Response.json(append ? { ...append, execution } : execution))
 }
 
 function emitMockSessionEvent(input: {

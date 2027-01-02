@@ -1,0 +1,146 @@
+diff --git a/crates/centaur-session-runtime/src/lib.rs b/crates/centaur-session-runtime/src/lib.rs
+index f68614c50d1c9769aa0a3159ef473d6b92cb1f56..c638e2798a1be659cb84ca292698a1fd37872140 100644
+--- a/crates/centaur-session-runtime/src/lib.rs
++++ b/crates/centaur-session-runtime/src/lib.rs
+@@ -8735,6 +8735,19 @@ fn steering_input_line(
+     if !live_input(message) {
+         return None;
+     }
++    // Profile text is prompt context, never part of the user's idempotency
++    // payload. Only Slack ingress can supply it. Do not duplicate it in traces.
++    let mut metadata = message.metadata.clone();
++    let context = metadata
++        .as_object_mut()
++        .and_then(|m| m.remove("slack_requester_context"));
++    let mut content = message.parts.clone();
++    if metadata["slackbot_human"] == true
++        && metadata["api_client_id"].is_null()
++        && let Some(Value::String(text)) = context
++    {
++        content.insert(0, json!({"type": "text", "text": text}));
++    }
+     serde_json::to_string(&json!({
+         "type": "user",
+         "thread_key": thread_key.as_str(),
+@@ -8742,14 +8755,14 @@ fn steering_input_line(
+             "source": "session.append_messages",
+             "action": "steer_active_execution",
+             "message_id": message_id,
+-            "metadata": message.metadata.clone(),
++            "metadata": metadata,
+         },
+         // The harness names the steer's userMessage item with it, tying the
+         // item in the execution's output to the session message.
+         "client_user_message_id": message_id,
+         "message": {
+             "role": message.role.as_ref(),
+-            "content": message.parts.clone(),
++            "content": content,
+         },
+     }))
+     .ok()
+@@ -12008,6 +12021,34 @@ mod tests {
+         assert_eq!(value["message"]["content"][0]["text"], "steer now");
+     }
+ 
++    #[test]
++    fn only_verified_slack_steers_carry_requester_context() {
++        let key = ThreadKey::parse("slack:C1:1.2").unwrap();
++        for (human, client, contextual) in [
++            (true, None, true),
++            (false, None, false),
++            (true, Some("paired"), false),
++        ] {
++            let input = SessionMessageInput {
++                client_message_id: Some("correction".into()),
++                role: MessageRole::User,
++                parts: vec![json!({"type":"text","text":"new amount"})],
++                metadata: json!({"slackbot_human": human, "api_client_id":client,
++                    "slack_requester_context":"# Requester Context"}),
++            };
++            let raw = steering_input_line(&key, &input, "row").unwrap();
++            let line: Value = serde_json::from_str(&raw).unwrap();
++            let parts = line["message"]["content"].as_array().unwrap();
++            assert_eq!(parts.len(), if contextual { 2 } else { 1 });
++            assert_eq!(parts.last().unwrap()["text"], "new amount");
++            assert_eq!(
++                raw.matches("# Requester Context").count(),
++                usize::from(contextual)
++            );
++            assert!(!raw.contains("slack_requester_context"));
++        }
++    }
++
+     #[test]
+     fn stdout_pump_logs_each_dropped_turn_once() {
+         let mut state = StdoutPumpState::default();
+diff --git a/services/slackbotv2/src/session-api.ts b/services/slackbotv2/src/session-api.ts
+index b1a15b88975a6b00e23308347c4eda926ad46982..5d3fa03a00a034d08d02b5a6cf43821d6c31e963 100644
+--- a/services/slackbotv2/src/session-api.ts
++++ b/services/slackbotv2/src/session-api.ts
+@@ -2374,23 +2374,22 @@ async function toSessionMessage(
+   const requester = !history && !message.author.isMe && (message.isMention || message.id === executeId)
+     ? await resolveRequesterIdentity(options, message)
+     : undefined
++  // The command is the user's message. Slack's view of the running turn and
++  // profile enrichment can both change between deliveries of the same event.
++  const context = requesterIdentityContext(requester)
+   return {
+     client_message_id: message.id,
+     role: message.author.isMe ? 'assistant' : 'user',
+-    parts: sessionMessageParts(message, executeId ? undefined : requester),
+-    metadata: sessionMetadata(options, message, history ? { action: 'history' } : {}, requester)
++    parts: sessionMessageParts(message),
++    metadata: sessionMetadata(options, message, {
++      ...(history ? { action: 'history' } : {}),
++      ...(context ? { slack_requester_context: context } : {})
++    }, requester)
+   }
+ }
+ 
+-function sessionMessageParts(
+-  message: SlackbotV2ApiMessage,
+-  requesterIdentity?: RequesterIdentity
+-): JsonValue[] {
++function sessionMessageParts(message: SlackbotV2ApiMessage): JsonValue[] {
+   const parts: JsonValue[] = []
+-  const requesterContext = requesterIdentityContext(requesterIdentity)
+-  if (requesterContext) {
+-    parts.push({ type: 'text', text: requesterContext })
+-  }
+   const promptText = slackMessagePromptText(message)
+   if (promptText.trim()) {
+     parts.push({ type: 'text', text: promptText })
+diff --git a/services/slackbotv2/test/session-api.test.ts b/services/slackbotv2/test/session-api.test.ts
+index bd10102397aa7457ef48fd84ca46fd6533d90c7d..8bffd24d9c3008494aacd863ad0a9856674775a7 100644
+--- a/services/slackbotv2/test/session-api.test.ts
++++ b/services/slackbotv2/test/session-api.test.ts
+@@ -338,6 +338,28 @@ describe('Claude prompt suggestion capability', () => {
+   })
+ })
+ 
++test('a Slack command has the same parts on a busy thread and an idle retry', async () => {
++  const message = apiMessage('Use the updated amount')
++  const deliver = async (busy: boolean) => {
++    const { fetchFn, requests } = fakeApi()
++    await forwardToSessionApi(options(fetchFn), forwardInput(message, {
++      executeMessage: busy ? undefined : message
++    }))
++    const row = requests.find(r => r.url.endsWith('/messages'))!.body as {
++      messages: Array<{ parts: JsonValue[], metadata: JsonObject }>
++    }
++    return row.messages[0]!
++  }
++  const busy = await deliver(true)
++  const idle = await deliver(false)
++  expect(busy.parts).toEqual([{ type: 'text', text: 'Use the updated amount' }])
++  expect(idle.parts).toEqual(busy.parts)
++  for (const row of [busy, idle]) {
++    expect(row.metadata.slack_user_id).toBe('U1')
++    expect(row.metadata.slack_requester_context).toContain('# Requester Context')
++  }
++})
++
+ function executeBody(requests: RecordedRequest[]): Record<string, unknown> {
+   const execute = requests.find(request => request.url.endsWith('/execute'))
+   return (execute?.body ?? {}) as Record<string, unknown>

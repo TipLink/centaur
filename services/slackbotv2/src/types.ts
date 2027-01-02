@@ -74,6 +74,7 @@ export type SlackbotV2SessionMessage = {
 
 export type SlackbotV2AppendMessagesRequest = {
   messages: SlackbotV2SessionMessage[]
+  start?: SlackbotV2ExecuteSessionRequest
 }
 
 /**
@@ -85,7 +86,7 @@ export type SlackbotV2AppendMessagesRequest = {
 export type SlackbotV2AppendSteering = {
   status: 'delivered' | 'delivery_unknown' | 'no_active_execution' | 'not_delivered'
   execution_id?: string
-  reason?: 'missed_turn' | 'private_turn'
+  reason?: 'missed_turn' | 'private_turn' | 'target_ended'
   /** The submitted turn's own ID if the running turn never reads this steer. */
   steer_id?: string
   /** An API client owns `execution_id`; Slack must not render its answer. */
@@ -494,6 +495,8 @@ export type ForwardSessionInput = {
   generativeUiNote?: string
   executionId?: string
   executeMessage?: SlackbotV2ApiMessage
+  /** Live follow-up while Slack is rendering another execution. */
+  followUp?: SlackbotV2ApiMessage
   /** Explicit harness selected by sticky thread flags or classifier. */
   harnessType?: string
   /** Fallback harness (channel default, else deployment default) when harnessType is unset. */

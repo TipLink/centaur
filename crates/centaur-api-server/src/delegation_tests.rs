@@ -752,6 +752,92 @@ async fn native_sessions_belong_to_one_verified_person() {
 }
 
 #[tokio::test]
+async fn live_chat_commands_have_one_placement_and_one_verified_author() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let command = |id: &str| {
+        let input = json!({"type":"user","client_user_message_id":id,"message":{"content":[{"type":"text","text":"hi"}]}});
+        json!({
+            "messages":[{"client_message_id":id,"role":"user","parts":[{"type":"text","text":"hi"}]}],
+            "start":{"idempotency_key":id,"input_lines":[input.to_string()],
+                "metadata":{"requester_principal_foreign_id":f.grace.principal,"supports_user_input":true}}
+        })
+    };
+    let path = f.slack("/messages");
+    let mut unverified = command("unverified");
+    let author = json!({"slack_user_id": "UMISSING0001", "user_id":"UMISSING0001", "slack_home_team_id":TEAM});
+    unverified["messages"][0]["metadata"] = author.clone();
+    unverified["start"]["metadata"] = author;
+    f.send(
+        &path,
+        "test-slackbot-key",
+        &[],
+        Some(&unverified),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let mut mismatch = command("different");
+    mismatch["start"]["idempotency_key"] = json!("wrong");
+    f.as_person(&f.ada, &path, Some(&mismatch), StatusCode::BAD_REQUEST)
+        .await;
+    let mut extra = command("extra");
+    extra["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(command("another")["messages"][0].clone());
+    f.as_person(&f.ada, &path, Some(&extra), StatusCode::BAD_REQUEST)
+        .await;
+    f.as_person(
+        &f.ada,
+        &path,
+        Some(&command("choice_private")),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let key = ThreadKey::parse(&f.slack_key).unwrap();
+    assert!(f.store.list_messages(&key).await.unwrap().is_empty());
+    let started = f.as_person(&f.ada, &path, Some(&command("one")), OK).await;
+    assert_eq!(started["steering"]["status"], "no_active_execution");
+    assert_eq!(started["execution"]["created"], true);
+    let turn = f.last_brain_call("turns");
+    assert_eq!(turn["metadata"]["turn_speaker"], f.ada.principal);
+    assert!(
+        f.grants
+            .verify(turn["tool_token"].as_str().unwrap())
+            .unwrap()
+            .requester
+            .is_none()
+    );
+    // A saved start is never offered to a different active execution.
+    *f.status.lock().unwrap() = json!({"running":"exe_other","queued":[],"receipt":{
+        "kind":"start","client_message_id":"one","started_by_api_client":true
+    }});
+    // The machine, visible text and client ID are the same. A different
+    // verified human still cannot retrieve Ada's receipt.
+    f.as_person(
+        &f.grace,
+        &path,
+        Some(&command("one")),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let replay = f.as_person(&f.ada, &path, Some(&command("one")), OK).await;
+    assert!(replay.get("execution").is_none());
+    assert_eq!(replay["message_ids"], started["message_ids"]);
+    assert_eq!(replay["steering"]["execution_id"], turn["request_id"]);
+    assert_eq!(
+        f.brain
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "turns")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn slack_turns_carry_the_verified_requester_and_never_client_claims() {
     let Some(f) = Fixture::new().await else {
         return;

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "upstream_repository": "paradigmxyz/centaur",
   "upstream_revision": "5e2215ed7e411294a501ca66587e8c2706912b45",
-  "result_tree": "105c05b5e7edb8cdd09f11255610518a957e9c42",
+  "result_tree": "59d7d0c17226079c27f7f66001f40aa62880ba24",
   "patches": [
     {
       "file": "0001-session-migration-renumbering.patch",
@@ -751,6 +751,46 @@
     {
       "file": "0201-attest-slack-room-speaker.patch",
       "sha256": "f509565a0017b802fc3aacc279b530dfd617b15f2bcd97c80abd139ca4058d2d"
+    },
+    {
+      "file": "0202-upgrade-nanocode-3e89308d.patch",
+      "sha256": "b5fe045c46a661be359706d7eff742c7544d53f1a947323e87235b893f64dd6d"
+    },
+    {
+      "file": "0203-native-team-dispatch.patch",
+      "sha256": "2a1e74c3580108c38522aa54b365fcf281ef7b4d23374bb31e1f60f1a216f739"
+    },
+    {
+      "file": "0204-active-turn-identity.patch",
+      "sha256": "65e5a834eb7f4b7b5122aa98104ddd568d754597c2f61634062bcbc99d265a01"
+    },
+    {
+      "file": "0205-stable-slack-command.patch",
+      "sha256": "fb5a4e6d8488de88973383d2b545ccd1aef4eafb5e62d5605bf47500b213cb8a"
+    },
+    {
+      "file": "0206-recover-input-placement.patch",
+      "sha256": "af58b3a509daaeacf7f7809876deaea0bffb906f51f9c7d949f338351f3e5756"
+    },
+    {
+      "file": "0207-one-chat-command.patch",
+      "sha256": "abc329a8625ecf47936aa95a626a74c3b7d488879190787b85b9364a61418aa1"
+    },
+    {
+      "file": "0208-verified-input-ownership.patch",
+      "sha256": "392625848281bde33ef16b3b5dcdf99748a927c76c185f7e647d5b5350e9decf"
+    },
+    {
+      "file": "0209-bind-original-input-target.patch",
+      "sha256": "3bdc5646ee8c564133ba9c236d8a3585708cc62b14a26f577b3fb05261333637"
+    },
+    {
+      "file": "0210-mark-completed-replay.patch",
+      "sha256": "338db6bbcf1ed543b0fce01ea105e997cfa035853c3f33d064c4ce6b8cf5e21d"
+    },
+    {
+      "file": "0211-close-input-handoff-races.patch",
+      "sha256": "faeb2fad821fff795df47b7ec40ea8fc0b96b44fdf24ced856dd5e09fce8c7e3"
     }
   ]
 }

@@ -26,30 +26,38 @@ function fields(output: string): Record<string, string> {
 
 test('allowlisted tools mount as CLIs the harness can call, and others do not', async () => {
   const marker = `e2e-${randomUUID().slice(0, 8)}`
-  const script = model.runs(
+  // A long shell call can return partial output. Ask for each interface
+  // separately so the model observes the result of every check.
+  const checks = [
     [
       `echo "catalog=$(centaur-tools list | cut -f1 | sort | paste -sd, -)"`,
       `echo "demo_dir=$(centaur-tools which demo)"`,
       `echo "demo_shim=$(command -v demo)"`,
-      `echo "ssh_shim=$(command -v remote-ssh)"`,
+      `echo "ssh_shim=$(command -v remote-ssh)"`
+    ],
+    [
       `demo --help > /tmp/demo-help; echo "help_exit=$?"`,
       `echo "help_lists_health=$(grep -c health /tmp/demo-help)"`,
       // The CLI path a harness takes: the shim runs the package's typer app.
       `demo health > /tmp/demo-health; echo "health_exit=$?"`,
       `echo "health=$(python3 -c 'import json; d = json.load(open("/tmp/demo-health")); print(d["ok"], d["details"]["pong"])')"`,
-      `remote-ssh --help > /dev/null; echo "ssh_help_exit=$?"`,
+      `remote-ssh --help > /dev/null; echo "ssh_help_exit=$?"`
+    ],
+    [
       // The Python-client path workflows take: a client method with JSON arguments.
       `echo "call=$(centaur-tools call demo echo '{"message": "${marker}"}')"`,
       `centaur-tools call demo echo '{"msg": "wrong"}' 2> /tmp/bad-call; echo "bad_call_exit=$?"`,
-      `echo "bad_call_usage=$(grep -c 'invalid arguments for echo' /tmp/bad-call)"`,
+      `echo "bad_call_usage=$(grep -c 'invalid arguments for echo' /tmp/bad-call)"`
+    ],
+    [
       // Baked into the image under TOOLS_PATH, but not allowlisted.
       `echo "slack_in_image=$(test -f /opt/centaur/tools/productivity/slack/pyproject.toml && echo yes || echo no)"`,
       `command -v slack > /dev/null; echo "slack_shim_exit=$?"`,
       `centaur-tools run slack --help 2> /tmp/slack-run; echo "slack_run_exit=$?"`,
       `echo "slack_run_error=$(cat /tmp/slack-run)"`
-    ].join('\n'),
-    'Tools checked.'
-  )
+    ]
+  ]
+  const script = model.sequence(checks.map(lines => ({ run: lines.join('\n') })), 'Tools checked.')
   const thread = newAgent()
   const turn = await thread.turn(script)
   expect(turn.reply).toBe('Tools checked.')

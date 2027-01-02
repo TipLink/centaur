@@ -1706,6 +1706,32 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
     assert_eq!(turn["slack_origin"], true);
     assert!(turn["requester"].is_null());
     assert_eq!(turn["speaker"]["principal_id"], requester);
+    // Disable and restore the linked user without changing the execution,
+    // signed claims or Slack identity. Both origins must follow the live user.
+    let paired = json!({"running":execution, "speaker":requester, "started_by_api_client":true,
+        "slack_caller":{"ApiClient":"acl_paired"}});
+    running.send_replace(paired.clone());
+    assert_eq!(live().await["speaker"]["principal_id"], requester);
+    centaur_console_db::areas::admin::disable_user(&f.pool, f.admin)
+        .await
+        .unwrap();
+    for status in [paired, native.clone()] {
+        running.send_replace(status);
+        let turn = live().await;
+        assert_eq!(turn["active"], true);
+        assert!(turn["speaker"].is_null());
+        assert!(turn["requester"].is_null());
+        assert_eq!(turn["slack_origin"], false);
+    }
+    assert_eq!(
+        sandbox_permissions(&app, &claims).await.0,
+        StatusCode::FORBIDDEN
+    );
+    centaur_console_db::areas::admin::approve_user(&f.pool, f.admin, f.admin)
+        .await
+        .unwrap();
+    assert_eq!(live().await["slack_origin"], true);
+
     let (_, child) = sandbox_permissions(&app, &shared).await;
     assert_eq!(child["data"]["turn"]["slack_origin"], false);
     assert!(child["data"]["turn"]["speaker"].is_null());

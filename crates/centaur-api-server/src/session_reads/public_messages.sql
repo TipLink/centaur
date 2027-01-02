@@ -23,8 +23,16 @@ public_messages AS MATERIALIZED (
       -- Slackbot already appended the user message. Direct API turns can
       -- share the same chat surface prefix without a stored message.
       AND payload->>'source' IS DISTINCT FROM 'slackbotv2'
-      AND NOT starts_with(payload->>'text','# Requester Context')
-      AND NOT starts_with(payload->>'text','Slack requester identity')
+      AND (
+          (NOT starts_with(payload->>'text','# Requester Context')
+           AND NOT starts_with(payload->>'text','Slack requester identity'))
+          -- A verified private continuation contains the owner's own question,
+          -- even if the words happen to start like a Slack context header.
+          OR (starts_with(b.thread_key,'api:'||(b.metadata#>>'{caller,ApiClient}')||':p:')
+              AND starts_with(payload->>'client_user_message_id','choice_')
+              AND b.metadata#>>'{account_approver,input}'=payload->>'client_user_message_id'
+              AND b.metadata#>>'{account_approver,principal}'=b.metadata->>'speaker')
+      )
 ), missing AS (
     SELECT a.*,row_number() OVER (PARTITION BY thread_key,body ORDER BY first_seq) AS occurrence
     FROM prompts a WHERE NOT EXISTS (
@@ -50,7 +58,7 @@ public_messages AS MATERIALIZED (
         SELECT FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
           AND s.execution_id=a.execution_id AND s.body=a.body AND s.body<>'')
 )
-    SELECT s.thread_key,s.id,s.role,s.metadata,s.created_at,coalesce(s.execution_id,a.execution_id) AS execution_id,s.body,a.files
+    SELECT s.thread_key,s.id,s.role,s.metadata,s.created_at,coalesce(s.execution_id,a.execution_id) AS execution_id,s.body,a.files,s.client_message_id
     FROM (SELECT *, row_number() OVER (PARTITION BY thread_key,role,body,execution_id ORDER BY created_at,id) AS occurrence
           FROM stored WHERE body<>'') s
     LEFT JOIN LATERAL (
@@ -61,14 +69,14 @@ public_messages AS MATERIALIZED (
           AND body=s.body AND occurrence=s.occurrence AND files IS NOT NULL
     ) a ON s.role='assistant'
     UNION ALL
-    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body,NULL::jsonb
+    SELECT thread_key,'brain-input:'||request_id,'user',payload,created_at,request_id,body,NULL::jsonb,NULL::text
     FROM missing a WHERE occurrence > (
         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='user'
           AND s.execution_id IS NULL AND s.body=a.body
           AND NOT EXISTS (SELECT FROM prompts x WHERE x.thread_key=s.thread_key
               AND x.payload->>'client_user_message_id' IN (s.id,s.client_message_id)))
     UNION ALL
-    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body,files
+    SELECT thread_key,id,'assistant','{}',created_at,execution_id,body,files,NULL::text
     FROM unmatched a WHERE body='' OR occurrence > (
         SELECT count(*) FROM stored s WHERE s.thread_key=a.thread_key AND s.role='assistant'
           AND s.execution_id IS NULL AND s.body=a.body)

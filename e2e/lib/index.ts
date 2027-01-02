@@ -261,16 +261,11 @@ export const model = {
     }
     return [...outputs.values()]
   },
-  /** What the harness's shell tool returned for a `runs` script's command, as the model received it. */
+  /** Decode the shell output of every call, including calls from a scripted sequence. */
   async commandOutput(script: Script): Promise<string> {
-    for (const { body } of await modelRequests(script.token)) {
-      const outputs = (Array.isArray(body.input) ? body.input : [])
-        .filter((item: any) => String(item?.type ?? '').endsWith('_call_output'))
-        .map((item: any) => (typeof item.output === 'string' ? item.output : contentText(item.output)))
-        .map(commandText)
-      if (outputs.length > 0) return outputs.join('\n')
-    }
-    throw new Error(`the harness returned no command output for script ${script.token}`)
+    const outputs = await model.toolOutputs(script)
+    if (!outputs.length) throw new Error(`the harness returned no command output for script ${script.token}`)
+    return outputs.map(commandText).join('\n')
   },
   /** Ask through the harness's native question tool, then finish after its answer. */
   asks(questions: Question[], text = 'Thanks. The task continued.'): Script {

@@ -117,14 +117,15 @@ function fakeApi(
     const url = String(input)
     const body = init?.body ? JSON.parse(String(init.body)) : undefined
     requests.push({ body, url })
-    if (url.endsWith('/execute')) {
-      return Response.json({
+    if (url.endsWith('/execute') || (url.endsWith('/messages') && body?.start)) {
+      const execution = {
         ...(responses.executeCreated === undefined ? {} : { created: responses.executeCreated }),
         execution_id: 'exec-1',
         ok: true,
         status: 'running',
-        thread_key: 'slack:C1:1700000000.000100'
-      })
+        thread_key: decodeURIComponent(new URL(url).pathname.split('/').at(-2)!)
+      }
+      return Response.json(body.start ? { ok: true, execution } : execution)
     }
     if (url.endsWith('/interrupt')) {
       return Response.json({
@@ -150,6 +151,26 @@ function options(fetchFn: SlackbotV2Options['fetch']): SlackbotV2Options {
     fetch: fetchFn,
     signingSecret: 'secret'
   }
+}
+
+for (const busy of [false, true]) {
+  test(`Nanocode places a Slack command in one request (busy=${busy})`, async () => {
+    const { fetchFn, requests } = fakeApi({ createSession: [{ status: 200, body: { harness_type: 'nanocode' } }] })
+    const message = apiMessage('Check the total')
+    const receipts: unknown[] = []
+    await forwardToSessionApi(options(fetchFn), forwardInput(message,
+      busy ? { executeMessage: undefined, followUp: message } : {}), {
+      async onMessagesAppended({ steering }) { receipts.push(steering) }
+    })
+    const writes = requests.filter(r => /\/(messages|execute)$/.test(r.url))
+    expect(writes).toHaveLength(1)
+    expect(writes[0]!.url).toEndWith('/messages')
+    expect(writes[0]!.body).toMatchObject({
+      messages: [{ client_message_id: message.id }], start: { idempotency_key: message.id }
+    })
+    expect(executeLine(requests).client_user_message_id).toBe(message.id)
+    expect(receipts).toEqual([busy ? { status: 'delivered', reason: 'missed_turn', execution_id: 'exec-1' } : undefined])
+  })
 }
 
 test('an unreadable or unknown append receipt cannot start a second turn', async () => {
@@ -338,9 +359,32 @@ describe('Claude prompt suggestion capability', () => {
   })
 })
 
+test('a Slack command has the same parts on a busy thread and an idle retry', async () => {
+  const message = apiMessage('Use the updated amount')
+  const deliver = async (busy: boolean) => {
+    const { fetchFn, requests } = fakeApi()
+    await forwardToSessionApi(options(fetchFn), forwardInput(message, {
+      executeMessage: busy ? undefined : message
+    }))
+    const row = requests.find(r => r.url.endsWith('/messages'))!.body as {
+      messages: Array<{ parts: JsonValue[], metadata: JsonObject }>
+    }
+    return row.messages[0]!
+  }
+  const busy = await deliver(true)
+  const idle = await deliver(false)
+  expect(busy.parts).toEqual([{ type: 'text', text: 'Use the updated amount' }])
+  expect(idle.parts).toEqual(busy.parts)
+  for (const row of [busy, idle]) {
+    expect(row.metadata.slack_user_id).toBe('U1')
+    expect(row.metadata.slack_requester_context).toContain('# Requester Context')
+  }
+})
+
 function executeBody(requests: RecordedRequest[]): Record<string, unknown> {
   const execute = requests.find(request => request.url.endsWith('/execute'))
-  return (execute?.body ?? {}) as Record<string, unknown>
+  const command = requests.find(request => request.url.endsWith('/messages'))?.body as { start?: JsonObject } | undefined
+  return (execute?.body ?? command?.start ?? {}) as Record<string, unknown>
 }
 
 function executeLine(requests: RecordedRequest[]): JsonObject {

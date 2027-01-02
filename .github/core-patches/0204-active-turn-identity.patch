@@ -1,0 +1,114 @@
+diff --git a/crates/centaur-api-server/src/console/sandbox.rs b/crates/centaur-api-server/src/console/sandbox.rs
+index 953254f891defe22506efbf0db64c30724ba3631..53e1e2f2f24f28d220cc03156e68c4739f934ae5 100644
+--- a/crates/centaur-api-server/src/console/sandbox.rs
++++ b/crates/centaur-api-server/src/console/sandbox.rs
+@@ -221,6 +221,10 @@ impl SandboxBinding {
+         let Some(principal) = self.requester.as_ref() else {
+             return Ok(None);
+         };
++        // A revoked personal token must never be reinterpreted as a room token.
++        if principal.kind == "user" && active_user(pool, principal).await?.is_none() {
++            return Err(ApiError::Forbidden("requester is no longer active".into()));
++        }
+         Self::identity(pool, principal).await
+     }
+ 
+@@ -238,6 +242,11 @@ impl SandboxBinding {
+         else {
+             return Ok(None);
+         };
++        // A turn may outlive the person who started it. Keep its historical
++        // attribution, but never attest an inactive speaker to a live tool.
++        if active_user(pool, &principal).await?.is_none() {
++            return Ok(None);
++        }
+         Self::identity(pool, &principal).await
+     }
+ 
+@@ -421,6 +430,19 @@ pub(crate) async fn authenticate_sandbox(
+     Ok(SandboxAuthentication::Authenticated(Box::new(caller)))
+ }
+ 
++async fn active_user(
++    pool: &sqlx::PgPool,
++    principal: &Principal,
++) -> Result<Option<ConsoleUser>, ApiError> {
++    let Some(id) = principal.console_user_id else {
++        return Ok(None);
++    };
++    Ok(find_console_user(pool, id)
++        .await
++        .map_err(|error| ApiError::Internal(error.to_string()))?
++        .filter(|user| user.status == ConsoleUserStatus::Active))
++}
++
+ /// The linked active Console user for a sandbox token, along with whether the
+ /// caller passes the home-team delegated admin rule.
+ pub(crate) async fn sandbox_actor(
+@@ -436,14 +458,7 @@ pub(crate) async fn sandbox_actor(
+     else {
+         return Ok(None);
+     };
+-    let Some(user_id) = principal.console_user_id else {
+-        return Ok(None);
+-    };
+-    let Some(user) = find_console_user(pool, user_id)
+-        .await
+-        .map_err(|error| ApiError::Internal(error.to_string()))?
+-        .filter(|user| user.status == ConsoleUserStatus::Active)
+-    else {
++    let Some(user) = active_user(pool, &principal).await? else {
+         return Ok(None);
+     };
+     let dm_provenance = context.proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
+@@ -468,12 +483,7 @@ async fn delegated_admin(
+     else {
+         return Ok(None);
+     };
+-    let user = match principal.console_user_id {
+-        Some(user_id) => find_console_user(pool, user_id)
+-            .await
+-            .map_err(|error| ApiError::Internal(error.to_string()))?,
+-        None => None,
+-    };
++    let user = active_user(pool, &principal).await?;
+     Ok(sandbox_admin_allowed(&principal, user.as_ref())
+         .then_some(user)
+         .flatten())
+diff --git a/crates/centaur-api-server/src/console/tests_db.rs b/crates/centaur-api-server/src/console/tests_db.rs
+index 63e0c366e4a36c9ac5afcb3fea9bbf814e7e7836..8f40ffbd2c799f414bc66ad0894a418d474c5362 100644
+--- a/crates/centaur-api-server/src/console/tests_db.rs
++++ b/crates/centaur-api-server/src/console/tests_db.rs
+@@ -1706,6 +1706,32 @@ async fn sandbox_permissions_attest_only_the_running_owned_brain_turn() {
+     assert_eq!(turn["slack_origin"], true);
+     assert!(turn["requester"].is_null());
+     assert_eq!(turn["speaker"]["principal_id"], requester);
++    // Disable and restore the linked user without changing the execution,
++    // signed claims or Slack identity. Both origins must follow the live user.
++    let paired = json!({"running":execution, "speaker":requester, "started_by_api_client":true,
++        "slack_caller":{"ApiClient":"acl_paired"}});
++    running.send_replace(paired.clone());
++    assert_eq!(live().await["speaker"]["principal_id"], requester);
++    centaur_console_db::areas::admin::disable_user(&f.pool, f.admin)
++        .await
++        .unwrap();
++    for status in [paired, native.clone()] {
++        running.send_replace(status);
++        let turn = live().await;
++        assert_eq!(turn["active"], true);
++        assert!(turn["speaker"].is_null());
++        assert!(turn["requester"].is_null());
++        assert_eq!(turn["slack_origin"], false);
++    }
++    assert_eq!(
++        sandbox_permissions(&app, &claims).await.0,
++        StatusCode::FORBIDDEN
++    );
++    centaur_console_db::areas::admin::approve_user(&f.pool, f.admin, f.admin)
++        .await
++        .unwrap();
++    assert_eq!(live().await["slack_origin"], true);
++
+     let (_, child) = sandbox_permissions(&app, &shared).await;
+     assert_eq!(child["data"]["turn"]["slack_origin"], false);
+     assert!(child["data"]["turn"]["speaker"].is_null());

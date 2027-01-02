@@ -2474,13 +2474,14 @@ async function syncThreadMessageToSession(
   const messageIds = new Set(state.forwardedMessageIds ?? [])
   const executedMessageIds = new Set(state.executedMessageIds ?? [])
   const attachmentsProvided = state.attachmentsProvided ?? undefined
-  const shouldStartExecution =
-    input.mode === 'execute' && state.activeExecution !== true && !executedMessageIds.has(message.id)
+  // Another mention can backfill this message as history before its own
+  // delivery. Only a command receipt can settle a live mention.
+  const pendingCommand = input.mode === 'execute' && !executedMessageIds.has(message.id)
+  const shouldStartExecution = pendingCommand && state.activeExecution !== true
   const shouldRefreshThreadContext = shouldStartExecution && isSlackThreadReply(message)
   const shouldIncludeContext =
     shouldStartExecution && (state.historyForwarded !== true || shouldRefreshThreadContext)
-  const isDuplicateIncrementalMessage =
-    messageIds.has(message.id) && !shouldStartExecution && !shouldIncludeContext
+  const isDuplicateIncrementalMessage = messageIds.has(message.id) && !pendingCommand
   const trace: SlackbotV2Trace = {
     includeContext: shouldIncludeContext,
     messageId: message.id,
@@ -2842,6 +2843,7 @@ async function syncThreadMessageToSession(
     executeContextMessages:
       shouldStartExecution && shouldIncludeContext ? candidateMessages : undefined,
     executeMessage: shouldStartExecution ? serializedMessage : undefined,
+    followUp: !shouldStartExecution && input.mode === 'execute' ? serializedMessage : undefined,
     // Sticky harness changes only apply when a message starts an execution;
     // restarting the thread out from under an active execution would kill it.
     harnessType: shouldStartExecution ? explicitHarnessType : undefined,
@@ -3024,7 +3026,10 @@ async function syncThreadMessageToSession(
   const commitMessagesAppended = async (
     result: { steering?: SlackbotV2AppendSteering } = {}
   ): Promise<void> => {
-    if (input.mode === 'execute' && messagesToAppend.some(item => item.id === message.id)) {
+    // Nanocode also submits a forwarded command when the earlier delivery
+    // lost its execution receipt. The history filter does not own placement.
+    if (input.mode === 'execute' && (forwardInput.metadataHarnessType === 'nanocode' ||
+      messagesToAppend.some(item => item.id === message.id))) {
       steering = result.steering
     }
     const latest = (await thread.state) ?? {}
@@ -3057,14 +3062,22 @@ async function syncThreadMessageToSession(
     if (skipExecute && (shouldStartExecution || detached)) {
       // A missed turn is already queued for its own render. An API client's
       // answer belongs to that client unless separately admitted as a mirror.
-      const owner = steering?.started_by_api_client || steering?.reason === 'missed_turn'
-        ? undefined : steering?.execution_id
+      const owner = steering?.started_by_api_client || steering?.reason === 'missed_turn' ||
+        steering?.reason === 'target_ended' ? undefined : steering?.execution_id
       await keepRenderOwner(owner, update)
     } else {
       await thread.setState(update)
     }
-    // Slack hides the status on each mention. Ordinary Brain steers have
-    // no execution-scoped delivery event, so use the confirmed append.
+    if (steering?.status === 'delivery_unknown' && message.author.userId) {
+      await withSlackApiTimeout(input.options, 'post delivery notice', () =>
+        thread.postEphemeral(message.author.userId,
+          "I couldn't confirm that Fineas received this message. Check the thread before sending it again.",
+          { fallbackToDM: false })
+      ).catch(error => traceWarn(input.options, 'slackbotv2_delivery_notice_failed', trace,
+        { error: errorMessage(error) }))
+    }
+    // Slack hides the status on each mention. Restore it as soon as the
+    // append is confirmed, even if the model has not yet read the steer.
     if (effectiveHarnessType === 'nanocode' && steering?.status === 'delivered' &&
       !steering.started_by_api_client && steering.execution_id &&
       latest.renderObligation?.executionId === steering.execution_id) {
@@ -3186,7 +3199,7 @@ async function syncThreadMessageToSession(
 
   if (!shouldStartExecution) {
     try {
-      if (messagesToAppend.length > 0) {
+      if (messagesToAppend.length > 0 || pendingCommand) {
         await forwardToSessionApi(input.options, forwardInput, {
           onMessagesAppended: commitMessagesAppended
         })
@@ -3468,12 +3481,8 @@ async function syncThreadMessageToSession(
       // successful retry replaces it with the live render, and exhaustion
       // falls through to the visible error notice below (which clears it).
       //
-      // If another mention starts an execution before the retry fires, the
-      // retry recomputes eligibility and downgrades to append/no-op. That is
-      // intentional: this message was already appended (or will be appended)
-      // to the session, so the newer execution sees it — the same conflation
-      // that happens when two mentions arrive seconds apart on a healthy
-      // system. The thread is never left silent in that case.
+      // A retry can find a newer renderer. Core still owns placement under
+      // the original message ID, even if history already includes this text.
       if (scheduleHandoffRetry(thread, message, input, error, trace)) {
         recordForward(input.mode, 'retry_scheduled', traceStartedAtMs)
         return input.pendingTurn ? 'deferred' : undefined

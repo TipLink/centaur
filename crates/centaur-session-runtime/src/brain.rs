@@ -71,6 +71,10 @@ impl BrainError {
         self.conflicts_with("no_active_execution")
     }
 
+    pub(super) fn target_ended(&self) -> bool {
+        self.conflicts_with("target_ended")
+    }
+
     pub(super) fn private_turn(&self) -> bool {
         self.conflicts_with("private_turn")
     }
@@ -767,7 +771,7 @@ pub struct TurnSubmitted {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ThreadStatus {
     #[serde(default, skip_serializing)]
-    pub receipt: Option<centaur_session_core::SteerReceipt>,
+    pub receipt: Option<centaur_session_core::InputReceipt>,
     #[serde(default)]
     pub running: Option<String>,
     /// The live human on this execution. Never forward it in a session read.
@@ -800,6 +804,9 @@ fn parse_events(
     let filter = execution_id;
     let frames = bytes
         .eventsource()
+        // Replay completion is a per-connection control frame, not part of
+        // the durable event sequence consumed by workflows.
+        .filter(|frame| ready(!matches!(frame, Ok(f) if f.event == "session.replay_complete")))
         .map(|frame| frame.map_err(|error| BrainError::Stream(error.to_string())));
     let events = frames.map(move |frame| {
         let frame = frame?;
@@ -1234,6 +1241,7 @@ mod tests {
         let base: i64 = 1_048_704;
         let brain = FakeBrain::start().await;
         brain.set_event_frames(vec![
+            "event: session.replay_complete\ndata: {}\n\n".to_owned(),
             frame(
                 base - 64,
                 "session.user_message",

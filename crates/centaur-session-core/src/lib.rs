@@ -578,13 +578,26 @@ pub struct SessionMessageInput {
     pub metadata: Value,
 }
 
-/// A previously accepted input. Both IDs come from the submission, even if
-/// a different execution is running now. This does not assert a model read.
+/// Placement of one durable command. A queued steer may still become an
+/// independent execution. Only the read event proves the parent consumed it.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub struct SteerReceipt {
-    pub message_id: String,
-    pub target: String,
-    pub started_by_api_client: bool,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputReceipt {
+    /// A normal start uses the original client ID in its public input.
+    Start {
+        client_message_id: String,
+        started_by_api_client: bool,
+    },
+    /// Live follow-ups use the ID of the stored session message.
+    Steer {
+        message_id: String,
+        target: String,
+        started_by_api_client: bool,
+    },
+    Promoted {
+        message_id: String,
+        started_by_api_client: bool,
+    },
 }
 
 /// Ingress identity for turns without a provisioned requester. Keep the two

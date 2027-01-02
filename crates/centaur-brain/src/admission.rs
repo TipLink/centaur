@@ -82,7 +82,6 @@ fn room_authority(running: &Running) -> Option<String> {
     }
     let claims = decode_jwt_claims(&running.token.as_ref()?.token).ok()?;
     (ThreadKey::parse(&claims.thread_key).is_ok_and(|key| key.is_shared_room())
-        && claims.private_hosts.is_some()
         && room_grant(&claims))
     .then_some(claims.thread_key)
 }
@@ -328,6 +327,14 @@ mod tests {
                         "pending",
                         (Some(JoinRoom), Some(JoinRoom)),
                     ),
+                    // Unknown trace visibility stays private in the executor.
+                    // It never adds a personal credential to a room grant.
+                    (
+                        |_, hosts| *hosts = None,
+                        Value::Null,
+                        "pending",
+                        (Some(JoinRoom), Some(JoinRoom)),
+                    ),
                     (ROOM, Value::Null, "allowed", (Some(JoinRoom), None)),
                     (ROOM, json!({"channel": "C1"}), "pending", (None, None)),
                     (ROOM, json!(false), "pending", (None, None)),
@@ -369,8 +376,7 @@ mod tests {
                 json!({"tool_token": {"token": "junk", "expires_at": 1}}),
                 json!({"tool_token": turn_token(key, ROOM), "bot_tool_token": turn_token(key, ROOM)}),
             ];
-            let closed: [TokenChange; 3] = [
-                |_, hosts| *hosts = None,
+            let closed: [TokenChange; 2] = [
                 |grant, _| grant.fallback_principal = Some("prn_bot".into()),
                 |grant, hosts| {
                     NAMED(grant, hosts);

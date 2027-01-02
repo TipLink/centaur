@@ -5,7 +5,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use centaur_console_db::{SessionReader, oid, session_reader, validation::rules::matches};
-use centaur_session_core::public_user_message_metadata;
+use centaur_session_core::{AppChat, ThreadKey, public_user_message_metadata};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -114,6 +114,7 @@ fn summary(row: PgRow) -> Result<Value, ApiError> {
         "active_execution_id": row.try_get::<Option<String>, _>("active_execution_id")?,
         "latest_turn": fields("latest_turn")?,
         "active_turn_owner": author(&active),
+        "active_client_message_id": row.try_get::<Option<String>, _>("active_client_message_id")?,
         "active_turn_is_workflow": active["source"] == centaur_workflows::WORKFLOW_SOURCE,
         "last_event_id": row.try_get::<i64, _>("last_event_id")?,
         "last_activity_at": timestamp(&row,"last_activity_at")?,
@@ -390,6 +391,7 @@ pub(crate) async fn transcript(
     .await?
     .pop()
     .ok_or_else(|| ApiError::NotFound("session not found".into()))?;
+    let personal = ThreadKey::parse(&key)?.app_chat() == Some(AppChat::Personal);
     let mut rows = sqlx::query(with_brain!(
         has_brain(&mut tx).await?,
         "page AS (SELECT thread_key,harness_type,updated_at FROM sessions WHERE thread_key=$1),",
@@ -422,6 +424,15 @@ pub(crate) async fn transcript(
             "slack_ts": slack_ts,
             "execution_id": row.try_get::<Option<String>, _>("execution_id")?,
         });
+        // The private owner can reconcile a lost save receipt. Do not
+        // expose caller-supplied keys on shared or foreign transcripts.
+        if personal
+            && role == "user"
+            && metadata["api_client_id"] == client.client_id
+            && let Some(id) = row.try_get::<Option<String>, _>("client_message_id")?
+        {
+            message["client_message_id"] = json!(id);
+        }
         if let Some(files) = row.try_get::<Option<Value>, _>("files")?
             && files.as_array().is_some_and(|a| !a.is_empty())
         {

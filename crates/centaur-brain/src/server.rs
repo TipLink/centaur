@@ -978,6 +978,10 @@ async fn follow(
     let thread_key = &thread.key;
     let mut projector =
         Projector::resume(&current.session_id, thread_key, current.thread_announced);
+    // Readers cannot infer the end of replay from a pause or from public IDs:
+    // private rows advance the log too. Capture the frontier once per connection.
+    let mut replay_through = Some(*current.wake.borrow());
+    let replay_complete = || Event::default().event("session.replay_complete").data("{}");
     loop {
         let Page {
             events,
@@ -1003,12 +1007,23 @@ async fn follow(
                     continue;
                 }
                 let done = execution_id.is_some() && event.terminal;
+                // A scoped stream closes here even when the room has more pages.
+                if done && replay_through.is_some() && sender.send(replay_complete()).await.is_err()
+                {
+                    return;
+                }
                 if sender.send(sse(&event)).await.is_err() {
                     return;
                 }
                 if done {
                     return;
                 }
+            }
+        }
+        if replay_through.is_some_and(|through| !has_more || next_cursor >= through) {
+            replay_through = None;
+            if sender.send(replay_complete()).await.is_err() {
+                return;
             }
         }
         if !has_more {
@@ -1091,6 +1106,11 @@ impl IntoResponse for ThreadError {
             Self::NoActiveTurn => (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"no_active_execution","error":"no running turn to steer"})),
+            )
+                .into_response(),
+            Self::TargetEnded => (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"target_ended","error":"steer target changed"})),
             )
                 .into_response(),
             Self::SeparateTurn => (
@@ -1898,7 +1918,7 @@ pub(crate) mod tests {
             assert_eq!(
                 replay["receipt"],
                 json!({
-                    "message_id":"msg_correction", "target":"exe_1", "started_by_api_client":false
+                    "kind":"promoted", "message_id":"msg_correction", "started_by_api_client":false
                 })
             );
             let seen = seen.lock().unwrap();
@@ -2490,7 +2510,22 @@ pub(crate) mod tests {
         events_after(brain, thread, execution_id, 0).await
     }
 
+    const REPLAY_COMPLETE: &str = "event: session.replay_complete\ndata: {}\n\n";
+
     async fn events_after(brain: &Brain, thread: &str, execution_id: &str, cursor: u64) -> String {
+        // Compare the durable frames. The replay boundary belongs to this
+        // connection only, and differs between live delivery and reconnect.
+        connection_events(brain, thread, execution_id, cursor)
+            .await
+            .replace(REPLAY_COMPLETE, "")
+    }
+
+    async fn connection_events(
+        brain: &Brain,
+        thread: &str,
+        execution_id: &str,
+        cursor: u64,
+    ) -> String {
         tokio::time::timeout(
             Duration::from_secs(60),
             brain
@@ -3069,6 +3104,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replay_complete_marks_a_snapshot_without_advancing_the_event_cursor() {
+        let (brain, _, _) = brain_with_cells(None).await;
+        let thread = "slack:T:C:replay";
+        let (token, _) = brain.token(thread, now());
+        assert_eq!(brain.submit(thread, "exe_1", Some(&token)).await.0, 200);
+        let _ = events(&brain, thread, "exe_1").await;
+
+        // Reopening a finished execution puts the marker before its final frame.
+        let scoped = connection_events(&brain, thread, "exe_1", 0).await;
+        let marker = REPLAY_COMPLETE;
+        assert_eq!(scoped.matches(marker).count(), 1);
+        let (before, after) = scoped.split_once(marker).unwrap();
+        assert!(before.ends_with("\n\n"));
+        assert!(before.contains("event: session.execution_started"));
+        assert!(after.contains("event: session.execution_completed"));
+
+        // A room reaches the same boundary after projecting its history, then tails.
+        let mut response = brain
+            .client
+            .get(format!("{}/v1/threads/{thread}/events", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .send()
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !String::from_utf8_lossy(&bytes).contains(marker) {
+                bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+            }
+        })
+        .await
+        .expect("a quiet room settles");
+        let room = String::from_utf8(bytes).unwrap();
+        assert_eq!(room.matches(marker).count(), 1);
+        let (history, _) = room.split_once(marker).unwrap();
+        assert!(history.contains("event: session.execution_completed"));
+        assert!(history.ends_with("\n\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn user_message_replays_once_with_only_public_fields() {
         let (brain, _, _) = brain_with_cells(None).await;
         let thread = "api:acl_abc:one";
@@ -3505,7 +3580,9 @@ pub(crate) mod tests {
                         json!({"execution_id":"exe_1","tool_token":sign("exe_1", None, later)});
                     metadata["magnify_note"] = json!({"name":format!("Ben {id}")});
                 }
-                json!({"request_id":id,"steer":steer,"input_line":input,
+                let mut line = input.clone();
+                line["client_user_message_id"] = json!("msg_2");
+                json!({"request_id":id,"steer":steer,"input_line":line,
                     "tool_token":sign(id, None, now()),"metadata":metadata})
             };
             // An outsider, or an api-rs that does not say who is a teammate.
@@ -3520,10 +3597,7 @@ pub(crate) mod tests {
             let mut stale = message("exe_2", true, true);
             stale["metadata"]["steer_execution_id"] = json!("earlier");
             let (status, body) = brain.submit_body(thread, stale).await;
-            assert_eq!(
-                (status, &body["error"]),
-                (409, &json!("steer target changed"))
-            );
+            assert_eq!((status, &body["code"]), (409, &json!("target_ended")));
             // The refused id was never stored, so it can still join, or run on its own.
             let (status, body) = brain
                 .submit_body(thread, message("exe_2", true, true))
@@ -3555,6 +3629,22 @@ pub(crate) mod tests {
                     .count(),
                 1,
                 "{stream}"
+            );
+
+            let replay: Value = brain
+                .client
+                .get(format!("{}/v1/threads/{thread}?input=exe_2", brain.url))
+                .header(AUTHORIZATION, brain.auth_header(thread))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                replay["receipt"],
+                json!({"kind":"steer", "message_id":"msg_2",
+                "target":"exe_1", "started_by_api_client": thread.starts_with("api:")})
             );
 
             // The turn is over, so nothing takes another message.
@@ -3758,7 +3848,8 @@ pub(crate) mod tests {
     }
 
     /// A shared turn holds nothing of the person who started it, so a teammate
-    /// can add to it whoever has linked accounts. Unknown or private access waits.
+    /// can add to it whoever has linked accounts. Trace redaction may still
+    /// hide every host, including when the host lookup failed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_teammate_steers_a_shared_account_turn() {
         let ada = json!({"principal":"prn_ada","accounts":[],"expires_at":i64::MAX});
@@ -3769,15 +3860,12 @@ pub(crate) mod tests {
             // Nobody is linked, so the turn holds only what the sender also has.
             (Value::Null, Value::Null),
         ] {
-            let unlinked = owner.is_null() && sender.is_null();
             for hosts in [
                 None,
                 Some(vec!["gmail.googleapis.com"]),
                 Some(vec!["*"]),
                 Some(vec![]),
             ] {
-                // Even a room-owned credential can require full trace redaction.
-                let joins = unlinked || hosts.is_some();
                 let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
                 let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
                 let thread = "api:acl_a:s:room";
@@ -3848,26 +3936,21 @@ pub(crate) mod tests {
                 // The first steer renews the turn's token. The second still joins.
                 for id in ["exe_2", "exe_3"] {
                     let (status, body) = steer(id, "acl_a", &sender, true).await;
-                    if joins {
-                        assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
-                    } else {
-                        assert_eq!(status, 409, "{body}");
-                        assert_eq!(body["error"], "account turns require a separate input");
-                    }
+                    assert_eq!((status, &body["steered"]), (200, &json!(true)), "{body}");
                 }
                 gate.add_permits(10);
             }
         }
     }
 
-    /// A private chat takes only its owner. Neither a shared chat with
-    /// unrestricted hosts nor a private chat can admit a teammate.
+    /// A private chat takes only its owner, even if a caller marks the
+    /// sender as a teammate. Trace classification cannot turn it into a room.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_its_owner_steers_a_private_turn() {
-        for kind in ["p", "s"] {
+        for (hosts, teammate) in [(Some(Vec::new()), false), (None, true)] {
             let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
             let (brain, _, bodies) = brain_with_cells(Some(gate.clone())).await;
-            let thread = format!("api:acl_a:{kind}:{}", uuid::Uuid::new_v4());
+            let thread = format!("api:acl_a:p:{}", uuid::Uuid::new_v4());
             let submit = async |id: &str, steer: bool, approver: Value, teammate: bool| {
                 let grant = TurnGrant {
                     principal: "prn_shared".into(),
@@ -3880,7 +3963,7 @@ pub(crate) mod tests {
                 };
                 let token = brain
                     .signer
-                    .sign_with_private_hosts(&grant, (kind == "p").then(Vec::new), now())
+                    .sign_with_private_hosts(&grant, hosts.clone(), now())
                     .unwrap()
                     .0;
                 let mut metadata = json!({"api_client_id":"acl_a"});
@@ -3910,7 +3993,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
             for other in [json!({"principal":"prn_grace"}), Value::Null] {
-                let (status, body) = submit("exe_2", true, other, kind == "s").await;
+                let (status, body) = submit("exe_2", true, other, teammate).await;
                 assert_eq!(status, 409, "{body}");
                 assert_eq!(body["error"], "account turns require a separate input");
             }

@@ -126,14 +126,21 @@ pub struct GithubThreadContext {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppendMessagesRequest {
     pub messages: Vec<SessionMessageInput>,
+    /// One live chat command. Core starts this turn only when the live
+    /// message could not join a running turn. Absent for history and imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<ExecuteSessionRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppendMessagesResponse {
     pub ok: bool,
     pub message_ids: Vec<String>,
-    /// Whether the appended user messages steered an active execution.
-    /// Omitted when the append inserted no new user message.
+    /// The new turn when Core started one for this input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecuteSessionResponse>,
+    /// The original placement, including a private-turn reason if the
+    /// command had to start independently. Absent for passive history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering: Option<SteeringOutcome>,
 }

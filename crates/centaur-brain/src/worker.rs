@@ -50,7 +50,7 @@ use nanocode::{
     http,
     session_host::{
         Driven, InboxError, InboxHost, LogEntry, LoggedEvent, MovedQueued, SessionLog, Submission,
-        Submitted, TurnInbox, TurnState,
+        Submitted, TurnInbox, TurnRecord, TurnState,
     },
     tools::ToolExposure,
     turnlog::{EffectClass, EffectGate, Effects},
@@ -305,12 +305,23 @@ impl TurnOrigin {
 /// The turns a thread has not finished, from its durable log.
 #[derive(Debug)]
 pub struct ThreadStatus {
-    pub receipt: Option<centaur_session_core::SteerReceipt>,
+    pub receipt: Option<centaur_session_core::InputReceipt>,
     pub running: Option<String>,
     pub speaker: Option<String>,
     /// The original ingress remains fixed even if a teammate clears the speaker.
     pub caller: Option<centaur_session_core::TurnCaller>,
     pub queued: Vec<String>,
+}
+
+fn awaits_or_joined(record: &TurnRecord) -> Result<bool, String> {
+    match record.state {
+        TurnState::Queued => Ok(true),
+        TurnState::Cancelled => {
+            Ok(record.report().map_err(|e| e.to_string())?.get("steered")
+                == Some(&Value::Bool(true)))
+        }
+        TurnState::Running | TurnState::Completed | TurnState::Failed => Ok(false),
+    }
 }
 
 #[derive(Debug)]
@@ -330,6 +341,7 @@ pub enum ThreadError {
     Conflict(String),
     Retired,
     NoActiveTurn,
+    TargetEnded,
     SeparateTurn,
     Internal(String),
 }
@@ -1916,11 +1928,15 @@ impl Thread {
                 .running()
                 .await
                 .map_err(|error| internal(&error))?
-                .ok_or(ThreadError::NoActiveTurn)?;
-            // Never acknowledge A as the recipient if B became active while
-            // the API was resolving credentials. Nothing has been queued yet.
+                .ok_or(if expected_execution.is_some() {
+                    ThreadError::TargetEnded
+                } else {
+                    ThreadError::NoActiveTurn
+                })?;
+            // The original target can end while the API resolves credentials.
+            // Do not convert its correction into input for a different task.
             if expected_execution.is_some_and(|expected| expected != running.request_id) {
-                return Err(ThreadError::Conflict("steer target changed".into()));
+                return Err(ThreadError::TargetEnded);
             }
             let fields = caller_metadata.unwrap_or(&Value::Null);
             let sender = Sender::Message {
@@ -2121,7 +2137,7 @@ impl Thread {
                 return Ok(SubmitOutcome {
                     status: record.state.as_str(),
                     created: false,
-                    steered: false,
+                    steered: steer && awaits_or_joined(&record).map_err(ThreadError::Internal)?,
                     model: existing_model.as_str().to_owned(),
                     reasoning: existing_initial.thinking.as_str().to_owned(),
                 });
@@ -2217,34 +2233,46 @@ impl Thread {
             .map(|record| record.request_id))
     }
 
-    // A retry must find its original target before considering the current
-    // running turn. Look up the two existing records, never their private data.
-    async fn steer_receipt(
+    // Resolve the original input, even if a different execution is active.
+    // No turn content or credential crosses this boundary.
+    async fn input_receipt(
         &self,
         input: &str,
-    ) -> Result<Option<centaur_session_core::SteerReceipt>, String> {
+    ) -> Result<Option<centaur_session_core::InputReceipt>, String> {
+        use centaur_session_core::InputReceipt;
         let Some(record) = self.log.turn(input).await.map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         let fields: Value =
             serde_json::from_str(record.metadata.get()).map_err(|e| e.to_string())?;
-        let Some(target) = fields["steer_target"].as_str() else {
-            return Ok(None); // A normal start is already idempotent through execute.
-        };
         let message_id = fields["public_input"]["payload"]["client_user_message_id"]
             .as_str()
-            .ok_or("missing submitted message id")?;
+            .ok_or("missing submitted message id")?
+            .to_owned();
+        let Some(target) = fields["steer_target"].as_str() else {
+            return Ok(Some(InputReceipt::Start {
+                client_message_id: message_id,
+                started_by_api_client: TurnOrigin::parse(record.metadata.get())?.is_api_client(),
+            }));
+        };
+        // Nanocode withdraws a consumed input as cancelled with steered=true.
+        // Once an unread input runs on its own, that execution owns the reply.
+        if !awaits_or_joined(&record)? {
+            return Ok(Some(InputReceipt::Promoted {
+                message_id,
+                started_by_api_client: TurnOrigin::parse(record.metadata.get())?.is_api_client(),
+            }));
+        }
         let parent = self
             .log
             .turn(target)
             .await
             .map_err(|e| e.to_string())?
             .ok_or("missing steer target")?;
-        let owner = TurnOrigin::parse(parent.metadata.get())?;
-        Ok(Some(centaur_session_core::SteerReceipt {
-            message_id: message_id.to_owned(),
+        Ok(Some(InputReceipt::Steer {
+            message_id,
             target: target.to_owned(),
-            started_by_api_client: owner.is_api_client(),
+            started_by_api_client: TurnOrigin::parse(parent.metadata.get())?.is_api_client(),
         }))
     }
 
@@ -2256,7 +2284,7 @@ impl Thread {
             .map_err(|error| error.to_string())?;
         let mut status = ThreadStatus {
             receipt: match input {
-                Some(id) => self.steer_receipt(&id).await?,
+                Some(id) => self.input_receipt(&id).await?,
                 None => None,
             },
             running: None,

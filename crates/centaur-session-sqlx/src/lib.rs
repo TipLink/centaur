@@ -52,10 +52,13 @@ static WORKFLOW_RUN_LIVE_CLAIM_SQL: LazyLock<String> = LazyLock::new(|| {
 #[derive(Debug, FromRow)]
 pub struct AppendedMessage {
     pub message_id: String,
-    /// Only the insert wins the right to steer. A conflict keeps the original ID.
+    /// A conflict keeps the original ID. Keyed live commands consult Brain for placement.
     pub inserted: bool,
     /// A repeated command must match the original content and ingress identity.
     pub same_input: bool,
+    /// Server observation at first insert. JSON null means known idle.
+    /// SQL NULL means we cannot prove which task the sender saw.
+    pub input_target: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +428,7 @@ impl PgSessionStore {
         &self,
         thread_key: &ThreadKey,
         messages: &[SessionMessageInput],
+        observed: Option<(&str, Value)>,
     ) -> Result<Vec<AppendedMessage>, SessionStoreError> {
         let mut tx = self.pool.begin().await?;
         let mut appended = Vec::with_capacity(messages.len());
@@ -432,6 +436,17 @@ impl PgSessionStore {
         for message in messages {
             let message_id = prefixed_id("msg");
             let parts = Value::Array(message.parts.clone());
+            // Only the server can set this fact. The conflict path below
+            // returns the original target without updating it.
+            let mut metadata = message.metadata.clone();
+            if let Some(fields) = metadata.as_object_mut() {
+                fields.remove("input_target");
+                if let Some((id, target)) = &observed
+                    && message.client_message_id.as_deref() == Some(*id)
+                {
+                    fields.insert("input_target".into(), target.clone());
+                }
+            }
             let row = sqlx::query_as::<_, AppendedMessage>(
                 r#"
                 insert into session_messages
@@ -439,15 +454,27 @@ impl PgSessionStore {
                 values ($1, $2, $3, $4, $5, $6)
                 on conflict (thread_key, client_message_id)
                     where client_message_id is not null
-                do update set client_message_id = excluded.client_message_id
+                -- Backfill can win the race with live delivery. Only an exact
+                -- Slack history row may acquire its first live attribution.
+                do update set metadata = case
+                    when session_messages.metadata @> '{"source":"slackbotv2","action":"history"}'
+                        and not (session_messages.metadata ? 'input_target')
+                        and excluded.metadata ? 'input_target'
+                        and excluded.metadata->>'source' = 'slackbotv2'
+                        and excluded.metadata->>'slack_user_id' = session_messages.metadata->>'user_id'
+                        and excluded.metadata->>'user_id' = session_messages.metadata->>'user_id'
+                        and session_messages.role = excluded.role and session_messages.parts = excluded.parts
+                        and not (session_messages.metadata ? 'api_client_id' or excluded.metadata ? 'api_client_id')
+                    then excluded.metadata else session_messages.metadata end
                 returning message_id, message_id = $1 as inserted,
+                    metadata -> 'input_target' as input_target,
                     -- Compare stable actor fields, not the delivery's trace metadata.
                     message_id = $1 or (role = $4 and parts = $5
                         and metadata #> '{speaker,principal_id}' is not distinct from
                             $6::jsonb #> '{speaker,principal_id}'
                         and not exists (
                             select from unnest(array['api_client_id','requester_principal_foreign_id',
-                                'slack_team_id','slack_user_id','principal_id']) as k
+                                'slack_team_id','slack_user_id','user_id','principal_id','turn_speaker']) as k
                             where metadata -> k is distinct from $6::jsonb -> k
                         )) as same_input
                 "#,
@@ -457,7 +484,7 @@ impl PgSessionStore {
             .bind(message.client_message_id.as_deref())
             .bind(message.role.as_ref())
             .bind(parts)
-            .bind(message.metadata.clone())
+            .bind(metadata)
             .fetch_one(&mut *tx)
             .await?;
             appended.push(row);

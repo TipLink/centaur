@@ -152,8 +152,16 @@ async fn compare_and_swarm_use_a_fresh_persistent_judge() {
             .filter(|n| n["state"] == "completed")
             .collect();
         assert_eq!(finished.len(), count);
-        for node in &finished {
+        for (i, node) in finished.iter().enumerate() {
+            assert_eq!(node["canSteer"], false);
             let activity = &node["activity"];
+            let started = &node["trace"][0];
+            assert_eq!(started["kind"], "started");
+            let sources = started["sources"].as_array().unwrap();
+            assert_eq!(sources.len(), activity["inputs"].as_u64().unwrap() as usize);
+            for id in sources {
+                assert!(finished[..i].iter().any(|earlier| earlier["nodeId"] == *id));
+            }
             assert_eq!(activity["calls"], 1, "{node}");
             assert_eq!(activity["drafting"], true);
             assert_eq!(activity["received"], 0);
@@ -517,6 +525,54 @@ async fn stopping_closes_every_worker_and_never_launches_the_judge() {
     assert!(stream.contains("event: session.execution_cancelled"));
     assert!(!stream.contains("One synthesis"));
     assert!(captured(&mut seen).len() <= 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_preserves_finished_and_failed_workers_in_both_modes() {
+    for mode in ["compare", "swarm"] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let (brain, mut seen) = providers(Some(gate.clone()), &["messages"]).await;
+        assert_eq!(send(&brain, "run", start(mode)).await.0, 200);
+        // One worker failed, one has a private answer and one remains live.
+        let nodes = snapshot(&brain, |nodes| {
+            nodes.len() == 3
+                && nodes.iter().any(|node| node["state"] == "completed")
+                && nodes.iter().any(|node| node["state"] == "failed")
+        })
+        .await;
+        assert_eq!(nodes.iter().filter(|n| n["canSteer"] == true).count(), 1);
+        let stop = brain
+            .client
+            .post(format!("{}/v1/threads/{KEY}/interrupt", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(KEY))
+            .json(&json!({"api_client_id":"client","execution_id":"run"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stop.status(), 200);
+        gate.add_permits(1);
+        let stream = events(&brain, KEY, "run").await;
+        let terminal: Vec<_> = updates(&stream)
+            .filter(|n| n["state"] != "running")
+            .collect();
+        assert_eq!(terminal.len(), 3);
+        for node in nodes {
+            let expected = match node["state"].as_str().unwrap() {
+                "running" => "cancelled",
+                state => state,
+            };
+            assert!(terminal.iter().any(|n| {
+                n["nodeId"] == node["nodeId"] && n["state"] == expected && n["canSteer"] == false
+            }));
+        }
+        assert_eq!(
+            stream.matches("event: session.execution_cancelled").count(),
+            1
+        );
+        assert!(!stream.contains("private-"));
+        assert!(!stream.contains("One synthesis"));
+        assert!(captured(&mut seen).len() <= 3);
+    }
 }
 
 /// Send a direction and a stop after the last agent finished, and return what
@@ -904,6 +960,8 @@ async fn productive_workers_keep_their_own_context_then_a_plateau_resets_with_on
     );
     for n in &finished[4..7] {
         assert_eq!(n["role"], "continuation");
+        assert_eq!(n["trace"][0]["sources"], json!([n["parentId"]]));
+        assert_eq!(n["activity"]["inputs"], 0);
         assert!(
             finished[..3]
                 .iter()
@@ -930,6 +988,16 @@ async fn productive_workers_keep_their_own_context_then_a_plateau_resets_with_on
     assert_eq!(vote.matches("private-").count(), 1);
     assert_eq!(vote.matches("followup-").count(), 3);
     assert!(vote.contains(r#"\"incumbent\":"#));
+    for relay in &finished[8..10] {
+        assert_eq!(relay["role"], "relay");
+        assert!(finished[..3].iter().any(|first| {
+            first["nodeId"] == relay["parentId"] && first["label"] == relay["label"]
+        }));
+        assert_eq!(
+            relay["trace"][0]["sources"],
+            json!([finished[7]["trace"].as_array().unwrap().last().unwrap()["source"]])
+        );
+    }
     for (path, body) in &calls[8..10] {
         let prompt = body.to_string();
         assert!(prompt.contains("Develop a better standalone solution"));
